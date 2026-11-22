@@ -9,6 +9,15 @@ fn lookup(value: u64, cases: &[(u64, u64)], otherwise: u64) -> u64 {
 
 fn main() {
     let dense = [(10, 37), (11, 11), (12, 92), (13, 4), (14, 71), (15, 55)];
+    let sparse_dense = [
+        (u64::from(b'M'), 8),
+        (u64::from(b'd'), 6),
+        (u64::from(b'h'), 5),
+        (u64::from(b'm'), 4),
+        (u64::from(b's'), 3),
+        (u64::from(b'w'), 7),
+        (u64::from(b'y'), 9),
+    ];
     let signed = [
         (128, 41),
         (253, 27),
@@ -27,17 +36,34 @@ fn main() {
         (0x8000_0000_0000_0000, 83),
         (u64::MAX, 51),
     ];
+    let boundary = [
+        (0xffff_ffff_ffff_fff5, 11),
+        (0xffff_ffff_ffff_fff7, 22),
+        (0xffff_ffff_ffff_fff9, 33),
+        (0xffff_ffff_ffff_fffb, 44),
+        (0xffff_ffff_ffff_fffd, 55),
+        (u64::MAX, 66),
+    ];
     let mut checksum = 0u64;
     for value in 0..=255u64 {
         let got = switches::dense8(value as u8);
         assert_eq!(got, lookup(value, &dense, 777));
+        let got_sparse_dense = switches::sparse_dense8(value as u8);
+        assert_eq!(got_sparse_dense, lookup(value, &sparse_dense, 10));
         let got_signed = switches::signed8(value as u8 as i8);
         assert_eq!(got_signed, lookup(value, &signed, 999));
-        checksum = checksum.wrapping_add(got ^ got_signed);
+        checksum = checksum.wrapping_add(got ^ got_signed ^ got_sparse_dense);
     }
     let mut samples = vec![0, 1, 98, 99, 100, 4095, 4096, 4097, u64::MAX];
     for &(case, _) in &sparse {
         samples.extend([case.wrapping_sub(1), case, case.wrapping_add(1)]);
+    }
+    for &(case, _) in &boundary {
+        for value in [case.wrapping_sub(1), case, case.wrapping_add(1)] {
+            let got = switches::boundary64(value);
+            assert_eq!(got, lookup(value, &boundary, 77));
+            checksum = checksum.wrapping_add(got);
+        }
     }
     let mut state = 0x1739_42c1_51a8_e6ddu64;
     for _ in 0..256 {

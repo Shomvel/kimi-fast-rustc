@@ -15,6 +15,20 @@ pub fn dense8(value: u8) -> u64 {
 }
 
 #[inline(never)]
+pub fn sparse_dense8(value: u8) -> u64 {
+    match value {
+        b'M' => 8,
+        b'd' => 6,
+        b'h' => 5,
+        b'm' => 4,
+        b's' => 3,
+        b'w' => 7,
+        b'y' => 9,
+        _ => 10,
+    }
+}
+
+#[inline(never)]
 pub fn signed8(value: i8) -> u64 {
     match value {
         -128 => 41,
@@ -39,6 +53,19 @@ pub fn sparse64(value: u64) -> u64 {
         0x8000_0000_0000_0000 => 83,
         0xffff_ffff_ffff_ffff => 51,
         _ => 888,
+    }
+}
+
+#[inline(never)]
+pub fn boundary64(value: u64) -> u64 {
+    match value {
+        0xffff_ffff_ffff_fff5 => 11,
+        0xffff_ffff_ffff_fff7 => 22,
+        0xffff_ffff_ffff_fff9 => 33,
+        0xffff_ffff_ffff_fffb => 44,
+        0xffff_ffff_ffff_fffd => 55,
+        u64::MAX => 66,
+        _ => 77,
     }
 }
 
