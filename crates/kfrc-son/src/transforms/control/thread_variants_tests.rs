@@ -1095,3 +1095,187 @@ fn a_multi_entry_loop_region_is_not_a_transparent_wrapper() {
         assert_eq!(execute(&f.graph, input), expected);
     }
 }
+
+struct NestedMergeFixture {
+    inner: NodeId,
+    outer: NodeId,
+    switch: NodeId,
+}
+
+fn add_nested_result_merge(f: &mut Fixture, dynamic: bool) -> NestedMergeFixture {
+    let first_if = f
+        .graph
+        .ids()
+        .find(|&node| f.graph.op(node) == Opcode::If)
+        .unwrap();
+    let switch = f
+        .graph
+        .ids()
+        .find(|&node| f.graph.op(node) == Opcode::VariantSwitch)
+        .unwrap();
+    let initial_control = f.graph.control(first_if);
+    let initial_effect = f
+        .graph
+        .ids()
+        .find(|&node| {
+            f.graph.op(node) == Opcode::Projection
+                && f.graph.input(node, 0) == f.graph.start
+                && f.graph.value_type(node) == &ValueType::Effect
+        })
+        .unwrap();
+    let zero = f.graph.add_constant(0, f.word);
+    let one = f.graph.add_constant(1, f.word);
+    let low = f.graph.add_node(
+        Opcode::BitAnd,
+        NodeId::NONE,
+        &[f.input, one],
+        0,
+        ValueType::Rust(f.word),
+    );
+    let boolean = f.graph.value_type(f.graph.input(first_if, 0)).clone();
+    let condition = f.graph.add_node(
+        Opcode::Compare,
+        NodeId::NONE,
+        &[low, zero],
+        ComparePredicate::Equal as u32,
+        boolean,
+    );
+    let entry = f.graph.add_node(
+        Opcode::If,
+        initial_control,
+        &[condition],
+        0,
+        ValueType::Tuple(vec![ValueType::Control; 2]),
+    );
+    let known = projection(&mut f.graph, entry, 0, ValueType::Control);
+    let other = projection(&mut f.graph, entry, 1, ValueType::Control);
+    f.graph.set_control(first_if, known);
+    let enumeration = f.graph.rust_type(f.value).unwrap();
+    let (control, effect, produced) = call(
+        &mut f.graph,
+        other,
+        initial_effect,
+        f.input,
+        if dynamic { enumeration } else { f.word },
+        "outer",
+    );
+    let produced = if dynamic {
+        produced
+    } else {
+        f.graph.add_node(
+            Opcode::MakeVariant,
+            NodeId::NONE,
+            &[produced],
+            1,
+            ValueType::Rust(enumeration),
+        )
+    };
+    let uses = Uses::new(&f.graph);
+    let effect_uses = uses.of(f.effect).to_vec();
+    let value_uses = uses.of(f.value).to_vec();
+    let inner_jump = f
+        .graph
+        .add_node(Opcode::Jump, f.region, &[], 0, ValueType::Control);
+    let outer_jump = f
+        .graph
+        .add_node(Opcode::Jump, control, &[], 0, ValueType::Control);
+    let outer = f.graph.add_node(
+        Opcode::Region,
+        NodeId::NONE,
+        &[inner_jump, outer_jump],
+        0,
+        ValueType::Control,
+    );
+    let effect = f.graph.add_node(
+        Opcode::Phi,
+        outer,
+        &[outer, f.effect, effect],
+        0,
+        ValueType::Effect,
+    );
+    let value = f.graph.add_node(
+        Opcode::Phi,
+        NodeId::NONE,
+        &[outer, f.value, produced],
+        0,
+        ValueType::Rust(enumeration),
+    );
+    forward_uses(&mut f.graph, &effect_uses, effect);
+    forward_uses(&mut f.graph, &value_uses, value);
+    f.graph.set_control(switch, outer);
+    NestedMergeFixture {
+        inner: f.region,
+        outer,
+        switch,
+    }
+}
+
+fn execute_nested(
+    graph: &FunctionGraph,
+    input: u64,
+    dynamic: bool,
+) -> (Result<SemanticOutcome, InterpretError>, Vec<String>) {
+    let mut trace = Vec::new();
+    let outcome = Interpreter::new(graph).run_values(
+        &[crate::Value::Scalar(input)],
+        &mut |name: &str, args: &[crate::Value]| {
+            trace.push(format!("{name}:{args:?}"));
+            if dynamic && name == "outer" {
+                Ok(crate::Value::Variant {
+                    variant: u32::from(input > 1),
+                    fields: vec![args[0].clone()],
+                })
+            } else {
+                Ok(args[0].clone())
+            }
+        },
+    );
+    (outcome, trace)
+}
+
+#[test]
+fn intermediate_merge_threads_result_without_losing_effect_phi_edges() {
+    for dynamic in [false, true] {
+        let mut f = fixture();
+        let nested = add_nested_result_merge(&mut f, dynamic);
+        crate::verify_graph(&mut f.graph).unwrap();
+        let inputs = [0, 1, 2, 17, u64::MAX];
+        let expected = inputs.map(|input| execute_nested(&f.graph, input, dynamic));
+        assert!(expected.iter().all(|(outcome, _)| outcome.is_ok()));
+        let stats = super::run(&mut f.graph).unwrap();
+        assert_eq!(stats.control_spines_collapsed, 1, "{}", f.graph.dump());
+        assert_eq!(stats.regions_threaded, 1);
+        assert_eq!(stats.predecessors_threaded, if dynamic { 2 } else { 3 });
+        assert_eq!(stats.branches_removed, usize::from(!dynamic));
+        assert!(f.graph.is_dead(nested.inner));
+        assert_eq!(f.graph.is_dead(nested.outer), !dynamic);
+        assert_eq!(f.graph.is_dead(nested.switch), !dynamic);
+        crate::verify_graph(&mut f.graph).unwrap();
+        for (input, expected) in inputs.into_iter().zip(expected) {
+            assert_eq!(execute_nested(&f.graph, input, dynamic), expected);
+        }
+    }
+}
+
+#[test]
+fn intermediate_merge_rejects_an_inner_phi_with_an_unrelated_use() {
+    let mut f = fixture();
+    let nested = add_nested_result_merge(&mut f, true);
+    f.graph.add_node(
+        Opcode::VariantOf,
+        NodeId::NONE,
+        &[f.value],
+        0,
+        ValueType::Rust(f.word),
+    );
+    crate::verify_graph(&mut f.graph).unwrap();
+    let expected = [0, 1, 2, 17].map(|input| execute_nested(&f.graph, input, true));
+    let stats = super::run(&mut f.graph).unwrap();
+    assert_eq!(stats.control_spines_collapsed, 0);
+    assert_eq!(stats.regions_threaded, 0);
+    assert!(!f.graph.is_dead(nested.inner));
+    crate::verify_graph(&mut f.graph).unwrap();
+    for (input, expected) in [0, 1, 2, 17].into_iter().zip(expected) {
+        assert_eq!(execute_nested(&f.graph, input, true), expected);
+    }
+}

@@ -97,6 +97,16 @@ fn run_with_edge_facts(
             pending.push_front((region, depth));
             continue;
         }
+        if let Some(merge) = IntermediateMerge::new(graph, region, index, &mut stats.nodes_indexed)
+        {
+            stats.dirty_nodes.extend(merge.phis.iter().copied());
+            stats.dirty_nodes.push(region);
+            merge.apply(graph, region);
+            stats.control_spines_collapsed += 1;
+            analysis = None;
+            pending.push_front((region, depth));
+            continue;
+        }
         let Some(plan) = Plan::new(graph, region, index, &mut stats, edge_facts) else {
             continue;
         };
@@ -402,6 +412,104 @@ impl TransparentSpine {
         for control in self.controls {
             graph.remove_node(control);
         }
+        graph.resolve_edges();
+    }
+}
+
+/// Flatten R1 -> Jump -> R2 when every R1 Phi is consumed only by the matching
+/// R2 Phi edge. The expanded R2 inputs retain the exact R1 predecessor slots,
+/// including effect and memory inputs, before ordinary variant threading runs.
+struct IntermediateMerge {
+    inner: NodeId,
+    jump: NodeId,
+    slot: usize,
+    phis: Vec<NodeId>,
+    inner_phis: Vec<NodeId>,
+}
+
+impl IntermediateMerge {
+    fn new(
+        graph: &FunctionGraph,
+        outer: NodeId,
+        analysis: &mut Analysis,
+        nodes_indexed: &mut usize,
+    ) -> Option<Self> {
+        let (phis, branch) = region_exit(graph, outer, &analysis.uses)?;
+        if phis.is_empty() || graph.op(branch) == Opcode::Jump {
+            return None;
+        }
+        for (slot, &jump) in graph.inputs(outer).iter().enumerate() {
+            let jump = graph.resolve(jump);
+            if graph.op(jump) != Opcode::Jump || !graph.inputs(jump).is_empty() {
+                continue;
+            }
+            let inner = graph.resolve(graph.control(jump));
+            if inner == outer || graph.op(inner) != Opcode::Region {
+                continue;
+            }
+            let (inner_phis, exit) = region_exit(graph, inner, &analysis.uses)?;
+            if exit != jump
+                || inner_phis.is_empty()
+                || !(2..=64).contains(&graph.inputs(inner).len())
+                || graph.inputs(outer).len() + graph.inputs(inner).len() - 1 > 64
+                || !graph
+                    .inputs(inner)
+                    .iter()
+                    .all(|&pred| graph.op(graph.resolve(pred)) == Opcode::Jump)
+            {
+                continue;
+            }
+            if !inner_phis.iter().all(|phi| {
+                analysis.uses.of(*phi).iter().all(|usage| {
+                    usage.kind() == UseKind::Operand(slot + 1) && phis.contains(&usage.user)
+                })
+            }) {
+                continue;
+            }
+            let (cfg, dominators) = analysis
+                .dominance
+                .get_or_insert_with(|| Analysis::build_dominance(graph, nodes_indexed));
+            if !cfg.contains(inner)
+                || graph
+                    .inputs(inner)
+                    .iter()
+                    .any(|pred| dominators.dominates(cfg, inner, *pred))
+            {
+                continue;
+            }
+            return Some(Self {
+                inner,
+                jump,
+                slot,
+                phis,
+                inner_phis,
+            });
+        }
+        None
+    }
+
+    fn apply(self, graph: &mut FunctionGraph, outer: NodeId) {
+        let inner_inputs = graph.inputs(self.inner).to_vec();
+        let mut outer_inputs = graph.inputs(outer).to_vec();
+        outer_inputs.splice(self.slot..self.slot + 1, inner_inputs.iter().copied());
+        graph.set_inputs(outer, &outer_inputs);
+        for phi in self.phis {
+            let selected = graph.input(phi, self.slot + 1);
+            let replacement =
+                if graph.op(selected) == Opcode::Phi && graph.input(selected, 0) == self.inner {
+                    graph.inputs(selected)[1..].to_vec()
+                } else {
+                    vec![selected; inner_inputs.len()]
+                };
+            let mut inputs = graph.inputs(phi).to_vec();
+            inputs.splice(self.slot + 1..self.slot + 2, replacement);
+            graph.set_inputs(phi, &inputs);
+        }
+        for phi in self.inner_phis {
+            graph.remove_node(phi);
+        }
+        graph.remove_node(self.jump);
+        graph.remove_node(self.inner);
         graph.resolve_edges();
     }
 }
