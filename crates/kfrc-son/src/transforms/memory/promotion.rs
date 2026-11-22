@@ -390,25 +390,40 @@ fn collect_slot(
 }
 
 fn constant_index(graph: &FunctionGraph, node: NodeId) -> Option<u32> {
-    let node = graph.resolve(node);
-    if graph.op(node) != Opcode::Const {
-        return None;
+    fn resolve(graph: &FunctionGraph, node: NodeId, remaining: &mut usize) -> Option<u32> {
+        *remaining = remaining.checked_sub(1)?;
+        let node = graph.resolve(node);
+        if graph.op(node) == Opcode::Phi {
+            let inputs = graph.inputs(node);
+            let value = resolve(graph, *inputs.get(1)?, remaining)?;
+            for &input in &inputs[2..] {
+                if resolve(graph, input, remaining)? != value {
+                    return None;
+                }
+            }
+            return Some(value);
+        }
+        if graph.op(node) != Opcode::Const {
+            return None;
+        }
+        let semantic = graph.oracle.semantic();
+        let kfrc_body::TypeShape::Int { width, signed } = semantic.shape(graph.rust_type(node)?)
+        else {
+            return None;
+        };
+        let bits = width.bits(64);
+        if bits > 64 {
+            return None;
+        }
+        let value = graph.constant_value(node);
+        // IndexAddr's S normalization and L literal/dynamic conversions only
+        // agree here for canonical, nonnegative source-width constants.
+        if value >= 1u128 << bits || (*signed && value & (1u128 << (bits - 1)) != 0) {
+            return None;
+        }
+        u32::try_from(value).ok()
     }
-    let semantic = graph.oracle.semantic();
-    let kfrc_body::TypeShape::Int { width, signed } = semantic.shape(graph.rust_type(node)?) else {
-        return None;
-    };
-    let bits = width.bits(64);
-    if bits > 64 {
-        return None;
-    }
-    let value = graph.constant_value(node);
-    // IndexAddr's S normalization and L literal/dynamic conversions only
-    // agree here for canonical, nonnegative source-width constants.
-    if value >= 1u128 << bits || (*signed && value & (1u128 << (bits - 1)) != 0) {
-        return None;
-    }
-    u32::try_from(value).ok()
+    resolve(graph, node, &mut 32)
 }
 
 /// Every path leaving SlotDead must encounter SlotLive before a memory access.

@@ -217,3 +217,62 @@ fn an_index_made_constant_at_a_seam_retries_the_owning_slot() {
         SemanticOutcome::Return(Value::Scalar(42))
     );
 }
+
+#[test]
+fn only_a_phi_with_one_static_index_value_promotes_the_array() {
+    for (right, promoted) in [(1, true), (0, false)] {
+        let mut f = Fixture::new();
+        let word = f.word;
+        let ty = array(&mut f, word, 2);
+        let slot = f.slot(0, ty);
+        let ten = f.graph.add_constant(10, word);
+        let twenty = f.graph.add_constant(20, word);
+        let values = f.graph.add_node(
+            Opcode::Aggregate,
+            NodeId::NONE,
+            &[ten, twenty],
+            0,
+            ValueType::Rust(ty),
+        );
+        f.store(slot, values);
+        let (yes, no) = f.branch(f.condition);
+        f.control = yes;
+        let left = f.jump();
+        f.control = no;
+        let right_edge = f.jump();
+        let region = f.graph.add_node(
+            Opcode::Region,
+            NodeId::NONE,
+            &[left, right_edge],
+            0,
+            ValueType::Control,
+        );
+        f.control = region;
+        let one = f.graph.add_constant(1, word);
+        let other = f.graph.add_constant(right, word);
+        let index_value = f.graph.add_node(
+            Opcode::Phi,
+            NodeId::NONE,
+            &[region, one, other],
+            0,
+            ValueType::Rust(word),
+        );
+        let pointer = f.pointer(word);
+        let address = f.graph.add_node(
+            Opcode::IndexAddr,
+            NodeId::NONE,
+            &[slot, index_value],
+            0,
+            ValueType::Rust(pointer),
+        );
+        let result = f.load(address, word);
+        f.ret(result);
+        let stats = assert_equivalent(&mut f, &[(false, 0), (true, 0)]);
+        assert_eq!(stats.slots_promoted, usize::from(promoted));
+        let expected = if right == 1 || promoted { 20 } else { 10 };
+        assert_eq!(
+            execute(&f.graph, false, 0).unwrap(),
+            SemanticOutcome::Return(Value::Scalar(expected))
+        );
+    }
+}
