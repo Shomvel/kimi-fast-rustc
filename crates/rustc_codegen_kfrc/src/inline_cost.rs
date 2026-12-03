@@ -16,7 +16,7 @@ pub(crate) const DEFAULT_PREPARATION_WORK: usize = 1_000_000;
 /// keeps the account linear in crate size instead.
 pub(crate) const DEFAULT_PREPARATION_WORK_PER_NODE: usize = 128;
 /// Positive residual growth accepted at ordinary production call sites.
-const DEFAULT_ORDINARY_GROWTH: u64 = 160;
+const DEFAULT_ORDINARY_GROWTH: u64 = 224;
 /// Preserve the explicit uniform-residual calibration contract.
 const UNIFORM_RESIDUAL_GROWTH: u64 = 32;
 const HOT_RESIDUAL_GROWTH: u64 = 256;
@@ -357,5 +357,14 @@ mod preparation_account_tests {
             fixed.preparation_account(1_000_000),
             DEFAULT_PREPARATION_WORK
         );
+    }
+
+    #[test]
+    fn ordinary_residual_growth_accepts_medium_prepared_callees() {
+        let InlineCostPolicy::CallSiteResidual { max_growth, .. } = residual_policy(true).unwrap()
+        else {
+            panic!("production policy must retain call-site residual pricing");
+        };
+        assert_eq!(max_growth, 224);
     }
 }
