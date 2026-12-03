@@ -9,6 +9,7 @@ fn fixture(
     poison: bool,
     reconverge: bool,
     with_loop: bool,
+    extra_known_pairs: usize,
 ) -> (FunctionGraph, NodeId) {
     let mut types = RecordedTypes::new();
     let word = types.intern(
@@ -48,38 +49,31 @@ fn fixture(
     let one = graph.add_constant(1, word);
     let mut control = control;
     let mut entries = Vec::new();
-    for constant in [zero, one] {
-        let condition = graph.add_node(
-            Opcode::Compare,
-            NodeId::NONE,
-            &[argument, constant],
-            ComparePredicate::Equal as u32,
-            ValueType::Rust(boolean),
-        );
-        let branch = graph.add_node(
-            Opcode::If,
-            control,
-            &[condition],
-            0,
-            ValueType::Tuple(vec![ValueType::Control; 2]),
-        );
-        entries.push(projection(&mut graph, branch, 0, ValueType::Control));
-        control = projection(&mut graph, branch, 1, ValueType::Control);
+    for _ in 0..=extra_known_pairs {
+        for constant in [zero, one] {
+            let condition = graph.add_node(
+                Opcode::Compare,
+                NodeId::NONE,
+                &[argument, constant],
+                ComparePredicate::Equal as u32,
+                ValueType::Rust(boolean),
+            );
+            let branch = graph.add_node(
+                Opcode::If,
+                control,
+                &[condition],
+                0,
+                ValueType::Tuple(vec![ValueType::Control; 2]),
+            );
+            entries.push(projection(&mut graph, branch, 0, ValueType::Control));
+            control = projection(&mut graph, branch, 1, ValueType::Control);
+        }
     }
     entries.push(control);
     let mut edges = Vec::new();
     let mut effects = Vec::new();
     let mut payloads = Vec::new();
-    for (control, name) in entries
-        .into_iter()
-        .zip(["known-true", "known-false", "dynamic"])
-    {
-        let (control, after, value) = call(&mut graph, control, effect, argument, word, name);
-        edges.push(graph.add_node(Opcode::Jump, control, &[], 0, ValueType::Control));
-        effects.push(after);
-        payloads.push(value);
-    }
-    let root = graph.add_node(Opcode::Region, NodeId::NONE, &edges, 0, ValueType::Control);
+    let mut tags = Vec::new();
     let yes = graph.add_constant(1, boolean);
     let no = graph.add_constant(0, boolean);
     let masked = graph.add_node(
@@ -106,24 +100,38 @@ fn fixture(
             ValueType::Rust(boolean),
         )
     };
+    for (index, control) in entries.into_iter().enumerate() {
+        let name = if index + 1 == 2 * (extra_known_pairs + 1) + 1 {
+            "dynamic".to_owned()
+        } else {
+            format!("known-{index}")
+        };
+        let (control, after, value) = call(&mut graph, control, effect, argument, word, &name);
+        edges.push(graph.add_node(Opcode::Jump, control, &[], 0, ValueType::Control));
+        effects.push(after);
+        payloads.push(value);
+        tags.push(if index % 2 == 0 { yes } else { no });
+    }
+    *tags.last_mut().unwrap() = unknown;
+    let root = graph.add_node(Opcode::Region, NodeId::NONE, &edges, 0, ValueType::Control);
+    let mut tag_inputs = vec![root];
+    tag_inputs.extend(tags);
     let tag = graph.add_node(
         Opcode::Phi,
         NodeId::NONE,
-        &[root, yes, no, unknown],
+        &tag_inputs,
         0,
         ValueType::Rust(boolean),
     );
-    let effect = graph.add_node(
-        Opcode::Phi,
-        root,
-        &[root, effects[0], effects[1], effects[2]],
-        0,
-        ValueType::Effect,
-    );
+    let mut effect_inputs = vec![root];
+    effect_inputs.extend(effects);
+    let effect = graph.add_node(Opcode::Phi, root, &effect_inputs, 0, ValueType::Effect);
+    let mut payload_inputs = vec![root];
+    payload_inputs.extend(payloads);
     let payload = graph.add_node(
         Opcode::Phi,
         NodeId::NONE,
-        &[root, payloads[0], payloads[1], payloads[2]],
+        &payload_inputs,
         0,
         ValueType::Rust(word),
     );
@@ -257,7 +265,7 @@ fn known_predecessors_bypass_a_residual_branch_with_its_own_effects() {
             (false, true, true),
             (true, true, true),
         ] {
-            let (mut graph, branch) = fixture(level, poison, reconverge, with_loop);
+            let (mut graph, branch) = fixture(level, poison, reconverge, with_loop, 0);
             crate::verify_graph(&mut graph).unwrap();
             let observe = |graph: &FunctionGraph, input| {
                 if level == GraphLevel::Specialized {
@@ -292,8 +300,34 @@ fn known_predecessors_bypass_a_residual_branch_with_its_own_effects() {
 }
 
 #[test]
+fn wide_merge_threads_constant_predecessors_without_losing_the_residual_edge() {
+    let (mut graph, branch) = fixture(GraphLevel::Layout, false, true, false, 31);
+    crate::verify_graph(&mut graph).unwrap();
+    let original = graph.clone();
+    let observe = |graph: &FunctionGraph, input| {
+        let mut trace = Vec::new();
+        let outcome = Interpreter::new(graph).run(&[input], &mut |name: &str, args: &[u64]| {
+            trace.push(format!("{name}:{args:?}"));
+            Ok(args[0])
+        });
+        (outcome, trace)
+    };
+    let inputs = [0, 1, 2, u64::MAX];
+    let expected = inputs.map(|input| observe(&original, input));
+    let stats = super::run(&mut graph).unwrap();
+    assert_eq!(stats.regions_threaded, 1, "{}", graph.dump());
+    assert_eq!(stats.predecessors_threaded, 64);
+    assert_eq!(stats.branches_removed, 0);
+    assert!(!graph.is_dead(branch));
+    crate::verify_graph(&mut graph).unwrap();
+    for (input, expected) in inputs.into_iter().zip(expected) {
+        assert_eq!(observe(&graph, input), expected, "input={input}");
+    }
+}
+
+#[test]
 fn wholly_dynamic_predecessors_do_not_change_the_graph() {
-    let (mut graph, branch) = fixture(GraphLevel::Specialized, false, true, false);
+    let (mut graph, branch) = fixture(GraphLevel::Specialized, false, true, false, 0);
     let tag = graph.input(branch, 0);
     let dynamic = graph.input(tag, 3);
     graph.set_input(tag, 1, dynamic);

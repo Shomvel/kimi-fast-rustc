@@ -69,7 +69,7 @@ fn run_with_edge_facts(
             continue;
         }
         stats.node_visits += 1;
-        if !(2..=64).contains(&graph.inputs(region).len()) {
+        if !(2..=256).contains(&graph.inputs(region).len()) {
             continue;
         }
         if analysis.is_none() {
@@ -472,7 +472,7 @@ impl Plan {
     ) -> Option<Self> {
         let Analysis { uses, dominance } = analysis;
         let count = graph.inputs(region).len();
-        if !(2..=64).contains(&count) {
+        if !(2..=256).contains(&count) {
             return None;
         }
         let (phis, branch) = region_exit(graph, region, uses)?;
