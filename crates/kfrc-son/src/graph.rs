@@ -412,7 +412,7 @@ impl ComparePredicate {
     }
 }
 
-/// Inputs live in the extra pool: `in0` is the start, `in1` the count.
+/// Inputs live in the extra pool: `inputs[0]` is the start, `inputs[1]` the count.
 const FLAG_POOLED_INPUTS: u16 = 1;
 const FLAG_DEAD: u16 = 2;
 
@@ -422,8 +422,7 @@ pub struct NodeRecord {
     op: Opcode,
     flags: u16,
     payload: u32,
-    in0: NodeId,
-    in1: NodeId,
+    inputs: [NodeId; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<NodeRecord>() == 16);
@@ -796,19 +795,20 @@ impl FunctionGraph {
         }
         self.note_edge(control);
         let id = NodeId(self.records.len() as u32);
-        let (flags, in0, in1) = if inputs.len() <= 2 {
+        let (flags, inline_inputs) = if inputs.len() <= 2 {
             (
                 0,
-                inputs.first().copied().unwrap_or(NodeId::NONE),
-                inputs.get(1).copied().unwrap_or(NodeId::NONE),
+                [
+                    inputs.first().copied().unwrap_or(NodeId::NONE),
+                    inputs.get(1).copied().unwrap_or(NodeId::NONE),
+                ],
             )
         } else {
             let start = self.extra.len() as u32;
             self.extra.extend_from_slice(inputs);
             (
                 FLAG_POOLED_INPUTS,
-                NodeId(start),
-                NodeId(inputs.len() as u32),
+                [NodeId(start), NodeId(inputs.len() as u32)],
             )
         };
         // Up to two inputs inline; a node that later grows (Region, Phi)
@@ -818,8 +818,7 @@ impl FunctionGraph {
             op,
             flags,
             payload,
-            in0,
-            in1,
+            inputs: inline_inputs,
         });
         self.control.push(control);
         self.types.push(ty);
@@ -850,8 +849,7 @@ impl FunctionGraph {
             op,
             flags: FLAG_POOLED_INPUTS,
             payload,
-            in0: NodeId(start),
-            in1: NodeId(count as u32),
+            inputs: [NodeId(start), NodeId(count as u32)],
         });
         self.control.push(control);
         self.types.push(ty);
@@ -950,19 +948,14 @@ impl FunctionGraph {
     pub fn inputs(&self, node: NodeId) -> &[NodeId] {
         let record = &self.records[node.index()];
         if record.flags & FLAG_POOLED_INPUTS != 0 {
-            let start = record.in0.index();
-            &self.extra[start..start + record.in1.index()]
-        } else if record.in0.is_none() {
+            let start = record.inputs[0].index();
+            &self.extra[start..start + record.inputs[1].index()]
+        } else if record.inputs[0].is_none() {
             &[]
-        } else if record.in1.is_none() {
-            std::slice::from_ref(&self.records[node.index()].in0)
+        } else if record.inputs[1].is_none() {
+            &record.inputs[..1]
         } else {
-            let base = std::ptr::from_ref(&self.records[node.index()]);
-            // SAFETY: `NodeRecord` is `repr(C)`; `in0` and `in1` are adjacent
-            // `repr(transparent)` `u32` wrappers at offsets 8 and 12, and the
-            // pointer is derived from the whole record, so the two-element
-            // slice stays inside it and is borrowed for `&self`.
-            unsafe { std::slice::from_raw_parts(std::ptr::addr_of!((*base).in0), 2) }
+            &record.inputs
         }
     }
 
@@ -980,21 +973,18 @@ impl FunctionGraph {
         let record = self.records[node.index()];
         if record.flags & FLAG_POOLED_INPUTS == 0 {
             // Setting the first inline input can expose a second one.
-            self.note_edge(record.in0);
-            self.note_edge(record.in1);
+            self.note_edge(record.inputs[0]);
+            self.note_edge(record.inputs[1]);
         }
         if record.flags & FLAG_POOLED_INPUTS != 0 {
             assert!(
-                index < record.in1.index(),
+                index < record.inputs[1].index(),
                 "pooled input index out of range"
             );
-            self.extra[record.in0.index() + index] = value;
+            self.extra[record.inputs[0].index() + index] = value;
         } else {
-            match index {
-                0 => self.records[node.index()].in0 = value,
-                1 => self.records[node.index()].in1 = value,
-                _ => panic!("inline nodes have at most two inputs"),
-            }
+            assert!(index < 2, "inline nodes have at most two inputs");
+            self.records[node.index()].inputs[index] = value;
         }
     }
 
@@ -1013,8 +1003,7 @@ impl FunctionGraph {
         self.extra.extend_from_slice(inputs);
         let record = &mut self.records[node.index()];
         record.flags |= FLAG_POOLED_INPUTS;
-        record.in0 = NodeId(start as u32);
-        record.in1 = NodeId(inputs.len() as u32);
+        record.inputs = [NodeId(start as u32), NodeId(inputs.len() as u32)];
     }
 
     pub fn set_control(&mut self, node: NodeId, control: NodeId) {
@@ -1197,25 +1186,24 @@ impl FunctionGraph {
                 continue;
             }
             if record.flags & FLAG_POOLED_INPUTS != 0 {
-                let start = record.in0.index();
-                for slot in start..start + record.in1.index() {
+                let start = record.inputs[0].index();
+                for slot in start..start + record.inputs[1].index() {
                     let resolved = self.resolve(self.extra[slot]);
                     if self.extra[slot] != resolved {
                         self.extra[slot] = resolved;
                         changed = true;
                     }
                 }
-            } else if !record.in0.is_none() {
-                // Same visible inputs as `inputs`: in1 only after a present in0.
-                let in0 = self.resolve(record.in0);
-                let in1 = if record.in1.is_none() {
-                    record.in1
+            } else if !record.inputs[0].is_none() {
+                // Same visible inputs as `inputs`: slot 1 only after a present slot 0.
+                let in0 = self.resolve(record.inputs[0]);
+                let in1 = if record.inputs[1].is_none() {
+                    record.inputs[1]
                 } else {
-                    self.resolve(record.in1)
+                    self.resolve(record.inputs[1])
                 };
-                if in0 != record.in0 || in1 != record.in1 {
-                    self.records[index].in0 = in0;
-                    self.records[index].in1 = in1;
+                if in0 != record.inputs[0] || in1 != record.inputs[1] {
+                    self.records[index].inputs = [in0, in1];
                     changed = true;
                 }
             }
@@ -1323,12 +1311,13 @@ impl FunctionGraph {
             if record.flags & FLAG_POOLED_INPUTS != 0 {
                 let start = extra.len();
                 extra.extend(self.inputs(node).iter().map(|input| remap(*input)));
-                record.in0 = NodeId(start as u32);
-                record.in1 = NodeId((extra.len() - start) as u32);
+                record.inputs = [NodeId(start as u32), NodeId((extra.len() - start) as u32)];
             } else {
                 let inputs = self.inputs(node);
-                record.in0 = inputs.first().map_or(NodeId::NONE, |input| remap(*input));
-                record.in1 = inputs.get(1).map_or(NodeId::NONE, |input| remap(*input));
+                record.inputs = [
+                    inputs.first().map_or(NodeId::NONE, |input| remap(*input)),
+                    inputs.get(1).map_or(NodeId::NONE, |input| remap(*input)),
+                ];
             }
             records.push(record);
             control.push(remap(self.control[index]));

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  workspace-tests:
+    name: Workspace tests & backend unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust 1.94.1 toolchain
+        uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustc-dev,llvm-tools,rust-src
+      - name: Cache Cargo registry & targets
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/rustc_codegen_kfrc -> crates/rustc_codegen_kfrc/target
+      - name: Test workspace crates
+        run: cargo test --workspace -- --test-threads=1
+      - name: Build & test rustc_codegen_kfrc
+        working-directory: crates/rustc_codegen_kfrc
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo check --lib
+          cargo test --lib

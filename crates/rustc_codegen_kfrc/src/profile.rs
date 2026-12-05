@@ -5,7 +5,9 @@
 //! successes. These records do not measure LLVM or the excluded MIR converter.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::io::Read;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -87,6 +89,7 @@ struct Measurement {
 }
 
 struct Window {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     counter: File,
 }
 

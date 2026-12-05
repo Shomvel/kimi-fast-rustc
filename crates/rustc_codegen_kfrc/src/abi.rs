@@ -27,8 +27,6 @@ pub struct DefinitionArgs<'tcx> {
     /// One entry per `FunctionAbi::args`, including ignored zero-sized values.
     pub parts: Vec<ArgumentPart<'tcx>>,
     pub spread_local: Option<mir::Local>,
-    /// Zero-based index into `parts`, before lowering each `PassMode`.
-    pub caller_location_index: Option<usize>,
 }
 
 pub fn instance_abi<'tcx>(
@@ -88,17 +86,13 @@ pub fn definition_args<'tcx>(
             });
         }
     }
-    let caller_location_index = if instance.def.requires_caller_location(tcx) {
-        let index = parts.len();
+    if instance.def.requires_caller_location(tcx) {
         parts.push(ArgumentPart {
             local: None,
             field: None,
             ty: tcx.caller_location_ty(),
         });
-        Some(index)
-    } else {
-        None
-    };
+    }
     let abi = instance_abi(tcx, instance)?;
     if parts.len() != abi.args.len() {
         return Err(format!(
@@ -110,7 +104,6 @@ pub fn definition_args<'tcx>(
     Ok(DefinitionArgs {
         parts,
         spread_local: body.spread_arg,
-        caller_location_index,
     })
 }
 

@@ -107,10 +107,10 @@ impl CodegenBackend for KfrcCodegenBackend {
         rustc_codegen_ssa::TargetConfig {
             target_features: features.clone(),
             unstable_target_features: features,
-            has_reliable_f16: true,
-            has_reliable_f16_math: true,
-            has_reliable_f128: true,
-            has_reliable_f128_math: true,
+            has_reliable_f16: false,
+            has_reliable_f16_math: false,
+            has_reliable_f128: false,
+            has_reliable_f128_math: false,
         }
     }
 

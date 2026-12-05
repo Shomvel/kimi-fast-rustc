@@ -21,9 +21,7 @@ pub use tail_recursion::{TailRecursionStats, eliminate_tail_recursion};
 
 use crate::analysis::cost::{CostModel, GenericCostModel};
 use cost::Costs;
-pub use cost::{
-    InlineCostPolicy, InlineDecision, InlineTemperature, PreparationDecision, PreparationStats,
-};
+pub use cost::{InlineCostPolicy, InlineDecision, InlineTemperature, PreparationStats};
 
 pub use conditional_returns::{ConditionalReturnStats, ConditionalReturns};
 pub use identity::{IdentityFoldStats, fold_identity_calls};

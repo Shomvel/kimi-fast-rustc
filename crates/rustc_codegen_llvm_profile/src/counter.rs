@@ -1,7 +1,9 @@
 //! Linux instructions:u over existing threads and their subsequently born tasks.
 //! No scaled counts: unsupported PMUs, races and multiplexing are errors.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::fs::File;
 use std::io;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::time::Instant;
 
 #[derive(Debug)]
@@ -19,14 +21,18 @@ pub struct Measurement {
     pub roots: Vec<RootMeasurement>,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct Counter {
     tid: u32,
     file: File,
 }
 
 pub struct Window {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     counters: Vec<Counter>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     owner_tid: u32,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     start: Instant,
 }
 

@@ -79,8 +79,10 @@ pub(crate) struct ConditionReceipt {
 pub(crate) struct CallArgumentReceipt {
     pub call: NodeId,
     pub slot: usize,
+    #[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
     pub original: NodeId,
     pub constant: NodeId,
+    #[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
     pub proof: NodeId,
 }
 
@@ -335,6 +337,7 @@ impl<'a> PredicateFacts<'a> {
 /// Debug verifier entry for a complete rewrite batch against unchanged IR.
 /// A new facts instance recomputes dominance/dynamic scope rather than trusting
 /// the optimizer's cached answer. Wrong evidence is a compiler error.
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn check_conditions(
     graph: &FunctionGraph,
     receipts: &[ConditionReceipt],
@@ -368,6 +371,7 @@ pub(crate) fn check_conditions(
 }
 
 /// Rebuild all scoped facts independently, before changing any Call operand.
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn check_call_arguments(
     graph: &FunctionGraph,
     receipts: &[CallArgumentReceipt],

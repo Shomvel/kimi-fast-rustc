@@ -171,6 +171,11 @@ fn reference_permission<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> ArgPermission 
     let Ok(layout) = tcx.layout_of(typing_env.as_query_input(pointee)) else {
         return ArgPermission::None;
     };
+    if layout.is_sized() && layout.size.bytes() == 0 {
+        // Zero-sized pointees carry no addressable bytes and rustc omits
+        // `NoAlias` on them, so reporting Frozen/Unique would trip `guard()`.
+        return ArgPermission::None;
+    }
     let dereferenceable = layout.is_sized().then(|| layout.size.bytes());
     match mutability {
         ty::Mutability::Not if pointee.is_freeze(tcx, typing_env) => {

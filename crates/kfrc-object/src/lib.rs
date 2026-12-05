@@ -131,13 +131,16 @@ pub fn write_object_with_data(
         }
     }
     for datum in data {
-        let zero_tls = datum.thread_local
-            && datum.relocations.is_empty()
-            && datum.bytes.iter().all(|byte| *byte == 0);
+        let all_zero =
+            datum.relocations.is_empty() && datum.bytes.iter().all(|byte| *byte == 0);
+        let zero_tls = datum.thread_local && all_zero;
+        let zero_bss = !datum.thread_local && datum.writable && all_zero;
         let (prefix, kind) = if zero_tls {
             (".tbss", StandardSection::UninitializedTls)
         } else if datum.thread_local {
             (".tdata", StandardSection::Tls)
+        } else if zero_bss {
+            (".bss", StandardSection::UninitializedData)
         } else if datum.writable {
             (".data", StandardSection::Data)
         } else if datum.relocations.is_empty() {
@@ -150,7 +153,7 @@ pub fn write_object_with_data(
             format!("{prefix}.{}", datum.symbol).into_bytes(),
             kind.kind(),
         );
-        let offset = if zero_tls {
+        let offset = if zero_tls || zero_bss {
             object.append_section_bss(section, datum.bytes.len() as u64, datum.align.max(1))
         } else {
             object.append_section_data(section, &datum.bytes, datum.align.max(1))
@@ -286,5 +289,53 @@ fn require_storage_kind(
             kinds.insert(symbol.to_owned(), thread_local);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod bss_tests {
+    use super::*;
+    use object::{Object as _, ObjectSection as _, SectionKind};
+
+    #[test]
+    fn zero_writable_static_uses_bss_section() {
+        let data = vec![
+            DataObject {
+                symbol: "zero_mut".into(),
+                bytes: vec![0; 4096],
+                align: 16,
+                writable: true,
+                ..Default::default()
+            },
+            DataObject {
+                symbol: "nonzero_mut".into(),
+                bytes: vec![1, 0, 0, 0],
+                align: 4,
+                writable: true,
+                ..Default::default()
+            },
+            DataObject {
+                symbol: "zero_ro".into(),
+                bytes: vec![0; 64],
+                align: 8,
+                writable: false,
+                ..Default::default()
+            },
+        ];
+        let elf_bytes = write_object_with_data(&[], &data).unwrap();
+        // A 4096-byte zero writable static in `.bss` must not inflate the ELF file.
+        assert!(elf_bytes.len() < 4096, "ELF was {} bytes", elf_bytes.len());
+        let parsed = object::File::parse(&*elf_bytes).unwrap();
+        let bss = parsed.section_by_name(".bss.zero_mut").expect(".bss section");
+        assert_eq!(bss.kind(), SectionKind::UninitializedData);
+        assert_eq!(bss.size(), 4096);
+        let data_sec = parsed
+            .section_by_name(".data.nonzero_mut")
+            .expect(".data section");
+        assert_eq!(data_sec.kind(), SectionKind::Data);
+        let ro_sec = parsed
+            .section_by_name(".rodata.zero_ro")
+            .expect(".rodata section");
+        assert_eq!(ro_sec.kind(), SectionKind::ReadOnlyData);
     }
 }

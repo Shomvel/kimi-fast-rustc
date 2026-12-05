@@ -15,7 +15,6 @@ mod helpers;
 mod integer;
 mod saturating;
 mod select;
-mod simd;
 mod swap;
 
 /// Shared by monomorphic Body and definition R producers after rustc has
@@ -57,7 +56,7 @@ impl<'tcx> Converter<'tcx> {
         &mut self,
         instance: Instance<'tcx>,
         args: Vec<Operand>,
-        mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
+        _mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
         destination: Place,
         target: Option<BlockId>,
         unwind: UnwindAction,
@@ -80,10 +79,7 @@ impl<'tcx> Converter<'tcx> {
             return self.intrinsic_atomic(instance, name, args, destination, target, unwind);
         }
         if name.starts_with("simd_") {
-            self.intrinsic_simd(instance, name, &args, mir_args, destination)?;
-            return target
-                .map(Terminator::Goto)
-                .ok_or_else(|| format!("returning intrinsic `{name}` has no successor"));
+            return Err(format!("unsupported SIMD intrinsic `{name}`"));
         }
         let continuation = |target: Option<BlockId>| {
             target
@@ -344,7 +340,7 @@ impl<'tcx> Converter<'tcx> {
                 let left = self.intrinsic_deref(left, byte);
                 let right = self.intrinsic_deref(right, byte);
                 let int = self.ty(self.tcx.types.i32);
-                let mut widen = |this: &mut Self, place: Place| {
+                let widen = |this: &mut Self, place: Place| {
                     let local = this.builder.add_local(LocalDecl {
                         ty: int,
                         mutability: Mutability::Mut,
