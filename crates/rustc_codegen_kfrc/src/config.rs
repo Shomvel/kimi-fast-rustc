@@ -28,6 +28,7 @@ pub(crate) struct Config {
     pub byte_ladders_stats: bool,
     pub permission_stats: bool,
     pub profile_total: bool,
+    pub phase_timings: bool,
     pub interpret: Option<InterpretRequest>,
 }
 
@@ -68,6 +69,7 @@ impl Config {
             byte_ladders_stats: is_set("KFRC_LAYOUT_BYTE_LADDERS_STATS"),
             permission_stats: is_set("KFRC_PERMISSION_STATS"),
             profile_total: is_set("KFRC_PROFILE_TOTAL"),
+            phase_timings: is_set("KFRC_PHASE_TIMINGS"),
             interpret,
         }
     }

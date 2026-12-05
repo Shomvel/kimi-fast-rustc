@@ -51,7 +51,9 @@ impl CrateGraphs {
         if cfg.verbose_stats() {
             eprintln!("kfrc argument promotion: {stats:?}");
         }
-        self.collect_references();
+        if stats.functions_changed != 0 || stats.calls_changed != 0 {
+            self.collect_references();
+        }
         Ok(())
     }
 }

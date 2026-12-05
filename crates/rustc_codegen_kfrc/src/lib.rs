@@ -119,10 +119,12 @@ impl CodegenBackend for KfrcCodegenBackend {
         if let Some(directory) = std::env::var_os("KFRC_GAP_SURVEY") {
             survey::run(tcx, std::path::Path::new(&directory));
         }
+        let cfg = config::get();
+        let t_start = cfg.phase_timings.then(std::time::Instant::now);
         let threads = parallel::thread_limit().unwrap_or_else(|error| tcx.dcx().fatal(error));
         let pool = parallel::WorkPool::new(threads);
-        let measurement =
-            profile::start_total(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
+        let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+        let measurement = profile::start_total(crate_name.as_str());
         let outputs = tcx.output_filenames(());
         let invocation_temp = tcx.sess.invocation_temp.as_deref();
         let entry_plan =
@@ -131,85 +133,64 @@ impl CodegenBackend for KfrcCodegenBackend {
         // before any optimization. Emission below may omit internal functions
         // only after optimized machine/data references prove them unreachable.
         let partition = tcx.collect_and_partition_mono_items(());
+        let t_collect = cfg.phase_timings.then(std::time::Instant::now);
+        let entry_symbol = tcx
+            .entry_fn(())
+            .map(|(entry, _)| tcx.symbol_name(Instance::mono(tcx, entry)).name.to_string());
         let mut graphs = CrateGraphs::default();
         let mut graph_instances = Vec::new();
         let mut graph_symbols = BTreeSet::new();
         let mut definitions = definitions::Definitions::default();
         let mut permission_totals = permissions::PermissionTotals::default();
         let mut adapters = BTreeMap::new();
+        let mut jobs = Vec::with_capacity(partition.codegen_units.len());
         let mut prepare_stream = pool.start_stream(codegen::prepare_graph);
-        for cgu in partition.codegen_units {
-            for (item, _) in cgu.items_in_deterministic_order(tcx) {
-                let MonoItem::Fn(instance) = item else {
-                    continue;
-                };
-                let symbol = tcx.symbol_name(instance).name.to_string();
-                if graph_symbols.contains(&symbol) || adapters.contains_key(&symbol) {
-                    continue;
-                }
-                if let Some(adapter) = entry_plan.as_ref().and_then(|plan| {
-                    rustc_middle::ty::print::with_no_trimmed_paths!(plan.compile(tcx, instance))
-                }) {
-                    adapters.insert(symbol, adapter);
-                    continue;
-                }
-                match tcx.codegen_fn_attrs(instance.def_id()).inline {
-                    rustc_hir::attrs::InlineAttr::Never => {
-                        graphs.no_inline.insert(symbol.clone());
-                    }
-                    rustc_hir::attrs::InlineAttr::Always => {
-                        graphs.always_inline.insert(symbol.clone());
-                    }
-                    _ => {}
-                }
-                let graph = rustc_middle::ty::print::with_no_trimmed_paths!(
-                    prepare_instance_input(tcx, instance, &mut definitions, &mut permission_totals)
-                );
-                graph_symbols.insert(symbol);
-                graph_instances.push(instance);
-                prepare_stream.push(graph);
-            }
-        }
-        for (instance, result) in graph_instances.into_iter().zip(prepare_stream.finish()) {
-            let graph = result.unwrap_or_else(|error| {
-                rustc_middle::ty::print::with_no_trimmed_paths!(tcx.dcx().fatal(format!(
-                    "kfrc: cannot compile `{instance}` ({}): {}",
-                    error.symbol, error.message
-                )))
-            });
-            graphs.bodies.insert(graph.symbol.clone(), graph);
-        }
-        definitions.report();
-        permission_totals.report(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
-        for cgu in partition.codegen_units {
-            // rustc may internalize a function during CGU partitioning even
-            // when the source declaration has no explicit linkage attribute.
-            for (item, data) in cgu.items_in_deterministic_order(tcx) {
-                if data.linkage == rustc_hir::attrs::Linkage::Internal {
-                    let instance = match item {
-                        MonoItem::Fn(instance) => instance,
-                        MonoItem::Static(def_id) => Instance::mono(tcx, def_id),
-                        MonoItem::GlobalAsm(_) => continue,
-                    };
-                    graphs
-                        .internal
-                        .insert(tcx.symbol_name(instance).name.to_string());
-                }
-            }
-        }
-        graphs.collect_references();
-        let mut jobs = Vec::new();
         for cgu in partition.codegen_units {
             let mut data_objects: Vec<kfrc_body::DataObject> = Vec::new();
             let mut pending_functions = BTreeMap::new();
             let mut needed = BTreeSet::new();
-            if let Some((entry, _)) = tcx.entry_fn(()) {
-                needed.insert(tcx.symbol_name(Instance::mono(tcx, entry)).name.to_string());
+            if let Some(entry) = &entry_symbol {
+                needed.insert(entry.clone());
             }
             for (item, data) in cgu.items_in_deterministic_order(tcx) {
                 match item {
                     MonoItem::Fn(instance) => {
                         let symbol = tcx.symbol_name(instance).name.to_string();
+                        // rustc may internalize a function during CGU partitioning even
+                        // when the source declaration has no explicit linkage attribute.
+                        if data.linkage == rustc_hir::attrs::Linkage::Internal {
+                            graphs.internal.insert(symbol.clone());
+                        }
+                        if !graph_symbols.contains(&symbol) && !adapters.contains_key(&symbol) {
+                            if let Some(adapter) = entry_plan.as_ref().and_then(|plan| {
+                                rustc_middle::ty::print::with_no_trimmed_paths!(
+                                    plan.compile(tcx, instance)
+                                )
+                            }) {
+                                adapters.insert(symbol.clone(), adapter);
+                            } else {
+                                match tcx.codegen_fn_attrs(instance.def_id()).inline {
+                                    rustc_hir::attrs::InlineAttr::Never => {
+                                        graphs.no_inline.insert(symbol.clone());
+                                    }
+                                    rustc_hir::attrs::InlineAttr::Always => {
+                                        graphs.always_inline.insert(symbol.clone());
+                                    }
+                                    _ => {}
+                                }
+                                let graph = rustc_middle::ty::print::with_no_trimmed_paths!(
+                                    prepare_instance_input(
+                                        tcx,
+                                        instance,
+                                        &mut definitions,
+                                        &mut permission_totals
+                                    )
+                                );
+                                graph_symbols.insert(symbol.clone());
+                                graph_instances.push(instance);
+                                prepare_stream.push(graph);
+                            }
+                        }
                         let binding = match data.linkage {
                             rustc_hir::attrs::Linkage::Internal => SymbolBinding::Local,
                             _ => SymbolBinding::Global {
@@ -220,13 +201,17 @@ impl CodegenBackend for KfrcCodegenBackend {
                         // downstream crates. Runtime adapters are shell roots.
                         if data.linkage != rustc_hir::attrs::Linkage::Internal
                             || adapters.contains_key(&symbol)
-                            || !config::get().optimize
+                            || !cfg.optimize
                         {
                             needed.insert(symbol.clone());
                         }
                         pending_functions.insert(symbol, binding);
                     }
                     MonoItem::Static(def_id) => {
+                        let symbol = tcx.symbol_name(Instance::mono(tcx, def_id)).name;
+                        if data.linkage == rustc_hir::attrs::Linkage::Internal {
+                            graphs.internal.insert(symbol.to_string());
+                        }
                         let binding = match (data.linkage, data.visibility) {
                             (rustc_hir::attrs::Linkage::Internal, _) => {
                                 kfrc_body::DataBinding::Local
@@ -242,7 +227,6 @@ impl CodegenBackend for KfrcCodegenBackend {
                                 tcx.def_path_str(def_id)
                             )),
                         };
-                        let symbol = tcx.symbol_name(Instance::mono(tcx, def_id)).name;
                         let mut builder = kfrc_body::BodyBuilder::new(
                             symbol,
                             kfrc_body::FunctionAbi {
@@ -268,6 +252,19 @@ impl CodegenBackend for KfrcCodegenBackend {
                 data_objects,
             });
         }
+        let t_extract = cfg.phase_timings.then(std::time::Instant::now);
+        for (instance, result) in graph_instances.into_iter().zip(prepare_stream.finish()) {
+            let graph = result.unwrap_or_else(|error| {
+                rustc_middle::ty::print::with_no_trimmed_paths!(tcx.dcx().fatal(format!(
+                    "kfrc: cannot compile `{instance}` ({}): {}",
+                    error.symbol, error.message
+                )))
+            });
+            graphs.bodies.insert(graph.symbol.clone(), graph);
+        }
+        definitions.report();
+        permission_totals.report(crate_name.as_str());
+        let t_prep = cfg.phase_timings.then(std::time::Instant::now);
         atomic::register(tcx, &graphs, &mut jobs, &mut adapters).unwrap_or_else(|error| {
             tcx.dcx()
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
@@ -278,6 +275,7 @@ impl CodegenBackend for KfrcCodegenBackend {
                 tcx.dcx()
                     .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
             });
+        let t_lift = cfg.phase_timings.then(std::time::Instant::now);
         profile::measure("argument_promotion_s", "crate", || {
             graphs.promote_arguments(&jobs, &adapters)
         })
@@ -285,6 +283,7 @@ impl CodegenBackend for KfrcCodegenBackend {
             tcx.dcx()
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });
+        let t_argprom = cfg.phase_timings.then(std::time::Instant::now);
         profile::measure("prepare_wrappers_s", "crate", || {
             graphs.prepare_callees(&jobs, &adapters, &pool)
         })
@@ -292,6 +291,7 @@ impl CodegenBackend for KfrcCodegenBackend {
             tcx.dcx()
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });
+        let t_cgscc = cfg.phase_timings.then(std::time::Instant::now);
         profile::measure("conditional_return_summaries_s", "crate", || {
             graphs.infer_conditional_returns()
         });
@@ -305,12 +305,14 @@ impl CodegenBackend for KfrcCodegenBackend {
             tcx.dcx()
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });
+        let t_attrs = cfg.phase_timings.then(std::time::Instant::now);
         let compiled = emission::compile(
             jobs,
             &pool,
             std::sync::Arc::new(graphs),
             std::sync::Arc::new(adapters),
         );
+        let t_emit = cfg.phase_timings.then(std::time::Instant::now);
         let is_executable = tcx.crate_types().contains(&CrateType::Executable);
         let mut object_tasks = Vec::with_capacity(partition.codegen_units.len());
         for (cgu, result) in partition.codegen_units.iter().zip(compiled) {
@@ -376,6 +378,37 @@ impl CodegenBackend for KfrcCodegenBackend {
             .map(|res| res.unwrap_or_else(|error| tcx.dcx().fatal(error)))
             .collect();
         drop(pool);
+        if let (
+            Some(t0),
+            Some(tc),
+            Some(te),
+            Some(tp),
+            Some(tl),
+            Some(ta),
+            Some(tcg),
+            Some(tat),
+            Some(tem),
+        ) = (
+            t_start, t_collect, t_extract, t_prep, t_lift, t_argprom, t_cgscc, t_attrs, t_emit,
+        ) {
+            let t_end = std::time::Instant::now();
+            let ms = |a: std::time::Instant, b: std::time::Instant| {
+                b.duration_since(a).as_secs_f64() * 1000.0
+            };
+            eprintln!(
+                "kfrc-phases {crate_name} ({threads}T): collect={:.1}ms extract={:.1}ms prep_tail={:.1}ms lift={:.1}ms argprom={:.1}ms cgscc={:.1}ms attrs={:.1}ms emit={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
+                ms(t0, tc),
+                ms(tc, te),
+                ms(te, tp),
+                ms(tp, tl),
+                ms(tl, ta),
+                ms(ta, tcg),
+                ms(tcg, tat),
+                ms(tat, tem),
+                ms(tem, t_end),
+                ms(t0, t_end),
+            );
+        }
         let target_cpu = tcx
             .sess
             .opts

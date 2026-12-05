@@ -1,7 +1,8 @@
 //! Reachability and CGU ownership are decisions over the whole crate. Every
 //! function is compiled once; live machine/data relocations decide emission.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::codegen::{self, CompileError, CrateGraphs, CrateProvider};
@@ -11,6 +12,7 @@ use crate::program_data::{self, ProgramData};
 use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{DataBinding, DataObject, EncodedFunction};
 use kfrc_object::{ObjectFunction, SymbolBinding};
+use kfrc_son::GraphProvider;
 
 pub(crate) fn function_references(function: &EncodedFunction, needed: &mut BTreeSet<String>) {
     needed.extend(function.references().map(str::to_owned));
@@ -68,9 +70,12 @@ fn function_owners(jobs: &[CguJob]) -> BTreeMap<String, (usize, SymbolBinding)> 
 struct EmissionQueue {
     jobs: Vec<CguJob>,
     data: ProgramData,
+    data_added: bool,
     live_data: HashSet<String>,
     enqueued: HashSet<String>,
-    ready: VecDeque<String>,
+    /// Max-heap prioritized by graph node count (LPT scheduling) so the largest
+    /// functions launch first and smaller functions fill their parallel shadow.
+    ready: BinaryHeap<(usize, Reverse<String>)>,
     in_flight: usize,
     compiled: BTreeMap<String, EncodedFunction>,
     error: Option<(usize, CompileError)>,
@@ -78,7 +83,13 @@ struct EmissionQueue {
 }
 
 impl EmissionQueue {
-    fn discover(&mut self, owners: &BTreeMap<String, (usize, SymbolBinding)>, initial: Vec<String>) {
+    fn discover(
+        &mut self,
+        owners: &BTreeMap<String, (usize, SymbolBinding)>,
+        graphs: &CrateGraphs,
+        initial: Vec<String>,
+    ) {
+        let provider = CrateProvider { all: graphs };
         let mut pending = initial;
         while let Some(symbol) = pending.pop() {
             if let Some(object) = self.data.objects.get(&symbol) {
@@ -91,7 +102,48 @@ impl EmissionQueue {
                     );
                 }
             } else if owners.contains_key(&symbol) && self.enqueued.insert(symbol.clone()) {
-                self.ready.push_back(symbol);
+                let weight = graphs.bodies.get(&symbol).map_or(0, |g| g.len());
+                // Pre-enqueue heavy non-sole-call-site direct callees (and walk
+                // through sole-call-site wrappers that will be inlined) so
+                // large internal helpers launch in parallel at t = 0 instead of
+                // waiting for their caller to finish Cranelift compilation.
+                // `assemble` filters strictly to final machine relocations so
+                // any call eliminated during lowering never enters `.text`.
+                if let Some(body) = graphs.bodies.get(&symbol) {
+                    let mut scan_bodies = vec![(body, 0usize)];
+                    let mut scanned_sole = HashSet::default();
+                    while let Some((cur, depth)) = scan_bodies.pop() {
+                        for node in cur.ids() {
+                            if cur.op(node) != kfrc_son::Opcode::Call {
+                                continue;
+                            }
+                            let target = &cur.callees[cur.payload(node) as usize].symbol;
+                            if !owners.contains_key(target) || self.enqueued.contains(target) {
+                                continue;
+                            }
+                            // Only depth-0 calls qualify for sole-call-site
+                            // inlining (`driver.rs` checks `depth == 0`). At
+                            // depth >= 1, heavy callees will not be inlined via
+                            // sole-call-site and can launch in parallel now.
+                            if depth == 0 && provider.sole_call_site(target) {
+                                if scanned_sole.insert(target.as_str())
+                                    && let Some(sole_body) = graphs.bodies.get(target)
+                                {
+                                    scan_bodies.push((sole_body, depth + 1));
+                                }
+                                continue;
+                            }
+                            if graphs
+                                .bodies
+                                .get(target)
+                                .is_some_and(|callee| callee.len() > 256)
+                            {
+                                pending.push(target.clone());
+                            }
+                        }
+                    }
+                }
+                self.ready.push((weight, Reverse(symbol)));
             }
         }
     }
@@ -121,15 +173,16 @@ pub(crate) fn compile(
     let mut queue = EmissionQueue {
         jobs,
         data,
+        data_added: false,
         live_data: HashSet::default(),
         enqueued: HashSet::default(),
-        ready: VecDeque::new(),
+        ready: BinaryHeap::new(),
         in_flight: 0,
         compiled: BTreeMap::new(),
         error: None,
         aborted: false,
     };
-    queue.discover(&owners, initial_pending.into_iter().collect());
+    queue.discover(&owners, &graphs, initial_pending.into_iter().collect());
 
     let shared = Arc::new((Mutex::new(queue), Condvar::new()));
     let worker_shared = shared.clone();
@@ -149,7 +202,7 @@ pub(crate) fn compile(
                     if q.aborted || q.error.is_some() {
                         return;
                     }
-                    if let Some(symbol) = q.ready.pop_front() {
+                    if let Some((_, Reverse(symbol))) = q.ready.pop() {
                         q.in_flight += 1;
                         break symbol;
                     }
@@ -199,6 +252,7 @@ pub(crate) fn compile(
                 Ok((function, objects)) => {
                     let mut newly_discovered = Vec::new();
                     for object in objects {
+                        q.data_added = true;
                         if object.binding != DataBinding::Local {
                             q.jobs[owner].needed.insert(object.symbol.clone());
                             newly_discovered.push(object.symbol.clone());
@@ -215,7 +269,7 @@ pub(crate) fn compile(
                     newly_discovered.extend(function.references().map(str::to_owned));
                     q.compiled.insert(symbol, function);
                     let before = q.ready.len();
-                    q.discover(&worker_owners, newly_discovered);
+                    q.discover(&worker_owners, &worker_graphs, newly_discovered);
                     if q.ready.len() > before || q.in_flight == 0 {
                         cv.notify_all();
                     }
@@ -234,18 +288,21 @@ pub(crate) fn compile(
     let EmissionQueue {
         mut jobs,
         mut data,
+        data_added,
         mut compiled,
         ..
     } = queue;
     let owners = Arc::try_unwrap(owners).expect("owners no longer shared");
     // Layout-generated constants join the same pool. Rewrite the final code's
     // symbolic relocations before writing objects; machine bytes do not change.
-    let aliases = data.canonicalize();
-    for function in compiled.values_mut() {
-        program_data::rewrite_code(function, &aliases);
-    }
-    for job in &mut jobs {
-        program_data::rewrite_names(&mut job.needed, &aliases);
+    if data_added {
+        let aliases = data.canonicalize();
+        for function in compiled.values_mut() {
+            program_data::rewrite_code(function, &aliases);
+        }
+        for job in &mut jobs {
+            program_data::rewrite_names(&mut job.needed, &aliases);
+        }
     }
     assemble(jobs, owners, compiled, data)
         .into_iter()
@@ -259,21 +316,16 @@ fn assemble(
     compiled: BTreeMap<String, EncodedFunction>,
     data: ProgramData,
 ) -> Vec<CompiledCgu> {
-    let mut pending: Vec<_> = jobs
+    // Reachability closure strictly from root `jobs[*].needed` through final
+    // compiled machine/data relocations so speculatively pre-enqueued helpers
+    // whose calls disappeared during lowering are cleanly omitted.
+    let mut live_functions = HashSet::default();
+    let mut pending: Vec<BTreeSet<String>> = jobs
         .iter()
-        .map(|job| {
-            job.needed
-                .iter()
-                .filter(|name| data.objects.contains_key(*name))
-                .cloned()
-                .collect::<BTreeSet<_>>()
-        })
+        .map(|job| job.needed.clone())
         .collect();
     let mut functions_promoted = BTreeSet::new();
     let mut data_promoted = BTreeSet::new();
-    for (symbol, function) in &compiled {
-        function_references(function, &mut pending[owners[symbol].0]);
-    }
     let mut placed: Vec<BTreeSet<String>> = vec![BTreeSet::new(); jobs.len()];
     loop {
         let mut changed = false;
@@ -297,10 +349,15 @@ fn assemble(
                                 .map(|relocation| relocation.target.clone()),
                         );
                     }
-                } else if let Some(&(owner, _)) = owners.get(&symbol)
-                    && owner != cgu
-                {
-                    functions_promoted.insert(symbol);
+                } else if let Some(&(owner, _)) = owners.get(&symbol) {
+                    if owner != cgu {
+                        functions_promoted.insert(symbol.clone());
+                    }
+                    if live_functions.insert(symbol.clone())
+                        && let Some(function) = compiled.get(&symbol)
+                    {
+                        function_references(function, &mut pending[owner]);
+                    }
                 }
             }
         }
@@ -316,6 +373,9 @@ fn assemble(
         })
         .collect();
     for (symbol, function) in compiled {
+        if !live_functions.contains(&symbol) {
+            continue;
+        }
         let (owner, mut binding) = owners[&symbol];
         if binding == SymbolBinding::Local && functions_promoted.contains(&symbol) {
             binding = SymbolBinding::Global { hidden: true };
