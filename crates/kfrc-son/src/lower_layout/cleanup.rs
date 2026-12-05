@@ -115,7 +115,6 @@ pub(super) fn run(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
         let cond = conditions::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
         let ranges = range_tests::run(graph);
         let stats = simplify::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
-        graph.compact();
         changed_since_instcombine = bit_changed
             || cond.conditions_folded != 0
             || ranges != 0
@@ -123,11 +122,15 @@ pub(super) fn run(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
             || stats.predecessor_edges_removed != 0
             || stats.nodes_removed != 0
             || stats.phis_folded != 0;
-        changed_since_address_cse |= static_changed
+        let iter_changed = static_changed
             || mem_changed
             || ic.constants_folded != 0
             || ic.identities_simplified != 0
             || changed_since_instcombine;
+        if iter_changed {
+            graph.compact();
+        }
+        changed_since_address_cse |= iter_changed;
         if stats.branches_folded == 0 && stats.predecessor_edges_removed == 0 {
             break;
         }
@@ -146,6 +149,52 @@ pub(super) fn run(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
         dirty |= address_cse::run(graph);
     }
     dirty |= constant_stores::run(graph) != 0;
+    if dirty {
+        graph.compact();
+    }
+    Ok(())
+}
+
+/// Lighter cleanup after L-level control threading, which splits regions and
+/// pure expressions without introducing new stack slots or constant loads.
+pub(super) fn run_after_control(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
+    debug_assert_eq!(graph.level, GraphLevel::Layout);
+    let mut changed_since_instcombine = false;
+    let mut any_changed = false;
+    for _ in 0..2 {
+        let ic = instcombine::run(graph);
+        graph.resolve_edges();
+        let bit_changed = bit_conditions(graph);
+        let cond = conditions::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
+        let ranges = range_tests::run(graph);
+        let stats = simplify::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
+        changed_since_instcombine = bit_changed
+            || cond.conditions_folded != 0
+            || ranges != 0
+            || stats.branches_folded != 0
+            || stats.predecessor_edges_removed != 0
+            || stats.nodes_removed != 0
+            || stats.phis_folded != 0;
+        let iter_changed =
+            ic.constants_folded != 0 || ic.identities_simplified != 0 || changed_since_instcombine;
+        if iter_changed {
+            graph.compact();
+        }
+        any_changed |= iter_changed;
+        if stats.branches_folded == 0 && stats.predecessor_edges_removed == 0 {
+            break;
+        }
+    }
+    let mut dirty = false;
+    if changed_since_instcombine {
+        let ic = instcombine::run(graph);
+        graph.resolve_edges();
+        dirty |= ic.constants_folded != 0 || ic.identities_simplified != 0;
+        any_changed |= dirty;
+    }
+    if any_changed {
+        dirty |= address_cse::run(graph);
+    }
     if dirty {
         graph.compact();
     }

@@ -180,15 +180,58 @@ pub(super) fn run(
             stats.reject(target.symbol.clone(), InlineSkip::Missing, decision);
             continue;
         };
-        let could_prepare = Arguments::supports_source(source)
+        let has_local_data = source
+            .data_objects
+            .iter()
+            .any(|data| data.binding == kfrc_body::DataBinding::Local);
+        let unspecialized_maximum = match policy {
+            InlineCostPolicy::CodeSize { max_units, .. } => Some(Some(max_units)),
+            InlineCostPolicy::Residual { max_growth } => {
+                Some(call_units.and_then(|call| call.checked_add(max_growth)))
+            }
+            _ => None,
+        };
+        let unspecialized_passes_cost = if let Some(maximum) = unspecialized_maximum {
+            always
+                || sole
+                || matches!(
+                    (estimate.and_then(|cost| cost.code_size.total()), maximum),
+                    (Some(units), Some(max)) if units <= max
+                )
+        } else {
+            always || sole || original_size <= budget.max_callee_nodes
+        };
+        let unspecialized_passes_limits = (depth < frame.limit(budget) || free)
+            && (free || costed_calls < budget.max_calls)
+            && original_size <= budget.max_nodes.saturating_sub(stats.nodes_added);
+        // Speculative call-site preparation exists to rescue callees that would
+        // otherwise be rejected by size, cost, call/node budgets, or local data
+        // conflicts (or to shrink hot splices before charging hot growth). If
+        // the unspecialized body is already unconditionally accepted without
+        // charging hot growth, splice it directly and let the caller's seam
+        // cleanup simplify the constant arguments once.
+        let already_unconditionally_accepted = !frame.is_preparation()
+            && provider.graph(&target.symbol).is_some()
+            && !has_local_data
+            && unspecialized_passes_limits
+            && (always
+                || sole
+                || (temperature != super::InlineTemperature::Hot && unspecialized_passes_cost));
+        // At or beyond `max_depth`, Residual only accepts callees that collapse
+        // to `free` (`size_units <= call_units`). Large bodies will never shrink
+        // to a few units; skip expensive speculative specialization for them.
+        let past_depth_and_large = !frame.is_preparation()
+            && depth >= frame.limit(budget)
+            && !free
+            && original_size > budget.max_callee_nodes.max(256);
+        let could_prepare = !already_unconditionally_accepted
+            && !past_depth_and_large
+            && Arguments::supports_source(source)
             && (frame.is_preparation()
                 || (original_size > budget.max_callee_nodes && !sole)
                 || matches!(policy, InlineCostPolicy::Residual { .. })
                 || provider.graph(&target.symbol).is_none()
-                || source
-                    .data_objects
-                    .iter()
-                    .any(|data| data.binding == kfrc_body::DataBinding::Local));
+                || has_local_data);
         if !could_prepare {
             // Preserve cheap rejection for sources that cannot be refined.
             // When preparation is possible, a cached/smaller candidate can

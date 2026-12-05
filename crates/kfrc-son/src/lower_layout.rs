@@ -229,7 +229,7 @@ fn lower_validated(
     stats.layout_threading_node_visits = threaded.node_visits;
     if threaded.regions_threaded + threaded.control_spines_collapsed + threaded.checks_hoisted != 0
     {
-        cleanup::run(&mut candidate)?;
+        cleanup::run_after_control(&mut candidate)?;
     }
     static LOOP_PEEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *LOOP_PEEL.get_or_init(|| std::env::var("KFRC_LOOP_PEEL").as_deref() != Ok("0")) {

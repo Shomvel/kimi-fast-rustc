@@ -56,11 +56,14 @@ pub fn run(graph: &mut FunctionGraph) -> ForwardStats {
         return stats;
     }
     graph.resolve_edges();
-    let uses = Uses::new(graph);
     let loads: Vec<_> = graph
         .ids()
         .filter(|node| graph.op(*node) == Opcode::LoadValue)
         .collect();
+    if loads.is_empty() {
+        return stats;
+    }
+    let uses = Uses::new(graph);
     // Forwarding only redirects projections; the control skeleton is unchanged.
     let mut dominance: Option<(ControlFlow, Dominators)> = None;
     let mut locations = None;

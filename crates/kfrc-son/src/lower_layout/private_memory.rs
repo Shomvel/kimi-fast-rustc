@@ -230,6 +230,9 @@ pub(super) fn run(graph: &mut FunctionGraph) -> bool {
     }
     graph.resolve_edges();
     let copied = copy::run(graph);
+    if !graph.ids().any(|n| graph.op(n) == Opcode::Load) {
+        return copied;
+    }
     let uses = Uses::new(graph);
     let mut rewrites = Vec::new();
     for root in graph.ids().filter(|&n| graph.op(n) == Opcode::StackSlot) {

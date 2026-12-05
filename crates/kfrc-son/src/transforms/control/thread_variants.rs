@@ -185,6 +185,22 @@ fn hoist_merge_checks() -> bool {
 /// Region is followed directly by its branch and can be threaded.
 struct MergeCheck {
     chain: Vec<NodeId>,
+    last_continuation: Option<NodeId>,
+    last_effect: Option<NodeId>,
+}
+
+fn find_projection_in_uses(
+    graph: &FunctionGraph,
+    uses: &Uses,
+    source: NodeId,
+    index: u32,
+) -> Option<NodeId> {
+    uses.of(source).iter().find_map(|usage| {
+        (usage.kind() == UseKind::Operand(0)
+            && graph.op(usage.user) == Opcode::Projection
+            && graph.payload(usage.user) == index)
+            .then_some(usage.user)
+    })
 }
 
 fn hoistable(op: Opcode) -> bool {
@@ -220,6 +236,8 @@ impl MergeCheck {
         }
         let mut chain = Vec::new();
         let mut node = first?;
+        let mut prev_effect = None;
+        let last_continuation;
         let branch = loop {
             if chain.len() == 8 {
                 return None;
@@ -228,11 +246,11 @@ impl MergeCheck {
             // end of every predecessor (merged by this Region or defined
             // before it, never by an earlier link of the chain).
             let effect = graph.resolve(graph.input(node, 0));
-            let expected_effect = match chain.last() {
+            let expected_effect = match prev_effect {
                 None => merged(effect) || graph.value_type(effect) == &ValueType::Effect,
-                Some(&previous) => Some(effect) == graph.find_projection(previous, 1),
+                Some(previous_effect) => effect == previous_effect,
             };
-            if !expected_effect || graph.find_projection(node, 2).is_some() {
+            if !expected_effect || find_projection_in_uses(graph, uses, node, 2).is_some() {
                 return None;
             }
             for &input in &graph.inputs(node)[1..] {
@@ -244,7 +262,8 @@ impl MergeCheck {
                 }
             }
             chain.push(node);
-            let continuation = graph.find_projection(node, 0)?;
+            let continuation = find_projection_in_uses(graph, uses, node, 0)?;
+            prev_effect = find_projection_in_uses(graph, uses, node, 1);
             let [next] = uses.of(continuation) else {
                 return None;
             };
@@ -255,12 +274,13 @@ impl MergeCheck {
                 node = next.user;
                 continue;
             }
+            last_continuation = Some(continuation);
             break next.user;
         };
         // Intermediate effects feed only the next link; the last one is
         // replaced by the merged effect.
         for pair in chain.windows(2) {
-            let effect = graph.find_projection(pair[0], 1)?;
+            let effect = find_projection_in_uses(graph, uses, pair[0], 1)?;
             if uses.of(effect).iter().any(|usage| usage.user != pair[1]) {
                 return None;
             }
@@ -271,7 +291,11 @@ impl MergeCheck {
         {
             return None;
         }
-        Some(Self { chain })
+        Some(Self {
+            chain,
+            last_continuation,
+            last_effect: prev_effect,
+        })
     }
 
     fn check(&self) -> NodeId {
@@ -332,11 +356,10 @@ impl MergeCheck {
             graph.set_control(jump, control);
             graph.set_input(merged_effect, slot + 1, effect);
         }
-        let last = *self.chain.last().unwrap();
-        if let Some(continuation) = graph.find_projection(last, 0) {
+        if let Some(continuation) = self.last_continuation {
             graph.replace(continuation, region);
         }
-        if let Some(effect) = graph.find_projection(last, 1) {
+        if let Some(effect) = self.last_effect {
             graph.replace(effect, merged_effect);
         }
         for link in self.chain {
@@ -511,6 +534,7 @@ impl Plan {
         let condition = *graph.inputs(branch).first()?;
         let mut slots = vec![Vec::new(); sides];
         let mut residual = Vec::new();
+        let mut unresolved_slots = Vec::new();
         for slot in 0..count {
             let side = if let Some(cases) = cases {
                 let value = incoming(graph, condition, region, slot);
@@ -523,30 +547,43 @@ impl Plan {
                     .position(|&variant| variant == graph.payload(value))
                     .unwrap_or(cases.len())
             } else {
-                let value = evaluate(graph, condition, region, slot, 0).or_else(|| {
-                    if !edge_facts {
-                        return None;
+                match evaluate(graph, condition, region, slot, 0) {
+                    Some(value @ 0..=1) => usize::from(value == 0),
+                    _ if edge_facts => {
+                        unresolved_slots.push(slot);
+                        continue;
                     }
-                    let (cfg, dominators) = dominance.get_or_insert_with(|| {
-                        Analysis::build_dominance(graph, &mut stats.nodes_indexed)
-                    });
-                    predecessor_condition(
-                        graph,
-                        cfg,
-                        dominators,
-                        condition,
-                        graph.inputs(region)[slot],
-                        &mut stats.node_visits,
-                    )
-                    .map(u128::from)
-                });
+                    _ => {
+                        residual.push(slot);
+                        continue;
+                    }
+                }
+            };
+            slots[side].push(slot);
+        }
+        if !unresolved_slots.is_empty() {
+            let (cfg, dominators) = dominance
+                .get_or_insert_with(|| Analysis::build_dominance(graph, &mut stats.nodes_indexed));
+            let mut facts = PredicateFacts::new(graph, cfg, dominators);
+            for slot in unresolved_slots {
+                let value = predecessor_condition(
+                    graph,
+                    &mut facts,
+                    condition,
+                    graph.inputs(region)[slot],
+                    &mut stats.node_visits,
+                )
+                .map(u128::from);
                 let Some(value @ 0..=1) = value else {
                     residual.push(slot);
                     continue;
                 };
-                usize::from(value == 0)
-            };
-            slots[side].push(slot);
+                slots[usize::from(value == 0)].push(slot);
+            }
+            for side_slots in &mut slots {
+                side_slots.sort_unstable();
+            }
+            residual.sort_unstable();
         }
         if residual.len() == count {
             return None;
@@ -832,13 +869,11 @@ impl Plan {
 /// split every value/effect Phi and validate placements before changing CFG.
 fn predecessor_condition(
     graph: &FunctionGraph,
-    cfg: &ControlFlow,
-    dominators: &Dominators,
+    facts: &mut PredicateFacts<'_>,
     condition: NodeId,
     predecessor: NodeId,
     visits: &mut usize,
 ) -> Option<bool> {
-    let mut facts = PredicateFacts::new(graph, cfg, dominators);
     let mut proof = predecessor;
     for _ in 0..16 {
         *visits += 1;
