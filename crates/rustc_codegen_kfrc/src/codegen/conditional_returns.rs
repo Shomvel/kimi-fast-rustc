@@ -5,9 +5,8 @@ use super::{CompileError, CrateGraphs};
 impl CrateGraphs {
     pub(crate) fn infer_conditional_returns(&mut self) {
         self.conditional_returns = kfrc_son::ConditionalReturns::default();
-        if std::env::var("KFRC_OPTIMIZE").as_deref() == Ok("0")
-            || std::env::var("KFRC_CONDITIONAL_RETURNS").as_deref() == Ok("0")
-        {
+        let cfg = crate::config::get();
+        if !cfg.optimize || !cfg.conditional_returns {
             return;
         }
         // Promotion has completed and local inlining preserves each callee's
@@ -38,9 +37,7 @@ impl CrateGraphs {
                     message: format!("conditional return cleanup: {error}"),
                 })?;
         }
-        if std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-            || std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-        {
+        if crate::config::get().verbose_stats() {
             eprintln!("kfrc conditional returns {}: {stats:?}", graph.symbol);
         }
         Ok(())

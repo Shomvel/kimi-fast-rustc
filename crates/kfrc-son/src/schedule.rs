@@ -44,16 +44,21 @@ pub struct Schedule {
     pub projections: HashMap<(NodeId, u32), NodeId>,
 }
 
+const UNPLACED: usize = usize::MAX;
+const UNDECIDED: u32 = u32::MAX;
+const UNUSED: u32 = u32::MAX - 1;
+
 impl Schedule {
     pub fn new(graph: &FunctionGraph) -> Result<Self, ScheduleError> {
-        let mut control_users: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
+        let node_count = graph.len();
+        let mut control_users: Vec<Vec<NodeId>> = vec![Vec::new(); node_count];
         let mut region_of_jump = HashMap::default();
         let mut phis_of_region: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
         let mut projections = HashMap::default();
         for node in graph.ids() {
             let control = graph.control(node);
             if !control.is_none() {
-                control_users.entry(control).or_default().push(node);
+                control_users[control.index()].push(node);
             }
             match graph.op(node) {
                 Opcode::Region => {
@@ -85,16 +90,16 @@ impl Schedule {
             chain: Vec::new(),
             successors: Vec::new(),
         });
-        let mut placement: HashMap<NodeId, usize> = HashMap::default();
+        let mut placement = vec![UNPLACED; node_count];
         while let Some(head) = worklist.pop() {
             let index = block_of_head[&head];
-            placement.insert(head, index);
+            placement[head.index()] = index;
             let mut control = head;
             let mut chain = Vec::new();
             let mut successors_heads = Vec::new();
             loop {
-                let users = control_users.get(&control).cloned().unwrap_or_default();
-                chain.extend(anchored_order(graph, control, &users)?);
+                let users = &control_users[control.index()];
+                anchored_order_into(graph, control, users, &mut chain)?;
                 let next = users
                     .iter()
                     .copied()
@@ -132,7 +137,7 @@ impl Schedule {
                         control = *projections.get(&(next, 0)).ok_or_else(|| {
                             ScheduleError(format!("{next} lacks a control projection"))
                         })?;
-                        placement.insert(control, index);
+                        placement[control.index()] = index;
                     }
                     Opcode::If | Opcode::Switch => {
                         let count = if graph.op(next) == Opcode::Switch {
@@ -161,7 +166,7 @@ impl Schedule {
                     _ => break,
                 }
             }
-            let mut successors = Vec::new();
+            let mut successors = Vec::with_capacity(successors_heads.len());
             for successor in successors_heads {
                 let successor_index = match block_of_head.get(&successor) {
                     Some(existing) => *existing,
@@ -179,35 +184,47 @@ impl Schedule {
                 };
                 successors.push(successor_index);
             }
-            for node in &chain {
-                placement.insert(*node, index);
+            for &node in &chain {
+                placement[node.index()] = index;
             }
             blocks[index].chain = chain;
             blocks[index].successors = successors;
         }
 
         let order = reverse_postorder(&blocks);
-        let rank: HashMap<usize, usize> = order
-            .iter()
-            .enumerate()
-            .map(|(rank, block)| (*block, rank))
-            .collect();
-        let idom = dominators(&blocks, &order, &rank);
-        let depth = dominator_depths(&order, &idom);
+        let mut rank = vec![0usize; blocks.len()];
+        for (r, &block) in order.iter().enumerate() {
+            rank[block] = r;
+        }
+        let mut predecessors = vec![Vec::new(); order.len()];
+        for (block_rank, &block) in order.iter().enumerate() {
+            for &successor in &blocks[block].successors {
+                predecessors[rank[successor]].push(block_rank);
+            }
+        }
+        let idom = dominators(order.len(), &predecessors);
+        let depth = dominator_depths(&blocks, &order, &idom);
 
         // Place value nodes at their earliest block, then move each to the
         // latest block that keeps it out of loops.
         let mut placed = vec![Vec::new(); blocks.len()];
-        let ids: Vec<NodeId> = graph.ids().collect();
-        for node in &ids {
-            place(graph, *node, &mut placement, &mut placed, &depth)?;
+        for node in graph.ids() {
+            place(graph, node, &mut placement, &mut placed, &depth)?;
         }
-        let (placed, loop_headers) =
-            schedule_late(graph, &blocks, &order, &rank, &idom, &placement, placed);
+        let (placed, loop_headers) = schedule_late(
+            graph,
+            blocks.len(),
+            &order,
+            &rank,
+            &predecessors,
+            &idom,
+            &placement,
+            placed,
+        );
         // The scheduler's dominator algorithm indexes by RPO rank. Selection
         // asks about block IDs, which are assigned during control discovery.
         let idom = (0..blocks.len())
-            .map(|block| order[idom[rank[&block]]])
+            .map(|block| order[idom[rank[block]]])
             .collect();
         Ok(Self {
             idom,
@@ -233,21 +250,25 @@ impl Schedule {
 /// Arena order is not execution order: lowering/inlining can add a division that
 /// feeds an older division at the same anchor. Include dependencies through pure
 /// expressions, without moving fixed values across their verified control.
-fn anchored_order(
+fn anchored_order_into(
     graph: &FunctionGraph,
     control: NodeId,
     users: &[NodeId],
-) -> Result<Vec<NodeId>, ScheduleError> {
+    output: &mut Vec<NodeId>,
+) -> Result<(), ScheduleError> {
     use crate::analysis::cfg::is_anchored_value;
 
-    let mut output = Vec::new();
+    if !users.iter().any(|&node| is_anchored_value(graph.op(node))) {
+        return Ok(());
+    }
     let mut finished = HashSet::default();
     let mut active = HashSet::default();
+    let mut work = Vec::new();
     for &root in users
         .iter()
         .filter(|&&node| is_anchored_value(graph.op(node)))
     {
-        let mut work = vec![(root, false)];
+        work.push((root, false));
         while let Some((node, exiting)) = work.pop() {
             if exiting {
                 active.remove(&node);
@@ -278,18 +299,19 @@ fn anchored_order(
             }
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 fn place(
     graph: &FunctionGraph,
     node: NodeId,
-    placement: &mut HashMap<NodeId, usize>,
+    placement: &mut [usize],
     placed: &mut [Vec<NodeId>],
-    depth: &HashMap<usize, usize>,
+    depth: &[usize],
 ) -> Result<usize, ScheduleError> {
-    if let Some(block) = placement.get(&node) {
-        return Ok(*block);
+    let existing = placement[node.index()];
+    if existing != UNPLACED {
+        return Ok(existing);
     }
     let block = match graph.op(node) {
         Opcode::Start | Opcode::Const | Opcode::Undefined => 0,
@@ -299,17 +321,25 @@ fn place(
         }
         Opcode::Phi => {
             let region = graph.input(node, 0);
-            *placement.get(&region).ok_or_else(|| {
-                ScheduleError(format!("phi {node} of an unreachable region"))
-            })?
+            let region_block = placement[region.index()];
+            if region_block == UNPLACED {
+                return Err(ScheduleError(format!("phi {node} of an unreachable region")));
+            }
+            region_block
         }
         Opcode::Projection => {
             let source = graph.input(node, 0);
             match graph.op(source) {
                 Opcode::Start => 0,
-                _ => *placement.get(&source).ok_or_else(|| {
-                    ScheduleError(format!("projection {node} of unscheduled {source}"))
-                })?,
+                _ => {
+                    let source_block = placement[source.index()];
+                    if source_block == UNPLACED {
+                        return Err(ScheduleError(format!(
+                            "projection {node} of unscheduled {source}"
+                        )));
+                    }
+                    source_block
+                }
             }
         }
         Opcode::Region
@@ -332,11 +362,9 @@ fn place(
         }
         _ => {
             let mut deepest = 0;
-            for input in graph.inputs(node).to_vec() {
+            for &input in graph.inputs(node) {
                 let input_block = place(graph, input, placement, placed, depth)?;
-                if depth.get(&input_block).copied().unwrap_or(0)
-                    > depth.get(&deepest).copied().unwrap_or(0)
-                {
+                if depth[input_block] > depth[deepest] {
                     deepest = input_block;
                 }
             }
@@ -344,13 +372,13 @@ fn place(
             deepest
         }
     };
-    placement.insert(node, block);
+    placement[node.index()] = block;
     Ok(block)
 }
 
 fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     let mut visited = vec![false; blocks.len()];
-    let mut postorder = Vec::new();
+    let mut postorder = Vec::with_capacity(blocks.len());
     let mut stack = vec![(0usize, 0usize)];
     visited[0] = true;
     while let Some((block, next)) = stack.pop() {
@@ -369,19 +397,13 @@ fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     postorder
 }
 
-fn dominators(blocks: &[Block], order: &[usize], rank: &HashMap<usize, usize>) -> Vec<usize> {
-    let mut predecessors = vec![Vec::new(); order.len()];
-    for (block_rank, block) in order.iter().enumerate() {
-        for successor in &blocks[*block].successors {
-            predecessors[rank[successor]].push(block_rank);
-        }
-    }
-    let mut idom = vec![usize::MAX; order.len()];
+fn dominators(count: usize, predecessors: &[Vec<usize>]) -> Vec<usize> {
+    let mut idom = vec![usize::MAX; count];
     idom[0] = 0;
     let mut changed = true;
     while changed {
         changed = false;
-        for block_rank in 1..order.len() {
+        for block_rank in 1..count {
             let mut candidate = usize::MAX;
             for &predecessor in &predecessors[block_rank] {
                 if idom[predecessor] == usize::MAX {
@@ -412,16 +434,16 @@ fn dominators(blocks: &[Block], order: &[usize], rank: &HashMap<usize, usize>) -
 }
 
 /// Dominator-tree depth per block id.
-fn dominator_depths(order: &[usize], idom: &[usize]) -> HashMap<usize, usize> {
+fn dominator_depths(blocks: &[Block], order: &[usize], idom: &[usize]) -> Vec<usize> {
     let mut depth_by_rank = vec![0usize; order.len()];
     for rank in 1..order.len() {
         depth_by_rank[rank] = depth_by_rank[idom[rank]] + 1;
     }
-    order
-        .iter()
-        .enumerate()
-        .map(|(rank, block)| (*block, depth_by_rank[rank]))
-        .collect()
+    let mut depth = vec![0usize; blocks.len()];
+    for (rank, &block) in order.iter().enumerate() {
+        depth[block] = depth_by_rank[rank];
+    }
+    depth
 }
 
 /// Click's global code motion (PLDI 1995), late half. Every pure value moves
@@ -429,38 +451,43 @@ fn dominator_depths(order: &[usize], idom: &[usize]) -> HashMap<usize, usize> {
 /// block and the LCA of its uses with the smallest loop depth, preferring the
 /// latest. Short live ranges keep values in registers; loop-invariant values
 /// stay hoisted. A value without uses is not placed and so never computed.
+#[allow(clippy::too_many_arguments)]
 fn schedule_late(
     graph: &FunctionGraph,
-    blocks: &[Block],
+    block_count: usize,
     order: &[usize],
-    rank: &HashMap<usize, usize>,
+    rank: &[usize],
+    predecessors: &[Vec<usize>],
     idom: &[usize],
-    placement: &HashMap<NodeId, usize>,
+    placement: &[usize],
     early: Vec<Vec<NodeId>>,
 ) -> (Vec<Vec<NodeId>>, Vec<usize>) {
-    let mut early_rank = HashMap::default();
+    let node_count = graph.len();
+    let mut early_rank = vec![UNPLACED; node_count];
     for (block, nodes) in early.iter().enumerate() {
+        let block_rank = rank[block];
         for &node in nodes {
-            early_rank.insert(node, rank[&block]);
+            early_rank[node.index()] = block_rank;
         }
     }
-    let mut users: HashMap<NodeId, Vec<(NodeId, usize)>> = HashMap::default();
-    let mut pinned = HashSet::default();
+    let mut users: Vec<Vec<(NodeId, usize)>> = vec![Vec::new(); node_count];
+    let mut pinned = vec![false; node_count];
     for node in graph.ids() {
+        let is_projection = graph.op(node) == Opcode::Projection;
         for (slot, &input) in graph.inputs(node).iter().enumerate() {
             let input = graph.resolve(input);
-            users.entry(input).or_default().push((node, slot));
+            users[input.index()].push((node, slot));
             // Tuple results keep their projections in the defining block.
-            if graph.op(node) == Opcode::Projection {
-                pinned.insert(input);
+            if is_projection {
+                pinned[input.index()] = true;
             }
         }
         let control = graph.control(node);
         if !control.is_none() {
-            pinned.insert(graph.resolve(control));
+            pinned[graph.resolve(control).index()] = true;
         }
     }
-    let (loop_depth, loop_headers) = loop_depths(blocks, order, rank, idom);
+    let (loop_depth, loop_headers) = loop_depths(order, predecessors, idom);
     let late = Late {
         graph,
         rank,
@@ -471,8 +498,8 @@ fn schedule_late(
         pinned: &pinned,
         loop_depth,
     };
-    let mut decided = HashMap::default();
-    let mut placed = vec![Vec::new(); blocks.len()];
+    let mut decided = vec![UNDECIDED; node_count];
+    let mut placed = vec![Vec::new(); block_count];
     for node in early.iter().flatten() {
         if let Some(block_rank) = late.block(*node, &mut decided) {
             placed[order[block_rank]].push(*node);
@@ -483,47 +510,43 @@ fn schedule_late(
 
 struct Late<'a> {
     graph: &'a FunctionGraph,
-    rank: &'a HashMap<usize, usize>,
+    rank: &'a [usize],
     idom: &'a [usize],
-    placement: &'a HashMap<NodeId, usize>,
-    early_rank: &'a HashMap<NodeId, usize>,
-    users: &'a HashMap<NodeId, Vec<(NodeId, usize)>>,
-    pinned: &'a HashSet<NodeId>,
+    placement: &'a [usize],
+    early_rank: &'a [usize],
+    users: &'a [Vec<(NodeId, usize)>],
+    pinned: &'a [bool],
     /// Loop nesting depth per block rank.
     loop_depth: Vec<usize>,
 }
 
 impl Late<'_> {
     /// The block rank a pure node is computed in, or `None` when nothing uses it.
-    fn block(&self, node: NodeId, decided: &mut HashMap<NodeId, Option<usize>>) -> Option<usize> {
-        if let Some(&known) = decided.get(&node) {
-            return known;
+    fn block(&self, node: NodeId, decided: &mut [u32]) -> Option<usize> {
+        let cached = decided[node.index()];
+        if cached != UNDECIDED {
+            return (cached != UNUSED).then_some(cached as usize);
         }
-        let early = self.early_rank[&node];
-        let result = if self.pinned.contains(&node) {
+        let early = self.early_rank[node.index()];
+        let result = if self.pinned[node.index()] {
             Some(early)
         } else {
             let mut lca = None;
-            for &(user, slot) in self.users.get(&node).into_iter().flatten() {
+            for &(user, slot) in &self.users[node.index()] {
                 if let Some(used_in) = self.use_rank(user, slot, decided) {
                     lca = Some(lca.map_or(used_in, |other| self.common_dominator(other, used_in)));
                 }
             }
             lca.map(|lca| self.shallowest(early, lca))
         };
-        decided.insert(node, result);
+        decided[node.index()] = result.map_or(UNUSED, |r| r as u32);
         result
     }
 
     /// Where `user` reads its input `slot`: a Phi reads at the end of the
     /// matching predecessor. Unreachable and unused users read nowhere.
-    fn use_rank(
-        &self,
-        user: NodeId,
-        slot: usize,
-        decided: &mut HashMap<NodeId, Option<usize>>,
-    ) -> Option<usize> {
-        if self.early_rank.contains_key(&user) {
+    fn use_rank(&self, user: NodeId, slot: usize, decided: &mut [u32]) -> Option<usize> {
+        if self.early_rank[user.index()] != UNPLACED {
             return self.block(user, decided);
         }
         let anchor = if self.graph.op(user) == Opcode::Phi {
@@ -532,7 +555,8 @@ impl Late<'_> {
         } else {
             user
         };
-        self.placement.get(&anchor).map(|block| self.rank[block])
+        let block = self.placement[anchor.index()];
+        (block != UNPLACED).then(|| self.rank[block])
     }
 
     fn common_dominator(&self, mut a: usize, mut b: usize) -> usize {
@@ -568,17 +592,10 @@ impl Late<'_> {
 /// Natural-loop nesting depth per block rank. A back edge targets a block
 /// that dominates its source; edges into one header form one loop.
 fn loop_depths(
-    blocks: &[Block],
     order: &[usize],
-    rank: &HashMap<usize, usize>,
+    predecessors: &[Vec<usize>],
     idom: &[usize],
 ) -> (Vec<usize>, Vec<usize>) {
-    let mut predecessors = vec![Vec::new(); order.len()];
-    for (source, block) in order.iter().enumerate() {
-        for successor in &blocks[*block].successors {
-            predecessors[rank[successor]].push(source);
-        }
-    }
     let dominates = |header: usize, mut block: usize| loop {
         if block == header {
             return true;
@@ -588,30 +605,35 @@ fn loop_depths(
         }
         block = idom[block];
     };
-    let mut bodies: HashMap<usize, HashSet<usize>> = HashMap::default();
+    let count = order.len();
+    let mut depth = vec![0usize; count];
+    let mut headers = Vec::new();
+    let mut visited_stamp = vec![0u32; count];
+    let mut work = Vec::new();
+    let mut stamp = 0u32;
     for (header, sources) in predecessors.iter().enumerate() {
+        let mut has_backedge = false;
         for &source in sources {
             if !dominates(header, source) {
                 continue;
             }
-            let body = bodies
-                .entry(header)
-                .or_insert_with(|| HashSet::from_iter([header]));
-            let mut work = vec![source];
+            if !has_backedge {
+                has_backedge = true;
+                stamp += 1;
+                headers.push(order[header]);
+                visited_stamp[header] = stamp;
+                depth[header] += 1;
+            }
+            work.push(source);
             while let Some(block) = work.pop() {
-                if body.insert(block) {
+                if visited_stamp[block] != stamp {
+                    visited_stamp[block] = stamp;
+                    depth[block] += 1;
                     work.extend(predecessors[block].iter().copied());
                 }
             }
         }
     }
-    let mut headers: Vec<_> = bodies.keys().map(|&header| order[header]).collect();
     headers.sort_unstable();
-    let mut depth = vec![0; order.len()];
-    for body in bodies.values() {
-        for &block in body {
-            depth[block] += 1;
-        }
-    }
     (depth, headers)
 }

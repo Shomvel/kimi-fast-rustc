@@ -231,7 +231,8 @@ fn lower_validated(
     {
         cleanup::run(&mut candidate)?;
     }
-    if std::env::var("KFRC_LOOP_PEEL").as_deref() != Ok("0") {
+    static LOOP_PEEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOOP_PEEL.get_or_init(|| std::env::var("KFRC_LOOP_PEEL").as_deref() != Ok("0")) {
         let peeled = peel::run(&mut candidate);
         stats.loops_peeled = peeled.loops;
         stats.loop_peel_nodes_added = peeled.nodes_added;

@@ -84,6 +84,10 @@ pub struct InlineBudget {
     /// Object identity, relocation visibility and ordinary node limits still
     /// apply; the explicit copy option above retains its existing behavior.
     pub max_loop_constant_bytes: usize,
+    /// Record per-call-site `InlineDecision` and `PreparationDecision` rows.
+    /// Enabled by default for callers and tests that inspect decisions; the
+    /// compiler shell disables it unless diagnostics/observation are active.
+    pub record_decisions: bool,
 }
 impl Default for InlineBudget {
     fn default() -> Self {
@@ -95,6 +99,7 @@ impl Default for InlineBudget {
             max_callee_nodes: 64,
             copy_anonymous_constants: false,
             max_loop_constant_bytes: 1024,
+            record_decisions: true,
         }
     }
 }
@@ -200,7 +205,7 @@ pub fn inline_calls_with_cost(
     policy: InlineCostPolicy,
     model: &dyn CostModel,
 ) -> Result<InlineStats, InlineError> {
-    let mut arguments = arguments::Arguments::new(budget.max_nodes);
+    let mut arguments = arguments::Arguments::new(budget.max_nodes, budget.record_decisions);
     let mut costs = Costs::new(policy, model, budget.max_nodes);
     let mut stats = driver::run(
         caller,

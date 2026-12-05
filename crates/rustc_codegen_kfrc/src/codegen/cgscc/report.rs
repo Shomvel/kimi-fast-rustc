@@ -3,9 +3,7 @@ use kfrc_son::{FunctionGraph, InlineSkip, InlineStats, Opcode};
 use std::collections::BTreeMap;
 
 fn enabled() -> bool {
-    std::env::var_os("KFRC_CGSCC_STATS").is_some()
-        || std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-        || std::env::var_os("KFRC_DUMP_GRAPH").is_some()
+    crate::config::get().cgscc_diagnostics()
 }
 
 fn calls(graph: &FunctionGraph) -> usize {

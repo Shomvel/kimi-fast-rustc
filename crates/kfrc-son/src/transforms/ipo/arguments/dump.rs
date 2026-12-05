@@ -10,19 +10,23 @@ const TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const PREFIX: &str = "prep-graph|";
 
 pub(super) struct Dump {
-    filter: Option<String>,
+    filter: Option<&'static str>,
     remaining_nodes: usize,
     remaining_bytes: usize,
 }
 
 impl Dump {
     pub(super) fn new() -> Self {
+        static FILTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let filter = FILTER
+            .get_or_init(|| {
+                std::env::var("KFRC_DUMP_INLINE_PREPARATION")
+                    .ok()
+                    .filter(|filter| !filter.is_empty())
+            })
+            .as_deref();
         Self {
-            // Read once per Arguments session. Empty/non-Unicode filters keep
-            // diagnostics disabled; no symbol has special meaning here.
-            filter: std::env::var("KFRC_DUMP_INLINE_PREPARATION")
-                .ok()
-                .filter(|filter| !filter.is_empty()),
+            filter,
             remaining_nodes: TOTAL_NODES,
             remaining_bytes: TOTAL_BYTES,
         }
@@ -31,10 +35,7 @@ impl Dump {
     pub(super) fn matches(&self, symbol: &str) -> bool {
         self.remaining_nodes != 0
             && self.remaining_bytes != 0
-            && self
-                .filter
-                .as_ref()
-                .is_some_and(|filter| symbol.contains(filter))
+            && self.filter.is_some_and(|filter| symbol.contains(filter))
     }
 
     pub(super) fn emit(

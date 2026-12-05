@@ -81,7 +81,7 @@ pub fn convert_definition<'tcx>(
     if let Err(reason) = cx.emit() {
         return Ok(Eligibility::NotEligible(reason));
     }
-    let optimize = std::env::var("KFRC_OPTIMIZE").ok().as_deref() != Some("0");
+    let optimize = crate::config::get().optimize;
     let prepared = RustDefinition::prepare_with_optimization(cx.graph, optimize)?;
     Ok(Eligibility::Eligible(Definition {
         prepared,

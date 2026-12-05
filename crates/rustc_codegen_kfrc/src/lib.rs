@@ -34,6 +34,7 @@ mod abi;
 mod allocator;
 mod atomic;
 mod codegen;
+mod config;
 mod constants;
 mod convert;
 mod definitions;
@@ -223,7 +224,7 @@ impl CodegenBackend for KfrcCodegenBackend {
                         // downstream crates. Runtime adapters are shell roots.
                         if data.linkage != rustc_hir::attrs::Linkage::Internal
                             || adapters.contains_key(&symbol)
-                            || std::env::var("KFRC_OPTIMIZE").as_deref() == Ok("0")
+                            || !config::get().optimize
                         {
                             needed.insert(symbol.clone());
                         }
@@ -331,7 +332,7 @@ impl CodegenBackend for KfrcCodegenBackend {
                         .fatal(format!("kfrc: cannot compile {context}: {}", error.message))
                 })
             });
-            if std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some() {
+            if config::get().specialization_stats {
                 eprintln!(
                     "kfrc emission {}: functions={} internal_omitted={}",
                     cgu.name(),
@@ -466,7 +467,7 @@ fn try_prepare_instance_input<'tcx>(
         Ok(None) => {
             let body = convert::convert_instance(tcx, instance)
                 .map_err(|error| fail("MIR conversion", error))?;
-            if std::env::var_os("KFRC_DUMP_BODY").is_some() {
+            if config::get().dump_body {
                 eprintln!("{body}");
             }
             codegen::GraphInput::Body(body)

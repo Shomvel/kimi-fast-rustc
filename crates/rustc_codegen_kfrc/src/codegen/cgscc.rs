@@ -22,14 +22,13 @@ impl CrateGraphs {
         adapters: &BTreeMap<String, crate::machine::CompiledFunction>,
     ) -> Result<(), CompileError> {
         self.inlining_complete.clear();
-        if std::env::var("KFRC_CGSCC").as_deref() == Ok("0") {
+        let cfg = crate::config::get();
+        if !cfg.cgscc {
             // Keep the accepted preparation and emission path byte-for-byte
             // available for ablation; do not run both preparation strategies.
             return self.simplify_wrappers();
         }
-        if std::env::var("KFRC_OPTIMIZE").as_deref() == Ok("0")
-            || std::env::var("KFRC_INLINE").as_deref() == Ok("0")
-        {
+        if !cfg.optimize || !cfg.inline {
             return Ok(());
         }
         let mut roots = BTreeSet::new();
@@ -154,6 +153,7 @@ fn prepare(
         provider,
         InlineBudget {
             max_nodes: limits.invocation_nodes.min(work.remaining()),
+            record_decisions: inline_cost::should_record_decisions(policy),
             ..limits.budget
         },
         policy,
@@ -237,14 +237,16 @@ fn run(
         symbol: "crate".into(),
         message,
     })?;
-    let reachable_nodes: usize = reachable(graphs, roots)
+    let reachable_set = reachable(graphs, roots);
+    let reachable_nodes: usize = reachable_set
         .iter()
         .map(|symbol| graphs.bodies[symbol].len())
         .sum();
     let limit = limits.preparation_account(reachable_nodes);
-    run_with_configuration(graphs, roots, limit, policy, &limits)
+    run_with_reachable(graphs, &reachable_set, limit, policy, &limits)
 }
 
+#[cfg(test)]
 fn run_with_configuration(
     graphs: &mut CrateGraphs,
     roots: &BTreeSet<String>,
@@ -252,8 +254,18 @@ fn run_with_configuration(
     policy: kfrc_son::InlineCostPolicy,
     limits: &inline_cost::Limits,
 ) -> Result<report::Summary, CompileError> {
-    let reachable = reachable(graphs, roots);
-    let order = schedule::postorder(&graphs.bodies, &reachable);
+    let reachable_set = reachable(graphs, roots);
+    run_with_reachable(graphs, &reachable_set, limit, policy, limits)
+}
+
+fn run_with_reachable(
+    graphs: &mut CrateGraphs,
+    reachable: &BTreeSet<String>,
+    limit: usize,
+    policy: kfrc_son::InlineCostPolicy,
+    limits: &inline_cost::Limits,
+) -> Result<report::Summary, CompileError> {
+    let order = schedule::postorder(&graphs.bodies, reachable);
     let mut summary =
         report::Summary::new(graphs.bodies.len(), reachable.len(), order.len(), limit);
     let mut work = Work { limit, used: 0 };

@@ -79,6 +79,7 @@ pub(super) struct Arguments {
     remaining_helpers: usize,
     nodes_cloned: usize,
     cache_hits: usize,
+    record_decisions: bool,
     stats: PreparationStats,
     dump: dump::Dump,
 }
@@ -88,7 +89,7 @@ impl Arguments {
         source.len() <= MAX_SOURCE_NODES
     }
 
-    pub(super) fn new(max_nodes: usize) -> Self {
+    pub(super) fn new(max_nodes: usize, record_decisions: bool) -> Self {
         let priority_visit_budget = max_nodes.saturating_mul(PRIORITY_VISITS_PER_CLONE_NODE);
         let fact_reapplication_visit_budget =
             max_nodes.saturating_mul(REAPPLY_VISITS_PER_CLONE_NODE);
@@ -105,6 +106,7 @@ impl Arguments {
             remaining_helpers: MAX_HELPERS,
             nodes_cloned: 0,
             cache_hits: 0,
+            record_decisions,
             stats: PreparationStats {
                 priority_visit_budget,
                 fact_reapplication_visit_budget,
@@ -242,6 +244,9 @@ impl Arguments {
         rejection: Option<InlineSkip>,
     ) {
         self.stats.maximum_depth = self.stats.maximum_depth.max(depth);
+        if !self.record_decisions {
+            return;
+        }
         if self.stats.decisions.len() == MAX_DECISIONS {
             self.stats.decisions_dropped += 1;
             return;
@@ -265,6 +270,16 @@ impl Arguments {
     pub(super) fn record_driver(&mut self, owner: &str, stats: &mut InlineStats) {
         self.stats.calls_inlined += stats.calls_inlined;
         self.stats.nodes_visited += stats.nodes_visited;
+        if !self.record_decisions {
+            if stats
+                .skipped
+                .iter()
+                .any(|(_, reason)| *reason == InlineSkip::Budget)
+            {
+                self.limited();
+            }
+            return;
+        }
         for decision in stats.decisions.drain(..) {
             if decision.rejection == Some(InlineSkip::Budget) {
                 self.limited();
@@ -480,6 +495,7 @@ impl Arguments {
                 max_nodes: self.remaining_nodes,
                 max_calls: MAX_HELPERS,
                 copy_anonymous_constants: true,
+                record_decisions: self.record_decisions,
                 ..InlineBudget::default()
             },
             self,

@@ -18,7 +18,7 @@ static OUTPUT: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// The caller owns stage boundaries. Worker-thread work is not covered by this
 /// per-thread counter and must use its own window; summing nested windows is invalid.
 pub fn measure<T>(stage: &str, symbol: &str, work: impl FnOnce() -> T) -> T {
-    if std::env::var_os("KFRC_PROFILE_TOTAL").is_some() {
+    if crate::config::get().profile_total {
         return work();
     }
     let Some(path) = OUTPUT.get_or_init(|| std::env::var_os("KFRC_PROFILE").map(PathBuf::from))

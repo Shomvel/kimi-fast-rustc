@@ -44,8 +44,10 @@ fn run_with_analysis_policy(
     graph: &mut FunctionGraph,
     eager: bool,
 ) -> Result<VariantThreadStats, CfgEditError> {
+    static EDGE_THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let edge_facts = graph.level == crate::GraphLevel::Layout
-        && std::env::var("KFRC_LAYOUT_EDGE_THREAD").as_deref() != Ok("0");
+        && *EDGE_THREAD
+            .get_or_init(|| std::env::var("KFRC_LAYOUT_EDGE_THREAD").as_deref() != Ok("0"));
     run_with_edge_facts(graph, eager, edge_facts)
 }
 

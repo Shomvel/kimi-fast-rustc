@@ -49,10 +49,12 @@ pub fn lower_function_with_options(
 ) -> Result<EncodedFunction, LowerError> {
     let mut context = Context::new();
     let symbols = export_function(graph, machine, options, &mut context.func)?;
-    let dump = std::env::var("KFRC_DUMP_MACHINE")
-        .ok()
-        .filter(|pattern| graph.symbol.contains(pattern.as_str()));
-    if dump.is_some() {
+    static DUMP_MACHINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let dump = DUMP_MACHINE
+        .get_or_init(|| std::env::var("KFRC_DUMP_MACHINE").ok())
+        .as_deref()
+        .is_some_and(|pattern| graph.symbol.contains(pattern));
+    if dump {
         eprintln!("cranelift ir {} {{\n{}}}", graph.symbol, context.func.display());
         context.set_disasm(true);
     }
@@ -65,7 +67,7 @@ pub fn lower_function_with_options(
         })?;
     }
     let function = emit::encode(&graph.symbol, &mut context, &symbols, machine)?;
-    if dump.is_some()
+    if dump
         && let Some(text) = context
             .compiled_code()
             .and_then(|compiled| compiled.vcode.as_ref())
