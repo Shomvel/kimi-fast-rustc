@@ -27,7 +27,7 @@ mod constant_stores;
 #[path = "cleanup_tests.rs"]
 mod tests;
 
-fn bit_conditions(graph: &mut FunctionGraph) {
+fn bit_conditions(graph: &mut FunctionGraph) -> bool {
     let replacements: Vec<_> = graph
         .ids()
         .filter_map(|branch| {
@@ -92,36 +92,62 @@ fn bit_conditions(graph: &mut FunctionGraph) {
             Some((branch, ty, answer ^ inverted))
         })
         .collect();
+    let changed = !replacements.is_empty();
     for (branch, ty, answer) in replacements {
         let value = graph.add_constant(u128::from(answer), ty);
         graph.set_input(branch, 0, value);
     }
+    changed
 }
 
 pub(super) fn run(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
     debug_assert_eq!(graph.level, GraphLevel::Layout);
     address_cse::run(graph);
+    let mut changed_since_instcombine = false;
+    let mut changed_since_address_cse = false;
     for _ in 0..2 {
-        static_loads::run(graph);
-        private_memory::run(graph);
+        let static_changed = static_loads::run(graph) != 0;
+        let mem_changed = private_memory::run(graph);
         call_constants::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
-        instcombine::run(graph);
+        let ic = instcombine::run(graph);
         graph.resolve_edges();
-        bit_conditions(graph);
-        conditions::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
-        range_tests::run(graph);
+        let bit_changed = bit_conditions(graph);
+        let cond = conditions::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
+        let ranges = range_tests::run(graph);
         let stats = simplify::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
         graph.compact();
+        changed_since_instcombine = bit_changed
+            || cond.conditions_folded != 0
+            || ranges != 0
+            || stats.branches_folded != 0
+            || stats.predecessor_edges_removed != 0
+            || stats.nodes_removed != 0
+            || stats.phis_folded != 0;
+        changed_since_address_cse |= static_changed
+            || mem_changed
+            || ic.constants_folded != 0
+            || ic.identities_simplified != 0
+            || changed_since_instcombine;
         if stats.branches_folded == 0 && stats.predecessor_edges_removed == 0 {
             break;
         }
     }
     // SimplifyCFG can introduce boolean inversions when collapsing diamonds.
-    // Fold those before publishing the final scalar graph.
-    instcombine::run(graph);
-    graph.resolve_edges();
-    address_cse::run(graph);
-    constant_stores::run(graph);
-    graph.compact();
+    // Fold those before publishing the final scalar graph, skipping when
+    // nothing changed after the previous instcombine pass.
+    let mut dirty = false;
+    if changed_since_instcombine {
+        let ic = instcombine::run(graph);
+        graph.resolve_edges();
+        dirty |= ic.constants_folded != 0 || ic.identities_simplified != 0;
+        changed_since_address_cse |= dirty;
+    }
+    if changed_since_address_cse {
+        dirty |= address_cse::run(graph);
+    }
+    dirty |= constant_stores::run(graph) != 0;
+    if dirty {
+        graph.compact();
+    }
     Ok(())
 }

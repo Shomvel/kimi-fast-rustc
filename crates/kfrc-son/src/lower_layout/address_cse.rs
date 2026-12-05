@@ -16,12 +16,16 @@ struct Address {
     payload: u32,
 }
 
-pub(super) fn run(graph: &mut FunctionGraph) {
+pub(super) fn run(graph: &mut FunctionGraph) -> bool {
     let nodes: Vec<_> = graph
         .ids()
         .filter(|&node| graph.op(node) == Opcode::PtrOffset && graph.control(node).is_none())
         .collect();
+    if nodes.is_empty() {
+        return false;
+    }
     let mut addresses = HashMap::default();
+    let mut changed = false;
     for node in nodes {
         let base = graph.resolve(graph.input(node, 0));
         let offset = graph.resolve(graph.input(node, 1));
@@ -35,6 +39,7 @@ pub(super) fn run(graph: &mut FunctionGraph) {
                 && graph.value_type(node) == graph.value_type(base)
             {
                 graph.replace(node, base);
+                changed = true;
                 continue;
             }
             Offset::Constant(ty, value)
@@ -49,9 +54,13 @@ pub(super) fn run(graph: &mut FunctionGraph) {
         };
         if let Some(&existing) = addresses.get(&address) {
             graph.replace(node, existing);
+            changed = true;
         } else {
             addresses.insert(address, node);
         }
     }
-    graph.resolve_edges();
+    if changed {
+        graph.resolve_edges();
+    }
+    changed
 }

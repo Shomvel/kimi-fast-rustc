@@ -297,6 +297,9 @@ impl<'a> PredicateFacts<'a> {
         proof: NodeId,
         at: NodeId,
     ) -> Option<NodeId> {
+        if !self.dominators.dominates(self.cfg, proof, at) {
+            return None;
+        }
         let fact = predicate_on_edge(self.graph, proof)?;
         let (known, constant) = integer_equality(self.graph, fact)?;
         (known == self.graph.resolve(value) && self.same_instance(fact.predicate, proof, at))

@@ -290,17 +290,24 @@ impl Plan {
     }
 }
 
-pub(super) fn run(graph: &mut FunctionGraph) {
+pub(super) fn run(graph: &mut FunctionGraph) -> bool {
+    if !graph.ids().any(|node| graph.op(node) == Opcode::Call) {
+        return false;
+    }
     let uses = Uses::new(graph);
     let plans: Vec<_> = graph
         .ids()
         .filter_map(|node| descriptor(graph, node, &uses))
         .filter_map(|copy| plan(graph, &uses, copy))
         .collect();
+    if plans.is_empty() {
+        return false;
+    }
     for plan in plans {
         plan.apply(graph, &uses);
     }
     graph.resolve_edges();
+    true
 }
 
 #[cfg(test)]
