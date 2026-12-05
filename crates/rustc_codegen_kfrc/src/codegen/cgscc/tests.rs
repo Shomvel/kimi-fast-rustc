@@ -586,3 +586,57 @@ fn schedule_is_iterative_and_orders_every_nonrecursive_edge_bottom_up() {
         assert_eq!(component.members, [format!("f{index:04}")]);
     }
 }
+
+#[test]
+fn dag_parallel_cgscc_matches_serial_bit_for_bit() {
+    let mut serial = CrateGraphs::default();
+    let leaf_a = leaf("leaf_a");
+    let leaf_b = leaf("leaf_b");
+    serial.bodies.insert(leaf_a.symbol.clone(), leaf_a.clone());
+    serial.bodies.insert(leaf_b.symbol.clone(), leaf_b.clone());
+    let mut roots = Vec::new();
+    for idx in 0..16 {
+        let target = if idx % 2 == 0 { &leaf_a } else { &leaf_b };
+        let mid = wrapper(&format!("mid_{idx:02}"), target);
+        let top = wrapper(&format!("top_{idx:02}"), &mid);
+        roots.push(top.symbol.clone());
+        serial.bodies.insert(mid.symbol.clone(), mid);
+        serial.bodies.insert(top.symbol.clone(), top);
+    }
+    serial.collect_references();
+    let mut parallel = CrateGraphs {
+        bodies: serial.bodies.clone(),
+        ..CrateGraphs::default()
+    };
+    parallel.collect_references();
+    let root_set: BTreeSet<String> = roots.into_iter().collect();
+    let reachable_serial = super::reachable(&serial, &root_set);
+    let reachable_parallel = super::reachable(&parallel, &root_set);
+    let client = rustc_data_structures::jobserver::Client::new(3).unwrap();
+    let pool_serial = crate::parallel::WorkPool::new(1);
+    let pool_parallel = crate::parallel::WorkPool::with_client(4, client);
+    let s1 = super::run_with_reachable(
+        &mut serial,
+        &reachable_serial,
+        MAX_WORK,
+        kfrc_son::InlineCostPolicy::Legacy,
+        &fixture_limits(),
+        &pool_serial,
+    )
+    .unwrap();
+    let s4 = super::run_with_reachable(
+        &mut parallel,
+        &reachable_parallel,
+        MAX_WORK,
+        kfrc_son::InlineCostPolicy::Legacy,
+        &fixture_limits(),
+        &pool_parallel,
+    )
+    .unwrap();
+    assert_eq!(s1.published, s4.published);
+    assert_eq!(s1.work_used, s4.work_used);
+    assert_eq!(serial.inlining_complete, parallel.inlining_complete);
+    for (symbol, graph) in &serial.bodies {
+        assert_eq!(graph.dump(), parallel.bodies[symbol].dump());
+    }
+}

@@ -120,11 +120,11 @@ impl CodegenBackend for KfrcCodegenBackend {
             survey::run(tcx, std::path::Path::new(&directory));
         }
         let threads = parallel::thread_limit().unwrap_or_else(|error| tcx.dcx().fatal(error));
+        let pool = parallel::WorkPool::new(threads);
         let measurement =
             profile::start_total(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         let outputs = tcx.output_filenames(());
         let invocation_temp = tcx.sess.invocation_temp.as_deref();
-        let mut modules = Vec::new();
         let entry_plan =
             rustc_middle::ty::print::with_no_trimmed_paths!(shell_entry::UnitEntryPlan::new(tcx));
         // Collection performs rustc's required-constant/mentioned-item checks
@@ -132,12 +132,12 @@ impl CodegenBackend for KfrcCodegenBackend {
         // only after optimized machine/data references prove them unreachable.
         let partition = tcx.collect_and_partition_mono_items(());
         let mut graphs = CrateGraphs::default();
-        let mut graph_jobs = Vec::new();
         let mut graph_instances = Vec::new();
         let mut graph_symbols = BTreeSet::new();
         let mut definitions = definitions::Definitions::default();
         let mut permission_totals = permissions::PermissionTotals::default();
         let mut adapters = BTreeMap::new();
+        let mut prepare_stream = pool.start_stream(codegen::prepare_graph);
         for cgu in partition.codegen_units {
             for (item, _) in cgu.items_in_deterministic_order(tcx) {
                 let MonoItem::Fn(instance) = item else {
@@ -167,14 +167,10 @@ impl CodegenBackend for KfrcCodegenBackend {
                 );
                 graph_symbols.insert(symbol);
                 graph_instances.push(instance);
-                graph_jobs.push(graph);
+                prepare_stream.push(graph);
             }
         }
-        for (instance, result) in graph_instances.into_iter().zip(parallel::map(
-            graph_jobs,
-            threads,
-            codegen::prepare_graph,
-        )) {
+        for (instance, result) in graph_instances.into_iter().zip(prepare_stream.finish()) {
             let graph = result.unwrap_or_else(|error| {
                 rustc_middle::ty::print::with_no_trimmed_paths!(tcx.dcx().fatal(format!(
                     "kfrc: cannot compile `{instance}` ({}): {}",
@@ -290,7 +286,7 @@ impl CodegenBackend for KfrcCodegenBackend {
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });
         profile::measure("prepare_wrappers_s", "crate", || {
-            graphs.prepare_callees(&jobs, &adapters)
+            graphs.prepare_callees(&jobs, &adapters, &pool)
         })
         .unwrap_or_else(|error| {
             tcx.dcx()
@@ -303,13 +299,20 @@ impl CodegenBackend for KfrcCodegenBackend {
             graphs.infer_function_attrs()
         });
         profile::measure("apply_function_attrs_s", "crate", || {
-            graphs.apply_function_attrs()
+            graphs.apply_function_attrs(&pool)
         })
         .unwrap_or_else(|error| {
             tcx.dcx()
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });
-        let compiled = emission::compile(jobs, threads, &graphs, &adapters);
+        let compiled = emission::compile(
+            jobs,
+            &pool,
+            std::sync::Arc::new(graphs),
+            std::sync::Arc::new(adapters),
+        );
+        let is_executable = tcx.crate_types().contains(&CrateType::Executable);
+        let mut object_tasks = Vec::with_capacity(partition.codegen_units.len());
         for (cgu, result) in partition.codegen_units.iter().zip(compiled) {
             let mut compiled = result.unwrap_or_else(|error| {
                 let instance =
@@ -340,35 +343,39 @@ impl CodegenBackend for KfrcCodegenBackend {
                     compiled.internal_omitted
                 );
             }
-            let functions = &mut compiled.functions;
-            let data_objects = &compiled.data_objects;
-            if tcx.crate_types().contains(&CrateType::Executable) {
-                if let Some(wrapper) = shell_entry::entry_wrapper(tcx, cgu.is_primary(), functions)
-                {
-                    functions.push(wrapper);
-                }
+            if is_executable
+                && let Some(wrapper) =
+                    shell_entry::entry_wrapper(tcx, cgu.is_primary(), &compiled.functions)
+            {
+                compiled.functions.push(wrapper);
             }
-            let bytes = profile::measure("object", cgu.name().as_str(), || {
-                kfrc_object::write_object_with_data(functions, data_objects)
-            })
-            .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: {error}")));
             let name = cgu.name().to_string();
             let path = outputs.temp_path_for_cgu(OutputType::Object, &name, invocation_temp);
-            fs::write(&path, bytes).unwrap_or_else(|error| {
-                tcx.dcx()
-                    .fatal(format!("kfrc: writing {}: {error}", path.display()))
-            });
-            modules.push(CompiledModule {
-                name,
-                kind: ModuleKind::Regular,
-                object: Some(path),
-                dwarf_object: None,
-                bytecode: None,
-                assembly: None,
-                llvm_ir: None,
-                links_from_incr_cache: Vec::new(),
-            });
+            object_tasks.push((name, path, compiled.functions, compiled.data_objects));
         }
+        let modules = pool
+            .map(object_tasks, |(name, path, functions, data_objects)| {
+                let bytes = profile::measure("object", &name, || {
+                    kfrc_object::write_object_with_data(&functions, &data_objects)
+                })
+                .map_err(|error| format!("kfrc: {error}"))?;
+                fs::write(&path, bytes)
+                    .map_err(|error| format!("kfrc: writing {}: {error}", path.display()))?;
+                Ok::<_, String>(CompiledModule {
+                    name,
+                    kind: ModuleKind::Regular,
+                    object: Some(path),
+                    dwarf_object: None,
+                    bytecode: None,
+                    assembly: None,
+                    llvm_ir: None,
+                    links_from_incr_cache: Vec::new(),
+                })
+            })
+            .into_iter()
+            .map(|res| res.unwrap_or_else(|error| tcx.dcx().fatal(error)))
+            .collect();
+        drop(pool);
         let target_cpu = tcx
             .sess
             .opts

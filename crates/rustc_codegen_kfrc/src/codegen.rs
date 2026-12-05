@@ -143,26 +143,51 @@ impl CrateGraphs {
         }
     }
 
-    pub(crate) fn apply_function_attrs(&mut self) -> Result<(), CompileError> {
-        let mut loads = 0;
-        let mut calls = 0;
-        let mut noreturn = 0;
-        for (symbol, graph) in self.bodies.iter_mut() {
-            if !graph.ids().any(|node| {
-                graph.op(node) == kfrc_son::Opcode::Call
-                    && graph
-                        .callee_attrs(graph.payload(node))
-                        .is_some_and(|attrs| attrs.memory.cannot_write() || attrs.noreturn)
-            }) {
-                continue;
-            }
-            let stats = kfrc_son::optimize_call_effects(graph).map_err(|error| CompileError {
+    pub(crate) fn apply_function_attrs(
+        &mut self,
+        pool: &crate::parallel::WorkPool,
+    ) -> Result<(), CompileError> {
+        let candidates: Vec<String> = self
+            .bodies
+            .iter()
+            .filter_map(|(symbol, graph)| {
+                graph
+                    .ids()
+                    .any(|node| {
+                        graph.op(node) == kfrc_son::Opcode::Call
+                            && graph
+                                .callee_attrs(graph.payload(node))
+                                .is_some_and(|attrs| attrs.memory.cannot_write() || attrs.noreturn)
+                    })
+                    .then(|| symbol.clone())
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let work: Vec<_> = candidates
+            .into_iter()
+            .map(|symbol| {
+                let graph = self.bodies.remove(&symbol).expect("candidate exists");
+                (symbol, graph)
+            })
+            .collect();
+        let results = pool.map(work, |(symbol, mut graph)| {
+            let stats = kfrc_son::optimize_call_effects(&mut graph).map_err(|error| CompileError {
                 symbol: symbol.clone(),
                 message: format!("call effects: {error}"),
             })?;
+            Ok::<_, CompileError>((symbol, graph, stats))
+        });
+        let mut loads = 0;
+        let mut calls = 0;
+        let mut noreturn = 0;
+        for result in results {
+            let (symbol, graph, stats) = result?;
             loads += stats.loads_forwarded;
             calls += stats.calls_crossed;
             noreturn += stats.noreturn_calls;
+            self.bodies.insert(symbol, graph);
         }
         if crate::config::get().verbose_stats() {
             eprintln!(

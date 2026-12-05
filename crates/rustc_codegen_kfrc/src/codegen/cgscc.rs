@@ -4,9 +4,10 @@ mod report;
 mod schedule;
 
 use super::{CompileError, CrateGraphs};
-use crate::{emission, inline_cost};
+use crate::{emission, inline_cost, parallel::WorkPool};
 use kfrc_son::{FunctionGraph, GraphProvider, InlineBudget, InlineSkip, InlineStats, Opcode};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 // The preparation work limit (`inline_cost::Limits::preparation_work`) counts
 // compiler-work units, not emitted nodes or CPU instructions. Admission stops
@@ -15,11 +16,13 @@ use std::collections::{BTreeMap, BTreeSet};
 //
 #[cfg(test)]
 const MAX_WORK: usize = inline_cost::DEFAULT_PREPARATION_WORK;
+
 impl CrateGraphs {
     pub(crate) fn prepare_callees(
         &mut self,
         jobs: &[emission::CguJob],
         adapters: &BTreeMap<String, crate::machine::CompiledFunction>,
+        pool: &WorkPool,
     ) -> Result<(), CompileError> {
         self.inlining_complete.clear();
         let cfg = crate::config::get();
@@ -44,7 +47,7 @@ impl CrateGraphs {
             symbol: "crate".into(),
             message,
         })?;
-        run(self, &roots, limits).map(|_| ())
+        run(self, &roots, limits, pool).map(|_| ())
     }
 }
 
@@ -115,6 +118,7 @@ struct Attempt {
     graph: Option<FunctionGraph>,
     identity_calls: usize,
     inlined: InlineStats,
+    emission_inline_complete: bool,
 }
 
 fn prepare(
@@ -132,6 +136,7 @@ fn prepare(
         graph: None,
         identity_calls: 0,
         inlined: InlineStats::default(),
+        emission_inline_complete: false,
     };
     if !work.reserve(source.len()) {
         return Ok(attempt);
@@ -195,6 +200,7 @@ fn prepare(
         kfrc_son::optimize_specialized_graph(&mut graph)
             .map_err(|error| fail("simplification", error.to_string()))?;
     }
+    attempt.emission_inline_complete = !emission_needs_retry(&graph, provider, &attempt.inlined);
     attempt.graph = Some(graph);
     Ok(attempt)
 }
@@ -232,6 +238,7 @@ fn run(
     graphs: &mut CrateGraphs,
     roots: &BTreeSet<String>,
     limits: inline_cost::Limits,
+    pool: &WorkPool,
 ) -> Result<report::Summary, CompileError> {
     let policy = inline_cost::policy().map_err(|message| CompileError {
         symbol: "crate".into(),
@@ -243,7 +250,7 @@ fn run(
         .map(|symbol| graphs.bodies[symbol].len())
         .sum();
     let limit = limits.preparation_account(reachable_nodes);
-    run_with_reachable(graphs, &reachable_set, limit, policy, &limits)
+    run_with_reachable(graphs, &reachable_set, limit, policy, &limits, pool)
 }
 
 #[cfg(test)]
@@ -255,7 +262,48 @@ fn run_with_configuration(
     limits: &inline_cost::Limits,
 ) -> Result<report::Summary, CompileError> {
     let reachable_set = reachable(graphs, roots);
-    run_with_reachable(graphs, &reachable_set, limit, policy, limits)
+    let pool = WorkPool::new(1);
+    run_with_reachable(graphs, &reachable_set, limit, policy, limits, &pool)
+}
+
+fn commit_attempt(
+    graphs: &mut CrateGraphs,
+    ready: &mut BTreeSet<String>,
+    summary: &mut report::Summary,
+    symbol: String,
+    mut row: report::Row,
+    attempt: Attempt,
+) -> Result<(), CompileError> {
+    row.identity_calls_folded = attempt.identity_calls;
+    row.calls_inlined = attempt.inlined.calls_inlined;
+    row.record_skips(&attempt.inlined);
+    let Some(candidate) = attempt.graph else {
+        row.outcome = "work_budget";
+        summary.record(row);
+        return Ok(());
+    };
+    row.candidate(&candidate);
+    let source = &graphs.bodies[&symbol];
+    if candidate.symbol != source.symbol || candidate.abi != source.abi {
+        return Err(CompileError {
+            symbol,
+            message: "bottom-up preparation changed its function boundary".into(),
+        });
+    }
+    let changed = attempt.identity_calls + attempt.inlined.calls_inlined != 0;
+    row.emission_inline_complete = attempt.emission_inline_complete;
+    if changed {
+        row.outcome = "published";
+        row.final_nodes = row.candidate_nodes;
+        row.final_calls = row.candidate_calls;
+        graphs.bodies.insert(symbol.clone(), candidate);
+    }
+    ready.insert(symbol.clone());
+    if row.emission_inline_complete {
+        graphs.inlining_complete.insert(symbol);
+    }
+    summary.record(row);
+    Ok(())
 }
 
 fn run_with_reachable(
@@ -264,62 +312,92 @@ fn run_with_reachable(
     limit: usize,
     policy: kfrc_son::InlineCostPolicy,
     limits: &inline_cost::Limits,
+    pool: &WorkPool,
 ) -> Result<report::Summary, CompileError> {
-    let order = schedule::postorder(&graphs.bodies, reachable);
+    let levels = schedule::levels(&graphs.bodies, reachable);
+    let component_count: usize = levels.iter().map(Vec::len).sum();
     let mut summary =
-        report::Summary::new(graphs.bodies.len(), reachable.len(), order.len(), limit);
+        report::Summary::new(graphs.bodies.len(), reachable.len(), component_count, limit);
     let mut work = Work { limit, used: 0 };
     let mut ready = BTreeSet::new();
-    for component in order {
-        for symbol in component.members {
-            let source = &graphs.bodies[&symbol];
-            let mut row = summary.row(source);
-            if component.recursive {
-                row.outcome = "recursive";
-                summary.record(row);
-                continue;
+    for level in levels {
+        let mut batch = Vec::new();
+        for component in level {
+            for symbol in component.members {
+                let source = &graphs.bodies[&symbol];
+                let mut row = summary.row(source);
+                if component.recursive {
+                    row.outcome = "recursive";
+                    summary.record(row);
+                    continue;
+                }
+                if !row.has_source_calls {
+                    ready.insert(symbol.clone());
+                    graphs.inlining_complete.insert(symbol);
+                    row.emission_inline_complete = true;
+                    summary.record(row);
+                    continue;
+                }
+                batch.push((symbol, row));
             }
-            if !row.has_source_calls {
-                ready.insert(symbol.clone());
-                graphs.inlining_complete.insert(symbol);
-                row.emission_inline_complete = true;
-                summary.record(row);
-                continue;
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        // Independent SCCs at the same topological level read only finalized
+        // bodies from strictly lower levels. Run them in parallel when enough
+        // budget remains to guarantee identical per-function invocation caps,
+        // and fall back sequentially only if a trailing item crosses the cap.
+        if pool.threads() > 1 && batch.len() > 1 && work.remaining() >= limits.invocation_nodes {
+            let parallel_limit = work.remaining();
+            let symbols: Vec<String> = batch.iter().map(|(s, _)| s.clone()).collect();
+            let snapshot = Arc::new((std::mem::take(graphs), std::mem::take(&mut ready)));
+            let limits_copy = *limits;
+            let worker_snapshot = snapshot.clone();
+            let results = pool.map(symbols, move |symbol| {
+                let (ref g, ref r) = *worker_snapshot;
+                let source = &g.bodies[&symbol];
+                let provider = PreparedGraphs {
+                    graphs: g,
+                    ready: r,
+                };
+                let mut local_work = Work {
+                    limit: parallel_limit,
+                    used: 0,
+                };
+                let attempt = prepare(source, &provider, &mut local_work, policy, &limits_copy);
+                (attempt, local_work.used)
+            });
+            let (restored_graphs, restored_ready) = Arc::try_unwrap(snapshot)
+                .ok()
+                .expect("all CGSCC workers finished level epoch");
+            *graphs = restored_graphs;
+            ready = restored_ready;
+
+            for ((symbol, row), (attempt_res, used)) in batch.into_iter().zip(results) {
+                let attempt = if work.remaining() >= limits.invocation_nodes.max(used) {
+                    work.account(used);
+                    attempt_res?
+                } else {
+                    let source = &graphs.bodies[&symbol];
+                    let provider = PreparedGraphs {
+                        graphs,
+                        ready: &ready,
+                    };
+                    prepare(source, &provider, &mut work, policy, limits)?
+                };
+                commit_attempt(graphs, &mut ready, &mut summary, symbol, row, attempt)?;
             }
-            let provider = PreparedGraphs {
-                graphs,
-                ready: &ready,
-            };
-            let attempt = prepare(source, &provider, &mut work, policy, limits)?;
-            row.identity_calls_folded = attempt.identity_calls;
-            row.calls_inlined = attempt.inlined.calls_inlined;
-            row.record_skips(&attempt.inlined);
-            let Some(candidate) = attempt.graph else {
-                row.outcome = "work_budget";
-                summary.record(row);
-                continue;
-            };
-            row.candidate(&candidate);
-            if candidate.symbol != source.symbol || candidate.abi != source.abi {
-                return Err(CompileError {
-                    symbol: symbol.clone(),
-                    message: "bottom-up preparation changed its function boundary".into(),
-                });
+        } else {
+            for (symbol, row) in batch {
+                let source = &graphs.bodies[&symbol];
+                let provider = PreparedGraphs {
+                    graphs,
+                    ready: &ready,
+                };
+                let attempt = prepare(source, &provider, &mut work, policy, limits)?;
+                commit_attempt(graphs, &mut ready, &mut summary, symbol, row, attempt)?;
             }
-            let changed = attempt.identity_calls + attempt.inlined.calls_inlined != 0;
-            row.emission_inline_complete =
-                !emission_needs_retry(&candidate, &provider, &attempt.inlined);
-            if changed {
-                row.outcome = "published";
-                row.final_nodes = row.candidate_nodes;
-                row.final_calls = row.candidate_calls;
-                graphs.bodies.insert(symbol.clone(), candidate);
-            }
-            ready.insert(symbol.clone());
-            if row.emission_inline_complete {
-                graphs.inlining_complete.insert(symbol);
-            }
-            summary.record(row);
         }
     }
     graphs.collect_references();

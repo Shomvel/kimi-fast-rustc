@@ -1,11 +1,14 @@
 //! Reachability and CGU ownership are decisions over the whole crate. Every
 //! function is compiled once; live machine/data relocations decide emission.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::codegen::{self, CompileError, CrateGraphs, CrateProvider};
 use crate::machine::CompiledFunction;
+use crate::parallel::WorkPool;
 use crate::program_data::{self, ProgramData};
+use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{DataBinding, DataObject, EncodedFunction};
 use kfrc_object::{ObjectFunction, SymbolBinding};
 
@@ -62,15 +65,47 @@ fn function_owners(jobs: &[CguJob]) -> BTreeMap<String, (usize, SymbolBinding)> 
     owners
 }
 
+struct EmissionQueue {
+    jobs: Vec<CguJob>,
+    data: ProgramData,
+    live_data: HashSet<String>,
+    enqueued: HashSet<String>,
+    ready: VecDeque<String>,
+    in_flight: usize,
+    compiled: BTreeMap<String, EncodedFunction>,
+    error: Option<(usize, CompileError)>,
+    aborted: bool,
+}
+
+impl EmissionQueue {
+    fn discover(&mut self, owners: &BTreeMap<String, (usize, SymbolBinding)>, initial: Vec<String>) {
+        let mut pending = initial;
+        while let Some(symbol) = pending.pop() {
+            if let Some(object) = self.data.objects.get(&symbol) {
+                if self.live_data.insert(symbol) {
+                    pending.extend(
+                        object
+                            .relocations
+                            .iter()
+                            .map(|relocation| relocation.target.clone()),
+                    );
+                }
+            } else if owners.contains_key(&symbol) && self.enqueued.insert(symbol.clone()) {
+                self.ready.push_back(symbol);
+            }
+        }
+    }
+}
+
 pub(crate) fn compile(
     mut jobs: Vec<CguJob>,
-    threads: usize,
-    graphs: &CrateGraphs,
-    adapters: &BTreeMap<String, CompiledFunction>,
+    pool: &WorkPool,
+    graphs: Arc<CrateGraphs>,
+    adapters: Arc<BTreeMap<String, CompiledFunction>>,
 ) -> Vec<Result<CompiledCgu, CompileError>> {
-    let owners = function_owners(&jobs);
+    let owners = Arc::new(function_owners(&jobs));
     let mut data = graphs.data.clone();
-    let mut pending = BTreeSet::new();
+    let mut initial_pending = BTreeSet::new();
     for (cgu, job) in jobs.iter_mut().enumerate() {
         for object in std::mem::take(&mut job.data_objects) {
             if !object.unnamed_address || object.binding != DataBinding::Local {
@@ -80,58 +115,129 @@ pub(crate) fn compile(
                 return failed(jobs.len(), cgu, error);
             }
         }
-        pending.extend(job.needed.iter().cloned());
+        initial_pending.extend(job.needed.iter().cloned());
     }
-    let mut compiled = BTreeMap::<String, EncodedFunction>::new();
-    let mut live_data = BTreeSet::new();
-    loop {
-        let mut ready = BTreeSet::new();
-        while let Some(symbol) = pending.pop_first() {
-            if let Some(object) = data.objects.get(&symbol) {
-                if live_data.insert(symbol) {
-                    pending.extend(
-                        object
-                            .relocations
-                            .iter()
-                            .map(|relocation| relocation.target.clone()),
-                    );
+    let cgu_count = jobs.len();
+    let mut queue = EmissionQueue {
+        jobs,
+        data,
+        live_data: HashSet::default(),
+        enqueued: HashSet::default(),
+        ready: VecDeque::new(),
+        in_flight: 0,
+        compiled: BTreeMap::new(),
+        error: None,
+        aborted: false,
+    };
+    queue.discover(&owners, initial_pending.into_iter().collect());
+
+    let shared = Arc::new((Mutex::new(queue), Condvar::new()));
+    let worker_shared = shared.clone();
+    let worker_owners = owners.clone();
+    let worker_graphs = graphs.clone();
+    let worker_adapters = adapters.clone();
+
+    // Single dynamic worklist across the persistent pool: newly discovered
+    // internal callees are queued immediately without wave barriers or
+    // worker-pool restarts.
+    pool.run_epoch(Arc::new(move || {
+        let (lock, cv) = &*worker_shared;
+        loop {
+            let symbol = {
+                let mut q = lock.lock().unwrap();
+                loop {
+                    if q.aborted || q.error.is_some() {
+                        return;
+                    }
+                    if let Some(symbol) = q.ready.pop_front() {
+                        q.in_flight += 1;
+                        break symbol;
+                    }
+                    if q.in_flight == 0 {
+                        cv.notify_all();
+                        return;
+                    }
+                    q = cv.wait(q).unwrap();
                 }
-            } else if owners.contains_key(&symbol) && !compiled.contains_key(&symbol) {
-                ready.insert(symbol);
+            };
+            struct InFlightGuard<'a>(&'a Mutex<EmissionQueue>, &'a Condvar, bool);
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.2 {
+                        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                        q.in_flight = q.in_flight.saturating_sub(1);
+                        q.aborted = true;
+                        self.1.notify_all();
+                    }
+                }
             }
-        }
-        if ready.is_empty() {
-            break;
-        }
-        let batch = crate::parallel::map(ready.into_iter().collect(), threads, |symbol| {
-            let provider = CrateProvider { all: graphs };
-            let result = if let Some(adapter) = adapters.get(&symbol) {
+            let mut guard = InFlightGuard(lock, cv, false);
+            let provider = CrateProvider {
+                all: &worker_graphs,
+            };
+            let result = if let Some(adapter) = worker_adapters.get(&symbol) {
                 Ok(adapter.clone())
             } else {
                 let start = provider.emission_graph(&symbol);
                 codegen::compile_function(start.graph.clone(), &provider, start.inlining_complete)
             };
-            (symbol, result)
-        });
-        for (symbol, result) in batch {
-            let owner = owners[&symbol].0;
-            let (function, objects) = match result {
-                Ok(result) => result,
-                Err(error) => return failed(jobs.len(), owner, error),
-            };
-            for object in objects {
-                if object.binding != DataBinding::Local {
-                    jobs[owner].needed.insert(object.symbol.clone());
-                    pending.insert(object.symbol.clone());
+            let owner = worker_owners[&symbol].0;
+            let mut q = lock.lock().unwrap();
+            q.in_flight -= 1;
+            guard.2 = true;
+            if q.error.is_some() {
+                if q.in_flight == 0 {
+                    cv.notify_all();
                 }
-                if let Err(error) = data.insert(object, owner) {
-                    return failed(jobs.len(), owner, error);
+                continue;
+            }
+            match result {
+                Err(error) => {
+                    q.error = Some((owner, error));
+                    cv.notify_all();
+                }
+                Ok((function, objects)) => {
+                    let mut newly_discovered = Vec::new();
+                    for object in objects {
+                        if object.binding != DataBinding::Local {
+                            q.jobs[owner].needed.insert(object.symbol.clone());
+                            newly_discovered.push(object.symbol.clone());
+                        }
+                        if let Err(error) = q.data.insert(object, owner) {
+                            q.error = Some((owner, error));
+                            cv.notify_all();
+                            break;
+                        }
+                    }
+                    if q.error.is_some() {
+                        continue;
+                    }
+                    newly_discovered.extend(function.references().map(str::to_owned));
+                    q.compiled.insert(symbol, function);
+                    let before = q.ready.len();
+                    q.discover(&worker_owners, newly_discovered);
+                    if q.ready.len() > before || q.in_flight == 0 {
+                        cv.notify_all();
+                    }
                 }
             }
-            function_references(&function, &mut pending);
-            compiled.insert(symbol, function);
         }
+    }));
+
+    let (lock, _) = Arc::try_unwrap(shared)
+        .ok()
+        .expect("all emission workers finished epoch");
+    let queue = lock.into_inner().unwrap();
+    if let Some((owner, error)) = queue.error {
+        return failed(cgu_count, owner, error);
     }
+    let EmissionQueue {
+        mut jobs,
+        mut data,
+        mut compiled,
+        ..
+    } = queue;
+    let owners = Arc::try_unwrap(owners).expect("owners no longer shared");
     // Layout-generated constants join the same pool. Rewrite the final code's
     // symbolic relocations before writing objects; machine bytes do not change.
     let aliases = data.canonicalize();
@@ -191,10 +297,10 @@ fn assemble(
                                 .map(|relocation| relocation.target.clone()),
                         );
                     }
-                } else if let Some(&(owner, _)) = owners.get(&symbol) {
-                    if owner != cgu {
-                        functions_promoted.insert(symbol);
-                    }
+                } else if let Some(&(owner, _)) = owners.get(&symbol)
+                    && owner != cgu
+                {
+                    functions_promoted.insert(symbol);
                 }
             }
         }
@@ -280,19 +386,20 @@ mod tests {
             }],
             ..Default::default()
         };
-        let adapters = BTreeMap::from([
+        let adapters = Arc::new(BTreeMap::from([
             ("a".into(), (a, vec![table.clone()])),
             ("b".into(), (b, Vec::new())),
             ("c".into(), (function("c", &[]), Vec::new())),
             ("z".into(), (function("z", &[]), Vec::new())),
-        ]);
+        ]));
         // The erased function has no compilable body. Eagerly compiling all
         // source functions, or confusing source symbols with roots, fails here.
+        let pool = WorkPool::new(1);
         let result = compile(
             vec![job(&["a", "b", "c", "dead", "z"], &["a", "z"])],
-            1,
-            &CrateGraphs::default(),
-            &adapters,
+            &pool,
+            Arc::new(CrateGraphs::default()),
+            adapters,
         )
         .pop()
         .unwrap()
@@ -324,11 +431,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        let adapters = BTreeMap::from([
+        let adapters = Arc::new(BTreeMap::from([
             ("root".into(), (root, vec![table])),
             ("private".into(), (function("private", &[]), Vec::new())),
             ("callback".into(), (function("callback", &[]), Vec::new())),
-        ]);
+        ]));
         let mut jobs = vec![
             job(&["private", "callback"], &[]),
             job(&["root", "private"], &["root"]),
@@ -344,7 +451,8 @@ mod tests {
             }],
             ..Default::default()
         });
-        let result: Vec<_> = compile(jobs, 1, &CrateGraphs::default(), &adapters)
+        let pool = WorkPool::new(1);
+        let result: Vec<_> = compile(jobs, &pool, Arc::new(CrateGraphs::default()), adapters)
             .into_iter()
             .map(Result::unwrap)
             .collect();
