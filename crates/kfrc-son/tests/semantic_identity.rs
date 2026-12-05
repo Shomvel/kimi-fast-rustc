@@ -76,6 +76,7 @@ fn exact_parameter_return_folds_with_zero_inline_budget_and_independent_types() 
             max_callee_nodes: 0,
             copy_anonymous_constants: false,
             max_loop_constant_bytes: 0,
+            ..InlineBudget::default()
         };
         assert_eq!(
             inline_calls(&mut caller.graph, &functions, budget)
