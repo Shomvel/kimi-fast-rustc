@@ -279,7 +279,61 @@ flowchart LR
 
 ---
 
-## 6. 验收标准与消融协议
+## 6. 结合 RSU 冲击编译速度 10× 的系统路线图（CT-1 – CT-6）
+
+RSU-1–RSU-7 的主目标是释放 Rust 语义以压低运行期 `instructions:u` 与 `.text`；如果只追求“编译速度比 LLVM 快一个数量级（10×）”，需要同时按 Amdahl 定律拆清**后端 codegen 10×** 与**端到端构建 10×** 两层边界，并识别 RSU 中**直接加速编译**的杠杆与**需要防编译退化**的边界。
+
+### 6.1 Amdahl 边界与 RSU 联动关系
+
+1. **后端 10× vs 端到端 10× 的硬边界**：
+   - 据 [goals/compile-time.md](../design/goals/compile-time.md#前端)，stock `rustc` 前端在 `release` 中占约 **25%**、在 `dev` 中占约 **50%**、在 `check` 中占约 **90%**。
+   - 因此，只要仍寄生在 stock `rustc` 前端之后，**纯后端提速的端到端上限约为 release 3–4×、dev ~2×**；要实现端到端 10×，必须在达成**后端 10×** 的同时叠加跨 crate 复用/缓存与前端流水线去瓶颈。
+2. **RSU 与编译速度的双向关系**：
+   - **正向加速编译的 RSU 项**：
+     - **RSU-1（早剪枝 + 冷热分级）**：`Assume(false)` / `Never` / `#[cold]` 在 S 层尽早裁掉死控制流与识别冷路径，是实施**冷函数低档位直通编译（C5）**的先决条件；
+     - **RSU-6（S → L 语义事实桥接）**：让 L 级与机器层直接消费 S 层对齐/位界/非空事实，是**关掉 Cranelift 重复中端优化（`Optimization::Speed`）**而不显著损失热路径质量的前提；
+     - **RSU-7.1（定义级多态 R 层预优化）**：与 Answer-Key 去重结合，让泛型重 crate（`serde`、`regex-syntax` 等）摆脱每实例重跑全套 S 管线的开销（C1/C2）。
+   - **需设硬预算防编译退化的 RSU 项**：
+     - **RSU-2 / RSU-3 / RSU-4 / RSU-5**（别名、范围/`KnownBits`、字段权限、Load LICM）默认会增加分析遍历量；必须遵守 **C3（变化驱动 worklist + 确定性燃料上限）**，且**只在可达、非冷函数上执行**，避免为冷路径付出超线性编译代价。
+
+### 6.2 六项编译提速工作包（CT-1 – CT-6）
+
+| 编号 | 工作包 | 针对的当前瓶颈（`bef1255` 证据） | 与 RSU / C1–C6 的联动 |
+|---|---|---|---|
+| **CT-1** | **消除“双中端”与重复验证/分析重建** | [kfrc-cranelift/src/machine.rs:22-28](../../crates/kfrc-cranelift/src/machine.rs#L22-L28) 默认开启 `Optimization::Speed`（在 `kfrc-son` S+L 完整优化之后再跑一遍 Cranelift egraph GVN/LICM/RLE）；[pipeline.rs:223-308](../../crates/kfrc-son/src/pipeline.rs#L223-L308) 单函数执行两次 `optimize_graph` 与四次 `verify_pipeline_step`；[lower_layout.rs:215-260](../../crates/kfrc-son/src/lower_layout.rs#L215-L260) 中 `lane_promotion` / `cleanup` / `whole_pack` / `thread_variants` / `peel` / `byte_ladders` / `switches` 多次重建 `Uses`/`ControlFlow`。 | 借 **RSU-1 + RSU-6** 补齐 L 级局部简化后，对无循环/冷函数先切 Cranelift `Optimization::None`（仅 ISel + regalloc），并评估全局 `None` 消融；release 路径关闭中间 `verify_pipeline_step`（保留 debug/测试门禁），融合 L 级只读索引缓存。 |
+| **CT-2** | **按需懒优化 + 冷函数快通道** | [rustc_codegen_kfrc/src/lib.rs:150,194,259](../../crates/rustc_codegen_kfrc/src/lib.rs#L150) 在 CGSCC 内联与可达性裁剪（[lib.rs:295,316](../../crates/rustc_codegen_kfrc/src/lib.rs#L295)）之前，即对全 crate 所有 mono item 跑完重型 `prepare_graph`（完整 S 管线），大量随后被内联消失的薄包装与不可达/冷函数白白消耗 CPU。 | 联动 **RSU-1.3（`#[cold]` / `Never`）** 与 **C5 / C6**：提取阶段只建未优化 S 图与廉价摘要；可达性筛选后仅对存活且非冷的函数跑完整 S/L 优化；`#[cold]`、panic/fmt/`Display`/`Debug` 路径跳过循环展开/PRE/peel 与 Cranelift egraph，走极简快通道。 |
+| **CT-3** | **多态 R 层预优化 + Answer-Key 去重 + 跨 crate 缓存** | [convert/definition.rs:36-59](../../crates/rustc_codegen_kfrc/src/convert/definition.rs#L36-L59) 将带 cleanup 块 / `spread_arg` 等泛型体全部退回单态化路径，且 [pipeline.rs:5-6](../../crates/kfrc-son/src/pipeline.rs#L5-L6) 尚未启用 R 层预优化；跨 crate / 跨 CGU 的重复泛型实例无 build 级内容寻址缓存。 | 直接扩展 **RSU-7.1** 并兑现 **C1 / C2**：放宽 R 层准入并每定义只优化一次；按 Answer Key（相同布局/ABI/drop/vtable 答案的不同 `T`）合并实例，减少 44%–98% 重复生成；建立 build 级内容寻址缓存消除 `LocalCopy` 与 ThinLTO 风格重复编译。 |
+| **CT-4** | **Dev/Debug 档 TPDE 式单遍后端（`kfrc-x86`）** | 当前 `-O0`/dev 仍完整经过 SoN + Cranelift 管线（regalloc2 与多层 IR 转换开销远高于单遍直出）。 | 落实 [goals/compile-time.md](../design/goals/compile-time.md#构建模式)：`-O0`/dev 构建直接从 `kfrc-body` 经 `kfrc-x86` 单遍指令选择 + 极简线性寄存器分配直接编码，跳过 S 级优化与 Cranelift（对标 TPDE 比 LLVM `-O0` 后端快 8–26× 的结构上限）。 |
+| **CT-5** | **Release 档轻量原生 x86_64 后端替代 Cranelift** | 大函数（如 `regex-syntax`）后端耗时集中在 Cranelift IR 翻译、egraph 与 regalloc2 回溯分配。 | 在 **RSU-1–RSU-6 + CT-1/CT-2** 把高价值语义优化、SSA 精简与冷热分离沉淀到 `kfrc-son` 后，用面向 x86_64 定制的 `kfrc-x86`（单遍 ISel + 快速线性扫描/轻量着色分配）替代 Cranelift，支撑 release 后端本身向 10× 逼近。 |
+| **CT-6** | **突破 `rustc` 前端天花板（端到端 10×）** | 仅换后端无法绕过 stock `rustc` 的串行 MIR 优化（占 release 前端 15–22%）、重复 metadata 解码与单线程 typeck。 | 兑现 **C4** 与 [goals/compile-time.md](../design/goals/compile-time.md#前端)：保持 `-Zmir-opt-level=0`、接口（`rmeta`）早于函数体优化发布、metadata 惰性/跨构建共享解码、crate 内按 typeck root 并行，配合 `mold`/`lld` 链接消除末段串行瓶颈。 |
+
+### 6.3 推荐推进顺序与编译速度消融诊断
+
+```mermaid
+flowchart LR
+  P0["Step 0: KFRC_PHASE_TIMINGS 热点剖析<br/>(extract / prep / cgscc / attrs / emit)"]
+  CT1["CT-1: 停双中端 + 关 release 中间 verify<br/>+ L 级索引共享"]
+  CT2["CT-2: 懒优化 + RSU-1.3 冷函数快通道"]
+  CT3["CT-3: RSU-7.1 R 层预优化<br/>+ Answer-Key 去重 + 跨 crate 缓存"]
+  CT4["CT-4: Dev 档 kfrc-x86 单遍后端"]
+  CT5["CT-5: Release 档 kfrc-x86 替代 Cranelift"]
+  CT6["CT-6: C4 接口先行 + 并行前端 + 快速链接"]
+
+  P0 --> CT1 --> CT2 --> CT3
+  CT1 --> CT5
+  CT2 --> CT5
+  P0 --> CT4
+  CT3 --> CT6
+  CT5 --> CT6
+```
+
+- **先测后改（Step 0）**：任何编译提速改动落地前，先在 `regex-syntax`、`semver`、`serde_json` 等大/中型 crate 上开启 `KFRC_PHASE_TIMINGS=1` 与 PMU `instructions:u` 采集五段（`extract / prep / cgscc / attrs / emit`）占比，区分瓶颈在 `kfrc-son`、Cranelift 还是 `rustc` 前端。
+- **快赢组合（CT-1 + CT-2）**：无需替换机器层即可直接在现役管线落地，优先把 `regex-syntax` 的 `compile_wall` / `compile_insn` 拉到显著低于 LLVM，同时验证热路径运行期 `instructions:u` 不退化。
+- **数量级跃迁（CT-3 + CT-4/CT-5 + CT-6）**：用多态去重/缓存（削减编译工作总量）+ 原生单遍/轻量 `kfrc-x86`（削减单函数机器层成本）+ 前端并行与接口先行（突破 Amdahl 下界）三路叠加，系统逼近后端与端到端 10× 目标。
+
+---
+
+## 7. 验收标准与消融协议
 
 遵循 [docs/plan/README.md](README.md#验收) 的统一口径，每个工作包的落地 PR 必须满足：
 
