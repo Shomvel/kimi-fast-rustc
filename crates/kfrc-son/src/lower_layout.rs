@@ -31,6 +31,7 @@ mod variant_lanes;
 mod variant_scalar;
 mod variant_switch;
 mod variants;
+mod vector_chunks;
 mod whole_pack;
 
 use demand::{Demand, Key as DemandKey};
@@ -331,9 +332,11 @@ enum Parts {
     // Only created for loads whose original users all demand the tag. Keeping
     // this distinct prevents an incomplete enum from being materialized.
     VariantTag(VariantScalar),
-    // A captured physical tag, used only by semantic tag queries and proven
-    // refinements of payload fields represented by those same bytes.
+    /// A captured physical tag, used only by semantic tag queries and proven
+    /// refinements of payload fields represented by those same bytes.
     EncodedVariant(NodeId),
+    /// 1, 2, or 4 `u128` SSA chunks backing a 16-, 32-, or 64-byte integer SIMD vector.
+    VectorChunks(Vec<NodeId>),
 }
 
 struct LayoutLowering<'a> {

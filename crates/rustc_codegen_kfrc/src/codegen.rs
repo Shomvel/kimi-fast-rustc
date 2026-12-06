@@ -216,6 +216,13 @@ impl CrateGraphs {
                         references.insert(target.clone());
                         self.address_taken.insert(target.clone());
                     }
+                    kfrc_son::Opcode::Simd128 => {
+                        if let Some(sym) = kfrc_body::Simd128Op::from_payload(graph.payload(node))
+                            .and_then(kfrc_body::Simd128Op::helper_symbol)
+                        {
+                            references.insert(sym.to_owned());
+                        }
+                    }
                     _ => {}
                 }
             }

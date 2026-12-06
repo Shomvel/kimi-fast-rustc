@@ -229,7 +229,10 @@ pub(super) fn run(
             && Arguments::supports_source(source)
             && (frame.is_preparation()
                 || (original_size > budget.max_callee_nodes && !sole)
-                || matches!(policy, InlineCostPolicy::Residual { .. })
+                || matches!(
+                    policy,
+                    InlineCostPolicy::Residual { .. } | InlineCostPolicy::CallSiteResidual { .. }
+                )
                 || provider.graph(&target.symbol).is_none()
                 || has_local_data);
         if !could_prepare {
@@ -241,7 +244,12 @@ pub(super) fn run(
                 continue;
             }
             if (!policy.uses_size()
-                || (frame.is_preparation() && !matches!(policy, InlineCostPolicy::Residual { .. })))
+                || (frame.is_preparation()
+                    && !matches!(
+                        policy,
+                        InlineCostPolicy::Residual { .. }
+                            | InlineCostPolicy::CallSiteResidual { .. }
+                    )))
                 && size > budget.max_callee_nodes
                 && !sole
                 && !always
@@ -316,7 +324,11 @@ pub(super) fn run(
         }
         // Observe follows Legacy, including call-site preparation.
         if (!policy.uses_size()
-            || (frame.is_preparation() && !matches!(policy, InlineCostPolicy::Residual { .. })))
+            || (frame.is_preparation()
+                && !matches!(
+                    policy,
+                    InlineCostPolicy::Residual { .. } | InlineCostPolicy::CallSiteResidual { .. }
+                )))
             && size > budget.max_callee_nodes
             && !sole
             && !always
@@ -653,6 +665,7 @@ fn eligible(source: &FunctionGraph) -> bool {
                 | Opcode::FloatCompare
                 | Opcode::FloatCast
                 | Opcode::FloatIntrinsic
+                | Opcode::Simd128
                 | Opcode::SymbolAddress
                 | Opcode::ThreadLocalAddress
                 | Opcode::PointerCast

@@ -14,6 +14,99 @@ impl<'tcx> Converter<'tcx> {
         if input.lanes != result.lanes {
             return Err("SIMD binary operation has different input/output lengths".to_owned());
         }
+        // Native 128-bit SSE2 fast path for 16-, 32-, and 64-byte integer vectors.
+        if let Some(chunks) = Self::simd_chunks_128_count(input) {
+            let signed = matches!(input.element.kind(), ty::Int(_));
+            let native_op: Option<(kfrc_body::Simd128Op, bool)> = match (name, input.bits, signed) {
+                ("simd_and", _, _) => Some((kfrc_body::Simd128Op::BitAnd, false)),
+                ("simd_or", _, _) => Some((kfrc_body::Simd128Op::BitOr, false)),
+                ("simd_xor", _, _) => Some((kfrc_body::Simd128Op::BitXor, false)),
+                ("simd_add", 8, _) => Some((kfrc_body::Simd128Op::Add8, false)),
+                ("simd_add", 16, _) => Some((kfrc_body::Simd128Op::Add16, false)),
+                ("simd_add", 32, _) => Some((kfrc_body::Simd128Op::Add32, false)),
+                ("simd_add", 64, _) => Some((kfrc_body::Simd128Op::Add64, false)),
+                ("simd_sub", 8, _) => Some((kfrc_body::Simd128Op::Sub8, false)),
+                ("simd_sub", 16, _) => Some((kfrc_body::Simd128Op::Sub16, false)),
+                ("simd_sub", 32, _) => Some((kfrc_body::Simd128Op::Sub32, false)),
+                ("simd_sub", 64, _) => Some((kfrc_body::Simd128Op::Sub64, false)),
+                ("simd_eq", 8, _) => Some((kfrc_body::Simd128Op::CmpEq8, false)),
+                ("simd_eq", 16, _) => Some((kfrc_body::Simd128Op::CmpEq16, false)),
+                ("simd_eq", 32, _) => Some((kfrc_body::Simd128Op::CmpEq32, false)),
+                ("simd_eq", 64, _) => Some((kfrc_body::Simd128Op::CmpEq64, false)),
+                ("simd_ne", 8, _) => Some((kfrc_body::Simd128Op::CmpEq8, true)),
+                ("simd_ne", 16, _) => Some((kfrc_body::Simd128Op::CmpEq16, true)),
+                ("simd_ne", 32, _) => Some((kfrc_body::Simd128Op::CmpEq32, true)),
+                ("simd_ne", 64, _) => Some((kfrc_body::Simd128Op::CmpEq64, true)),
+                ("simd_gt", 8, true) => Some((kfrc_body::Simd128Op::CmpGtS8, false)),
+                ("simd_gt", 16, true) => Some((kfrc_body::Simd128Op::CmpGtS16, false)),
+                ("simd_gt", 32, true) => Some((kfrc_body::Simd128Op::CmpGtS32, false)),
+                ("simd_lt", 8, true) => Some((kfrc_body::Simd128Op::CmpLtS8, false)),
+                ("simd_lt", 16, true) => Some((kfrc_body::Simd128Op::CmpLtS16, false)),
+                ("simd_lt", 32, true) => Some((kfrc_body::Simd128Op::CmpLtS32, false)),
+                ("simd_gt", 8, false) => Some((kfrc_body::Simd128Op::CmpGtU8, false)),
+                ("simd_gt", 16, false) => Some((kfrc_body::Simd128Op::CmpGtU16, false)),
+                ("simd_gt", 32, false) => Some((kfrc_body::Simd128Op::CmpGtU32, false)),
+                ("simd_lt", 8, false) => Some((kfrc_body::Simd128Op::CmpLtU8, false)),
+                ("simd_lt", 16, false) => Some((kfrc_body::Simd128Op::CmpLtU16, false)),
+                ("simd_lt", 32, false) => Some((kfrc_body::Simd128Op::CmpLtU32, false)),
+                ("simd_ge", 8, true) => Some((kfrc_body::Simd128Op::CmpLtS8, true)),
+                ("simd_ge", 16, true) => Some((kfrc_body::Simd128Op::CmpLtS16, true)),
+                ("simd_ge", 32, true) => Some((kfrc_body::Simd128Op::CmpLtS32, true)),
+                ("simd_le", 8, true) => Some((kfrc_body::Simd128Op::CmpGtS8, true)),
+                ("simd_le", 16, true) => Some((kfrc_body::Simd128Op::CmpGtS16, true)),
+                ("simd_le", 32, true) => Some((kfrc_body::Simd128Op::CmpGtS32, true)),
+                ("simd_ge", 8, false) => Some((kfrc_body::Simd128Op::CmpLtU8, true)),
+                ("simd_ge", 16, false) => Some((kfrc_body::Simd128Op::CmpLtU16, true)),
+                ("simd_ge", 32, false) => Some((kfrc_body::Simd128Op::CmpLtU32, true)),
+                ("simd_le", 8, false) => Some((kfrc_body::Simd128Op::CmpGtU8, true)),
+                ("simd_le", 16, false) => Some((kfrc_body::Simd128Op::CmpGtU16, true)),
+                ("simd_le", 32, false) => Some((kfrc_body::Simd128Op::CmpGtU32, true)),
+                ("simd_imax", 8, false) => Some((kfrc_body::Simd128Op::MaxU8, false)),
+                ("simd_imin", 8, false) => Some((kfrc_body::Simd128Op::MinU8, false)),
+                ("simd_imax", 8, true) => Some((kfrc_body::Simd128Op::MaxS8, false)),
+                ("simd_imin", 8, true) => Some((kfrc_body::Simd128Op::MinS8, false)),
+                _ => None,
+            };
+            if let Some((op, invert)) = native_op {
+                let is_cmp = matches!(
+                    name,
+                    "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge"
+                );
+                if (!is_cmp && input.element != result.element)
+                    || (is_cmp
+                        && (input.bits != result.bits
+                            || !matches!(result.element.kind(), ty::Int(_) | ty::Uint(_))))
+                {
+                    return Err("SIMD operation has incompatible result lane type".to_owned());
+                }
+                let lhs = self.simd_read_chunks_128(args[0], input, chunks);
+                let rhs = self.simd_read_chunks_128(args[1], input, chunks);
+                let all_ones = if invert {
+                    let ff = self.intrinsic_constant(self.tcx.types.u8, 0xff);
+                    Some(self.intrinsic_temp(
+                        self.tcx.types.u128,
+                        Rvalue::Simd128(kfrc_body::Simd128Op::Splat8, vec![ff]),
+                    ))
+                } else {
+                    None
+                };
+                let mut out = Vec::with_capacity(chunks);
+                for (l, r) in lhs.into_iter().zip(rhs) {
+                    let mut v = self.intrinsic_temp(
+                        self.tcx.types.u128,
+                        Rvalue::Simd128(op, vec![l, r]),
+                    );
+                    if let Some(ones) = all_ones {
+                        v = self.intrinsic_temp(
+                            self.tcx.types.u128,
+                            Rvalue::Simd128(kfrc_body::Simd128Op::BitXor, vec![v, ones]),
+                        );
+                    }
+                    out.push(v);
+                }
+                return self.simd_write_chunks_128(destination, result, &out);
+            }
+        }
         if matches!(name, "simd_imax" | "simd_imin") {
             if input.element != result.element {
                 return Err("SIMD min/max has incompatible result lane type".to_owned());

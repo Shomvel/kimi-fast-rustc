@@ -58,6 +58,22 @@ impl Builder<'_> {
                     ValueType::Rust(ty),
                 ))
             }
+            Rvalue::Simd128(op, operands) => {
+                if operands.len() != op.arity() {
+                    return self.unsupported("simd128 operand arity");
+                }
+                let inputs = operands
+                    .iter()
+                    .map(|operand| self.operand(operand, block, control))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(self.graph.add_node(
+                    Opcode::Simd128,
+                    NodeId::NONE,
+                    &inputs,
+                    op.to_payload(),
+                    ValueType::Rust(ty),
+                ))
+            }
             Rvalue::BinaryOp(op, lhs, rhs) => {
                 let lhs_ty = self.operand_type(lhs);
                 if self.is_float(lhs_ty) {

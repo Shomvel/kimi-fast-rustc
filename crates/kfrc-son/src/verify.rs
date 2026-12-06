@@ -509,6 +509,16 @@ fn structural(graph: &FunctionGraph) -> Result<(), VerifyError> {
                 let expected = op.arity();
                 arity(node, &expected.to_string(), n, n == expected)?;
             }
+            Opcode::Simd128 => {
+                let op = kfrc_body::Simd128Op::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid simd128 payload".into(),
+                    },
+                )?;
+                let expected = op.arity();
+                arity(node, &expected.to_string(), n, n == expected)?;
+            }
             Opcode::Store => arity(node, "3", n, n == 3)?,
             op if op.integer_intrinsic_arity().is_some() => {
                 let expected = op.integer_intrinsic_arity().unwrap();
@@ -1247,6 +1257,76 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
                             "float intrinsic requires matching f32/f64 operands and result",
                         ));
                     }
+                }
+            }
+            Opcode::Simd128 => {
+                let op = kfrc_body::Simd128Op::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid simd128 payload".into(),
+                    },
+                )?;
+                let is_i128 = |id: NodeId| {
+                    rust_type(graph, id).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W128,
+                                ..
+                            }
+                        )
+                    })
+                };
+                if op.is_bitmask() {
+                    let is_i32 = rust_type(graph, node).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W32,
+                                ..
+                            }
+                        )
+                    });
+                    if !is_i128(inputs[0]) || !is_i32 {
+                        return Err(mismatch(
+                            node,
+                            "Simd128 bitmask requires 128-bit integer input and 32-bit integer result",
+                        ));
+                    }
+                } else if let Some(bits) = op.splat_bits() {
+                    let ok_in = rust_type(graph, inputs[0]).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int { width, .. } if width.bits(64) == bits
+                        )
+                    });
+                    if !ok_in || !is_i128(node) {
+                        return Err(mismatch(
+                            node,
+                            "Simd128 splat requires matching scalar integer input and 128-bit result",
+                        ));
+                    }
+                } else if op.is_shift_i32() {
+                    let is_i32_shift = rust_type(graph, inputs[1]).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W32,
+                                ..
+                            }
+                        )
+                    });
+                    if !is_i128(node) || !is_i128(inputs[0]) || !is_i32_shift {
+                        return Err(mismatch(
+                            node,
+                            "Simd128 lane shift requires 128-bit vector, 32-bit count, and 128-bit result",
+                        ));
+                    }
+                } else if !is_i128(node) || inputs.iter().any(|&input| !is_i128(input)) {
+                    return Err(mismatch(
+                        node,
+                        "Simd128 binary operation requires 128-bit integer operands and result",
+                    ));
                 }
             }
             Opcode::Compare => {

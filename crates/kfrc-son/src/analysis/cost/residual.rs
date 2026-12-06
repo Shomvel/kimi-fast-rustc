@@ -89,6 +89,7 @@ impl CostModel for ResidualCostModel {
             FloatDiv | FloatRem | FloatIntrinsic => {
                 if kind == CostKind::CodeSize { 2 } else { 12 }
             }
+            Simd128 => 1,
         };
         InstructionCost::Known(units)
     }

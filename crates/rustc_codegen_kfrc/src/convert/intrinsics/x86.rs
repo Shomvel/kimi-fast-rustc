@@ -85,6 +85,44 @@ impl<'tcx> Converter<'tcx> {
         }
     }
 
+    /// Resolves a compile-time scalar constant operand, tracing through local
+    /// copies or `IntToInt` casts in the current block (e.g. `IMM8 as i8` in
+    /// `core::arch::x86_64::_mm_clmulepi64_si128`).
+    fn resolve_const_scalar(&self, mut op: Operand) -> Option<u128> {
+        for _ in 0..8 {
+            match op {
+                Operand::Constant(cid) => {
+                    if let ConstantKind::Scalar(bits) = self.builder.constant(cid).kind {
+                        return Some(bits);
+                    }
+                    return None;
+                }
+                Operand::Copy(place) | Operand::Move(place)
+                    if self.builder.projection(place.projection).is_empty() =>
+                {
+                    let mut found = None;
+                    for stmt in self.builder.open_statements().iter().rev() {
+                        if let StatementKind::Assign(dst, rv) = stmt
+                            && dst.local == place.local
+                            && self.builder.projection(dst.projection).is_empty()
+                        {
+                            match rv {
+                                Rvalue::Use(src) | Rvalue::Cast(CastKind::IntToInt, src, _) => {
+                                    found = Some(*src);
+                                }
+                                _ => {}
+                            }
+                            break;
+                        }
+                    }
+                    op = found?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lower_x86_pclmulqdq(
         &mut self,
@@ -112,6 +150,23 @@ impl<'tcx> Converter<'tcx> {
                 "`{symbol}` requires i64x{} vector, got `{vec_ty}`",
                 pairs * 2
             ));
+        }
+
+        // Fast path: constant imm8 selector lowers directly to XMM-native
+        // `Simd128Op::Pclmul{00,01,10,11}` with zero GPR moves or stack slots.
+        if let Some(imm_bits) = self.resolve_const_scalar(args[2]) {
+            let op = kfrc_body::Simd128Op::from_pclmul_imm(imm_bits as u8);
+            let a_chunks = self.simd_read_chunks_128(args[0], simd, pairs);
+            let b_chunks = self.simd_read_chunks_128(args[1], simd, pairs);
+            let out: Vec<_> = a_chunks
+                .into_iter()
+                .zip(b_chunks)
+                .map(|(a, b)| {
+                    self.intrinsic_temp(self.tcx.types.u128, Rvalue::Simd128(op, vec![a, b]))
+                })
+                .collect();
+            self.simd_write_chunks_128(destination, simd, &out)?;
+            return Ok(Terminator::Goto(continuation));
         }
 
         let a_lanes = self.simd_read_lanes(args[0], simd);
@@ -293,57 +348,18 @@ impl<'tcx> Converter<'tcx> {
                 "`{symbol}` requires 8-bit x {total_lanes} vector, got `{vec_ty}`"
             ));
         }
-
-        // Snapshot `a` as an indexable `[i8; total_lanes]` array view.
-        let a_snapshot = self.intrinsic_temp(simd.ty, Rvalue::Use(args[0]));
-        let Operand::Copy(a_snapshot) = a_snapshot else {
-            unreachable!()
-        };
-        let a_array = self.simd_array_view(a_snapshot, simd);
-        let b_lanes = self.simd_read_lanes(args[1], simd);
-
-        let zero_elem = self.intrinsic_constant(simd.element, 0);
-        let mask_hi = self.intrinsic_constant(self.tcx.types.u8, 0x80);
-        let mask_lo = self.intrinsic_constant(self.tcx.types.u8, 0x0f);
-        let mut out_lanes = Vec::with_capacity(total_lanes);
-
-        for (i, b_val) in b_lanes.into_iter().enumerate() {
-            let b_u8 = self.intrinsic_cast(b_val, self.tcx.types.u8);
-            let hi = self.intrinsic_temp(
-                self.tcx.types.u8,
-                Rvalue::BinaryOp(BinaryOp::BitAnd, b_u8, mask_hi),
-            );
-            let is_zero = self.simd_nonzero(hi, self.tcx.types.u8);
-            let lo = self.intrinsic_temp(
-                self.tcx.types.u8,
-                Rvalue::BinaryOp(BinaryOp::BitAnd, b_u8, mask_lo),
-            );
-            let lane_base = (i / 16) * 16;
-            let idx_usize = if lane_base == 0 {
-                self.intrinsic_cast(lo, self.tcx.types.usize)
-            } else {
-                let base_c = self.intrinsic_constant(self.tcx.types.usize, lane_base as u128);
-                let lo_u = self.intrinsic_cast(lo, self.tcx.types.usize);
-                self.intrinsic_temp(
-                    self.tcx.types.usize,
-                    Rvalue::BinaryOp(BinaryOp::Add, lo_u, base_c),
-                )
-            };
-            let Operand::Copy(idx_place) = idx_usize else {
-                unreachable!()
-            };
-            let mut proj = self.builder.projection(a_array.projection).to_vec();
-            proj.push(ProjectionElem::Index(idx_place.local));
-            let elem_place = Place {
-                local: a_array.local,
-                projection: self.builder.add_projection(proj),
-            };
-            let fetched = self.intrinsic_temp(simd.element, Rvalue::Use(Operand::Copy(elem_place)));
-            let chosen = self.simd_choose(is_zero, simd.element, zero_elem, fetched);
-            out_lanes.push(chosen);
+        // Native 128-bit `Pshufb` per 16-byte lane (exact SSSE3/AVX2 semantics).
+        let chunks = total_lanes / 16;
+        let a_chunks = self.simd_read_chunks_128(args[0], simd, chunks);
+        let b_chunks = self.simd_read_chunks_128(args[1], simd, chunks);
+        let mut out_chunks = Vec::with_capacity(chunks);
+        for (a, b) in a_chunks.into_iter().zip(b_chunks) {
+            out_chunks.push(self.intrinsic_temp(
+                self.tcx.types.u128,
+                Rvalue::Simd128(kfrc_body::Simd128Op::Pshufb, vec![a, b]),
+            ));
         }
-
-        self.simd_write_lanes(destination, simd, &out_lanes)
+        self.simd_write_chunks_128(destination, simd, &out_chunks)
     }
 
     /// Lowers `llvm.x86.{sse2,avx2,avx512}.psad.bw` (sum of absolute differences
@@ -377,37 +393,21 @@ impl<'tcx> Converter<'tcx> {
         {
             return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
         }
-        let a = self.simd_read_lanes(args[0], a_simd);
-        let b = self.simd_read_lanes(args[1], b_simd);
-        let mut out_lanes = Vec::with_capacity(out_simd.lanes as usize);
-        for group in 0..(out_simd.lanes as usize) {
-            let mut sum = self.intrinsic_constant(self.tcx.types.u16, 0);
-            for j in 0..8 {
-                let av = self.intrinsic_cast(a[group * 8 + j], self.tcx.types.u8);
-                let bv = self.intrinsic_cast(b[group * 8 + j], self.tcx.types.u8);
-                let gt = self.intrinsic_temp(
-                    self.tcx.types.bool,
-                    Rvalue::BinaryOp(BinaryOp::Gt, av, bv),
-                );
-                let d1 = self.intrinsic_temp(
-                    self.tcx.types.u8,
-                    Rvalue::BinaryOp(BinaryOp::Sub, av, bv),
-                );
-                let d2 = self.intrinsic_temp(
-                    self.tcx.types.u8,
-                    Rvalue::BinaryOp(BinaryOp::Sub, bv, av),
-                );
-                let diff = self.simd_choose(gt, self.tcx.types.u8, d1, d2);
-                let diff16 = self.intrinsic_cast(diff, self.tcx.types.u16);
-                sum = self.intrinsic_temp(
-                    self.tcx.types.u16,
-                    Rvalue::BinaryOp(BinaryOp::Add, sum, diff16),
-                );
-            }
-            let lane = self.intrinsic_cast(sum, out_simd.element);
-            out_lanes.push(lane);
-        }
-        self.simd_write_lanes(destination, out_simd, &out_lanes)
+        let chunks = Self::simd_chunks_128_count(out_simd)
+            .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
+        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
+        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
+        let out: Vec<_> = a_chunks
+            .into_iter()
+            .zip(b_chunks)
+            .map(|(a, b)| {
+                self.intrinsic_temp(
+                    self.tcx.types.u128,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::PsadBw, vec![a, b]),
+                )
+            })
+            .collect();
+        self.simd_write_chunks_128(destination, out_simd, &out)
     }
 
     /// Lowers `llvm.x86.{ssse3,avx2,avx512}.pmadd.ub.sw` (multiply pairs of
@@ -441,46 +441,21 @@ impl<'tcx> Converter<'tcx> {
         {
             return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
         }
-        let a = self.simd_read_lanes(args[0], a_simd);
-        let b = self.simd_read_lanes(args[1], b_simd);
-        let i16_min = self.intrinsic_constant(self.tcx.types.i32, (-32768i32) as u32 as u128);
-        let i16_max = self.intrinsic_constant(self.tcx.types.i32, 32767u128);
-        let mut out_lanes = Vec::with_capacity(out_simd.lanes as usize);
-        for i in 0..(out_simd.lanes as usize) {
-            let a0_u8 = self.intrinsic_cast(a[2 * i], self.tcx.types.u8);
-            let a0 = self.intrinsic_cast(a0_u8, self.tcx.types.i32);
-            let b0_i8 = self.intrinsic_cast(b[2 * i], self.tcx.types.i8);
-            let b0 = self.intrinsic_cast(b0_i8, self.tcx.types.i32);
-            let p0 = self.intrinsic_temp(
-                self.tcx.types.i32,
-                Rvalue::BinaryOp(BinaryOp::Mul, a0, b0),
-            );
-            let a1_u8 = self.intrinsic_cast(a[2 * i + 1], self.tcx.types.u8);
-            let a1 = self.intrinsic_cast(a1_u8, self.tcx.types.i32);
-            let b1_i8 = self.intrinsic_cast(b[2 * i + 1], self.tcx.types.i8);
-            let b1 = self.intrinsic_cast(b1_i8, self.tcx.types.i32);
-            let p1 = self.intrinsic_temp(
-                self.tcx.types.i32,
-                Rvalue::BinaryOp(BinaryOp::Mul, a1, b1),
-            );
-            let sum = self.intrinsic_temp(
-                self.tcx.types.i32,
-                Rvalue::BinaryOp(BinaryOp::Add, p0, p1),
-            );
-            let too_high = self.intrinsic_temp(
-                self.tcx.types.bool,
-                Rvalue::BinaryOp(BinaryOp::Gt, sum, i16_max),
-            );
-            let clamped_hi = self.simd_choose(too_high, self.tcx.types.i32, i16_max, sum);
-            let too_low = self.intrinsic_temp(
-                self.tcx.types.bool,
-                Rvalue::BinaryOp(BinaryOp::Lt, clamped_hi, i16_min),
-            );
-            let clamped = self.simd_choose(too_low, self.tcx.types.i32, i16_min, clamped_hi);
-            let lane = self.intrinsic_cast(clamped, out_simd.element);
-            out_lanes.push(lane);
-        }
-        self.simd_write_lanes(destination, out_simd, &out_lanes)
+        let chunks = Self::simd_chunks_128_count(out_simd)
+            .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
+        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
+        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
+        let out: Vec<_> = a_chunks
+            .into_iter()
+            .zip(b_chunks)
+            .map(|(a, b)| {
+                self.intrinsic_temp(
+                    self.tcx.types.u128,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::PmaddUbSw, vec![a, b]),
+                )
+            })
+            .collect();
+        self.simd_write_chunks_128(destination, out_simd, &out)
     }
 
     /// Lowers `llvm.x86.{sse2,avx2,avx512}.pmadd.wd` (multiply pairs of
@@ -514,34 +489,21 @@ impl<'tcx> Converter<'tcx> {
         {
             return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
         }
-        let a = self.simd_read_lanes(args[0], a_simd);
-        let b = self.simd_read_lanes(args[1], b_simd);
-        let mut out_lanes = Vec::with_capacity(out_simd.lanes as usize);
-        for i in 0..(out_simd.lanes as usize) {
-            let a0_i16 = self.intrinsic_cast(a[2 * i], self.tcx.types.i16);
-            let a0 = self.intrinsic_cast(a0_i16, self.tcx.types.i32);
-            let b0_i16 = self.intrinsic_cast(b[2 * i], self.tcx.types.i16);
-            let b0 = self.intrinsic_cast(b0_i16, self.tcx.types.i32);
-            let p0 = self.intrinsic_temp(
-                self.tcx.types.i32,
-                Rvalue::BinaryOp(BinaryOp::Mul, a0, b0),
-            );
-            let a1_i16 = self.intrinsic_cast(a[2 * i + 1], self.tcx.types.i16);
-            let a1 = self.intrinsic_cast(a1_i16, self.tcx.types.i32);
-            let b1_i16 = self.intrinsic_cast(b[2 * i + 1], self.tcx.types.i16);
-            let b1 = self.intrinsic_cast(b1_i16, self.tcx.types.i32);
-            let p1 = self.intrinsic_temp(
-                self.tcx.types.i32,
-                Rvalue::BinaryOp(BinaryOp::Mul, a1, b1),
-            );
-            let sum = self.intrinsic_temp(
-                self.tcx.types.i32,
-                Rvalue::BinaryOp(BinaryOp::Add, p0, p1),
-            );
-            let lane = self.intrinsic_cast(sum, out_simd.element);
-            out_lanes.push(lane);
-        }
-        self.simd_write_lanes(destination, out_simd, &out_lanes)
+        let chunks = Self::simd_chunks_128_count(out_simd)
+            .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
+        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
+        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
+        let out: Vec<_> = a_chunks
+            .into_iter()
+            .zip(b_chunks)
+            .map(|(a, b)| {
+                self.intrinsic_temp(
+                    self.tcx.types.u128,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::PmaddWd, vec![a, b]),
+                )
+            })
+            .collect();
+        self.simd_write_chunks_128(destination, out_simd, &out)
     }
 
     /// Lowers `llvm.x86.{sse2,avx2,avx512}.pslli.d` (shift each 32-bit lane
@@ -565,27 +527,19 @@ impl<'tcx> Converter<'tcx> {
         if simd.bits != 32 {
             return Err(format!("{symbol} expects 32-bit lanes"));
         }
-        let a = self.simd_read_lanes(args[0], simd);
+        let chunks = Self::simd_chunks_128_count(simd)
+            .ok_or_else(|| format!("{symbol} unsupported vector width"))?;
+        let a_chunks = self.simd_read_chunks_128(args[0], simd, chunks);
         let count_u32 = self.intrinsic_cast(args[1], self.tcx.types.u32);
-        let limit = self.intrinsic_constant(self.tcx.types.u32, 32);
-        let in_range = self.intrinsic_temp(
-            self.tcx.types.bool,
-            Rvalue::BinaryOp(BinaryOp::Lt, count_u32, limit),
-        );
-        let zero = self.intrinsic_constant(simd.element, 0);
-        let mask31 = self.intrinsic_constant(self.tcx.types.u32, 31);
-        let safe_count = self.intrinsic_temp(
-            self.tcx.types.u32,
-            Rvalue::BinaryOp(BinaryOp::BitAnd, count_u32, mask31),
-        );
-        let mut out_lanes = Vec::with_capacity(simd.lanes as usize);
-        for lane in a {
-            let shifted = self.intrinsic_temp(
-                simd.element,
-                Rvalue::BinaryOp(BinaryOp::Shl, lane, safe_count),
-            );
-            out_lanes.push(self.simd_choose(in_range, simd.element, shifted, zero));
-        }
-        self.simd_write_lanes(destination, simd, &out_lanes)
+        let out: Vec<_> = a_chunks
+            .into_iter()
+            .map(|a| {
+                self.intrinsic_temp(
+                    self.tcx.types.u128,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::Shl32, vec![a, count_u32]),
+                )
+            })
+            .collect();
+        self.simd_write_chunks_128(destination, simd, &out)
     }
 }

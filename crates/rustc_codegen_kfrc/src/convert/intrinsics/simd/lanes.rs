@@ -72,6 +72,74 @@ impl<'tcx> Converter<'tcx> {
         Ok(())
     }
 
+    pub(in super::super) fn simd_chunks_128_count(vector: SimdType<'tcx>) -> Option<usize> {
+        let total_bits = vector.lanes.checked_mul(vector.bits)?;
+        match total_bits {
+            128 => Some(1),
+            256 => Some(2),
+            512 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Reads a 16-, 32-, or 64-byte SIMD value as 1, 2, or 4 `u128` chunks via
+    /// zero-slot representation transmutes (folded to pure SSA in layout lowering).
+    pub(in super::super) fn simd_read_chunks_128(
+        &mut self,
+        value: Operand,
+        _vector: SimdType<'tcx>,
+        chunks: usize,
+    ) -> Vec<Operand> {
+        let u128_ty = self.tcx.types.u128;
+        if chunks == 1 {
+            let u128_id = self.ty(u128_ty);
+            let v = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, value, u128_id));
+            return vec![v];
+        }
+        let arr_ty = Ty::new_array(self.tcx, u128_ty, chunks as u64);
+        let arr_id = self.ty(arr_ty);
+        let arr = self.intrinsic_temp(arr_ty, Rvalue::Cast(CastKind::Transmute, value, arr_id));
+        let Operand::Copy(arr_place) = arr else {
+            unreachable!()
+        };
+        (0..chunks as u64)
+            .map(|i| {
+                let place = self.simd_lane_place(arr_place, chunks as u64, i);
+                self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(place)))
+            })
+            .collect()
+    }
+
+    /// Writes 1, 2, or 4 `u128` chunks into a 16-, 32-, or 64-byte SIMD place
+    /// via zero-slot representation transmutes.
+    pub(in super::super) fn simd_write_chunks_128(
+        &mut self,
+        destination: Place,
+        vector: SimdType<'tcx>,
+        chunks: &[Operand],
+    ) -> Result<(), String> {
+        let vec_id = self.ty(vector.ty);
+        if chunks.len() == 1 {
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::Cast(CastKind::Transmute, chunks[0], vec_id),
+            ));
+            return Ok(());
+        }
+        let u128_ty = self.tcx.types.u128;
+        let u128_id = self.ty(u128_ty);
+        let arr_ty = Ty::new_array(self.tcx, u128_ty, chunks.len() as u64);
+        let arr = self.intrinsic_temp(
+            arr_ty,
+            Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u128_id), chunks.to_vec()),
+        );
+        self.builder.push_statement(StatementKind::Assign(
+            destination,
+            Rvalue::Cast(CastKind::Transmute, arr, vec_id),
+        ));
+        Ok(())
+    }
+
     pub(in super::super) fn simd_nonzero(&mut self, value: Operand, ty: Ty<'tcx>) -> Operand {
         let zero = self.intrinsic_constant(ty, 0);
         self.intrinsic_temp(

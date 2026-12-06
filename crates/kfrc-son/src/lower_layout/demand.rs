@@ -56,7 +56,8 @@ impl Demand {
 fn conservative_type(graph: &FunctionGraph, ty: TyId, demand: Demand) -> Demand {
     if !demand.is_none()
         && (matches!(graph.oracle.shape(ty), TypeShape::Array { .. })
-            || graph.oracle.semantic().is_opaque_union(ty))
+            || graph.oracle.semantic().is_opaque_union(ty)
+            || graph.oracle.semantic().is_vector(ty))
     {
         Demand::All
     } else {

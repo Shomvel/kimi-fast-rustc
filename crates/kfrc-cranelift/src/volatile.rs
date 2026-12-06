@@ -171,3 +171,72 @@ pub fn lower_clmul_u64(symbol: &str) -> EncodedFunction {
         relocations: Vec::new(),
     }
 }
+
+/// Native x86-64 SSSE3 PSHUFB helper (`CallConv::PreserveAll`: xmm0, xmm1 -> xmm0,
+/// zero clobbers). Emitted only when a `#[target_feature(enable = "ssse3" | "avx2")]`
+/// intrinsic (`llvm.x86.ssse3.pshuf.b.128` / `llvm.x86.avx2.pshuf.b`) references it.
+pub fn lower_pshufb_128(symbol: &str) -> EncodedFunction {
+    // pshufb %xmm1, %xmm0 (66 0f 38 00 c1)
+    // ret                 (c3)
+    const CODE: &[u8] = &[0x66, 0x0f, 0x38, 0x00, 0xc1, 0xc3];
+    EncodedFunction {
+        symbol: symbol.to_owned(),
+        bytes: CODE.to_vec(),
+        align: 16,
+        relocations: Vec::new(),
+    }
+}
+
+/// Native x86-64 PCLMULQDQ helper (`CallConv::PreserveAll`: xmm0, xmm1 -> xmm0,
+/// zero clobbers). Emitted only when a `#[target_feature(enable = "pclmulqdq")]`
+/// intrinsic (`llvm.x86.pclmulqdq*`) references it with constant selector `imm`.
+pub fn lower_pclmul_128(symbol: &str, imm: u8) -> EncodedFunction {
+    // pclmulqdq $imm, %xmm1, %xmm0 (66 0f 3a 44 c1 imm)
+    // ret                          (c3)
+    let code = vec![0x66, 0x0f, 0x3a, 0x44, 0xc1, imm, 0xc3];
+    EncodedFunction {
+        symbol: symbol.to_owned(),
+        bytes: code,
+        align: 16,
+        relocations: Vec::new(),
+    }
+}
+
+/// Native x86-64 SSE2 PSADBW helper (`CallConv::PreserveAll`: xmm0, xmm1 -> xmm0).
+pub fn lower_psadbw_128(symbol: &str) -> EncodedFunction {
+    // psadbw %xmm1, %xmm0 (66 0f f6 c1)
+    // ret                 (c3)
+    const CODE: &[u8] = &[0x66, 0x0f, 0xf6, 0xc1, 0xc3];
+    EncodedFunction {
+        symbol: symbol.to_owned(),
+        bytes: CODE.to_vec(),
+        align: 16,
+        relocations: Vec::new(),
+    }
+}
+
+/// Native x86-64 SSSE3 PMADDUBSW helper (`CallConv::PreserveAll`: xmm0, xmm1 -> xmm0).
+pub fn lower_pmaddubsw_128(symbol: &str) -> EncodedFunction {
+    // pmaddubsw %xmm1, %xmm0 (66 0f 38 04 c1)
+    // ret                    (c3)
+    const CODE: &[u8] = &[0x66, 0x0f, 0x38, 0x04, 0xc1, 0xc3];
+    EncodedFunction {
+        symbol: symbol.to_owned(),
+        bytes: CODE.to_vec(),
+        align: 16,
+        relocations: Vec::new(),
+    }
+}
+
+/// Native x86-64 SSE2 PMADDWD helper (`CallConv::PreserveAll`: xmm0, xmm1 -> xmm0).
+pub fn lower_pmaddwd_128(symbol: &str) -> EncodedFunction {
+    // pmaddwd %xmm1, %xmm0 (66 0f f5 c1)
+    // ret                  (c3)
+    const CODE: &[u8] = &[0x66, 0x0f, 0xf5, 0xc1, 0xc3];
+    EncodedFunction {
+        symbol: symbol.to_owned(),
+        bytes: CODE.to_vec(),
+        align: 16,
+        relocations: Vec::new(),
+    }
+}

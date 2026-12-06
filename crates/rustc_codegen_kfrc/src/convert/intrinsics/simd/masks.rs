@@ -25,6 +25,53 @@ impl<'tcx> Converter<'tcx> {
         if !byte_array && expected_bits > 64 {
             return Err("SIMD integer bitmasks wider than 64 bits are not implemented".to_owned());
         }
+        // Native SSE2 `vhigh_bits` (`pmovmskb`/`movmskps`/`movmskpd`) fast path
+        // for 16-, 32-, and 64-byte vectors returning an integer mask.
+        if !byte_array {
+            if let Some(chunks) = Self::simd_chunks_128_count(input) {
+                let op = match input.bits {
+                    8 => Some(kfrc_body::Simd128Op::Bitmask8),
+                    16 => Some(kfrc_body::Simd128Op::Bitmask16),
+                    32 => Some(kfrc_body::Simd128Op::Bitmask32),
+                    64 => Some(kfrc_body::Simd128Op::Bitmask64),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    let lanes_per_chunk = (128 / input.bits) as u128;
+                    let chunk_vals = self.simd_read_chunks_128(value, input, chunks);
+                    let mut acc: Option<Operand> = None;
+                    for (i, chunk) in chunk_vals.into_iter().enumerate() {
+                        let mask32 = self.intrinsic_temp(
+                            self.tcx.types.u32,
+                            Rvalue::Simd128(op, vec![chunk]),
+                        );
+                        let part = self.intrinsic_cast(mask32, result_ty);
+                        let shifted = if i == 0 {
+                            part
+                        } else {
+                            let shift =
+                                self.intrinsic_constant(result_ty, (i as u128) * lanes_per_chunk);
+                            self.intrinsic_temp(
+                                result_ty,
+                                Rvalue::BinaryOp(BinaryOp::Shl, part, shift),
+                            )
+                        };
+                        acc = Some(match acc {
+                            None => shifted,
+                            Some(prev) => self.intrinsic_temp(
+                                result_ty,
+                                Rvalue::BinaryOp(BinaryOp::BitOr, prev, shifted),
+                            ),
+                        });
+                    }
+                    self.builder.push_statement(StatementKind::Assign(
+                        destination,
+                        Rvalue::Use(acc.unwrap()),
+                    ));
+                    return Ok(());
+                }
+            }
+        }
         let (unsigned, _) = self.intrinsic_unsigned(input.element)?;
         let lanes = self.simd_read_lanes(value, input);
         let output_element = if byte_array {
@@ -100,8 +147,34 @@ impl<'tcx> Converter<'tcx> {
         args: &[Operand],
         destination: Place,
     ) -> Result<(), String> {
-        if mask.lanes != result.lanes || !matches!(mask.element.kind(), ty::Int(_)) {
-            return Err("SIMD select requires one signed mask lane per result lane".to_owned());
+        if mask.lanes != result.lanes || !matches!(mask.element.kind(), ty::Int(_) | ty::Uint(_)) {
+            return Err("SIMD select requires one integer mask lane per result lane".to_owned());
+        }
+        // Native 128-bit bitwise select `(mask & a) | (!mask & b) == b ^ (mask & (a ^ b))`
+        // when mask and result have matching lane widths and 16/32/64-byte total size.
+        if mask.bits == result.bits {
+            if let Some(chunks) = Self::simd_chunks_128_count(result) {
+                let ms = self.simd_read_chunks_128(args[0], mask, chunks);
+                let ls = self.simd_read_chunks_128(args[1], result, chunks);
+                let rs = self.simd_read_chunks_128(args[2], result, chunks);
+                let mut out = Vec::with_capacity(chunks);
+                for ((m, l), r) in ms.into_iter().zip(ls).zip(rs) {
+                    let diff = self.intrinsic_temp(
+                        self.tcx.types.u128,
+                        Rvalue::Simd128(kfrc_body::Simd128Op::BitXor, vec![l, r]),
+                    );
+                    let masked = self.intrinsic_temp(
+                        self.tcx.types.u128,
+                        Rvalue::Simd128(kfrc_body::Simd128Op::BitAnd, vec![m, diff]),
+                    );
+                    let chosen = self.intrinsic_temp(
+                        self.tcx.types.u128,
+                        Rvalue::Simd128(kfrc_body::Simd128Op::BitXor, vec![r, masked]),
+                    );
+                    out.push(chosen);
+                }
+                return self.simd_write_chunks_128(destination, result, &out);
+            }
         }
         let masks = self.simd_read_lanes(args[0], mask);
         let masks = masks

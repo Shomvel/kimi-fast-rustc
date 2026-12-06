@@ -114,6 +114,7 @@ pub(super) fn local_effect(
         | Opcode::FloatNeg
         | Opcode::FloatCompare
         | Opcode::FloatCast
-        | Opcode::FloatIntrinsic => MemoryEffects::None,
+        | Opcode::FloatIntrinsic
+        | Opcode::Simd128 => MemoryEffects::None,
     }
 }

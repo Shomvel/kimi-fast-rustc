@@ -10,6 +10,7 @@ mod float;
 mod intrinsics;
 mod memory;
 mod promote;
+mod simd;
 mod switch;
 
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
@@ -114,6 +115,10 @@ pub(crate) struct Exporter<'graph, 'function> {
     overflow_nodes: HashMap<(ProductKey, usize), NodeId>,
     /// Frame storage represented as SSA variables.
     promotion: promote::Promotion,
+    /// Cached canonical `I8X16` values for nodes produced or loaded for `Opcode::Simd128`.
+    xmm_values: HashMap<NodeId, Value>,
+    /// Load projections whose 128-bit result is consumed by `Opcode::Simd128`.
+    simd_i128_loads: kfrc_body::fx_hash::HashSet<NodeId>,
     machine: MachineOptions,
 }
 
@@ -145,6 +150,96 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             products: HashMap::default(),
             overflow_nodes: HashMap::default(),
             promotion: promote::Promotion::default(),
+            xmm_values: HashMap::default(),
+            simd_i128_loads: {
+                let is_i128_node = |n: NodeId| {
+                    graph.rust_type(n).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W128,
+                                ..
+                            }
+                        )
+                    })
+                };
+                let mut set = kfrc_body::fx_hash::HashSet::default();
+                let mut work = Vec::new();
+                for id in graph.ids() {
+                    match graph.op(id) {
+                        Opcode::Simd128 => {
+                            let r = graph.resolve(id);
+                            if is_i128_node(r) && set.insert(r) {
+                                work.push(r);
+                            }
+                            for &inp in graph.inputs(id) {
+                                let r = graph.resolve(inp);
+                                if is_i128_node(r) && set.insert(r) {
+                                    work.push(r);
+                                }
+                            }
+                        }
+                        Opcode::Load => {
+                            // Loads of u128 chunks from a vector-typed boundary slot stay in XMM.
+                            let addr = graph.resolve(graph.input(id, 1));
+                            let base = if graph.op(addr) == Opcode::PtrOffset {
+                                graph.resolve(graph.input(addr, 0))
+                            } else {
+                                addr
+                            };
+                            if let ValueType::LayoutValue(ty) = graph.value_type(base)
+                                && graph.oracle.semantic().is_vector(*ty)
+                            {
+                                if let Some(&proj) = schedule.projections.get(&(id, 2)) {
+                                    let r = graph.resolve(proj);
+                                    if is_i128_node(r) && set.insert(r) {
+                                        work.push(r);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                while let Some(n) = work.pop() {
+                    if graph.op(n) == Opcode::Phi {
+                        for &inp in graph.inputs(n).iter().skip(1) {
+                            let r = graph.resolve(inp);
+                            if is_i128_node(r) && set.insert(r) {
+                                work.push(r);
+                            }
+                        }
+                    }
+                }
+                // Also promote any 128-bit Phi whose non-trivial incoming values
+                // are already in XMM (e.g. loop-carried vector accumulators).
+                loop {
+                    let mut changed = false;
+                    for id in graph.ids() {
+                        if graph.op(id) == Opcode::Phi
+                            && is_i128_node(id)
+                            && !set.contains(&id)
+                            && graph.inputs(id).iter().skip(1).any(|&inp| {
+                                let inp = graph.resolve(inp);
+                                set.contains(&inp)
+                            })
+                        {
+                            set.insert(id);
+                            for &inp in graph.inputs(id).iter().skip(1) {
+                                let inp = graph.resolve(inp);
+                                if is_i128_node(inp) {
+                                    set.insert(inp);
+                                }
+                            }
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                set
+            },
             machine,
         }
     }
@@ -169,7 +264,11 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             for &phi in phis {
                 if let Some(ty) = self.phi_type(phi)? {
                     let value = self.builder.append_block_param(self.blocks[index], ty);
-                    self.values[phi.index()] = Some(value);
+                    if ty == types::I8X16 {
+                        self.xmm_values.insert(phi, value);
+                    } else {
+                        self.values[phi.index()] = Some(value);
+                    }
                 }
             }
         }
@@ -208,10 +307,18 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             for &node in &schedule.placed[block] {
                 // The address of promoted storage has no value.
                 if self.values[node.index()].is_none()
+                    && !self.xmm_values.contains_key(&node)
                     && self.promotion.place(node).is_none()
                     && !self.promotion.returned(node)
                 {
-                    self.emit_pure(node)?;
+                    if graph.op(node) == Opcode::Simd128
+                        && kfrc_body::Simd128Op::from_payload(graph.payload(node))
+                            .is_some_and(|op| !op.is_bitmask())
+                    {
+                        self.emit_simd128_vec(node)?;
+                    } else {
+                        self.emit_pure(node)?;
+                    }
                 }
             }
             self.emit_terminator(*terminator, block)?;
@@ -351,7 +458,11 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
         {
             return Ok(None);
         }
-        Ok(self.scalar_of_node(phi)?.ty())
+        let ty = self.scalar_of_node(phi)?.ty();
+        if ty == Some(types::I128) && self.simd_i128_loads.contains(&phi) {
+            return Ok(Some(types::I8X16));
+        }
+        Ok(ty)
     }
 
     pub(crate) fn define(&mut self, node: NodeId, value: Value) {
@@ -422,6 +533,14 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
         let node = self.graph.resolve(node);
         if let Some(value) = self.values[node.index()] {
             return Ok(value);
+        }
+        if let Some(&vec) = self.xmm_values.get(&node) {
+            // Emit bitcast at use site without caching in `self.values` so we
+            // never violate SSA dominance across sibling blocks.
+            return Ok(self
+                .builder
+                .ins()
+                .bitcast(types::I128, simd::simd_bitcast_flags(), vec));
         }
         if self.promotion.place(node).is_some() || self.promotion.returned(node) {
             return Err(LowerError::Malformed(format!(
@@ -615,6 +734,7 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             Opcode::FloatCompare => self.emit_float_compare(node, false)?,
             Opcode::FloatCast => self.emit_float_cast(node)?,
             Opcode::FloatIntrinsic => self.emit_float_intrinsic(node)?,
+            Opcode::Simd128 => self.emit_simd128(node)?,
             other => {
                 return Err(LowerError::Unsupported(format!(
                     "{} node {node}",
@@ -848,7 +968,13 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                             continue;
                         };
                         let input = graph.resolve(graph.input(phi, slot + 1));
-                        let value = if graph.op(input) == Opcode::Undefined {
+                        let value = if ty == types::I8X16 {
+                            if graph.op(input) == Opcode::Undefined {
+                                self.xmm_zero()
+                            } else {
+                                self.as_xmm(input, types::I8X16)?
+                            }
+                        } else if graph.op(input) == Opcode::Undefined {
                             if ty.is_float() {
                                 self.float_constant(ty, 0)
                             } else {

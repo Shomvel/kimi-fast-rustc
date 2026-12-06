@@ -342,18 +342,44 @@ impl Exporter<'_, '_> {
         let Some(ty) = self.scalar_of_node(result)?.ty() else {
             return Ok(());
         };
-        let value = self.read_place(self.graph.input(node, 1), 0, ty)?;
+        let place = self.graph.resolve(self.graph.input(node, 1));
+        if ty == types::I128
+            && self.simd_i128_loads.contains(&result)
+            && self.promotion.place(place).is_none()
+        {
+            let address = self.address(place)?;
+            let vec = self.load_at(types::I8X16, address, 0);
+            self.cache_xmm(result, vec);
+            return Ok(());
+        }
+        let value = self.read_place(place, 0, ty)?;
         self.define(result, value);
         Ok(())
     }
 
     pub(super) fn emit_store(&mut self, node: NodeId) -> Result<(), LowerError> {
-        let stored = self.graph.input(node, 2);
+        let stored = self.graph.resolve(self.graph.input(node, 2));
         if self.scalar_of_node(stored)?.bits == 0 {
             return Ok(());
         }
+        let place = self.graph.resolve(self.graph.input(node, 1));
+        if self.promotion.place(place).is_none() {
+            if let Some(&vec) = self.xmm_values.get(&stored) {
+                let address = self.address(place)?;
+                self.store_at(vec, address, 0);
+                return Ok(());
+            }
+            if self.scalar_of_node(stored)?.ty() == Some(types::I128)
+                && self.simd_i128_loads.contains(&stored)
+            {
+                let vec = self.as_xmm(stored, types::I8X16)?;
+                let address = self.address(place)?;
+                self.store_at(vec, address, 0);
+                return Ok(());
+            }
+        }
         let value = self.value(stored)?;
-        self.write_place(self.graph.input(node, 1), 0, value)
+        self.write_place(place, 0, value)
     }
 
     /// Copies `size` bytes between storage that is either disjoint or the

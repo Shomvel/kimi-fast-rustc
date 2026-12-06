@@ -332,6 +332,10 @@ impl SemanticTypes<'_> {
     pub fn is_vector(&self, ty: TyId) -> bool {
         self.vectors.contains_key(&ty)
     }
+
+    pub fn vector_layout(&self, ty: TyId) -> Option<VectorLayout> {
+        self.vectors.get(&ty).copied()
+    }
 }
 
 /// Physical SIMD lane representation, separate from nominal ADT fields.

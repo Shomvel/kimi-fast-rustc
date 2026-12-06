@@ -207,6 +207,8 @@ pub enum Opcode {
     FloatCast,
     /// Target-lowered floating-point intrinsic; payload is a `FloatIntrinsicOp`.
     FloatIntrinsic,
+    /// Native 128-bit integer SIMD operation on `u128` bit patterns; payload is `Simd128Op`.
+    Simd128,
 }
 
 impl Opcode {
@@ -382,6 +384,7 @@ impl Opcode {
             Self::FloatCompare => "FloatCompare",
             Self::FloatCast => "FloatCast",
             Self::FloatIntrinsic => "FloatIntrinsic",
+            Self::Simd128 => "Simd128",
         }
     }
 }

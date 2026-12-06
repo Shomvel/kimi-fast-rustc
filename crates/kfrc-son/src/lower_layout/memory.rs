@@ -123,6 +123,9 @@ impl LayoutLowering<'_> {
         if self.graph.oracle.semantic().is_opaque_union(ty) {
             return self.decode_opaque(address, ty, control, effect);
         }
+        if let Some(chunks) = self.vector_chunk_count(ty) {
+            return self.decode_vector_chunks(address, ty, chunks, control, effect);
+        }
         if self.graph.oracle.semantic().is_enum(ty) {
             return self.decode_variant_demand(address, ty, control, effect, &demand);
         }
@@ -241,6 +244,9 @@ impl LayoutLowering<'_> {
                 if layout.size != 0 {
                     self.store(address, *node, control, effect);
                 }
+            }
+            Parts::VectorChunks(chunks) => {
+                self.encode_vector_chunks(chunks, address, control, effect);
             }
             Parts::Fields(values) => {
                 let fields = self.fields(value.ty, None)?;

@@ -162,6 +162,7 @@ fn numberable(opcode: Opcode) -> bool {
             | Opcode::FloatCompare
             | Opcode::FloatCast
             | Opcode::FloatIntrinsic
+            | Opcode::Simd128
             | Opcode::Aggregate
             | Opcode::Repeat
             | Opcode::Field
