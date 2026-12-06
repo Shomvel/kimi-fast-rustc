@@ -248,6 +248,9 @@ fn lower_validated(
             stats.bitmasks_folded += cleaned.bitmasks;
         }
     }
+    // Branches into Unreachable have served as facts for threading and peeling;
+    // fold them away before switch formation and machine emission.
+    cleanup::run_final_unreachable(&mut candidate)?;
     let ladders = crate::transforms::control::byte_ladders::run(&mut candidate);
     stats.byte_ladders_grouped = ladders.ladders_grouped;
     stats.byte_ladder_cells_grouped = ladders.cells_grouped;
