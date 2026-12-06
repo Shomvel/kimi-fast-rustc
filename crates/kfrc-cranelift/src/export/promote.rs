@@ -23,7 +23,7 @@
 //!
 //! Storage with any other use of its address keeps its frame slot.
 
-use cranelift_codegen::ir::Type;
+use cranelift_codegen::ir::{Type, types};
 use cranelift_frontend::Variable;
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{CastAbi, CastExtension, PassMode, TypeOracle, TypeShape};
@@ -41,7 +41,11 @@ pub(super) struct Lane {
 
 impl Lane {
     pub(super) fn ty(self) -> Type {
-        integer_type(self.bytes * 8).expect("lane widths are 1, 2, 4 or 8 bytes")
+        if self.bytes == 16 {
+            types::I8X16
+        } else {
+            integer_type(self.bytes * 8).expect("lane widths are 1, 2, 4, 8 or 16 bytes")
+        }
     }
 }
 
@@ -152,6 +156,19 @@ pub(super) fn constant_copy(
 fn raw_lanes(mut start: u64, end: u64, lanes: &mut Vec<(u64, u8)>) {
     while start < end {
         let width = [8u64, 4, 2, 1]
+            .into_iter()
+            .find(|width| *width <= end - start)
+            .expect("one byte always fits");
+        lanes.push((start, width as u8));
+        start += width;
+    }
+}
+
+/// Raw lanes covering `[start, end)` when a 16-byte SIMD vector access lies in
+/// this range: prefers 16-byte `I8X16` lanes so SIMD values stay in XMM regs.
+fn raw_lanes_simd16(mut start: u64, end: u64, lanes: &mut Vec<(u64, u8)>) {
+    while start < end {
+        let width = [16u64, 8, 4, 2, 1]
             .into_iter()
             .find(|width| *width <= end - start)
             .expect("one byte always fits");
@@ -363,15 +380,32 @@ impl Analysis<'_, '_, '_> {
                             match loaded.bits {
                                 0 => {}
                                 bits if bits <= 64 => lanes.push((offset, bits / 8)),
+                                128 => {
+                                    if self.exporter.simd_i128_loads.contains(&result) {
+                                        lanes.push((offset, 16));
+                                    } else {
+                                        lanes.push((offset, 8));
+                                        lanes.push((offset + 8, 8));
+                                    }
+                                }
                                 _ => return Err("128-bit load"),
                             }
                         }
                     }
                     (Opcode::Store, 1) => {
-                        let stored = self.exporter.scalar_of_node(graph.input(user, 2)).map_err(|_| "untyped store")?;
+                        let stored_node = graph.resolve(graph.input(user, 2));
+                        let stored = self.exporter.scalar_of_node(stored_node).map_err(|_| "untyped store")?;
                         match stored.bits {
                             0 => {}
                             bits if bits <= 64 => lanes.push((offset, bits / 8)),
+                            128 => {
+                                if self.exporter.simd_i128_loads.contains(&stored_node) {
+                                    lanes.push((offset, 16));
+                                } else {
+                                    lanes.push((offset, 8));
+                                    lanes.push((offset + 8, 8));
+                                }
+                            }
                             _ => return Err("128-bit store"),
                         }
                     }
@@ -461,23 +495,29 @@ fn partition(lanes: &[(u64, u8)]) -> Option<Vec<(u64, u8)>> {
     let mut lanes = lanes.to_vec();
     lanes.sort_unstable();
     lanes.dedup();
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut ranges: Vec<(u64, u64, bool)> = Vec::new();
     for (offset, bytes) in lanes {
-        if !matches!(bytes, 1 | 2 | 4 | 8) {
+        if !matches!(bytes, 1 | 2 | 4 | 8 | 16) {
             return None;
         }
+        let is_simd16 = bytes == 16;
         let end = offset.checked_add(u64::from(bytes))?;
         if let Some(last) = ranges.last_mut()
             && offset < last.1
         {
             last.1 = last.1.max(end);
+            last.2 |= is_simd16;
         } else {
-            ranges.push((offset, end));
+            ranges.push((offset, end, is_simd16));
         }
     }
     let mut result = Vec::new();
-    for (start, end) in ranges {
-        raw_lanes(start, end, &mut result);
+    for (start, end, has_simd16) in ranges {
+        if has_simd16 {
+            raw_lanes_simd16(start, end, &mut result);
+        } else {
+            raw_lanes(start, end, &mut result);
+        }
     }
     Some(result)
 }
@@ -569,7 +609,11 @@ impl Exporter<'_, '_> {
             let lanes = lanes
                 .into_iter()
                 .map(|(offset, bytes)| {
-                    let ty = integer_type(bytes * 8).expect("partition admits scalar widths");
+                    let ty = if bytes == 16 {
+                        types::I8X16
+                    } else {
+                        integer_type(bytes * 8).expect("partition admits scalar widths")
+                    };
                     Lane {
                         offset,
                         bytes,
