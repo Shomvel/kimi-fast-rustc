@@ -15,6 +15,7 @@ impl Builder<'_> {
             TypeShape::Bool
             | TypeShape::Char
             | TypeShape::Int { .. }
+            | TypeShape::Float { bits: 32 | 64 }
             | TypeShape::Unit
             | TypeShape::Never
             | TypeShape::FunctionItem { .. } => true,
@@ -48,7 +49,7 @@ impl Builder<'_> {
                 | TypeShape::Unit
                 | TypeShape::Never
                 | TypeShape::FunctionItem { .. } => {}
-                TypeShape::Int { .. } => {}
+                TypeShape::Int { .. } | TypeShape::Float { bits: 32 | 64 } => {}
                 TypeShape::Reference { .. } | TypeShape::RawPointer { .. } => {
                     if let Some(fields) = types.field_types(ty, None) {
                         pending.extend(fields);

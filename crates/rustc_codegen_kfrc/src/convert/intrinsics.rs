@@ -2,9 +2,9 @@
 
 use super::Converter;
 use kfrc_body::{
-    BinaryOp, BitCountKind, BlockId, Callee, CastKind, Constant, ConstantKind, FunctionAbi,
-    FunnelDirection, IntegerIntrinsic, LocalDecl, Mutability, Operand, PassMode, Place,
-    ProjectionElem, Rvalue, StatementKind, SwitchTargets, Terminator, UnaryOp, UnwindAction,
+    BinaryOp, BitCountKind, BlockId, Callee, CastKind, Constant, ConstantKind, FloatIntrinsic,
+    FunctionAbi, FunnelDirection, IntegerIntrinsic, LocalDecl, Mutability, Operand, PassMode,
+    Place, ProjectionElem, Rvalue, StatementKind, SwitchTargets, Terminator, UnaryOp, UnwindAction,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::layout::ValidityRequirement;
@@ -488,6 +488,107 @@ impl<'tcx> Converter<'tcx> {
                 intrinsic_arity(name, &args, 1)?;
                 let target_ty = self.ty(instance.args.type_at(1));
                 assign(self, Rvalue::Cast(CastKind::Transmute, args[0], target_ty));
+            }
+            "fabsf32" | "fabsf64" | "fabs" | "sqrtf32" | "sqrtf64" | "floorf32" | "floorf64"
+            | "ceilf32" | "ceilf64" | "truncf32" | "truncf64" | "roundf32" | "roundf64"
+            | "round_ties_even_f32" | "round_ties_even_f64" | "float_to_int_unchecked" => {
+                intrinsic_arity(name, &args, 1)?;
+                let op = match name {
+                    "fabsf32" | "fabsf64" | "fabs" => FloatIntrinsic::Abs,
+                    "sqrtf32" | "sqrtf64" => FloatIntrinsic::Sqrt,
+                    "floorf32" | "floorf64" => FloatIntrinsic::Floor,
+                    "ceilf32" | "ceilf64" => FloatIntrinsic::Ceil,
+                    "truncf32" | "truncf64" => FloatIntrinsic::Trunc,
+                    "roundf32" | "roundf64" => FloatIntrinsic::Round,
+                    "round_ties_even_f32" | "round_ties_even_f64" => FloatIntrinsic::RoundTiesEven,
+                    _ => FloatIntrinsic::FloatToIntUnchecked,
+                };
+                assign(self, Rvalue::FloatIntrinsic(op, args));
+            }
+            "copysignf32" | "copysignf64" | "copysign" | "minnumf32" | "minnumf64"
+            | "maxnumf32" | "maxnumf64" | "minimumf32" | "minimumf64" | "maximumf32"
+            | "maximumf64" => {
+                intrinsic_arity(name, &args, 2)?;
+                let op = match name {
+                    "copysignf32" | "copysignf64" | "copysign" => FloatIntrinsic::CopySign,
+                    "minnumf32" | "minnumf64" => FloatIntrinsic::MinNum,
+                    "maxnumf32" | "maxnumf64" => FloatIntrinsic::MaxNum,
+                    "minimumf32" | "minimumf64" => FloatIntrinsic::Minimum,
+                    _ => FloatIntrinsic::Maximum,
+                };
+                assign(self, Rvalue::FloatIntrinsic(op, args));
+            }
+            "fmaf32" | "fmaf64" | "fmuladdf32" | "fmuladdf64" => {
+                intrinsic_arity(name, &args, 3)?;
+                assign(self, Rvalue::FloatIntrinsic(FloatIntrinsic::Fma, args));
+            }
+            "fadd_fast" | "fadd_algebraic" | "fsub_fast" | "fsub_algebraic" | "fmul_fast"
+            | "fmul_algebraic" | "fdiv_fast" | "fdiv_algebraic" | "frem_fast"
+            | "frem_algebraic" => {
+                intrinsic_arity(name, &args, 2)?;
+                let op = match name {
+                    "fadd_fast" | "fadd_algebraic" => BinaryOp::Add,
+                    "fsub_fast" | "fsub_algebraic" => BinaryOp::Sub,
+                    "fmul_fast" | "fmul_algebraic" => BinaryOp::Mul,
+                    "fdiv_fast" | "fdiv_algebraic" => BinaryOp::Div,
+                    _ => BinaryOp::Rem,
+                };
+                assign(self, Rvalue::BinaryOp(op, args[0], args[1]));
+            }
+            "sinf32" | "sinf64" | "cosf32" | "cosf64" | "expf32" | "expf64" | "exp2f32"
+            | "exp2f64" | "logf32" | "logf64" | "log2f32" | "log2f64" | "log10f32"
+            | "log10f64" | "powf32" | "powf64" | "powif32" | "powif64" => {
+                let (symbol, arity, is_f32) = match name {
+                    "sinf32" => ("sinf", 1, true),
+                    "sinf64" => ("sin", 1, false),
+                    "cosf32" => ("cosf", 1, true),
+                    "cosf64" => ("cos", 1, false),
+                    "expf32" => ("expf", 1, true),
+                    "expf64" => ("exp", 1, false),
+                    "exp2f32" => ("exp2f", 1, true),
+                    "exp2f64" => ("exp2", 1, false),
+                    "logf32" => ("logf", 1, true),
+                    "logf64" => ("log", 1, false),
+                    "log2f32" => ("log2f", 1, true),
+                    "log2f64" => ("log2", 1, false),
+                    "log10f32" => ("log10f", 1, true),
+                    "log10f64" => ("log10", 1, false),
+                    "powf32" => ("powf", 2, true),
+                    "powf64" => ("pow", 2, false),
+                    "powif32" => ("__powisf2", 2, true),
+                    _ => ("__powidf2", 2, false),
+                };
+                intrinsic_arity(name, &args, arity)?;
+                let f_bits = if is_f32 { 32 } else { 64 };
+                let f_mode = PassMode::DirectScalar(kfrc_body::ScalarAbi {
+                    bits: f_bits,
+                    extension: kfrc_body::CastExtension::None,
+                    is_float: true,
+                });
+                let arg_modes = if matches!(name, "powif32" | "powif64") {
+                    vec![f_mode, PassMode::Direct]
+                } else {
+                    vec![f_mode; arity]
+                };
+                let unit_ty = self.ty(self.tcx.types.unit);
+                let callee = self.builder.add_constant(Constant {
+                    ty: unit_ty,
+                    kind: ConstantKind::Function(Callee::Function {
+                        symbol: symbol.to_owned(),
+                        abi: FunctionAbi {
+                            args: arg_modes,
+                            ret: f_mode,
+                            c_variadic: false,
+                        },
+                    }),
+                });
+                return Ok(Terminator::Call {
+                    callee: Operand::Constant(callee),
+                    args,
+                    destination,
+                    target,
+                    unwind,
+                });
             }
             _ => return Err(format!("intrinsic `{name}` is not implemented")),
         }

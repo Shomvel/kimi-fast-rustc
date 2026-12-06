@@ -225,7 +225,7 @@ fn pass_mode<'tcx>(
         callconv::PassMode::Direct(attributes) if !legacy => match argument.layout.backend_repr {
             rustc_abi::BackendRepr::Scalar(scalar) => {
                 let scalar = scalar_abi(tcx, scalar, attributes)?;
-                if scalar.bits < 32 {
+                if scalar.bits < 32 || scalar.is_float {
                     PassMode::DirectScalar(scalar)
                 } else {
                     PassMode::Direct
@@ -243,7 +243,7 @@ fn pass_mode<'tcx>(
                 return Err("ScalarPair ABI without two scalar layouts".to_owned());
             };
             let scalars = [scalar_abi(tcx, a, first)?, scalar_abi(tcx, b, second)?];
-            if scalars.iter().any(|scalar| scalar.bits < 32) {
+            if scalars.iter().any(|scalar| scalar.bits < 32 || scalar.is_float) {
                 PassMode::ScalarPair(scalars)
             } else {
                 PassMode::Pair
@@ -287,9 +287,7 @@ fn scalar_abi(
     if attributes.contains(callconv::ArgAttribute::InReg) {
         return Err("scalar ABI with an `inreg` attribute is not implemented".to_owned());
     }
-    if matches!(scalar.primitive(), rustc_abi::Primitive::Float(_)) {
-        return Err("floating-point scalar ABI is not implemented".to_owned());
-    }
+    let is_float = matches!(scalar.primitive(), rustc_abi::Primitive::Float(_));
     let bits = if scalar.is_bool() {
         1
     } else {
@@ -301,7 +299,11 @@ fn scalar_abi(
         callconv::ArgExtension::Zext => CastExtension::Zero,
         callconv::ArgExtension::Sext => CastExtension::Sign,
     };
-    let scalar = ScalarAbi { bits, extension };
+    let scalar = ScalarAbi {
+        bits,
+        extension,
+        is_float,
+    };
     if !scalar.is_supported() {
         return Err(format!("unsupported scalar ABI {scalar:?}"));
     }

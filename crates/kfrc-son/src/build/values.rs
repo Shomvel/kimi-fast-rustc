@@ -11,6 +11,13 @@ impl Builder<'_> {
         )
     }
 
+    pub(super) fn is_float(&self, ty: TyId) -> bool {
+        matches!(
+            self.graph.oracle.shape(ty),
+            TypeShape::Float { bits: 32 | 64 }
+        )
+    }
+
     pub(super) fn rvalue(
         &mut self,
         rvalue: &Rvalue,
@@ -34,8 +41,104 @@ impl Builder<'_> {
                     .graph
                     .add_node(opcode, NodeId::NONE, &inputs, payload, ValueType::Rust(ty)))
             }
+            Rvalue::FloatIntrinsic(intrinsic, operands) => {
+                let op = crate::FloatIntrinsicOp::from_body(*intrinsic);
+                if operands.len() != op.arity() {
+                    return self.unsupported("float intrinsic operand arity");
+                }
+                let inputs = operands
+                    .iter()
+                    .map(|operand| self.operand(operand, block, control))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(self.graph.add_node(
+                    Opcode::FloatIntrinsic,
+                    NodeId::NONE,
+                    &inputs,
+                    op as u32,
+                    ValueType::Rust(ty),
+                ))
+            }
             Rvalue::BinaryOp(op, lhs, rhs) => {
-                let signed = self.is_signed(self.operand_type(lhs));
+                let lhs_ty = self.operand_type(lhs);
+                if self.is_float(lhs_ty) {
+                    let left = self.operand(lhs, block, control)?;
+                    let right = self.operand(rhs, block, control)?;
+                    match op {
+                        BinaryOp::Add | BinaryOp::AddUnchecked => {
+                            return Ok(self.graph.add_node(
+                                Opcode::FloatAdd,
+                                NodeId::NONE,
+                                &[left, right],
+                                0,
+                                ValueType::Rust(ty),
+                            ));
+                        }
+                        BinaryOp::Sub | BinaryOp::SubUnchecked => {
+                            return Ok(self.graph.add_node(
+                                Opcode::FloatSub,
+                                NodeId::NONE,
+                                &[left, right],
+                                0,
+                                ValueType::Rust(ty),
+                            ));
+                        }
+                        BinaryOp::Mul | BinaryOp::MulUnchecked => {
+                            return Ok(self.graph.add_node(
+                                Opcode::FloatMul,
+                                NodeId::NONE,
+                                &[left, right],
+                                0,
+                                ValueType::Rust(ty),
+                            ));
+                        }
+                        BinaryOp::Div => {
+                            return Ok(self.graph.add_node(
+                                Opcode::FloatDiv,
+                                NodeId::NONE,
+                                &[left, right],
+                                0,
+                                ValueType::Rust(ty),
+                            ));
+                        }
+                        BinaryOp::Rem => {
+                            return Ok(self.graph.add_node(
+                                Opcode::FloatRem,
+                                NodeId::NONE,
+                                &[left, right],
+                                0,
+                                ValueType::Rust(ty),
+                            ));
+                        }
+                        BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge => {
+                            let pred = match op {
+                                BinaryOp::Eq => crate::FloatPredicate::Equal,
+                                BinaryOp::Ne => crate::FloatPredicate::NotEqual,
+                                BinaryOp::Lt => crate::FloatPredicate::Less,
+                                BinaryOp::Le => crate::FloatPredicate::LessEqual,
+                                BinaryOp::Gt => crate::FloatPredicate::Greater,
+                                BinaryOp::Ge => crate::FloatPredicate::GreaterEqual,
+                                _ => unreachable!(),
+                            };
+                            return Ok(self.graph.add_node(
+                                Opcode::FloatCompare,
+                                NodeId::NONE,
+                                &[left, right],
+                                pred as u32,
+                                ValueType::Rust(ty),
+                            ));
+                        }
+                        _ => {
+                            return self
+                                .unsupported(format!("floating-point binary operator {op:?}"));
+                        }
+                    }
+                }
+                let signed = self.is_signed(lhs_ty);
                 let left = self.operand(lhs, block, control)?;
                 let right = self.operand(rhs, block, control)?;
                 let opcode = match op {
@@ -108,9 +211,11 @@ impl Builder<'_> {
                 ))
             }
             Rvalue::UnaryOp(op, operand) => {
+                let op_ty = self.operand_type(operand);
                 let value = self.operand(operand, block, control)?;
                 let opcode = match op {
                     UnaryOp::Not => Opcode::BitNot,
+                    UnaryOp::Neg if self.is_float(op_ty) => Opcode::FloatNeg,
                     UnaryOp::Neg => Opcode::Negate,
                     UnaryOp::PtrMetadata => {
                         return self.unsupported("PtrMetadata must use the structured-value path");
@@ -124,6 +229,20 @@ impl Builder<'_> {
                 let value = self.operand(operand, block, control)?;
                 Ok(self.graph.add_node(
                     Opcode::IntCast,
+                    NodeId::NONE,
+                    &[value],
+                    0,
+                    ValueType::Rust(*target),
+                ))
+            }
+            Rvalue::Cast(
+                CastKind::IntToFloat | CastKind::FloatToInt | CastKind::FloatToFloat,
+                operand,
+                target,
+            ) => {
+                let value = self.operand(operand, block, control)?;
+                Ok(self.graph.add_node(
+                    Opcode::FloatCast,
                     NodeId::NONE,
                     &[value],
                     0,

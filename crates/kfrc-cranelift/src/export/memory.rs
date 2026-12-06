@@ -483,6 +483,7 @@ impl Exporter<'_, '_> {
                 Scalar {
                     bits: 8,
                     signed: false,
+                    float: false,
                 },
                 scalar.bits,
             );

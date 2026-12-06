@@ -32,7 +32,7 @@ impl Builder<'_> {
     fn semantic_scalar_constant(&mut self, ty: TyId, bits: u128) -> Result<NodeId, BuildError> {
         match self.graph.oracle.shape(ty) {
             TypeShape::Never => return self.unsupported("uninhabited constant of Never"),
-            TypeShape::Float { .. } => {
+            TypeShape::Float { bits } if !matches!(bits, 32 | 64) => {
                 return self.unsupported(format!(
                     "unsupported semantic type {}",
                     self.graph.oracle.describe(ty)
@@ -418,6 +418,8 @@ impl Builder<'_> {
                 .and_then(char::from_u32)
                 .is_some(),
             TypeShape::Int { width, .. } => layout.size == u64::from(width.bits(64)) / 8,
+            TypeShape::Float { bits: 32 } => layout.size == 4,
+            TypeShape::Float { bits: 64 } => layout.size == 8,
             TypeShape::Reference { .. } | TypeShape::RawPointer { .. } => {
                 if !semantic.is_product(ty) {
                     layout.size == 8 && semantic.thin_pointee(ty).is_some()
@@ -532,7 +534,10 @@ impl Builder<'_> {
             ));
         }
         match self.graph.oracle.shape(ty).clone() {
-            TypeShape::Bool | TypeShape::Char | TypeShape::Int { .. } => {
+            TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::Int { .. }
+            | TypeShape::Float { bits: 32 | 64 } => {
                 let extracted = extract_bits(bits, offset, layout.size).expect("validated scalar");
                 Ok(self.graph.add_constant(extracted, ty))
             }

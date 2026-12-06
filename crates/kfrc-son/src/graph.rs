@@ -193,6 +193,20 @@ pub enum Opcode {
     FunnelShift,
     SaturatingAdd,
     SaturatingSub,
+    /// IEEE-754 floating-point binary operations (`f32`/`f64`).
+    FloatAdd,
+    FloatSub,
+    FloatMul,
+    FloatDiv,
+    FloatRem,
+    /// IEEE-754 sign-bit negation (`f32`/`f64`).
+    FloatNeg,
+    /// IEEE-754 floating-point comparison; payload is a `FloatPredicate`.
+    FloatCompare,
+    /// Float/int or float/float conversion (IntToFloat, saturating FloatToInt, FloatToFloat).
+    FloatCast,
+    /// Target-lowered floating-point intrinsic; payload is a `FloatIntrinsicOp`.
+    FloatIntrinsic,
 }
 
 impl Opcode {
@@ -359,6 +373,128 @@ impl Opcode {
             Self::FunnelShift => "FunnelShift",
             Self::SaturatingAdd => "SaturatingAdd",
             Self::SaturatingSub => "SaturatingSub",
+            Self::FloatAdd => "FloatAdd",
+            Self::FloatSub => "FloatSub",
+            Self::FloatMul => "FloatMul",
+            Self::FloatDiv => "FloatDiv",
+            Self::FloatRem => "FloatRem",
+            Self::FloatNeg => "FloatNeg",
+            Self::FloatCompare => "FloatCompare",
+            Self::FloatCast => "FloatCast",
+            Self::FloatIntrinsic => "FloatIntrinsic",
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatPredicate {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+impl FloatPredicate {
+    pub const ALL: [Self; 6] = [
+        Self::Equal,
+        Self::NotEqual,
+        Self::Less,
+        Self::LessEqual,
+        Self::Greater,
+        Self::GreaterEqual,
+    ];
+
+    pub fn from_payload(payload: u32) -> Self {
+        Self::ALL[payload as usize]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Equal => "feq",
+            Self::NotEqual => "fne",
+            Self::Less => "flt",
+            Self::LessEqual => "fle",
+            Self::Greater => "fgt",
+            Self::GreaterEqual => "fge",
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatIntrinsicOp {
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    RoundTiesEven,
+    CopySign,
+    MinNum,
+    MaxNum,
+    Minimum,
+    Maximum,
+    Fma,
+    FloatToIntUnchecked,
+}
+
+impl FloatIntrinsicOp {
+    pub const ALL: [Self; 14] = [
+        Self::Abs,
+        Self::Sqrt,
+        Self::Floor,
+        Self::Ceil,
+        Self::Trunc,
+        Self::Round,
+        Self::RoundTiesEven,
+        Self::CopySign,
+        Self::MinNum,
+        Self::MaxNum,
+        Self::Minimum,
+        Self::Maximum,
+        Self::Fma,
+        Self::FloatToIntUnchecked,
+    ];
+
+    pub fn from_body(op: kfrc_body::FloatIntrinsic) -> Self {
+        match op {
+            kfrc_body::FloatIntrinsic::Abs => Self::Abs,
+            kfrc_body::FloatIntrinsic::Sqrt => Self::Sqrt,
+            kfrc_body::FloatIntrinsic::Floor => Self::Floor,
+            kfrc_body::FloatIntrinsic::Ceil => Self::Ceil,
+            kfrc_body::FloatIntrinsic::Trunc => Self::Trunc,
+            kfrc_body::FloatIntrinsic::Round => Self::Round,
+            kfrc_body::FloatIntrinsic::RoundTiesEven => Self::RoundTiesEven,
+            kfrc_body::FloatIntrinsic::CopySign => Self::CopySign,
+            kfrc_body::FloatIntrinsic::MinNum => Self::MinNum,
+            kfrc_body::FloatIntrinsic::MaxNum => Self::MaxNum,
+            kfrc_body::FloatIntrinsic::Minimum => Self::Minimum,
+            kfrc_body::FloatIntrinsic::Maximum => Self::Maximum,
+            kfrc_body::FloatIntrinsic::Fma => Self::Fma,
+            kfrc_body::FloatIntrinsic::FloatToIntUnchecked => Self::FloatToIntUnchecked,
+        }
+    }
+
+    pub fn from_payload(payload: u32) -> Option<Self> {
+        Self::ALL.get(payload as usize).copied()
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Abs
+            | Self::Sqrt
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Round
+            | Self::RoundTiesEven
+            | Self::FloatToIntUnchecked => 1,
+            Self::CopySign | Self::MinNum | Self::MaxNum | Self::Minimum | Self::Maximum => 2,
+            Self::Fma => 3,
         }
     }
 }

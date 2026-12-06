@@ -6,6 +6,7 @@
 //! mid-end may move or merge the pure instructions afterwards.
 
 mod abi;
+mod float;
 mod intrinsics;
 mod memory;
 mod promote;
@@ -50,16 +51,22 @@ impl std::error::Error for LowerError {}
 pub(crate) struct Scalar {
     pub bits: u8,
     pub signed: bool,
+    pub float: bool,
 }
 
 impl Scalar {
     pub(crate) const ADDRESS: Self = Self {
         bits: 64,
         signed: false,
+        float: false,
     };
 
     pub(crate) fn ty(self) -> Option<Type> {
-        integer_type(self.bits)
+        if self.float {
+            float::float_type(self.bits)
+        } else {
+            integer_type(self.bits)
+        }
     }
 }
 
@@ -268,10 +275,12 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             TypeShape::Bool => Ok(Scalar {
                 bits: 8,
                 signed: false,
+                float: false,
             }),
             TypeShape::Char => Ok(Scalar {
                 bits: 32,
                 signed: false,
+                float: false,
             }),
             TypeShape::Int { width, signed } => {
                 let bits = width.bits(64);
@@ -281,8 +290,14 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                 Ok(Scalar {
                     bits,
                     signed: *signed,
+                    float: false,
                 })
             }
+            TypeShape::Float { bits } if matches!(bits, 32 | 64) => Ok(Scalar {
+                bits: *bits,
+                signed: false,
+                float: true,
+            }),
             TypeShape::PlaceAddress { .. }
             | TypeShape::Reference { .. }
             | TypeShape::RawPointer { .. }
@@ -294,6 +309,7 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             TypeShape::Unit | TypeShape::Never | TypeShape::FunctionItem { .. } => Ok(Scalar {
                 bits: 0,
                 signed: false,
+                float: false,
             }),
             _ => Err(LowerError::Unsupported(format!(
                 "values of type `{}`",
@@ -418,6 +434,7 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                 let scalar = self.scalar_of_node(node)?;
                 let bits = self.graph.constant_value(node);
                 Ok(match scalar.ty() {
+                    Some(ty) if ty.is_float() => self.float_constant(ty, bits),
                     Some(ty) => self.integer_constant_u128(ty, bits),
                     None => self.builder.ins().iconst(types::I64, 0),
                 })
@@ -428,7 +445,11 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                     .ok()
                     .and_then(Scalar::ty)
                     .unwrap_or(types::I64);
-                Ok(self.integer_constant_u128(ty, 0))
+                Ok(if ty.is_float() {
+                    self.float_constant(ty, 0)
+                } else {
+                    self.integer_constant_u128(ty, 0)
+                })
             }
             _ if matches!(op, Opcode::Phi | Opcode::Projection) || op.is_fixed() => {
                 if self.scalar_of_node(node)?.bits == 0 {
@@ -540,6 +561,8 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                     // The negation of a comparison is the complementary
                     // comparison of the same operands.
                     self.emit_compare(input, true)?
+                } else if graph.op(input) == Opcode::FloatCompare {
+                    self.emit_float_compare(input, true)?
                 } else {
                     let operand = self.operand(input, scalar.bits)?;
                     let one = self.builder.ins().iconst(types::I8, 1);
@@ -580,6 +603,18 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             | Opcode::FunnelShift
             | Opcode::SaturatingAdd
             | Opcode::SaturatingSub => self.emit_integer_intrinsic(node)?,
+            Opcode::FloatAdd
+            | Opcode::FloatSub
+            | Opcode::FloatMul
+            | Opcode::FloatDiv
+            | Opcode::FloatRem => self.emit_float_binary(node)?,
+            Opcode::FloatNeg => {
+                let operand = self.value(graph.input(node, 0))?;
+                self.builder.ins().fneg(operand)
+            }
+            Opcode::FloatCompare => self.emit_float_compare(node, false)?,
+            Opcode::FloatCast => self.emit_float_cast(node)?,
+            Opcode::FloatIntrinsic => self.emit_float_intrinsic(node)?,
             other => {
                 return Err(LowerError::Unsupported(format!(
                     "{} node {node}",
@@ -814,7 +849,13 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                         };
                         let input = graph.resolve(graph.input(phi, slot + 1));
                         let value = if graph.op(input) == Opcode::Undefined {
-                            self.integer_constant_u128(ty, 0)
+                            if ty.is_float() {
+                                self.float_constant(ty, 0)
+                            } else {
+                                self.integer_constant_u128(ty, 0)
+                            }
+                        } else if ty.is_float() {
+                            self.value(input)?
                         } else {
                             self.operand(input, ty.bits() as u8)?
                         };

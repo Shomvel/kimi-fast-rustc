@@ -105,6 +105,15 @@ pub(super) fn local_effect(
         | Opcode::BitReverse
         | Opcode::FunnelShift
         | Opcode::SaturatingAdd
-        | Opcode::SaturatingSub => MemoryEffects::None,
+        | Opcode::SaturatingSub
+        | Opcode::FloatAdd
+        | Opcode::FloatSub
+        | Opcode::FloatMul
+        | Opcode::FloatDiv
+        | Opcode::FloatRem
+        | Opcode::FloatNeg
+        | Opcode::FloatCompare
+        | Opcode::FloatCast
+        | Opcode::FloatIntrinsic => MemoryEffects::None,
     }
 }

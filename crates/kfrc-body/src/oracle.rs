@@ -50,6 +50,8 @@ pub struct CastLane {
     pub offset: u64,
     /// Physical register lane width in bytes, including partial integer types.
     pub bytes: u8,
+    /// True when this lane travels in a floating-point (XMM) register.
+    pub is_float: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,20 +61,25 @@ pub enum CastExtension {
     Sign,
 }
 
-/// Source integer width and extension obligation at a call boundary. These
-/// are ABI facts, not Rust signedness or a promise about a whole machine word.
-/// The supported x86-64 System V target extends narrow arguments and results
-/// to different extents; each machine backend selects that transport.
+/// Source scalar width, kind, and extension obligation at a call boundary.
+/// These are ABI facts, not Rust signedness or a promise about a whole machine
+/// word. The supported x86-64 System V target extends narrow integer arguments
+/// and results to different extents; each machine backend selects that transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScalarAbi {
     pub bits: u8,
     pub extension: CastExtension,
+    pub is_float: bool,
 }
 
 impl ScalarAbi {
     pub fn is_supported(self) -> bool {
-        matches!(self.bits, 1 | 8 | 16 | 32 | 64 | 128)
-            && (self.bits != 1 || self.extension == CastExtension::Zero)
+        if self.is_float {
+            matches!(self.bits, 32 | 64) && self.extension == CastExtension::None
+        } else {
+            matches!(self.bits, 1 | 8 | 16 | 32 | 64 | 128)
+                && (self.bits != 1 || self.extension == CastExtension::Zero)
+        }
     }
 
     /// Integer storage still occupies complete bytes, independently of the

@@ -174,17 +174,32 @@ fn transfer_lanes(
         return None;
     }
     match mode {
-        PassMode::Pair | PassMode::ScalarPair(_) => {
+        PassMode::Pair => {
             let fields = graph.oracle.abi_pairs.get(&ty)?;
             fields
                 .iter()
                 .map(|field| {
-                    let bits = exporter.scalar_of_type(field.ty).ok()?.bits;
-                    (bits != 0).then_some((field.offset, bits / 8))
+                    let s = exporter.scalar_of_type(field.ty).ok()?;
+                    (!s.float && s.bits != 0 && s.bits <= 64).then_some((field.offset, s.bits / 8))
                 })
                 .collect()
         }
-        PassMode::Direct | PassMode::DirectScalar(_) => {
+        PassMode::ScalarPair(scalars) if scalars.iter().all(|s| !s.is_float) => {
+            let fields = graph.oracle.abi_pairs.get(&ty)?;
+            fields
+                .iter()
+                .zip(scalars)
+                .map(|(field, scalar)| {
+                    matches!(scalar.storage_bits(), 8 | 16 | 32 | 64)
+                        .then_some((field.offset, scalar.storage_bits() / 8))
+                })
+                .collect()
+        }
+        PassMode::Direct => {
+            let size = graph.oracle.size_align(ty)?.size;
+            matches!(size, 1 | 2 | 4 | 8).then(|| vec![(0, size as u8)])
+        }
+        PassMode::DirectScalar(scalar) if !scalar.is_float => {
             let size = graph.oracle.size_align(ty)?.size;
             matches!(size, 1 | 2 | 4 | 8).then(|| vec![(0, size as u8)])
         }
@@ -201,6 +216,9 @@ fn cast_transfer_lanes(cast: CastAbi) -> Option<Vec<(u64, u8)>> {
         .into_iter()
         .flatten()
         .map(|lane| {
+            if lane.is_float {
+                return None;
+            }
             let bytes = u64::from(lane.bytes).min(cast.size.saturating_sub(lane.offset));
             matches!(bytes, 1 | 2 | 4 | 8).then_some((lane.offset, bytes as u8))
         })
@@ -341,8 +359,11 @@ impl Analysis<'_, '_, '_> {
                     }
                     (Opcode::Load, 1) => {
                         if let Some(result) = self.exporter.projection(user, 2) {
-                            let loaded = self.exporter.scalar_of_node(result);
-                            match loaded.map_err(|_| "untyped load")?.bits {
+                            let loaded = self.exporter.scalar_of_node(result).map_err(|_| "untyped load")?;
+                            if loaded.float {
+                                return Err("float load");
+                            }
+                            match loaded.bits {
                                 0 => {}
                                 bits if bits <= 64 => lanes.push((offset, bits / 8)),
                                 _ => return Err("128-bit load"),
@@ -350,8 +371,11 @@ impl Analysis<'_, '_, '_> {
                         }
                     }
                     (Opcode::Store, 1) => {
-                        let stored = self.exporter.scalar_of_node(graph.input(user, 2));
-                        match stored.map_err(|_| "untyped store")?.bits {
+                        let stored = self.exporter.scalar_of_node(graph.input(user, 2)).map_err(|_| "untyped store")?;
+                        if stored.float {
+                            return Err("float store");
+                        }
+                        match stored.bits {
                             0 => {}
                             bits if bits <= 64 => lanes.push((offset, bits / 8)),
                             _ => return Err("128-bit store"),

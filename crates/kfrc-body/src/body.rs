@@ -311,6 +311,41 @@ pub enum FunnelDirection {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatIntrinsic {
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    RoundTiesEven,
+    CopySign,
+    MinNum,
+    MaxNum,
+    Minimum,
+    Maximum,
+    Fma,
+    FloatToIntUnchecked,
+}
+
+impl FloatIntrinsic {
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Abs
+            | Self::Sqrt
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Round
+            | Self::RoundTiesEven
+            | Self::FloatToIntUnchecked => 1,
+            Self::CopySign | Self::MinNum | Self::MaxNum | Self::Minimum | Self::Maximum => 2,
+            Self::Fma => 3,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rvalue {
     Use(Operand),
@@ -326,6 +361,8 @@ pub enum Rvalue {
     UnaryOp(UnaryOp, Operand),
     /// Integer operations retained until target instruction selection.
     IntegerIntrinsic(IntegerIntrinsic, Vec<Operand>),
+    /// Floating-point operations retained until target instruction selection.
+    FloatIntrinsic(FloatIntrinsic, Vec<Operand>),
     Cast(CastKind, Operand, TyId),
     Aggregate(AggregateKind, Vec<Operand>),
     Repeat(Operand, u64),
@@ -725,6 +762,13 @@ impl Body {
                         format!("{op:?}({})", self.operand_text(operand))
                     }
                     Rvalue::IntegerIntrinsic(op, operands) => {
+                        let operands: Vec<_> = operands
+                            .iter()
+                            .map(|operand| self.operand_text(operand))
+                            .collect();
+                        format!("{op:?}({})", operands.join(", "))
+                    }
+                    Rvalue::FloatIntrinsic(op, operands) => {
                         let operands: Vec<_> = operands
                             .iter()
                             .map(|operand| self.operand_text(operand))

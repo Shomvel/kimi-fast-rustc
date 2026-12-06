@@ -35,6 +35,7 @@ impl Exporter<'_, '_> {
                 let unsigned = Scalar {
                     bits: input.bits,
                     signed: false,
+                    float: false,
                 };
                 return Ok(self.coerce(count, unsigned, output.bits));
             }

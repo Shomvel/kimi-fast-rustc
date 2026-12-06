@@ -227,6 +227,10 @@ impl<'tcx> DefinitionCx<'tcx> {
                 let value = extract_bits(bits, offset, size)?;
                 Ok(self.graph.add_constant(value, ty))
             }
+            (ty::Float(f), ty::Float(_)) if matches!(f, ty::FloatTy::F32 | ty::FloatTy::F64) => {
+                let value = extract_bits(bits, offset, size)?;
+                Ok(self.graph.add_constant(value, ty))
+            }
             (ty::Ref(_, _, _), ty::Ref(_, pointee, _))
             | (ty::RawPtr(_, _), ty::RawPtr(pointee, _))
                 if pointee.is_sized(self.tcx, TypingEnv::fully_monomorphized()) && size == 8 =>

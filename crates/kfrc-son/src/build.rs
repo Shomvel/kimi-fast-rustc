@@ -675,7 +675,9 @@ fn memory_locals(body: &Body) -> Vec<bool> {
                         operand(left, &mut memory);
                         operand(right, &mut memory);
                     }
-                    Rvalue::Aggregate(_, values) | Rvalue::IntegerIntrinsic(_, values) => {
+                    Rvalue::Aggregate(_, values)
+                    | Rvalue::IntegerIntrinsic(_, values)
+                    | Rvalue::FloatIntrinsic(_, values) => {
                         for value in values {
                             operand(value, &mut memory);
                         }

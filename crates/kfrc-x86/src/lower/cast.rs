@@ -5,7 +5,10 @@ use kfrc_body::{CastAbi, CastExtension, CastLane, FunctionAbi};
 impl Lowering<'_> {
     pub(super) fn cast_lanes(cast: CastAbi) -> Result<Vec<CastLane>, LowerError> {
         let lanes = cast.lanes.into_iter().flatten().collect::<Vec<_>>();
-        if lanes.iter().any(|lane| !(1..=8).contains(&lane.bytes)) {
+        if lanes
+            .iter()
+            .any(|lane| lane.is_float || !(1..=8).contains(&lane.bytes))
+        {
             return Err(LowerError::Unsupported(
                 "Cast ABI contains a non-GPR lane".to_owned(),
             ));

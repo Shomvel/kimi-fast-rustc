@@ -461,6 +461,8 @@ fn structural(graph: &FunctionGraph) -> Result<(), VerifyError> {
             | Opcode::Negate
             | Opcode::BitNot
             | Opcode::IntCast
+            | Opcode::FloatNeg
+            | Opcode::FloatCast
             | Opcode::ThreadLocalAddress => arity(node, "1", n, n == 1)?,
             Opcode::Return => {
                 let expected =
@@ -487,10 +489,26 @@ fn structural(graph: &FunctionGraph) -> Result<(), VerifyError> {
                 arity(node, &expected.to_string(), n, n == expected)?;
             }
             Opcode::Compare
+            | Opcode::FloatAdd
+            | Opcode::FloatSub
+            | Opcode::FloatMul
+            | Opcode::FloatDiv
+            | Opcode::FloatRem
+            | Opcode::FloatCompare
             | Opcode::PtrOffset
             | Opcode::MulOverflow
             | Opcode::Load
             | Opcode::Opaque => arity(node, "2", n, n == 2)?,
+            Opcode::FloatIntrinsic => {
+                let op = crate::FloatIntrinsicOp::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid float intrinsic payload".into(),
+                    },
+                )?;
+                let expected = op.arity();
+                arity(node, &expected.to_string(), n, n == expected)?;
+            }
             Opcode::Store => arity(node, "3", n, n == 3)?,
             op if op.integer_intrinsic_arity().is_some() => {
                 let expected = op.integer_intrinsic_arity().unwrap();
@@ -778,11 +796,22 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
             _ => false,
         })
     };
+    let is_float = |node: NodeId| {
+        matches!(graph.value_type(node), ValueType::Rust(_))
+            && rust_type(graph, node)
+                .is_some_and(|ty| matches!(graph.oracle.shape(ty), TypeShape::Float { bits: 32 | 64 }))
+    };
     let scalar_layout = |ty: kfrc_body::TyId| {
-        graph
-            .oracle
-            .size_align(ty)
-            .is_some_and(|layout| layout.size <= 8)
+        graph.oracle.size_align(ty).is_some_and(|layout| {
+            layout.size <= 8
+                || matches!(
+                    graph.oracle.shape(ty),
+                    TypeShape::Int {
+                        width: kfrc_body::IntegerWidth::W128,
+                        ..
+                    }
+                )
+        })
     };
     for node in graph.ids() {
         let inputs = graph.inputs(node);
@@ -1138,6 +1167,88 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
                     return Err(mismatch(node, "IntToInt casts integers"));
                 }
             }
+            Opcode::FloatAdd
+            | Opcode::FloatSub
+            | Opcode::FloatMul
+            | Opcode::FloatDiv
+            | Opcode::FloatRem => {
+                let result = rust_type(graph, node);
+                if !is_float(node)
+                    || rust_type(graph, inputs[0]) != result
+                    || rust_type(graph, inputs[1]) != result
+                {
+                    return Err(mismatch(
+                        node,
+                        "floating-point binary op requires matching f32/f64 operands and result",
+                    ));
+                }
+            }
+            Opcode::FloatNeg => {
+                if !is_float(node) || rust_type(graph, inputs[0]) != rust_type(graph, node) {
+                    return Err(mismatch(
+                        node,
+                        "FloatNeg requires matching f32/f64 operand and result",
+                    ));
+                }
+            }
+            Opcode::FloatCompare => {
+                if !is_float(inputs[0])
+                    || rust_type(graph, inputs[0]) != rust_type(graph, inputs[1])
+                {
+                    return Err(mismatch(
+                        node,
+                        "FloatCompare requires matching f32/f64 operands",
+                    ));
+                }
+                if (graph.payload(node) as usize) >= crate::FloatPredicate::ALL.len() {
+                    return Err(VerifyError::BadPayload {
+                        node,
+                        detail: "invalid FloatPredicate payload".into(),
+                    });
+                }
+                if !rust_type(graph, node)
+                    .is_some_and(|ty| matches!(graph.oracle.shape(ty), TypeShape::Bool))
+                {
+                    return Err(mismatch(node, "FloatCompare result must be bool"));
+                }
+            }
+            Opcode::FloatCast => {
+                let valid = (is_float(inputs[0]) && is_float(node))
+                    || (is_integer_like(inputs[0]) && is_float(node))
+                    || (is_float(inputs[0]) && is_integer_like(node));
+                if !valid {
+                    return Err(mismatch(
+                        node,
+                        "FloatCast requires float-to-float, int-to-float, or float-to-int types",
+                    ));
+                }
+            }
+            Opcode::FloatIntrinsic => {
+                let op = crate::FloatIntrinsicOp::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid float intrinsic payload".into(),
+                    },
+                )?;
+                if op == crate::FloatIntrinsicOp::FloatToIntUnchecked {
+                    if !is_float(inputs[0]) || !is_integer_like(node) {
+                        return Err(mismatch(
+                            node,
+                            "FloatToIntUnchecked requires float input and integer result",
+                        ));
+                    }
+                } else {
+                    let result = rust_type(graph, node);
+                    if !is_float(node)
+                        || inputs.iter().any(|&input| rust_type(graph, input) != result)
+                    {
+                        return Err(mismatch(
+                            node,
+                            "float intrinsic requires matching f32/f64 operands and result",
+                        ));
+                    }
+                }
+            }
             Opcode::Compare => {
                 if matches!(graph.level, GraphLevel::Rust | GraphLevel::Specialized)
                     && (!is_integer_like(inputs[0]) || !is_integer_like(inputs[1]))
@@ -1278,6 +1389,7 @@ fn semantic_scalar(graph: &FunctionGraph, ty: kfrc_body::TyId) -> bool {
             TypeShape::Bool
                 | TypeShape::Char
                 | TypeShape::Int { .. }
+                | TypeShape::Float { bits: 32 | 64 }
                 | TypeShape::Reference { .. }
                 | TypeShape::RawPointer { .. }
                 | TypeShape::PlaceAddress { .. }
@@ -1411,8 +1523,11 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
                         || semantic.is_vector(*ty)
                         || matches!(
                             semantic.shape(*ty),
-                            TypeShape::Float { .. }
-                                | TypeShape::Other { .. }
+                            TypeShape::Float { bits } if !matches!(bits, 32 | 64)
+                        )
+                        || matches!(
+                            semantic.shape(*ty),
+                            TypeShape::Other { .. }
                                 | TypeShape::Slice { .. }
                                 | TypeShape::Str
                         )

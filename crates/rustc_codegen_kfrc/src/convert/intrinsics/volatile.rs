@@ -32,9 +32,9 @@ impl<'tcx> Converter<'tcx> {
         };
         intrinsic_arity(name, &args, arity)?;
         let ty = instance.args.type_at(0);
-        if matches!(ty.kind(), ty::Float(_)) {
+        if matches!(ty.kind(), ty::Float(f) if !matches!(f, ty::FloatTy::F32 | ty::FloatTy::F64)) {
             return Err(format!(
-                "floating-point volatile intrinsic `{name}` is not implemented"
+                "floating-point volatile intrinsic `{name}` for `{ty}` is not implemented"
             ));
         }
         let size = self.intrinsic_layout(ty)?.0;
