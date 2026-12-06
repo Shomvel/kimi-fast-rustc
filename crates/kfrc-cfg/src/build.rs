@@ -114,7 +114,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         }
     }
 
-    // 3. Compute MIR block RPO and live-in sets for SSA locals to place pruned BlockParams.
+    // 3. Compute MIR block RPO, dominator tree, and live-in sets for SSA locals.
     let mir_rpo = compute_body_rpo(body);
     let mut mir_to_cfg: Vec<Option<BlockId>> = vec![None; body.blocks.len()];
     for &mbb in &mir_rpo {
@@ -123,6 +123,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     }
 
     let mir_preds = body.predecessors();
+    let mir_idom = compute_body_idom(body, &mir_rpo, &mir_preds);
     let live_in = compute_ssa_live_in(body, &needs_slot, &mir_rpo);
 
     // Join blocks (in-degree >= 2) get block params for each live-in SSA local.
@@ -188,32 +189,19 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     for &mbb in &mir_rpo {
         let cbb = mir_to_cfg[mbb.index()].unwrap();
+        // Always inherit SSA environment strictly from the immediate dominator (`mir_idom`),
+        // guaranteeing every inherited value dominates `cbb`!
         let mut env = if mbb.index() == 0 {
             initial_ssa_env.clone()
+        } else if let Some(idom_mbb) = mir_idom[mbb.index()]
+            && let Some(idom_cbb) = mir_to_cfg[idom_mbb.index()]
+            && let Some(dom_env) = &exit_envs[idom_cbb.index()]
+        {
+            dom_env.clone()
         } else {
-            // Inherit from the unique dominating predecessor if in-degree == 1.
-            let preds: Vec<BlockId> = mir_preds[mbb.index()]
-                .iter()
-                .filter_map(|p| mir_to_cfg[p.index()])
-                .collect();
-            if preds.len() == 1 {
-                exit_envs[preds[0].index()]
-                    .clone()
-                    .unwrap_or_else(|| vec![None; body.locals.len()])
-            } else {
-                // Start from any already-lowered predecessor (for dominating defs) and
-                // override with this block's own BlockParams.
-                let mut merged = preds
-                    .iter()
-                    .find_map(|p| exit_envs[p.index()].clone())
-                    .unwrap_or_else(|| vec![None; body.locals.len()]);
-                for (&local, &pval) in &block_param_values[cbb.index()] {
-                    merged[local.index()] = Some(pval);
-                }
-                merged
-            }
+            vec![None; body.locals.len()]
         };
-        // If entry block itself is a loop header, override with its block params.
+        // Override with this block's own BlockParams (for join blocks / loop headers).
         for (&local, &pval) in &block_param_values[cbb.index()] {
             env[local.index()] = Some(pval);
         }
@@ -663,6 +651,61 @@ fn compute_body_rpo(body: &Body) -> Vec<BodyBlockId> {
     }
     postorder.reverse();
     postorder
+}
+
+/// Cooper-Harvey-Kennedy immediate dominator tree over reachable MIR blocks.
+fn compute_body_idom(
+    body: &Body,
+    rpo: &[BodyBlockId],
+    preds: &[Vec<BodyBlockId>],
+) -> Vec<Option<BodyBlockId>> {
+    let n = body.blocks.len();
+    let mut rpo_pos = vec![u32::MAX; n];
+    for (i, &bb) in rpo.iter().enumerate() {
+        rpo_pos[bb.index()] = i as u32;
+    }
+    let mut idom: Vec<Option<BodyBlockId>> = vec![None; n];
+    if !rpo.is_empty() {
+        idom[rpo[0].index()] = Some(rpo[0]);
+    }
+    let intersect = |mut b1: BodyBlockId,
+                     mut b2: BodyBlockId,
+                     idom: &[Option<BodyBlockId>]|
+     -> BodyBlockId {
+        while b1 != b2 {
+            while rpo_pos[b1.index()] > rpo_pos[b2.index()] {
+                b1 = idom[b1.index()].unwrap();
+            }
+            while rpo_pos[b2.index()] > rpo_pos[b1.index()] {
+                b2 = idom[b2.index()].unwrap();
+            }
+        }
+        b1
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in rpo.iter().skip(1) {
+            let mut new_idom: Option<BodyBlockId> = None;
+            for &p in &preds[bb.index()] {
+                if rpo_pos[p.index()] == u32::MAX || idom[p.index()].is_none() {
+                    continue;
+                }
+                new_idom = match new_idom {
+                    None => Some(p),
+                    Some(cur) => Some(intersect(p, cur, &idom)),
+                };
+            }
+            if new_idom.is_some() && idom[bb.index()] != new_idom {
+                idom[bb.index()] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    if !rpo.is_empty() {
+        idom[rpo[0].index()] = None;
+    }
+    idom
 }
 
 fn compute_ssa_live_in(

@@ -156,22 +156,23 @@ impl FunctionSummary {
         summary
     }
 
-    /// Profitability check for on-the-fly partial-evaluation inlining.
+    /// Disciplined profitability check for on-the-fly partial-evaluation inlining.
+    /// Keeps `.text` tight by reserving larger budgets for loops, constant/variant folding,
+    /// and zero-duplication sole-call-site callees.
     pub fn should_inline_at(&self, callsite_in_loop: bool, has_const_or_variant_arg: bool) -> bool {
-        if self.passthrough_param.is_some() || self.hot_insts <= 8 {
+        if self.passthrough_param.is_some() || self.hot_insts <= 6 {
             return true;
         }
         if self.has_loops && !callsite_in_loop {
             return false;
         }
-        let budget = if callsite_in_loop {
-            64
+        if callsite_in_loop {
+            self.hot_insts <= 28 && self.block_count <= 6
         } else if has_const_or_variant_arg {
-            48
+            self.hot_insts <= 24 && self.block_count <= 6
         } else {
-            24
-        };
-        self.hot_insts <= budget && self.block_count <= 8
+            self.hot_insts <= 14 && self.block_count <= 4
+        }
     }
 }
 

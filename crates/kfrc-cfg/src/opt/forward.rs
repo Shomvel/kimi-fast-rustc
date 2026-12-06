@@ -18,7 +18,9 @@
 //! 6. **Branch/Switch Folding, Jump Threading of Trivial Blocks, Cold TailMerge, and Linear DCE**.
 
 use kfrc_body::fx_hash::HashMap;
-use kfrc_body::{BinaryOp, TyId, UnaryOp};
+use kfrc_body::{
+    AggregateLayout, BinaryOp, FieldLayout, TyId, TypeOracle, TypeShape, UnaryOp,
+};
 
 use crate::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use crate::eval::eval_binop;
@@ -33,6 +35,10 @@ use crate::summary::FunctionSummary;
 pub trait CalleeProvider {
     fn get_body(&self, symbol: &str) -> Option<&Function>;
     fn get_summary(&self, symbol: &str) -> Option<&FunctionSummary>;
+    /// True if `symbol` is crate-internal, non-address-taken, and has exactly one call site.
+    fn is_sole_call_site(&self, _symbol: &str) -> bool {
+        false
+    }
 }
 
 /// Empty provider when optimizing a single function in isolation.
@@ -50,6 +56,7 @@ impl CalleeProvider for NoCallees {
 pub struct MapCalleeProvider<'a> {
     pub bodies: &'a HashMap<String, Function>,
     pub summaries: &'a HashMap<String, FunctionSummary>,
+    pub sole_call_sites: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
 }
 
 impl CalleeProvider for MapCalleeProvider<'_> {
@@ -58,6 +65,10 @@ impl CalleeProvider for MapCalleeProvider<'_> {
     }
     fn get_summary(&self, symbol: &str) -> Option<&FunctionSummary> {
         self.summaries.get(symbol)
+    }
+    fn is_sole_call_site(&self, symbol: &str) -> bool {
+        self.sole_call_sites
+            .is_some_and(|set| set.contains(symbol))
     }
 }
 
@@ -218,12 +229,24 @@ pub fn fused_forward_reduce(
                         )
                     });
                     let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
+                    let in_cold = input.blocks[old_bb.index()].is_cold;
                     let summary = callees
                         .get_summary(&callee_decl.symbol)
                         .cloned()
                         .unwrap_or_else(|| FunctionSummary::compute(callee_fn));
 
-                    if summary.should_inline_at(in_loop, has_const_or_variant)
+                    let is_sole = callees.is_sole_call_site(&callee_decl.symbol);
+                    let caller_not_huge = out.insts.len() <= 450;
+                    let profitable = if in_cold {
+                        // Never bloat cold panic/error blocks; only inline trivial <=4-inst wrappers.
+                        summary.passthrough_param.is_some() || summary.hot_insts <= 4
+                    } else if is_sole {
+                        summary.live_insts <= 160 && summary.block_count <= 20
+                    } else {
+                        (caller_not_huge || summary.hot_insts <= 6)
+                            && summary.should_inline_at(in_loop, has_const_or_variant)
+                    };
+                    if profitable
                         && let Some((cont_bb, ret_val)) = inline_callee_partial_eval(
                             &mut out,
                             cur_bb,
@@ -398,9 +421,65 @@ pub fn fused_forward_reduce(
         out.blocks[bb.index()].insts = kept;
     }
 
+    // 5. Linear Block Coalescing: merge `bbA -> Goto(bbB(args))` whenever `bbB` has a single
+    //    predecessor (`bbA`), turning folded branch/inlined chains into straight-line superblocks!
+    merge_linear_blocks(&mut out);
+
     out.analyze_cfg_and_escapes();
     out.recompute_uses();
     (out, stats)
+}
+
+/// Merge single-predecessor `Goto` chains (`bbA -> bbB`) in place, substituting `bbB`'s
+/// `BlockParam`s with the edge arguments via `Copy` (immediately folded on the next pass
+/// or zero-cost aliased in ISel).
+pub fn merge_linear_blocks(func: &mut Function) {
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        let preds = func.predecessors();
+        let rpo = func.compute_rpo();
+        let mut pred_count = vec![0usize; func.blocks.len()];
+        for &bb in &rpo {
+            for &p in &preds[bb.index()] {
+                if rpo.contains(&p) {
+                    pred_count[bb.index()] += 1;
+                }
+            }
+        }
+        for &bb in &rpo {
+            let target = match func.blocks[bb.index()].term {
+                Terminator::Goto(t)
+                    if t.block != bb
+                        && t.block != BlockId(0)
+                        && pred_count[t.block.index()] == 1 =>
+                {
+                    t
+                }
+                _ => continue,
+            };
+            let dst = target.block;
+            let args: Vec<ValueId> = func.edge_arg_slice(target.args).to_vec();
+            let dst_params = std::mem::take(&mut func.blocks[dst.index()].params);
+            let dst_insts = std::mem::take(&mut func.blocks[dst.index()].insts);
+            let dst_term = std::mem::replace(
+                &mut func.blocks[dst.index()].term,
+                Terminator::Unreachable,
+            );
+
+            // Bind each `dst` block param to its incoming argument via `Copy`.
+            for (bp, arg) in dst_params.into_iter().zip(args) {
+                let alias = func.inst(arg).alias;
+                func.insts[bp.index()] = InstRec::new(Opcode::Copy, alias, 0, arg.0, 0);
+                func.facts[bp.index()] = func.fact(arg);
+                func.blocks[bb.index()].insts.push(bp);
+            }
+            func.blocks[bb.index()].insts.extend(dst_insts);
+            func.blocks[bb.index()].term = dst_term;
+            merged_any = true;
+            break;
+        }
+    }
 }
 
 fn maybe_merge_cold_trap(
@@ -933,6 +1012,8 @@ fn inline_callee_partial_eval(
         cmap[cp.index()] = *args.get(i)?;
     }
 
+    let mut ty_cache: Vec<Option<TyId>> = vec![None; callee.types.table.len()];
+
     // Fast path: single-block pure/straight-line callee (most Rust wrappers, getters, `?`, closures)!
     if rpo.len() == 1
         && let Terminator::Return(ret_opt) = &callee.blocks[rpo[0].index()].term
@@ -951,6 +1032,7 @@ fn inline_callee_partial_eval(
                 cv,
                 slot_base,
                 &cmap,
+                &mut ty_cache,
                 gvn,
                 &mut mem_cache,
                 &mut esc,
@@ -997,6 +1079,7 @@ fn inline_callee_partial_eval(
                 cv,
                 slot_base,
                 &cmap,
+                &mut ty_cache,
                 gvn,
                 &mut mem_cache,
                 &mut esc,
@@ -1006,14 +1089,19 @@ fn inline_callee_partial_eval(
         }
 
         let mut ensure_block =
-            |out: &mut Function, cmap: &mut [ValueId], target_cbb: BlockId| -> BlockId {
+            |out: &mut Function,
+             cmap: &mut [ValueId],
+             ty_cache: &mut [Option<TyId>],
+             target_cbb: BlockId|
+             -> BlockId {
                 if let Some(existing) = cblock_map[target_cbb.index()] {
                     return existing;
                 }
                 let nb = out.new_block();
                 out.blocks[nb.index()].is_cold = callee.blocks[target_cbb.index()].is_cold;
                 for &bp in &callee.blocks[target_cbb.index()].params {
-                    let nbp = out.add_block_param(nb, callee.ty(bp));
+                    let mapped_ty = remap_ty(callee, out, ty_cache, callee.ty(bp));
+                    let nbp = out.add_block_param(nb, mapped_ty);
                     cmap[bp.index()] = nbp;
                 }
                 cblock_map[target_cbb.index()] = Some(nb);
@@ -1042,7 +1130,7 @@ fn inline_callee_partial_eval(
 
         let term = match &callee.blocks[cbb.index()].term {
             Terminator::Goto(t) => {
-                let dst = ensure_block(out, &mut cmap, t.block);
+                let dst = ensure_block(out, &mut cmap, &mut ty_cache, t.block);
                 Terminator::Goto(make_edge(out, &cmap, dst, t.args))
             }
             Terminator::Branch {
@@ -1057,11 +1145,11 @@ fn inline_callee_partial_eval(
                     stats.branches_folded += 1;
                     stats.dead_callee_blocks_skipped += 1;
                     let chosen = if cv != 0 { *then_target } else { *else_target };
-                    let dst = ensure_block(out, &mut cmap, chosen.block);
+                    let dst = ensure_block(out, &mut cmap, &mut ty_cache, chosen.block);
                     Terminator::Goto(make_edge(out, &cmap, dst, chosen.args))
                 } else {
-                    let td = ensure_block(out, &mut cmap, then_target.block);
-                    let ed = ensure_block(out, &mut cmap, else_target.block);
+                    let td = ensure_block(out, &mut cmap, &mut ty_cache, then_target.block);
+                    let ed = ensure_block(out, &mut cmap, &mut ty_cache, else_target.block);
                     Terminator::Branch {
                         cond: c,
                         then_target: make_edge(out, &cmap, td, then_target.args),
@@ -1082,15 +1170,15 @@ fn inline_callee_partial_eval(
                         .iter()
                         .find(|&&(k, _)| k == dv)
                         .map_or(*otherwise, |&(_, t)| t);
-                    let dst = ensure_block(out, &mut cmap, chosen.block);
+                    let dst = ensure_block(out, &mut cmap, &mut ty_cache, chosen.block);
                     Terminator::Goto(make_edge(out, &cmap, dst, chosen.args))
                 } else {
                     let mut mcases = Vec::with_capacity(cases.len());
                     for &(k, t) in cases {
-                        let dst = ensure_block(out, &mut cmap, t.block);
+                        let dst = ensure_block(out, &mut cmap, &mut ty_cache, t.block);
                         mcases.push((k, make_edge(out, &cmap, dst, t.args)));
                     }
-                    let odst = ensure_block(out, &mut cmap, otherwise.block);
+                    let odst = ensure_block(out, &mut cmap, &mut ty_cache, otherwise.block);
                     Terminator::Switch {
                         discriminant: d,
                         cases: mcases,
@@ -1118,6 +1206,102 @@ fn inline_callee_partial_eval(
     Some((cont_bb, cont_ret_param))
 }
 
+fn remap_ty(
+    callee: &Function,
+    out: &mut Function,
+    cache: &mut [Option<TyId>],
+    ty: TyId,
+) -> TyId {
+    let idx = ty.0 as usize;
+    if idx < cache.len()
+        && let Some(mapped) = cache[idx]
+    {
+        return mapped;
+    }
+    let shape = match callee.types.shape(ty) {
+        TypeShape::Tuple(elems) => {
+            let mapped = elems
+                .iter()
+                .map(|&e| remap_ty(callee, out, cache, e))
+                .collect();
+            TypeShape::Tuple(mapped)
+        }
+        TypeShape::Array { element, length } => TypeShape::Array {
+            element: remap_ty(callee, out, cache, *element),
+            length: *length,
+        },
+        TypeShape::Slice { element } => TypeShape::Slice {
+            element: remap_ty(callee, out, cache, *element),
+        },
+        TypeShape::Reference {
+            mutability,
+            pointee,
+        } => TypeShape::Reference {
+            mutability: *mutability,
+            pointee: remap_ty(callee, out, cache, *pointee),
+        },
+        TypeShape::RawPointer {
+            mutability,
+            pointee,
+        } => TypeShape::RawPointer {
+            mutability: *mutability,
+            pointee: remap_ty(callee, out, cache, *pointee),
+        },
+        TypeShape::PlaceAddress { pointee } => TypeShape::PlaceAddress {
+            pointee: remap_ty(callee, out, cache, *pointee),
+        },
+        other => other.clone(),
+    };
+    let layout = callee.types.size_align(ty);
+    let new_ty = out.types.intern(shape, layout);
+    if idx < cache.len() {
+        cache[idx] = Some(new_ty);
+    }
+    // Copy aggregate/enum facts when not already present in caller's type table.
+    if !out.types.aggregates.contains_key(&new_ty)
+        && let Some(agg) = callee.types.aggregates.get(&ty)
+    {
+        let mapped_agg = AggregateLayout {
+            fields: agg
+                .fields
+                .iter()
+                .map(|fl| FieldLayout {
+                    ty: remap_ty(callee, out, cache, fl.ty),
+                    offset: fl.offset,
+                })
+                .collect(),
+            variants: agg
+                .variants
+                .iter()
+                .map(|vf| {
+                    vf.iter()
+                        .map(|fl| FieldLayout {
+                            ty: remap_ty(callee, out, cache, fl.ty),
+                            offset: fl.offset,
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        out.types.record_aggregate(new_ty, mapped_agg);
+    }
+    if !out.types.enums.contains_key(&new_ty)
+        && let Some(el) = callee.types.enums.get(&ty)
+    {
+        let mut el_cloned = el.clone();
+        if let Some(tag) = &mut el_cloned.tag {
+            tag.ty = remap_ty(callee, out, cache, tag.ty);
+        }
+        out.types.enums.insert(new_ty, el_cloned);
+    }
+    if out.types.semantic_discriminants(new_ty).is_none()
+        && let Some(discs) = callee.types.semantic_discriminants(ty)
+    {
+        out.types.record_semantic_enum(new_ty, discs.to_vec());
+    }
+    new_ty
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reduce_inlined_inst(
     callee: &Function,
@@ -1126,23 +1310,101 @@ fn reduce_inlined_inst(
     cv: ValueId,
     slot_base: u32,
     cmap: &[ValueId],
+    ty_cache: &mut [Option<TyId>],
     gvn: &mut HashMap<GvnKey, ValueId>,
     mem_cache: &mut HashMap<MemLocKey, CachedMemVal>,
     esc: &mut EscapeState,
     stats: &mut ForwardStats,
 ) -> ValueId {
     let rec = callee.inst(cv);
-    if rec.op == Opcode::SlotAddr {
-        let new_slot = slot_base + rec.aux;
-        let alias = AliasDomain::local(new_slot);
-        return out.append_inst(
-            bb,
-            InstRec::new(Opcode::SlotAddr, alias, new_slot, 0, 0),
-            callee.ty(cv),
-            ValueFact::NonNull,
-        );
+    let mapped_ty = remap_ty(callee, out, ty_cache, callee.ty(cv));
+    match rec.op {
+        Opcode::SlotAddr => {
+            let new_slot = slot_base + rec.aux;
+            let alias = AliasDomain::local(new_slot);
+            return out.append_inst(
+                bb,
+                InstRec::new(Opcode::SlotAddr, alias, new_slot, 0, 0),
+                mapped_ty,
+                ValueFact::NonNull,
+            );
+        }
+        Opcode::Const => {
+            let data = match &callee.consts[rec.aux as usize] {
+                ConstData::Scalar(c) => {
+                    return emit_const_scalar(out, bb, *c as u64, mapped_ty, gvn);
+                }
+                ConstData::ZeroSized => ConstData::ZeroSized,
+                ConstData::SymbolAddress { symbol, addend } => {
+                    let new_sym = out.intern_symbol(&callee.symbols[symbol.index()]);
+                    ConstData::SymbolAddress {
+                        symbol: new_sym,
+                        addend: *addend,
+                    }
+                }
+            };
+            let cid = out.add_const(data);
+            return out.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
+        Opcode::SymbolAddr | Opcode::TlsAddr => {
+            let new_sym = out.intern_symbol(&callee.symbols[rec.aux as usize]);
+            return out.append_inst(
+                bb,
+                InstRec::new(rec.op, rec.alias, new_sym.0, 0, 0),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
+        Opcode::IntIntrinsic => {
+            let intr = callee.intrinsics[rec.aux as usize].clone();
+            let new_idx = out.intrinsics.len() as u32;
+            out.intrinsics.push(intr);
+            let mapped_ops: Vec<u32> = callee
+                .extra_slice(rec.a, rec.b)
+                .iter()
+                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
+                .collect();
+            let (s, l) = out.push_extra(&mapped_ops);
+            return out.append_inst(
+                bb,
+                InstRec::new(Opcode::IntIntrinsic, rec.alias, new_idx, s, l),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
+        Opcode::CallIndirect => {
+            let abi = callee.indirect_abis[rec.aux as usize].clone();
+            let new_abi_idx = out.indirect_abis.len() as u32;
+            out.indirect_abis.push(abi);
+            let mapped_ops: Vec<u32> = callee
+                .extra_slice(rec.a, rec.b)
+                .iter()
+                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
+                .collect();
+            let (s, l) = out.push_extra(&mapped_ops);
+            mem_cache.retain(|_, cached| {
+                !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *esc)
+            });
+            return out.append_inst(
+                bb,
+                InstRec::new(Opcode::CallIndirect, rec.alias, new_abi_idx, s, l),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
+        _ => {}
     }
-    reduce_single_inst(callee, out, bb, cv, cmap, gvn, mem_cache, esc, stats)
+    let nv = reduce_single_inst(callee, out, bb, cv, cmap, gvn, mem_cache, esc, stats);
+    // Ensure the emitted instruction's type in `out.tys` uses `mapped_ty` (never stale callee TyId!).
+    if nv.index() < out.tys.len() && out.inst(nv).op != Opcode::Param && out.inst(nv).op != Opcode::BlockParam {
+        out.tys[nv.index()] = mapped_ty;
+    }
+    nv
 }
 
 fn resolve_val(map: &[ValueId], v: ValueId) -> ValueId {

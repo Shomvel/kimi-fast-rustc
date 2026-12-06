@@ -267,6 +267,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         for inst in blk.insts {
             rewrite_inst(inst, &locations, &mut out);
         }
+        peephole_phys_block(&mut out);
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,
@@ -276,6 +277,29 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     }
     mfunc.blocks = new_blocks;
     stats
+}
+
+/// Fast local physical-register peephole after allocation:
+/// removes redundant back-to-back `mov a, b; mov b, a` and identical duplicate `mov`s.
+fn peephole_phys_block(insts: &mut Vec<MInst>) {
+    let mut out = Vec::with_capacity(insts.len());
+    for inst in insts.drain(..) {
+        if let MInst::Mov { dst, src } = inst {
+            if dst == src {
+                continue;
+            }
+            if let Some(&MInst::Mov {
+                dst: prev_d,
+                src: prev_s,
+            }) = out.last()
+                && ((prev_d == src && prev_s == dst) || (prev_d == dst && prev_s == src))
+            {
+                continue;
+            }
+        }
+        out.push(inst);
+    }
+    *insts = out;
 }
 
 fn resolve_read(r: Reg, locs: &[Location], scratch: PReg, out: &mut Vec<MInst>) -> PReg {

@@ -237,6 +237,13 @@ pub fn lower_layout(
                     new_insts.push(v);
                 }
 
+                Opcode::Assume | Opcode::Escape => {
+                    // Semantic proof / escape markers have already been consumed by S-IR
+                    // lattice and alias passes; erase before machine codegen so predicate
+                    // computations become dead and vanish in post-layout DCE!
+                    func.insts[v.index()].mark_dead();
+                }
+
                 Opcode::Call => {
                     let callee_sym = func.callees[rec.aux as usize].symbol.clone();
                     let _ = oracle.callee_summary(&callee_sym);
@@ -250,8 +257,254 @@ pub fn lower_layout(
     }
 
     func.stage = IrStage::Layout;
-    func.recompute_uses();
+    // Fast O(N) post-layout Copy/ExtractWord propagation + reverse linear DCE
+    // eliminates dead tag/predicate/constant computations introduced by lowering or Assume erasure!
+    post_layout_cleanup(func);
     oracle.finish_deps()
+}
+
+fn post_layout_cleanup(func: &mut Function) {
+    // 1. Resolve transitive Copy / ExtractWord(PackWords) chains in one linear pass.
+    let mut alias_map: Vec<ValueId> = (0..func.insts.len()).map(|i| ValueId(i as u32)).collect();
+    let rpo = func.compute_rpo();
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Copy => {
+                    let root = alias_map[rec.a as usize];
+                    alias_map[v.index()] = root;
+                }
+                Opcode::ExtractWord => {
+                    let src = alias_map[rec.a as usize];
+                    let srec = func.inst(src);
+                    if srec.op == Opcode::PackWords {
+                        let chosen = if rec.aux == 0 {
+                            alias_map[srec.a as usize]
+                        } else {
+                            alias_map[srec.b as usize]
+                        };
+                        alias_map[v.index()] = chosen;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Rewrite operand references through `alias_map`.
+    for i in 0..func.insts.len() {
+        let mut rec = func.insts[i];
+        if rec.is_dead() {
+            continue;
+        }
+        match rec.op {
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::SymbolAddr
+            | Opcode::TlsAddr
+            | Opcode::SlotAddr
+            | Opcode::Fence => {}
+            Opcode::Copy
+            | Opcode::Opaque
+            | Opcode::UnaryOp
+            | Opcode::Cast
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::FieldAddr
+            | Opcode::Load
+            | Opcode::Escape
+            | Opcode::Assume
+            | Opcode::ExtractWord => {
+                rec.a = alias_map[rec.a as usize].0;
+            }
+            Opcode::BinOp
+            | Opcode::CheckedBinOp
+            | Opcode::UpdateField
+            | Opcode::MakeSlice
+            | Opcode::IndexAddr
+            | Opcode::Store
+            | Opcode::BoundsCheck
+            | Opcode::HeapAlloc
+            | Opcode::HeapFree
+            | Opcode::PackWords => {
+                rec.a = alias_map[rec.a as usize].0;
+                rec.b = alias_map[rec.b as usize].0;
+            }
+            Opcode::Select => {
+                rec.aux = alias_map[rec.aux as usize].0;
+                rec.a = alias_map[rec.a as usize].0;
+                rec.b = alias_map[rec.b as usize].0;
+            }
+            Opcode::IntIntrinsic
+            | Opcode::MakeAggregate
+            | Opcode::MakeVariant
+            | Opcode::CopyBytes
+            | Opcode::Call
+            | Opcode::CallIndirect => {
+                let start = rec.a as usize;
+                let end = start + rec.b as usize;
+                for slot in &mut func.extra[start..end] {
+                    *slot = alias_map[*slot as usize].0;
+                }
+            }
+        }
+        func.insts[i] = rec;
+    }
+    for arg in &mut func.edge_args {
+        if arg.is_valid() && arg.index() < alias_map.len() {
+            *arg = alias_map[arg.index()];
+        }
+    }
+    for block in &mut func.blocks {
+        match &mut block.term {
+            crate::ir::Terminator::Branch { cond, .. } => *cond = alias_map[cond.index()],
+            crate::ir::Terminator::Switch { discriminant, .. } => {
+                *discriminant = alias_map[discriminant.index()];
+            }
+            crate::ir::Terminator::Return(Some(v)) => *v = alias_map[v.index()],
+            _ => {}
+        }
+    }
+
+    // 1.5. Unescaped Local-Slot Dead Store Elimination (DSE):
+    //      After inlining `&self` methods (`Result::is_err`, `Option::is_some`, etc.),
+    //      store->load forwarding leaves write-only unescaped local slots whose stores
+    //      and stack frames can be deleted completely!
+    eliminate_dead_local_slot_stores(func, &rpo);
+
+    // 2. Single reverse RPO sweep DCE using the 1-byte saturating use count!
+    func.recompute_uses();
+    for &bb in rpo.iter().rev() {
+        let insts = std::mem::take(&mut func.blocks[bb.index()].insts);
+        let mut kept = Vec::with_capacity(insts.len());
+        for &v in insts.iter().rev() {
+            let rec = func.inst(v);
+            if !rec.is_pinned()
+                && rec.uses == 0
+                && rec.op != Opcode::Param
+                && rec.op != Opcode::BlockParam
+            {
+                func.insts[v.index()].mark_dead();
+                let mut ops = Vec::new();
+                func.for_each_operand(v, |op| ops.push(op));
+                for op in ops {
+                    if op.is_valid() && op.index() < func.insts.len() {
+                        func.insts[op.index()].dec_use();
+                    }
+                }
+            } else {
+                kept.push(v);
+            }
+        }
+        kept.reverse();
+        func.blocks[bb.index()].insts = kept;
+    }
+    func.recompute_uses();
+}
+
+/// Delete stores to unescaped `Local` stack slots that are never read or passed anywhere.
+/// Also zeroes unused slot sizes so `isel.rs` omits unnecessary stack frame allocation!
+fn eliminate_dead_local_slot_stores(func: &mut Function, rpo: &[crate::ir::BlockId]) {
+    if func.slots.is_empty() {
+        return;
+    }
+    let n_slots = func.slots.len();
+    let mut slot_read_or_escaped = vec![false; n_slots];
+    for (si, slot) in func.slots.iter().enumerate() {
+        if slot.is_indirect_ret {
+            slot_read_or_escaped[si] = true;
+        }
+    }
+
+    // Track which ValueIds directly point to a known `SlotId`.
+    let mut val_slot: Vec<Option<usize>> = vec![None; func.insts.len()];
+    for &bb in rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr => {
+                    val_slot[v.index()] = Some(rec.aux as usize);
+                }
+                Opcode::FieldAddr | Opcode::IndexAddr | Opcode::Copy => {
+                    val_slot[v.index()] = val_slot[rec.a as usize];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Any instruction other than `Store(slot_ptr, val)` (where `val` is NOT a slot ptr)
+    // or `SlotAddr`/`FieldAddr`/`IndexAddr` marks the referenced slot as read/escaped.
+    for &bb in rpo {
+        let block = &func.blocks[bb.index()];
+        if let crate::ir::Terminator::Return(Some(rv)) = block.term
+            && let Some(si) = val_slot[rv.index()]
+        {
+            slot_read_or_escaped[si] = true;
+        }
+        block.term.for_each_target(|t| {
+            for &arg in func.edge_arg_slice(t.args) {
+                if let Some(si) = val_slot[arg.index()] {
+                    slot_read_or_escaped[si] = true;
+                }
+            }
+        });
+        for &v in &block.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr | Opcode::FieldAddr | Opcode::IndexAddr | Opcode::Copy => {}
+                Opcode::Store => {
+                    // Storing the *address* of a slot into memory escapes it!
+                    if let Some(si) = val_slot[rec.b as usize] {
+                        slot_read_or_escaped[si] = true;
+                    }
+                }
+                _ => {
+                    func.for_each_operand(v, |op| {
+                        if op.is_valid()
+                            && op.index() < val_slot.len()
+                            && let Some(si) = val_slot[op.index()]
+                        {
+                            slot_read_or_escaped[si] = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // Mark every Store targeting an unread, unescaped local slot dead!
+    for &bb in rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if !rec.is_dead()
+                && rec.op == Opcode::Store
+                && let Some(si) = val_slot[rec.a as usize]
+                && !slot_read_or_escaped[si]
+            {
+                func.insts[v.index()].mark_dead();
+            }
+        }
+    }
+    for (si, &alive) in slot_read_or_escaped.iter().enumerate() {
+        if !alive {
+            func.slots[si].size = 0;
+        }
+    }
 }
 
 fn encode_variant_tag(types: &kfrc_body::RecordedTypes, enum_ty: TyId, variant: u32) -> u64 {

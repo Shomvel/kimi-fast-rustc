@@ -75,6 +75,26 @@ pub fn optimize_function(
     let (mut reduced, fstats) = fused_forward_reduce(&func, Some(&lat), callees, cfg.inline);
     stats.forward = fstats;
 
+    // If round 1 inlined wrappers or folded branches, run 1 follow-up fused pass to
+    // fold newly exposed straight-line GVN / store->load / nested small closures.
+    if ((cfg.inline && stats.forward.calls_inlined > 0) || stats.forward.branches_folded > 0)
+        && reduced.live_inst_count() <= 640
+    {
+        let lat_mid = solve_combined_lattice(&mut reduced);
+        let (reduced2, f2) = fused_forward_reduce(&reduced, Some(&lat_mid), callees, cfg.inline);
+        stats.forward.calls_inlined += f2.calls_inlined;
+        stats.forward.dead_callee_blocks_skipped += f2.dead_callee_blocks_skipped;
+        stats.forward.constants_folded += f2.constants_folded;
+        stats.forward.aggregates_folded += f2.aggregates_folded;
+        stats.forward.variants_folded += f2.variants_folded;
+        stats.forward.gvn_hits += f2.gvn_hits;
+        stats.forward.loads_forwarded += f2.loads_forwarded;
+        stats.forward.branches_folded += f2.branches_folded;
+        stats.forward.cold_tails_merged += f2.cold_tails_merged;
+        stats.forward.dead_insts_removed += f2.dead_insts_removed;
+        reduced = reduced2;
+    }
+
     // Phase 2: Perceus/Heap Elision + Hot-Loop Quartet (BCE, Alias LICM, Guardless SIMD Proof).
     let lstats = optimize_loops_and_heap(&mut reduced);
     stats.loops = lstats;

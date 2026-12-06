@@ -13,37 +13,30 @@ use crate::codegen::isel::{AluOp, CondCode, MFunc, MInst, MemOp, PReg, Reg};
 
 /// Encode a register-allocated `MFunc` directly into x86-64 bytes + ELF relocations.
 pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
-    let mut bytes = Vec::with_capacity(mfunc.blocks.len() * 24 + 16);
-    let mut relocations = Vec::new();
-    let mut label_offsets: HashMap<u32, usize> = HashMap::default();
-    // Pending internal branch fixups: `(patch_offset_of_rel32, target_label)`.
-    let mut fixups: Vec<(usize, u32)> = Vec::new();
-
-    let needs_frame = mfunc.total_frame_bytes > 0
-        || !mfunc.used_callee_saved.is_empty()
-        || mfunc.has_calls;
-
-    // --- Compact Prologue (0 bytes for pure leaf scalar functions!) ---
-    if needs_frame {
-        emit_push(&mut bytes, PReg::Rbp);
-        emit_mov_rr(&mut bytes, PReg::Rbp, PReg::Rsp);
-        for &cs in &mfunc.used_callee_saved {
-            emit_push(&mut bytes, cs);
-        }
-        // Maintain 16-byte SysV stack alignment before calls.
-        let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
-        let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
-            mfunc.total_frame_bytes
-        } else {
-            mfunc.total_frame_bytes + 8
-        };
-        if sub_bytes > 0 {
-            emit_sub_rsp_imm(&mut bytes, sub_bytes as i32);
+    // Encode with exact 2-pass `rel8` short-branch relaxation:
+    // Pass 1 assumes every internal `Jmp`/`Jcc` fits in 2 bytes (`EB rel8` / `7x rel8`),
+    // widening any jump whose displacement falls outside `[-128, 127]` to `rel32` until fixpoint.
+    let mut use_long_branch: Vec<bool> = Vec::new();
+    let mut branch_count = 0usize;
+    for block in &mfunc.blocks {
+        for inst in &block.insts {
+            if matches!(inst, MInst::Jmp { .. } | MInst::Jcc { .. }) {
+                branch_count += 1;
+            }
         }
     }
+    use_long_branch.resize(branch_count, false);
+
+    let mut bytes = Vec::with_capacity(mfunc.blocks.len() * 20 + 16);
+    let mut relocations = Vec::new();
+    let mut label_offsets: HashMap<u32, usize> = HashMap::default();
+    let mut fixups: Vec<(usize, u32, usize, bool)> = Vec::new();
+
+    let needs_rbp_frame = mfunc.total_frame_bytes > 0 || !mfunc.used_callee_saved.is_empty();
+    let call_only_align = !needs_rbp_frame && mfunc.has_calls;
 
     let emit_epilogue = |bytes: &mut Vec<u8>| {
-        if needs_frame {
+        if needs_rbp_frame {
             let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
             let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
                 mfunc.total_frame_bytes
@@ -57,14 +50,44 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 emit_pop(bytes, cs);
             }
             emit_pop(bytes, PReg::Rbp);
+        } else if call_only_align {
+            // 1-byte stack unalign matching `push rax` prologue!
+            emit_pop(bytes, PReg::Rcx);
         }
         bytes.push(0xC3); // ret
     };
 
-    for block in &mfunc.blocks {
-        label_offsets.insert(block.label, bytes.len());
-        for inst in &block.insts {
-            match inst {
+    loop {
+        bytes.clear();
+        relocations.clear();
+        label_offsets.clear();
+        fixups.clear();
+        let mut branch_idx = 0usize;
+
+        // --- Compact Prologue (0B leaf, 1B call-only `push rax`, full RBP only when needed!) ---
+        if needs_rbp_frame {
+            emit_push(&mut bytes, PReg::Rbp);
+            emit_mov_rr(&mut bytes, PReg::Rbp, PReg::Rsp);
+            for &cs in &mfunc.used_callee_saved {
+                emit_push(&mut bytes, cs);
+            }
+            let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
+            let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
+                mfunc.total_frame_bytes
+            } else {
+                mfunc.total_frame_bytes + 8
+            };
+            if sub_bytes > 0 {
+                emit_sub_rsp_imm(&mut bytes, sub_bytes as i32);
+            }
+        } else if call_only_align {
+            emit_push(&mut bytes, PReg::Rax);
+        }
+
+        for block in &mfunc.blocks {
+            label_offsets.insert(block.label, bytes.len());
+            for inst in &block.insts {
+                match inst {
                 MInst::MovImm { dst, imm } => {
                     let d = phys(*dst);
                     if *imm == 0 {
@@ -383,15 +406,31 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     bytes.push(modrm(3, 2, t as u8));
                 }
                 MInst::Jmp { target } => {
-                    bytes.push(0xE9);
-                    fixups.push((bytes.len(), *target));
-                    bytes.extend_from_slice(&0i32.to_le_bytes());
+                    let is_long = use_long_branch[branch_idx];
+                    if is_long {
+                        bytes.push(0xE9);
+                        fixups.push((bytes.len(), *target, branch_idx, true));
+                        bytes.extend_from_slice(&0i32.to_le_bytes());
+                    } else {
+                        bytes.push(0xEB);
+                        fixups.push((bytes.len(), *target, branch_idx, false));
+                        bytes.push(0);
+                    }
+                    branch_idx += 1;
                 }
                 MInst::Jcc { cc, target } => {
-                    bytes.push(0x0F);
-                    bytes.push(0x80 + cc_code(*cc));
-                    fixups.push((bytes.len(), *target));
-                    bytes.extend_from_slice(&0i32.to_le_bytes());
+                    let is_long = use_long_branch[branch_idx];
+                    if is_long {
+                        bytes.push(0x0F);
+                        bytes.push(0x80 + cc_code(*cc));
+                        fixups.push((bytes.len(), *target, branch_idx, true));
+                        bytes.extend_from_slice(&0i32.to_le_bytes());
+                    } else {
+                        bytes.push(0x70 + cc_code(*cc));
+                        fixups.push((bytes.len(), *target, branch_idx, false));
+                        bytes.push(0);
+                    }
+                    branch_idx += 1;
                 }
                 MInst::Ret { .. } => emit_epilogue(&mut bytes),
                 MInst::Trap => {
@@ -402,11 +441,26 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
     }
 
-    // Patch all internal label rel32 offsets.
-    for (patch_off, target_lbl) in fixups {
-        if let Some(&target_off) = label_offsets.get(&target_lbl) {
-            let rel = (target_off as isize - (patch_off + 4) as isize) as i32;
-            bytes[patch_off..patch_off + 4].copy_from_slice(&rel.to_le_bytes());
+        // Patch branch displacements; if any short `rel8` overflows i8, widen it and re-encode!
+        let mut widened = false;
+        for &(patch_off, target_lbl, bidx, is_long) in &fixups {
+            if let Some(&target_off) = label_offsets.get(&target_lbl) {
+                if is_long {
+                    let rel = (target_off as isize - (patch_off + 4) as isize) as i32;
+                    bytes[patch_off..patch_off + 4].copy_from_slice(&rel.to_le_bytes());
+                } else {
+                    let rel = target_off as isize - (patch_off + 1) as isize;
+                    if let Ok(rel8) = i8::try_from(rel) {
+                        bytes[patch_off] = rel8 as u8;
+                    } else {
+                        use_long_branch[bidx] = true;
+                        widened = true;
+                    }
+                }
+            }
+        }
+        if !widened {
+            break;
         }
     }
 

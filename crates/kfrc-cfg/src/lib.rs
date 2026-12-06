@@ -98,6 +98,10 @@ pub fn compile_body(body: &Body, cfg: OptConfig) -> Result<CompiledOutput, Compi
     )
 }
 
+fn should_verify() -> bool {
+    cfg!(debug_assertions) || std::env::var("KFRC_VERIFY").as_deref() == Ok("1")
+}
+
 /// Compile a single `Body` with crate-wide callee summaries, internal ABI eligibility,
 /// and function-level content-addressed `CodeCache`.
 pub fn compile_body_with_context(
@@ -109,8 +113,11 @@ pub fn compile_body_with_context(
     cfg: OptConfig,
     cache: &mut CodeCache,
 ) -> Result<CompiledOutput, CompileError> {
+    let verify = should_verify();
     let mut func = build_function(body)?;
-    verify_function(&func)?;
+    if verify {
+        verify_function(&func)?;
+    }
 
     // Choose optimal calling convention (SysV vs InternalFast vs DualChannelResult).
     let oracle_cc = TrackedQueryOracle::new(&body.types, summaries);
@@ -119,11 +126,15 @@ pub fn compile_body_with_context(
 
     // Optimize in S-IR.
     let (mut opt_func, opt_stats) = optimize_function(func, callees, cfg);
-    verify_function(&opt_func)?;
+    if verify {
+        verify_function(&opt_func)?;
+    }
 
     // Lower layout through TrackedQueryOracle (F14 closure!).
     let layout_deps = lower_layout(&mut opt_func, summaries);
-    verify_function(&opt_func)?;
+    if verify {
+        verify_function(&opt_func)?;
+    }
 
     let shape_key = ShapeKey::compute(&opt_func);
     let cache_key = CacheKey::compute(&shape_key, &layout_deps, cfg.optimize);
@@ -168,6 +179,43 @@ pub struct CrateCompileReport {
     pub total_text_bytes: usize,
 }
 
+/// Compile a single pre-built S-IR `Function` with shared crate-wide context (thread-safe!).
+/// Designed for parallel `WorkPool` execution in `rustc_codegen_kfrc`.
+pub fn compile_prepared_function(
+    mut func: Function,
+    callees: &dyn CalleeProvider,
+    summaries: &HashMap<String, FunctionSummary>,
+    is_internal: bool,
+    is_address_taken: bool,
+    cfg: OptConfig,
+) -> Result<(EncodedFunction, ShapeKey, CacheKey, u32), CompileError> {
+    let verify = should_verify();
+    let oracle_cc = TrackedQueryOracle::new(&func.types, summaries);
+    let cc = select_calling_conv(&func, is_internal, is_address_taken, &oracle_cc);
+    let _ = oracle_cc.finish_deps();
+    func.calling_conv = cc;
+
+    let (mut opt_func, opt_stats) = optimize_function(func, callees, cfg);
+    if verify {
+        verify_function(&opt_func)?;
+    }
+
+    let deps = lower_layout(&mut opt_func, summaries);
+    if verify {
+        verify_function(&opt_func)?;
+    }
+
+    let shape_key = ShapeKey::compute(&opt_func);
+    let cache_key = CacheKey::compute(&shape_key, &deps, cfg.optimize);
+    let machine = lower_to_x86_64(&opt_func);
+    Ok((
+        machine.encoded,
+        shape_key,
+        cache_key,
+        opt_stats.forward.calls_inlined,
+    ))
+}
+
 /// Compile an entire set of crate bodies together using `kfrc-cfg`.
 pub fn compile_crate(
     bodies: &[Body],
@@ -176,12 +224,15 @@ pub fn compile_crate(
     cfg: OptConfig,
     cache: &mut CodeCache,
 ) -> Result<CrateCompileReport, CompileError> {
+    let verify = should_verify();
     // 1. Build S-IR and lightweight Semantic Summaries for all functions in parallel-ready pass.
     let mut s_irs: HashMap<String, Function> = HashMap::default();
     let mut summaries: HashMap<String, FunctionSummary> = HashMap::default();
     for body in bodies {
         let f = build_function(body)?;
-        verify_function(&f)?;
+        if verify {
+            verify_function(&f)?;
+        }
         let sum = FunctionSummary::compute(&f);
         summaries.insert(body.symbol.clone(), sum);
         s_irs.insert(body.symbol.clone(), f);
@@ -190,6 +241,7 @@ pub fn compile_crate(
     let provider = MapCalleeProvider {
         bodies: &s_irs,
         summaries: &summaries,
+        sole_call_sites: None,
     };
 
     let mut report = CrateCompileReport::default();
@@ -205,11 +257,15 @@ pub fn compile_crate(
         let _ = oracle_cc.finish_deps();
 
         let (mut opt_func, opt_stats) = optimize_function(func, &provider, cfg);
-        verify_function(&opt_func)?;
+        if verify {
+            verify_function(&opt_func)?;
+        }
         report.calls_inlined += opt_stats.forward.calls_inlined;
 
         let deps = lower_layout(&mut opt_func, &summaries);
-        verify_function(&opt_func)?;
+        if verify {
+            verify_function(&opt_func)?;
+        }
 
         let shape_key = ShapeKey::compute(&opt_func);
         let cache_key = CacheKey::compute(&shape_key, &deps, cfg.optimize);

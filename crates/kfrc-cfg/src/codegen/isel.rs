@@ -244,8 +244,12 @@ pub fn select_instructions(func: &Function) -> MFunc {
         has_calls: false,
     };
 
-    // Assign frame offsets to any materialized StackSlots (8-byte aligned minimum).
+    // Assign frame offsets to live materialized StackSlots (skipping DSE-eliminated zero-size slots!).
     for slot in &func.slots {
+        if slot.size == 0 {
+            isel.slot_offsets.push(0);
+            continue;
+        }
         let align = slot.align.max(8);
         let size = slot.size.max(8);
         isel.local_frame_bytes = align_up(isel.local_frame_bytes, align) + size;
@@ -288,7 +292,7 @@ pub fn select_instructions(func: &Function) -> MFunc {
         mblocks.push(mb);
     }
 
-    MFunc {
+    let mut mfunc = MFunc {
         symbol: func.symbol.clone(),
         tier,
         calling_conv: func.calling_conv,
@@ -300,6 +304,127 @@ pub fn select_instructions(func: &Function) -> MFunc {
         used_callee_saved: Vec::new(),
         total_frame_bytes: align_up(isel.local_frame_bytes, 16),
         has_calls: isel.has_calls,
+    };
+    eliminate_dead_vreg_defs(&mut mfunc);
+    mfunc
+}
+
+/// Fast 2-pass post-ISel dead virtual register elimination:
+/// strips every `MovImm`, `Mov`, `Alu*`, `SetCc`, `Lea`, `LeaSymbol`, `SlotAddr`, `Unary*`
+/// whose destination `VReg` is never read (e.g., constants folded into `AluRI`/`CmpRI`
+/// or `Assume` predicates). Iterates up to 3 sweeps to catch cascading dead chains.
+fn eliminate_dead_vreg_defs(mfunc: &mut MFunc) {
+    let n = mfunc.vreg_count as usize;
+    if n == 0 {
+        return;
+    }
+    let mut used = vec![false; n];
+    for _ in 0..3 {
+        used.fill(false);
+        for blk in &mfunc.blocks {
+            for inst in &blk.insts {
+                mark_read_vregs(inst, &mut used);
+            }
+        }
+        let mut removed_any = false;
+        for blk in &mut mfunc.blocks {
+            let before = blk.insts.len();
+            blk.insts.retain(|inst| match pure_def_vreg(inst) {
+                Some(vr) => used[vr.0 as usize],
+                None => true,
+            });
+            if blk.insts.len() < before {
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            break;
+        }
+    }
+}
+
+fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
+    let dst = match inst {
+        MInst::MovImm { dst, .. }
+        | MInst::Mov { dst, .. }
+        | MInst::AluRR { dst, .. }
+        | MInst::AluRI { dst, .. }
+        | MInst::UnaryNeg { dst, .. }
+        | MInst::UnaryNot { dst, .. }
+        | MInst::SetCc { dst, .. }
+        | MInst::CMov { dst, .. }
+        | MInst::Lea { dst, .. }
+        | MInst::LeaSymbol { dst, .. }
+        | MInst::SlotAddr { dst, .. } => *dst,
+        _ => return None,
+    };
+    match dst {
+        Reg::Virt(v) => Some(v),
+        Reg::Phys(_) => None,
+    }
+}
+
+fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
+    let mut mark = |r: Reg| {
+        if let Reg::Virt(v) = r
+            && (v.0 as usize) < used.len()
+        {
+            used[v.0 as usize] = true;
+        }
+    };
+    match inst {
+        MInst::Mov { src, .. }
+        | MInst::UnaryNeg { src, .. }
+        | MInst::UnaryNot { src, .. } => mark(*src),
+        MInst::AluRR { lhs, rhs, .. }
+        | MInst::Div { lhs, rhs, .. }
+        | MInst::CmpRR { lhs, rhs } => {
+            mark(*lhs);
+            mark(*rhs);
+        }
+        MInst::AluRI { lhs, .. } | MInst::CmpRI { lhs, .. } => mark(*lhs),
+        MInst::CMov { src, fallback, .. } => {
+            mark(*src);
+            mark(*fallback);
+        }
+        MInst::Load { mem, .. } | MInst::Lea { mem, .. } => {
+            mark(mem.base);
+            if let Some((ir, _)) = mem.index {
+                mark(ir);
+            }
+        }
+        MInst::Store { mem, src, .. } => {
+            mark(mem.base);
+            if let Some((ir, _)) = mem.index {
+                mark(ir);
+            }
+            mark(*src);
+        }
+        MInst::CallDirect { args, .. } => {
+            for &a in args {
+                mark(a);
+            }
+        }
+        MInst::CallIndirect { target, args, .. } => {
+            mark(*target);
+            for &a in args {
+                mark(a);
+            }
+        }
+        MInst::ParallelCopy(pairs) => {
+            for &(_, s) in pairs {
+                mark(s);
+            }
+        }
+        MInst::MovImm { .. }
+        | MInst::SetCc { .. }
+        | MInst::LeaSymbol { .. }
+        | MInst::SlotAddr { .. }
+        | MInst::Jmp { .. }
+        | MInst::Jcc { .. }
+        | MInst::Ret { .. }
+        | MInst::Trap
+        | MInst::Nop => {}
     }
 }
 
@@ -642,7 +767,6 @@ impl<'a> IselCtx<'a> {
                 });
             }
             Opcode::Copy | Opcode::Opaque | Opcode::Cast => {
-                let dst = self.vreg_of(v);
                 let src = self.vreg_of(ValueId(rec.a));
                 if rec.op == Opcode::Cast
                     && decode_cast(rec.aux) == CastKind::IntToInt
@@ -650,6 +774,7 @@ impl<'a> IselCtx<'a> {
                     && bits < 64
                     && bits <= 31
                 {
+                    let dst = self.vreg_of(v);
                     let mask = ((1u64 << bits) - 1) as i32;
                     out.push(MInst::AluRI {
                         op: AluOp::And,
@@ -657,11 +782,20 @@ impl<'a> IselCtx<'a> {
                         lhs: Reg::Virt(src),
                         imm: mask,
                     });
+                } else if self.val_to_vreg[v.index()].is_none() {
+                    // Zero-copy VReg aliasing: no `mov` instruction emitted!
+                    self.val_to_vreg[v.index()] = Some(src);
+                    if let Some(hi) = self.val_to_vreg_hi[rec.a as usize] {
+                        self.val_to_vreg_hi[v.index()] = Some(hi);
+                    }
                 } else {
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(src),
-                    });
+                    let dst = self.vreg_of(v);
+                    if dst != src {
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(src),
+                        });
+                    }
                 }
             }
             Opcode::BinOp => {
@@ -838,17 +972,23 @@ impl<'a> IselCtx<'a> {
                 self.val_to_vreg_hi[v.index()] = Some(hi);
             }
             Opcode::ExtractWord => {
-                let dst = self.vreg_of(v);
                 let src_id = ValueId(rec.a);
                 let chosen = if rec.aux == 1 {
                     self.val_to_vreg_hi[src_id.index()].unwrap_or_else(|| self.vreg_of(src_id))
                 } else {
                     self.vreg_of(src_id)
                 };
-                out.push(MInst::Mov {
-                    dst: Reg::Virt(dst),
-                    src: Reg::Virt(chosen),
-                });
+                if self.val_to_vreg[v.index()].is_none() {
+                    self.val_to_vreg[v.index()] = Some(chosen);
+                } else {
+                    let dst = self.vreg_of(v);
+                    if dst != chosen {
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(chosen),
+                        });
+                    }
+                }
             }
             Opcode::Call => {
                 self.has_calls = true;
