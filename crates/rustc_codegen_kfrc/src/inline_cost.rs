@@ -16,12 +16,15 @@ pub(crate) const DEFAULT_PREPARATION_WORK: usize = 1_000_000;
 /// keeps the account linear in crate size instead.
 pub(crate) const DEFAULT_PREPARATION_WORK_PER_NODE: usize = 128;
 /// Positive residual growth accepted at ordinary production call sites.
-const DEFAULT_ORDINARY_GROWTH: u64 = 160;
+/// Kept compact (32, matching the validated uniform-residual baseline) so
+/// compile time and `.text` stay tight while hot cyclic sites receive a
+/// higher budget below. Override with `KFRC_INLINE_ORDINARY_GROWTH`.
+const DEFAULT_ORDINARY_GROWTH: u64 = 32;
 /// Preserve the explicit uniform-residual calibration contract.
 const UNIFORM_RESIDUAL_GROWTH: u64 = 32;
-const HOT_RESIDUAL_GROWTH: u64 = 256;
+const HOT_RESIDUAL_GROWTH: u64 = 96;
 /// Extra estimated growth shared by hot splices in one emission invocation.
-const TOTAL_HOT_RESIDUAL_GROWTH: u64 = 512;
+const TOTAL_HOT_RESIDUAL_GROWTH: u64 = 256;
 
 /// The inline limits of this process: the accepted defaults, each replaceable
 /// through the environment for calibration runs.
@@ -90,6 +93,7 @@ fn read_limits() -> Result<Limits, String> {
                 "KFRC_INLINE_LOOP_CONSTANT_BYTES",
                 budget.max_loop_constant_bytes,
             )?,
+            record_decisions: budget.record_decisions,
         },
         invocation_nodes: number("KFRC_INLINE_INVOCATION_NODES", defaults.invocation_nodes)?,
         preparation_work: number("KFRC_INLINE_PREPARATION_WORK", defaults.preparation_work)?,
@@ -101,6 +105,11 @@ fn read_limits() -> Result<Limits, String> {
 }
 
 pub(crate) fn policy() -> Result<InlineCostPolicy, String> {
+    static POLICY: OnceLock<Result<InlineCostPolicy, String>> = OnceLock::new();
+    POLICY.get_or_init(read_policy).clone()
+}
+
+fn read_policy() -> Result<InlineCostPolicy, String> {
     match std::env::var("KFRC_INLINE_COST_MODEL") {
         Err(std::env::VarError::NotPresent) => residual_policy(true),
         Ok(value) => match value.as_str() {
@@ -166,12 +175,12 @@ pub(crate) fn model(policy: InlineCostPolicy) -> &'static dyn kfrc_son::analysis
     }
 }
 
+pub(crate) fn should_record_decisions(policy: InlineCostPolicy) -> bool {
+    policy == InlineCostPolicy::Observe || crate::config::get().cgscc_diagnostics()
+}
+
 pub(crate) fn report(caller: &str, stats: &InlineStats, policy: InlineCostPolicy) {
-    if policy != InlineCostPolicy::Observe
-        && std::env::var_os("KFRC_CGSCC_STATS").is_none()
-        && std::env::var_os("KFRC_SPECIALIZATION_STATS").is_none()
-        && std::env::var_os("KFRC_DUMP_GRAPH").is_none()
-    {
+    if !should_record_decisions(policy) {
         return;
     }
     if stats.seam_nodes_indexed != 0 {

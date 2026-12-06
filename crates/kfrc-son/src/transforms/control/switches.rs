@@ -4,9 +4,8 @@
 //! wrappers may be bypassed; fixed events and merged values stop a chain.
 use crate::analysis::uses::{UseKind, Uses};
 use crate::{ComparePredicate, FunctionGraph, GraphLevel, NodeId, Opcode, ValueType};
-use kfrc_body::TypeOracle;
-use kfrc_body::TypeShape;
 use kfrc_body::fx_hash::HashSet;
+use kfrc_body::{IntegerWidth, SizeAlign, TypeOracle, TypeShape};
 
 const MIN_CASES: usize = 4;
 const MAX_CASES: usize = 128;
@@ -22,6 +21,7 @@ pub(crate) struct SwitchStats {
 struct Test {
     value: NodeId,
     bits: u128,
+    is_char: bool,
     yes: NodeId,
     no: NodeId,
 }
@@ -65,10 +65,11 @@ fn equality(graph: &FunctionGraph, branch: NodeId, uses: &Uses) -> Option<Test> 
     if graph.value_type(constant) != graph.value_type(value) {
         return None;
     }
-    let TypeShape::Int { width, .. } = graph.oracle.shape(*ty) else {
-        return None;
+    let (width, is_char) = match graph.oracle.shape(*ty) {
+        TypeShape::Int { width, .. } => (width.bits(64), false),
+        TypeShape::Char => (32, true),
+        _ => return None,
     };
-    let width = width.bits(64);
     if !matches!(width, 8 | 16 | 32 | 64) {
         return None;
     }
@@ -93,6 +94,7 @@ fn equality(graph: &FunctionGraph, branch: NodeId, uses: &Uses) -> Option<Test> 
     Some(Test {
         value,
         bits: graph.constant_value(constant) & ((1u128 << width) - 1),
+        is_char,
         yes: projections[yes],
         no: projections[1 - yes],
     })
@@ -141,6 +143,7 @@ fn continuation(
 struct Plan {
     control: NodeId,
     value: NodeId,
+    is_char: bool,
     branches: Vec<NodeId>,
     cases: Vec<u128>,
     exits: Vec<NodeId>,
@@ -160,6 +163,7 @@ impl Plan {
         let mut plan = Self {
             control: graph.control(root),
             value: first.value,
+            is_char: first.is_char,
             branches: vec![root],
             cases: vec![first.bits],
             exits: vec![first.yes],
@@ -192,14 +196,35 @@ impl Plan {
         (plan.cases.len() >= MIN_CASES).then_some(plan)
     }
 
-    fn apply(self, graph: &mut FunctionGraph) {
+    fn apply(self, graph: &mut FunctionGraph) -> bool {
+        let value = if self.is_char {
+            let ty = graph.oracle.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W32,
+                    signed: false,
+                },
+                Some(SizeAlign { size: 4, align: 4 }),
+            );
+            if graph.oracle.scalar_validity(ty).is_some() {
+                return false;
+            }
+            graph.add_node(
+                Opcode::IntCast,
+                NodeId::NONE,
+                &[self.value],
+                0,
+                ValueType::Rust(ty),
+            )
+        } else {
+            self.value
+        };
         let payload = graph.integer_switches.len() as u32;
         let count = self.cases.len() + 1;
         graph.integer_switches.push(self.cases);
         let switch = graph.add_node(
             Opcode::Switch,
             self.control,
-            &[self.value],
+            &[value],
             payload,
             ValueType::Tuple(vec![ValueType::Control; count]),
         );
@@ -216,6 +241,7 @@ impl Plan {
         for node in self.branches.into_iter().chain(self.retired) {
             graph.remove_node(node);
         }
+        true
     }
 }
 
@@ -240,13 +266,15 @@ pub(crate) fn run(graph: &mut FunctionGraph) -> SwitchStats {
         }
         if let Some(plan) = Plan::collect(graph, &uses, root, &claimed, &mut stats.nodes_visited) {
             claimed.extend(plan.branches.iter().copied());
-            stats.cases_merged += plan.cases.len();
             plans.push(plan);
         }
     }
-    stats.switches_created = plans.len();
     for plan in plans {
-        plan.apply(graph);
+        let cases = plan.cases.len();
+        if plan.apply(graph) {
+            stats.switches_created += 1;
+            stats.cases_merged += cases;
+        }
     }
     if stats.switches_created != 0 {
         graph.compact();

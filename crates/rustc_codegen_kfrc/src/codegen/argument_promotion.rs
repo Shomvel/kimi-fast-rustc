@@ -38,9 +38,8 @@ impl CrateGraphs {
             crate::emission::data_references(data, &mut outside);
         }
         private.retain(|symbol| !outside.contains(symbol));
-        if std::env::var("KFRC_OPTIMIZE").as_deref() == Ok("0")
-            || std::env::var("KFRC_ARGUMENT_PROMOTION").as_deref() == Ok("0")
-        {
+        let cfg = crate::config::get();
+        if !cfg.optimize || !cfg.argument_promotion {
             return Ok(());
         }
         let stats = kfrc_son::promote_arguments(&mut self.bodies, &private).map_err(|error| {
@@ -49,12 +48,12 @@ impl CrateGraphs {
                 message: error.error.to_string(),
             }
         })?;
-        if std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-            || std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-        {
+        if cfg.verbose_stats() {
             eprintln!("kfrc argument promotion: {stats:?}");
         }
-        self.collect_references();
+        if stats.functions_changed != 0 || stats.calls_changed != 0 {
+            self.collect_references();
+        }
         Ok(())
     }
 }

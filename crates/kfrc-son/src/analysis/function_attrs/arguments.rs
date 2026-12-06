@@ -1,7 +1,7 @@
 //! Conservative pointer-parameter capture and access inference.
 use super::*;
 use crate::analysis::uses::UseKind;
-use kfrc_body::{TypeOracle, TypeShape};
+use kfrc_body::TypeShape;
 
 fn pointer_type(graph: &FunctionGraph, ty: &ValueType) -> bool {
     matches!(ty, ValueType::Rust(ty) if matches!(graph.oracle.semantic().shape(*ty),

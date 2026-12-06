@@ -43,13 +43,14 @@ impl<'tcx> Definitions<'tcx> {
             })?;
             if let Eligibility::Eligible(definition) = &definition {
                 self.definitions_built += 1;
-                if std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some() {
+                let cfg = crate::config::get();
+                if cfg.specialization_stats {
                     eprintln!(
                         "kfrc R prepared {name}: count=1 stats={:?}",
                         definition.prepared.preparation_stats()
                     );
                 }
-                if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+                if cfg.dump_graph {
                     eprintln!(
                         "kfrc definition {name}:\n{}",
                         definition.prepared.graph().dump()
@@ -79,9 +80,7 @@ impl<'tcx> Definitions<'tcx> {
         self.holes_answered += specialized.stats.holes_answered;
         self.branches_pruned += specialized.stats.branches_pruned;
         self.nodes_copied += specialized.stats.nodes_copied;
-        if std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-            || std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-        {
+        if crate::config::get().verbose_stats() {
             eprintln!(
                 "kfrc specialization {symbol}: {:?}; answers={:?}",
                 specialized.stats, specialized.answers
@@ -91,9 +90,7 @@ impl<'tcx> Definitions<'tcx> {
     }
 
     pub(crate) fn report(&self) {
-        if std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-            || std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-        {
+        if crate::config::get().verbose_stats() {
             eprintln!(
                 "kfrc R coverage: definitions_built={} instances_specialized={} holes_answered={} branches_pruned={} nodes_copied={} mono_reasons={:?}",
                 self.definitions_built,

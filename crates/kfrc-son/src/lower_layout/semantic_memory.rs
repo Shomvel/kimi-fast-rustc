@@ -46,6 +46,9 @@ impl LayoutLowering<'_> {
             None
         };
         let base = self.expand(inputs[0])?;
+        if self.graph.op(node) == Opcode::PtrOffset || self.values.contains_key(&node) {
+            return Ok(node);
+        }
         let Parts::Scalar(base) = base.parts else {
             return Err(LayoutError::Malformed(
                 "structured address base is not thin pointer".into(),
@@ -76,6 +79,9 @@ impl LayoutLowering<'_> {
                     .ok_or_else(|| LayoutError::Unsupported("unsized indexed element".into()))?
                     .size;
                 let index = self.expand(inputs[1])?;
+                if self.graph.op(node) == Opcode::PtrOffset || self.values.contains_key(&node) {
+                    return Ok(node);
+                }
                 let Parts::Scalar(index) = index.parts else {
                     return Err(LayoutError::Malformed("aggregate index".into()));
                 };
@@ -143,6 +149,11 @@ impl LayoutLowering<'_> {
         }
         let ty = self.pointee(self.graph.input(node, 1))?;
         let address = self.expand(self.graph.input(node, 1))?;
+        // Expanding a loop-carried address Phi can follow its backedge to this
+        // load's result projection and lower `node` re-entrantly.
+        if self.graph.is_dead(node) {
+            return Ok(());
+        }
         let Parts::Scalar(address) = address.parts else {
             return Err(LayoutError::Malformed("load address is aggregate".into()));
         };
@@ -195,24 +206,41 @@ impl LayoutLowering<'_> {
             return Ok(());
         }
         let op = self.graph.op(node);
-        let mut control = self.graph.resolve(self.graph.control(node));
-        let mut effect = self.graph.resolve(self.graph.input(node, 0));
-        let previous_partition = self.partition;
-        self.partition = self.graph.payload(node);
         match op {
             Opcode::LoadValue => return self.lower_load_value(node),
             Opcode::TransmuteValue => return self.lower_transmute(node),
+            Opcode::SlotLive | Opcode::SlotDead => {
+                // Lifetime markers remain ordered through machine scheduling.
+                return Ok(());
+            }
+            Opcode::StoreValue | Opcode::SetVariant | Opcode::CopyNonOverlapping => {}
+            _ => return Ok(()),
+        }
+        let (control, effect) = match op {
             Opcode::StoreValue => {
                 let address = self.expand(self.graph.input(node, 1))?;
                 let Parts::Scalar(address) = address.parts else {
                     return Err(LayoutError::Malformed("store address is aggregate".into()));
                 };
                 let value = self.expand(self.graph.input(node, 2))?;
-                self.encode_fields(&value, address, &mut control, &mut effect)?;
+                if self.graph.is_dead(node) {
+                    return Ok(());
+                }
+                let mut control = self.graph.resolve(self.graph.control(node));
+                let mut effect = self.graph.resolve(self.graph.input(node, 0));
+                let previous_partition = self.partition;
+                self.partition = self.graph.payload(node);
+                let result = self.encode_fields(&value, address, &mut control, &mut effect);
+                self.partition = previous_partition;
+                result?;
+                (control, effect)
             }
             Opcode::SetVariant => {
                 let ty = self.pointee(self.graph.input(node, 1))?;
                 let address = self.expand(self.graph.input(node, 1))?;
+                if self.graph.is_dead(node) {
+                    return Ok(());
+                }
                 let Parts::Scalar(address) = address.parts else {
                     return Err(LayoutError::Malformed(
                         "variant address is aggregate".into(),
@@ -224,7 +252,14 @@ impl LayoutLowering<'_> {
                 }
                 let variant = u32::try_from(self.graph.constant_value(index))
                     .map_err(|_| LayoutError::Malformed("variant index exceeds u32".into()))?;
-                self.write_variant_tag(address, ty, variant, &mut control, &mut effect)?;
+                let mut control = self.graph.resolve(self.graph.control(node));
+                let mut effect = self.graph.resolve(self.graph.input(node, 0));
+                let previous_partition = self.partition;
+                self.partition = self.graph.payload(node);
+                let result = self.write_variant_tag(address, ty, variant, &mut control, &mut effect);
+                self.partition = previous_partition;
+                result?;
+                (control, effect)
             }
             Opcode::CopyNonOverlapping => {
                 let element = self.pointee(self.graph.input(node, 1))?;
@@ -235,6 +270,9 @@ impl LayoutLowering<'_> {
                         return Err(LayoutError::Malformed("copy operand is aggregate".into()));
                     };
                     arguments.push(value);
+                }
+                if self.graph.is_dead(node) {
+                    return Ok(());
                 }
                 let size = self
                     .graph
@@ -273,6 +311,8 @@ impl LayoutLowering<'_> {
                     },
                 });
                 let result_ty = self.graph.value_type(arguments[1]).clone();
+                let control = self.graph.resolve(self.graph.control(node));
+                let effect = self.graph.resolve(self.graph.input(node, 0));
                 let call = self.graph.add_node(
                     Opcode::Call,
                     control,
@@ -280,16 +320,13 @@ impl LayoutLowering<'_> {
                     target,
                     ValueType::Tuple(vec![ValueType::Control, ValueType::Effect, result_ty]),
                 );
-                control = self.projection(call, 0, ValueType::Control);
-                effect = self.projection(call, 1, ValueType::Effect);
+                (
+                    self.projection(call, 0, ValueType::Control),
+                    self.projection(call, 1, ValueType::Effect),
+                )
             }
-            Opcode::SlotLive | Opcode::SlotDead => {
-                // Lifetime markers remain ordered through machine scheduling.
-                return Ok(());
-            }
-            _ => return Ok(()),
-        }
-        self.partition = previous_partition;
+            _ => unreachable!(),
+        };
         self.bypass_fixed(node, control, effect);
         Ok(())
     }

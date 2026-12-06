@@ -386,3 +386,5 @@ mod coverage;
 mod errors;
 #[path = "forward_range_tests/function_attrs.rs"]
 mod function_attrs;
+#[path = "forward_range_tests/value_phis.rs"]
+mod value_phis;

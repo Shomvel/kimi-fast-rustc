@@ -36,15 +36,7 @@ pub(crate) fn register(
         .values()
         .flat_map(|graph| graph.callees.iter().map(|callee| callee.symbol.as_str()))
         .collect();
-    for operation in [
-        AtomicOperation::Load,
-        AtomicOperation::Store,
-        AtomicOperation::Sub,
-        AtomicOperation::Add,
-        AtomicOperation::Exchange,
-        AtomicOperation::CompareExchange,
-        AtomicOperation::Fence,
-    ] {
+    for &operation in AtomicOperation::ALL {
         for bits in [8, 16, 32, 64] {
             for signed in [false, true] {
                 if operation == AtomicOperation::Fence && (bits != 64 || signed) {

@@ -154,6 +154,24 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         for (ix, param) in params.iter().enumerate() {
             let last_param = ix == params.len() - 1;
 
+            if param.purpose == ir::ArgumentPurpose::VariadicVectorCount {
+                // kfrc: x86-64 System V variadic calls pass the vector-register
+                // argument count in %al (%rax) without consuming a GP arg slot.
+                if args_or_rets != ArgsOrRets::Args || call_conv != CallConv::SystemV {
+                    return Err(crate::CodegenError::Unsupported(
+                        "VariadicVectorCount is only supported for SystemV call arguments"
+                            .to_owned(),
+                    ));
+                }
+                args.push(ABIArg::reg(
+                    regs::rax().to_real_reg().unwrap(),
+                    types::I64,
+                    ir::ArgumentExtension::None,
+                    param.purpose,
+                ));
+                continue;
+            }
+
             if let ir::ArgumentPurpose::StructArgument(size) = param.purpose {
                 let offset = next_stack as i64;
                 let size = size;

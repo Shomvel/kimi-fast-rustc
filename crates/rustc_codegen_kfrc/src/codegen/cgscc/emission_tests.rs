@@ -6,7 +6,7 @@ use kfrc_body::{DataBinding, DataObject, DataRelocation};
 use kfrc_object::SymbolBinding;
 use kfrc_son::GraphProvider;
 use std::collections::BTreeMap;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 fn job(names: &[&str], roots: &[&str]) -> CguJob {
     CguJob {
@@ -26,12 +26,13 @@ fn jobs() -> Vec<CguJob> {
     ]
 }
 
-fn compile(graphs: &CrateGraphs, threads: usize, jobs: Vec<CguJob>) -> Vec<CompiledCgu> {
+fn compile(graphs: Arc<CrateGraphs>, threads: usize, jobs: Vec<CguJob>) -> Vec<CompiledCgu> {
     static JOBSERVER: Once = Once::new();
     JOBSERVER.call_once(|| {
         rustc_data_structures::jobserver::initialize_checked(|warning| eprintln!("{warning}"));
     });
-    emission::compile(jobs, threads, graphs, &BTreeMap::new())
+    let pool = crate::parallel::WorkPool::new(threads);
+    emission::compile(jobs, &pool, graphs, Arc::new(BTreeMap::new()))
         .into_iter()
         .map(|result| result.unwrap())
         .collect()
@@ -64,14 +65,16 @@ fn all_callers_use_one_prepared_body_and_a_cross_cgu_callee_has_one_owner() {
     assert_eq!(summary.private_reference, 0);
     assert_eq!(super::fixture::calls(&graphs.bodies["root"]), ["private"]);
     graphs.infer_function_attrs();
-    graphs.apply_function_attrs().unwrap();
+    let pool = crate::parallel::WorkPool::new(1);
+    graphs.apply_function_attrs(&pool).unwrap();
     let provider = CrateProvider { all: &graphs };
     assert!(std::ptr::eq(
         provider.graph("root").unwrap(),
         provider.emission_graph("root").graph
     ));
-    let serial = compile(&graphs, 1, jobs());
-    let parallel = compile(&graphs, 8, jobs());
+    let graphs = Arc::new(graphs);
+    let serial = compile(graphs.clone(), 1, jobs());
+    let parallel = compile(graphs, 8, jobs());
     assert_eq!(names(&serial[0]), ["private"]);
     assert_eq!(names(&serial[1]), ["root"]);
     assert_eq!(
@@ -124,7 +127,7 @@ fn exported_data_relocations_survive_while_orphan_constants_do_not_keep_function
     graphs.lift_data(&mut jobs, &mut BTreeMap::new()).unwrap();
     assert!(graphs.bodies.values().all(|g| g.data_objects.is_empty()));
     optimize(&mut graphs, &["root", "table"], super::super::MAX_WORK);
-    let result = compile(&graphs, 1, jobs);
+    let result = compile(Arc::new(graphs), 1, jobs);
     assert_eq!(names(&result[0]), ["private"]);
     assert_eq!(names(&result[1]), ["root"]);
     assert_eq!(result[0].data_objects, [table]);

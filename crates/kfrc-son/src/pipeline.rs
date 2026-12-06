@@ -29,6 +29,7 @@ pub struct OptimizeStats {
     pub calls_crossed_by_forwarding: usize,
     pub call_permissions_used: usize,
     pub effect_phis_crossed: usize,
+    pub forward_value_phis: usize,
     pub disjoint_writes_crossed: usize,
     pub location_node_visits: usize,
     pub location_budget_bailouts: usize,
@@ -145,6 +146,7 @@ pub fn optimize_graph(graph: &mut FunctionGraph) -> OptimizeStats {
         calls_crossed_by_forwarding: memory_stats.calls_crossed_by_forwarding,
         call_permissions_used: memory_stats.call_permissions_used,
         effect_phis_crossed: memory_stats.effect_phis_crossed,
+        forward_value_phis: memory_stats.value_phis_created,
         disjoint_writes_crossed: memory_stats.disjoint_writes_crossed,
         location_node_visits: memory_stats.location_node_visits,
         location_budget_bailouts: memory_stats.location_budget_bailouts,
@@ -226,56 +228,80 @@ pub fn optimize_specialized_graph(
     }
     verify_pipeline_step(graph).map_err(PipelineError::Verification)?;
     let mut stats = optimize_graph(graph);
-    fold_identity_transmutes(graph);
+    let transmutes = fold_identity_transmutes(graph);
     verify_pipeline_step(graph).map_err(PipelineError::Verification)?;
-    promote(graph, None, &mut stats);
-    remove_redundant_observations(graph, &mut stats);
+    let promoted = promote(graph, None, &mut stats);
+    let observed = remove_redundant_observations(graph, &mut stats);
     let threaded = thread_variants::run(graph).map_err(PipelineError::Control)?;
     stats.variant_regions_threaded += threaded.regions_threaded;
     stats.variant_control_spines_collapsed += threaded.control_spines_collapsed;
     stats.variant_values_cloned += threaded.values_cloned;
     let range_dirty = fold_range_conditions(graph, &mut stats);
     optimize_seeds(graph, &range_dirty, &mut stats);
+    let conditions_before = stats.conditions_folded;
     fold_scoped_conditions(graph, &mut stats)?;
-    propagate_constants(graph, &mut stats);
+    let sccp_dirty = propagate_constants(graph, &mut stats);
     let control = simplify::run(graph).map_err(PipelineError::Control)?;
     // Check the atomic CFG mutation before allowing another value transform.
     verify_pipeline_step(graph).map_err(PipelineError::Verification)?;
-    let after_control = optimize_graph(graph);
-    stats.constants_folded += after_control.constants_folded;
-    stats.identities_simplified += after_control.identities_simplified;
-    stats.fields_folded += after_control.fields_folded;
-    stats.variants_folded += after_control.variants_folded;
-    stats.aggregates_simplified += after_control.aggregates_simplified;
-    stats.values_merged += after_control.values_merged;
-    stats.loads_forwarded += after_control.loads_forwarded;
-    stats.frozen_loads_reused += after_control.frozen_loads_reused;
-    stats.calls_crossed_by_forwarding += after_control.calls_crossed_by_forwarding;
-    stats.call_permissions_used += after_control.call_permissions_used;
-    stats.effect_phis_crossed += after_control.effect_phis_crossed;
-    stats.disjoint_writes_crossed += after_control.disjoint_writes_crossed;
-    stats.location_node_visits += after_control.location_node_visits;
-    stats.location_budget_bailouts += after_control.location_budget_bailouts;
-    stats.forward_walk_steps += after_control.forward_walk_steps;
-    stats.forward_budget_bailouts += after_control.forward_budget_bailouts;
-    stats.stores_removed += after_control.stores_removed;
-    stats.dead_stores_removed += after_control.dead_stores_removed;
-    stats.dse_node_visits += after_control.dse_node_visits;
-    stats.dse_walk_steps += after_control.dse_walk_steps;
-    stats.dse_budget_bailouts += after_control.dse_budget_bailouts;
-    stats.divisions_reduced += after_control.divisions_reduced;
-    stats.remainders_reduced += after_control.remainders_reduced;
-    stats.division_node_visits += after_control.division_node_visits;
-    stats.division_proof_visits += after_control.division_proof_visits;
+    let mid_changed = !transmutes.is_empty()
+        || !promoted.is_empty()
+        || !observed.is_empty()
+        || threaded.regions_threaded
+            + threaded.control_spines_collapsed
+            + threaded.checks_hoisted
+            != 0
+        || !range_dirty.is_empty()
+        || stats.conditions_folded != conditions_before
+        || !sccp_dirty.is_empty()
+        || control.branches_folded
+            + control.predecessor_edges_removed
+            + control.nodes_removed
+            + control.phis_folded
+            != 0;
+    if mid_changed {
+        let after_control = optimize_graph(graph);
+        stats.constants_folded += after_control.constants_folded;
+        stats.identities_simplified += after_control.identities_simplified;
+        stats.fields_folded += after_control.fields_folded;
+        stats.variants_folded += after_control.variants_folded;
+        stats.aggregates_simplified += after_control.aggregates_simplified;
+        stats.values_merged += after_control.values_merged;
+        stats.loads_forwarded += after_control.loads_forwarded;
+        stats.frozen_loads_reused += after_control.frozen_loads_reused;
+        stats.calls_crossed_by_forwarding += after_control.calls_crossed_by_forwarding;
+        stats.call_permissions_used += after_control.call_permissions_used;
+        stats.effect_phis_crossed += after_control.effect_phis_crossed;
+        stats.forward_value_phis += after_control.forward_value_phis;
+        stats.disjoint_writes_crossed += after_control.disjoint_writes_crossed;
+        stats.location_node_visits += after_control.location_node_visits;
+        stats.location_budget_bailouts += after_control.location_budget_bailouts;
+        stats.forward_walk_steps += after_control.forward_walk_steps;
+        stats.forward_budget_bailouts += after_control.forward_budget_bailouts;
+        stats.stores_removed += after_control.stores_removed;
+        stats.dead_stores_removed += after_control.dead_stores_removed;
+        stats.dse_node_visits += after_control.dse_node_visits;
+        stats.dse_walk_steps += after_control.dse_walk_steps;
+        stats.dse_budget_bailouts += after_control.dse_budget_bailouts;
+        stats.divisions_reduced += after_control.divisions_reduced;
+        stats.remainders_reduced += after_control.remainders_reduced;
+        stats.division_node_visits += after_control.division_node_visits;
+        stats.division_proof_visits += after_control.division_proof_visits;
+    }
     stats.branches_folded = control.branches_folded;
     stats.predecessor_edges_removed = control.predecessor_edges_removed;
     stats.nodes_removed = control.nodes_removed;
-    let unrolled = unroll_small_loops(graph, &mut stats)?;
-    let strength_reduced = reduce_loop_products(graph, &mut stats)?;
-    let redundancy_removed = eliminate_partial_redundancy(graph, &mut stats);
-    if unrolled || strength_reduced || redundancy_removed {
-        eliminate_exposed_values(graph, &mut stats)?;
-        graph.compact();
+    let has_merge_region = graph
+        .ids()
+        .any(|node| graph.op(node) == Opcode::Region && graph.inputs(node).len() >= 2);
+    if has_merge_region {
+        let unrolled = unroll_small_loops(graph, &mut stats)?;
+        let strength_reduced = reduce_loop_products(graph, &mut stats)?;
+        let redundancy_removed = eliminate_partial_redundancy(graph, &mut stats);
+        if unrolled || strength_reduced || redundancy_removed {
+            eliminate_exposed_values(graph, &mut stats)?;
+            graph.compact();
+        }
     }
     stats.nodes_after = graph.len();
     partition_memory(graph, &mut stats);
@@ -327,16 +353,28 @@ pub fn optimize_specialized_seams(
         optimize_seeds(graph, &range_dirty, &mut stats);
         // Capture users before CFG pruning forwards a one-input Phi, so those
         // consumers remain seeds even after their input is no longer a Phi.
-        let phis: kfrc_body::fx_hash::HashSet<_> = graph
-            .ids()
-            .filter(|node| graph.op(*node) == Opcode::Phi)
-            .collect();
-        let phi_users: Vec<_> = graph
-            .ids()
-            .filter(|node| {
-                phis.contains(node) || graph.inputs(*node).iter().any(|input| phis.contains(input))
-            })
-            .collect();
+        let mut is_phi = vec![false; graph.len()];
+        let mut has_phi = false;
+        for node in graph.ids() {
+            if graph.op(node) == Opcode::Phi {
+                is_phi[node.index()] = true;
+                has_phi = true;
+            }
+        }
+        let phi_users: Vec<_> = if has_phi {
+            graph
+                .ids()
+                .filter(|node| {
+                    is_phi[node.index()]
+                        || graph
+                            .inputs(*node)
+                            .iter()
+                            .any(|input| is_phi.get(input.index()).copied().unwrap_or(false))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         fold_scoped_conditions(graph, &mut stats)?;
         let control = simplify::run(graph).map_err(PipelineError::Control)?;
         stats.branches_folded += control.branches_folded;
@@ -374,9 +412,17 @@ pub fn optimize_specialized_seams(
     // expressions/addresses can become equal only at this boundary. Revisit
     // numbering and effects once per batch, never once per spliced call. An
     // unchanged instance still uses the cached definition's results.
-    let unrolled = unroll_small_loops(graph, &mut stats)?;
-    let strength_reduced = reduce_loop_products(graph, &mut stats)?;
-    let redundancy_removed = eliminate_partial_redundancy(graph, &mut stats);
+    let has_merge_region = graph
+        .ids()
+        .any(|node| graph.op(node) == Opcode::Region && graph.inputs(node).len() >= 2);
+    let (unrolled, strength_reduced, redundancy_removed) = if has_merge_region {
+        let unrolled = unroll_small_loops(graph, &mut stats)?;
+        let strength_reduced = reduce_loop_products(graph, &mut stats)?;
+        let redundancy_removed = eliminate_partial_redundancy(graph, &mut stats);
+        (unrolled, strength_reduced, redundancy_removed)
+    } else {
+        (false, false, false)
+    };
     if unrolled
         || strength_reduced
         || redundancy_removed
@@ -494,6 +540,7 @@ fn eliminate_exposed_values(
     stats.calls_crossed_by_forwarding += memory.calls_crossed_by_forwarding;
     stats.call_permissions_used += memory.call_permissions_used;
     stats.effect_phis_crossed += memory.effect_phis_crossed;
+    stats.forward_value_phis += memory.value_phis_created;
     stats.disjoint_writes_crossed += memory.disjoint_writes_crossed;
     stats.location_node_visits += memory.location_node_visits;
     stats.location_budget_bailouts += memory.location_budget_bailouts;

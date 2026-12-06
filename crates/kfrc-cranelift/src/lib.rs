@@ -22,6 +22,7 @@ mod atomic;
 mod emit;
 mod export;
 mod machine;
+mod volatile;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir;
@@ -34,6 +35,7 @@ use kfrc_son::{FunctionGraph, GraphLevel};
 pub use atomic::{AtomicOperation, lower_atomic_runtime};
 pub use export::LowerError;
 pub use machine::{Machine, MachineError, MachineOptions, Optimization};
+pub use volatile::{VolatileOperation, lower_volatile_copy, lower_volatile_runtime};
 
 pub fn lower_function(
     graph: &FunctionGraph,
@@ -47,32 +49,46 @@ pub fn lower_function_with_options(
     machine: &Machine,
     options: LayoutOptions,
 ) -> Result<EncodedFunction, LowerError> {
-    let mut context = Context::new();
-    let symbols = export_function(graph, machine, options, &mut context.func)?;
-    let dump = std::env::var("KFRC_DUMP_MACHINE")
-        .ok()
-        .filter(|pattern| graph.symbol.contains(pattern.as_str()));
-    if dump.is_some() {
-        eprintln!("cranelift ir {} {{\n{}}}", graph.symbol, context.func.display());
-        context.set_disasm(true);
+    std::thread_local! {
+        static SCRATCH: std::cell::RefCell<(Context, FunctionBuilderContext)> =
+            std::cell::RefCell::new((Context::new(), FunctionBuilderContext::new()));
     }
-    if machine.verify {
-        cranelift_codegen::verify_function(&context.func, &*machine.isa).map_err(|errors| {
-            LowerError::Malformed(format!(
-                "Cranelift IR verification failed: {errors}\n{}",
+    SCRATCH.with(|scratch| {
+        let (context, builder_context) = &mut *scratch.borrow_mut();
+        context.clear();
+        let symbols =
+            export_function_with_context(graph, machine, options, &mut context.func, builder_context)?;
+        static DUMP_MACHINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let dump = DUMP_MACHINE
+            .get_or_init(|| std::env::var("KFRC_DUMP_MACHINE").ok())
+            .as_deref()
+            .is_some_and(|pattern| graph.symbol.contains(pattern));
+        if dump {
+            eprintln!(
+                "cranelift ir {} {{\n{}}}",
+                graph.symbol,
                 context.func.display()
-            ))
-        })?;
-    }
-    let function = emit::encode(&graph.symbol, &mut context, &symbols, machine)?;
-    if dump.is_some()
-        && let Some(text) = context
-            .compiled_code()
-            .and_then(|compiled| compiled.vcode.as_ref())
-    {
-        eprintln!("cranelift machine {} {{\n{text}}}", graph.symbol);
-    }
-    Ok(function)
+            );
+            context.set_disasm(true);
+        }
+        if machine.verify {
+            cranelift_codegen::verify_function(&context.func, &*machine.isa).map_err(|errors| {
+                LowerError::Malformed(format!(
+                    "Cranelift IR verification failed: {errors}\n{}",
+                    context.func.display()
+                ))
+            })?;
+        }
+        let function = emit::encode(&graph.symbol, context, &symbols, machine)?;
+        if dump
+            && let Some(text) = context
+                .compiled_code()
+                .and_then(|compiled| compiled.vcode.as_ref())
+        {
+            eprintln!("cranelift machine {} {{\n{text}}}", graph.symbol);
+        }
+        Ok(function)
+    })
 }
 
 /// Builds the Cranelift IR of `graph` into `function` and returns the symbol
@@ -83,6 +99,17 @@ pub fn export_function(
     options: LayoutOptions,
     function: &mut ir::Function,
 ) -> Result<Vec<String>, LowerError> {
+    let mut builder_context = FunctionBuilderContext::new();
+    export_function_with_context(graph, machine, options, function, &mut builder_context)
+}
+
+fn export_function_with_context(
+    graph: &FunctionGraph,
+    machine: &Machine,
+    options: LayoutOptions,
+    function: &mut ir::Function,
+    builder_context: &mut FunctionBuilderContext,
+) -> Result<Vec<String>, LowerError> {
     if !graph.state.is_ready_for_lowering() {
         return Err(LowerError::NotVerified);
     }
@@ -92,8 +119,7 @@ pub fn export_function(
         ));
     }
     let schedule = Schedule::new(graph).map_err(|error| LowerError::Malformed(error.0))?;
-    let mut builder_context = FunctionBuilderContext::new();
-    let builder = FunctionBuilder::new(function, &mut builder_context);
+    let builder = FunctionBuilder::new(function, builder_context);
     export::Exporter::new(
         graph,
         &schedule,

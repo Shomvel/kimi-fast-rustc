@@ -7,7 +7,9 @@ mod rewrite;
 mod snapshots;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use kfrc_body::fx_hash::{HashMap, HashSet};
 use crate::{FunctionGraph, MemoryPartition, Opcode, VerifyError};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,8 +43,9 @@ pub fn promote_arguments(
     private: &BTreeSet<String>,
 ) -> Result<ArgumentPromotionStats, ArgumentPromotionError> {
     let mut stats = ArgumentPromotionStats::default();
-    let mut callers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut addressed = BTreeSet::new();
+    let mut callers: HashMap<String, BTreeSet<String>> = HashMap::default();
+    let mut addressed: HashSet<String> = HashSet::default();
+    let mut seen_program_data: Vec<Arc<BTreeMap<String, kfrc_body::DataObject>>> = Vec::new();
     for (owner, graph) in bodies.iter() {
         for node in graph.ids() {
             match graph.op(node) {
@@ -63,13 +66,26 @@ pub fn promote_arguments(
                 addressed.insert(graph.symbols[symbol as usize].0.clone());
             }
         }
-        for object in graph.data_definitions() {
+        for object in &graph.data_objects {
             addressed.extend(object.relocations.iter().map(|r| r.target.clone()));
+        }
+        if !graph.program_data.is_empty()
+            && !seen_program_data
+                .iter()
+                .any(|seen| Arc::ptr_eq(seen, &graph.program_data))
+        {
+            for object in graph.program_data.values() {
+                addressed.extend(object.relocations.iter().map(|r| r.target.clone()));
+            }
+            seen_program_data.push(graph.program_data.clone());
         }
     }
     // Node identities stay stable across the batch. No inlining or compaction
     // occurs here, and promotion neither creates nor removes a call edge.
-    for symbol in private.difference(&addressed) {
+    for symbol in private {
+        if addressed.contains(symbol) {
+            continue;
+        }
         let Some(source) = bodies.get(symbol) else {
             continue;
         };

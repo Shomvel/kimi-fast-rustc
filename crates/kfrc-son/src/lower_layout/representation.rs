@@ -143,6 +143,11 @@ impl LayoutLowering<'_> {
             return Ok(());
         }
         let source = self.expand(self.graph.input(node, 1))?;
+        // Expanding a loop-carried Phi operand can traverse its backedge to
+        // this transmute's result projection and lower `node` re-entrantly.
+        if self.graph.is_dead(node) {
+            return Ok(());
+        }
         let target_ty = match self.graph.value_type(node) {
             ValueType::Tuple(elements) => match elements.get(2) {
                 Some(ValueType::Rust(ty)) => *ty,

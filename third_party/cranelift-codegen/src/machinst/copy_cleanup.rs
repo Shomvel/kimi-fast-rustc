@@ -6,19 +6,183 @@
 //! liveness analysis then discards copies with no machine consumer. Neither
 //! analysis changes instructions, operand allocations, or spill-slot offsets.
 
-use alloc::collections::VecDeque;
+use alloc::collections::BinaryHeap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use regalloc2::{
     Allocation, Block, Edit, Function, MachineEnv, OperandKind, Output, ProgPoint, RegClass,
 };
 
 use crate::FxHashMap;
 
+/// Maximum `blocks * locations` state footprint permitted before bailing out
+/// conservatively and preserving the unmodified allocator output.
+const DEFAULT_MAX_STATE_CELLS: usize = 4_000_000;
+/// Maximum dataflow work units (locations + block actions processed across
+/// visits) permitted before bailing out conservatively.
+const DEFAULT_MAX_WORK_UNITS: usize = 16_000_000;
+/// Maximum total block visits across all forward/backward fixpoint passes.
+const DEFAULT_MAX_BLOCK_VISITS: usize = 65_536;
+/// Maximum outer optimization rounds in `run`.
+const DEFAULT_MAX_ROUNDS: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    max_state_cells: usize,
+    remaining_work: usize,
+    remaining_visits: usize,
+    remaining_rounds: usize,
+}
+
+impl Budget {
+    const fn default_budget() -> Self {
+        Self {
+            max_state_cells: DEFAULT_MAX_STATE_CELLS,
+            remaining_work: DEFAULT_MAX_WORK_UNITS,
+            remaining_visits: DEFAULT_MAX_BLOCK_VISITS,
+            remaining_rounds: DEFAULT_MAX_ROUNDS,
+        }
+    }
+
+    const fn disabled() -> Self {
+        Self {
+            max_state_cells: 0,
+            remaining_work: 0,
+            remaining_visits: 0,
+            remaining_rounds: 0,
+        }
+    }
+
+    fn from_env() -> Self {
+        #[cfg(feature = "std")]
+        {
+            static BUDGET: std::sync::OnceLock<Budget> = std::sync::OnceLock::new();
+            *BUDGET.get_or_init(|| {
+                if std::env::var("KFRC_COPY_CLEANUP").as_deref() == Ok("0") {
+                    return Self::disabled();
+                }
+                let mut budget = Self::default_budget();
+                if let Ok(raw) = std::env::var("KFRC_COPY_CLEANUP_BUDGET") {
+                    if let Ok(work) = raw.parse::<usize>() {
+                        if work == 0 {
+                            return Self::disabled();
+                        }
+                        budget.remaining_work = work;
+                    }
+                }
+                budget
+            })
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Self::default_budget()
+        }
+    }
+
+    fn is_disabled(self) -> bool {
+        self.max_state_cells == 0
+            || self.remaining_work == 0
+            || self.remaining_visits == 0
+            || self.remaining_rounds == 0
+    }
+
+    fn consume_round(&mut self) -> bool {
+        if self.remaining_rounds == 0 {
+            return false;
+        }
+        self.remaining_rounds -= 1;
+        true
+    }
+
+    fn consume_visit(&mut self, work: usize) -> bool {
+        let cost = work.max(1);
+        if self.remaining_visits == 0 || self.remaining_work < cost {
+            self.remaining_visits = 0;
+            self.remaining_work = 0;
+            return false;
+        }
+        self.remaining_visits -= 1;
+        self.remaining_work -= cost;
+        true
+    }
+
+    fn consume_work(&mut self, work: usize) -> bool {
+        let cost = work.max(1);
+        if self.remaining_work < cost {
+            self.remaining_work = 0;
+            return false;
+        }
+        self.remaining_work -= cost;
+        true
+    }
+}
+
+struct Rpo {
+    order: Vec<usize>,
+    rank: Vec<usize>,
+}
+
+impl Rpo {
+    fn new(func: &impl Function) -> Self {
+        let num_blocks = func.num_blocks();
+        if num_blocks == 0 {
+            return Self {
+                order: Vec::new(),
+                rank: Vec::new(),
+            };
+        }
+        let mut visited = vec![false; num_blocks];
+        let mut postorder = Vec::with_capacity(num_blocks);
+        let entry = func.entry_block().index();
+        let mut stack = Vec::with_capacity(num_blocks.min(64));
+        visited[entry] = true;
+        stack.push((entry, 0usize));
+        while let Some((block, next_edge)) = stack.last_mut() {
+            let succs = func.block_succs(Block::new(*block));
+            if *next_edge < succs.len() {
+                let succ = succs[*next_edge].index();
+                *next_edge += 1;
+                if !visited[succ] {
+                    visited[succ] = true;
+                    stack.push((succ, 0));
+                }
+            } else {
+                let finished = *block;
+                stack.pop();
+                postorder.push(finished);
+            }
+        }
+        postorder.reverse();
+        let mut rank = vec![usize::MAX; num_blocks];
+        for (index, &block) in postorder.iter().enumerate() {
+            rank[block] = index;
+        }
+        Self {
+            order: postorder,
+            rank,
+        }
+    }
+}
+
+#[inline]
+fn bit_get(bits: &[u64], index: usize) -> bool {
+    (bits[index >> 6] & (1u64 << (index & 63))) != 0
+}
+
+#[inline]
+fn bit_set(bits: &mut [u64], index: usize) {
+    bits[index >> 6] |= 1u64 << (index & 63);
+}
+
+#[inline]
+fn bit_clear(bits: &mut [u64], index: usize) {
+    bits[index >> 6] &= !(1u64 << (index & 63));
+}
+
 #[derive(Clone, Copy)]
 struct Location {
     allocation: Allocation,
-    class: RegClass,
     start: usize,
     end: usize,
 }
@@ -87,7 +251,6 @@ impl Copies {
             };
             self.locations.push(Location {
                 allocation,
-                class,
                 start,
                 end: start + size,
             });
@@ -109,7 +272,12 @@ impl Copies {
         }
     }
 
-    fn new(func: &impl Function, env: &MachineEnv, output: &Output) -> Self {
+    fn new_with_budget(
+        func: &impl Function,
+        env: &MachineEnv,
+        output: &Output,
+        max_state_cells: usize,
+    ) -> Option<Self> {
         let mut this = Self {
             locations: Vec::new(),
             indices: FxHashMap::default(),
@@ -135,6 +303,12 @@ impl Copies {
                 }
             }
         }
+        if this.locations.len() > u32::MAX as usize
+            || func.num_blocks().saturating_mul(this.locations.len()) > max_state_cells
+        {
+            return None;
+        }
+        this.blocks.reserve(func.num_blocks());
         for block in 0..func.num_blocks() {
             let range = func.block_insns(Block::new(block));
             let mut edit = output
@@ -180,23 +354,51 @@ impl Copies {
             }
             this.blocks.push(actions);
         }
-        for &location in &this.locations {
-            this.overlaps.push(
-                this.locations
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &other)| location.overlaps(other).then_some(i))
-                    .collect(),
-            );
-            this.covers.push(
-                this.locations
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &other)| location.covers(other).then_some(i))
-                    .collect(),
-            );
+        let mut stack_buckets: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for (i, &location) in this.locations.iter().enumerate() {
+            if location.allocation.is_stack() {
+                for slot in location.start..location.end {
+                    stack_buckets.entry(slot).or_default().push(i);
+                }
+            }
         }
-        this
+        this.overlaps.reserve(this.locations.len());
+        this.covers.reserve(this.locations.len());
+        let mut candidates = Vec::new();
+        for (i, &location) in this.locations.iter().enumerate() {
+            if location.allocation.is_reg() {
+                this.overlaps.push(vec![i]);
+                this.covers.push(vec![i]);
+            } else {
+                candidates.clear();
+                for slot in location.start..location.end {
+                    if let Some(bucket) = stack_buckets.get(&slot) {
+                        candidates.extend_from_slice(bucket);
+                    }
+                }
+                candidates.sort_unstable();
+                candidates.dedup();
+                let mut ov = Vec::with_capacity(candidates.len());
+                let mut cv = Vec::with_capacity(candidates.len());
+                for &other_idx in &candidates {
+                    let other = this.locations[other_idx];
+                    if location.overlaps(other) {
+                        ov.push(other_idx);
+                    }
+                    if location.covers(other) {
+                        cv.push(other_idx);
+                    }
+                }
+                this.overlaps.push(ov);
+                this.covers.push(cv);
+            }
+        }
+        Some(this)
+    }
+
+    #[cfg(test)]
+    fn new(func: &impl Function, env: &MachineEnv, output: &Output) -> Self {
+        Self::new_with_budget(func, env, output, usize::MAX).expect("test function within budget")
     }
 
     fn forward(&self, state: &mut Equalities, action: &Action, retained: &[bool]) {
@@ -220,7 +422,7 @@ impl Copies {
         }
     }
 
-    fn backward(&self, live: &mut [bool], action: &Action, retained: &[bool]) -> bool {
+    fn backward(&self, live: &mut [u64], action: &Action, retained: &[bool]) -> bool {
         match *action {
             Action::Instruction {
                 ref reads,
@@ -228,57 +430,106 @@ impl Copies {
             } => {
                 for &write in writes {
                     for &location in &self.covers[write] {
-                        live[location] = false;
+                        bit_clear(live, location);
                     }
                 }
                 for &read in reads {
-                    live[read] = true;
+                    bit_set(live, read);
                 }
             }
             Action::Copy { edit, from, to } if retained[edit] => {
-                if !self.overlaps[to].iter().any(|&location| live[location]) {
+                if !self.overlaps[to]
+                    .iter()
+                    .any(|&location| bit_get(live, location))
+                {
                     return false;
                 }
                 for &location in &self.covers[to] {
-                    live[location] = false;
+                    bit_clear(live, location);
                 }
-                live[from] = true;
+                bit_set(live, from);
             }
             _ => {}
         }
         true
     }
 
-    fn equalities(&self, func: &impl Function, retained: &[bool]) -> Vec<Equalities> {
+    fn equalities(
+        &self,
+        func: &impl Function,
+        rpo: &Rpo,
+        retained: &[bool],
+        budget: &mut Budget,
+    ) -> Option<Vec<Option<Equalities>>> {
         let count = self.locations.len();
-        let top = Equalities::top(&self.locations);
-        let mut outputs = vec![top; self.blocks.len()];
-        let mut queue: VecDeque<_> = (0..self.blocks.len()).collect();
-        let mut queued = vec![true; self.blocks.len()];
-        while let Some(block) = queue.pop_front() {
+        let mut outputs: Vec<Option<Equalities>> = vec![None; self.blocks.len()];
+        let mut heap: BinaryHeap<Reverse<usize>> = (0..rpo.order.len()).map(Reverse).collect();
+        let mut queued = vec![false; self.blocks.len()];
+        for &block in &rpo.order {
+            queued[block] = true;
+        }
+        let mut scratch_counts = Vec::new();
+        let mut scratch_classes = FxHashMap::default();
+        while let Some(Reverse(rank)) = heap.pop() {
+            let block = rpo.order[rank];
             queued[block] = false;
-            let mut state = self.incoming(func, block, &outputs, count);
+            if !budget.consume_visit(count + self.blocks[block].len()) {
+                return None;
+            }
+            let Some(mut state) = self.incoming(
+                func,
+                block,
+                &outputs,
+                count,
+                &mut scratch_counts,
+                &mut scratch_classes,
+            ) else {
+                continue;
+            };
             for action in &self.blocks[block] {
                 self.forward(&mut state, action, retained);
             }
-            if state != outputs[block] {
-                outputs[block] = state;
+            if outputs[block].as_ref() != Some(&state) {
+                outputs[block] = Some(state);
                 for successor in func.block_succs(Block::new(block)) {
-                    if !queued[successor.index()] {
-                        queued[successor.index()] = true;
-                        queue.push_back(successor.index());
+                    let succ = successor.index();
+                    let succ_rank = rpo.rank[succ];
+                    if succ_rank != usize::MAX && !queued[succ] {
+                        queued[succ] = true;
+                        heap.push(Reverse(succ_rank));
                     }
                 }
             }
         }
-        outputs
+        Some(outputs)
     }
 
-    fn redundant(&self, func: &impl Function, retained: &mut [bool]) -> bool {
-        let outputs = self.equalities(func, retained);
+    fn redundant_with_budget(
+        &self,
+        func: &impl Function,
+        rpo: &Rpo,
+        retained: &mut [bool],
+        budget: &mut Budget,
+    ) -> Option<(bool, Vec<Option<Equalities>>)> {
+        let outputs = self.equalities(func, rpo, retained, budget)?;
+        let count = self.locations.len();
+        let mut scratch_counts = Vec::new();
+        let mut scratch_classes = FxHashMap::default();
         let mut changed = false;
-        for block in 0..self.blocks.len() {
-            let mut state = self.incoming(func, block, &outputs, self.locations.len());
+        for &block in &rpo.order {
+            if !budget.consume_work(self.blocks[block].len()) {
+                return None;
+            }
+            let Some(mut state) = self.incoming(
+                func,
+                block,
+                &outputs,
+                count,
+                &mut scratch_counts,
+                &mut scratch_classes,
+            ) else {
+                continue;
+            };
             for action in &self.blocks[block] {
                 if let Action::Copy { edit, from, to } = *action {
                     if retained[edit] && state.equal(from, to) {
@@ -289,7 +540,16 @@ impl Copies {
                 self.forward(&mut state, action, retained);
             }
         }
-        changed
+        Some((changed, outputs))
+    }
+
+    #[cfg(test)]
+    fn redundant(&self, func: &impl Function, retained: &mut [bool]) -> bool {
+        let rpo = Rpo::new(func);
+        let mut budget = Budget::default_budget();
+        self.redundant_with_budget(func, &rpo, retained, &mut budget)
+            .expect("test within budget")
+            .0
     }
 
     /// A join's prefix can be redundant on some edges and necessary on
@@ -297,16 +557,17 @@ impl Copies {
     /// and only when their total static count does not increase. An always
     /// needed copy must not block an independent, partially redundant copy.
     /// Each original edit can move once; new edge edits never move again.
-    fn place_prefix(
+    fn place_prefix_with_outputs(
         &mut self,
         func: &impl Function,
+        outputs: &[Option<Equalities>],
         retained: &mut Vec<bool>,
         edits: &mut Vec<(ProgPoint, Edit)>,
         relocated: &mut Vec<bool>,
-    ) -> bool {
-        let outputs = self.equalities(func, retained);
+        budget: &mut Budget,
+    ) -> Option<bool> {
         for block in 0..self.blocks.len() {
-            if Block::new(block) == func.entry_block() {
+            if Block::new(block) == func.entry_block() || outputs[block].is_none() {
                 continue;
             }
             let predecessors = func.block_preds(Block::new(block));
@@ -324,9 +585,12 @@ impl Copies {
             if prefix.is_empty() {
                 continue;
             }
+            if !budget.consume_work(prefix.len().saturating_mul(predecessors.len())) {
+                return None;
+            }
             let whole = prefix.iter().all(|&(edit, _, _)| !relocated[edit]);
             let selection = whole
-                .then(|| self.placement(func, block, &outputs, &prefix, retained))
+                .then(|| self.placement(func, block, outputs, &prefix, retained))
                 .flatten()
                 .map(|plans| (prefix.clone(), plans))
                 .or_else(|| {
@@ -344,7 +608,7 @@ impl Copies {
                         {
                             return None;
                         }
-                        self.placement(func, block, &outputs, &[copy], retained)
+                        self.placement(func, block, outputs, &[copy], retained)
                             .map(|plans| (vec![copy], plans))
                     })
                 });
@@ -373,16 +637,33 @@ impl Copies {
                 }
                 self.blocks[plan.predecessor].splice(at..at, actions);
             }
-            return true;
+            return Some(true);
         }
-        false
+        Some(false)
+    }
+
+    #[cfg(test)]
+    fn place_prefix(
+        &mut self,
+        func: &impl Function,
+        retained: &mut Vec<bool>,
+        edits: &mut Vec<(ProgPoint, Edit)>,
+        relocated: &mut Vec<bool>,
+    ) -> bool {
+        let rpo = Rpo::new(func);
+        let mut budget = Budget::default_budget();
+        let outputs = self
+            .equalities(func, &rpo, retained, &mut budget)
+            .expect("test within budget");
+        self.place_prefix_with_outputs(func, &outputs, retained, edits, relocated, &mut budget)
+            .expect("test within budget")
     }
 
     fn placement(
         &self,
         func: &impl Function,
         block: usize,
-        outputs: &[Equalities],
+        outputs: &[Option<Equalities>],
         prefix: &[(usize, usize, usize)],
         retained: &[bool],
     ) -> Option<Vec<CopyPlacement>> {
@@ -393,6 +674,9 @@ impl Copies {
             if func.block_succs(*predecessor) != [Block::new(block)] {
                 return None;
             }
+            let Some(pred_state) = &outputs[predecessor.index()] else {
+                return None;
+            };
             // These are physical reads/writes, including clobbers and scratch
             // registers. The crossed branch cannot observe or change a copy.
             let Some(Action::Instruction { reads, writes }) =
@@ -414,7 +698,7 @@ impl Copies {
             if !func.is_branch(terminator) {
                 return None;
             }
-            let mut state = outputs[predecessor.index()].clone();
+            let mut state = pred_state.clone();
             let mut needed = Vec::new();
             for &(edit, from, to) in prefix {
                 if !state.equal(from, to) {
@@ -437,16 +721,24 @@ impl Copies {
         &self,
         func: &impl Function,
         block: usize,
-        outputs: &[Equalities],
+        outputs: &[Option<Equalities>],
         count: usize,
-    ) -> Equalities {
+        scratch_counts: &mut Vec<u32>,
+        scratch_classes: &mut FxHashMap<(u32, u32), u32>,
+    ) -> Option<Equalities> {
         let preds = func.block_preds(Block::new(block));
         if Block::new(block) == func.entry_block() || preds.is_empty() {
-            return Equalities::empty(count);
+            return Some(Equalities::empty(count));
         }
-        let mut state = outputs[preds[0].index()].clone();
-        for pred in &preds[1..] {
-            state.intersect(&outputs[pred.index()]);
+        let mut state: Option<Equalities> = None;
+        for pred in preds {
+            let Some(pred_out) = &outputs[pred.index()] else {
+                continue;
+            };
+            match &mut state {
+                None => state = Some(pred_out.clone()),
+                Some(current) => current.intersect(pred_out, scratch_counts, scratch_classes),
+            }
         }
         state
     }
@@ -454,13 +746,15 @@ impl Copies {
     /// Feed a join copy directly from predecessor reloads. The old source
     /// register must be dead afterwards. Real definitions or observations keep
     /// an edge copy; at most one may replace the removed join copy.
-    fn coalesce(
+    fn coalesce_with_inputs(
         &mut self,
         func: &impl Function,
+        inputs: &[Vec<u64>],
         retained: &mut Vec<bool>,
         edits: &mut Vec<(ProgPoint, Edit)>,
         relocated: &mut Vec<bool>,
-    ) -> bool {
+        budget: &mut Budget,
+    ) -> Option<bool> {
         if !self.blocks.iter().any(|actions| {
             actions
                 .iter()
@@ -475,15 +769,24 @@ impl Copies {
                     _ => false,
                 })
         }) {
-            return false;
+            return Some(false);
         }
-        let inputs = self.live_inputs(func, retained);
+        let words = self.locations.len().div_ceil(64);
+        let mut live = vec![0u64; words];
+        let mut visit_epoch = vec![0u32; self.blocks.len()];
+        let mut epoch = 0u32;
         for block in 0..self.blocks.len() {
             let prefix = self.blocks[block]
                 .iter()
                 .take_while(|action| matches!(action, Action::Copy { .. }))
                 .count();
-            let mut live = self.outgoing(func, block, &inputs);
+            if prefix == 0 {
+                continue;
+            }
+            if !budget.consume_work(self.blocks[block].len()) {
+                return None;
+            }
+            self.outgoing_into(func, block, inputs, &mut live);
             for index in (0..self.blocks[block].len()).rev() {
                 if let Action::Copy { edit, from, to } = self.blocks[block][index] {
                     if index < prefix
@@ -491,13 +794,28 @@ impl Copies {
                         && !relocated[edit]
                         && self.locations[from].allocation.is_reg()
                         && self.locations[to].allocation.is_reg()
-                        && !self.overlaps[from].iter().any(|&location| live[location])
+                        && !self.overlaps[from]
+                            .iter()
+                            .any(|&location| bit_get(&live, location))
                     {
+                        epoch = epoch.wrapping_add(1);
+                        if epoch == 0 {
+                            visit_epoch.fill(0);
+                            epoch = 1;
+                        }
                         let mut plan = CopyCoalescing::default();
-                        if self.coalesce_paths(func, retained, (block, index), from, to, &mut plan)
-                            && !plan.retargets.is_empty()
-                            && plan.insertions.len() <= 1
-                        {
+                        let ok = self.coalesce_paths(
+                            func,
+                            retained,
+                            (block, index),
+                            from,
+                            to,
+                            &mut plan,
+                            &mut visit_epoch,
+                            epoch,
+                            budget,
+                        )?;
+                        if ok && !plan.retargets.is_empty() && plan.insertions.len() <= 1 {
                             retained[edit] = false;
                             relocated[edit] = true;
                             for (producer_block, producer_index) in plan.retargets {
@@ -540,16 +858,34 @@ impl Copies {
                                 self.blocks[predecessor]
                                     .insert(at, Action::Copy { edit, from, to });
                             }
-                            return true;
+                            return Some(true);
                         }
                     }
                 }
                 self.backward(&mut live, &self.blocks[block][index], retained);
             }
         }
-        false
+        Some(false)
     }
 
+    #[cfg(test)]
+    fn coalesce(
+        &mut self,
+        func: &impl Function,
+        retained: &mut Vec<bool>,
+        edits: &mut Vec<(ProgPoint, Edit)>,
+        relocated: &mut Vec<bool>,
+    ) -> bool {
+        let rpo = Rpo::new(func);
+        let mut budget = Budget::default_budget();
+        let inputs = self
+            .live_inputs(func, &rpo, retained, &mut budget)
+            .expect("test within budget");
+        self.coalesce_with_inputs(func, &inputs, retained, edits, relocated, &mut budget)
+            .expect("test within budget")
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn coalesce_paths(
         &self,
         func: &impl Function,
@@ -558,18 +894,23 @@ impl Copies {
         from: usize,
         to: usize,
         plan: &mut CopyCoalescing,
-    ) -> bool {
+        visit_epoch: &mut [u32],
+        epoch: u32,
+        budget: &mut Budget,
+    ) -> Option<bool> {
         let mut pending = vec![start];
-        let mut visited = vec![false; self.blocks.len()];
         let touches = |location: usize| {
             self.locations[location].overlaps(self.locations[from])
                 || self.locations[location].overlaps(self.locations[to])
         };
         'path: while let Some((block, before)) = pending.pop() {
-            if visited[block] {
-                return false;
+            if visit_epoch[block] == epoch {
+                return Some(false);
             }
-            visited[block] = true;
+            visit_epoch[block] = epoch;
+            if !budget.consume_work(before) {
+                return None;
+            }
             for index in (0..before).rev() {
                 let barrier = match &self.blocks[block][index] {
                     Action::Copy { edit, .. } if !retained[*edit] => false,
@@ -585,7 +926,7 @@ impl Copies {
                 };
                 if barrier {
                     if block == start.0 || !plan.insertions.is_empty() {
-                        return false;
+                        return Some(false);
                     }
                     plan.insertions.push(block);
                     continue 'path;
@@ -593,56 +934,84 @@ impl Copies {
             }
             let predecessors = func.block_preds(Block::new(block));
             if Block::new(block) == func.entry_block() || predecessors.is_empty() {
-                return false;
+                return Some(false);
             }
             for predecessor in predecessors {
                 if func.block_succs(*predecessor) != [Block::new(block)] {
-                    return false;
+                    return Some(false);
                 }
                 let actions = &self.blocks[predecessor.index()];
                 let Some(Action::Instruction { reads, writes }) = actions.last() else {
-                    return false;
+                    return Some(false);
                 };
                 if !reads.is_empty()
                     || writes.iter().any(|&location| touches(location))
                     || !func.is_branch(func.block_insns(*predecessor).last())
                 {
-                    return false;
+                    return Some(false);
                 }
                 pending.push((predecessor.index(), actions.len()));
             }
         }
-        true
+        Some(true)
     }
 
-    fn live_inputs(&self, func: &impl Function, retained: &[bool]) -> Vec<Vec<bool>> {
-        let mut inputs = vec![vec![false; self.locations.len()]; self.blocks.len()];
-        let mut queue: VecDeque<_> = (0..self.blocks.len()).rev().collect();
-        let mut queued = vec![true; self.blocks.len()];
-        while let Some(block) = queue.pop_front() {
+    fn live_inputs(
+        &self,
+        func: &impl Function,
+        rpo: &Rpo,
+        retained: &[bool],
+        budget: &mut Budget,
+    ) -> Option<Vec<Vec<u64>>> {
+        let words = self.locations.len().div_ceil(64);
+        let mut inputs = vec![vec![0u64; words]; self.blocks.len()];
+        let mut heap: BinaryHeap<usize> = (0..rpo.order.len()).collect();
+        let mut queued = vec![false; self.blocks.len()];
+        for &block in &rpo.order {
+            queued[block] = true;
+        }
+        let mut live = vec![0u64; words];
+        while let Some(rank) = heap.pop() {
+            let block = rpo.order[rank];
             queued[block] = false;
-            let mut live = self.outgoing(func, block, &inputs);
+            if !budget.consume_visit(words + self.blocks[block].len()) {
+                return None;
+            }
+            self.outgoing_into(func, block, &inputs, &mut live);
             for action in self.blocks[block].iter().rev() {
                 self.backward(&mut live, action, retained);
             }
             if live != inputs[block] {
-                inputs[block] = live;
+                inputs[block].copy_from_slice(&live);
                 for predecessor in func.block_preds(Block::new(block)) {
-                    if !queued[predecessor.index()] {
-                        queued[predecessor.index()] = true;
-                        queue.push_back(predecessor.index());
+                    let pred = predecessor.index();
+                    let pred_rank = rpo.rank[pred];
+                    if pred_rank != usize::MAX && !queued[pred] {
+                        queued[pred] = true;
+                        heap.push(pred_rank);
                     }
                 }
             }
         }
-        inputs
+        Some(inputs)
     }
 
-    fn dead(&self, func: &impl Function, retained: &mut [bool]) -> bool {
-        let inputs = self.live_inputs(func, retained);
+    fn dead_with_budget(
+        &self,
+        func: &impl Function,
+        rpo: &Rpo,
+        retained: &mut [bool],
+        budget: &mut Budget,
+    ) -> Option<(bool, Vec<Vec<u64>>)> {
+        let inputs = self.live_inputs(func, rpo, retained, budget)?;
+        let words = self.locations.len().div_ceil(64);
+        let mut live = vec![0u64; words];
         let mut changed = false;
-        for block in 0..self.blocks.len() {
-            let mut live = self.outgoing(func, block, &inputs);
+        for &block in &rpo.order {
+            if !budget.consume_work(self.blocks[block].len()) {
+                return None;
+            }
+            self.outgoing_into(func, block, &inputs, &mut live);
             for action in self.blocks[block].iter().rev() {
                 if !self.backward(&mut live, action, retained) {
                     if let Action::Copy { edit, .. } = *action {
@@ -652,74 +1021,90 @@ impl Copies {
                 }
             }
         }
-        changed
+        Some((changed, inputs))
     }
 
-    fn outgoing(&self, func: &impl Function, block: usize, inputs: &[Vec<bool>]) -> Vec<bool> {
-        let mut live = vec![false; self.locations.len()];
+    #[cfg(test)]
+    fn dead(&self, func: &impl Function, retained: &mut [bool]) -> bool {
+        let rpo = Rpo::new(func);
+        let mut budget = Budget::default_budget();
+        self.dead_with_budget(func, &rpo, retained, &mut budget)
+            .expect("test within budget")
+            .0
+    }
+
+    fn outgoing_into(
+        &self,
+        func: &impl Function,
+        block: usize,
+        inputs: &[Vec<u64>],
+        live: &mut [u64],
+    ) {
+        live.fill(0);
         for successor in func.block_succs(Block::new(block)) {
-            for (live, incoming) in live.iter_mut().zip(&inputs[successor.index()]) {
-                *live |= incoming;
+            for (dst, &src) in live.iter_mut().zip(&inputs[successor.index()]) {
+                *dst |= src;
             }
         }
-        live
     }
 }
 
 /// A canonical partition of equal contents. Singleton classes carry no fact.
+///
+/// Invariants:
+/// - Every equivalence class's leader is its minimum member index.
+/// - `counts[leader]` is the class size; `counts[x] == 0` for non-leaders.
+/// - `merges == leaders.len() - num_classes` (0 iff every class is singleton).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Equalities {
-    leaders: Vec<usize>,
-    counts: Vec<usize>,
+    leaders: Vec<u32>,
+    counts: Vec<u32>,
+    merges: u32,
 }
 
 impl Equalities {
     fn empty(count: usize) -> Self {
         Self {
-            leaders: (0..count).collect(),
+            leaders: (0..count as u32).collect(),
             counts: vec![1; count],
+            merges: 0,
         }
     }
 
-    fn top(locations: &[Location]) -> Self {
-        let mut result = Self::empty(locations.len());
-        let mut classes = [None; 3];
-        for (index, location) in locations.iter().enumerate() {
-            if let Some(leader) = classes[location.class as usize] {
-                result.copy(leader, index);
-            } else {
-                classes[location.class as usize] = Some(index);
-            }
-        }
-        result
-    }
-
+    #[inline]
     fn equal(&self, a: usize, b: usize) -> bool {
         self.leaders[a] == self.leaders[b]
     }
 
     fn forget(&mut self, location: usize) {
-        let leader = self.leaders[location];
-        if self.counts[leader] == 1 {
+        let leader = self.leaders[location] as usize;
+        let count = self.counts[leader];
+        if count == 1 {
             return;
         }
-        self.counts[leader] -= 1;
+        self.merges -= 1;
+        let new_count = count - 1;
         if leader == location {
-            let next = self
-                .leaders
-                .iter()
-                .enumerate()
-                .find(|&(index, &value)| index != location && value == leader)
-                .unwrap()
-                .0;
-            for value in &mut self.leaders {
-                if *value == leader {
-                    *value = next;
+            // Leader is always the minimum index in its class, so all
+            // remaining members sit strictly above `location`.
+            let mut next = None;
+            let mut remaining = new_count;
+            for index in (location + 1)..self.leaders.len() {
+                if self.leaders[index] as usize == leader {
+                    let chosen = *next.get_or_insert(index as u32);
+                    self.leaders[index] = chosen;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
             }
-            self.counts[next] = self.counts[leader];
+            let next = next.unwrap() as usize;
+            self.counts[next] = new_count;
+        } else {
+            self.counts[leader] = new_count;
         }
-        self.leaders[location] = location;
+        self.leaders[location] = location as u32;
         self.counts[location] = 1;
     }
 
@@ -728,30 +1113,77 @@ impl Equalities {
             return;
         }
         self.forget(to);
-        let leader = self.leaders[from];
-        let next = leader.min(to);
-        let count = self.counts[leader] + 1;
-        for value in &mut self.leaders {
-            if *value == leader {
-                *value = next;
+        let leader = self.leaders[from] as usize;
+        let old_count = self.counts[leader];
+        let new_count = old_count + 1;
+        self.merges += 1;
+        if to > leader {
+            self.leaders[to] = leader as u32;
+            self.counts[to] = 0;
+            self.counts[leader] = new_count;
+        } else {
+            let next = to as u32;
+            if old_count == 1 {
+                self.leaders[leader] = next;
+            } else {
+                let mut remaining = old_count;
+                for index in leader..self.leaders.len() {
+                    if self.leaders[index] as usize == leader {
+                        self.leaders[index] = next;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
             }
+            self.leaders[to] = next;
+            self.counts[leader] = 0;
+            self.counts[to] = new_count;
         }
-        self.leaders[to] = next;
-        self.counts[leader] = 0;
-        self.counts[to] = 0;
-        self.counts[next] = count;
     }
 
-    fn intersect(&mut self, other: &Self) {
-        let mut classes = FxHashMap::default();
-        self.counts.fill(0);
-        for index in 0..self.leaders.len() {
-            let next = *classes
-                .entry((self.leaders[index], other.leaders[index]))
-                .or_insert(index);
-            self.leaders[index] = next;
-            self.counts[next] += 1;
+    fn intersect(
+        &mut self,
+        other: &Self,
+        scratch_counts: &mut Vec<u32>,
+        scratch_classes: &mut FxHashMap<(u32, u32), u32>,
+    ) {
+        if self.merges == 0 || self.leaders == other.leaders {
+            return;
         }
+        if other.merges == 0 {
+            for index in 0..self.leaders.len() {
+                self.leaders[index] = index as u32;
+                self.counts[index] = 1;
+            }
+            self.merges = 0;
+            return;
+        }
+        scratch_counts.resize(self.counts.len(), 0);
+        core::mem::swap(&mut self.counts, scratch_counts);
+        self.counts.fill(0);
+        scratch_classes.clear();
+        let mut merges = 0u32;
+        for index in 0..self.leaders.len() {
+            let a = self.leaders[index] as usize;
+            let b = other.leaders[index] as usize;
+            if scratch_counts[a] == 1 || other.counts[b] == 1 {
+                self.leaders[index] = index as u32;
+                self.counts[index] = 1;
+            } else {
+                let next = *scratch_classes
+                    .entry((a as u32, b as u32))
+                    .or_insert(index as u32);
+                self.leaders[index] = next;
+                let next_idx = next as usize;
+                self.counts[next_idx] += 1;
+                if self.counts[next_idx] > 1 {
+                    merges += 1;
+                }
+            }
+        }
+        self.merges = merges;
     }
 }
 
@@ -762,25 +1194,70 @@ impl Equalities {
 /// Register-only edits obey the same physical-content and liveness rules;
 /// requiring a spill slot would skip inverse copies around pure register loops.
 pub(super) fn run(func: &impl Function, env: &MachineEnv, output: &mut Output) {
+    let budget = Budget::from_env();
+    run_with_budget(func, env, output, budget);
+}
+
+fn run_with_budget(
+    func: &impl Function,
+    env: &MachineEnv,
+    output: &mut Output,
+    mut budget: Budget,
+) -> bool {
     if output.edits.is_empty()
         || !output.debug_locations.is_empty()
         || !env.fixed_stack_slots.is_empty()
+        || budget.is_disabled()
     {
-        return;
+        return false;
     }
-    let mut copies = Copies::new(func, env, output);
-    let mut edits = core::mem::take(&mut output.edits);
+    let Some(mut copies) = Copies::new_with_budget(func, env, output, budget.max_state_cells)
+    else {
+        return false;
+    };
+    let rpo = Rpo::new(func);
+    let mut edits = output.edits.clone();
     let mut retained = vec![true; edits.len()];
     let mut relocated = vec![false; edits.len()];
     loop {
-        let redundant = copies.redundant(func, &mut retained);
-        let dead = copies.dead(func, &mut retained);
-        if !redundant
-            && !dead
-            && !copies.place_prefix(func, &mut retained, &mut edits, &mut relocated)
-            && !copies.coalesce(func, &mut retained, &mut edits, &mut relocated)
-        {
-            break;
+        if !budget.consume_round() {
+            return false;
+        }
+        let Some((redundant, outputs)) =
+            copies.redundant_with_budget(func, &rpo, &mut retained, &mut budget)
+        else {
+            return false;
+        };
+        let Some((dead, inputs)) = copies.dead_with_budget(func, &rpo, &mut retained, &mut budget)
+        else {
+            return false;
+        };
+        if !redundant && !dead {
+            let Some(placed) = copies.place_prefix_with_outputs(
+                func,
+                &outputs,
+                &mut retained,
+                &mut edits,
+                &mut relocated,
+                &mut budget,
+            ) else {
+                return false;
+            };
+            if !placed {
+                let Some(coalesced) = copies.coalesce_with_inputs(
+                    func,
+                    &inputs,
+                    &mut retained,
+                    &mut edits,
+                    &mut relocated,
+                    &mut budget,
+                ) else {
+                    return false;
+                };
+                if !coalesced {
+                    break;
+                }
+            }
         }
     }
     output.edits = edits
@@ -791,6 +1268,7 @@ pub(super) fn run(func: &impl Function, env: &MachineEnv, output: &mut Output) {
     // Stable order retains all original moves, then the relocated prefix at
     // the same pre-branch point, in their original sequential order.
     output.edits.sort_by_key(|&(position, _)| position);
+    true
 }
 
 #[cfg(test)]
@@ -873,7 +1351,6 @@ mod tests {
         let allocation = Allocation::reg(PReg::new(index, class));
         Location {
             allocation,
-            class,
             start: allocation.index(),
             end: allocation.index() + 1,
         }
@@ -882,7 +1359,6 @@ mod tests {
     fn stack(index: usize, class: RegClass) -> Location {
         Location {
             allocation: Allocation::stack(SpillSlot::new(index)),
-            class,
             start: index,
             end: index + if class == RegClass::Int { 1 } else { 2 },
         }
@@ -1588,12 +2064,180 @@ mod tests {
         let mut b = Equalities::empty(8);
         b.copy(6, 7);
         b.copy(1, 0);
-        a.intersect(&b);
+        let mut scratch_counts = Vec::new();
+        let mut scratch_classes = FxHashMap::default();
+        a.intersect(&b, &mut scratch_counts, &mut scratch_classes);
         assert_eq!(a, b_for_pair(8, 6, 7));
+        assert_eq!(a.merges, 1);
+
+        // Verify reverse direction (to < leader) for both singleton and multi-member classes.
+        let mut c = Equalities::empty(8);
+        c.copy(5, 3);
+        assert_eq!(c.leaders[3], 3);
+        assert_eq!(c.leaders[5], 3);
+        assert_eq!(c.counts[3], 2);
+        c.copy(5, 1);
+        assert_eq!(c.leaders[1], 1);
+        assert_eq!(c.leaders[3], 1);
+        assert_eq!(c.leaders[5], 1);
+        assert_eq!(c.counts[1], 3);
+        assert_eq!(c.merges, 2);
+        c.forget(1);
+        assert_eq!(c.leaders[1], 1);
+        assert_eq!(c.counts[1], 1);
+        assert_eq!(c.leaders[3], 3);
+        assert_eq!(c.leaders[5], 3);
+        assert_eq!(c.counts[3], 2);
+        assert_eq!(c.merges, 1);
+
         fn b_for_pair(count: usize, from: usize, to: usize) -> Equalities {
             let mut state = Equalities::empty(count);
             state.copy(from, to);
             state
         }
+    }
+
+    #[test]
+    fn budget_bailout_preserves_original_unmodified_output() {
+        // Diamond chain with 128 stages (385 blocks) and 64 spill slots:
+        // exercises both tight state-cell cap, tight work/visit cap, and full run.
+        const STAGES: usize = 128;
+        const SLOTS: usize = 64;
+        let num_blocks = STAGES * 3 + 1;
+        let mut edges_storage: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+        for s in 0..STAGES {
+            let head = s * 3;
+            let left = head + 1;
+            let right = head + 2;
+            let join = head + 3;
+            edges_storage[head] = vec![left, right];
+            edges_storage[left] = vec![join];
+            edges_storage[right] = vec![join];
+        }
+        let edge_slices: Vec<&[usize]> = edges_storage.iter().map(|v| v.as_slice()).collect();
+        let mut cfg = Cfg::new(&edge_slices);
+        let r0 = Allocation::reg(PReg::new(0, RegClass::Int));
+        let r1 = Allocation::reg(PReg::new(1, RegClass::Int));
+        let mut edits = Vec::new();
+        let mut allocs = Vec::new();
+        let mut inst_alloc_offsets = Vec::with_capacity(num_blocks);
+        for block in 0..num_blocks {
+            inst_alloc_offsets.push(allocs.len() as u32);
+            let slot = Allocation::stack(SpillSlot::new(block % SLOTS));
+            edits.push((
+                ProgPoint::before(Inst::new(block)),
+                Edit::Move { from: r0, to: slot },
+            ));
+            edits.push((
+                ProgPoint::before(Inst::new(block)),
+                Edit::Move { from: slot, to: r0 },
+            ));
+            edits.push((
+                ProgPoint::before(Inst::new(block)),
+                Edit::Move { from: r0, to: r1 },
+            ));
+            cfg.operands[block].push(Operand::reg_use(VReg::new(0, RegClass::Int)));
+            allocs.push(r0);
+        }
+        let original = Output {
+            num_spillslots: SLOTS,
+            edits,
+            allocs,
+            inst_alloc_offsets,
+            ..Output::default()
+        };
+        let env = register_only_env();
+
+        let edit_tuples = |out: &Output| -> Vec<(ProgPoint, Allocation, Allocation)> {
+            out.edits
+                .iter()
+                .map(|&(pos, Edit::Move { from, to })| (pos, from, to))
+                .collect()
+        };
+        let original_tuples = edit_tuples(&original);
+
+        // 1. State-cell cap exceeded -> immediate bailout, exact original output preserved.
+        let mut capped_cells = original.clone();
+        let completed = run_with_budget(
+            &cfg,
+            &env,
+            &mut capped_cells,
+            Budget {
+                max_state_cells: 1_000,
+                ..Budget::default_budget()
+            },
+        );
+        assert!(!completed);
+        assert_eq!(edit_tuples(&capped_cells), original_tuples);
+
+        // 2. Work/visit cap exceeded mid-fixpoint -> bailout, exact original output preserved.
+        let mut capped_work = original.clone();
+        let completed = run_with_budget(
+            &cfg,
+            &env,
+            &mut capped_work,
+            Budget {
+                remaining_work: 500,
+                ..Budget::default_budget()
+            },
+        );
+        assert!(!completed);
+        assert_eq!(edit_tuples(&capped_work), original_tuples);
+
+        // 3. Round cap exceeded -> bailout, exact original output preserved.
+        let mut capped_rounds = original.clone();
+        let completed = run_with_budget(
+            &cfg,
+            &env,
+            &mut capped_rounds,
+            Budget {
+                remaining_rounds: 0,
+                ..Budget::default_budget()
+            },
+        );
+        assert!(!completed);
+        assert_eq!(edit_tuples(&capped_rounds), original_tuples);
+
+        // 4. Default budget completes cleanly and removes redundant/dead copies.
+        let mut optimized = original.clone();
+        let completed = run_with_budget(&cfg, &env, &mut optimized, Budget::default_budget());
+        assert!(completed);
+        assert!(optimized.edits.len() < original.edits.len());
+        assert_eq!(optimized.allocs, original.allocs);
+        assert_eq!(optimized.num_spillslots, original.num_spillslots);
+
+        // 5. Giant CFG exceeding DEFAULT_MAX_STATE_CELLS bails out fast and intact.
+        let giant_blocks = 4_096;
+        let giant_slots = 1_024;
+        let giant_edges: Vec<Vec<usize>> = (0..giant_blocks)
+            .map(|b| if b + 1 < giant_blocks { vec![b + 1] } else { vec![] })
+            .collect();
+        let giant_slices: Vec<&[usize]> = giant_edges.iter().map(|v| v.as_slice()).collect();
+        let giant_cfg = Cfg::new(&giant_slices);
+        let giant_edits: Vec<_> = (0..giant_slots)
+            .map(|s| {
+                (
+                    ProgPoint::before(Inst::new(s)),
+                    Edit::Move {
+                        from: r0,
+                        to: Allocation::stack(SpillSlot::new(s)),
+                    },
+                )
+            })
+            .collect();
+        let mut giant_output = Output {
+            num_spillslots: giant_slots,
+            edits: giant_edits,
+            inst_alloc_offsets: vec![0; giant_blocks],
+            ..Output::default()
+        };
+        let giant_before = edit_tuples(&giant_output);
+        assert!(!run_with_budget(
+            &giant_cfg,
+            &env,
+            &mut giant_output,
+            Budget::default_budget()
+        ));
+        assert_eq!(edit_tuples(&giant_output), giant_before);
     }
 }

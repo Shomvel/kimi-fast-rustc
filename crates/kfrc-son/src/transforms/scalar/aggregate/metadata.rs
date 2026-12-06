@@ -15,8 +15,11 @@ pub(super) fn through_transmute(
     field: NodeId,
     converted: NodeId,
 ) -> Option<NodeId> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if graph.payload(field) != 1
-        || !std::env::var_os("KFRC_REPR_WIDEPTR_METADATA").is_some_and(|value| value == "1")
+        || !*ENABLED.get_or_init(|| {
+            std::env::var_os("KFRC_REPR_WIDEPTR_METADATA").is_some_and(|value| value == "1")
+        })
     {
         return None;
     }

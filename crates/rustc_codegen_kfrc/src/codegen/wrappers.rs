@@ -8,9 +8,8 @@ impl CrateGraphs {
     /// wave reads immutable prior-wave bodies; recursive inlining is rejected
     /// by the normal inliner. Keep shrinking results or small bodies with fewer calls; cap total work.
     pub(crate) fn simplify_wrappers(&mut self) -> Result<(), CompileError> {
-        if std::env::var("KFRC_OPTIMIZE").as_deref() == Ok("0")
-            || std::env::var("KFRC_INLINE").as_deref() == Ok("0")
-        {
+        let cfg = crate::config::get();
+        if !cfg.optimize || !cfg.inline {
             return Ok(());
         }
         let mut fuel = 100_000usize;

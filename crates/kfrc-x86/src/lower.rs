@@ -83,6 +83,11 @@ fn lower_function_inner(
     if !graph.state.is_ready_for_lowering() {
         return Err(LowerError::NotVerified);
     }
+    if graph.abi.c_variadic {
+        return Err(LowerError::Unsupported(
+            "C-variadic function definitions are not implemented".to_owned(),
+        ));
+    }
     if graph.level != GraphLevel::Layout {
         return Err(LowerError::Unsupported(
             "semantic graphs must pass through lower_layout before machine lowering".into(),
@@ -935,6 +940,11 @@ impl Lowering<'_> {
                         2,
                     )
                 };
+                if abi.c_variadic {
+                    return Err(LowerError::Unsupported(
+                        "C-variadic calls require the Cranelift machine layer".to_owned(),
+                    ));
+                }
                 if abi
                     .args
                     .iter()

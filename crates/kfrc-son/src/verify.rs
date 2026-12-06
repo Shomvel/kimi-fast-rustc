@@ -1910,6 +1910,18 @@ fn dominance(graph: &FunctionGraph) -> Result<(), VerifyError> {
             return Err(VerifyError::Unreachable { node });
         }
     }
+    for &node in &cfg.order {
+        if !matches!(
+            graph.op(node),
+            Opcode::If | Opcode::Switch | Opcode::VariantSwitch
+        ) && cfg.successors(node).len() > 1
+        {
+            return Err(mismatch(
+                node,
+                "non-branch control node has multiple control successors",
+            ));
+        }
+    }
     let dominators = Dominators::new(&cfg);
     crate::analysis::refinement::check(graph, &cfg, &dominators)
         .map_err(|(node, detail)| mismatch(node, detail))?;

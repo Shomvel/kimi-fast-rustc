@@ -553,7 +553,9 @@ impl<'a, F: Function> Env<'a, F> {
 
                 // When the bundle contains a fixed constraint, we advance the split point to right
                 // before the first instruction with a fixed use present.
-                if self.ctx.bundles[bundle].cached_fixed() {
+                // kfrc: do not advance past a loop-depth boundary when `counted` is false;
+                // doing so would both break the uniform-loop-depth cut and bypass the split limit.
+                if counted && self.ctx.bundles[bundle].cached_fixed() {
                     for u in &self.ctx.ranges[entry.index].uses {
                         if u.pos < split_at {
                             continue;

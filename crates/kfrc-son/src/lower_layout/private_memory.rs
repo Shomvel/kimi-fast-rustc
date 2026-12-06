@@ -224,9 +224,15 @@ fn writer(
     value
 }
 
-pub(super) fn run(graph: &mut FunctionGraph) {
+pub(super) fn run(graph: &mut FunctionGraph) -> bool {
+    if !graph.ids().any(|n| graph.op(n) == Opcode::StackSlot) {
+        return false;
+    }
     graph.resolve_edges();
-    copy::run(graph);
+    let copied = copy::run(graph);
+    if !graph.ids().any(|n| graph.op(n) == Opcode::Load) {
+        return copied;
+    }
     let uses = Uses::new(graph);
     let mut rewrites = Vec::new();
     for root in graph.ids().filter(|&n| graph.op(n) == Opcode::StackSlot) {
@@ -270,6 +276,13 @@ pub(super) fn run(graph: &mut FunctionGraph) {
             );
         }
     }
+    let changed = copied || !rewrites.is_empty();
+    if rewrites.is_empty() {
+        if copied {
+            graph.compact();
+        }
+        return changed;
+    }
     for (node, value) in rewrites {
         let value = value.map(|value| value.materialize(graph));
         for u in uses.of(node) {
@@ -285,6 +298,7 @@ pub(super) fn run(graph: &mut FunctionGraph) {
     }
     graph.resolve_edges();
     graph.compact();
+    changed
 }
 
 #[cfg(test)]

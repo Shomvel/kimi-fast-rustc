@@ -65,17 +65,26 @@ pub(crate) fn run(graph: &mut FunctionGraph) -> Result<ConditionStats, VerifyErr
         if let Some((base, _)) = canonical_condition(graph, condition) {
             evidence.entry(base).or_default().push(node);
             if graph.op(base) == Opcode::Compare {
-                for &operand in graph.inputs(base) {
-                    comparisons
-                        .entry(graph.resolve(operand))
-                        .or_default()
-                        .push(node);
+                let inputs = graph.inputs(base);
+                let all_const = inputs
+                    .iter()
+                    .all(|&operand| graph.op(graph.resolve(operand)) == Opcode::Const);
+                for &operand in inputs {
+                    let resolved = graph.resolve(operand);
+                    // Comparing unrelated SSA values against the same constant
+                    // (e.g. `a == 0` vs `b == 0`) can never imply one another;
+                    // indexing constants causes O(B^2) candidate blowups.
+                    if all_const || graph.op(resolved) != Opcode::Const {
+                        comparisons.entry(resolved).or_default().push(node);
+                    }
                 }
             }
         }
     }
     let mut facts = PredicateFacts::new(graph, &cfg, &dominators);
     let mut receipts = Vec::new();
+    let mut candidates = Vec::new();
+    let mut tried = Vec::new();
     for &branch in &cfg.order {
         if graph.op(branch) != Opcode::If || protected.contains(&branch) {
             continue;
@@ -87,27 +96,41 @@ pub(crate) fn run(graph: &mut FunctionGraph) -> Result<ConditionStats, VerifyErr
         if graph.op(base) == Opcode::Const {
             continue;
         }
-        // Try exact predicates first, then comparisons sharing an SSA operand.
+        // Try exact predicates first, then comparisons sharing a non-constant SSA operand.
         // Dominance and dynamic-instance validation decide proof validity.
-        let mut candidates: Vec<_> = evidence.get(&base).into_iter().flatten().copied().collect();
+        candidates.clear();
+        if let Some(exact) = evidence.get(&base) {
+            candidates.extend_from_slice(exact);
+        }
         if graph.op(base) == Opcode::Compare {
-            for &operand in graph.inputs(base) {
-                candidates.extend(
-                    comparisons
-                        .get(&graph.resolve(operand))
-                        .into_iter()
-                        .flatten()
-                        .copied(),
-                );
+            let inputs = graph.inputs(base);
+            let all_const = inputs
+                .iter()
+                .all(|&operand| graph.op(graph.resolve(operand)) == Opcode::Const);
+            for &operand in inputs {
+                let resolved = graph.resolve(operand);
+                if (all_const || graph.op(resolved) != Opcode::Const)
+                    && let Some(related) = comparisons.get(&resolved)
+                {
+                    candidates.extend_from_slice(related);
+                }
             }
         }
-        let mut tried = HashSet::default();
-        for proof in candidates {
-            if !tried.insert(proof) {
+        if candidates.is_empty() {
+            continue;
+        }
+        let branch_control = graph.control(branch);
+        tried.clear();
+        for &proof in &candidates {
+            if !dominators.dominates(&cfg, proof, branch_control) {
                 continue;
             }
+            if tried.contains(&proof) {
+                continue;
+            }
+            tried.push(proof);
             stats.fact_queries += 1;
-            if let Some(truth) = facts.condition_at(condition, proof, graph.control(branch)) {
+            if let Some(truth) = facts.condition_at(condition, proof, branch_control) {
                 receipts.push(ConditionReceipt {
                     branch,
                     condition,

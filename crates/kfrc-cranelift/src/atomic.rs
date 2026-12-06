@@ -17,18 +17,52 @@ pub enum AtomicOperation {
     Store,
     Sub,
     Add,
+    And,
+    Nand,
+    Or,
+    Xor,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
     Exchange,
     CompareExchange,
     Fence,
 }
 
 impl AtomicOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::Load,
+        Self::Store,
+        Self::Sub,
+        Self::Add,
+        Self::And,
+        Self::Nand,
+        Self::Or,
+        Self::Xor,
+        Self::Smax,
+        Self::Smin,
+        Self::Umax,
+        Self::Umin,
+        Self::Exchange,
+        Self::CompareExchange,
+        Self::Fence,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Load => "load",
             Self::Store => "store",
             Self::Sub => "sub",
             Self::Add => "add",
+            Self::And => "and",
+            Self::Nand => "nand",
+            Self::Or => "or",
+            Self::Xor => "xor",
+            Self::Smax => "smax",
+            Self::Smin => "smin",
+            Self::Umax => "umax",
+            Self::Umin => "umin",
             Self::Exchange => "exchange",
             Self::CompareExchange => "compare_exchange",
             Self::Fence => "fence",
@@ -36,13 +70,12 @@ impl AtomicOperation {
     }
 }
 
-pub fn lower_atomic_runtime(
-    symbol: &str,
+fn build_atomic_context(
     operation: AtomicOperation,
     bits: u8,
     signed: bool,
     machine: &Machine,
-) -> Result<EncodedFunction, LowerError> {
+) -> Result<Context, LowerError> {
     let ty = match bits {
         8 => types::I8,
         16 => types::I16,
@@ -108,20 +141,36 @@ pub fn lower_atomic_runtime(
                 .atomic_store(MemFlagsData::trusted(), parameters[1], parameters[0]);
             None
         }
-        AtomicOperation::Sub | AtomicOperation::Add | AtomicOperation::Exchange => {
-            Some(builder.ins().atomic_rmw(
-                ty,
-                MemFlagsData::trusted(),
-                match operation {
-                    AtomicOperation::Sub => AtomicRmwOp::Sub,
-                    AtomicOperation::Add => AtomicRmwOp::Add,
-                    AtomicOperation::Exchange => AtomicRmwOp::Xchg,
-                    _ => unreachable!(),
-                },
-                parameters[0],
-                parameters[1],
-            ))
-        }
+        AtomicOperation::Sub
+        | AtomicOperation::Add
+        | AtomicOperation::And
+        | AtomicOperation::Nand
+        | AtomicOperation::Or
+        | AtomicOperation::Xor
+        | AtomicOperation::Smax
+        | AtomicOperation::Smin
+        | AtomicOperation::Umax
+        | AtomicOperation::Umin
+        | AtomicOperation::Exchange => Some(builder.ins().atomic_rmw(
+            ty,
+            MemFlagsData::trusted(),
+            match operation {
+                AtomicOperation::Sub => AtomicRmwOp::Sub,
+                AtomicOperation::Add => AtomicRmwOp::Add,
+                AtomicOperation::And => AtomicRmwOp::And,
+                AtomicOperation::Nand => AtomicRmwOp::Nand,
+                AtomicOperation::Or => AtomicRmwOp::Or,
+                AtomicOperation::Xor => AtomicRmwOp::Xor,
+                AtomicOperation::Smax => AtomicRmwOp::Smax,
+                AtomicOperation::Smin => AtomicRmwOp::Smin,
+                AtomicOperation::Umax => AtomicRmwOp::Umax,
+                AtomicOperation::Umin => AtomicRmwOp::Umin,
+                AtomicOperation::Exchange => AtomicRmwOp::Xchg,
+                _ => unreachable!(),
+            },
+            parameters[0],
+            parameters[1],
+        )),
         AtomicOperation::CompareExchange => {
             let old = builder.ins().atomic_cas(
                 MemFlagsData::trusted(),
@@ -148,5 +197,68 @@ pub fn lower_atomic_runtime(
     builder.finalize(machine.isa.frontend_config());
     cranelift_codegen::verify_function(&context.func, &*machine.isa)
         .map_err(|errors| LowerError::Malformed(format!("atomic runtime: {errors}")))?;
+    Ok(context)
+}
+
+pub fn lower_atomic_runtime(
+    symbol: &str,
+    operation: AtomicOperation,
+    bits: u8,
+    signed: bool,
+    machine: &Machine,
+) -> Result<EncodedFunction, LowerError> {
+    let mut context = build_atomic_context(operation, bits, signed, machine)?;
     crate::emit::encode(symbol, &mut context, &[], machine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MachineOptions, Optimization};
+    use cranelift_codegen::control::ControlPlane;
+
+    fn compile_vcode(op: AtomicOperation, bits: u8, signed: bool) -> (String, String) {
+        let machine = Machine::new(MachineOptions {
+            optimization: Optimization::Speed,
+            verify: true,
+            ..MachineOptions::default()
+        })
+        .unwrap();
+        let mut context = build_atomic_context(op, bits, signed, &machine).unwrap();
+        let clif = context.func.display().to_string();
+        context.set_disasm(true);
+        context
+            .compile(&*machine.isa, &mut ControlPlane::default())
+            .unwrap();
+        let vcode = context.compiled_code().unwrap().vcode.clone().unwrap();
+        (clif, vcode)
+    }
+
+    #[test]
+    fn bitwise_and_minmax_atomics_emit_real_rmw_instructions_and_fence_emits_mfence() {
+        for (op, clif_op) in [
+            (AtomicOperation::And, "atomic_rmw.i32 and"),
+            (AtomicOperation::Nand, "atomic_rmw.i32 nand"),
+            (AtomicOperation::Or, "atomic_rmw.i32 or"),
+            (AtomicOperation::Xor, "atomic_rmw.i32 xor"),
+            (AtomicOperation::Smax, "atomic_rmw.i32 smax"),
+            (AtomicOperation::Smin, "atomic_rmw.i32 smin"),
+            (AtomicOperation::Umax, "atomic_rmw.i32 umax"),
+            (AtomicOperation::Umin, "atomic_rmw.i32 umin"),
+        ] {
+            let (clif, vcode) = compile_vcode(
+                op,
+                32,
+                matches!(op, AtomicOperation::Smax | AtomicOperation::Smin),
+            );
+            assert!(clif.contains(clif_op), "expected `{clif_op}` in:\n{clif}");
+            assert!(
+                vcode.contains("atomically { 32_bits_at_"),
+                "expected x64 atomic RMW sequence in:\n{vcode}"
+            );
+        }
+        let (clif, vcode) = compile_vcode(AtomicOperation::Fence, 64, false);
+        assert!(clif.contains("fence"), "{clif}");
+        assert!(vcode.contains("mfence"), "{vcode}");
+    }
 }

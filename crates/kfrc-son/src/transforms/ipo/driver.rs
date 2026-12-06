@@ -136,7 +136,7 @@ pub(super) fn run(
         }
         let policy = pricing.policy(costs.policy, call);
         let temperature = pricing.temperature(call);
-        let target = caller.callees[caller.payload(call) as usize].clone();
+        let target = &caller.callees[caller.payload(call) as usize];
         let always = provider.always_inline(&target.symbol);
         let original_size = provider
             .preparation_graph(&target.symbol)
@@ -146,7 +146,9 @@ pub(super) fn run(
         let call_units = costs.call_units(caller, call);
         let sole = depth == 0 && provider.sole_call_site(&target.symbol);
         let mut free = frame.free(budget, size, estimate, call_units, policy);
-        let decision = (policy != InlineCostPolicy::Legacy || frame.is_preparation()).then(|| {
+        let decision = (budget.record_decisions
+            && (policy != InlineCostPolicy::Legacy || frame.is_preparation()))
+        .then(|| {
             let index = stats.decisions.len();
             stats.decisions.push(InlineDecision {
                 call,
@@ -171,28 +173,71 @@ pub(super) fn run(
             index
         });
         if depth >= frame.limit(budget) && !matches!(policy, InlineCostPolicy::Residual { .. }) {
-            stats.reject(target.symbol, InlineSkip::Budget, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::Budget, decision);
             continue;
         }
         let Some(source) = provider.preparation_graph(&target.symbol) else {
-            stats.reject(target.symbol, InlineSkip::Missing, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::Missing, decision);
             continue;
         };
-        let could_prepare = Arguments::supports_source(source)
+        let has_local_data = source
+            .data_objects
+            .iter()
+            .any(|data| data.binding == kfrc_body::DataBinding::Local);
+        let unspecialized_maximum = match policy {
+            InlineCostPolicy::CodeSize { max_units, .. } => Some(Some(max_units)),
+            InlineCostPolicy::Residual { max_growth } => {
+                Some(call_units.and_then(|call| call.checked_add(max_growth)))
+            }
+            _ => None,
+        };
+        let unspecialized_passes_cost = if let Some(maximum) = unspecialized_maximum {
+            always
+                || sole
+                || matches!(
+                    (estimate.and_then(|cost| cost.code_size.total()), maximum),
+                    (Some(units), Some(max)) if units <= max
+                )
+        } else {
+            always || sole || original_size <= budget.max_callee_nodes
+        };
+        let unspecialized_passes_limits = (depth < frame.limit(budget) || free)
+            && (free || costed_calls < budget.max_calls)
+            && original_size <= budget.max_nodes.saturating_sub(stats.nodes_added);
+        // Speculative call-site preparation exists to rescue callees that would
+        // otherwise be rejected by size, cost, call/node budgets, or local data
+        // conflicts (or to shrink hot splices before charging hot growth). If
+        // the unspecialized body is already unconditionally accepted without
+        // charging hot growth, splice it directly and let the caller's seam
+        // cleanup simplify the constant arguments once.
+        let already_unconditionally_accepted = !frame.is_preparation()
+            && provider.graph(&target.symbol).is_some()
+            && !has_local_data
+            && unspecialized_passes_limits
+            && (always
+                || sole
+                || (temperature != super::InlineTemperature::Hot && unspecialized_passes_cost));
+        // At or beyond `max_depth`, Residual only accepts callees that collapse
+        // to `free` (`size_units <= call_units`). Large bodies will never shrink
+        // to a few units; skip expensive speculative specialization for them.
+        let past_depth_and_large = !frame.is_preparation()
+            && depth >= frame.limit(budget)
+            && !free
+            && original_size > budget.max_callee_nodes.max(256);
+        let could_prepare = !already_unconditionally_accepted
+            && !past_depth_and_large
+            && Arguments::supports_source(source)
             && (frame.is_preparation()
                 || (original_size > budget.max_callee_nodes && !sole)
                 || matches!(policy, InlineCostPolicy::Residual { .. })
                 || provider.graph(&target.symbol).is_none()
-                || source
-                    .data_objects
-                    .iter()
-                    .any(|data| data.binding == kfrc_body::DataBinding::Local));
+                || has_local_data);
         if !could_prepare {
             // Preserve cheap rejection for sources that cannot be refined.
             // When preparation is possible, a cached/smaller candidate can
             // still become free or fit the remaining emitted-growth budget.
             if !free && costed_calls >= budget.max_calls {
-                stats.reject(target.symbol, InlineSkip::Budget, decision);
+                stats.reject(target.symbol.clone(), InlineSkip::Budget, decision);
                 continue;
             }
             if (!policy.uses_size()
@@ -201,11 +246,11 @@ pub(super) fn run(
                 && !sole
                 && !always
             {
-                stats.reject(target.symbol, InlineSkip::Size, decision);
+                stats.reject(target.symbol.clone(), InlineSkip::Size, decision);
                 continue;
             }
             if source.live_count() > budget.max_nodes.saturating_sub(stats.nodes_added) {
-                stats.reject(target.symbol, InlineSkip::Budget, decision);
+                stats.reject(target.symbol.clone(), InlineSkip::Budget, decision);
                 continue;
             }
         }
@@ -221,11 +266,11 @@ pub(super) fn run(
             eligible
         };
         if !source_eligible {
-            stats.reject(target.symbol, InlineSkip::Unsupported, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::Unsupported, decision);
             continue;
         }
         if source.abi != target.abi {
-            stats.reject(target.symbol, InlineSkip::AbiMismatch, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::AbiMismatch, decision);
             continue;
         }
         // A large body can become an ordinary small inline after literal
@@ -262,11 +307,11 @@ pub(super) fn run(
             && depth >= frame.limit(budget)
             && (frame.is_preparation() || !free)
         {
-            stats.reject(target.symbol, InlineSkip::Budget, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::Budget, decision);
             continue;
         }
         if !free && costed_calls >= budget.max_calls {
-            stats.reject(target.symbol, InlineSkip::Budget, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::Budget, decision);
             continue;
         }
         // Observe follows Legacy, including call-site preparation.
@@ -276,23 +321,28 @@ pub(super) fn run(
             && !sole
             && !always
         {
-            stats.reject(target.symbol, InlineSkip::Size, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::Size, decision);
             continue;
         }
         if source.live_count() > budget.max_nodes.saturating_sub(stats.nodes_added) {
-            stats.reject(target.symbol, InlineSkip::Budget, decision);
+            stats.reject(target.symbol.clone(), InlineSkip::Budget, decision);
             continue;
         }
-        if *recursion.entry(target.symbol.clone()).or_insert_with(|| {
-            recursive(
+        let is_recursive = if let Some(&is_recursive) = recursion.get(target.symbol.as_str()) {
+            is_recursive
+        } else {
+            let is_recursive = recursive(
                 provider,
                 &target.symbol,
                 &caller.symbol,
                 &mut callees,
                 &mut stats.nodes_visited,
-            )
-        }) {
-            stats.reject(target.symbol, InlineSkip::Recursive, decision);
+            );
+            recursion.insert(target.symbol.clone(), is_recursive);
+            is_recursive
+        };
+        if is_recursive {
+            stats.reject(target.symbol.clone(), InlineSkip::Recursive, decision);
             continue;
         }
         let maximum = match policy {
@@ -307,12 +357,12 @@ pub(super) fn run(
         {
             match (estimate.and_then(|cost| cost.code_size.total()), maximum) {
                 (Some(units), Some(maximum)) if units > maximum && !sole => {
-                    stats.reject(target.symbol, InlineSkip::Cost, decision);
+                    stats.reject(target.symbol.clone(), InlineSkip::Cost, decision);
                     continue;
                 }
                 (Some(_), Some(_)) => {}
                 _ => {
-                    stats.reject(target.symbol, InlineSkip::UnknownCost, decision);
+                    stats.reject(target.symbol.clone(), InlineSkip::UnknownCost, decision);
                     continue;
                 }
             }
@@ -326,7 +376,7 @@ pub(super) fn run(
         let mut remaining = budget.max_nodes.saturating_sub(stats.nodes_added);
         if frame.is_preparation() {
             if !arguments.helpers_available(free) || transaction > arguments.remaining() {
-                stats.reject(target.symbol, InlineSkip::Budget, decision);
+                stats.reject(target.symbol.clone(), InlineSkip::Budget, decision);
                 continue;
             }
             remaining = remaining.min(arguments.remaining() - transaction);
@@ -361,7 +411,7 @@ pub(super) fn run(
         let plan = match planned {
             Ok(plan) => plan,
             Err(reason) => {
-                stats.reject(target.symbol, reason, decision);
+                stats.reject(import_key.0, reason, decision);
                 continue;
             }
         };

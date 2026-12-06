@@ -3,6 +3,7 @@
 use super::*;
 
 mod compare;
+mod constants;
 mod maybe_uninit;
 mod places;
 mod values;
@@ -174,23 +175,7 @@ impl Builder<'_> {
                 self.semantic_write_place(*place, uninitialized, block, control)?;
                 Ok(value)
             }
-            Operand::Constant(id) => {
-                let constant = self.body.constant(*id).clone();
-                match constant.kind {
-                    ConstantKind::ZeroSized | ConstantKind::Function(_) => self.semantic_empty_value(constant.ty),
-                    ConstantKind::Scalar(bits) if self.semantic_scalar(constant.ty) => Ok(self.graph.add_constant(bits, constant.ty)),
-                    ConstantKind::Scalar(bits) => Ok(self.graph.add_repr_constant(bits, constant.ty)),
-                    ConstantKind::Address { symbol, addend } if matches!(self.graph.oracle.shape(constant.ty), TypeShape::Reference { .. } | TypeShape::RawPointer { .. }) && self.semantic_scalar(constant.ty) => {
-                        let key = (symbol, addend);
-                        let index = self.graph.symbols.iter().position(|existing| *existing == key).unwrap_or_else(|| {
-                            self.graph.symbols.push(key);
-                            self.graph.symbols.len() - 1
-                        });
-                        Ok(self.graph.add_node(Opcode::SymbolAddress, NodeId::NONE, &[], index as u32, ValueType::Rust(constant.ty)))
-                    }
-                    _ => self.unsupported("representation-encoded aggregate constant requires semantic constant decoding"),
-                }
-            }
+            Operand::Constant(id) => self.semantic_constant(*id, block, control),
         }
     }
 }

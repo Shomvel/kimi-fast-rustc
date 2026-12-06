@@ -200,20 +200,35 @@ fn same_named_untrusted_equality_remains_a_call_without_memory_reads() {
 
 #[test]
 fn edited_runtime_comparison_target_loses_expansion_authority() {
-    for change_abi in [false, true] {
+    for mode in ["symbol", "ret_abi", "variadic"] {
         let mut graph = equality_graph(7, true);
         let call = graph
             .ids()
             .find(|&node| graph.op(node) == Opcode::Call)
             .unwrap();
         let target = graph.payload(call) as usize;
-        if change_abi {
-            graph.callees[target].abi.c_variadic = true;
-        } else {
-            graph.callees[target].symbol = "user_byte_comparison".into();
+        match mode {
+            "symbol" => graph.callees[target].symbol = "user_byte_comparison".into(),
+            "ret_abi" => {
+                graph.callees[target].abi.ret = kfrc_body::PassMode::DirectScalar(
+                    kfrc_body::ScalarAbi {
+                        bits: 32,
+                        extension: kfrc_body::CastExtension::Sign,
+                    },
+                );
+            }
+            "variadic" => graph.callees[target].abi.c_variadic = true,
+            _ => unreachable!(),
         }
         assert_eq!(graph.runtime_comparison(target as u32), None);
         verify_graph(&mut graph).unwrap();
+        if mode == "variadic" {
+            assert!(matches!(
+                lower_function(&graph),
+                Err(kfrc_x86::LowerError::Unsupported(_))
+            ));
+            continue;
+        }
         let machine = lower_function(&graph).unwrap();
         assert!(machine.symbols.contains(&graph.callees[target].symbol));
         assert!(machine

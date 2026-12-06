@@ -1636,6 +1636,9 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// so a branch accepted in one round stays in range in every later round.
     /// The removed bytes shift every recorded code offset; labels still unbound
     /// (constants, traps) are placed after the code later and keep long forms.
+    /// Note: this pass assumes no internal `align_to` directives were emitted
+    /// inside the function body, because shifting bytes would invalidate internal
+    /// alignment padding.
     fn kfrc_relax_branches(&mut self) {
         if self.kfrc_island_emitted
             || self.open_patchable

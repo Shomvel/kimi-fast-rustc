@@ -28,16 +28,23 @@ impl<'tcx> Converter<'tcx> {
             InstanceKind::Virtual(..) => Err(format!(
                 "virtual call `{instance}` (dyn arrives as an extension goal)"
             )),
-            _ => self.function_callee(instance),
+            _ => self.function_callee(instance, None),
         }
     }
 
-    fn function_callee(&self, instance: Instance<'tcx>) -> Result<Callee, String> {
+    fn function_callee(
+        &self,
+        instance: Instance<'tcx>,
+        extra_args: Option<&'tcx ty::List<ty::Ty<'tcx>>>,
+    ) -> Result<Callee, String> {
         let symbol = self.tcx.symbol_name(instance).name.to_string();
         if symbol.starts_with("llvm.") {
             return Err(format!("LLVM intrinsic `{symbol}`"));
         }
-        let abi = crate::abi::instance_abi(self.tcx, instance)?;
+        let abi = match extra_args {
+            Some(extra_args) => crate::abi::call_instance_abi(self.tcx, instance, extra_args)?,
+            None => crate::abi::instance_abi(self.tcx, instance)?,
+        };
         Ok(Callee::Function { symbol, abi })
     }
 
@@ -60,6 +67,23 @@ impl<'tcx> Converter<'tcx> {
         let mir = self.tcx.instance_mir(self.instance.def);
         let function_ty = self.monomorphize(func.ty(&mir.local_decls, self.tcx));
         let tuple_fields = crate::abi::call_tuple_fields(self.tcx, function_ty)?;
+        let fn_sig = function_ty.fn_sig(self.tcx).skip_binder();
+        let extra_args = if fn_sig.c_variadic {
+            let fixed = fn_sig.inputs().len();
+            if args.len() < fixed {
+                return Err(format!(
+                    "C-variadic call passes {} arguments, fewer than the {fixed} fixed parameters",
+                    args.len()
+                ));
+            }
+            self.tcx.mk_type_list_from_iter(
+                args[fixed..]
+                    .iter()
+                    .map(|arg| self.monomorphize(arg.node.ty(&mir.local_decls, self.tcx))),
+            )
+        } else {
+            ty::List::empty()
+        };
         let mut converted = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
             let operand = self.operand(&arg.node)?;
@@ -160,7 +184,7 @@ impl<'tcx> Converter<'tcx> {
                     .map(|target| Terminator::Goto(block(target)))
                     .ok_or_else(|| "spin-loop hint has no successor".to_owned());
             }
-            let callee = self.function_callee(instance)?;
+            let callee = self.function_callee(instance, Some(extra_args))?;
             let Callee::Function { abi, symbol } = &callee else {
                 unreachable!()
             };
@@ -191,9 +215,21 @@ impl<'tcx> Converter<'tcx> {
         // function pointer carries its dynamic address and a pointer ABI;
         // track-caller adapters are supplied when the pointer is reified.
         let function = self.operand(func)?;
+        let abi = crate::abi::call_fn_pointer_abi(
+            self.tcx,
+            function_ty.fn_sig(self.tcx),
+            extra_args,
+        )?;
+        if abi.args.len() != converted.len() {
+            return Err(format!(
+                "indirect call passes {} arguments but its ABI has {}",
+                converted.len(),
+                abi.args.len()
+            ));
+        }
         Ok(Terminator::CallIndirect {
             function,
-            abi: crate::abi::fn_pointer_abi(self.tcx, function_ty.fn_sig(self.tcx))?,
+            abi,
             args: converted,
             destination: self.place(*destination)?,
             target: target.as_ref().map(block),

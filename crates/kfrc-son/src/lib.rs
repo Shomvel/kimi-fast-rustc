@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! The Rust-semantic sea-of-nodes IR (`docs/design/ir/`).
 //!
 //! `build_graph` retains Rust values until the explicit `lower_layout` stage.

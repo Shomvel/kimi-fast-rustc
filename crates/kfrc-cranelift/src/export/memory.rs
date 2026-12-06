@@ -414,22 +414,17 @@ impl Exporter<'_, '_> {
     /// `memmove` exact.
     pub(super) fn emit_small_copy(&mut self, node: NodeId) -> Result<bool, LowerError> {
         const MAX_BYTES: u64 = 64;
-        let graph = self.graph;
-        if graph.op(node) != Opcode::Call || graph.inputs(node).len() != 4 {
+        let Some((destination_node, source_node, size)) =
+            super::promote::constant_copy(self.graph, node)
+        else {
+            return Ok(false);
+        };
+        if size > MAX_BYTES {
             return Ok(false);
         }
-        let symbol = &graph.callees[graph.payload(node) as usize].symbol;
-        let count = graph.resolve(graph.input(node, 3));
-        if !matches!(symbol.as_str(), "memmove" | "memcpy") || graph.op(count) != Opcode::Const {
-            return Ok(false);
-        }
-        let size = graph.constant_value(count);
-        if size > u128::from(MAX_BYTES) {
-            return Ok(false);
-        }
-        let destination = self.address(graph.input(node, 1))?;
-        let source = self.address(graph.input(node, 2))?;
-        let chunks = chunk_plan(size as u64, WIDEST_COPY_CHUNK);
+        let destination = self.address(destination_node)?;
+        let source = self.address(source_node)?;
+        let chunks = chunk_plan(size, WIDEST_COPY_CHUNK);
         let values: Vec<Value> = chunks
             .iter()
             .map(|&(offset, width)| self.load_at(chunk_type(width), source, offset))

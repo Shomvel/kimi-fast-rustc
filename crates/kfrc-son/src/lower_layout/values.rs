@@ -227,6 +227,9 @@ impl LayoutLowering<'_> {
             )));
         }
         let value = Value { ty, parts };
+        if let Some(existing) = self.values.get(&node) {
+            return Ok(existing.clone());
+        }
         if let Parts::Scalar(scalar) = value.parts {
             if op.is_semantic_value() {
                 self.graph.replace(node, scalar);

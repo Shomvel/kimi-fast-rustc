@@ -95,18 +95,15 @@ impl CrateGraphs {
     /// Rebuild all proofs after crate-level signature transforms. Callers keep
     /// only the attributes of their current direct targets, guarded by ABI.
     pub(crate) fn infer_function_attrs(&mut self) {
+        let cfg = crate::config::get();
         for graph in self.bodies.values_mut() {
             graph.callee_attrs.clear();
         }
-        if std::env::var("KFRC_OPTIMIZE").as_deref() == Ok("0")
-            || std::env::var("KFRC_FUNCTION_ATTRS").as_deref() == Ok("0")
-        {
+        if !cfg.optimize || !cfg.function_attrs {
             return;
         }
         let attrs = kfrc_son::analysis::function_attrs::infer_exact(&self.bodies, &self.internal);
-        if std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-            || std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-        {
+        if cfg.verbose_stats() {
             use kfrc_son::analysis::function_attrs::MemoryEffects;
             let exact: Vec<_> = attrs
                 .iter()
@@ -146,30 +143,53 @@ impl CrateGraphs {
         }
     }
 
-    pub(crate) fn apply_function_attrs(&mut self) -> Result<(), CompileError> {
-        let mut loads = 0;
-        let mut calls = 0;
-        let mut noreturn = 0;
-        for (symbol, graph) in self.bodies.iter_mut() {
-            if !graph.ids().any(|node| {
-                graph.op(node) == kfrc_son::Opcode::Call
-                    && graph
-                        .callee_attrs(graph.payload(node))
-                        .is_some_and(|attrs| attrs.memory.cannot_write() || attrs.noreturn)
-            }) {
-                continue;
-            }
-            let stats = kfrc_son::optimize_call_effects(graph).map_err(|error| CompileError {
+    pub(crate) fn apply_function_attrs(
+        &mut self,
+        pool: &crate::parallel::WorkPool,
+    ) -> Result<(), CompileError> {
+        let candidates: Vec<String> = self
+            .bodies
+            .iter()
+            .filter_map(|(symbol, graph)| {
+                graph
+                    .ids()
+                    .any(|node| {
+                        graph.op(node) == kfrc_son::Opcode::Call
+                            && graph
+                                .callee_attrs(graph.payload(node))
+                                .is_some_and(|attrs| attrs.memory.cannot_write() || attrs.noreturn)
+                    })
+                    .then(|| symbol.clone())
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let work: Vec<_> = candidates
+            .into_iter()
+            .map(|symbol| {
+                let graph = self.bodies.remove(&symbol).expect("candidate exists");
+                (symbol, graph)
+            })
+            .collect();
+        let results = pool.map(work, |(symbol, mut graph)| {
+            let stats = kfrc_son::optimize_call_effects(&mut graph).map_err(|error| CompileError {
                 symbol: symbol.clone(),
                 message: format!("call effects: {error}"),
             })?;
+            Ok::<_, CompileError>((symbol, graph, stats))
+        });
+        let mut loads = 0;
+        let mut calls = 0;
+        let mut noreturn = 0;
+        for result in results {
+            let (symbol, graph, stats) = result?;
             loads += stats.loads_forwarded;
             calls += stats.calls_crossed;
             noreturn += stats.noreturn_calls;
+            self.bodies.insert(symbol, graph);
         }
-        if std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-            || std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-        {
+        if crate::config::get().verbose_stats() {
             eprintln!(
                 "kfrc call effects: loads_forwarded={loads} calls_crossed={calls} noreturn={noreturn}"
             );
@@ -212,13 +232,29 @@ impl CrateGraphs {
                     self.address_taken.insert(relocation.target.clone());
                 }
             }
-            self.data.expand_references(&mut references);
-            // Data relocations can take addresses of internal functions too.
-            for reference in &references {
-                if self.data.objects.contains_key(reference) {
-                    let mut indirect = BTreeSet::from([reference.clone()]);
-                    self.data.expand_references(&mut indirect);
-                    self.address_taken.extend(indirect);
+            // Expand data relocations once and mark all reached targets as
+            // address-taken (data relocations can reference internal functions).
+            let mut data_queue: Vec<String> = references
+                .iter()
+                .filter(|name| self.data.objects.contains_key(*name))
+                .cloned()
+                .collect();
+            let mut visited_data = kfrc_body::fx_hash::HashSet::default();
+            while let Some(data_sym) = data_queue.pop() {
+                if !visited_data.insert(data_sym.clone()) {
+                    continue;
+                }
+                self.address_taken.insert(data_sym.clone());
+                if let Some(object) = self.data.objects.get(&data_sym) {
+                    for relocation in &object.relocations {
+                        references.insert(relocation.target.clone());
+                        self.address_taken.insert(relocation.target.clone());
+                        if self.data.objects.contains_key(&relocation.target)
+                            && !visited_data.contains(&relocation.target)
+                        {
+                            data_queue.push(relocation.target.clone());
+                        }
+                    }
                 }
             }
             for (callee, count) in calls {
@@ -291,7 +327,8 @@ pub(crate) fn compile_function(
         symbol: symbol.clone(),
         message: format!("{stage}: {error}"),
     };
-    if std::env::var("KFRC_OPTIMIZE").as_deref() != Ok("0") {
+    let cfg = crate::config::get();
+    if cfg.optimize {
         if !inlining_complete {
             let identities = profile::measure("identity_s", &symbol, || {
                 kfrc_son::fold_identity_calls(&mut graph, provider, None)
@@ -300,10 +337,10 @@ pub(crate) fn compile_function(
             let mut changed = identities.calls_folded > 0;
             let mut dirty_nodes = identities.dirty_nodes.clone();
             let mut argument_slots = identities.argument_slots.clone();
-            if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+            if cfg.dump_graph {
                 eprintln!("kfrc identity simplification {symbol}: {identities:?}");
             }
-            if std::env::var("KFRC_INLINE").as_deref() != Ok("0") {
+            if cfg.inline {
                 // Inlining retains node identities. Only its new call sites need
                 // another identity-summary query; pre-existing calls were checked.
                 let before_inline = graph.len();
@@ -317,6 +354,7 @@ pub(crate) fn compile_function(
                         provider,
                         kfrc_son::InlineBudget {
                             max_nodes: limits.invocation_nodes,
+                            record_decisions: inline_cost::should_record_decisions(cost_policy),
                             ..limits.budget
                         },
                         cost_policy,
@@ -344,12 +382,12 @@ pub(crate) fn compile_function(
                         })?;
                         dirty_nodes.extend_from_slice(&nested.dirty_nodes);
                         argument_slots.extend_from_slice(&nested.argument_slots);
-                        if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+                        if cfg.dump_graph {
                             eprintln!("kfrc nested identity simplification {symbol}: {nested:?}");
                         }
                     }
                 }
-                if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+                if cfg.dump_graph {
                     eprintln!("kfrc inlining {symbol}: {inlined:?}");
                 }
             }
@@ -358,7 +396,7 @@ pub(crate) fn compile_function(
                     kfrc_son::optimize_specialized_seams(&mut graph, &dirty_nodes, &argument_slots)
                 })
                 .map_err(|error| fail("call seam optimization", error.to_string()))?;
-                if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+                if cfg.dump_graph {
                     eprintln!("kfrc seam optimization {symbol}: {seams:?}");
                 }
             }
@@ -366,14 +404,12 @@ pub(crate) fn compile_function(
         profile::measure("conditional_returns_s", &symbol, || {
             provider.all.simplify_conditional_returns(&mut graph)
         })?;
-        if std::env::var("KFRC_TAIL_RECURSION").as_deref() != Ok("0") {
+        if cfg.tail_recursion {
             let tails = profile::measure("tail_recursion_s", &symbol, || {
                 kfrc_son::eliminate_tail_recursion(&mut graph)
             })
             .map_err(|error| fail("tail recursion elimination", error.to_string()))?;
-            if std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-                || std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-            {
+            if cfg.verbose_stats() {
                 eprintln!("kfrc tail recursion {symbol}: {tails:?}");
             }
         }
@@ -382,27 +418,17 @@ pub(crate) fn compile_function(
         kfrc_son::verify::prepare_pipeline_output(&mut graph)
     })
     .map_err(|error| fail("verification", format!("{error}\n{}", graph.dump())))?;
-    if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+    if cfg.dump_graph {
         eprintln!("{}", graph.dump());
     }
     // `KFRC_INTERPRET=<symbol substring>=<arg>,<arg>`: run the reference
     // interpreter on the verified graph to separate graph bugs from
     // lowering bugs.
-    if let Ok(request) = std::env::var("KFRC_INTERPRET")
-        && let Some((pattern, arguments)) = request.split_once('=')
-        && symbol.contains(pattern)
+    if let Some(request) = &cfg.interpret
+        && symbol.contains(request.pattern.as_str())
     {
-        let arguments: Vec<u64> = arguments
-            .split(',')
-            .filter(|text| !text.is_empty())
-            .map(|text| {
-                text.trim()
-                    .parse::<i128>()
-                    .map(|value| value as u64)
-                    .unwrap_or(0)
-            })
-            .collect();
-        let values: Vec<_> = arguments
+        let values: Vec<_> = request
+            .arguments
             .iter()
             .copied()
             .map(kfrc_son::Value::Scalar)
@@ -411,11 +437,13 @@ pub(crate) fn compile_function(
             Err(kfrc_son::InterpretError::UnknownCallee(callee.to_owned()))
         };
         let outcome = kfrc_son::Interpreter::new(&graph).run_values(&values, &mut no_calls);
-        eprintln!("kfrc semantic interpret {symbol}{arguments:?} = {outcome:?}");
+        eprintln!(
+            "kfrc semantic interpret {symbol}{:?} = {outcome:?}",
+            request.arguments
+        );
     }
     let (lowered, layout_stats) = profile::measure("layout", &symbol, || {
-        static CLONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CLONE.get_or_init(|| std::env::var("KFRC_LAYOUT_CLONE").as_deref() == Ok("1")) {
+        if cfg.layout_clone {
             let stats = kfrc_son::lower_layout(&mut graph)?;
             Ok((graph, stats))
         } else {
@@ -425,17 +453,14 @@ pub(crate) fn compile_function(
     })
     .map_err(|error: kfrc_son::LayoutError| fail("layout lowering", error.to_string()))?;
     graph = lowered;
-    if std::env::var_os("KFRC_DUMP_GRAPH").is_some()
-        || std::env::var_os("KFRC_SPECIALIZATION_STATS").is_some()
-        || std::env::var_os("KFRC_LAYOUT_BYTE_LADDERS_STATS").is_some()
-    {
+    if cfg.verbose_stats() || cfg.byte_ladders_stats {
         eprintln!("kfrc layout statistics {symbol}: {layout_stats:?}");
     }
     profile::measure("verify_l", &symbol, || {
         kfrc_son::verify::prepare_pipeline_output(&mut graph)
     })
     .map_err(|error| fail("layout verification", format!("{error}\n{}", graph.dump())))?;
-    if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+    if cfg.dump_graph {
         eprintln!("kfrc layout output {symbol}:\n{}", graph.dump());
     }
     let function =
@@ -503,14 +528,15 @@ pub(crate) fn prepare_graph(job: GraphJob) -> Result<kfrc_son::FunctionGraph, Co
             format!("{error}\n{}", graph.dump()),
         )
     })?;
-    if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+    let cfg = crate::config::get();
+    if cfg.dump_graph {
         eprintln!("kfrc semantic input {symbol}:\n{}", graph.dump());
     }
     // R has already optimized the unchanged definition. Only substitutions,
     // pruned control and type-dependent users seed its instance's scalar work.
     // Concrete Body input has no prepared R and needs the full S pipeline.
     // Both paths cache their simplified source once for all inline consumers.
-    if std::env::var("KFRC_OPTIMIZE").as_deref() != Ok("0") {
+    if cfg.optimize {
         let stats = profile::measure("optimize_s", &symbol, || match specialization_seeds {
             Some((dirty_nodes, local_slots)) => {
                 kfrc_son::optimize_specialized_seams(&mut graph, &dirty_nodes, &local_slots)
@@ -518,7 +544,7 @@ pub(crate) fn prepare_graph(job: GraphJob) -> Result<kfrc_son::FunctionGraph, Co
             None => kfrc_son::optimize_specialized_graph(&mut graph),
         })
         .map_err(|error| fail("semantic optimization", error.to_string()))?;
-        if std::env::var_os("KFRC_DUMP_GRAPH").is_some() {
+        if cfg.dump_graph {
             eprintln!("kfrc optimization {symbol}: {stats:?}");
         }
     }

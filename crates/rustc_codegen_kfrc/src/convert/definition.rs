@@ -1,6 +1,7 @@
 //! Definition MIR → polymorphic R. No Instance normalization, layout query or
 //! trait resolution is permitted in this producer. Unsupported input is an
 //! explicit eligibility result; a bug in a built R graph is a hard error.
+mod constants;
 mod emit;
 mod oracle;
 mod types;
@@ -81,7 +82,7 @@ pub fn convert_definition<'tcx>(
     if let Err(reason) = cx.emit() {
         return Ok(Eligibility::NotEligible(reason));
     }
-    let optimize = std::env::var("KFRC_OPTIMIZE").ok().as_deref() != Some("0");
+    let optimize = crate::config::get().optimize;
     let prepared = RustDefinition::prepare_with_optimization(cx.graph, optimize)?;
     Ok(Eligibility::Eligible(Definition {
         prepared,

@@ -15,8 +15,8 @@ mod helpers;
 mod integer;
 mod saturating;
 mod select;
-mod simd;
 mod swap;
+mod volatile;
 
 /// Shared by monomorphic Body and definition R producers after rustc has
 /// authenticated the callee as a compiler intrinsic (not a user-named call).
@@ -57,7 +57,7 @@ impl<'tcx> Converter<'tcx> {
         &mut self,
         instance: Instance<'tcx>,
         args: Vec<Operand>,
-        mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
+        _mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
         destination: Place,
         target: Option<BlockId>,
         unwind: UnwindAction,
@@ -65,25 +65,14 @@ impl<'tcx> Converter<'tcx> {
     ) -> Result<Terminator, String> {
         let name = self.tcx.item_name(instance.def_id());
         let name = name.as_str();
-        if matches!(
-            name,
-            "atomic_load"
-                | "atomic_store"
-                | "atomic_xsub"
-                | "atomic_xadd"
-                | "atomic_xchg"
-                | "atomic_cxchg"
-                | "atomic_cxchgweak"
-                | "atomic_fence"
-                | "atomic_singlethreadfence"
-        ) {
+        if atomic::atomic_operation_of_name(name).is_some() {
             return self.intrinsic_atomic(instance, name, args, destination, target, unwind);
         }
+        if volatile::volatile_operation_of_name(name).is_some() {
+            return self.intrinsic_volatile(instance, name, args, destination, target, unwind);
+        }
         if name.starts_with("simd_") {
-            self.intrinsic_simd(instance, name, &args, mir_args, destination)?;
-            return target
-                .map(Terminator::Goto)
-                .ok_or_else(|| format!("returning intrinsic `{name}` has no successor"));
+            return Err(format!("unsupported SIMD intrinsic `{name}`"));
         }
         let continuation = |target: Option<BlockId>| {
             target
@@ -344,7 +333,7 @@ impl<'tcx> Converter<'tcx> {
                 let left = self.intrinsic_deref(left, byte);
                 let right = self.intrinsic_deref(right, byte);
                 let int = self.ty(self.tcx.types.i32);
-                let mut widen = |this: &mut Self, place: Place| {
+                let widen = |this: &mut Self, place: Place| {
                     let local = this.builder.add_local(LocalDecl {
                         ty: int,
                         mutability: Mutability::Mut,

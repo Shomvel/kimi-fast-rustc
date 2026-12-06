@@ -19,13 +19,16 @@ use rustc_target::callconv::{self, ArgAttribute};
 
 /// `KFRC_ARG_PERMISSIONS=off|rustc-o` (default `rustc-o`) selects the A/B arm.
 pub fn enabled() -> Result<bool, String> {
-    match std::env::var("KFRC_ARG_PERMISSIONS").as_deref() {
-        Err(_) | Ok("rustc-o") => Ok(true),
-        Ok("off") => Ok(false),
-        Ok(other) => Err(format!(
-            "KFRC_ARG_PERMISSIONS must be `off` or `rustc-o`, not `{other}`"
-        )),
-    }
+    static ENABLED: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+    ENABLED
+        .get_or_init(|| match std::env::var("KFRC_ARG_PERMISSIONS").as_deref() {
+            Err(_) | Ok("rustc-o") => Ok(true),
+            Ok("off") => Ok(false),
+            Ok(other) => Err(format!(
+                "KFRC_ARG_PERMISSIONS must be `off` or `rustc-o`, not `{other}`"
+            )),
+        })
+        .clone()
 }
 
 #[derive(Default)]
@@ -40,7 +43,7 @@ pub struct PermissionTotals {
 
 impl PermissionTotals {
     pub fn report(&self, crate_name: &str) {
-        if std::env::var_os("KFRC_PERMISSION_STATS").is_some() {
+        if crate::config::get().permission_stats {
             eprintln!(
                 "kfrc permission totals {crate_name}: parameters={} frozen={} unique={} rustc_noalias={} guarded={}",
                 self.parameters, self.frozen, self.unique, self.rustc_noalias, self.guarded
@@ -171,6 +174,11 @@ fn reference_permission<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> ArgPermission 
     let Ok(layout) = tcx.layout_of(typing_env.as_query_input(pointee)) else {
         return ArgPermission::None;
     };
+    if layout.is_sized() && layout.size.bytes() == 0 {
+        // Zero-sized pointees carry no addressable bytes and rustc omits
+        // `NoAlias` on them, so reporting Frozen/Unique would trip `guard()`.
+        return ArgPermission::None;
+    }
     let dereferenceable = layout.is_sized().then(|| layout.size.bytes());
     match mutability {
         ty::Mutability::Not if pointee.is_freeze(tcx, typing_env) => {

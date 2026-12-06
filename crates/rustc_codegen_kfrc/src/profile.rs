@@ -5,7 +5,9 @@
 //! successes. These records do not measure LLVM or the excluded MIR converter.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::io::Read;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -16,7 +18,7 @@ static OUTPUT: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// The caller owns stage boundaries. Worker-thread work is not covered by this
 /// per-thread counter and must use its own window; summing nested windows is invalid.
 pub fn measure<T>(stage: &str, symbol: &str, work: impl FnOnce() -> T) -> T {
-    if std::env::var_os("KFRC_PROFILE_TOTAL").is_some() {
+    if crate::config::get().profile_total {
         return work();
     }
     let Some(path) = OUTPUT.get_or_init(|| std::env::var_os("KFRC_PROFILE").map(PathBuf::from))
@@ -87,6 +89,7 @@ struct Measurement {
 }
 
 struct Window {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     counter: File,
 }
 

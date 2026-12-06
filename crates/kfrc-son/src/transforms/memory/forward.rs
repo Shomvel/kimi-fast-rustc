@@ -39,6 +39,9 @@ pub struct ForwardStats {
     pub call_permissions_used: usize,
     /// Effect Phis crossed by successful forwards.
     pub effect_phis_crossed: usize,
+    /// Value Phis created across Effect Phis when all predecessors provide a
+    /// valid snapshot of the same typed place.
+    pub value_phis_created: usize,
     /// Writes/lifetime events proved to address separate storage or bytes.
     pub disjoint_writes_crossed: usize,
     pub location_node_visits: usize,
@@ -49,6 +52,15 @@ pub struct ForwardStats {
 
 /// Effect nodes visited per load query, shared by all paths of the query.
 const WALK_BUDGET: usize = 64;
+/// Maximum predecessor arity when constructing a Value Phi across an Effect Phi.
+const MAX_VALUE_PHI_PREDS: usize = 8;
+/// Maximum byte size of a typed place forwarded via a newly created Value Phi.
+const MAX_VALUE_PHI_BYTES: u64 = 16;
+
+fn value_phis_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("KFRC_FORWARD_VALUE_PHIS").as_deref() != Ok("0"))
+}
 
 pub fn run(graph: &mut FunctionGraph) -> ForwardStats {
     let mut stats = ForwardStats::default();
@@ -56,25 +68,19 @@ pub fn run(graph: &mut FunctionGraph) -> ForwardStats {
         return stats;
     }
     graph.resolve_edges();
-    let uses = Uses::new(graph);
     let loads: Vec<_> = graph
         .ids()
         .filter(|node| graph.op(*node) == Opcode::LoadValue)
         .collect();
-    // Forwarding only redirects projections; the control skeleton is unchanged.
+    if loads.is_empty() {
+        return stats;
+    }
+    let uses = Uses::new(graph);
+    // Forwarding only redirects projections and optionally adds pure Value
+    // Phis; the control skeleton is unchanged.
     let mut dominance: Option<(ControlFlow, Dominators)> = None;
     let mut locations = None;
     for load in loads {
-        let Some(available) = available_snapshot(
-            graph,
-            &uses,
-            load,
-            &mut dominance,
-            &mut locations,
-            &mut stats,
-        ) else {
-            continue;
-        };
         // A verified graph only uses a tuple result through its projections.
         // Do not partially rewrite an unexpected tuple consumer.
         let consumers = uses.of(load);
@@ -85,7 +91,38 @@ pub fn run(graph: &mut FunctionGraph) -> ForwardStats {
         }) {
             continue;
         }
-        // No node is added and each load's tuple users are left untouched until
+        let available = if let Some(available) = available_snapshot(
+            graph,
+            &uses,
+            load,
+            &mut dominance,
+            &mut locations,
+            &mut stats,
+        ) {
+            available
+        } else if graph.level == GraphLevel::Specialized
+            && value_phis_enabled()
+            && let Some(plan) = phi_snapshot(
+                graph,
+                &uses,
+                load,
+                &mut dominance,
+                &mut locations,
+                &mut stats,
+            )
+        {
+            let value = materialize_phi(graph, plan.region, &plan.inputs, plan.ty);
+            stats.value_phis_created += 1;
+            Available {
+                control: plan.control,
+                effect: plan.effect,
+                value,
+                crossed: plan.crossed,
+            }
+        } else {
+            continue;
+        };
+        // Each load's tuple users are pre-existing nodes left untouched until
         // that load is visited, so this precomputed use map remains sufficient.
         for projection in consumers.iter().map(|usage| usage.user) {
             let replacement = match graph.payload(projection) {
@@ -173,6 +210,212 @@ fn available_snapshot(
     stats.walk_steps += walk.steps;
     stats.budget_bailouts += usize::from(walk.steps > WALK_BUDGET);
     let (access, crossed) = found?;
+    let value = extract_access_value(graph, uses, access, &results[2])?;
+    Some(Available {
+        control,
+        effect,
+        value,
+        crossed,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum PhiInput {
+    Value(NodeId),
+    SelfPhi,
+}
+
+struct PhiPlan {
+    control: NodeId,
+    effect: NodeId,
+    region: NodeId,
+    inputs: Vec<PhiInput>,
+    ty: ValueType,
+    crossed: Crossed,
+}
+
+/// Construct a Value Phi at a reaching Effect Phi when every incoming edge
+/// supplies a valid previously stored or loaded snapshot of the same typed
+/// place (or returns unchanged along a loop backedge).
+fn phi_snapshot(
+    graph: &FunctionGraph,
+    uses: &Uses,
+    load: NodeId,
+    dominance: &mut Option<(ControlFlow, Dominators)>,
+    locations: &mut Option<MemoryLocations>,
+    stats: &mut ForwardStats,
+) -> Option<PhiPlan> {
+    if graph.inputs(load).len() != 2 {
+        return None;
+    }
+    let ValueType::Tuple(results) = graph.value_type(load) else {
+        return None;
+    };
+    if results.len() != 3
+        || results[0] != ValueType::Control
+        || results[1] != ValueType::Effect
+        || !matches!(results[2], ValueType::Rust(_))
+    {
+        return None;
+    }
+    let ValueType::Rust(loaded) = results[2] else {
+        unreachable!("checked above")
+    };
+    if !graph
+        .oracle
+        .size_align(loaded)
+        .is_some_and(|layout| layout.size <= MAX_VALUE_PHI_BYTES)
+    {
+        return None;
+    }
+    let effect = graph.resolve(graph.input(load, 0));
+    let control = graph.resolve(graph.control(load));
+    let address = graph.resolve(graph.input(load, 1));
+    let load_value_proj = uses
+        .of(load)
+        .iter()
+        .find(|usage| {
+            usage.kind() == UseKind::Operand(0)
+                && graph.op(usage.user) == Opcode::Projection
+                && graph.payload(usage.user) == 2
+        })
+        .map(|usage| graph.resolve(usage.user));
+
+    let mut walk = Walk {
+        graph,
+        load,
+        control,
+        address,
+        loaded,
+        frozen: is_frozen_parameter_address(graph, address),
+        dominance,
+        locations,
+        steps: 0,
+        on_stack: Vec::new(),
+    };
+    let mut crossed = Crossed::default();
+    let mut current = effect;
+    let ephi = loop {
+        if current.is_none() || !walk.spend() {
+            stats.walk_steps += walk.steps;
+            stats.budget_bailouts += usize::from(walk.steps > WALK_BUDGET);
+            return None;
+        }
+        if graph.op(current) == Opcode::Phi && graph.value_type(current) == &ValueType::Effect {
+            break current;
+        }
+        let Some(node) = projection_source(graph, current, 1) else {
+            stats.walk_steps += walk.steps;
+            return None;
+        };
+        if !walk.preserves(node, &mut crossed) {
+            stats.walk_steps += walk.steps;
+            return None;
+        }
+        let Some(&prev) = graph.inputs(node).first() else {
+            stats.walk_steps += walk.steps;
+            return None;
+        };
+        current = graph.resolve(prev);
+    };
+
+    let region = graph.resolve(graph.input(ephi, 0));
+    if graph.op(region) != Opcode::Region {
+        stats.walk_steps += walk.steps;
+        return None;
+    }
+    let preds = graph.inputs(region);
+    let pred_count = preds.len();
+    if !(2..=MAX_VALUE_PHI_PREDS).contains(&pred_count)
+        || graph.inputs(ephi).len() != pred_count + 1
+        || !walk.dominates_control(region, control)
+    {
+        stats.walk_steps += walk.steps;
+        return None;
+    }
+
+    crossed.effect_phis += 1;
+    walk.on_stack.push(ephi);
+    let mut inputs = Vec::with_capacity(pred_count);
+    let mut has_concrete = false;
+    for slot in 0..pred_count {
+        let pred_control = graph.resolve(preds[slot]);
+        let pred_effect = graph.resolve(graph.input(ephi, slot + 1));
+        if !walk.dominates_control(graph.start, pred_control)
+            || walk.dominates_control(region, pred_control)
+        {
+            walk.on_stack.pop();
+            stats.walk_steps += walk.steps;
+            return None;
+        }
+        let Some(edge) = walk.find_for_edge(pred_effect, pred_control, ephi, &mut crossed) else {
+            walk.on_stack.pop();
+            stats.walk_steps += walk.steps;
+            stats.budget_bailouts += usize::from(walk.steps > WALK_BUDGET);
+            return None;
+        };
+        match edge {
+            EdgeSnapshot::SelfPhi => inputs.push(PhiInput::SelfPhi),
+            EdgeSnapshot::Access(access) => {
+                let Some(val) = extract_access_value(graph, uses, access, &results[2]) else {
+                    walk.on_stack.pop();
+                    stats.walk_steps += walk.steps;
+                    return None;
+                };
+                if load_value_proj == Some(val) {
+                    inputs.push(PhiInput::SelfPhi);
+                } else {
+                    has_concrete = true;
+                    inputs.push(PhiInput::Value(val));
+                }
+            }
+        }
+    }
+    walk.on_stack.pop();
+    stats.walk_steps += walk.steps;
+    stats.budget_bailouts += usize::from(walk.steps > WALK_BUDGET);
+    if !has_concrete {
+        return None;
+    }
+    Some(PhiPlan {
+        control,
+        effect,
+        region,
+        inputs,
+        ty: results[2].clone(),
+        crossed,
+    })
+}
+
+fn materialize_phi(
+    graph: &mut FunctionGraph,
+    region: NodeId,
+    inputs: &[PhiInput],
+    ty: ValueType,
+) -> NodeId {
+    let mut operands = Vec::with_capacity(1 + inputs.len());
+    operands.push(region);
+    for &input in inputs {
+        operands.push(match input {
+            PhiInput::Value(value) => value,
+            PhiInput::SelfPhi => NodeId::NONE,
+        });
+    }
+    let phi = graph.add_node(Opcode::Phi, NodeId::NONE, &operands, 0, ty);
+    for (slot, &input) in inputs.iter().enumerate() {
+        if matches!(input, PhiInput::SelfPhi) {
+            graph.set_input(phi, slot + 1, phi);
+        }
+    }
+    phi
+}
+
+fn extract_access_value(
+    graph: &FunctionGraph,
+    uses: &Uses,
+    access: NodeId,
+    expected_ty: &ValueType,
+) -> Option<NodeId> {
     let value = if graph.op(access) == Opcode::StoreValue {
         if graph.inputs(access).len() != 3 {
             return None;
@@ -195,15 +438,13 @@ fn available_snapshot(
             .user;
         graph.resolve(projection)
     };
-    if graph.value_type(value) != &results[2] {
-        return None;
-    }
-    Some(Available {
-        control,
-        effect,
-        value,
-        crossed,
-    })
+    (graph.value_type(value) == expected_ty).then_some(value)
+}
+
+#[derive(Clone, Copy)]
+enum EdgeSnapshot {
+    Access(NodeId),
+    SelfPhi,
 }
 
 struct Walk<'a> {
@@ -460,7 +701,11 @@ impl Walk<'_> {
     }
 
     fn dominates_load(&mut self, access: NodeId) -> bool {
-        if control_descends_from_access(self.graph, self.control, access) {
+        access != self.control && self.dominates_control(access, self.control)
+    }
+
+    fn dominates_control(&mut self, ancestor: NodeId, target: NodeId) -> bool {
+        if ancestor == target || control_descends_from_access(self.graph, target, ancestor) {
             return true;
         }
         let graph = self.graph;
@@ -469,7 +714,59 @@ impl Walk<'_> {
             let dominators = Dominators::new(&cfg);
             (cfg, dominators)
         });
-        access != self.control && dominators.dominates(cfg, access, self.control)
+        dominators.dominates(cfg, ancestor, target)
+    }
+
+    /// Walk back along one incoming edge of `target_ephi` to find either a
+    /// matching access dominating `pred_control` or an unchanged cycle back to
+    /// `target_ephi` / `self.load`.
+    fn find_for_edge(
+        &mut self,
+        effect: NodeId,
+        pred_control: NodeId,
+        target_ephi: NodeId,
+        crossed: &mut Crossed,
+    ) -> Option<EdgeSnapshot> {
+        let graph = self.graph;
+        let mut effect = graph.resolve(effect);
+        loop {
+            if effect.is_none() || !self.spend() {
+                return None;
+            }
+            if effect == target_ephi {
+                return Some(EdgeSnapshot::SelfPhi);
+            }
+            if graph.op(effect) == Opcode::Phi && graph.value_type(effect) == &ValueType::Effect {
+                if self.on_stack.contains(&effect) {
+                    return None;
+                }
+                match self.version_of_phi(effect)? {
+                    Version::Unchanged => return Some(EdgeSnapshot::SelfPhi),
+                    Version::At(version) if version != effect => {
+                        crossed.effect_phis += 1;
+                        effect = version;
+                        continue;
+                    }
+                    Version::At(_) => return None,
+                }
+            }
+            let node = projection_source(graph, effect, 1)?;
+            if node == self.load {
+                return Some(EdgeSnapshot::SelfPhi);
+            }
+            if self.matches(node) {
+                if self.dominates_control(node, pred_control) {
+                    return Some(EdgeSnapshot::Access(node));
+                }
+                // A non-dominating read leaves the place unchanged; continue.
+                if graph.op(node) != Opcode::LoadValue {
+                    return None;
+                }
+            } else if !self.preserves(node, crossed) {
+                return None;
+            }
+            effect = graph.resolve(*graph.inputs(node).first()?);
+        }
     }
 }
 

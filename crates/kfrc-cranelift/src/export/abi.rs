@@ -275,11 +275,33 @@ impl Exporter<'_, '_> {
         for (mode, ty) in abi.args.iter().zip(argument_types) {
             self.push_lanes(&mut signature.params, mode, *ty, Boundary::Argument)?;
         }
+        if abi.c_variadic {
+            if signature
+                .params
+                .iter()
+                .any(|param| param.value_type.is_float() || param.value_type.is_vector())
+            {
+                return Err(LowerError::Unsupported(
+                    "floating-point or vector arguments in C-variadic calls".to_owned(),
+                ));
+            }
+            // x86-64 System V ABI: %al holds the number of vector registers
+            // passed (0 for integer/pointer-only variadic calls).
+            signature.params.push(AbiParam::special(
+                types::I64,
+                ir::ArgumentPurpose::VariadicVectorCount,
+            ));
+        }
         Ok(signature)
     }
 
     pub(super) fn function_signature(&self) -> Result<ir::Signature, LowerError> {
         let graph = self.graph;
+        if graph.abi.c_variadic {
+            return Err(LowerError::Unsupported(
+                "C-variadic function definitions are not implemented".to_owned(),
+            ));
+        }
         let start = graph.value_type(graph.start);
         let argument_types: Vec<Option<TyId>> = (0..graph.abi.args.len())
             .map(|index| tuple_element(start, 2 + index))
@@ -720,6 +742,10 @@ impl Exporter<'_, '_> {
         };
         for (argument, mode) in arguments.iter().zip(&abi.args) {
             self.pass(&mut lanes, *argument, mode, Boundary::Argument)?;
+        }
+        if abi.c_variadic {
+            // Integer/pointer-only variadic calls pass 0 vector registers in %al.
+            lanes.push(self.builder.ins().iconst(types::I64, 0));
         }
         let call = if graph.op(node) == Opcode::Call {
             let symbol = &graph.callees[graph.payload(node) as usize].symbol;
