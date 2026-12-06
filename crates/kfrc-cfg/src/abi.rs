@@ -380,6 +380,49 @@ fn post_layout_cleanup(func: &mut Function) {
     //      and stack frames can be deleted completely!
     eliminate_dead_local_slot_stores(func, &rpo);
 
+    // Simplify remaining 2-way Switches whose `otherwise` is Unreachable (e.g. Option/Result
+    // niche discriminants lowered to boolean `[0, 1]`) into 2-way `Branch` so `isel.rs` fuses
+    // `Ne(w0, niche) + Branch` into a single `testq + jne` (5B vs 24B)!
+    for bi in 0..func.blocks.len() {
+        let new_term = match &func.blocks[bi].term {
+            crate::ir::Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                let ob = &func.blocks[otherwise.block.index()];
+                let oth_unreach = ob.insts.is_empty()
+                    && matches!(ob.term, crate::ir::Terminator::Unreachable);
+                if cases.len() == 2 && oth_unreach {
+                    let (k0, t0) = cases[0];
+                    let (k1, t1) = cases[1];
+                    if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
+                        let (else_t, then_t) = if k0 == 0 { (t0, t1) } else { (t1, t0) };
+                        Some(crate::ir::Terminator::Branch {
+                            cond: *discriminant,
+                            then_target: then_t,
+                            else_target: else_t,
+                        })
+                    } else {
+                        None
+                    }
+                } else if cases.len() == 1 && cases[0].0 == 0 {
+                    Some(crate::ir::Terminator::Branch {
+                        cond: *discriminant,
+                        then_target: *otherwise,
+                        else_target: cases[0].1,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(t) = new_term {
+            func.blocks[bi].term = t;
+        }
+    }
+
     // 2. Single reverse RPO sweep DCE using the 1-byte saturating use count!
     func.recompute_uses();
     for &bb in rpo.iter().rev() {

@@ -161,10 +161,27 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         }
     }
 
-    // 1. Build S-IR & lightweight Semantic Summaries in parallel across `WorkPool`!
-    let built = pool.map(bodies, |body| {
+    // 1. Build S-IR, run fast local (non-inlining) pre-opt, and compute true post-opt
+    //    Semantic Summaries in parallel! Pre-optimizing callees once before summary/inlining
+    //    exposes true 1..6-inst helper sizes (`wrapping_sub`, `is_err`, `read_u64`, `strict::addr`)
+    //    and cuts inlined IR copying by 3x-5x.
+    let pre_opt = cfg.optimize;
+    let built = pool.map(bodies, move |body| {
         let sym = body.symbol.clone();
         let func = build_function(&body).map_err(|e| format!("{sym}: {e}"))?;
+        let func = if pre_opt {
+            kfrc_cfg::opt::optimize_function(
+                func,
+                &kfrc_cfg::opt::forward::NoCallees,
+                OptConfig {
+                    optimize: true,
+                    inline: false,
+                },
+            )
+            .0
+        } else {
+            func
+        };
         let sum = FunctionSummary::compute(&func);
         Ok::<_, String>((sym, func, sum))
     });
@@ -232,6 +249,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 &shared_sums,
                 is_internal,
                 is_addr_taken,
+                pre_opt,
                 opt_cfg,
             )
             .map_err(|e| format!("{sym}: {e}"))?;

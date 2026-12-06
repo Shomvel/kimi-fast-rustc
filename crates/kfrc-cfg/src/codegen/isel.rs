@@ -306,7 +306,41 @@ pub fn select_instructions(func: &Function) -> MFunc {
         has_calls: isel.has_calls,
     };
     eliminate_dead_vreg_defs(&mut mfunc);
+    merge_identical_cold_traps(&mut mfunc);
     mfunc
+}
+
+/// Merge all duplicate bare `[MInst::Trap]` blocks into a single 2-byte `ud2` tail block.
+fn merge_identical_cold_traps(mfunc: &mut MFunc) {
+    let mut canon_trap: Option<u32> = None;
+    let mut remap: HashMap<u32, u32> = HashMap::default();
+    for blk in &mfunc.blocks {
+        if blk.insts.len() == 1 && blk.insts[0] == MInst::Trap {
+            if let Some(c) = canon_trap {
+                if blk.label != c {
+                    remap.insert(blk.label, c);
+                }
+            } else {
+                canon_trap = Some(blk.label);
+            }
+        }
+    }
+    if remap.is_empty() {
+        return;
+    }
+    for blk in &mut mfunc.blocks {
+        for inst in &mut blk.insts {
+            match inst {
+                MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                    if let Some(&c) = remap.get(target) {
+                        *target = c;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    mfunc.blocks.retain(|b| !remap.contains_key(&b.label));
 }
 
 /// Fast 2-pass post-ISel dead virtual register elimination:

@@ -140,6 +140,19 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         if shift_dst != d {
                             emit_mov_rr(&mut bytes, d, shift_dst);
                         }
+                    } else if *op == AluOp::Add && d != l && d != r && l != PReg::Rsp && r != PReg::Rsp {
+                        // Three-operand `lea d, [l + r]` (4B vs 6B `mov d, l; add d, r`)!
+                        emit_mem_op(
+                            &mut bytes,
+                            true,
+                            &[0x8D],
+                            d as u8,
+                            MemOp {
+                                base: Reg::Phys(l),
+                                index: Some((Reg::Phys(r), 1)),
+                                disp: 0,
+                            },
+                        );
                     } else {
                         // Ensure two-address `d = l op r` doesn't clobber `r` when `d == r`!
                         let rhs_reg = if d == r && d != l {
@@ -170,7 +183,25 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 MInst::AluRI { op, dst, lhs, imm } => {
                     let d = phys(*dst);
                     let l = phys(*lhs);
-                    if *op == AluOp::Imul {
+                    if *op == AluOp::Add && d != l && *imm != 0 {
+                        // Three-operand `lea d, [l + imm]` (4B vs 7-10B `mov d, l; add d, imm`)!
+                        emit_mem_op(
+                            &mut bytes,
+                            true,
+                            &[0x8D],
+                            d as u8,
+                            MemOp::base_disp(Reg::Phys(l), *imm),
+                        );
+                    } else if *op == AluOp::Sub && d != l && *imm != i32::MIN && *imm != 0 {
+                        // Three-operand `lea d, [l - imm]`!
+                        emit_mem_op(
+                            &mut bytes,
+                            true,
+                            &[0x8D],
+                            d as u8,
+                            MemOp::base_disp(Reg::Phys(l), -*imm),
+                        );
+                    } else if *op == AluOp::Imul {
                         // Three-operand `imul d, l, imm32`!
                         emit_rex(&mut bytes, true, d as u8, 0, l as u8);
                         if let Ok(i8v) = i8::try_from(*imm) {
@@ -237,10 +268,24 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     let d = phys(*dst);
                     let l = phys(*lhs);
                     let r = phys(*rhs);
-                    // Move divisor to `r11` so moving dividend into `rax`/`rdx` never clobbers it!
-                    emit_mov_rr(&mut bytes, PReg::R11, r);
-                    if l != PReg::Rax {
-                        emit_mov_rr(&mut bytes, PReg::Rax, l);
+                    // Move dividend into `rax` and divisor into `r11` safely without clobbering
+                    // even when `l == r11` (spilled lhs) or `r == rax`!
+                    if r == PReg::Rax && l == PReg::R11 {
+                        emit_mov_rr(&mut bytes, PReg::R10, PReg::Rax);
+                        emit_mov_rr(&mut bytes, PReg::Rax, PReg::R11);
+                        emit_mov_rr(&mut bytes, PReg::R11, PReg::R10);
+                    } else if r == PReg::Rax {
+                        emit_mov_rr(&mut bytes, PReg::R11, PReg::Rax);
+                        if l != PReg::Rax {
+                            emit_mov_rr(&mut bytes, PReg::Rax, l);
+                        }
+                    } else {
+                        if l != PReg::Rax {
+                            emit_mov_rr(&mut bytes, PReg::Rax, l);
+                        }
+                        if r != PReg::R11 {
+                            emit_mov_rr(&mut bytes, PReg::R11, r);
+                        }
                     }
                     if *signed {
                         bytes.extend_from_slice(&[0x48, 0x99]); // cqo

@@ -179,14 +179,16 @@ pub struct CrateCompileReport {
     pub total_text_bytes: usize,
 }
 
-/// Compile a single pre-built S-IR `Function` with shared crate-wide context (thread-safe!).
-/// Designed for parallel `WorkPool` execution in `rustc_codegen_kfrc`.
+/// Compile a single pre-built (and optionally pre-optimized) S-IR `Function` with shared
+/// crate-wide context (thread-safe). Skips redundant S-IR optimization when `pre_optimized`
+/// is true and the function contains no inlineable direct calls!
 pub fn compile_prepared_function(
     mut func: Function,
     callees: &dyn CalleeProvider,
     summaries: &HashMap<String, FunctionSummary>,
     is_internal: bool,
     is_address_taken: bool,
+    pre_optimized: bool,
     cfg: OptConfig,
 ) -> Result<(EncodedFunction, ShapeKey, CacheKey, u32), CompileError> {
     let verify = should_verify();
@@ -195,10 +197,20 @@ pub fn compile_prepared_function(
     let _ = oracle_cc.finish_deps();
     func.calling_conv = cc;
 
-    let (mut opt_func, opt_stats) = optimize_function(func, callees, cfg);
-    if verify {
-        verify_function(&opt_func)?;
-    }
+    let has_inlineable_call = cfg.inline
+        && func.callees.iter().any(|c| {
+            c.symbol != func.symbol && callees.get_body(&c.symbol).is_some()
+        });
+
+    let (mut opt_func, calls_inlined) = if pre_optimized && !has_inlineable_call {
+        (func, 0u32)
+    } else {
+        let (f, stats) = optimize_function(func, callees, cfg);
+        if verify {
+            verify_function(&f)?;
+        }
+        (f, stats.forward.calls_inlined)
+    };
 
     let deps = lower_layout(&mut opt_func, summaries);
     if verify {
@@ -208,12 +220,7 @@ pub fn compile_prepared_function(
     let shape_key = ShapeKey::compute(&opt_func);
     let cache_key = CacheKey::compute(&shape_key, &deps, cfg.optimize);
     let machine = lower_to_x86_64(&opt_func);
-    Ok((
-        machine.encoded,
-        shape_key,
-        cache_key,
-        opt_stats.forward.calls_inlined,
-    ))
+    Ok((machine.encoded, shape_key, cache_key, calls_inlined))
 }
 
 /// Compile an entire set of crate bodies together using `kfrc-cfg`.

@@ -317,7 +317,45 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     };
                     ctx.lower_operand(discriminant)?
                 };
-                if targets.cases.len() == 1 && targets.cases[0].0 == 0 {
+                // Recognize 2-way boolean/enum `SwitchInt`:
+                //   [0 => bb_a, 1 => bb_b, _ => Unreachable]  -> Branch(disc ? bb_b : bb_a)
+                //   [1 => bb_b, 0 => bb_a, _ => Unreachable]  -> Branch(disc ? bb_b : bb_a)
+                //   [0 => bb_else, _ => bb_then]              -> Branch(disc ? bb_then : bb_else)
+                //   [1 => bb_then, _ => bb_else]              -> Branch(disc ? bb_then : bb_else)
+                let otherwise_is_unreachable = {
+                    let ob = body.block(targets.otherwise);
+                    body.block_statements(targets.otherwise).is_empty()
+                        && matches!(ob.terminator, BodyTerm::Unreachable)
+                };
+                if targets.cases.len() == 2 && otherwise_is_unreachable {
+                    let (k0, d0) = targets.cases[0];
+                    let (k1, d1) = targets.cases[1];
+                    if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
+                        let (else_m, then_m) = if k0 == 0 { (d0, d1) } else { (d1, d0) };
+                        let else_t = make_target(&mut func, &mut env, pt.src_cfg, else_m);
+                        let then_t = make_target(&mut func, &mut env, pt.src_cfg, then_m);
+                        Terminator::Branch {
+                            cond: disc_val,
+                            then_target: then_t,
+                            else_target: else_t,
+                        }
+                    } else {
+                        let cases = targets
+                            .cases
+                            .iter()
+                            .map(|&(val, dst)| {
+                                (val as u64, make_target(&mut func, &mut env, pt.src_cfg, dst))
+                            })
+                            .collect();
+                        let otherwise =
+                            make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);
+                        Terminator::Switch {
+                            discriminant: disc_val,
+                            cases,
+                            otherwise,
+                        }
+                    }
+                } else if targets.cases.len() == 1 && targets.cases[0].0 == 0 {
                     // `switch cond { 0 => else_bb, _ => then_bb }` -> `br cond ? then_bb : else_bb`
                     let else_t = make_target(&mut func, &mut env, pt.src_cfg, targets.cases[0].1);
                     let then_t = make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);

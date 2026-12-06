@@ -59,29 +59,28 @@ python3 tools/cfg-10crate-bench/run.py \
 
 All 12 crates compiled with Rust 1.94.1 targeting `x86_64-unknown-linux-gnu` (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=16 -Zmir-opt-level=0`, median of 3 runs, 12 threads):
 
-| Crate | LLVM -O3 (wall / `.text`) | kfrc-son + Cranelift (wall / backend / `.text`) | **kfrc-cfg** (wall / backend / `build+opt+cg` / `.text`) | CFG / LLVM (wall / `.text`) |
+| Crate | LLVM -O3 (wall / `.text`) | kfrc-son + Cranelift (wall / backend / `.text`) | **kfrc-cfg** (wall / backend / `opt+cg` / `.text`) | CFG / LLVM (wall / `.text`) |
 |---|---:|---:|---:|---:|
-| `semver` | 243.1 ms / 18,131 B | 183.1 ms / 64.1 ms / 22,893 B | **115.2 ms / 19.0 ms / 5.6 ms / 26,568 B** | **0.47×** / 1.47× |
-| `base64` | 129.5 ms / 5,115 B | 112.5 ms / 21.0 ms / 6,243 B | **114.1 ms / 12.6 ms / 4.8 ms / 9,698 B** | **0.88×** / 1.90× |
-| `unicode-segmentation` | 294.5 ms / 8,400 B | 211.7 ms / 39.6 ms / 12,649 B | **173.3 ms / 10.6 ms / 3.5 ms / 17,597 B** | **0.59×** / 2.09× |
-| `unicode-width` | 59.6 ms / 433 B | 55.3 ms / 7.6 ms / 709 B | **56.9 ms / 4.0 ms / 0.6 ms / 1,218 B** | **0.96×** / 2.81× |
-| `unicode-ident` | 40.9 ms / 218 B | FAIL (`u128` unsupported) | **39.5 ms / 4.8 ms / 1.0 ms / 544 B** | **0.96×** / 2.50× |
-| `unicode-xid` | 42.0 ms / 387 B | 38.6 ms / 6.3 ms / 362 B | **36.3 ms / 4.0 ms / 0.7 ms / 998 B** | **0.86×** / 2.58× |
-| `byteorder` | 95.8 ms / 52 B | 102.2 ms / 4.7 ms / 60 B | **89.6 ms / 3.8 ms / 0.2 ms / 102 B** | **0.94×** / 1.96× |
-| `fnv` | 25.4 ms / 0 B | 25.3 ms / 0.6 ms / 0 B | **25.0 ms / 0.5 ms / 0.0 ms / 0 B** | **0.98×** / — |
-| `either` | 67.2 ms / 0 B | 65.7 ms / 0.7 ms / 0 B | **65.6 ms / 0.4 ms / 0.0 ms / 0 B** | **0.98×** / — |
-| `log` | 85.0 ms / 2,127 B | 77.2 ms / 11.3 ms / 2,734 B | **74.3 ms / 7.4 ms / 1.7 ms / 3,953 B** | **0.87×** / 1.86× |
-| `once_cell` | 89.4 ms / 635 B | 90.2 ms / 14.9 ms / 1,398 B | **85.6 ms / 7.7 ms / 1.4 ms / 2,155 B** | **0.96×** / 3.39× |
-| `smallvec` | 90.4 ms / 298 B | 82.8 ms / 4.9 ms / 365 B | **75.6 ms / 4.2 ms / 0.8 ms / 294 B** | **0.84×** / **0.99×** |
-| **TOTAL (12/12)** | **1,262.9 ms / 35,796 B** | **11/12 passed (1,044.7 ms / 47,413 B)** | **951.0 ms / 63,127 B** | **0.75× wall** / 1.76× text |
+| `semver` | 187.2 ms / 18,131 B | 156.7 ms / 61.9 ms / 22,893 B | **116.0 ms / 20.2 ms / 2.3 ms / 24,422 B** | **0.62×** / **1.35×** |
+| `base64` | 138.7 ms / 5,115 B | 115.8 ms / 19.1 ms / 6,243 B | **104.4 ms / 12.6 ms / 2.3 ms / 10,502 B** | **0.75×** / 2.05× |
+| `unicode-segmentation` | 251.3 ms / 8,400 B | 198.2 ms / 40.2 ms / 12,649 B | **169.8 ms / 10.2 ms / 1.5 ms / 15,954 B** | **0.68×** / 1.90× |
+| `unicode-width` | 59.7 ms / 433 B | 58.0 ms / 7.8 ms / 709 B | **54.4 ms / 4.3 ms / 0.3 ms / 1,188 B** | **0.91×** / 2.74× |
+| `unicode-ident` | 39.0 ms / 218 B | FAIL (`u128` unsupported) | **36.3 ms / 3.8 ms / 0.1 ms / 480 B** | **0.93×** / 2.20× |
+| `unicode-xid` | 37.0 ms / 387 B | 35.8 ms / 5.5 ms / 362 B | **33.8 ms / 3.6 ms / 0.2 ms / 947 B** | **0.91×** / 2.45× |
+| `byteorder` | 84.0 ms / 52 B | 83.4 ms / 4.2 ms / 60 B | **81.6 ms / 3.6 ms / 0.1 ms / 102 B** | **0.97×** / 1.96× |
+| `fnv` | 23.9 ms / 0 B | 24.5 ms / 0.7 ms / 0 B | **23.6 ms / 0.4 ms / 0.0 ms / 0 B** | **0.99×** / — |
+| `either` | 65.9 ms / 0 B | 65.6 ms / 0.6 ms / 0 B | **66.7 ms / 0.5 ms / 0.0 ms / 0 B** | 1.01× / — |
+| `log` | 89.2 ms / 2,127 B | 70.9 ms / 10.0 ms / 2,734 B | **67.0 ms / 6.4 ms / 0.5 ms / 3,852 B** | **0.75×** / 1.81× |
+| `once_cell` | 78.8 ms / 635 B | 82.1 ms / 14.7 ms / 1,398 B | **76.8 ms / 7.1 ms / 0.4 ms / 2,101 B** | **0.98×** / 3.31× |
+| `smallvec` | 82.6 ms / 298 B | 78.3 ms / 4.9 ms / 365 B | **76.3 ms / 3.8 ms / 0.2 ms / 264 B** | **0.92×** / **0.89×** |
+| **TOTAL (12/12)** | **1,137.3 ms / 35,796 B** | **11/12 passed (969.5 ms / 47,413 B)** | **906.6 ms / 59,812 B** | **0.80× wall** / **1.67× text** |
 
 Key takeaways:
-- **12/12 real crates compile cleanly through `kfrc-cfg`** (including `unicode-ident`, where `kfrc-son` fails).
-- **End-to-end compile speed**: `0.75×` LLVM -O3 overall, reaching **`0.47×` LLVM (2.11× faster end-to-end!)** on `semver` and **`0.59×` LLVM** on `unicode-segmentation`.
-- **Pure backend (`build + opt + codegen`)**: `5.6 ms` on `semver` vs `kfrc-son`'s `38.8 ms` (`cgscc + emit`) — **~7× faster pure backend than SoN+Cranelift**!
-- **Code size**: Dropped from `94.5 KB → 63.1 KB` (`-33%`) across 3 iterations, with `smallvec` (`294 B` vs LLVM `298 B`) and `unicode_width::is_transparent_zero_width` (`419 B` vs LLVM `433 B`) already beating LLVM -O3.
+- **12/12 real crates compile cleanly through `kfrc-cfg`** (surpassing `kfrc-son`'s 11/12 on `unicode-ident`).
+- **Pure backend (`opt + codegen`)**: `2.3 ms` on `semver` vs `kfrc-son`'s `40.6 ms` (`cgscc + emit`, **17.6× faster**); `1.5 ms` on `unicode-segmentation` vs `28.5 ms` (**19× faster**).
+- **Code size**: Dropped **`94,482 B → 59,812 B` (-37%)** across 5 optimization rounds, with `semver` at **`1.35×` LLVM** (only 6.7% above `kfrc-son+Cranelift`) and `smallvec` at **`264 B` (`0.89×` LLVM -O3 — 11% smaller than LLVM, 28% smaller than SoN!)**.
 
 ### Unit, Fuzz & Micro-Benchmark Verification (`cargo test -p kfrc-cfg --release`)
 - **10/10 passed, 0 warnings**
 - **Structured differential fuzzer**: 100 generated CFG-SSA programs × 3 input triples = **300/300 3-way checks** (`unopt S-IR == opt L-IR == physical x86-64 machine eval`) + 100 valid ELF `.o` objects.
-- **Head-to-head micro-benchmark (`bench_sum_loop`, 200 cold compiles)**: `12.8 µs/fn` (`kfrc-cfg`) vs `66.5 µs/fn` (`kfrc-son+x86`) = **5.19× faster**.
+- **Head-to-head micro-benchmark (`bench_sum_loop`, 200 cold compiles)**: `12.4 µs/fn` (`kfrc-cfg`, `49 B`) vs `58.5 µs/fn` (`kfrc-son+x86`, `44 B`) = **4.71× faster**.

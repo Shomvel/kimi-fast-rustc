@@ -163,8 +163,11 @@ pub fn fused_forward_reduce(
         }
     }
 
-    // Walk blocks in RPO, maintaining a dominator-scoped GVN table.
+    // Walk blocks in RPO, maintaining a dominator-scoped GVN table and single-pred mem_cache.
     let mut gvn_by_block: Vec<HashMap<GvnKey, ValueId>> = vec![HashMap::default(); out.blocks.len()];
+    let mut mem_by_block: Vec<HashMap<MemLocKey, CachedMemVal>> =
+        vec![HashMap::default(); out.blocks.len()];
+    let input_preds = input.predecessors();
     // Track canonical shared cold trap blocks for Cold TailMerge (Issue #24 P1.5).
     let mut cold_trap_blocks: HashMap<TrapKind, BlockId> = HashMap::default();
     // Deferred terminators (wired after all block params and inlined continuations exist).
@@ -187,8 +190,21 @@ pub fn fused_forward_reduce(
             HashMap::default()
         };
 
-        // Block-local alias-domain memory cache for Store->Load forwarding and redundant loads.
-        let mut mem_cache: HashMap<MemLocKey, CachedMemVal> = HashMap::default();
+        // Cross-block alias-domain memory cache:
+        // If `old_bb` has a unique reachable predecessor, inherit its exact exit `mem_cache`!
+        let reachable_preds: Vec<BlockId> = input_preds[old_bb.index()]
+            .iter()
+            .copied()
+            .filter(|p| block_map[p.index()].is_some())
+            .collect();
+        let mut mem_cache: HashMap<MemLocKey, CachedMemVal> = if reachable_preds.len() == 1
+            && let Some(p_new) = block_map[reachable_preds[0].index()]
+            && p_new.index() < mem_by_block.len()
+        {
+            mem_by_block[p_new.index()].clone()
+        } else {
+            HashMap::default()
+        };
         let mut cur_escape = input.blocks[old_bb.index()].escape_in;
 
         for &old_v in &input.blocks[old_bb.index()].insts {
@@ -238,8 +254,10 @@ pub fn fused_forward_reduce(
                     let is_sole = callees.is_sole_call_site(&callee_decl.symbol);
                     let caller_not_huge = out.insts.len() <= 450;
                     let profitable = if in_cold {
-                        // Never bloat cold panic/error blocks; only inline trivial <=4-inst wrappers.
-                        summary.passthrough_param.is_some() || summary.hot_insts <= 4
+                        // In cold blocks, inline trivial wrappers or tiny sole-call-site helpers (zero bloat!).
+                        summary.passthrough_param.is_some()
+                            || summary.hot_insts <= 4
+                            || (is_sole && summary.live_insts <= 20)
                     } else if is_sole {
                         summary.live_insts <= 160 && summary.block_count <= 20
                     } else {
@@ -290,7 +308,11 @@ pub fn fused_forward_reduce(
         if cur_bb.index() >= gvn_by_block.len() {
             gvn_by_block.resize_with(cur_bb.index() + 1, HashMap::default);
         }
+        if start_bb.index() >= mem_by_block.len() {
+            mem_by_block.resize_with(start_bb.index() + 1, HashMap::default);
+        }
         gvn_by_block[start_bb.index()] = gvn;
+        mem_by_block[start_bb.index()] = mem_cache;
         block_tail[old_bb.index()] = Some(cur_bb);
         deferred_terms.push((old_bb, cur_bb));
     }
@@ -421,28 +443,178 @@ pub fn fused_forward_reduce(
         out.blocks[bb.index()].insts = kept;
     }
 
-    // 5. Linear Block Coalescing: merge `bbA -> Goto(bbB(args))` whenever `bbB` has a single
-    //    predecessor (`bbA`), turning folded branch/inlined chains into straight-line superblocks!
+    // 5. Linear Block Coalescing (O(B) per merge): merge `bbA -> Goto(bbB(args))` whenever `bbB`
+    //    has a single predecessor (`bbA`), turning folded branch/inlined chains into straight-line blocks!
     merge_linear_blocks(&mut out);
+
+    // 6. Cross-Block Dominator Single-Store Local-Slot Promotion (Mem2Reg):
+    //    For any unescaped `Local` slot written exactly once at offset 0 (no escapes, no partial
+    //    field writes) where that single store dominates every load of the slot, replace every
+    //    load directly with the stored SSA value!
+    promote_single_store_local_slots(&mut out, &mut stats);
 
     out.analyze_cfg_and_escapes();
     out.recompute_uses();
     (out, stats)
 }
 
-/// Merge single-predecessor `Goto` chains (`bbA -> bbB`) in place, substituting `bbB`'s
-/// `BlockParam`s with the edge arguments via `Copy` (immediately folded on the next pass
-/// or zero-cost aliased in ISel).
+/// Promote single-store unescaped `Local` stack slots to pure SSA values across basic blocks!
+fn promote_single_store_local_slots(func: &mut Function, stats: &mut ForwardStats) {
+    if func.slots.is_empty() {
+        return;
+    }
+    let n_slots = func.slots.len();
+    let dom = DomTree::build(func);
+
+    // Identify ValueIds directly equal to `SlotAddr(si)` (offset 0, no FieldAddr/IndexAddr).
+    let mut exact_slot_ptr: Vec<Option<usize>> = vec![None; func.insts.len()];
+    let mut any_slot_ptr: Vec<Option<usize>> = vec![None; func.insts.len()];
+    for &bb in &dom.rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr => {
+                    let si = rec.aux as usize;
+                    exact_slot_ptr[v.index()] = Some(si);
+                    any_slot_ptr[v.index()] = Some(si);
+                }
+                Opcode::Copy => {
+                    exact_slot_ptr[v.index()] = exact_slot_ptr[rec.a as usize];
+                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                }
+                Opcode::FieldAddr | Opcode::IndexAddr => {
+                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Check eligibility per slot:
+    // - not indirect return
+    // - exactly 1 `Store(exact_slot_ptr, val)` with offset 0
+    // - zero escapes / calls / FieldAddr / IndexAddr / partial stores
+    // - every `Load` uses `exact_slot_ptr` with offset 0 and matching type
+    let mut ineligible = vec![false; n_slots];
+    for (si, s) in func.slots.iter().enumerate() {
+        if s.is_indirect_ret || s.size == 0 {
+            ineligible[si] = true;
+        }
+    }
+    // `(store_block, store_inst, stored_val, store_pos)`
+    let mut single_store: Vec<Option<(BlockId, ValueId, ValueId, usize)>> = vec![None; n_slots];
+    let mut loads_of_slot: Vec<Vec<(BlockId, ValueId, usize)>> = vec![Vec::new(); n_slots];
+
+    for &bb in &dom.rpo {
+        let block = &func.blocks[bb.index()];
+        if let Terminator::Return(Some(rv)) = block.term
+            && let Some(si) = any_slot_ptr[rv.index()]
+        {
+            ineligible[si] = true;
+        }
+        block.term.for_each_target(|t| {
+            for &arg in func.edge_arg_slice(t.args) {
+                if let Some(si) = any_slot_ptr[arg.index()] {
+                    ineligible[si] = true;
+                }
+            }
+        });
+        for (pos, &v) in block.insts.iter().enumerate() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr | Opcode::Copy => {}
+                Opcode::FieldAddr | Opcode::IndexAddr => {
+                    if let Some(si) = any_slot_ptr[rec.a as usize] {
+                        ineligible[si] = true;
+                    }
+                }
+                Opcode::Store => {
+                    if let Some(si) = any_slot_ptr[rec.b as usize] {
+                        ineligible[si] = true;
+                    }
+                    if let Some(si) = exact_slot_ptr[rec.a as usize] {
+                        if rec.aux != 0 || single_store[si].is_some() {
+                            ineligible[si] = true;
+                        } else {
+                            single_store[si] = Some((bb, v, ValueId(rec.b), pos));
+                        }
+                    } else if let Some(si) = any_slot_ptr[rec.a as usize] {
+                        ineligible[si] = true;
+                    }
+                }
+                Opcode::Load => {
+                    if let Some(si) = exact_slot_ptr[rec.a as usize] {
+                        if rec.aux != 0 {
+                            ineligible[si] = true;
+                        } else {
+                            loads_of_slot[si].push((bb, v, pos));
+                        }
+                    } else if let Some(si) = any_slot_ptr[rec.a as usize] {
+                        ineligible[si] = true;
+                    }
+                }
+                _ => {
+                    func.for_each_operand(v, |op| {
+                        if op.is_valid()
+                            && op.index() < any_slot_ptr.len()
+                            && let Some(si) = any_slot_ptr[op.index()]
+                        {
+                            ineligible[si] = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    for si in 0..n_slots {
+        if ineligible[si] || loads_of_slot[si].is_empty() {
+            continue;
+        }
+        let Some((s_bb, s_inst, stored_val, s_pos)) = single_store[si] else {
+            continue;
+        };
+        let stored_ty = func.ty(stored_val);
+        let all_dominated = loads_of_slot[si].iter().all(|&(l_bb, l_inst, l_pos)| {
+            func.ty(l_inst) == stored_ty
+                && ((l_bb == s_bb && s_pos < l_pos) || (l_bb != s_bb && dom.dominates(s_bb, l_bb)))
+        });
+        if !all_dominated {
+            continue;
+        }
+        // Promote every load to `Copy(stored_val)` and kill the single store + stack slot!
+        for &(_, l_inst, _) in &loads_of_slot[si] {
+            let alias = func.inst(stored_val).alias;
+            func.insts[l_inst.index()] = InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
+            func.facts[l_inst.index()] = func.fact(stored_val);
+            stats.loads_forwarded += 1;
+        }
+        func.insts[s_inst.index()].mark_dead();
+        func.slots[si].size = 0;
+    }
+}
+
+/// Merge single-predecessor `Goto` chains (`bbA -> bbB`) in O(B) time.
 pub fn merge_linear_blocks(func: &mut Function) {
     let mut merged_any = true;
     while merged_any {
         merged_any = false;
         let preds = func.predecessors();
         let rpo = func.compute_rpo();
+        let mut in_rpo = vec![false; func.blocks.len()];
+        for &bb in &rpo {
+            in_rpo[bb.index()] = true;
+        }
         let mut pred_count = vec![0usize; func.blocks.len()];
         for &bb in &rpo {
             for &p in &preds[bb.index()] {
-                if rpo.contains(&p) {
+                if in_rpo[p.index()] {
                     pred_count[bb.index()] += 1;
                 }
             }
@@ -467,7 +639,6 @@ pub fn merge_linear_blocks(func: &mut Function) {
                 Terminator::Unreachable,
             );
 
-            // Bind each `dst` block param to its incoming argument via `Copy`.
             for (bp, arg) in dst_params.into_iter().zip(args) {
                 let alias = func.inst(arg).alias;
                 func.insts[bp.index()] = InstRec::new(Opcode::Copy, alias, 0, arg.0, 0);

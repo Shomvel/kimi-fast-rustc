@@ -55,6 +55,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     let mut block_start_pos: HashMap<u32, u32> = HashMap::default();
     let mut block_end_pos: HashMap<u32, u32> = HashMap::default();
 
+    let mut coalesce_src: Vec<Option<VReg>> = vec![None; n_vregs];
+
     for block in &mfunc.blocks {
         block_start_pos.insert(block.label, pos);
         let depth_mult = match block.loop_depth {
@@ -63,9 +65,24 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             2 => 256,
             _ => 4096,
         };
+        // A call inside a diverging cold block (ending in `Trap`) never returns to the hot path,
+        // so live hot values do NOT need callee-saved registers across it!
+        let is_diverging_cold =
+            block.is_cold && matches!(block.insts.last(), Some(MInst::Trap));
         for inst in &block.insts {
-            if matches!(inst, MInst::CallDirect { .. } | MInst::CallIndirect { .. }) {
+            if !is_diverging_cold
+                && matches!(inst, MInst::CallDirect { .. } | MInst::CallIndirect { .. })
+            {
                 call_positions.push(pos);
+            }
+            if let MInst::Mov {
+                dst: Reg::Virt(d),
+                src: Reg::Virt(s),
+            } = *inst
+                && (d.0 as usize) < n_vregs
+                && coalesce_src[d.0 as usize].is_none()
+            {
+                coalesce_src[d.0 as usize] = Some(s);
             }
             for_each_vreg(inst, |vr| {
                 let i = vr.0 as usize;
@@ -110,11 +127,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         let crosses_call = call_positions
             .iter()
             .any(|&cp| start[i] < cp && cp < end[i]);
-        let remat_const = if mfunc.tier == FuncTier::HotLoop {
-            mfunc.remat_consts.get(&vr).copied()
-        } else {
-            None
-        };
+        // Enable zero-spill constant rematerialization across ALL tiers (`FastScalar` + `HotLoop`)!
+        let remat_const = mfunc.remat_consts.get(&vr).copied();
         intervals.push(Interval {
             vreg: vr,
             start: start[i],
@@ -175,8 +189,16 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             }
         }
 
-        // Try ABI/coalescing hint first if compatible with call-crossing constraint.
-        let picked = if let Some(hint) = iv.hint
+        // Try ABI/coalescing hint first (checking both explicit hints and copy-coalescing partner!).
+        let effective_hint = iv.hint.or_else(|| {
+            coalesce_src[iv.vreg.0 as usize].and_then(|partner| {
+                match locations[partner.0 as usize] {
+                    Location::Reg(pr) => Some(pr),
+                    _ => None,
+                }
+            })
+        });
+        let picked = if let Some(hint) = effective_hint
             && (!iv.crosses_call || hint.is_callee_saved())
         {
             if let Some(p) = free_caller.iter().position(|&r| r == hint) {
