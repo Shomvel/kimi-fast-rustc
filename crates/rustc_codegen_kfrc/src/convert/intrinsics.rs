@@ -15,8 +15,10 @@ mod helpers;
 mod integer;
 mod saturating;
 mod select;
+mod simd;
 mod swap;
 mod volatile;
+mod x86;
 
 /// Shared by monomorphic Body and definition R producers after rustc has
 /// authenticated the callee as a compiler intrinsic (not a user-named call).
@@ -57,7 +59,7 @@ impl<'tcx> Converter<'tcx> {
         &mut self,
         instance: Instance<'tcx>,
         args: Vec<Operand>,
-        _mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
+        mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
         destination: Place,
         target: Option<BlockId>,
         unwind: UnwindAction,
@@ -71,14 +73,15 @@ impl<'tcx> Converter<'tcx> {
         if volatile::volatile_operation_of_name(name).is_some() {
             return self.intrinsic_volatile(instance, name, args, destination, target, unwind);
         }
-        if name.starts_with("simd_") {
-            return Err(format!("unsupported SIMD intrinsic `{name}`"));
-        }
         let continuation = |target: Option<BlockId>| {
             target
                 .map(Terminator::Goto)
                 .ok_or_else(|| format!("returning intrinsic `{name}` has no successor"))
         };
+        if name.starts_with("simd_") {
+            self.intrinsic_simd(instance, name, &args, mir_args, destination)?;
+            return continuation(target);
+        }
         let assign = |this: &mut Self, value| {
             this.builder
                 .push_statement(StatementKind::Assign(destination, value));

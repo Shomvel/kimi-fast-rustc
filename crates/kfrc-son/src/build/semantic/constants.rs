@@ -328,7 +328,7 @@ impl Builder<'_> {
         if semantic.maybe_uninit_inner(ty).is_some() {
             return true;
         }
-        if semantic.is_union(ty) || semantic.is_vector(ty) {
+        if semantic.is_union(ty) {
             return false;
         }
         match semantic.shape(ty) {
@@ -376,7 +376,7 @@ impl Builder<'_> {
             // nested MaybeUninit fields to decode to ConstRepr/Undefined.
             return !top_level || layout.size == 0;
         }
-        if semantic.is_union(ty) || semantic.is_vector(ty) {
+        if semantic.is_union(ty) {
             return false;
         }
         if layout.size == 0 {

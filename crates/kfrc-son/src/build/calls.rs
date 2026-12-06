@@ -8,10 +8,13 @@ impl Builder<'_> {
             .args
             .iter()
             .chain(std::iter::once(&abi.ret))
-            .any(|mode| matches!(mode, PassMode::Vector { .. } | PassMode::IndirectOnStack))
+            .any(|mode| {
+                matches!(mode, PassMode::IndirectOnStack)
+                    || matches!(mode, PassMode::Vector { bytes } if *bytes != 16)
+            })
         {
             return self
-                .unsupported("SIMD and IndirectOnStack ABI are outside the supported scope");
+                .unsupported("unsupported SIMD width or IndirectOnStack ABI");
         }
         Ok(())
     }

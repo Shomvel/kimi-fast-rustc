@@ -1361,7 +1361,7 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
                     }
                     if matches!(abi.ret, PassMode::Vector { .. })
                         && !matches!(graph.value_type(node), ValueType::Tuple(elements)
-                            if matches!(elements.get(2), Some(ValueType::Rust(ty))
+                            if matches!(elements.get(2), Some(ValueType::Rust(ty) | ValueType::LayoutValue(ty))
                                 if graph.oracle.size_align(*ty).is_some_and(|layout| layout.size == 16)))
                     {
                         return Err(mismatch(
@@ -1520,7 +1520,6 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
                     if (semantic.is_union(*ty)
                         && (graph.level == GraphLevel::Rust
                             || semantic.maybe_uninit_inner(*ty).is_none()))
-                        || semantic.is_vector(*ty)
                         || matches!(
                             semantic.shape(*ty),
                             TypeShape::Float { bits } if !matches!(bits, 32 | 64)
@@ -1876,7 +1875,6 @@ fn semantic_node(graph: &FunctionGraph, node: NodeId) -> Result<(), VerifyError>
         Opcode::Aggregate => {
             if semantic.is_enum(ty)
                 || semantic.is_union(ty)
-                || semantic.is_vector(ty)
                 || matches!(
                     semantic.shape(ty),
                     TypeShape::Reference { .. }
@@ -1943,7 +1941,7 @@ fn semantic_node(graph: &FunctionGraph, node: NodeId) -> Result<(), VerifyError>
             let source = graph
                 .rust_type(inputs[0])
                 .ok_or_else(|| mismatch(node, "field source has no Rust type"))?;
-            if semantic.is_enum(source) || semantic.is_union(source) || semantic.is_vector(source) {
+            if semantic.is_enum(source) || semantic.is_union(source) {
                 return Err(mismatch(
                     node,
                     "Field/InsertField require an ordinary aggregate or wide pointer",

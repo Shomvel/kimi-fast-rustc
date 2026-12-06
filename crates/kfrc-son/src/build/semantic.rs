@@ -36,10 +36,9 @@ impl Builder<'_> {
                 pending.push(inner);
                 continue;
             }
-            if types.is_union(ty) || types.is_vector(ty) {
+            if types.is_union(ty) {
                 return self.unsupported(format!(
-                    "{} value is outside the semantic path: {}",
-                    if types.is_union(ty) { "union" } else { "SIMD" },
+                    "union value is outside the semantic path: {}",
                     self.body.types.describe(ty)
                 ));
             }

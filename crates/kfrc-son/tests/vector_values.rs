@@ -66,16 +66,15 @@ fn vector_types() -> (RecordedTypes, TyId, TyId, TyId) {
     (types, word, array, vector)
 }
 
-fn assert_vector_rejected(builder: BodyBuilder) {
-    assert!(matches!(
-        build_graph(&builder.finish()),
-        Err(BuildError::Unsupported { what, .. })
-            if what.to_lowercase().contains("vector") || what.contains("SIMD")
-    ));
+fn assert_vector_builds_and_lowers(builder: BodyBuilder) {
+    let mut graph = build_graph(&builder.finish()).expect("SIMD graph builds");
+    kfrc_son::verify_graph(&mut graph).expect("SIMD S graph verifies");
+    kfrc_son::lower_layout(&mut graph).expect("SIMD graph lowers to Layout");
+    kfrc_son::verify_graph(&mut graph).expect("SIMD L graph verifies");
 }
 
 #[test]
-fn vector_parameter_snapshot_fixture_is_rejected() {
+fn vector_parameter_snapshot_fixture_builds_and_lowers() {
     let (types, word, array, vector) = vector_types();
     let abi = FunctionAbi {
         args: vec![PassMode::Vector { bytes: 16 }, PassMode::Direct],
@@ -130,11 +129,11 @@ fn vector_parameter_snapshot_fixture_is_rejected() {
         ),
     );
     builder.finish_block(Terminator::Return, false);
-    assert_vector_rejected(builder);
+    assert_vector_builds_and_lowers(builder);
 }
 
 #[test]
-fn direct_vector_call_fixture_is_rejected() {
+fn direct_vector_call_fixture_builds_and_lowers() {
     let (types, word, _, vector) = vector_types();
     let abi = FunctionAbi {
         args: vec![PassMode::Vector { bytes: 16 }],
@@ -171,7 +170,7 @@ fn direct_vector_call_fixture_is_rejected() {
         false,
     );
     builder.finish_block(Terminator::Return, false);
-    assert_vector_rejected(builder);
+    assert_vector_builds_and_lowers(builder);
 }
 
 #[test]
@@ -218,7 +217,7 @@ fn unsupported_vector_width_remains_rejected_and_u128_scalar_builds() {
 }
 
 #[test]
-fn local_vectors_are_rejected_at_every_recorded_width() {
+fn local_vectors_build_and_lower_at_every_recorded_width() {
     for size in [1, 2, 4, 8, 64] {
         let mut types = RecordedTypes::new();
         let byte = types.intern(
@@ -321,6 +320,6 @@ fn local_vectors_are_rejected_at_every_recorded_width() {
             })),
         );
         builder.finish_block(Terminator::Return, false);
-        assert_vector_rejected(builder);
+        assert_vector_builds_and_lowers(builder);
     }
 }

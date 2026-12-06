@@ -143,3 +143,31 @@ pub fn lower_volatile_copy(symbol: &str, machine: &Machine) -> Result<EncodedFun
         .map_err(|errors| LowerError::Malformed(format!("volatile copy runtime: {errors}")))?;
     crate::emit::encode(symbol, &mut context, &[], machine)
 }
+
+/// Native x86-64 PCLMULQDQ helper: `extern "C" fn(a: u64, b: u64) -> u128`.
+/// Emitted only when a `#[target_feature(enable = "pclmulqdq")]` intrinsic
+/// (`llvm.x86.pclmulqdq*`) references it.
+pub fn lower_clmul_u64(symbol: &str) -> EncodedFunction {
+    // movq %rdi, %xmm0          (66 48 0f 6e c7)
+    // movq %rsi, %xmm1          (66 48 0f 6e ce)
+    // pclmullqlqdq %xmm1, %xmm0 (66 0f 3a 44 c1 00)
+    // movq %xmm0, %rax          (66 48 0f 7e c0)
+    // psrldq $8, %xmm0          (66 0f 73 d8 08)
+    // movq %xmm0, %rdx          (66 48 0f 7e c2)
+    // ret                       (c3)
+    const CODE: &[u8] = &[
+        0x66, 0x48, 0x0f, 0x6e, 0xc7,
+        0x66, 0x48, 0x0f, 0x6e, 0xce,
+        0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00,
+        0x66, 0x48, 0x0f, 0x7e, 0xc0,
+        0x66, 0x0f, 0x73, 0xd8, 0x08,
+        0x66, 0x48, 0x0f, 0x7e, 0xc2,
+        0xc3,
+    ];
+    EncodedFunction {
+        symbol: symbol.to_owned(),
+        bytes: CODE.to_vec(),
+        align: 16,
+        relocations: Vec::new(),
+    }
+}
