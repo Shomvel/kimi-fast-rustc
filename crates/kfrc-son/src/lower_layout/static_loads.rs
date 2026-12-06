@@ -206,71 +206,153 @@ pub(super) fn run(graph: &mut FunctionGraph) -> usize {
         .filter(|&node| graph.op(node) == Opcode::Load)
         .filter_map(|node| value(graph, node).map(|value| (node, value)))
         .collect();
-    if replacements.is_empty() {
+    let mut folded = 0;
+    if !replacements.is_empty() {
+        let uses = Uses::new(graph);
+        for (load, folded_value) in replacements {
+            // Verification guarantees tuple results are consumed by projections.
+            // Check the complete use shape before bypassing the original effect.
+            if uses.of(load).iter().any(|usage| {
+                usage.kind() != UseKind::Operand(0)
+                    || graph.op(usage.user) != Opcode::Projection
+                    || graph.payload(usage.user) > 2
+            }) {
+                continue;
+            }
+            let value = match folded_value {
+                FoldedValue::Scalar(ty, bits) => graph.add_constant(bits, ty),
+                FoldedValue::Symbol(ty, symbol, addend) => {
+                    let pointer = if matches!(graph.oracle.shape(ty), TypeShape::Int { .. }) {
+                        graph.oracle.intern(
+                            TypeShape::RawPointer {
+                                mutability: Mutability::Not,
+                                pointee: ty,
+                            },
+                            Some(SizeAlign { size: 8, align: 8 }),
+                        )
+                    } else {
+                        ty
+                    };
+                    let payload = graph.symbols.len() as u32;
+                    graph.symbols.push((symbol, addend));
+                    let address = graph.add_node(
+                        Opcode::SymbolAddress,
+                        NodeId::NONE,
+                        &[],
+                        payload,
+                        ValueType::Rust(pointer),
+                    );
+                    if pointer == ty {
+                        address
+                    } else {
+                        graph.add_node(
+                            Opcode::IntCast,
+                            NodeId::NONE,
+                            &[address],
+                            0,
+                            ValueType::Rust(ty),
+                        )
+                    }
+                }
+            };
+            for usage in uses.of(load) {
+                let replacement = match graph.payload(usage.user) {
+                    0 => graph.control(load),
+                    1 => graph.input(load, 0),
+                    2 => value,
+                    _ => unreachable!(),
+                };
+                graph.replace(usage.user, replacement);
+            }
+            graph.remove_node(load);
+            folded += 1;
+        }
+        graph.resolve_edges();
+    }
+    folded += devirtualize_constant_calls(graph);
+    folded
+}
+
+/// RSU-6.3 (N6.2): fold `CallIndirect` to direct `Call` when the callee pointer
+/// resolves to a zero-addend function `SymbolAddress` or to an 8-byte function
+/// relocation inside an immutable non-preemptible `DataObject` (constant vtable).
+/// Mutable/TLS/preemptible objects, non-zero addends, and data symbols stay indirect.
+fn constant_callee_symbol(graph: &FunctionGraph, mut node: NodeId) -> Option<String> {
+    let mut remaining = 16usize;
+    while remaining != 0 {
+        remaining -= 1;
+        node = graph.resolve(node);
+        match graph.op(node) {
+            Opcode::PointerCast => node = *graph.inputs(node).first()?,
+            Opcode::IntCast
+                if graph.payload(node) == 0
+                    && address_word(graph, graph.rust_type(node)?)
+                    && address_word(graph, graph.rust_type(graph.input(node, 0))?) =>
+            {
+                node = graph.input(node, 0);
+            }
+            Opcode::SymbolAddress => {
+                let (symbol, addend) = graph.symbols.get(graph.payload(node) as usize)?;
+                return (*addend == 0 && graph.data_object(symbol).is_none())
+                    .then(|| symbol.clone());
+            }
+            Opcode::Projection if graph.payload(node) == 2 => {
+                let load = graph.resolve(graph.input(node, 0));
+                if graph.op(load) != Opcode::Load || !address_word(graph, result_type(graph, load)?)
+                {
+                    return None;
+                }
+                let (vtable_sym, offset) = address(graph, graph.input(load, 1), &mut remaining)?;
+                let object = immutable_data(graph, vtable_sym)?;
+                let end = offset.checked_add(8)?;
+                object.bytes.get(offset..end)?;
+                let mut matches = object
+                    .relocations
+                    .iter()
+                    .filter(|r| overlaps(r, offset, end));
+                let selected = matches.next()?;
+                if selected.offset != offset as u64
+                    || selected.addend != 0
+                    || matches.next().is_some()
+                {
+                    return None;
+                }
+                return graph
+                    .data_object(&selected.target)
+                    .is_none()
+                    .then(|| selected.target.clone());
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn devirtualize_constant_calls(graph: &mut FunctionGraph) -> usize {
+    let targets: Vec<_> = graph
+        .ids()
+        .filter(|&node| graph.op(node) == Opcode::CallIndirect && graph.inputs(node).len() >= 2)
+        .filter_map(|call| {
+            let symbol = constant_callee_symbol(graph, graph.input(call, 1))?;
+            let abi = graph.call_abis.get(graph.payload(call) as usize)?.clone();
+            Some((call, symbol, abi))
+        })
+        .collect();
+    if targets.is_empty() {
         return 0;
     }
-    let uses = Uses::new(graph);
-    let mut folded = 0;
-    for (load, folded_value) in replacements {
-        // Verification guarantees tuple results are consumed by projections.
-        // Check the complete use shape before bypassing the original effect.
-        if uses.of(load).iter().any(|usage| {
-            usage.kind() != UseKind::Operand(0)
-                || graph.op(usage.user) != Opcode::Projection
-                || graph.payload(usage.user) > 2
-        }) {
-            continue;
-        }
-        let value = match folded_value {
-            FoldedValue::Scalar(ty, bits) => graph.add_constant(bits, ty),
-            FoldedValue::Symbol(ty, symbol, addend) => {
-                let pointer = if matches!(graph.oracle.shape(ty), TypeShape::Int { .. }) {
-                    graph.oracle.intern(
-                        TypeShape::RawPointer {
-                            mutability: Mutability::Not,
-                            pointee: ty,
-                        },
-                        Some(SizeAlign { size: 8, align: 8 }),
-                    )
-                } else {
-                    ty
-                };
-                let payload = graph.symbols.len() as u32;
-                graph.symbols.push((symbol, addend));
-                let address = graph.add_node(
-                    Opcode::SymbolAddress,
-                    NodeId::NONE,
-                    &[],
-                    payload,
-                    ValueType::Rust(pointer),
-                );
-                if pointer == ty {
-                    address
-                } else {
-                    graph.add_node(
-                        Opcode::IntCast,
-                        NodeId::NONE,
-                        &[address],
-                        0,
-                        ValueType::Rust(ty),
-                    )
-                }
-            }
-        };
-        for usage in uses.of(load) {
-            let replacement = match graph.payload(usage.user) {
-                0 => graph.control(load),
-                1 => graph.input(load, 0),
-                2 => value,
-                _ => unreachable!(),
-            };
-            graph.replace(usage.user, replacement);
-        }
-        graph.remove_node(load);
-        folded += 1;
+    let count = targets.len();
+    for (call, symbol, abi) in targets {
+        let callee = graph.add_callee(crate::CallTarget { symbol, abi });
+        let inputs = graph.inputs(call);
+        let mut direct_inputs = Vec::with_capacity(inputs.len() - 1);
+        direct_inputs.push(inputs[0]);
+        direct_inputs.extend_from_slice(&inputs[2..]);
+        graph.set_inputs(call, &direct_inputs);
+        graph.set_opcode_payload(call, Opcode::Call, callee);
     }
     graph.resolve_edges();
-    folded
+    count
 }
 
 #[cfg(test)]

@@ -2,9 +2,9 @@
 //! value is non-poison: callers must retain its observation when rewriting.
 //! Queries are bounded and local, so no facts survive graph mutation.
 
-use kfrc_body::{TypeOracle, TypeShape};
+use kfrc_body::{IntegerWidth, TypeOracle, TypeShape};
 
-use crate::{FunctionGraph, NodeId, Opcode};
+use crate::{FunctionGraph, GraphLevel, NodeId, Opcode};
 
 #[derive(Clone, Copy)]
 pub(crate) struct KnownBits {
@@ -54,14 +54,185 @@ impl KnownBits {
             bits,
         }
     }
+    /// Fixed high-bit prefix shared by every value in the closed unsigned range
+    /// `[min, max]` (RSU-3.3). Returns unknown if `min > max`.
+    fn from_unsigned_range(min: u64, max: u64, bits: u8) -> Self {
+        let mask = u64::MAX >> (64 - bits);
+        let min = min & mask;
+        let max = max & mask;
+        if min > max {
+            return Self::unknown(bits);
+        }
+        let diff = min ^ max;
+        let common_mask = if diff == 0 {
+            mask
+        } else {
+            let varying = 64 - diff.leading_zeros();
+            if varying >= 64 {
+                0
+            } else {
+                mask & !((1u64 << varying) - 1)
+            }
+        };
+        Self {
+            one: min & common_mask,
+            zero: (!min) & common_mask & mask,
+            bits,
+        }
+    }
+    fn meet(self, other: Self) -> Self {
+        debug_assert_eq!(self.bits, other.bits);
+        let zero = self.zero | other.zero;
+        let one = self.one | other.one;
+        if zero & one != 0 {
+            return self;
+        }
+        Self {
+            zero,
+            one,
+            bits: self.bits,
+        }
+    }
 }
 
 fn kind(g: &FunctionGraph, node: NodeId) -> Option<(u8, bool)> {
     match g.oracle.shape(g.rust_type(node)?) {
         TypeShape::Bool => Some((1, false)),
+        TypeShape::Char => Some((32, false)),
         TypeShape::Int { width, signed } if width.bits(64) <= 64 => Some((width.bits(64), *signed)),
         _ => None,
     }
+}
+
+/// Whether `node` is produced by a typed Rust boundary that enforces full
+/// nominal validity (never a `union` or `MaybeUninit`, satisfying N3.1).
+fn boundary_validated(g: &FunctionGraph, node: NodeId, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let node = g.resolve(node);
+    let Some(ty) = g.rust_type(node) else {
+        return false;
+    };
+    if g.oracle.semantic().is_union(ty) || g.oracle.semantic().maybe_uninit_inner(ty).is_some() {
+        return false;
+    }
+    match g.op(node) {
+        Opcode::Projection if g.payload(node) >= 2 => {
+            let source = g.resolve(g.input(node, 0));
+            match g.level {
+                GraphLevel::Specialized => matches!(
+                    g.op(source),
+                    Opcode::Start
+                        | Opcode::Call
+                        | Opcode::CallIndirect
+                        | Opcode::TransmuteValue
+                        | Opcode::LoadValue
+                ),
+                GraphLevel::Layout => matches!(
+                    g.op(source),
+                    Opcode::Start | Opcode::Call | Opcode::CallIndirect
+                ),
+                GraphLevel::Rust => false,
+            }
+        }
+        Opcode::Field if g.level == GraphLevel::Specialized => {
+            boundary_validated(g, g.input(node, 0), depth - 1)
+        }
+        _ => false,
+    }
+}
+
+/// Guaranteed alignment of a boundary-validated safe Rust reference (`&T`/`&mut T`).
+/// Raw pointers and `#[repr(packed)]` (`align == 1`) return `1` (N3.2).
+fn reference_alignment(g: &FunctionGraph, node: NodeId) -> u64 {
+    let node = g.resolve(node);
+    if !boundary_validated(g, node, 8) {
+        return 1;
+    }
+    let Some(ty) = g.rust_type(node) else {
+        return 1;
+    };
+    let TypeShape::Reference { pointee, .. } = g.oracle.shape(ty) else {
+        return 1;
+    };
+    let align = match g.oracle.shape(*pointee) {
+        TypeShape::Slice { element } => g.oracle.size_align(*element).map_or(1, |l| l.align),
+        TypeShape::Str => 1,
+        _ => g.oracle.size_align(*pointee).map_or(1, |l| l.align),
+    };
+    if align > 1 && align.is_power_of_two() {
+        align
+    } else {
+        1
+    }
+}
+
+/// Seed `KnownBits` from Rust type validity when `node` is boundary-validated
+/// or carries a certified enum tag load range in L (RSU-3.3 & RSU-6.2).
+fn semantic_seed(g: &FunctionGraph, node: NodeId, bits: u8) -> KnownBits {
+    let mut seed = KnownBits::unknown(bits);
+    let node = g.resolve(node);
+    // RSU-6.2: S->L certified enum tag load range bridge.
+    if g.level == GraphLevel::Layout
+        && g.op(node) == Opcode::Projection
+        && g.payload(node) == 2
+        && let Some(ranges) = g.enum_tag_load_ranges.as_ref()
+        && let Some(range) = ranges.get(&g.resolve(g.input(node, 0)))
+        && range.bits() == bits
+        && range.start() <= range.end()
+    {
+        seed = seed.meet(KnownBits::from_unsigned_range(
+            range.start() as u64,
+            range.end() as u64,
+            bits,
+        ));
+    }
+    if !boundary_validated(g, node, 8) {
+        return seed;
+    }
+    let Some(ty) = g.rust_type(node) else {
+        return seed;
+    };
+    if let Some(valid) = g.oracle.scalar_valid_range(ty)
+        && valid.bits() <= 64
+        && valid.start() <= valid.end()
+    {
+        seed = seed.meet(KnownBits::from_unsigned_range(
+            valid.start() as u64,
+            valid.end() as u64,
+            bits,
+        ));
+    } else if matches!(g.oracle.shape(ty), TypeShape::Char) && bits == 32 {
+        seed = seed.meet(KnownBits::from_unsigned_range(0, 0x10ffff, 32));
+    }
+    // RSU-3.3 (N3.3): non-ZST `&[T]` / `&str` length is at most `isize::MAX / elem_size`.
+    if g.op(node) == Opcode::Field
+        && g.payload(node) == 1
+        && matches!(
+            g.oracle.shape(ty),
+            TypeShape::Int {
+                width: IntegerWidth::Pointer,
+                signed: false,
+            }
+        )
+        && let Some(source_ty) = g.rust_type(g.resolve(g.input(node, 0)))
+        && let TypeShape::Reference { pointee, .. } = g.oracle.shape(source_ty)
+    {
+        let elem_size = match g.oracle.shape(*pointee) {
+            TypeShape::Str => Some(1u64),
+            TypeShape::Slice { element } => g.oracle.size_align(*element).map(|l| l.size),
+            _ => None,
+        };
+        if let Some(size) = elem_size.filter(|&s| s != 0) {
+            seed = seed.meet(KnownBits::from_unsigned_range(
+                0,
+                (i64::MAX as u64) / size,
+                bits,
+            ));
+        }
+    }
+    seed
 }
 
 pub(crate) fn of(graph: &FunctionGraph, node: NodeId) -> Option<KnownBits> {
@@ -145,20 +316,36 @@ fn query(g: &FunctionGraph, node: NodeId, remaining: &mut usize) -> Option<Known
             }
         }
         Opcode::IntCast => {
-            let input = g.input(node, 0);
-            let a = query(g, input, remaining)?;
-            let (_, signed) = kind(g, input)?;
-            result.zero = a.zero & mask;
-            result.one = a.one & mask;
-            if bits > a.bits {
-                let high = mask & !a.mask();
-                let sign = 1u64 << (a.bits - 1);
-                if !signed || a.zero & sign != 0 {
-                    result.zero |= high;
+            let input = g.resolve(g.input(node, 0));
+            if let Some(a) = query(g, input, remaining)
+                && let Some((_, signed)) = kind(g, input)
+            {
+                result.zero = a.zero & mask;
+                result.one = a.one & mask;
+                if bits > a.bits {
+                    let high = mask & !a.mask();
+                    let sign = 1u64 << (a.bits - 1);
+                    if !signed || a.zero & sign != 0 {
+                        result.zero |= high;
+                    }
+                    if signed && a.one & sign != 0 {
+                        result.one |= high;
+                    }
                 }
-                if signed && a.one & sign != 0 {
-                    result.one |= high;
+            } else {
+                // RSU-3.3 (N3.2): reference-to-integer cast inherits guaranteed
+                // alignment trailing zeros (excluding raw pointers & packed).
+                let align = reference_alignment(g, input);
+                if align > 1 {
+                    result.zero |= (align - 1) & mask;
                 }
+            }
+        }
+        Opcode::PointerCast => {
+            let input = g.resolve(g.input(node, 0));
+            let align = reference_alignment(g, input);
+            if align > 1 {
+                result.zero |= (align - 1) & mask;
             }
         }
         Opcode::ShiftLeft | Opcode::ShiftRightLogical | Opcode::ShiftRightArithmetic => {
@@ -190,9 +377,11 @@ fn query(g: &FunctionGraph, node: NodeId, remaining: &mut usize) -> Option<Known
             }
         }
         // Memory, other arithmetic and provenance-sensitive values stay
-        // unknown. No type-validity or non-poison claim is inferred here.
+        // unknown unless seeded from a boundary-validated Rust type below.
         _ => {}
     }
+    let seed = semantic_seed(g, node, bits);
+    result = result.meet(seed);
     debug_assert_eq!(result.zero & result.one, 0);
     Some(result)
 }

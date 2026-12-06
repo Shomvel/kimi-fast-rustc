@@ -23,6 +23,127 @@ pub(super) fn memory_flags() -> MemFlagsData {
     MemFlagsData::new().with_notrap()
 }
 
+/// Emit `with_aligned()` only when `proven_align` is provably >= `access_bytes`
+/// (excluding packed structs, raw pointers, and unaligned offsets per RSU-6.1 / N6.1).
+pub(super) fn memory_flags_for(proven_align: u64, access_bytes: u32) -> MemFlagsData {
+    if access_bytes > 1 && proven_align >= u64::from(access_bytes) {
+        MemFlagsData::new().with_notrap().with_aligned()
+    } else {
+        memory_flags()
+    }
+}
+
+fn align_at_offset(base_align: u64, offset: u64) -> u64 {
+    let base = base_align.max(1);
+    if offset == 0 {
+        base
+    } else {
+        base.min(1u64 << offset.trailing_zeros().min(63))
+    }
+}
+
+/// Conservative lower bound on byte alignment of `place + extra_offset` in L.
+/// Raw pointers, `#[repr(packed)]` (`align == 1`), and unknown bases return `1`.
+pub(super) fn proven_alignment(
+    graph: &kfrc_son::FunctionGraph,
+    mut node: NodeId,
+    extra_offset: u64,
+) -> u64 {
+    let mut offset = extra_offset;
+    let mut dynamic_stride_align: Option<u64> = None;
+    for _ in 0..16 {
+        node = graph.resolve(node);
+        match graph.op(node) {
+            Opcode::LocalSlot => {
+                let slot_align = graph
+                    .stack_slots
+                    .get(graph.payload(node) as usize)
+                    .map_or(1, |l| l.align.max(1));
+                let align = align_at_offset(slot_align, offset);
+                return dynamic_stride_align.map_or(align, |s| align.min(s));
+            }
+            Opcode::SymbolAddress => {
+                let Some((sym, addend)) = graph.symbols.get(graph.payload(node) as usize) else {
+                    return 1;
+                };
+                let sym_align = graph.data_object(sym).map_or(1, |obj| obj.align.max(1));
+                let align = align_at_offset(sym_align, offset.wrapping_add(*addend as u64));
+                return dynamic_stride_align.map_or(align, |s| align.min(s));
+            }
+            Opcode::PtrOffset => {
+                let delta = graph.resolve(graph.input(node, 1));
+                if graph.op(delta) == Opcode::Const {
+                    let Ok(step) = u64::try_from(graph.constant_value(delta)) else {
+                        return 1;
+                    };
+                    offset = offset.wrapping_add(step);
+                } else if graph.op(delta) == Opcode::Mul {
+                    let a = graph.resolve(graph.input(delta, 0));
+                    let b = graph.resolve(graph.input(delta, 1));
+                    let factor = if graph.op(a) == Opcode::Const {
+                        u64::try_from(graph.constant_value(a)).ok()
+                    } else if graph.op(b) == Opcode::Const {
+                        u64::try_from(graph.constant_value(b)).ok()
+                    } else {
+                        None
+                    };
+                    let Some(stride) = factor.filter(|&s| s > 0) else {
+                        return 1;
+                    };
+                    let stride_align = 1u64 << stride.trailing_zeros().min(63);
+                    dynamic_stride_align = Some(
+                        dynamic_stride_align.map_or(stride_align, |prev| prev.min(stride_align)),
+                    );
+                } else if graph.op(delta) == Opcode::ShiftLeft {
+                    let shift = graph.resolve(graph.input(delta, 1));
+                    if graph.op(shift) != Opcode::Const {
+                        return 1;
+                    }
+                    let amount = (graph.constant_value(shift) as u32).min(63);
+                    let stride_align = 1u64 << amount;
+                    dynamic_stride_align = Some(
+                        dynamic_stride_align.map_or(stride_align, |prev| prev.min(stride_align)),
+                    );
+                } else {
+                    return 1;
+                }
+                node = graph.input(node, 0);
+            }
+            Opcode::PointerCast => {
+                node = graph.input(node, 0);
+            }
+            Opcode::Projection
+                if !graph.inputs(node).is_empty()
+                    && graph.resolve(graph.input(node, 0)) == graph.start => {
+                let payload = graph.payload(node) as usize;
+                if payload < 2 {
+                    return 1;
+                }
+                let Some(ty) = graph.rust_type(node) else {
+                    return 1;
+                };
+                let ref_align = match graph.oracle.shape(ty) {
+                    kfrc_body::TypeShape::Reference { pointee, .. } => {
+                        match graph.oracle.shape(*pointee) {
+                            kfrc_body::TypeShape::Slice { element } => graph
+                                .oracle
+                                .size_align(*element)
+                                .map_or(1, |l| l.align.max(1)),
+                            kfrc_body::TypeShape::Str => 1,
+                            _ => graph.oracle.size_align(*pointee).map_or(1, |l| l.align.max(1)),
+                        }
+                    }
+                    _ => 1,
+                };
+                let align = align_at_offset(ref_align, offset);
+                return dynamic_stride_align.map_or(align, |s| align.min(s));
+            }
+            _ => return 1,
+        }
+    }
+    1
+}
+
 /// Chunks `(offset, width)` covering exactly `[0, size)`. Widths are powers of
 /// two up to `widest`. A tail that would need three or more chunks is covered
 /// by two chunks of one width, the second ending at `size` and overlapping
@@ -123,28 +244,48 @@ impl Exporter<'_, '_> {
     }
 
     pub(super) fn load_at(&mut self, ty: Type, address: Value, offset: u64) -> Value {
+        self.load_at_flags(ty, address, offset, memory_flags())
+    }
+
+    pub(super) fn load_at_flags(
+        &mut self,
+        ty: Type,
+        address: Value,
+        offset: u64,
+        flags: MemFlagsData,
+    ) -> Value {
         match i32::try_from(offset) {
             Ok(displacement) => self
                 .builder
                 .ins()
-                .load(ty, memory_flags(), address, displacement),
+                .load(ty, flags, address, displacement),
             Err(_) => {
                 let address = self.offset_address(address, offset);
-                self.builder.ins().load(ty, memory_flags(), address, 0)
+                self.builder.ins().load(ty, flags, address, 0)
             }
         }
     }
 
     pub(super) fn store_at(&mut self, value: Value, address: Value, offset: u64) {
+        self.store_at_flags(value, address, offset, memory_flags());
+    }
+
+    pub(super) fn store_at_flags(
+        &mut self,
+        value: Value,
+        address: Value,
+        offset: u64,
+        flags: MemFlagsData,
+    ) {
         match i32::try_from(offset) {
             Ok(displacement) => {
                 self.builder
                     .ins()
-                    .store(memory_flags(), value, address, displacement);
+                    .store(flags, value, address, displacement);
             }
             Err(_) => {
                 let address = self.offset_address(address, offset);
-                self.builder.ins().store(memory_flags(), value, address, 0);
+                self.builder.ins().store(flags, value, address, 0);
             }
         }
     }
@@ -200,7 +341,9 @@ impl Exporter<'_, '_> {
             Some((storage, base)) => self.read_storage(storage, base + offset, ty),
             None => {
                 let address = self.address(place)?;
-                Ok(self.load_at(ty, address, offset))
+                let align = proven_alignment(self.graph, place, offset);
+                let flags = memory_flags_for(align, ty.bytes());
+                Ok(self.load_at_flags(ty, address, offset, flags))
             }
         }
     }
@@ -219,7 +362,10 @@ impl Exporter<'_, '_> {
             }
             None => {
                 let address = self.address(place)?;
-                self.store_at(value, address, offset);
+                let align = proven_alignment(self.graph, place, offset);
+                let ty = self.builder.func.dfg.value_type(value);
+                let flags = memory_flags_for(align, ty.bytes());
+                self.store_at_flags(value, address, offset, flags);
             }
         }
         Ok(())
@@ -373,7 +519,9 @@ impl Exporter<'_, '_> {
             && self.promotion.place(place).is_none()
         {
             let address = self.address(place)?;
-            let vec = self.load_at(types::I8X16, address, 0);
+            let align = proven_alignment(self.graph, place, 0);
+            let flags = memory_flags_for(align, 16);
+            let vec = self.load_at_flags(types::I8X16, address, 0, flags);
             self.cache_xmm(result, vec);
             return Ok(());
         }
@@ -391,7 +539,9 @@ impl Exporter<'_, '_> {
         if self.promotion.place(place).is_none() {
             if let Some(&vec) = self.xmm_values.get(&stored) {
                 let address = self.address(place)?;
-                self.store_at(vec, address, 0);
+                let align = proven_alignment(self.graph, place, 0);
+                let flags = memory_flags_for(align, 16);
+                self.store_at_flags(vec, address, 0, flags);
                 return Ok(());
             }
             if self.scalar_of_node(stored)?.ty() == Some(types::I128)
@@ -399,7 +549,9 @@ impl Exporter<'_, '_> {
             {
                 let vec = self.as_xmm(stored, types::I8X16)?;
                 let address = self.address(place)?;
-                self.store_at(vec, address, 0);
+                let align = proven_alignment(self.graph, place, 0);
+                let flags = memory_flags_for(align, 16);
+                self.store_at_flags(vec, address, 0, flags);
                 return Ok(());
             }
         }
@@ -580,5 +732,141 @@ mod tests {
         assert_eq!(chunk_plan(24, 16), vec![(0, 16), (16, 8)]);
         assert_eq!(chunk_plan(3, 8), vec![(0, 2), (2, 1)]);
         assert_eq!(chunk_plan(23, 16), vec![(0, 16), (7, 16)]);
+    }
+
+    #[test]
+    fn proven_alignment_respects_slots_refs_offsets_and_n6_1_packed_or_raw() {
+        use super::{memory_flags_for, proven_alignment};
+        use kfrc_body::{
+            FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign, TypeShape,
+        };
+        use kfrc_son::{FunctionGraph, GraphLevel, NodeId, Opcode, ValueType};
+
+        let mut types = RecordedTypes::new();
+        let u64_ty = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let packed_ty = types.intern(
+            TypeShape::Adt {
+                name: "Packed".into(),
+            },
+            Some(SizeAlign { size: 8, align: 1 }),
+        );
+        let ref_u64 = types.intern(
+            TypeShape::Reference {
+                mutability: Mutability::Not,
+                pointee: u64_ty,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let ref_packed = types.intern(
+            TypeShape::Reference {
+                mutability: Mutability::Not,
+                pointee: packed_ty,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let raw_u64 = types.intern(
+            TypeShape::RawPointer {
+                mutability: Mutability::Not,
+                pointee: u64_ty,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let usize_ty = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::Pointer,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+
+        let mut graph = FunctionGraph::new(
+            "align_test",
+            FunctionAbi {
+                args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+                ret: PassMode::Ignore,
+                c_variadic: false,
+            },
+            types,
+        );
+        graph.level = GraphLevel::Layout;
+        graph.start = graph.add_node(
+            Opcode::Start,
+            NodeId::NONE,
+            &[],
+            0,
+            ValueType::Tuple(vec![
+                ValueType::Control,
+                ValueType::Effect,
+                ValueType::Rust(ref_u64),
+                ValueType::Rust(ref_packed),
+                ValueType::Rust(raw_u64),
+            ]),
+        );
+        graph.stack_slots.push(SizeAlign {
+            size: 32,
+            align: 16,
+        });
+        graph.stack_slots.push(SizeAlign { size: 8, align: 1 });
+        let slot16 = graph.add_node(
+            Opcode::LocalSlot,
+            NodeId::NONE,
+            &[],
+            0,
+            ValueType::Rust(raw_u64),
+        );
+        let slot1 = graph.add_node(
+            Opcode::LocalSlot,
+            NodeId::NONE,
+            &[],
+            1,
+            ValueType::Rust(raw_u64),
+        );
+        let p_ref = graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[graph.start],
+            2,
+            ValueType::Rust(ref_u64),
+        );
+        let p_packed = graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[graph.start],
+            3,
+            ValueType::Rust(ref_packed),
+        );
+        let p_raw = graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[graph.start],
+            4,
+            ValueType::Rust(raw_u64),
+        );
+        let off4 = graph.add_constant(4, usize_ty);
+        let slot16_plus_4 = graph.add_node(
+            Opcode::PtrOffset,
+            NodeId::NONE,
+            &[slot16, off4],
+            0,
+            ValueType::Rust(raw_u64),
+        );
+
+        assert_eq!(proven_alignment(&graph, slot16, 0), 16);
+        assert_eq!(proven_alignment(&graph, slot16, 16), 16);
+        assert_eq!(proven_alignment(&graph, slot16_plus_4, 0), 4);
+        assert_eq!(proven_alignment(&graph, p_ref, 0), 8);
+        // N6.1 negative cases: packed slot, &Packed ref, and raw *const u64 stay align=1!
+        assert_eq!(proven_alignment(&graph, slot1, 0), 1);
+        assert_eq!(proven_alignment(&graph, p_packed, 0), 1);
+        assert_eq!(proven_alignment(&graph, p_raw, 0), 1);
+        assert!(memory_flags_for(16, 16).aligned());
+        assert!(!memory_flags_for(4, 8).aligned());
+        assert!(!memory_flags_for(1, 8).aligned());
     }
 }

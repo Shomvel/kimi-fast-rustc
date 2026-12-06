@@ -76,6 +76,22 @@ impl LayoutLowering<'_> {
         *control = self.projection(load, 0, ValueType::Control);
         *effect = self.projection(load, 1, ValueType::Effect);
         self.stats.field_loads += 1;
+        // RSU-6.2: bridge S-level typed scalar validity (`char`, `bool`,
+        // `NonZero*`, constrained scalars) to L-level cleanup and switches.
+        if !self.graph.oracle.semantic().is_union(ty)
+            && self.graph.oracle.semantic().maybe_uninit_inner(ty).is_none()
+        {
+            let range = self.graph.oracle.scalar_valid_range(ty).or_else(|| {
+                matches!(self.graph.oracle.shape(ty), TypeShape::Char)
+                    .then(|| kfrc_body::ScalarValidRange::new(32, 0, 0x10ffff).unwrap())
+            });
+            if let Some(range) = range {
+                self.graph
+                    .enum_tag_load_ranges
+                    .get_or_insert_with(Default::default)
+                    .insert(load, range);
+            }
+        }
         self.projection(load, 2, ValueType::Rust(ty))
     }
 
