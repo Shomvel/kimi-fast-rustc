@@ -71,7 +71,7 @@ pub struct ScalarAbi {
 
 impl ScalarAbi {
     pub fn is_supported(self) -> bool {
-        matches!(self.bits, 1 | 8 | 16 | 32 | 64)
+        matches!(self.bits, 1 | 8 | 16 | 32 | 64 | 128)
             && (self.bits != 1 || self.extension == CastExtension::Zero)
     }
 

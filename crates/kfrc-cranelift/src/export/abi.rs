@@ -130,7 +130,7 @@ impl Exporter<'_, '_> {
                 .is_some_and(|&value| self.storage_source(value) == result)
     }
 
-    /// The raw-integer lane of a directly passed aggregate of 1, 2, 4 or 8
+    /// The raw-integer lane of a directly passed aggregate of 1, 2, 4, 8 or 16
     /// bytes.
     fn direct_aggregate_scalar(&self, ty: TyId) -> Result<Scalar, LowerError> {
         if matches!(self.graph.oracle.shape(ty), TypeShape::Float { .. }) {
@@ -140,7 +140,7 @@ impl Exporter<'_, '_> {
         }
         let layout = self.layout_of(ty)?;
         match layout.size {
-            1 | 2 | 4 | 8 => Ok(Scalar {
+            1 | 2 | 4 | 8 | 16 => Ok(Scalar {
                 bits: (layout.size * 8) as u8,
                 signed: false,
             }),
@@ -368,9 +368,14 @@ impl Exporter<'_, '_> {
         }
         let address = match self.scalar_of_type(ty) {
             Ok(scalar) => {
-                let value = self.operand(node, 64)?;
                 let address = self.new_stack_storage_of(ty)?;
-                self.store_raw_bytes(address, 0, scalar.bits / 8, value);
+                if scalar.bits == 128 {
+                    let value = self.operand(node, 128)?;
+                    self.store_at(value, address, 0);
+                } else {
+                    let value = self.operand(node, 64)?;
+                    self.store_raw_bytes(address, 0, scalar.bits / 8, value);
+                }
                 address
             }
             Err(_) => self.address(node)?,

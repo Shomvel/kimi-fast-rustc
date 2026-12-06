@@ -48,7 +48,7 @@ impl Builder<'_> {
                 | TypeShape::Unit
                 | TypeShape::Never
                 | TypeShape::FunctionItem { .. } => {}
-                TypeShape::Int { width, .. } if *width != IntegerWidth::W128 => {}
+                TypeShape::Int { .. } => {}
                 TypeShape::Reference { .. } | TypeShape::RawPointer { .. } => {
                     if let Some(fields) = types.field_types(ty, None) {
                         pending.extend(fields);

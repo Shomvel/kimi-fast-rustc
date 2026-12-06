@@ -344,7 +344,8 @@ impl Analysis<'_, '_, '_> {
                             let loaded = self.exporter.scalar_of_node(result);
                             match loaded.map_err(|_| "untyped load")?.bits {
                                 0 => {}
-                                bits => lanes.push((offset, bits / 8)),
+                                bits if bits <= 64 => lanes.push((offset, bits / 8)),
+                                _ => return Err("128-bit load"),
                             }
                         }
                     }
@@ -352,7 +353,8 @@ impl Analysis<'_, '_, '_> {
                         let stored = self.exporter.scalar_of_node(graph.input(user, 2));
                         match stored.map_err(|_| "untyped store")?.bits {
                             0 => {}
-                            bits => lanes.push((offset, bits / 8)),
+                            bits if bits <= 64 => lanes.push((offset, bits / 8)),
+                            _ => return Err("128-bit store"),
                         }
                     }
                     (Opcode::SlotLive | Opcode::SlotDead, 1) => {}

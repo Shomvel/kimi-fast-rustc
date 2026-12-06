@@ -134,6 +134,7 @@ impl<'tcx> Converter<'tcx> {
             16 => self.tcx.types.u16,
             32 => self.tcx.types.u32,
             64 => self.tcx.types.u64,
+            128 => self.tcx.types.u128,
             _ => {
                 return Err(format!(
                     "bit intrinsic on {bits}-bit integer is not implemented"

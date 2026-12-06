@@ -809,13 +809,9 @@ fn unsupported_index_width_is_rejected_by_s_and_by_the_standalone_range_query() 
         0,
         ValueType::Control,
     );
-    // This checks analysis conservatism outside the supported S subset. It
-    // must never be presented as a verified semantic execution fixture.
-    let error = verify_graph(&mut f.graph).unwrap_err();
-    assert!(
-        matches!(error, crate::VerifyError::TypeMismatch { node, detail }
-        if node == index && detail == "type is outside the specialized value graph subset")
-    );
+    // W128 indices are valid in S, while MemoryLocations remains conservative
+    // above 64-bit offsets.
+    verify_graph(&mut f.graph).expect("u128 index is valid in S");
     let mut locations = MemoryLocations::new(&f.graph);
     assert_eq!(locations.location(&f.graph, address), None);
     assert!(!locations.disjoint(&f.graph, address, base));

@@ -175,7 +175,7 @@ fn direct_vector_call_fixture_is_rejected() {
 }
 
 #[test]
-fn unsupported_vector_width_and_u128_scalar_remain_rejected() {
+fn unsupported_vector_width_remains_rejected_and_u128_scalar_builds() {
     for scalar in [false, true] {
         let (mut types, _, _, vector) = vector_types();
         let ty = if scalar {
@@ -206,10 +206,14 @@ fn unsupported_vector_width_and_u128_scalar_remain_rejected() {
         let _arg = local(&mut builder, ty);
         builder.set_arg_count(1);
         builder.finish_block(Terminator::Return, false);
-        assert!(matches!(
-            build_graph(&builder.finish()),
-            Err(BuildError::Unsupported { .. })
-        ));
+        if scalar {
+            assert!(build_graph(&builder.finish()).is_ok());
+        } else {
+            assert!(matches!(
+                build_graph(&builder.finish()),
+                Err(BuildError::Unsupported { .. })
+            ));
+        }
     }
 }
 

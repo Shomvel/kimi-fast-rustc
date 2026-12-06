@@ -295,7 +295,7 @@ fn scalar_abi(
     } else {
         scalar.size(&tcx).bits()
     };
-    let bits = u8::try_from(bits).map_err(|_| "scalar ABI wider than 64 bits")?;
+    let bits = u8::try_from(bits).map_err(|_| "scalar ABI wider than 128 bits")?;
     let extension = match attributes.arg_ext {
         callconv::ArgExtension::None => CastExtension::None,
         callconv::ArgExtension::Zext => CastExtension::Zero,

@@ -69,6 +69,7 @@ pub(crate) fn integer_type(bits: u8) -> Option<Type> {
         16 => Some(types::I16),
         32 => Some(types::I32),
         64 => Some(types::I64),
+        128 => Some(types::I128),
         _ => None,
     }
 }
@@ -274,7 +275,7 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             }),
             TypeShape::Int { width, signed } => {
                 let bits = width.bits(64);
-                if bits > 64 {
+                if bits > 128 {
                     return Err(LowerError::Unsupported(format!("{bits}-bit integers")));
                 }
                 Ok(Scalar {
@@ -345,8 +346,18 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
         self.schedule.projections.get(&(node, index)).copied()
     }
 
-    /// A constant of `ty` from the low bits of `bits`.
-    pub(crate) fn integer_constant(&mut self, ty: Type, bits: u64) -> Value {
+    /// A constant of `ty` (up to `I128`) from the low bits of `bits`.
+    /// Never emits `iconst.i128` directly because Cranelift's egraph rules
+    /// (`opts/icmp.isle`) assume `iconst` types fit in 64 bits.
+    pub(crate) fn integer_constant_u128(&mut self, ty: Type, bits: u128) -> Value {
+        if ty == types::I128 {
+            let lo = bits as u64;
+            let hi = (bits >> 64) as u64;
+            let lo_v = self.builder.ins().iconst(types::I64, lo as i64);
+            let hi_v = self.builder.ins().iconst(types::I64, hi as i64);
+            return self.builder.ins().iconcat(lo_v, hi_v);
+        }
+        let bits = bits as u64;
         let masked = if ty.bits() >= 64 {
             bits
         } else {
@@ -405,9 +416,9 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
         match op {
             Opcode::Const => {
                 let scalar = self.scalar_of_node(node)?;
-                let bits = self.graph.constant_value(node) as u64;
+                let bits = self.graph.constant_value(node);
                 Ok(match scalar.ty() {
-                    Some(ty) => self.integer_constant(ty, bits),
+                    Some(ty) => self.integer_constant_u128(ty, bits),
                     None => self.builder.ins().iconst(types::I64, 0),
                 })
             }
@@ -417,7 +428,7 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                     .ok()
                     .and_then(Scalar::ty)
                     .unwrap_or(types::I64);
-                Ok(self.builder.ins().iconst(ty, 0))
+                Ok(self.integer_constant_u128(ty, 0))
             }
             _ if matches!(op, Opcode::Phi | Opcode::Projection) || op.is_fixed() => {
                 if self.scalar_of_node(node)?.bits == 0 {
@@ -548,7 +559,9 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                 let scalar = self.scalar_of_node(graph.input(node, 0))?;
                 let lhs = self.operand(graph.input(node, 0), scalar.bits)?;
                 let rhs = self.operand(graph.input(node, 1), scalar.bits)?;
-                let (product, overflow) = if scalar.signed {
+                let (product, overflow) = if scalar.bits == 128 {
+                    self.emit_mul_overflow_128(lhs, rhs, scalar.signed)
+                } else if scalar.signed {
                     self.builder.ins().smul_overflow(lhs, rhs)
                 } else {
                     self.builder.ins().umul_overflow(lhs, rhs)
@@ -576,6 +589,58 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
         };
         self.define(node, value);
         Ok(value)
+    }
+
+    /// Unsigned 128-bit multiplication with overflow flag, lowered without
+    /// external runtime helpers.
+    fn emit_umul_overflow_128(&mut self, a: Value, b: Value) -> (Value, Value) {
+        let (a_lo, a_hi) = self.builder.ins().isplit(a);
+        let (b_lo, b_hi) = self.builder.ins().isplit(b);
+        let p_lo = self.builder.ins().imul(a_lo, b_lo);
+        let p_lh = self.builder.ins().umulhi(a_lo, b_lo);
+        let (cross1, ov1) = self.builder.ins().umul_overflow(a_lo, b_hi);
+        let (cross2, ov2) = self.builder.ins().umul_overflow(a_hi, b_lo);
+        let (sum1, ov3) = self.builder.ins().uadd_overflow(p_lh, cross1);
+        let (p_hi, ov4) = self.builder.ins().uadd_overflow(sum1, cross2);
+        let zero64 = self.builder.ins().iconst(types::I64, 0);
+        let a_hi_nz = self.builder.ins().icmp(IntCC::NotEqual, a_hi, zero64);
+        let b_hi_nz = self.builder.ins().icmp(IntCC::NotEqual, b_hi, zero64);
+        let both_hi = self.builder.ins().band(a_hi_nz, b_hi_nz);
+        let ov12 = self.builder.ins().bor(ov1, ov2);
+        let ov34 = self.builder.ins().bor(ov3, ov4);
+        let ov1234 = self.builder.ins().bor(ov12, ov34);
+        let overflow = self.builder.ins().bor(ov1234, both_hi);
+        let product = self.builder.ins().iconcat(p_lo, p_hi);
+        (product, overflow)
+    }
+
+    fn emit_mul_overflow_128(&mut self, a: Value, b: Value, signed: bool) -> (Value, Value) {
+        if !signed {
+            return self.emit_umul_overflow_128(a, b);
+        }
+        let zero128 = self.integer_constant_u128(types::I128, 0);
+        let neg_a = self.builder.ins().icmp(IntCC::SignedLessThan, a, zero128);
+        let neg_b = self.builder.ins().icmp(IntCC::SignedLessThan, b, zero128);
+        let res_neg = self.builder.ins().bxor(neg_a, neg_b);
+        let neg_a_val = self.builder.ins().ineg(a);
+        let neg_b_val = self.builder.ins().ineg(b);
+        let abs_a = self.builder.ins().select(neg_a, neg_a_val, a);
+        let abs_b = self.builder.ins().select(neg_b, neg_b_val, b);
+        let (abs_prod, u_ovf) = self.emit_umul_overflow_128(abs_a, abs_b);
+        let neg_prod = self.builder.ins().ineg(abs_prod);
+        let product = self.builder.ins().select(res_neg, neg_prod, abs_prod);
+        let min_u128 = self.integer_constant_u128(types::I128, 1u128 << 127);
+        let gt_min = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, abs_prod, min_u128);
+        let ge_min = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, abs_prod, min_u128);
+        let range_ovf = self.builder.ins().select(res_neg, gt_min, ge_min);
+        let overflow = self.builder.ins().bor(u_ovf, range_ovf);
+        (product, overflow)
     }
 
     /// The comparison `node`, or its complement.
@@ -634,14 +699,33 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                 let scalar = self.scalar_of_node(node)?;
                 let lhs = self.operand(graph.input(node, 0), scalar.bits)?;
                 let rhs = self.operand(graph.input(node, 1), scalar.bits)?;
-                let ins = self.builder.ins();
-                let value = match op {
-                    Opcode::DivSigned => ins.sdiv(lhs, rhs),
-                    Opcode::DivUnsigned => ins.udiv(lhs, rhs),
-                    Opcode::RemSigned => ins.srem(lhs, rhs),
-                    _ => ins.urem(lhs, rhs),
-                };
-                self.define(node, value);
+                if scalar.bits == 128 {
+                    let symbol = match op {
+                        Opcode::DivSigned => "__divti3",
+                        Opcode::DivUnsigned => "__udivti3",
+                        Opcode::RemSigned => "__modti3",
+                        _ => "__umodti3",
+                    };
+                    let mut sig = ir::Signature::new(cranelift_codegen::isa::CallConv::SystemV);
+                    sig.params.push(ir::AbiParam::new(types::I128));
+                    sig.params.push(ir::AbiParam::new(types::I128));
+                    sig.returns.push(ir::AbiParam::new(types::I128));
+                    let sig_ref = self.signature_reference(sig);
+                    let func_ref = self.function_reference(symbol, sig_ref);
+                    let call = self.builder.ins().call(func_ref, &[lhs, rhs]);
+                    let value = self.builder.inst_results(call)[0];
+                    self.define(node, value);
+                    self.continue_in_new_block();
+                } else {
+                    let ins = self.builder.ins();
+                    let value = match op {
+                        Opcode::DivSigned => ins.sdiv(lhs, rhs),
+                        Opcode::DivUnsigned => ins.udiv(lhs, rhs),
+                        Opcode::RemSigned => ins.srem(lhs, rhs),
+                        _ => ins.urem(lhs, rhs),
+                    };
+                    self.define(node, value);
+                }
             }
             // Lifetime markers carry no code at this layer.
             Opcode::SlotLive | Opcode::SlotDead => {}
@@ -730,7 +814,7 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                         };
                         let input = graph.resolve(graph.input(phi, slot + 1));
                         let value = if graph.op(input) == Opcode::Undefined {
-                            self.builder.ins().iconst(ty, 0)
+                            self.integer_constant_u128(ty, 0)
                         } else {
                             self.operand(input, ty.bits() as u8)?
                         };

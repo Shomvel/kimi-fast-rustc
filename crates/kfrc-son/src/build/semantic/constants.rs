@@ -32,11 +32,7 @@ impl Builder<'_> {
     fn semantic_scalar_constant(&mut self, ty: TyId, bits: u128) -> Result<NodeId, BuildError> {
         match self.graph.oracle.shape(ty) {
             TypeShape::Never => return self.unsupported("uninhabited constant of Never"),
-            TypeShape::Float { .. }
-            | TypeShape::Int {
-                width: IntegerWidth::W128,
-                ..
-            } => {
+            TypeShape::Float { .. } => {
                 return self.unsupported(format!(
                     "unsupported semantic type {}",
                     self.graph.oracle.describe(ty)
@@ -421,9 +417,7 @@ impl Builder<'_> {
                 .and_then(|v| u32::try_from(v).ok())
                 .and_then(char::from_u32)
                 .is_some(),
-            TypeShape::Int { width, .. } => {
-                *width != IntegerWidth::W128 && layout.size == u64::from(width.bits(64)) / 8
-            }
+            TypeShape::Int { width, .. } => layout.size == u64::from(width.bits(64)) / 8,
             TypeShape::Reference { .. } | TypeShape::RawPointer { .. } => {
                 if !semantic.is_product(ty) {
                     layout.size == 8 && semantic.thin_pointee(ty).is_some()

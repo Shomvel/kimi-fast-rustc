@@ -289,7 +289,7 @@ fn verifier_rejects_bad_intrinsic_payload_width_and_types() {
     ] {
         assert!(verify_graph(&mut graph(op, payload, IntegerWidth::W8, false)).is_err());
     }
-    assert!(verify_graph(&mut graph(Opcode::BitReverse, 0, IntegerWidth::W128, false)).is_err());
+    assert!(verify_graph(&mut graph(Opcode::BitReverse, 0, IntegerWidth::W128, false)).is_ok());
     let mut g = graph(Opcode::BitCount, 0, IntegerWidth::W8, false);
     let n = intrinsic_node(&g);
     g.set_value_type(n, g.value_type(g.input(n, 0)).clone());

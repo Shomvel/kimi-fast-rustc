@@ -515,14 +515,20 @@ fn verify_integer_intrinsic(graph: &FunctionGraph, node: NodeId) -> Result<(), V
         }
         let ty = graph.rust_type(value)?;
         match graph.oracle.shape(ty) {
-            TypeShape::Int { width, signed } if matches!(width.bits(64), 8 | 16 | 32 | 64) => {
+            TypeShape::Int { width, signed }
+                if matches!(width.bits(64), 8 | 16 | 32 | 64 | 128) =>
+            {
                 Some((ty, width.bits(64), *signed))
             }
             _ => None,
         }
     };
-    let source = integer(inputs[0])
-        .ok_or_else(|| mismatch(node, "integer intrinsic requires an 8/16/32/64-bit integer"))?;
+    let source = integer(inputs[0]).ok_or_else(|| {
+        mismatch(
+            node,
+            "integer intrinsic requires an 8/16/32/64/128-bit integer",
+        )
+    })?;
     let result = integer(node)
         .ok_or_else(|| mismatch(node, "integer intrinsic requires an integer result"))?;
     let valid = match graph.op(node) {
@@ -1157,10 +1163,12 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
                         TypeShape::Int { width, .. } => Some(width.bits(64)),
                         _ => None,
                     })
-                    .filter(|width| matches!(*width, 8 | 16 | 32 | 64))
-                    .ok_or_else(|| mismatch(node, "Switch needs an 8/16/32/64-bit integer"))?;
+                    .filter(|width| matches!(*width, 8 | 16 | 32 | 64 | 128))
+                    .ok_or_else(|| {
+                        mismatch(node, "Switch needs an 8/16/32/64/128-bit integer")
+                    })?;
                 let cases = &graph.integer_switches[graph.payload(node) as usize];
-                let limit = (1u128 << width) - 1;
+                let limit = u128::MAX >> (128 - u32::from(width));
                 let mut seen = HashSet::default();
                 if cases.iter().any(|case| *case > limit || !seen.insert(*case)) {
                     return Err(mismatch(node, "Switch cases must be distinct input-width bits"));
@@ -1404,10 +1412,6 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
                         || matches!(
                             semantic.shape(*ty),
                             TypeShape::Float { .. }
-                                | TypeShape::Int {
-                                    width: kfrc_body::IntegerWidth::W128,
-                                    ..
-                                }
                                 | TypeShape::Other { .. }
                                 | TypeShape::Slice { .. }
                                 | TypeShape::Str
