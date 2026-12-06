@@ -432,3 +432,98 @@ fn verifier_rejects_bad_switch_contracts() {
         );
     }
 }
+
+#[test]
+fn char_equality_chain_forms_u32_switch_preserving_all_outcomes() {
+    let mut types = RecordedTypes::new();
+    let ch = types.intern(TypeShape::Char, Some(SizeAlign { size: 4, align: 4 }));
+    let u32_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: false,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let boolean = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut graph = FunctionGraph::new(
+        "char_switch",
+        FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        types,
+    );
+    graph.level = GraphLevel::Layout;
+    let start = graph.add_node(
+        Opcode::Start,
+        NodeId::NONE,
+        &[],
+        0,
+        ValueType::Tuple(vec![
+            ValueType::Control,
+            ValueType::Effect,
+            ValueType::Rust(ch),
+        ]),
+    );
+    graph.start = start;
+    let mut control = projection(&mut graph, start, 0, ValueType::Control);
+    let effect = projection(&mut graph, start, 1, ValueType::Effect);
+    let input = projection(&mut graph, start, 2, ValueType::Rust(ch));
+    let cases = [0x094Du128, 0x09CD, 0x0ACD, 0x0B4D, 0x0BCD];
+    let mut jumps = Vec::new();
+    let mut results = Vec::new();
+    for (idx, &case) in cases.iter().enumerate() {
+        let k = graph.add_constant(case, ch);
+        let cond = graph.add_node(
+            Opcode::Compare,
+            NodeId::NONE,
+            &[input, k],
+            ComparePredicate::Equal as u32,
+            ValueType::Rust(boolean),
+        );
+        let br = graph.add_node(
+            Opcode::If,
+            control,
+            &[cond],
+            0,
+            ValueType::Tuple(vec![ValueType::Control; 2]),
+        );
+        let yes = projection(&mut graph, br, 0, ValueType::Control);
+        let no = projection(&mut graph, br, 1, ValueType::Control);
+        jumps.push(graph.add_node(Opcode::Jump, yes, &[], 0, ValueType::Control));
+        results.push(graph.add_constant(idx as u128 + 1, u32_ty));
+        control = no;
+    }
+    jumps.push(graph.add_node(Opcode::Jump, control, &[], 0, ValueType::Control));
+    results.push(graph.add_constant(99, u32_ty));
+    let region = graph.add_node(Opcode::Region, NodeId::NONE, &jumps, 0, ValueType::Control);
+    let mut phi_inputs = vec![region];
+    phi_inputs.extend(results);
+    let result = graph.add_node(
+        Opcode::Phi,
+        NodeId::NONE,
+        &phi_inputs,
+        0,
+        ValueType::Rust(u32_ty),
+    );
+    graph.add_node(
+        Opcode::Return,
+        region,
+        &[effect, result],
+        0,
+        ValueType::Control,
+    );
+
+    verify_graph(&mut graph).unwrap();
+    let before = graph.clone();
+    let stats = super::run(&mut graph);
+    assert_eq!(stats.switches_created, 1);
+    assert_eq!(stats.cases_merged, cases.len());
+    verify_graph(&mut graph).unwrap();
+    for probe in [0u64, 0x094C, 0x094D, 0x09CD, 0x0ACD, 0x0B4D, 0x0BCD, 0x0BCE, 0x10FFFF] {
+        let old = Interpreter::new(&before).run(&[probe], &mut |_: &str, _: &[u64]| unreachable!());
+        let new = Interpreter::new(&graph).run(&[probe], &mut |_: &str, _: &[u64]| unreachable!());
+        assert_eq!(new, old, "probe={probe:#x}");
+    }
+}

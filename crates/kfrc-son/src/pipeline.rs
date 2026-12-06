@@ -29,6 +29,7 @@ pub struct OptimizeStats {
     pub calls_crossed_by_forwarding: usize,
     pub call_permissions_used: usize,
     pub effect_phis_crossed: usize,
+    pub forward_value_phis: usize,
     pub disjoint_writes_crossed: usize,
     pub location_node_visits: usize,
     pub location_budget_bailouts: usize,
@@ -145,6 +146,7 @@ pub fn optimize_graph(graph: &mut FunctionGraph) -> OptimizeStats {
         calls_crossed_by_forwarding: memory_stats.calls_crossed_by_forwarding,
         call_permissions_used: memory_stats.call_permissions_used,
         effect_phis_crossed: memory_stats.effect_phis_crossed,
+        forward_value_phis: memory_stats.value_phis_created,
         disjoint_writes_crossed: memory_stats.disjoint_writes_crossed,
         location_node_visits: memory_stats.location_node_visits,
         location_budget_bailouts: memory_stats.location_budget_bailouts,
@@ -270,6 +272,7 @@ pub fn optimize_specialized_graph(
         stats.calls_crossed_by_forwarding += after_control.calls_crossed_by_forwarding;
         stats.call_permissions_used += after_control.call_permissions_used;
         stats.effect_phis_crossed += after_control.effect_phis_crossed;
+        stats.forward_value_phis += after_control.forward_value_phis;
         stats.disjoint_writes_crossed += after_control.disjoint_writes_crossed;
         stats.location_node_visits += after_control.location_node_visits;
         stats.location_budget_bailouts += after_control.location_budget_bailouts;
@@ -537,6 +540,7 @@ fn eliminate_exposed_values(
     stats.calls_crossed_by_forwarding += memory.calls_crossed_by_forwarding;
     stats.call_permissions_used += memory.call_permissions_used;
     stats.effect_phis_crossed += memory.effect_phis_crossed;
+    stats.forward_value_phis += memory.value_phis_created;
     stats.disjoint_writes_crossed += memory.disjoint_writes_crossed;
     stats.location_node_visits += memory.location_node_visits;
     stats.location_budget_bailouts += memory.location_budget_bailouts;

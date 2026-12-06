@@ -69,27 +69,19 @@ pub(super) fn run(graph: &mut FunctionGraph) -> usize {
     let mut count = 0;
     for plan in plans {
         let source_ty = graph.rust_type(plan.value).unwrap();
-        let TypeShape::Int { width, signed } = *graph.oracle.shape(source_ty) else {
-            unreachable!()
-        };
         let (mut value, mut ty, mut low) = (plan.value, source_ty, plan.low);
-        if width.bits(64) < 32 {
-            // A modular narrow SUB needs a destructive byte/word ALU op and
-            // usually a copy on x86. Extend to the comparison's signed order
-            // first, then measure distance in u32, where negative distances
-            // exceed every narrow interval and LEA can compute the offset.
-            if signed != plan.signed {
-                let narrow = graph.oracle.intern(
+        match *graph.oracle.shape(source_ty) {
+            TypeShape::Char => {
+                // Convert `char` to ordinary `u32` so wrapping subtraction and
+                // bit clearing never produce values typed as `char`.
+                ty = graph.oracle.intern(
                     TypeShape::Int {
-                        width,
-                        signed: plan.signed,
+                        width: IntegerWidth::W32,
+                        signed: false,
                     },
-                    Some(SizeAlign {
-                        size: u64::from(width.bits(64) / 8),
-                        align: u64::from(width.bits(64) / 8),
-                    }),
+                    Some(SizeAlign { size: 4, align: 4 }),
                 );
-                if graph.oracle.scalar_validity(narrow).is_some() {
+                if graph.oracle.scalar_validity(ty).is_some() {
                     continue;
                 }
                 value = graph.add_node(
@@ -97,30 +89,60 @@ pub(super) fn run(graph: &mut FunctionGraph) -> usize {
                     NodeId::NONE,
                     &[value],
                     0,
-                    ValueType::Rust(narrow),
+                    ValueType::Rust(ty),
                 );
             }
-            ty = graph.oracle.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W32,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 4, align: 4 }),
-            );
-            if graph.oracle.scalar_validity(ty).is_some() {
-                continue;
+            TypeShape::Int { width, signed } if width.bits(64) < 32 => {
+                // A modular narrow SUB needs a destructive byte/word ALU op and
+                // usually a copy on x86. Extend to the comparison's signed order
+                // first, then measure distance in u32, where negative distances
+                // exceed every narrow interval and LEA can compute the offset.
+                if signed != plan.signed {
+                    let narrow = graph.oracle.intern(
+                        TypeShape::Int {
+                            width,
+                            signed: plan.signed,
+                        },
+                        Some(SizeAlign {
+                            size: u64::from(width.bits(64) / 8),
+                            align: u64::from(width.bits(64) / 8),
+                        }),
+                    );
+                    if graph.oracle.scalar_validity(narrow).is_some() {
+                        continue;
+                    }
+                    value = graph.add_node(
+                        Opcode::IntCast,
+                        NodeId::NONE,
+                        &[value],
+                        0,
+                        ValueType::Rust(narrow),
+                    );
+                }
+                ty = graph.oracle.intern(
+                    TypeShape::Int {
+                        width: IntegerWidth::W32,
+                        signed: false,
+                    },
+                    Some(SizeAlign { size: 4, align: 4 }),
+                );
+                if graph.oracle.scalar_validity(ty).is_some() {
+                    continue;
+                }
+                value = graph.add_node(
+                    Opcode::IntCast,
+                    NodeId::NONE,
+                    &[value],
+                    0,
+                    ValueType::Rust(ty),
+                );
+                if plan.signed && low & (1u64 << (width.bits(64) - 1)) != 0 {
+                    low |= u64::MAX << width.bits(64);
+                }
+                low &= u64::from(u32::MAX);
             }
-            value = graph.add_node(
-                Opcode::IntCast,
-                NodeId::NONE,
-                &[value],
-                0,
-                ValueType::Rust(ty),
-            );
-            if plan.signed && low & (1u64 << (width.bits(64) - 1)) != 0 {
-                low |= u64::MAX << width.bits(64);
-            }
-            low &= u64::from(u32::MAX);
+            TypeShape::Int { .. } => {}
+            _ => unreachable!(),
         }
         if plan.clear != 0 {
             let bits = match graph.oracle.shape(ty) {
@@ -169,7 +191,7 @@ pub(super) fn run(graph: &mut FunctionGraph) -> usize {
     count
 }
 
-fn projections(graph: &FunctionGraph, uses: &Uses, branch: NodeId) -> Option<[NodeId; 2]> {
+pub(super) fn projections(graph: &FunctionGraph, uses: &Uses, branch: NodeId) -> Option<[NodeId; 2]> {
     let mut edges = [NodeId::NONE; 2];
     if uses.of(branch).len() != 2 {
         return None;
@@ -208,7 +230,7 @@ fn jump_target(graph: &FunctionGraph, uses: &Uses, control: NodeId) -> Option<(N
     (graph.op(usage.user) == Opcode::Region).then_some((usage.user, slot))
 }
 
-fn next_branch(graph: &FunctionGraph, uses: &Uses, mut control: NodeId) -> Option<NodeId> {
+pub(super) fn next_branch(graph: &FunctionGraph, uses: &Uses, mut control: NodeId) -> Option<NodeId> {
     for _ in 0..8 {
         let next = control_user(graph, uses, control)?;
         if graph.op(next) == Opcode::If {
@@ -223,7 +245,7 @@ fn next_branch(graph: &FunctionGraph, uses: &Uses, mut control: NodeId) -> Optio
     None
 }
 
-fn failure(graph: &FunctionGraph, uses: &Uses, mut control: NodeId) -> Option<(NodeId, usize)> {
+pub(super) fn failure(graph: &FunctionGraph, uses: &Uses, mut control: NodeId) -> Option<(NodeId, usize)> {
     for _ in 0..8 {
         let (region, slot) = jump_target(graph, uses, control)?;
         if graph.inputs(region).len() > 1 {
@@ -234,7 +256,7 @@ fn failure(graph: &FunctionGraph, uses: &Uses, mut control: NodeId) -> Option<(N
     None
 }
 
-fn same_merge_values(
+pub(super) fn same_merge_values(
     graph: &FunctionGraph,
     uses: &Uses,
     region: NodeId,
@@ -246,10 +268,19 @@ fn same_merge_values(
             return true;
         }
         let phi = usage.user;
-        usage.kind() == UseKind::Operand(0)
-            && graph.op(phi) == Opcode::Phi
-            && graph.inputs(phi).len() == graph.inputs(region).len() + 1
-            && graph.resolve(graph.input(phi, a + 1)) == graph.resolve(graph.input(phi, b + 1))
+        if usage.kind() != UseKind::Operand(0)
+            || graph.op(phi) != Opcode::Phi
+            || graph.inputs(phi).len() != graph.inputs(region).len() + 1
+        {
+            return false;
+        }
+        let va = graph.resolve(graph.input(phi, a + 1));
+        let vb = graph.resolve(graph.input(phi, b + 1));
+        va == vb
+            || (graph.op(va) == Opcode::Const
+                && graph.op(vb) == Opcode::Const
+                && graph.value_type(va) == graph.value_type(vb)
+                && graph.constant_value(va) == graph.constant_value(vb))
     })
 }
 
@@ -353,16 +384,16 @@ fn comparison(graph: &FunctionGraph, branch: NodeId, pass: usize) -> Option<Comp
         inclusive = !inclusive;
     }
     let ty = graph.rust_type(value)?;
-    if graph.rust_type(constant) != Some(ty)
-        || graph.op(constant) != Opcode::Const
-        || graph.oracle.scalar_validity(ty).is_some()
-    {
+    if graph.rust_type(constant) != Some(ty) || graph.op(constant) != Opcode::Const {
         return None;
     }
-    let TypeShape::Int { width, .. } = graph.oracle.shape(ty) else {
-        return None;
+    let bits = match graph.oracle.shape(ty) {
+        TypeShape::Int { width, .. } if graph.oracle.scalar_validity(ty).is_none() => {
+            width.bits(64)
+        }
+        TypeShape::Char if !signed => 32,
+        _ => return None,
     };
-    let bits = width.bits(64);
     if !matches!(bits, 8 | 16 | 32 | 64) {
         return None;
     }

@@ -541,3 +541,122 @@ fn letter_bounds_share_the_widened_value_after_two_fusion_sweeps() {
         assert_eq!(new, old);
     }
 }
+
+#[test]
+fn char_letter_ranges_fuse_and_union_with_poison_preservation() {
+    let mut types = RecordedTypes::new();
+    let ch = types.intern(TypeShape::Char, Some(SizeAlign { size: 4, align: 4 }));
+    let u32_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: false,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let boolean = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut graph = FunctionGraph::new(
+        "char_range",
+        FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        types,
+    );
+    graph.level = GraphLevel::Layout;
+    let start = graph.add_node(
+        Opcode::Start,
+        NodeId::NONE,
+        &[],
+        0,
+        ValueType::Tuple(vec![
+            ValueType::Control,
+            ValueType::Effect,
+            ValueType::Rust(ch),
+        ]),
+    );
+    graph.start = start;
+    let control = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[start],
+        0,
+        ValueType::Control,
+    );
+    let effect = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[start],
+        1,
+        ValueType::Effect,
+    );
+    let input = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[start],
+        2,
+        ValueType::Rust(ch),
+    );
+    let mut cmp = |p: P, c: u32| {
+        let k = graph.add_constant(u128::from(c), ch);
+        graph.add_node(
+            Opcode::Compare,
+            NodeId::NONE,
+            &[input, k],
+            p as u32,
+            ValueType::Rust(boolean),
+        )
+    };
+    let lo_a = cmp(P::UnsignedGreaterEqual, b'A' as u32);
+    let hi_a = cmp(P::UnsignedLessEqual, b'Z' as u32);
+    let lo_b = cmp(P::UnsignedGreaterEqual, b'a' as u32);
+    let hi_b = cmp(P::UnsignedLessEqual, b'z' as u32);
+    let br = |graph: &mut FunctionGraph, ctl: NodeId, cond: NodeId| {
+        let n = graph.add_node(
+            Opcode::If,
+            ctl,
+            &[cond],
+            0,
+            ValueType::Tuple(vec![ValueType::Control; 2]),
+        );
+        [0, 1].map(|s| {
+            graph.add_node(
+                Opcode::Projection,
+                NodeId::NONE,
+                &[n],
+                s,
+                ValueType::Control,
+            )
+        })
+    };
+    let b1 = br(&mut graph, control, lo_a);
+    let b2 = br(&mut graph, b1[0], hi_a);
+    let f1 = [b1[1], b2[1]].map(|c| graph.add_node(Opcode::Jump, c, &[], 0, ValueType::Control));
+    let join_f1 = graph.add_node(Opcode::Region, NodeId::NONE, &f1, 0, ValueType::Control);
+    let b3 = br(&mut graph, join_f1, lo_b);
+    let b4 = br(&mut graph, b3[0], hi_b);
+    let ok = [b2[0], b4[0]].map(|c| graph.add_node(Opcode::Jump, c, &[], 0, ValueType::Control));
+    let ok_reg = graph.add_node(Opcode::Region, NodeId::NONE, &ok, 0, ValueType::Control);
+    let one = graph.add_constant(1, u32_ty);
+    graph.add_node(Opcode::Return, ok_reg, &[effect, one], 0, ValueType::Control);
+    let no = [b3[1], b4[1]].map(|c| graph.add_node(Opcode::Jump, c, &[], 0, ValueType::Control));
+    let no_reg = graph.add_node(Opcode::Region, NodeId::NONE, &no, 0, ValueType::Control);
+    let zero = graph.add_constant(0, u32_ty);
+    graph.add_node(Opcode::Return, no_reg, &[effect, zero], 0, ValueType::Control);
+
+    verify_graph(&mut graph).unwrap();
+    let before = graph.clone();
+    assert_eq!(super::run(&mut graph), 2);
+    crate::transforms::control::simplify::run(&mut graph).unwrap();
+    assert_eq!(super::run(&mut graph), 1);
+    crate::transforms::control::simplify::run(&mut graph).unwrap();
+    verify_graph(&mut graph).unwrap();
+    assert_eq!(graph.ids().filter(|&n| graph.op(n) == Opcode::If).count(), 1);
+    let mut inputs: Vec<u64> = (0..=127).collect();
+    inputs.extend([0x00B5, 0xD7FF, 0xE000, 0x10FFFF, u64::from(u32::MAX)]);
+    for value in inputs {
+        let old = Interpreter::new(&before).run(&[value], &mut |_: &str, _: &[u64]| unreachable!());
+        let new = Interpreter::new(&graph).run(&[value], &mut |_: &str, _: &[u64]| unreachable!());
+        assert_eq!(new, old, "value={value:#x}");
+    }
+}

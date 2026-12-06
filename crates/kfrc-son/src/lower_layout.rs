@@ -114,6 +114,8 @@ pub struct LayoutStats {
     pub byte_ladder_budget_exhausted: bool,
     pub loops_peeled: usize,
     pub loop_peel_nodes_added: usize,
+    pub range_tests_folded: usize,
+    pub bitmasks_folded: usize,
 }
 
 /// Target-dependent code size policy; this does not change Rust value semantics.
@@ -211,7 +213,9 @@ fn lower_validated(
     let mut stats = lowering.stats;
     candidate.level = GraphLevel::Layout;
     stats.private_lane_allocations = lane_promotion::run(&mut candidate);
-    cleanup::run(&mut candidate)?;
+    let cleaned = cleanup::run(&mut candidate)?;
+    stats.range_tests_folded += cleaned.range_tests;
+    stats.bitmasks_folded += cleaned.bitmasks;
     let packs = whole_pack::run(&mut candidate, options.max_unrolled_memory_bytes);
     stats.whole_packs_combined = packs.groups;
     stats.whole_pack_byte_loads_removed = packs.byte_loads_removed;
@@ -229,7 +233,9 @@ fn lower_validated(
     stats.layout_threading_node_visits = threaded.node_visits;
     if threaded.regions_threaded + threaded.control_spines_collapsed + threaded.checks_hoisted != 0
     {
-        cleanup::run_after_control(&mut candidate)?;
+        let cleaned = cleanup::run_after_control(&mut candidate)?;
+        stats.range_tests_folded += cleaned.range_tests;
+        stats.bitmasks_folded += cleaned.bitmasks;
     }
     static LOOP_PEEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *LOOP_PEEL.get_or_init(|| std::env::var("KFRC_LOOP_PEEL").as_deref() != Ok("0")) {
@@ -237,7 +243,9 @@ fn lower_validated(
         stats.loops_peeled = peeled.loops;
         stats.loop_peel_nodes_added = peeled.nodes_added;
         if peeled.loops != 0 {
-            cleanup::run(&mut candidate)?;
+            let cleaned = cleanup::run(&mut candidate)?;
+            stats.range_tests_folded += cleaned.range_tests;
+            stats.bitmasks_folded += cleaned.bitmasks;
         }
     }
     let ladders = crate::transforms::control::byte_ladders::run(&mut candidate);

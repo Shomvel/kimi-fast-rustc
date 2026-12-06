@@ -20,6 +20,9 @@ mod static_loads;
 #[path = "range_tests.rs"]
 mod range_tests;
 
+#[path = "bitmask_tests.rs"]
+mod bitmask_tests;
+
 #[path = "constant_stores.rs"]
 mod constant_stores;
 
@@ -100,9 +103,16 @@ fn bit_conditions(graph: &mut FunctionGraph) -> bool {
     changed
 }
 
-pub(super) fn run(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CleanupStats {
+    pub range_tests: usize,
+    pub bitmasks: usize,
+}
+
+pub(super) fn run(graph: &mut FunctionGraph) -> Result<CleanupStats, LayoutError> {
     debug_assert_eq!(graph.level, GraphLevel::Layout);
     address_cse::run(graph);
+    let mut cleanup_stats = CleanupStats::default();
     let mut changed_since_instcombine = false;
     let mut changed_since_address_cse = false;
     for _ in 0..2 {
@@ -114,10 +124,14 @@ pub(super) fn run(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
         let bit_changed = bit_conditions(graph);
         let cond = conditions::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
         let ranges = range_tests::run(graph);
+        let bitmasks = bitmask_tests::run(graph);
+        cleanup_stats.range_tests += ranges;
+        cleanup_stats.bitmasks += bitmasks;
         let stats = simplify::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
         changed_since_instcombine = bit_changed
             || cond.conditions_folded != 0
             || ranges != 0
+            || bitmasks != 0
             || stats.branches_folded != 0
             || stats.predecessor_edges_removed != 0
             || stats.nodes_removed != 0
@@ -152,13 +166,14 @@ pub(super) fn run(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
     if dirty {
         graph.compact();
     }
-    Ok(())
+    Ok(cleanup_stats)
 }
 
 /// Lighter cleanup after L-level control threading, which splits regions and
 /// pure expressions without introducing new stack slots or constant loads.
-pub(super) fn run_after_control(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
+pub(super) fn run_after_control(graph: &mut FunctionGraph) -> Result<CleanupStats, LayoutError> {
     debug_assert_eq!(graph.level, GraphLevel::Layout);
+    let mut cleanup_stats = CleanupStats::default();
     let mut changed_since_instcombine = false;
     let mut any_changed = false;
     for _ in 0..2 {
@@ -167,10 +182,14 @@ pub(super) fn run_after_control(graph: &mut FunctionGraph) -> Result<(), LayoutE
         let bit_changed = bit_conditions(graph);
         let cond = conditions::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
         let ranges = range_tests::run(graph);
+        let bitmasks = bitmask_tests::run(graph);
+        cleanup_stats.range_tests += ranges;
+        cleanup_stats.bitmasks += bitmasks;
         let stats = simplify::run(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
         changed_since_instcombine = bit_changed
             || cond.conditions_folded != 0
             || ranges != 0
+            || bitmasks != 0
             || stats.branches_folded != 0
             || stats.predecessor_edges_removed != 0
             || stats.nodes_removed != 0
@@ -198,5 +217,5 @@ pub(super) fn run_after_control(graph: &mut FunctionGraph) -> Result<(), LayoutE
     if dirty {
         graph.compact();
     }
-    Ok(())
+    Ok(cleanup_stats)
 }
