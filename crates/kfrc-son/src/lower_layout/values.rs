@@ -52,6 +52,7 @@ impl LayoutLowering<'_> {
                     .collect::<Result<_, _>>()?;
                 if op == Opcode::Aggregate
                     && let Some(chunks) = self.vector_chunk_count(ty)
+                    && values.iter().all(Self::can_pack_vector_value)
                 {
                     self.pack_vector_aggregate(ty, chunks, &values)?.parts
                 } else {

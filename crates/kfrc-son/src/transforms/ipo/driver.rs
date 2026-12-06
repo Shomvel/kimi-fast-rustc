@@ -134,13 +134,31 @@ pub(super) fn run(
                 continue;
             }
         }
-        let policy = pricing.policy(costs.policy, call);
-        let temperature = pricing.temperature(call);
         let target = &caller.callees[caller.payload(call) as usize];
         let always = provider.always_inline(&target.symbol);
-        let original_size = provider
-            .preparation_graph(&target.symbol)
-            .map_or(0, FunctionGraph::live_count);
+        let source_opt = provider.preparation_graph(&target.symbol);
+        let callee_cold = caller
+            .callee_hints
+            .get(&target.symbol)
+            .is_some_and(|hints| hints.cold)
+            || source_opt.is_some_and(|source| source.is_cold);
+        let callee_cold_in_warm = callee_cold && !caller.is_cold;
+        let base_temp = pricing.temperature(call);
+        let temperature = if callee_cold_in_warm && base_temp == super::InlineTemperature::Hot {
+            super::InlineTemperature::Ordinary
+        } else {
+            base_temp
+        };
+        let policy = match (costs.policy, pricing.policy(costs.policy, call)) {
+            (
+                InlineCostPolicy::CallSiteResidual { max_growth, .. },
+                InlineCostPolicy::Residual { .. },
+            ) if callee_cold_in_warm && base_temp == super::InlineTemperature::Hot => {
+                InlineCostPolicy::Residual { max_growth }
+            }
+            (_, other) => other,
+        };
+        let original_size = source_opt.map_or(0, FunctionGraph::live_count);
         let mut size = original_size;
         let mut estimate = costs.estimate(&target.symbol, provider);
         let call_units = costs.call_units(caller, call);

@@ -80,6 +80,7 @@ fn reachable(graphs: &CrateGraphs, roots: &BTreeSet<String>) -> BTreeSet<String>
 struct PreparedGraphs<'a> {
     graphs: &'a CrateGraphs,
     ready: &'a BTreeSet<String>,
+    sole_call_sites: &'a BTreeSet<String>,
 }
 
 impl GraphProvider for PreparedGraphs<'_> {
@@ -91,6 +92,10 @@ impl GraphProvider for PreparedGraphs<'_> {
 
     fn always_inline(&self, symbol: &str) -> bool {
         self.graphs.always_inline.contains(symbol)
+    }
+
+    fn sole_call_site(&self, symbol: &str) -> bool {
+        self.ready.contains(symbol) && self.sole_call_sites.contains(symbol)
     }
 }
 
@@ -124,6 +129,7 @@ struct ParallelCgsccStore {
     ready: Vec<AtomicBool>,
     no_inline: BTreeSet<String>,
     always_inline: BTreeSet<String>,
+    sole_call_sites: BTreeSet<String>,
     all_body_symbols: BTreeSet<String>,
 }
 
@@ -141,6 +147,14 @@ impl GraphProvider for ParallelCgsccStore {
 
     fn always_inline(&self, symbol: &str) -> bool {
         self.always_inline.contains(symbol)
+    }
+
+    fn sole_call_site(&self, symbol: &str) -> bool {
+        self.sole_call_sites.contains(symbol)
+            && self
+                .sym_to_idx
+                .get(symbol)
+                .is_some_and(|&idx| self.ready[idx].load(Ordering::Acquire))
     }
 }
 
@@ -376,7 +390,7 @@ fn run(
         .map(|symbol| graphs.bodies[symbol].len())
         .sum();
     let limit = limits.preparation_account(reachable_nodes);
-    run_with_reachable(graphs, &reachable_set, limit, policy, &limits, pool)
+    run_with_reachable(graphs, roots, &reachable_set, limit, policy, &limits, pool)
 }
 
 #[cfg(test)]
@@ -389,7 +403,7 @@ fn run_with_configuration(
 ) -> Result<report::Summary, CompileError> {
     let reachable_set = reachable(graphs, roots);
     let pool = WorkPool::new(1);
-    run_with_reachable(graphs, &reachable_set, limit, policy, limits, &pool)
+    run_with_reachable(graphs, roots, &reachable_set, limit, policy, limits, &pool)
 }
 
 fn commit_attempt(
@@ -469,17 +483,45 @@ fn resolve_pending_complete(graphs: &mut CrateGraphs, pending: Vec<PendingComple
     graphs.inlining_complete.extend(newly_complete);
 }
 
+fn initial_sole_call_sites(graphs: &CrateGraphs, reachable: &BTreeSet<String>) -> BTreeSet<String> {
+    graphs
+        .internal
+        .iter()
+        .filter(|symbol| {
+            !graphs.address_taken.contains(*symbol)
+                && graphs.call_sites.get(*symbol).is_some_and(|callers| {
+                    callers
+                        .iter()
+                        .filter(|(caller, _)| reachable.contains(*caller))
+                        .map(|(_, count)| *count)
+                        .sum::<usize>()
+                        == 1
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+fn prune_dead_call_sites(graphs: &mut CrateGraphs, roots: &BTreeSet<String>) {
+    let live = reachable(graphs, roots);
+    for callers in graphs.call_sites.values_mut() {
+        callers.retain(|caller, _| live.contains(caller));
+    }
+}
+
 fn run_serial(
     graphs: &mut CrateGraphs,
+    roots: &BTreeSet<String>,
+    reachable: &BTreeSet<String>,
     dag: &schedule::Dag,
-    reachable_len: usize,
     limit: usize,
     policy: kfrc_son::InlineCostPolicy,
     limits: &inline_cost::Limits,
 ) -> Result<report::Summary, CompileError> {
+    let sole_call_sites = initial_sole_call_sites(graphs, reachable);
     let mut summary = report::Summary::new(
         graphs.bodies.len(),
-        reachable_len,
+        reachable.len(),
         dag.components.len(),
         limit,
     );
@@ -506,6 +548,7 @@ fn run_serial(
                 let provider = PreparedGraphs {
                     graphs,
                     ready: &ready,
+                    sole_call_sites: &sole_call_sites,
                 };
                 has_ready_or_unready_callees(source, &provider)
             };
@@ -522,6 +565,7 @@ fn run_serial(
                 let provider = PreparedGraphs {
                     graphs,
                     ready: &ready,
+                    sole_call_sites: &sole_call_sites,
                 };
                 prepare(source, &provider, &mut work, policy, limits)?
             };
@@ -538,6 +582,7 @@ fn run_serial(
     }
     if summary.published != 0 {
         graphs.collect_references();
+        prune_dead_call_sites(graphs, roots);
     }
     resolve_pending_complete(graphs, pending_complete);
     summary.work_used = work.used;
@@ -564,6 +609,7 @@ struct KahnQueue {
 
 fn run_with_reachable(
     graphs: &mut CrateGraphs,
+    roots: &BTreeSet<String>,
     reachable: &BTreeSet<String>,
     limit: usize,
     policy: kfrc_son::InlineCostPolicy,
@@ -572,11 +618,12 @@ fn run_with_reachable(
 ) -> Result<report::Summary, CompileError> {
     let dag = schedule::dag(&graphs.bodies, reachable);
     if pool.threads() <= 1 || dag.components.len() <= 1 || limit < limits.invocation_nodes {
-        return run_serial(graphs, &dag, reachable.len(), limit, policy, limits);
+        return run_serial(graphs, roots, reachable, &dag, limit, policy, limits);
     }
 
     // Move reachable bodies into the lock-free Kahn store; non-reachable bodies
     // remain untouched in `graphs.bodies`.
+    let sole_call_sites = initial_sole_call_sites(graphs, reachable);
     let all_body_symbols: BTreeSet<String> = graphs.bodies.keys().cloned().collect();
     let mut sym_to_idx = HashMap::default();
     let mut sources = Vec::with_capacity(reachable.len());
@@ -617,6 +664,7 @@ fn run_with_reachable(
         ready: ready_flags,
         no_inline: graphs.no_inline.clone(),
         always_inline: graphs.always_inline.clone(),
+        sole_call_sites,
         all_body_symbols,
     });
     let queue = Arc::new((
@@ -782,7 +830,7 @@ fn run_with_reachable(
         })
         .sum();
     if total_used > limit {
-        return run_serial(graphs, &dag, reachable.len(), limit, policy, limits);
+        return run_serial(graphs, roots, reachable, &dag, limit, policy, limits);
     }
 
     // Commit outcomes in deterministic bottom-up topological order.
@@ -849,6 +897,7 @@ fn run_with_reachable(
     }
     if summary.published != 0 {
         graphs.collect_references();
+        prune_dead_call_sites(graphs, roots);
     }
     resolve_pending_complete(graphs, pending_complete);
     summary.work_used = work.used;

@@ -23,6 +23,14 @@ fn whole_sink(
     ) || (matches!(kind, UseKind::Operand(index) if index > 0) && owned_phis.contains(&user))
 }
 
+fn is_vector_aggregate(graph: &FunctionGraph, node: NodeId) -> bool {
+    graph.op(node) == Opcode::Aggregate
+        && matches!(
+            graph.value_type(node),
+            ValueType::Rust(ty) if graph.oracle.semantic().vector_layout(*ty).is_some()
+        )
+}
+
 /// Whether `node` reaches only whole-value sinks (possibly wrapped inside
 /// `MakeVariant`/`Aggregate` constructors that themselves reach only whole sinks).
 fn only_whole_sinks(
@@ -49,7 +57,8 @@ fn only_whole_sinks(
             if matches!(
                 graph.op(use_.user),
                 Opcode::MakeVariant | Opcode::Aggregate
-            ) && matches!(use_.kind(), UseKind::Operand(_))
+            ) && !is_vector_aggregate(graph, use_.user)
+                && matches!(use_.kind(), UseKind::Operand(_))
                 && budget > 0
             {
                 budget -= 1;
@@ -95,7 +104,9 @@ fn safe_for_hybrid_owned(
                     stack.push(use_.user);
                 }
                 Opcode::MakeVariant | Opcode::Aggregate
-                    if matches!(use_.kind(), UseKind::Operand(_)) && budget > 0 =>
+                    if !is_vector_aggregate(graph, use_.user)
+                        && matches!(use_.kind(), UseKind::Operand(_))
+                        && budget > 0 =>
                 {
                     budget -= 1;
                     stack.push(use_.user);

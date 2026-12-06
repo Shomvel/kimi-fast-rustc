@@ -127,6 +127,20 @@ impl LayoutLowering<'_> {
         }
     }
 
+    pub(super) fn can_pack_vector_value(value: &Value) -> bool {
+        match &value.parts {
+            Parts::Omitted | Parts::Scalar(_) | Parts::VectorChunks(_) => true,
+            Parts::Fields(values) => values.iter().all(Self::can_pack_vector_value),
+            Parts::Repeat {
+                element, overrides, ..
+            } => {
+                Self::can_pack_vector_value(element)
+                    && overrides.values().all(Self::can_pack_vector_value)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn pack_vector_aggregate(
         &mut self,
         ty: TyId,

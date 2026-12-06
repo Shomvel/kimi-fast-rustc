@@ -56,10 +56,12 @@ impl Pricing {
                 hot_growth,
                 ..
             } => InlineCostPolicy::Residual {
-                max_growth: if self.temperature(call) == InlineTemperature::Hot {
-                    hot_growth.min(max_growth.saturating_add(self.hot_remaining))
-                } else {
-                    max_growth
+                max_growth: match self.temperature(call) {
+                    InlineTemperature::Hot => {
+                        hot_growth.min(max_growth.saturating_add(self.hot_remaining))
+                    }
+                    InlineTemperature::Cold => 0,
+                    InlineTemperature::Ordinary | InlineTemperature::Unknown => max_growth,
                 },
             },
             policy => policy,
@@ -153,6 +155,24 @@ impl Pricing {
         units *= 4;
         self.remaining -= units;
         self.work += units;
+        if graph.is_cold {
+            return Some(
+                graph
+                    .ids()
+                    .filter(|&node| graph.op(node) == Opcode::Call)
+                    .map(|node| {
+                        let sym = &graph.callees[graph.payload(node) as usize].symbol;
+                        let hints = graph.callee_hints.get(sym).copied().unwrap_or_default();
+                        let temp = if hints.noreturn {
+                            InlineTemperature::Cold
+                        } else {
+                            InlineTemperature::Ordinary
+                        };
+                        (node, temp)
+                    })
+                    .collect(),
+            );
+        }
         let cfg = ControlFlow::new(graph);
         let count = cfg.order.len();
         let mut cold = vec![false; count];
@@ -209,11 +229,23 @@ impl Pricing {
                 .ids()
                 .filter(|&node| graph.op(node) == Opcode::Call)
                 .map(|node| {
-                    let temperature = match cfg.position.get(&node).copied() {
-                        None => InlineTemperature::Cold,
-                        Some(index) if cold[index] => InlineTemperature::Cold,
-                        Some(index) if hot[index] => InlineTemperature::Hot,
-                        _ => InlineTemperature::Ordinary,
+                    let sym = &graph.callees[graph.payload(node) as usize].symbol;
+                    let hints = graph.callee_hints.get(sym).copied().unwrap_or_default();
+                    let temperature = if hints.noreturn {
+                        InlineTemperature::Cold
+                    } else {
+                        match cfg.position.get(&node).copied() {
+                            None => InlineTemperature::Cold,
+                            Some(index) if cold[index] => InlineTemperature::Cold,
+                            Some(index) if hot[index] => {
+                                if hints.cold {
+                                    InlineTemperature::Ordinary
+                                } else {
+                                    InlineTemperature::Hot
+                                }
+                            }
+                            _ => InlineTemperature::Ordinary,
+                        }
                     };
                     (node, temperature)
                 })
