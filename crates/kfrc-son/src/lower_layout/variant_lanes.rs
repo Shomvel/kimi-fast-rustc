@@ -249,6 +249,7 @@ impl LayoutLowering<'_> {
             Parts::Variant {
                 variant: VariantScalar::Direct(node),
                 variants: vec![Vec::new(); count],
+                storage: None,
             }
         } else if self.composite(ty) {
             let mut values = Vec::new();
@@ -415,6 +416,7 @@ impl LayoutLowering<'_> {
         let Parts::Variant {
             variant: target_scalar,
             variants: targets,
+            ..
         } = &target.parts
         else {
             return Err(LayoutError::Malformed("lane Phi target is not enum".into()));
@@ -491,6 +493,7 @@ impl LayoutLowering<'_> {
             Parts::Variant {
                 variant: source_scalar,
                 variants: sources,
+                ..
             } if sources.len() == targets.len() => {
                 self.graph
                     .set_input(target_scalar.node(), slot, source_scalar.node());

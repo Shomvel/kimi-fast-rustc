@@ -162,7 +162,14 @@ impl LayoutLowering<'_> {
         let previous_partition = self.partition;
         self.partition = self.graph.payload(node);
         let result = self.projections.find(self.graph, node, 2);
-        let value = if result.is_some_and(|value| self.encoded_values.contains(&value)) {
+        let value = if result.is_some_and(|value| self.whole_transport.contains(&value)) {
+            self.stats.whole_value_transports += 1;
+            let destination = self.snapshot_owned(address, ty, &mut control, &mut effect)?;
+            Value {
+                ty,
+                parts: Parts::OwnedStorage(destination),
+            }
+        } else if result.is_some_and(|value| self.encoded_values.contains(&value)) {
             self.decode_encoded(address, ty, &mut control, &mut effect)?
         } else if self.tag_only_loads.contains(&node) {
             Value {
@@ -174,6 +181,43 @@ impl LayoutLowering<'_> {
                     &mut effect,
                 )?),
             }
+        } else if let Some((value_node, inspect_demand)) = result.and_then(|value_node| {
+            self.hybrid_owned
+                .get(&value_node)
+                .cloned()
+                .map(|d| (value_node, d))
+        }) {
+            let storage = self.snapshot_owned(address, ty, &mut control, &mut effect)?;
+            let transport_fields = self
+                .boundary_transport
+                .get(&value_node)
+                .cloned()
+                .unwrap_or_default();
+            let full_demand = self.demand(value_node);
+            self.decode_variant_owned(
+                storage,
+                ty,
+                &mut control,
+                &mut effect,
+                &full_demand,
+                &inspect_demand,
+                &transport_fields,
+            )?
+        } else if let Some((value_node, fields)) = result.and_then(|value_node| {
+            self.boundary_transport
+                .get(&value_node)
+                .cloned()
+                .map(|f| (value_node, f))
+        }) {
+            let demand = self.demand(value_node);
+            self.decode_variant_with_transport(
+                address,
+                ty,
+                &mut control,
+                &mut effect,
+                &demand,
+                &fields,
+            )?
         } else {
             let demand = result.map(|value| self.demand(value)).unwrap_or_default();
             self.decode_fields_demand(address, ty, &mut control, &mut effect, &demand)?

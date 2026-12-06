@@ -198,6 +198,7 @@ impl LayoutLowering<'_> {
                 parts: Parts::Variant {
                     variant: self.variant_scalar(field_ty, raw),
                     variants: vec![Vec::new(); count],
+                    storage: None,
                 },
             };
             self.values.insert(node, value.clone());

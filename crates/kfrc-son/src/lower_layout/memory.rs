@@ -244,6 +244,26 @@ impl LayoutLowering<'_> {
             self.transport_boundary(node, ty, &mut control, &mut effect)?
         } else if self.encoded_values.contains(&node) {
             self.decode_encoded(node, ty, &mut control, &mut effect)?
+        } else if let Some(inspect_demand) = self.hybrid_owned.get(&node).cloned() {
+            let storage = if self.graph.op(source) == Opcode::Start {
+                self.snapshot_owned(node, ty, &mut control, &mut effect)?
+            } else {
+                node
+            };
+            let transport_fields = self
+                .boundary_transport
+                .get(&node)
+                .cloned()
+                .unwrap_or_default();
+            self.decode_variant_owned(
+                storage,
+                ty,
+                &mut control,
+                &mut effect,
+                &self.demand(node),
+                &inspect_demand,
+                &transport_fields,
+            )?
         } else if let Some(fields) = self.boundary_transport.get(&node).cloned() {
             self.decode_variant_with_transport(
                 node,
@@ -277,7 +297,12 @@ impl LayoutLowering<'_> {
                     "omitted value reached physical materialization".into(),
                 ));
             }
-            Parts::OpaqueStorage(source) | Parts::OwnedStorage(source) => {
+            Parts::OpaqueStorage(source)
+            | Parts::OwnedStorage(source)
+            | Parts::Variant {
+                storage: Some(source),
+                ..
+            } => {
                 let size = self
                     .graph
                     .oracle
@@ -347,7 +372,11 @@ impl LayoutLowering<'_> {
         // reads this source (and copies to sret for indirect returns); it does
         // not expose it as mutable by-value argument storage to another call.
         let address = if self.graph.op(consumer) == Opcode::Return
-            && let Parts::OwnedStorage(address) = value.parts
+            && let Parts::OwnedStorage(address)
+            | Parts::Variant {
+                storage: Some(address),
+                ..
+            } = value.parts
         {
             address
         } else {

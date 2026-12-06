@@ -184,7 +184,12 @@ impl LayoutLowering<'_> {
                     self.values.insert(node, value.clone());
                     for (slot, &incoming) in inputs.iter().enumerate().skip(1) {
                         let source = self.expand(incoming)?;
-                        let source_address = if let Parts::OwnedStorage(address) = source.parts {
+                        let source_address = if let Parts::OwnedStorage(address)
+                        | Parts::Variant {
+                            storage: Some(address),
+                            ..
+                        } = source.parts
+                        {
                             address
                         } else {
                             let destination = self.opaque_slot(ty)?;
@@ -302,7 +307,11 @@ impl LayoutLowering<'_> {
                 ValueType::Rust(scalar_ty),
             );
             let variant = self.variant_scalar(ty, scalar);
-            Parts::Variant { variant, variants }
+            Parts::Variant {
+                variant,
+                variants,
+                storage: None,
+            }
         } else if self.graph.oracle.semantic().is_enum(ty) {
             let count = self.graph.oracle.semantic().variant_count(ty).unwrap_or(0);
             let mut variants = Vec::new();
@@ -338,7 +347,11 @@ impl LayoutLowering<'_> {
                 ValueType::Rust(scalar_ty),
             );
             let variant = self.variant_scalar(ty, scalar);
-            Parts::Variant { variant, variants }
+            Parts::Variant {
+                variant,
+                variants,
+                storage: None,
+            }
         } else if let TypeShape::Array { element, length } = self.graph.oracle.shape(ty) {
             let (element, count) = (*element, *length);
             if count == 0 {
@@ -438,7 +451,11 @@ impl LayoutLowering<'_> {
                 )?;
                 return Ok(Value {
                     ty,
-                    parts: Parts::Variant { variant, variants },
+                    parts: Parts::Variant {
+                        variant,
+                        variants,
+                        storage: None,
+                    },
                 });
             }
             let count = self.graph.oracle.semantic().variant_count(ty).unwrap_or(0);
@@ -468,7 +485,11 @@ impl LayoutLowering<'_> {
                         .collect::<Result<_, _>>()?,
                 );
             }
-            Parts::Variant { variant, variants }
+            Parts::Variant {
+                variant,
+                variants,
+                storage: None,
+            }
         } else if self.composite(ty) {
             let fields = self
                 .graph
@@ -580,6 +601,7 @@ impl LayoutLowering<'_> {
                 Parts::Variant {
                     variant: target_index,
                     variants: targets,
+                    ..
                 },
                 Parts::KnownVariant {
                     variant,
@@ -610,10 +632,12 @@ impl LayoutLowering<'_> {
                 Parts::Variant {
                     variant: target_index,
                     variants: targets,
+                    ..
                 },
                 Parts::Variant {
                     variant: source_index,
                     variants: sources,
+                    ..
                 },
             ) if targets.len() == sources.len() => {
                 self.graph
@@ -683,7 +707,9 @@ impl LayoutLowering<'_> {
                     self.fill_phi_poison(field, slot)?;
                 }
             }
-            Parts::Variant { variant, variants } => {
+            Parts::Variant {
+                variant, variants, ..
+            } => {
                 let ty = self
                     .graph
                     .rust_type(variant.node())

@@ -66,6 +66,25 @@ fn conservative_type(graph: &FunctionGraph, ty: TyId, demand: Demand) -> Demand 
 }
 
 pub(super) fn analyze(graph: &FunctionGraph) -> HashMap<NodeId, Demand> {
+    analyze_with_policy(graph, None)
+}
+
+/// Field/tag demand from inspecting consumers only, ignoring pure whole-value
+/// transport sinks (`Return`, `StoreValue`, `Call`, `CallIndirect`, and
+/// `owned_phis`). Used together with `Parts::Variant { storage: Some(..) }` so
+/// large enums snapshotted into private storage only decode the fields actually
+/// inspected instead of recursively scalarizing every variant.
+pub(super) fn analyze_inspected(
+    graph: &FunctionGraph,
+    owned_phis: &HashSet<NodeId>,
+) -> HashMap<NodeId, Demand> {
+    analyze_with_policy(graph, Some(owned_phis))
+}
+
+fn analyze_with_policy(
+    graph: &FunctionGraph,
+    owned_phis: Option<&HashSet<NodeId>>,
+) -> HashMap<NodeId, Demand> {
     let mut demands: HashMap<_, _> = graph
         .ids()
         .filter(|&n| graph.rust_type(n).is_some())
@@ -109,6 +128,37 @@ pub(super) fn analyze(graph: &FunctionGraph) -> HashMap<NodeId, Demand> {
                 &mut demands,
                 &mut queue,
             ),
+            Opcode::Return if owned_phis.is_some() => {
+                // Operand 1 is the returned value (whole-value transport sink).
+                for (i, &input) in graph.inputs(node).iter().enumerate() {
+                    if i != 1 {
+                        add(input, Demand::All, &mut demands, &mut queue);
+                    }
+                }
+            }
+            Opcode::StoreValue if owned_phis.is_some() => {
+                // Operand 2 is the stored value (whole-value transport sink);
+                // operand 1 (destination address) is still fully demanded.
+                for (i, &input) in graph.inputs(node).iter().enumerate() {
+                    if i != 2 {
+                        add(input, Demand::All, &mut demands, &mut queue);
+                    }
+                }
+            }
+            Opcode::Call if owned_phis.is_some() => {
+                // Operands 1.. are by-value call arguments (whole-value sinks).
+                if let Some(&effect) = graph.inputs(node).first() {
+                    add(effect, Demand::All, &mut demands, &mut queue);
+                }
+            }
+            Opcode::CallIndirect if owned_phis.is_some() => {
+                // Operand 1 is the callee pointer; operands 2.. are by-value args.
+                for (i, &input) in graph.inputs(node).iter().enumerate().take(2) {
+                    if i == 1 || i == 0 {
+                        add(input, Demand::All, &mut demands, &mut queue);
+                    }
+                }
+            }
             _ => {
                 for &input in graph.inputs(node) {
                     add(input, Demand::All, &mut demands, &mut queue);
@@ -117,6 +167,9 @@ pub(super) fn analyze(graph: &FunctionGraph) -> HashMap<NodeId, Demand> {
         }
     }
     while let Some(node) = queue.pop() {
+        if owned_phis.is_some_and(|owned| owned.contains(&node)) {
+            continue;
+        }
         let demand = demands[&node].clone();
         let inputs = graph.inputs(node);
         let mut propagate = |input, demand| add(input, demand, &mut demands, &mut queue);

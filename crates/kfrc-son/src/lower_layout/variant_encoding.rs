@@ -81,7 +81,10 @@ impl LayoutLowering<'_> {
             self.encode_variant_fields(value.ty, *variant, fields, None, address, control, effect)?;
             return self.write_variant_tag(address, value.ty, *variant, control, effect);
         }
-        let Parts::Variant { variant, variants } = &value.parts else {
+        let Parts::Variant {
+            variant, variants, ..
+        } = &value.parts
+        else {
             unreachable!()
         };
         let variant = *variant;

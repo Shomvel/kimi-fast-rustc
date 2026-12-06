@@ -91,6 +91,7 @@ fn constructor_transports(
                 (Opcode::Return, UseKind::Operand(1))
                     | (Opcode::StoreValue, UseKind::Operand(2))
                     | (Opcode::Call, UseKind::Operand(1..))
+                    | (Opcode::CallIndirect, UseKind::Operand(2..))
             ) || (matches!(use_.kind(), UseKind::Operand(index) if index > 0)
                 && owned.contains(&use_.user))
         })
@@ -124,6 +125,7 @@ fn extractor_transports(
             if matches!(
                 (graph.op(use_.user), use_.kind()),
                 (Opcode::Call, UseKind::Operand(1..))
+                    | (Opcode::CallIndirect, UseKind::Operand(2..))
                     | (Opcode::Return, UseKind::Operand(1))
                     | (Opcode::StoreValue, UseKind::Operand(2))
             ) {
@@ -155,16 +157,11 @@ pub(super) fn select(
     encoded: &HashSet<NodeId>,
 ) -> Certificates {
     let cfg = ControlFlow::new(graph);
-    // Whole-function rejection is intentional for this first boundary snapshot
-    // representation: no static slot may be overwritten by another iteration.
-    if cfg
+    let has_cycle = cfg
         .predecessors
         .iter()
         .enumerate()
-        .any(|(index, preds)| preds.iter().any(|&pred| pred >= index))
-    {
-        return HashMap::default();
-    }
+        .any(|(index, preds)| preds.iter().any(|&pred| pred >= index));
     let uses = Uses::new(graph);
     let mut selected = HashMap::default();
     for root in graph.ids() {
@@ -174,7 +171,7 @@ pub(super) fn select(
         let source = graph.input(root, 0);
         if !matches!(
             (graph.op(source), graph.payload(root)),
-            (Opcode::Call, 2) | (Opcode::Start, 2..)
+            (Opcode::Call | Opcode::CallIndirect | Opcode::LoadValue, 2) | (Opcode::Start, 2..)
         ) {
             continue;
         }
@@ -231,7 +228,8 @@ pub(super) fn select(
                 }
                 if !(graph.oracle.semantic().is_enum(field_ty)
                     || graph.oracle.semantic().is_product(field_ty))
-                    || graph.oracle.size_align(field_ty)?.size == 0
+                    || field_size == 0
+                    || (has_cycle && field_size < 24)
                     || !supported_type(graph, field_ty, &mut HashSet::default())
                     || small_scalar_product(graph, field_ty)
                     || demands

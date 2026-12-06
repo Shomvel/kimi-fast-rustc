@@ -441,6 +441,31 @@ impl LayoutLowering<'_> {
         )
     }
 
+    /// Decode an enum whose bytes are already held in a private immutable
+    /// `StackSlot` (`storage`). Only fields demanded by `inspect_demand` are
+    /// decoded; whole-value sinks copy directly from `storage` (or sub-field
+    /// pointer slices of `storage`) with zero nested variant encoding.
+    pub(super) fn decode_variant_owned(
+        &mut self,
+        storage: NodeId,
+        ty: TyId,
+        control: &mut NodeId,
+        effect: &mut NodeId,
+        full_demand: &Demand,
+        inspect_demand: &Demand,
+        transport: &boundary_transport::Fields,
+    ) -> Result<Value, LayoutError> {
+        self.decode_variant_inner(
+            storage,
+            ty,
+            control,
+            effect,
+            inspect_demand,
+            Some((storage, full_demand)),
+            transport,
+        )
+    }
+
     pub(super) fn decode_variant_with_transport(
         &mut self,
         address: NodeId,
@@ -448,6 +473,19 @@ impl LayoutLowering<'_> {
         control: &mut NodeId,
         effect: &mut NodeId,
         demand: &Demand,
+        transport: &boundary_transport::Fields,
+    ) -> Result<Value, LayoutError> {
+        self.decode_variant_inner(address, ty, control, effect, demand, None, transport)
+    }
+
+    fn decode_variant_inner(
+        &mut self,
+        address: NodeId,
+        ty: TyId,
+        control: &mut NodeId,
+        effect: &mut NodeId,
+        demand: &Demand,
+        owned: Option<(NodeId, &Demand)>,
         transport: &boundary_transport::Fields,
     ) -> Result<Value, LayoutError> {
         let variant = self.read_variant_scalar(address, ty, control, effect)?;
@@ -491,9 +529,9 @@ impl LayoutLowering<'_> {
             }
             let layout_fields = self.fields(ty, Some(index as u32))?;
             if layout_fields.iter().enumerate().all(|(field, _)| {
-                demand
-                    .child(DemandKey::VariantField(index as u32, field as u32))
-                    .is_none()
+                let key = DemandKey::VariantField(index as u32, field as u32);
+                demand.child(key).is_none()
+                    && owned.is_none_or(|(_, full)| full.child(key).is_none())
             }) {
                 variants.push(
                     layout_fields
@@ -506,16 +544,50 @@ impl LayoutLowering<'_> {
             if only_variant == Some(index as u32) {
                 let mut fields = Vec::new();
                 for (field_index, field) in layout_fields.into_iter().enumerate() {
-                    let child =
-                        demand.child(DemandKey::VariantField(index as u32, field_index as u32));
-                    if child.is_none() {
+                    let key = DemandKey::VariantField(index as u32, field_index as u32);
+                    let child = demand.child(key);
+                    let full_child = owned.map(|(_, full)| full.child(key));
+                    if child.is_none() && full_child.as_ref().is_none_or(Demand::is_none) {
                         fields.push(self.omitted(field.ty));
                         continue;
                     }
-                    let address = self.field_address(address, field.offset, field.ty);
-                    fields.push(
-                        self.decode_fields_demand(address, field.ty, control, effect, &child)?,
-                    );
+                    let field_addr = self.field_address(address, field.offset, field.ty);
+                    if owned.is_some()
+                        && child.is_none()
+                        && self.composite(field.ty)
+                    {
+                        fields.push(Value {
+                            ty: field.ty,
+                            parts: Parts::OwnedStorage(field_addr),
+                        });
+                    } else if owned.is_some()
+                        && self.graph.oracle.semantic().is_enum(field.ty)
+                        && child != Demand::All
+                        && full_child.as_ref() == Some(&Demand::All)
+                    {
+                        fields.push(self.decode_variant_owned(
+                            field_addr,
+                            field.ty,
+                            control,
+                            effect,
+                            &Demand::All,
+                            &child,
+                            &boundary_transport::Fields::new(),
+                        )?);
+                    } else {
+                        let eff_demand = if child.is_none() {
+                            full_child.unwrap_or(Demand::All)
+                        } else {
+                            child
+                        };
+                        fields.push(self.decode_fields_demand(
+                            field_addr,
+                            field.ty,
+                            control,
+                            effect,
+                            &eff_demand,
+                        )?);
+                    }
                 }
                 variants.push(fields);
                 continue;
@@ -525,13 +597,34 @@ impl LayoutLowering<'_> {
             let mut shared_fields = Vec::new();
             let mut guarded = false;
             for (field_index, field) in layout_fields.iter().enumerate() {
-                let child = demand.child(DemandKey::VariantField(index as u32, field_index as u32));
+                let key = DemandKey::VariantField(index as u32, field_index as u32);
+                let child = demand.child(key);
+                let full_child = owned.map(|(_, full)| full.child(key));
+                // Sub-field inside private `owned` storage that is only
+                // transported whole needs no guard, no copy, and no Phi!
+                if owned.is_some()
+                    && child.is_none()
+                    && full_child.as_ref().is_some_and(|d| !d.is_none())
+                    && self.composite(field.ty)
+                {
+                    let field_addr = self.field_address(address, field.offset, field.ty);
+                    shared_fields.push(Some(Value {
+                        ty: field.ty,
+                        parts: Parts::OwnedStorage(field_addr),
+                    }));
+                    continue;
+                }
                 let shared = plan
                     .as_ref()
                     .is_some_and(|plan| plan.shares(index as u32, field_index))
-                    && !transport.contains(&(index as u32, field_index as u32));
+                    && !transport.contains(&(index as u32, field_index as u32))
+                    && !(owned.is_some()
+                        && self.graph.oracle.semantic().is_enum(field.ty)
+                        && full_child.as_ref() == Some(&Demand::All));
                 if !shared {
-                    guarded |= !child.is_none();
+                    let active =
+                        !child.is_none() || full_child.as_ref().is_some_and(|d| !d.is_none());
+                    guarded |= active;
                     shared_fields.push(None);
                     continue;
                 }
@@ -562,27 +655,74 @@ impl LayoutLowering<'_> {
             let mut yes_effect = original_effect;
             let mut fields = Vec::new();
             let mut lane_backed = Vec::new();
+            let mut field_demands = Vec::new();
             for (field_index, field) in layout_fields.into_iter().enumerate() {
                 lane_backed.push(shared_fields[field_index].is_some());
+                let key = DemandKey::VariantField(index as u32, field_index as u32);
+                let child = demand.child(key);
+                let full_child = owned.map(|(_, full)| full.child(key));
                 if let Some(shared) = shared_fields[field_index].take() {
                     fields.push(shared);
+                    field_demands.push(child);
                     continue;
                 }
-                let child = demand.child(DemandKey::VariantField(index as u32, field_index as u32));
-                if child.is_none() {
+                if child.is_none() && full_child.as_ref().is_none_or(Demand::is_none) {
                     fields.push(self.omitted(field.ty));
+                    field_demands.push(Demand::None);
                     continue;
                 }
-                let address = self.field_address(address, field.offset, field.ty);
-                fields.push(if transport.contains(&(index as u32, field_index as u32)) {
-                    self.capture_owned_field(address, field.ty, &mut yes, &mut yes_effect)?
+                let field_addr = self.field_address(address, field.offset, field.ty);
+                if transport.contains(&(index as u32, field_index as u32)) {
+                    if owned.is_some() {
+                        // Already inside a private immutable snapshot!
+                        fields.push(Value {
+                            ty: field.ty,
+                            parts: Parts::OwnedStorage(field_addr),
+                        });
+                    } else {
+                        fields.push(self.capture_owned_field(
+                            field_addr,
+                            field.ty,
+                            &mut yes,
+                            &mut yes_effect,
+                        )?);
+                    }
+                    field_demands.push(Demand::All);
+                } else if owned.is_some()
+                    && self.graph.oracle.semantic().is_enum(field.ty)
+                    && !child.is_none()
+                    && child != Demand::All
+                    && full_child.as_ref() == Some(&Demand::All)
+                {
+                    fields.push(self.decode_variant_owned(
+                        field_addr,
+                        field.ty,
+                        &mut yes,
+                        &mut yes_effect,
+                        &Demand::All,
+                        &child,
+                        &boundary_transport::Fields::new(),
+                    )?);
+                    field_demands.push(child);
                 } else {
-                    self.decode_fields_demand(address, field.ty, &mut yes, &mut yes_effect, &child)?
-                });
+                    let eff_demand = if child.is_none() {
+                        full_child.unwrap_or(Demand::All)
+                    } else {
+                        child
+                    };
+                    fields.push(self.decode_fields_demand(
+                        field_addr,
+                        field.ty,
+                        &mut yes,
+                        &mut yes_effect,
+                        &eff_demand,
+                    )?);
+                    field_demands.push(eff_demand);
+                }
             }
             let (region, merged_effect) = self.merge(yes, no, yes_effect, original_effect);
             let mut merged = Vec::new();
-            for (field_index, field) in fields.into_iter().enumerate() {
+            for ((field_index, field), child) in fields.into_iter().enumerate().zip(field_demands) {
                 if lane_backed[field_index] {
                     merged.push(field);
                     continue;
@@ -591,11 +731,19 @@ impl LayoutLowering<'_> {
                     merged.push(self.merge_owned_field(field, region, address));
                     continue;
                 }
-                let child = demand.child(DemandKey::VariantField(index as u32, field_index as u32));
-                let target = self.phi_tree_demand(field.ty, region, 3, &child)?;
+                let field_storage = match &field.parts {
+                    Parts::Variant { storage, .. } => *storage,
+                    _ => None,
+                };
+                let mut target = self.phi_tree_demand(field.ty, region, 3, &child)?;
                 let undefined = self.undefined_demand(field.ty, &child)?;
                 self.fill_phi(&target, &field, 1)?;
                 self.fill_phi(&target, &undefined, 2)?;
+                if let (Some(addr), Parts::Variant { storage, .. }) =
+                    (field_storage, &mut target.parts)
+                {
+                    *storage = Some(addr);
+                }
                 merged.push(target);
             }
             variants.push(merged);
@@ -604,7 +752,11 @@ impl LayoutLowering<'_> {
         }
         Ok(Value {
             ty,
-            parts: Parts::Variant { variant, variants },
+            parts: Parts::Variant {
+                variant,
+                variants,
+                storage: owned.map(|(s, _)| s),
+            },
         })
     }
 }

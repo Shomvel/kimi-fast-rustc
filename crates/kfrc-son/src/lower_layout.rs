@@ -191,10 +191,19 @@ fn lower_validated(
     let encoded_values = encoded::encoded_demands(&candidate);
     let demands = demand::analyze(&candidate);
     let owned_transport = owned_transport::select(&candidate, &demands);
+    let inspect_demands = demand::analyze_inspected(&candidate, &owned_transport);
     let array_transport = array_transport::select(&candidate, &owned_transport);
     let boundary_transport =
         boundary_transport::select(&candidate, &demands, &owned_transport, &encoded_values);
-    let whole_transport = transport::select(&candidate);
+    let whole_transport = transport::select(&candidate, &owned_transport);
+    let hybrid_owned = transport::select_hybrid_owned(
+        &candidate,
+        &demands,
+        &inspect_demands,
+        &whole_transport,
+        &owned_transport,
+        &encoded_values,
+    );
     let membership = switches::membership_policy();
     let t_pre = trace_timings.then(std::time::Instant::now);
     let mut lowering = LayoutLowering {
@@ -206,6 +215,7 @@ fn lower_validated(
         array_transport,
         boundary_transport,
         whole_transport,
+        hybrid_owned,
         track_enum_tag_ranges: membership == Membership::Typed,
         owned_phis: Vec::new(),
         stats: LayoutStats::default(),
@@ -388,6 +398,10 @@ enum Parts {
     Variant {
         variant: VariantScalar,
         variants: Vec<Vec<Value>>,
+        /// Optional private immutable snapshot backing the entire enum's bytes.
+        /// When present, whole-value materialization copies bytes directly
+        /// instead of branching over every variant and re-encoding leaves.
+        storage: Option<NodeId>,
     },
     /// A constructor owns only its active payload. Inactive fields become
     /// poison on demand; they never allocate a recursively expanded tree.
@@ -415,6 +429,7 @@ struct LayoutLowering<'a> {
     array_transport: HashSet<TyId>,
     boundary_transport: boundary_transport::Certificates,
     whole_transport: HashSet<NodeId>,
+    hybrid_owned: HashMap<NodeId, Demand>,
     track_enum_tag_ranges: bool,
     owned_phis: Vec<owned_transport::OwnedPhiInit>,
     stats: LayoutStats,
