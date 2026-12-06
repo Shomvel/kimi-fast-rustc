@@ -314,6 +314,15 @@ impl CodegenBackend for KfrcCodegenBackend {
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });
         let t_cgscc = cfg.phase_timings.then(std::time::Instant::now);
+        if codegen::scalar_clones::enabled() {
+            profile::measure("specialize_literal_calls_s", "crate", || {
+                graphs.specialize_literal_calls(&mut jobs)
+            })
+            .unwrap_or_else(|error| {
+                tcx.dcx()
+                    .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
+            });
+        }
         profile::measure("conditional_return_summaries_s", "crate", || {
             graphs.infer_conditional_returns()
         });

@@ -267,8 +267,14 @@ impl Exporter<'_, '_> {
         offset: u64,
         ty: Type,
     ) -> Result<Value, LowerError> {
+        let int_ty = if ty.is_float() {
+            integer_type(ty.bits() as u8)
+                .ok_or_else(|| LowerError::Malformed("unsupported float storage width".into()))?
+        } else {
+            ty
+        };
         let mut value = None;
-        for (lane, start, count) in self.storage_parts(storage, offset, ty)? {
+        for (lane, start, count) in self.storage_parts(storage, offset, int_ty)? {
             let mut part = self.builder.use_var(lane.variable);
             if start != lane.offset {
                 part = self
@@ -276,8 +282,8 @@ impl Exporter<'_, '_> {
                     .ins()
                     .ushr_imm_u(part, ((start - lane.offset) * 8) as i64);
             }
-            part = self.coerce(part, Scalar::ADDRESS, ty.bits() as u8);
-            if u32::from(count) * 8 < ty.bits() {
+            part = self.coerce(part, Scalar::ADDRESS, int_ty.bits() as u8);
+            if u32::from(count) * 8 < int_ty.bits() {
                 part = self
                     .builder
                     .ins()
@@ -294,7 +300,15 @@ impl Exporter<'_, '_> {
                 Some(previous) => self.builder.ins().bor(previous, part),
             });
         }
-        value.ok_or_else(|| LowerError::Malformed("empty storage access".into()))
+        let bits = value.ok_or_else(|| LowerError::Malformed("empty storage access".into()))?;
+        if ty.is_float() {
+            Ok(self
+                .builder
+                .ins()
+                .bitcast(ty, super::simd::simd_bitcast_flags(), bits))
+        } else {
+            Ok(bits)
+        }
     }
 
     /// Replace only the named bytes. A narrow write preserves every other
@@ -305,7 +319,18 @@ impl Exporter<'_, '_> {
         offset: u64,
         value: Value,
     ) -> Result<(), LowerError> {
-        let ty = self.builder.func.dfg.value_type(value);
+        let raw_ty = self.builder.func.dfg.value_type(value);
+        let (value, ty) = if raw_ty.is_float() {
+            let int_ty = integer_type(raw_ty.bits() as u8)
+                .ok_or_else(|| LowerError::Malformed("unsupported float storage width".into()))?;
+            let bits =
+                self.builder
+                    .ins()
+                    .bitcast(int_ty, super::simd::simd_bitcast_flags(), value);
+            (bits, int_ty)
+        } else {
+            (value, raw_ty)
+        };
         for (lane, start, count) in self.storage_parts(storage, offset, ty)? {
             let mut part = value;
             if start != offset {

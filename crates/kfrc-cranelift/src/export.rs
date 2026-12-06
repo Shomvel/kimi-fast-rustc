@@ -640,29 +640,46 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
                     self.define(node, product);
                     return Ok(product);
                 }
-                let lhs = self.operand(graph.input(node, 0), scalar.bits)?;
-                let rhs = self.operand(graph.input(node, 1), scalar.bits)?;
-                let ins = self.builder.ins();
-                match op {
-                    Opcode::Add => ins.iadd(lhs, rhs),
-                    Opcode::Sub => ins.isub(lhs, rhs),
-                    Opcode::Mul => ins.imul(lhs, rhs),
-                    Opcode::BitAnd => ins.band(lhs, rhs),
-                    Opcode::BitOr => ins.bor(lhs, rhs),
-                    _ => ins.bxor(lhs, rhs),
+                let lhs_node = graph.resolve(graph.input(node, 0));
+                let rhs_node = graph.resolve(graph.input(node, 1));
+                if op == Opcode::Mul
+                    && scalar.bits == 128
+                    && let Some(val) = self.try_emit_widening_mul_128(lhs_node, rhs_node)?
+                {
+                    val
+                } else {
+                    let lhs = self.operand(lhs_node, scalar.bits)?;
+                    let rhs = self.operand(rhs_node, scalar.bits)?;
+                    let ins = self.builder.ins();
+                    match op {
+                        Opcode::Add => ins.iadd(lhs, rhs),
+                        Opcode::Sub => ins.isub(lhs, rhs),
+                        Opcode::Mul => ins.imul(lhs, rhs),
+                        Opcode::BitAnd => ins.band(lhs, rhs),
+                        Opcode::BitOr => ins.bor(lhs, rhs),
+                        _ => ins.bxor(lhs, rhs),
+                    }
                 }
             }
             Opcode::ShiftLeft | Opcode::ShiftRightArithmetic | Opcode::ShiftRightLogical => {
                 // Cranelift takes the amount modulo the width of the shifted
                 // value, the graph's own definition of an ordinary shift.
                 let scalar = self.scalar_of_node(node)?;
-                let lhs = self.operand(graph.input(node, 0), scalar.bits)?;
-                let rhs = self.value(graph.input(node, 1))?;
-                let ins = self.builder.ins();
-                match op {
-                    Opcode::ShiftLeft => ins.ishl(lhs, rhs),
-                    Opcode::ShiftRightArithmetic => ins.sshr(lhs, rhs),
-                    _ => ins.ushr(lhs, rhs),
+                let lhs_node = graph.input(node, 0);
+                let rhs_node = graph.resolve(graph.input(node, 1));
+                if scalar.bits == 128 && graph.op(rhs_node) == Opcode::Const {
+                    let lhs = self.operand(lhs_node, 128)?;
+                    let k = (graph.constant_value(rhs_node) as u32) & 127;
+                    self.emit_const_shift_128(op, lhs, k)
+                } else {
+                    let lhs = self.operand(lhs_node, scalar.bits)?;
+                    let rhs = self.value(rhs_node)?;
+                    let ins = self.builder.ins();
+                    match op {
+                        Opcode::ShiftLeft => ins.ishl(lhs, rhs),
+                        Opcode::ShiftRightArithmetic => ins.sshr(lhs, rhs),
+                        _ => ins.ushr(lhs, rhs),
+                    }
                 }
             }
             Opcode::Negate => {
@@ -798,23 +815,152 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
         (product, overflow)
     }
 
+    /// Constant 128-bit shifts lowered via 64-bit `isplit` + immediate shifts +
+    /// `iconcat` (1-4 instructions vs Cranelift's 20-instruction dynamic shift).
+    fn emit_const_shift_128(&mut self, op: Opcode, lhs: Value, k: u32) -> Value {
+        if k == 0 {
+            return lhs;
+        }
+        let (lo, hi) = self.builder.ins().isplit(lhs);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        match op {
+            Opcode::ShiftLeft => {
+                if k == 64 {
+                    self.builder.ins().iconcat(zero, lo)
+                } else if k > 64 {
+                    let new_hi = self.builder.ins().ishl_imm_u(lo, i64::from(k - 64));
+                    self.builder.ins().iconcat(zero, new_hi)
+                } else {
+                    let new_lo = self.builder.ins().ishl_imm_u(lo, i64::from(k));
+                    let hi_part = self.builder.ins().ishl_imm_u(hi, i64::from(k));
+                    let lo_carry = self.builder.ins().ushr_imm_u(lo, i64::from(64 - k));
+                    let new_hi = self.builder.ins().bor(hi_part, lo_carry);
+                    self.builder.ins().iconcat(new_lo, new_hi)
+                }
+            }
+            Opcode::ShiftRightLogical => {
+                if k == 64 {
+                    self.builder.ins().iconcat(hi, zero)
+                } else if k > 64 {
+                    let new_lo = self.builder.ins().ushr_imm_u(hi, i64::from(k - 64));
+                    self.builder.ins().iconcat(new_lo, zero)
+                } else {
+                    let new_hi = self.builder.ins().ushr_imm_u(hi, i64::from(k));
+                    let lo_part = self.builder.ins().ushr_imm_u(lo, i64::from(k));
+                    let hi_carry = self.builder.ins().ishl_imm_u(hi, i64::from(64 - k));
+                    let new_lo = self.builder.ins().bor(lo_part, hi_carry);
+                    self.builder.ins().iconcat(new_lo, new_hi)
+                }
+            }
+            Opcode::ShiftRightArithmetic => {
+                let sign = self.builder.ins().sshr_imm_u(hi, 63);
+                if k == 64 {
+                    self.builder.ins().iconcat(hi, sign)
+                } else if k > 64 {
+                    let new_lo = self.builder.ins().sshr_imm_u(hi, i64::from(k - 64));
+                    self.builder.ins().iconcat(new_lo, sign)
+                } else {
+                    let new_hi = self.builder.ins().sshr_imm_u(hi, i64::from(k));
+                    let lo_part = self.builder.ins().ushr_imm_u(lo, i64::from(k));
+                    let hi_carry = self.builder.ins().ishl_imm_u(hi, i64::from(64 - k));
+                    let new_lo = self.builder.ins().bor(lo_part, hi_carry);
+                    self.builder.ins().iconcat(new_lo, new_hi)
+                }
+            }
+            _ => unreachable!("not a shift opcode"),
+        }
+    }
+
+    /// Detects a zero-extended <=64-bit operand of a 128-bit multiply so
+    /// `u128::from(a_u64) * u128::from(b_u64)` lowers to a single widening
+    /// `imul` + `umulhi` without dead cross-products.
+    fn zero_extended_u64(&mut self, node: NodeId) -> Result<Option<Value>, LowerError> {
+        let node = self.graph.resolve(node);
+        match self.graph.op(node) {
+            Opcode::Const => {
+                let bits = self.graph.constant_value(node);
+                if bits >> 64 == 0 {
+                    return Ok(Some(self.builder.ins().iconst(types::I64, bits as u64 as i64)));
+                }
+                Ok(None)
+            }
+            Opcode::IntCast => {
+                let src = self.graph.resolve(self.graph.input(node, 0));
+                let s = self.scalar_of_node(src)?;
+                if !s.signed && s.bits > 0 && s.bits <= 64 {
+                    let v = self.operand(src, 64)?;
+                    return Ok(Some(v));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn try_emit_widening_mul_128(
+        &mut self,
+        lhs_node: NodeId,
+        rhs_node: NodeId,
+    ) -> Result<Option<Value>, LowerError> {
+        let a_u64 = self.zero_extended_u64(lhs_node)?;
+        let b_u64 = self.zero_extended_u64(rhs_node)?;
+        match (a_u64, b_u64) {
+            (Some(a), Some(b)) => {
+                let lo = self.builder.ins().imul(a, b);
+                let hi = self.builder.ins().umulhi(a, b);
+                Ok(Some(self.builder.ins().iconcat(lo, hi)))
+            }
+            (Some(narrow), None) | (None, Some(narrow)) => {
+                let full_node = if a_u64.is_some() { rhs_node } else { lhs_node };
+                let full = self.operand(full_node, 128)?;
+                let (full_lo, full_hi) = self.builder.ins().isplit(full);
+                let lo = self.builder.ins().imul(full_lo, narrow);
+                let hi_carry = self.builder.ins().umulhi(full_lo, narrow);
+                let cross = self.builder.ins().imul(full_hi, narrow);
+                let hi = self.builder.ins().iadd(hi_carry, cross);
+                Ok(Some(self.builder.ins().iconcat(lo, hi)))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
     /// The comparison `node`, or its complement.
     fn emit_compare(&mut self, node: NodeId, complement: bool) -> Result<Value, LowerError> {
         let graph = self.graph;
-        let (lhs, rhs) = (graph.input(node, 0), graph.input(node, 1));
+        let (lhs_node, rhs_node) = (
+            graph.resolve(graph.input(node, 0)),
+            graph.resolve(graph.input(node, 1)),
+        );
         let bits = self
-            .scalar_of_node(lhs)?
+            .scalar_of_node(lhs_node)?
             .bits
-            .max(self.scalar_of_node(rhs)?.bits)
+            .max(self.scalar_of_node(rhs_node)?.bits)
             .max(8);
-        let lhs = self.operand(lhs, bits)?;
-        let rhs = self.operand(rhs, bits)?;
         let condition = condition(ComparePredicate::from_payload(graph.payload(node)));
         let condition = if complement {
             condition.complement()
         } else {
             condition
         };
+        if bits == 128 && matches!(condition, IntCC::Equal | IntCC::NotEqual) {
+            let nonzero_operand = if graph.op(rhs_node) == Opcode::Const
+                && graph.constant_value(rhs_node) == 0
+            {
+                Some(lhs_node)
+            } else if graph.op(lhs_node) == Opcode::Const && graph.constant_value(lhs_node) == 0 {
+                Some(rhs_node)
+            } else {
+                None
+            };
+            if let Some(val_node) = nonzero_operand {
+                let val = self.operand(val_node, 128)?;
+                let (lo, hi) = self.builder.ins().isplit(val);
+                let any = self.builder.ins().bor(lo, hi);
+                return Ok(self.builder.ins().icmp_imm_u(condition, any, 0));
+            }
+        }
+        let lhs = self.operand(lhs_node, bits)?;
+        let rhs = self.operand(rhs_node, bits)?;
         Ok(self.builder.ins().icmp(condition, lhs, rhs))
     }
 

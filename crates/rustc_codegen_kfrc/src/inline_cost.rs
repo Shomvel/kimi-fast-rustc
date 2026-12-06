@@ -16,10 +16,11 @@ pub(crate) const DEFAULT_PREPARATION_WORK: usize = 1_000_000;
 /// keeps the account linear in crate size instead.
 pub(crate) const DEFAULT_PREPARATION_WORK_PER_NODE: usize = 128;
 /// Positive residual growth accepted at ordinary production call sites.
-/// Kept compact (32, matching the validated uniform-residual baseline) so
-/// compile time and `.text` stay tight while hot cyclic sites receive a
-/// higher budget below. Override with `KFRC_INLINE_ORDINARY_GROWTH`.
-const DEFAULT_ORDINARY_GROWTH: u64 = 40;
+/// Calibrated across parity and ecosystem crates to unlock small Result/Option
+/// combinators and parser helpers while keeping compile time and `.text` tight;
+/// hot cyclic sites receive a higher budget below. Override with
+/// `KFRC_INLINE_ORDINARY_GROWTH`.
+const DEFAULT_ORDINARY_GROWTH: u64 = 56;
 /// Preserve the explicit uniform-residual calibration contract.
 const UNIFORM_RESIDUAL_GROWTH: u64 = 32;
 const HOT_RESIDUAL_GROWTH: u64 = 160;

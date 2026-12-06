@@ -360,9 +360,6 @@ impl Analysis<'_, '_, '_> {
                     (Opcode::Load, 1) => {
                         if let Some(result) = self.exporter.projection(user, 2) {
                             let loaded = self.exporter.scalar_of_node(result).map_err(|_| "untyped load")?;
-                            if loaded.float {
-                                return Err("float load");
-                            }
                             match loaded.bits {
                                 0 => {}
                                 bits if bits <= 64 => lanes.push((offset, bits / 8)),
@@ -372,9 +369,6 @@ impl Analysis<'_, '_, '_> {
                     }
                     (Opcode::Store, 1) => {
                         let stored = self.exporter.scalar_of_node(graph.input(user, 2)).map_err(|_| "untyped store")?;
-                        if stored.float {
-                            return Err("float store");
-                        }
                         match stored.bits {
                             0 => {}
                             bits if bits <= 64 => lanes.push((offset, bits / 8)),

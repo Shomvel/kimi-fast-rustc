@@ -1,7 +1,7 @@
-//! Existing TLS counter inputs remain explicit out-of-scope rejection probes.
+//! TLS counter inputs build, verify, optimize, and lower through Layout cleanly.
 
 use kfrc_body::*;
-use kfrc_son::{build_graph, BuildError};
+use kfrc_son::{Opcode, build_graph, lower_layout, optimize_specialized_graph, verify_graph};
 
 fn local(builder: &mut BodyBuilder, ty: TyId) -> LocalId {
     builder.add_local(LocalDecl {
@@ -121,7 +121,7 @@ fn counter(template: bool, conditional: bool, address_return: bool) -> Body {
     builder.finish_block(Terminator::Return, false);
     if conditional {
         let zero = Operand::Constant(builder.add_constant(Constant {
-            ty: word,
+            ty: if address_return { pointer } else { word },
             kind: ConstantKind::Scalar(0),
         }));
         builder.push_statement(StatementKind::Assign(Place::local(ret), Rvalue::Use(zero)));
@@ -131,17 +131,27 @@ fn counter(template: bool, conditional: bool, address_return: bool) -> Body {
 }
 
 #[test]
-fn tls_counter_fixtures_are_rejected_before_graph_construction() {
+fn tls_counter_fixtures_build_optimize_and_lower() {
     for template in [false, true] {
         for conditional in [false, true] {
             for address_return in [false, true] {
                 let body = counter(template, conditional, address_return);
-                let result = build_graph(&body);
+                let mut graph = build_graph(&body).unwrap_or_else(|err| {
+                    panic!(
+                        "template={template}, conditional={conditional}, address_return={address_return}: {err:?}"
+                    )
+                });
+                verify_graph(&mut graph).unwrap();
                 assert!(
-                    matches!(&result, Err(BuildError::Unsupported { what, .. })
-                    if what.contains("TLS") || what.contains("thread-local") || what.contains("ThreadLocal")),
-                    "template={template}, conditional={conditional}, address_return={address_return}: {result:?}"
+                    graph
+                        .ids()
+                        .any(|n| graph.op(n) == Opcode::ThreadLocalAddress),
+                    "expected ThreadLocalAddress node"
                 );
+                optimize_specialized_graph(&mut graph).unwrap();
+                verify_graph(&mut graph).unwrap();
+                lower_layout(&mut graph).unwrap();
+                verify_graph(&mut graph).unwrap();
             }
         }
     }

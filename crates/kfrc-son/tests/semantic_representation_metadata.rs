@@ -620,13 +620,9 @@ fn union_and_maybe_uninit_sources_do_not_authorize_metadata_forwarding() {
         let converted = f.transmute(source, f.target);
         let result = f.metadata(converted);
         f.ret(result);
-        if !marked {
-            // Ordinary unions are outside S's typed value subset. They must
-            // fail graph validation rather than reaching a field certificate.
-            assert!(verify_graph(&mut f.graph).is_err());
-            assert_eq!(converted_metadata(&f.graph), 1);
-            continue;
-        }
+        // Both ordinary unions and MaybeUninit are opaque raw-byte containers:
+        // they verify as valid values, preserve poison observation, and must
+        // never authorize metadata forwarding across a transmute.
         verify_graph(&mut f.graph).unwrap();
         assert!(matches!(
             run(&f.graph, &[]),
