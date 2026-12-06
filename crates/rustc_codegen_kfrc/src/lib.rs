@@ -49,6 +49,7 @@ mod program_data;
 mod shell_entry;
 mod survey;
 mod type_identity;
+mod volatile;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -266,6 +267,10 @@ impl CodegenBackend for KfrcCodegenBackend {
         permission_totals.report(crate_name.as_str());
         let t_prep = cfg.phase_timings.then(std::time::Instant::now);
         atomic::register(tcx, &graphs, &mut jobs, &mut adapters).unwrap_or_else(|error| {
+            tcx.dcx()
+                .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
+        });
+        volatile::register(tcx, &graphs, &mut jobs, &mut adapters).unwrap_or_else(|error| {
             tcx.dcx()
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });

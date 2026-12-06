@@ -256,6 +256,10 @@ pub enum ArgumentPurpose {
     /// This is a pointer to a context struct containing details about the current sandbox. It is
     /// used as a base pointer for `vmctx` global values.
     VMContext,
+
+    /// kfrc: x86-64 System V C-variadic vector-register argument count passed
+    /// in `%al` (`%rax`) without occupying a general-purpose argument slot.
+    VariadicVectorCount,
 }
 
 impl fmt::Display for ArgumentPurpose {
@@ -265,6 +269,7 @@ impl fmt::Display for ArgumentPurpose {
             Self::StructArgument(size) => return write!(f, "sarg({size})"),
             Self::StructReturn => "sret",
             Self::VMContext => "vmctx",
+            Self::VariadicVectorCount => "vararg_vec_count",
         })
     }
 }
@@ -276,6 +281,7 @@ impl FromStr for ArgumentPurpose {
             "normal" => Ok(Self::Normal),
             "sret" => Ok(Self::StructReturn),
             "vmctx" => Ok(Self::VMContext),
+            "vararg_vec_count" => Ok(Self::VariadicVectorCount),
             _ if s.starts_with("sarg(") => {
                 if !s.ends_with(")") {
                     return Err(());
@@ -384,6 +390,7 @@ mod tests {
             (ArgumentPurpose::StructReturn, "sret"),
             (ArgumentPurpose::VMContext, "vmctx"),
             (ArgumentPurpose::StructArgument(42), "sarg(42)"),
+            (ArgumentPurpose::VariadicVectorCount, "vararg_vec_count"),
         ];
         for &(e, n) in &all_purpose {
             assert_eq!(e.to_string(), n);

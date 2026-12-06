@@ -1991,6 +1991,24 @@ impl<'a> Verifier<'a> {
                 }
             }
 
+            if param.purpose == ArgumentPurpose::VariadicVectorCount {
+                if is_return {
+                    errors.report((
+                        AnyEntity::Function,
+                        format!("{item} at position {i} can't be a variadic vector count"),
+                    ));
+                } else if param.value_type != types::I64
+                    || param.extension != ArgumentExtension::None
+                {
+                    errors.report((
+                        AnyEntity::Function,
+                        format!(
+                            "{item} at position {i} variadic vector count must be an unextended i64"
+                        ),
+                    ));
+                }
+            }
+
             let ty_allows_extension = param.value_type.is_int();
             let has_extension = param.extension != ArgumentExtension::None;
             if !ty_allows_extension && has_extension {

@@ -22,6 +22,7 @@ mod atomic;
 mod emit;
 mod export;
 mod machine;
+mod volatile;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir;
@@ -34,6 +35,7 @@ use kfrc_son::{FunctionGraph, GraphLevel};
 pub use atomic::{AtomicOperation, lower_atomic_runtime};
 pub use export::LowerError;
 pub use machine::{Machine, MachineError, MachineOptions, Optimization};
+pub use volatile::{VolatileOperation, lower_volatile_copy, lower_volatile_runtime};
 
 pub fn lower_function(
     graph: &FunctionGraph,

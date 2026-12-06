@@ -38,21 +38,38 @@ pub fn instance_abi<'tcx>(
             TypingEnv::fully_monomorphized().as_query_input((instance, ty::List::empty())),
         )
         .map_err(|error| format!("no ABI for `{instance}`: {error:?}"))?;
-    record_abi(tcx, abi)
+    record_abi(tcx, abi, false)
+}
+
+/// Direct call-site ABI query. Passes monomorphized `extra_args` so rustc
+/// computes the full `FnAbi` for C-variadic calls while definitions remain
+/// rejected by `instance_abi`.
+pub fn call_instance_abi<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    extra_args: &'tcx ty::List<Ty<'tcx>>,
+) -> Result<FunctionAbi, String> {
+    let abi = tcx
+        .fn_abi_of_instance(
+            TypingEnv::fully_monomorphized().as_query_input((instance, extra_args)),
+        )
+        .map_err(|error| format!("no ABI for `{instance}`: {error:?}"))?;
+    record_abi(tcx, abi, true)
 }
 
 /// Function-pointer calls use rustc's dedicated query. Querying an invented
 /// instance would lose the function pointer's calling convention and signature.
-pub fn fn_pointer_abi<'tcx>(
+pub fn call_fn_pointer_abi<'tcx>(
     tcx: TyCtxt<'tcx>,
     signature: PolyFnSig<'tcx>,
+    extra_args: &'tcx ty::List<Ty<'tcx>>,
 ) -> Result<FunctionAbi, String> {
     let abi = tcx
         .fn_abi_of_fn_ptr(
-            TypingEnv::fully_monomorphized().as_query_input((signature, ty::List::empty())),
+            TypingEnv::fully_monomorphized().as_query_input((signature, extra_args)),
         )
         .map_err(|error| format!("no ABI for function pointer `{signature}`: {error:?}"))?;
-    record_abi(tcx, abi)
+    record_abi(tcx, abi, true)
 }
 
 pub fn definition_args<'tcx>(
@@ -134,22 +151,60 @@ pub fn call_tuple_fields<'tcx>(
 fn record_abi<'tcx>(
     tcx: TyCtxt<'tcx>,
     abi: &callconv::FnAbi<'tcx, Ty<'tcx>>,
+    allow_c_variadic: bool,
 ) -> Result<FunctionAbi, String> {
-    if abi.c_variadic {
-        return Err("C-variadic functions are not implemented".to_owned());
+    if abi.c_variadic && !allow_c_variadic {
+        return Err("C-variadic function definitions are not implemented".to_owned());
     }
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let legacy = *LEGACY
         .get_or_init(|| std::env::var_os("KFRC_SCALAR_ABI").is_some_and(|value| value == "legacy"));
-    Ok(FunctionAbi {
-        args: abi
-            .args
+    if abi.c_variadic {
+        for argument in abi.args.iter().chain(std::iter::once(&abi.ret)) {
+            if uses_float_or_vector_repr(&argument.layout.backend_repr) {
+                return Err(
+                    "floating-point or vector arguments in C-variadic calls are not implemented"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let args = abi
+        .args
+        .iter()
+        .map(|arg| pass_mode(tcx, arg, legacy))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ret = pass_mode(tcx, &abi.ret, legacy)?;
+    if abi.c_variadic
+        && args
             .iter()
-            .map(|arg| pass_mode(tcx, arg, legacy))
-            .collect::<Result<_, _>>()?,
-        ret: pass_mode(tcx, &abi.ret, legacy)?,
-        c_variadic: false,
+            .chain(std::iter::once(&ret))
+            .any(|mode| matches!(mode, PassMode::Vector { .. }))
+    {
+        return Err(
+            "floating-point or vector arguments in C-variadic calls are not implemented".to_owned(),
+        );
+    }
+    Ok(FunctionAbi {
+        args,
+        ret,
+        c_variadic: abi.c_variadic,
     })
+}
+
+fn uses_float_or_vector_repr(repr: &rustc_abi::BackendRepr) -> bool {
+    match repr {
+        rustc_abi::BackendRepr::Scalar(scalar) => {
+            matches!(scalar.primitive(), rustc_abi::Primitive::Float(_))
+        }
+        rustc_abi::BackendRepr::ScalarPair(a, b) => {
+            matches!(a.primitive(), rustc_abi::Primitive::Float(_))
+                || matches!(b.primitive(), rustc_abi::Primitive::Float(_))
+        }
+        rustc_abi::BackendRepr::SimdVector { .. }
+        | rustc_abi::BackendRepr::ScalableVector { .. } => true,
+        rustc_abi::BackendRepr::Memory { .. } => false,
+    }
 }
 
 fn pass_mode<'tcx>(
@@ -251,4 +306,48 @@ fn scalar_abi(
         return Err(format!("unsupported scalar ABI {scalar:?}"));
     }
     Ok(scalar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_float_or_vector_repr;
+    use rustc_abi::{BackendRepr, Float, Integer, Primitive, Scalar, WrappingRange};
+
+    fn scalar(primitive: Primitive) -> Scalar {
+        Scalar::Initialized {
+            value: primitive,
+            valid_range: WrappingRange::full(match primitive {
+                Primitive::Int(int, _) => int.size(),
+                Primitive::Float(float) => float.size(),
+                Primitive::Pointer(_) => rustc_abi::Size::from_bytes(8),
+            }),
+        }
+    }
+
+    #[test]
+    fn variadic_float_and_vector_repr_filter_accepts_only_integer_and_pointer_scalars() {
+        let i64_s = scalar(Primitive::Int(Integer::I64, true));
+        let ptr_s = scalar(Primitive::Pointer(rustc_abi::AddressSpace::ZERO));
+        let f64_s = scalar(Primitive::Float(Float::F64));
+        let f32_s = scalar(Primitive::Float(Float::F32));
+
+        assert!(!uses_float_or_vector_repr(&BackendRepr::Scalar(i64_s)));
+        assert!(!uses_float_or_vector_repr(&BackendRepr::Scalar(ptr_s)));
+        assert!(!uses_float_or_vector_repr(&BackendRepr::ScalarPair(
+            i64_s, ptr_s
+        )));
+        assert!(!uses_float_or_vector_repr(&BackendRepr::Memory {
+            sized: true
+        }));
+
+        assert!(uses_float_or_vector_repr(&BackendRepr::Scalar(f64_s)));
+        assert!(uses_float_or_vector_repr(&BackendRepr::Scalar(f32_s)));
+        assert!(uses_float_or_vector_repr(&BackendRepr::ScalarPair(
+            i64_s, f64_s
+        )));
+        assert!(uses_float_or_vector_repr(&BackendRepr::SimdVector {
+            element: i64_s,
+            count: 2,
+        }));
+    }
 }

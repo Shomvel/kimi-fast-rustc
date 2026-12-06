@@ -16,6 +16,7 @@ mod integer;
 mod saturating;
 mod select;
 mod swap;
+mod volatile;
 
 /// Shared by monomorphic Body and definition R producers after rustc has
 /// authenticated the callee as a compiler intrinsic (not a user-named call).
@@ -64,19 +65,11 @@ impl<'tcx> Converter<'tcx> {
     ) -> Result<Terminator, String> {
         let name = self.tcx.item_name(instance.def_id());
         let name = name.as_str();
-        if matches!(
-            name,
-            "atomic_load"
-                | "atomic_store"
-                | "atomic_xsub"
-                | "atomic_xadd"
-                | "atomic_xchg"
-                | "atomic_cxchg"
-                | "atomic_cxchgweak"
-                | "atomic_fence"
-                | "atomic_singlethreadfence"
-        ) {
+        if atomic::atomic_operation_of_name(name).is_some() {
             return self.intrinsic_atomic(instance, name, args, destination, target, unwind);
+        }
+        if volatile::volatile_operation_of_name(name).is_some() {
+            return self.intrinsic_volatile(instance, name, args, destination, target, unwind);
         }
         if name.starts_with("simd_") {
             return Err(format!("unsupported SIMD intrinsic `{name}`"));

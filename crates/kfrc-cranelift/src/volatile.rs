@@ -1,0 +1,145 @@
+//! Small target runtime routines for volatile memory accesses. Keeping each
+//! access behind an opaque crate-private call in the semantic IR preserves
+//! unknown read/write side effects so the semantic optimizer never drops,
+//! forwards, merges or reorders volatile operations. Inside each routine the
+//! single memory instruction executes directly without alignment assumptions.
+
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{AbiParam, BlockArg, InstBuilder, MemFlagsData, Signature, types};
+use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use kfrc_body::EncodedFunction;
+
+use crate::{LowerError, Machine};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolatileOperation {
+    Load,
+    Store,
+}
+
+impl VolatileOperation {
+    pub const ALL: &'static [Self] = &[Self::Load, Self::Store];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Store => "store",
+        }
+    }
+}
+
+pub fn lower_volatile_runtime(
+    symbol: &str,
+    operation: VolatileOperation,
+    bits: u8,
+    signed: bool,
+    machine: &Machine,
+) -> Result<EncodedFunction, LowerError> {
+    let ty = match bits {
+        8 => types::I8,
+        16 => types::I16,
+        32 => types::I32,
+        64 => types::I64,
+        _ => {
+            return Err(LowerError::Unsupported(format!(
+                "{bits}-bit volatile runtime"
+            )));
+        }
+    };
+    let lane = || {
+        let parameter = AbiParam::new(ty);
+        if bits >= 32 {
+            parameter
+        } else if signed {
+            parameter.sext()
+        } else {
+            parameter.uext()
+        }
+    };
+    let mut context = Context::new();
+    context.func.signature = Signature::new(CallConv::SystemV);
+    context
+        .func
+        .signature
+        .params
+        .push(AbiParam::new(types::I64));
+    match operation {
+        VolatileOperation::Load => context.func.signature.returns.push(lane()),
+        VolatileOperation::Store => context.func.signature.params.push(lane()),
+    }
+    let mut builder_context = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+    let block = builder.create_block();
+    builder.append_block_params_for_function_params(block);
+    builder.switch_to_block(block);
+    let parameters = builder.block_params(block).to_vec();
+    let flags = MemFlagsData::new().with_notrap();
+    match operation {
+        VolatileOperation::Load => {
+            let value = builder.ins().load(ty, flags, parameters[0], 0);
+            builder.ins().return_(&[value]);
+        }
+        VolatileOperation::Store => {
+            builder.ins().store(flags, parameters[1], parameters[0], 0);
+            builder.ins().return_(&[]);
+        }
+    }
+    builder.seal_all_blocks();
+    builder.finalize(machine.isa.frontend_config());
+    cranelift_codegen::verify_function(&context.func, &*machine.isa)
+        .map_err(|errors| LowerError::Malformed(format!("volatile runtime: {errors}")))?;
+    crate::emit::encode(symbol, &mut context, &[], machine)
+}
+
+/// Byte-by-byte volatile copy `(dst, src, len)` for non-scalar or arbitrary-size
+/// volatile loads and stores. Neither side is assumed aligned.
+pub fn lower_volatile_copy(symbol: &str, machine: &Machine) -> Result<EncodedFunction, LowerError> {
+    let mut context = Context::new();
+    context.func.signature = Signature::new(CallConv::SystemV);
+    for _ in 0..3 {
+        context
+            .func
+            .signature
+            .params
+            .push(AbiParam::new(types::I64));
+    }
+    let mut builder_context = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+    let entry = builder.create_block();
+    let header = builder.create_block();
+    let body = builder.create_block();
+    let exit = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.append_block_param(header, types::I64);
+
+    builder.switch_to_block(entry);
+    let parameters = builder.block_params(entry).to_vec();
+    let (dst, src, len) = (parameters[0], parameters[1], parameters[2]);
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().jump(header, &[BlockArg::Value(zero)]);
+
+    builder.switch_to_block(header);
+    let index = builder.block_params(header)[0];
+    let more = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    builder.ins().brif(more, body, &[], exit, &[]);
+
+    builder.switch_to_block(body);
+    let flags = MemFlagsData::new().with_notrap();
+    let src_addr = builder.ins().iadd(src, index);
+    let byte = builder.ins().load(types::I8, flags, src_addr, 0);
+    let dst_addr = builder.ins().iadd(dst, index);
+    builder.ins().store(flags, byte, dst_addr, 0);
+    let next = builder.ins().iadd_imm_u(index, 1);
+    builder.ins().jump(header, &[BlockArg::Value(next)]);
+
+    builder.switch_to_block(exit);
+    builder.ins().return_(&[]);
+
+    builder.seal_all_blocks();
+    builder.finalize(machine.isa.frontend_config());
+    cranelift_codegen::verify_function(&context.func, &*machine.isa)
+        .map_err(|errors| LowerError::Malformed(format!("volatile copy runtime: {errors}")))?;
+    crate::emit::encode(symbol, &mut context, &[], machine)
+}

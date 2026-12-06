@@ -81,6 +81,26 @@ pub(crate) fn atomic_runtime(
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn volatile_runtime(
+    symbol: &str,
+    operation: kfrc_cranelift::VolatileOperation,
+    bits: u8,
+    signed: bool,
+) -> Result<EncodedFunction, String> {
+    if layer()? != MachineLayer::Cranelift {
+        return Err("volatile runtime requires the Cranelift machine layer".into());
+    }
+    kfrc_cranelift::lower_volatile_runtime(symbol, operation, bits, signed, cranelift()?)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn volatile_copy_runtime(symbol: &str) -> Result<EncodedFunction, String> {
+    if layer()? != MachineLayer::Cranelift {
+        return Err("volatile runtime requires the Cranelift machine layer".into());
+    }
+    kfrc_cranelift::lower_volatile_copy(symbol, cranelift()?).map_err(|error| error.to_string())
+}
+
 /// Lowers one verified Layout graph with the selected machine layer.
 pub(crate) fn lower(graph: &kfrc_son::FunctionGraph) -> Result<EncodedFunction, String> {
     match layer()? {
