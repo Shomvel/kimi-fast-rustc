@@ -1,6 +1,7 @@
 //! Definition MIR → polymorphic R. No Instance normalization, layout query or
 //! trait resolution is permitted in this producer. Unsupported input is an
 //! explicit eligibility result; a bug in a built R graph is a hard error.
+mod constants;
 mod emit;
 mod oracle;
 mod types;

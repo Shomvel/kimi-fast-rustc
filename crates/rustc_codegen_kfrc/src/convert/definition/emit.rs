@@ -1,8 +1,6 @@
 use super::*;
 use kfrc_body::TypeOracle;
 use kfrc_son::{ComparePredicate, Hole, TraitCall};
-use rustc_middle::mir::interpret::Scalar;
-use rustc_middle::ty::{TypeVisitableExt, TypingEnv};
 
 impl<'tcx> DefinitionCx<'tcx> {
     pub(super) fn statement(&mut self, statement: &mir::Statement<'tcx>) -> Result<(), String> {
@@ -108,36 +106,7 @@ impl<'tcx> DefinitionCx<'tcx> {
                 let pointer = self.place(*place)?;
                 Ok(self.load(pointer, ty))
             }
-            mir::Operand::Constant(constant) => {
-                let native = constant.const_.ty();
-                let ty = self.ty(native)?;
-                // Only definition-independent scalar constants are evaluated.
-                // Parametric CTFE requires its own future ConstValue hole.
-                if constant.const_.has_non_region_param() {
-                    return Err("generic constant requires a ConstValue hole".into());
-                }
-                let value = constant
-                    .const_
-                    .eval(self.tcx, TypingEnv::fully_monomorphized(), constant.span)
-                    .map_err(|_| "generic constant requires a ConstValue hole")?;
-                match value {
-                    mir::ConstValue::Scalar(Scalar::Int(value)) => {
-                        Ok(self.graph.add_constant(value.to_bits(value.size()), ty))
-                    }
-                    mir::ConstValue::ZeroSized
-                        if matches!(self.graph.oracle.shape(ty), TypeShape::Unit) =>
-                    {
-                        Ok(self.graph.add_node(
-                            Opcode::Aggregate,
-                            NodeId::NONE,
-                            &[],
-                            0,
-                            ValueType::Rust(ty),
-                        ))
-                    }
-                    _ => Err("non-scalar constant outside definition R subset".into()),
-                }
-            }
+            mir::Operand::Constant(constant) => self.constant_operand(constant),
             mir::Operand::RuntimeChecks(checks) => {
                 let ty = self.ty(self.tcx.types.bool)?;
                 Ok(self

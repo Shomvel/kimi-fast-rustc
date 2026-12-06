@@ -29,6 +29,8 @@ extern crate rustc_target;
 // Shares the host rustc's copies of the compiler crates.
 #[allow(unused_extern_crates)]
 extern crate rustc_driver;
+#[cfg(test)]
+extern crate rustc_interface;
 
 mod abi;
 mod allocator;
