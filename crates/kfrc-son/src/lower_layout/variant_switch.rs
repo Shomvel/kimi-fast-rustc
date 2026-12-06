@@ -5,7 +5,13 @@ use kfrc_body::TagEncoding;
 
 impl LayoutLowering<'_> {
     pub(super) fn lower_variant_switch(&mut self, node: NodeId) -> Result<(), LayoutError> {
+        if self.graph.is_dead(node) {
+            return Ok(());
+        }
         let source = self.expand(self.graph.input(node, 0))?;
+        if self.graph.is_dead(node) {
+            return Ok(());
+        }
         let (logical, raw) = match source.parts {
             Parts::KnownVariant { scalar, .. } => (Some(scalar), None),
             Parts::EncodedVariant(raw) => (None, Some(raw)),
