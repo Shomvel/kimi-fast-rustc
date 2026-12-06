@@ -305,6 +305,7 @@ fn lower_validated(
     // Permissions belong to S parameters and source calls (RS5.1 erasure
     // point). L parameters follow physical passing modes instead.
     candidate.arg_permissions.clear();
+    candidate.arg_field_permissions.clear();
     candidate.callee_permissions.clear();
     candidate.callee_attrs.clear();
     // Generated calls and address materialization change escape/provenance

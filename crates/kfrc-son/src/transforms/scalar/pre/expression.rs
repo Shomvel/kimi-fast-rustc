@@ -37,8 +37,8 @@ pub(super) fn scalar(graph: &FunctionGraph, node: NodeId) -> bool {
         })
 }
 
-/// Every listed operation is strict in its scalar inputs and has no eager UB.
-/// This first implementation leaves integer intrinsics for a separate pass.
+/// Every listed operation is strict in its scalar inputs and has no eager UB
+/// (total integer intrinsics with `may_produce_poison == false` included, RSU-5.2).
 pub(super) fn scalar_op(op: Opcode) -> bool {
     matches!(
         op,
@@ -55,14 +55,28 @@ pub(super) fn scalar_op(op: Opcode) -> bool {
             | Opcode::BitNot
             | Opcode::Compare
             | Opcode::IntCast
+            | Opcode::BitCount
+            | Opcode::ByteSwap
+            | Opcode::BitReverse
+            | Opcode::FunnelShift
+            | Opcode::SaturatingAdd
+            | Opcode::SaturatingSub
     )
 }
 
 pub(super) fn eligible(graph: &FunctionGraph, node: NodeId) -> bool {
-    scalar_op(graph.op(node))
+    let op = graph.op(node);
+    let payload_ok = if op == Opcode::Compare {
+        true
+    } else if op.integer_intrinsic_arity().is_some() {
+        !crate::intrinsic::IntegerIntrinsicPayload::may_produce_poison(op, graph.payload(node))
+    } else {
+        graph.payload(node) == 0
+    };
+    scalar_op(op)
         && scalar(graph, node)
         && graph.control(node).is_none()
-        && (graph.op(node) == Opcode::Compare || graph.payload(node) == 0)
+        && payload_ok
         && graph
             .inputs(node)
             .iter()

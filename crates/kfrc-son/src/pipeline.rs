@@ -99,6 +99,9 @@ pub struct OptimizeStats {
     pub pre_phis_created: usize,
     pub pre_analysis_visits: usize,
     pub pre_budget_bailouts: usize,
+    pub loads_hoisted: usize,
+    pub load_licm_visits: usize,
+    pub load_licm_budget_bailouts: usize,
     pub nodes_before: usize,
     pub nodes_after: usize,
 }
@@ -298,9 +301,10 @@ pub fn optimize_specialized_graph(
         .any(|node| graph.op(node) == Opcode::Region && graph.inputs(node).len() >= 2);
     if !graph.is_cold && has_merge_region {
         let unrolled = unroll_small_loops(graph, &mut stats)?;
+        let loads_hoisted = hoist_loop_loads(graph, &mut stats)?;
         let strength_reduced = reduce_loop_products(graph, &mut stats)?;
         let redundancy_removed = eliminate_partial_redundancy(graph, &mut stats);
-        if unrolled || strength_reduced || redundancy_removed {
+        if unrolled || loads_hoisted || strength_reduced || redundancy_removed {
             eliminate_exposed_values(graph, &mut stats)?;
             graph.compact();
         }
@@ -417,15 +421,17 @@ pub fn optimize_specialized_seams(
     let has_merge_region = graph
         .ids()
         .any(|node| graph.op(node) == Opcode::Region && graph.inputs(node).len() >= 2);
-    let (unrolled, strength_reduced, redundancy_removed) = if has_merge_region {
+    let (unrolled, loads_hoisted, strength_reduced, redundancy_removed) = if has_merge_region {
         let unrolled = unroll_small_loops(graph, &mut stats)?;
+        let loads_hoisted = hoist_loop_loads(graph, &mut stats)?;
         let strength_reduced = reduce_loop_products(graph, &mut stats)?;
         let redundancy_removed = eliminate_partial_redundancy(graph, &mut stats);
-        (unrolled, strength_reduced, redundancy_removed)
+        (unrolled, loads_hoisted, strength_reduced, redundancy_removed)
     } else {
-        (false, false, false)
+        (false, false, false, false)
     };
     if unrolled
+        || loads_hoisted
         || strength_reduced
         || redundancy_removed
         || !seeds.is_empty()
@@ -444,6 +450,22 @@ pub fn optimize_specialized_seams(
     partition_memory(graph, &mut stats);
     verify_pipeline_step(graph).map_err(PipelineError::Verification)?;
     Ok(stats)
+}
+
+fn hoist_loop_loads(
+    graph: &mut FunctionGraph,
+    stats: &mut OptimizeStats,
+) -> Result<bool, PipelineError> {
+    let hoisted = loops::load_licm::run(graph);
+    stats.loads_hoisted += hoisted.loads_hoisted;
+    stats.load_licm_visits += hoisted.analysis_visits;
+    stats.load_licm_budget_bailouts += hoisted.budget_bailouts;
+    if hoisted.loads_hoisted == 0 {
+        return Ok(false);
+    }
+    verify_pipeline_step(graph).map_err(PipelineError::Verification)?;
+    optimize_seeds(graph, &hoisted.dirty_nodes, stats);
+    Ok(true)
 }
 
 fn reduce_loop_products(

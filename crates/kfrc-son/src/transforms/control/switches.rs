@@ -351,8 +351,9 @@ pub(crate) fn run(graph: &mut FunctionGraph, policy: Membership) -> SwitchStats 
     let mut changed = false;
     for (plan, membership) in plans {
         if let Some(membership) = membership {
-            membership.apply(graph, plan);
-            changed = true;
+            if membership.apply(graph, plan) {
+                changed = true;
+            }
         } else {
             let cases = plan.cases.len();
             if plan.apply_switch(graph) {

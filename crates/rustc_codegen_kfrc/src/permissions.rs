@@ -36,6 +36,8 @@ pub struct PermissionTotals {
     pub parameters: usize,
     pub frozen: usize,
     pub unique: usize,
+    pub field_frozen: usize,
+    pub field_unique: usize,
     /// Parameters rustc marks `noalias`; counted only when optimizing.
     pub rustc_noalias: usize,
     pub guarded: usize,
@@ -45,23 +47,31 @@ impl PermissionTotals {
     pub fn report(&self, crate_name: &str) {
         if crate::config::get().permission_stats {
             eprintln!(
-                "kfrc permission totals {crate_name}: parameters={} frozen={} unique={} rustc_noalias={} guarded={}",
-                self.parameters, self.frozen, self.unique, self.rustc_noalias, self.guarded
+                "kfrc permission totals {crate_name}: parameters={} frozen={} unique={} field_frozen={} field_unique={} rustc_noalias={} guarded={}",
+                self.parameters,
+                self.frozen,
+                self.unique,
+                self.field_frozen,
+                self.field_unique,
+                self.rustc_noalias,
+                self.guarded
             );
         }
     }
 }
 
-/// Permissions of an instance's S parameters. The semantic builder creates one
-/// `Start` parameter per rustc ABI argument (spread tuple fields and the caller
-/// location included), so the ABI argument order is the parameter order.
+/// Permissions of an instance's S parameters and shallow aggregate fields.
+/// The semantic builder creates one `Start` parameter per rustc ABI argument
+/// (spread tuple fields and the caller location included), so the ABI argument
+/// order is the parameter order.
 pub fn definition_permissions<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
     totals: &mut PermissionTotals,
-) -> Result<Vec<ArgPermission>, String> {
+) -> Result<(Vec<ArgPermission>, BTreeMap<(usize, u32), ArgPermission>), String> {
     let abi = fn_abi(tcx, instance)?;
     let permissions = abi_permissions(tcx, abi);
+    let field_permissions = abi_field_permissions(tcx, abi);
     totals.parameters += permissions.len();
     totals.frozen += permissions
         .iter()
@@ -69,6 +79,14 @@ pub fn definition_permissions<'tcx>(
         .count();
     totals.unique += permissions
         .iter()
+        .filter(|permission| matches!(permission, ArgPermission::Unique { .. }))
+        .count();
+    totals.field_frozen += field_permissions
+        .values()
+        .filter(|permission| permission.is_frozen())
+        .count();
+    totals.field_unique += field_permissions
+        .values()
         .filter(|permission| matches!(permission, ArgPermission::Unique { .. }))
         .count();
     if tcx.sess.opts.optimize != OptLevel::No {
@@ -83,7 +101,7 @@ pub fn definition_permissions<'tcx>(
         totals.guarded += guard(abi, &permissions)
             .map_err(|error| format!("permission guard for `{instance}`: {error}"))?;
     }
-    Ok(permissions)
+    Ok((permissions, field_permissions))
 }
 
 /// Parameter permissions of the direct call targets in `instance`'s MIR, by
@@ -163,31 +181,100 @@ fn abi_permissions<'tcx>(
         .collect()
 }
 
-/// The `PointerKind` rustc derives for a direct reference argument, evaluated
-/// as if optimizing (`layout.rs` `ty_and_layout_pointee_info_at`), and the
-/// attribute choice of `arg_attrs_for_rust_scalar`.
-fn reference_permission<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> ArgPermission {
-    let ty::Ref(_, pointee, mutability) = *ty.kind() else {
-        return ArgPermission::None;
-    };
+fn abi_field_permissions<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    abi: &callconv::FnAbi<'tcx, Ty<'tcx>>,
+) -> BTreeMap<(usize, u32), ArgPermission> {
     let typing_env = TypingEnv::fully_monomorphized();
-    let Ok(layout) = tcx.layout_of(typing_env.as_query_input(pointee)) else {
-        return ArgPermission::None;
-    };
-    if layout.is_sized() && layout.size.bytes() == 0 {
-        // Zero-sized pointees carry no addressable bytes and rustc omits
-        // `NoAlias` on them, so reporting Frozen/Unique would trip `guard()`.
-        return ArgPermission::None;
-    }
-    let dereferenceable = layout.is_sized().then(|| layout.size.bytes());
-    match mutability {
-        ty::Mutability::Not if pointee.is_freeze(tcx, typing_env) => {
-            ArgPermission::Frozen { dereferenceable }
+    let mut fields = BTreeMap::new();
+    for (arg_index, argument) in abi.args.iter().enumerate() {
+        if matches!(argument.mode, callconv::PassMode::Ignore) {
+            continue;
         }
-        ty::Mutability::Mut
-            if tcx.sess.opts.unstable_opts.mutable_noalias && pointee.is_unpin(tcx, typing_env) =>
-        {
-            ArgPermission::Unique { dereferenceable }
+        match *argument.layout.ty.kind() {
+            ty::Adt(def, args) if def.is_struct() && !def.is_box() && !def.repr().simd() => {
+                for (field_index, field) in def.non_enum_variant().fields.iter().enumerate() {
+                    let field_ty = tcx.normalize_erasing_regions(typing_env, field.ty(tcx, args));
+                    let permission = reference_permission(tcx, field_ty);
+                    if permission != ArgPermission::None {
+                        fields.insert((arg_index, field_index as u32), permission);
+                    }
+                }
+            }
+            ty::Tuple(tuple_fields) => {
+                for (field_index, field_ty) in tuple_fields.iter().enumerate() {
+                    let field_ty = tcx.normalize_erasing_regions(typing_env, field_ty);
+                    let permission = reference_permission(tcx, field_ty);
+                    if permission != ArgPermission::None {
+                        fields.insert((arg_index, field_index as u32), permission);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fields
+}
+
+/// The `PointerKind` rustc derives for a direct reference or `Box<T, Global>`
+/// argument, evaluated as if optimizing (`layout.rs`
+/// `ty_and_layout_pointee_info_at`), and the attribute choice of
+/// `arg_attrs_for_rust_scalar`.
+fn reference_permission<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> ArgPermission {
+    let typing_env = TypingEnv::fully_monomorphized();
+    match *ty.kind() {
+        ty::Ref(_, pointee, mutability) => {
+            let Ok(layout) = tcx.layout_of(typing_env.as_query_input(pointee)) else {
+                return ArgPermission::None;
+            };
+            if layout.is_sized() && layout.size.bytes() == 0 {
+                // Zero-sized pointees carry no addressable bytes and rustc omits
+                // `NoAlias` on them, so reporting Frozen/Unique would trip `guard()`.
+                return ArgPermission::None;
+            }
+            let dereferenceable = layout.is_sized().then(|| layout.size.bytes());
+            match mutability {
+                ty::Mutability::Not if pointee.is_freeze(tcx, typing_env) => {
+                    ArgPermission::Frozen { dereferenceable }
+                }
+                ty::Mutability::Mut
+                    if tcx.sess.opts.unstable_opts.mutable_noalias
+                        && pointee.is_unpin(tcx, typing_env) =>
+                {
+                    ArgPermission::Unique { dereferenceable }
+                }
+                _ => ArgPermission::None,
+            }
+        }
+        // RSU-4.1: `Box<T, Global>` with sized non-ZST `T: Unpin` carries
+        // unique ownership (`NoAlias` + `dereferenceable(size)`). Custom
+        // allocators and `!Unpin` pointees are rejected (N4.1).
+        ty::Adt(def, args) if def.is_box() && tcx.sess.opts.unstable_opts.mutable_noalias => {
+            let is_global_alloc = args.len() < 2
+                || matches!(
+                    args.type_at(1).kind(),
+                    ty::Adt(alloc_def, _)
+                        if tcx.def_path_str(alloc_def.did()) == "alloc::alloc::Global"
+                );
+            if !is_global_alloc {
+                return ArgPermission::None;
+            }
+            let pointee = args.type_at(0);
+            let Ok(layout) = tcx.layout_of(typing_env.as_query_input(pointee)) else {
+                return ArgPermission::None;
+            };
+            if !layout.is_sized() || layout.size.bytes() == 0 {
+                return ArgPermission::None;
+            }
+            if !pointee.is_unpin(tcx, typing_env) {
+                return ArgPermission::None;
+            }
+            // `Box<T, Global>` owns the allocation and the callee may drop/free it
+            // mid-call, so rustc emits `NoAlias` (`Unique`) with `pointee_size = 0`
+            // (not call-duration `dereferenceable`).
+            ArgPermission::Unique {
+                dereferenceable: None,
+            }
         }
         _ => ArgPermission::None,
     }

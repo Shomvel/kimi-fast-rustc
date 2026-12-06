@@ -377,25 +377,44 @@ fn supported_non_extensions_and_restricted_casts_are_not_narrowed() {
         assert!(run(&before, Value::Poison).is_err());
         assert!(run(&f.graph, Value::Poison).is_err());
     }
-    for restriction in 0..3 {
+    for restriction in 0..4 {
         let mut f = Fixture::new(int(IntegerWidth::W8, false), int(IntegerWidth::W64, false));
-        match restriction {
-            0 => f.graph.oracle.record_scalar_validity(
-                f.source_ty,
-                ScalarValidity::Scalar(ScalarValidRange::new(8, 1, 255).unwrap()),
-            ),
-            1 => f.graph.oracle.record_scalar_validity(
-                f.target_ty,
-                ScalarValidity::Scalar(ScalarValidRange::new(64, 1, u64::MAX as u128).unwrap()),
-            ),
-            _ => f.graph.set_control(f.extension, f.control),
-        }
-        let comparison = f.compare(ComparePredicate::Equal, 17, false);
+        let (constant, expected_casts) = match restriction {
+            // RSU-3.1: valid constant 17 inside source_ty validity 1..=255 narrows safely.
+            0 => {
+                f.graph.oracle.record_scalar_validity(
+                    f.source_ty,
+                    ScalarValidity::Scalar(ScalarValidRange::new(8, 1, 255).unwrap()),
+                );
+                (17, 0)
+            }
+            // N3.1: out-of-range constant 0 outside source_ty validity 1..=255 stays wide.
+            1 => {
+                f.graph.oracle.record_scalar_validity(
+                    f.source_ty,
+                    ScalarValidity::Scalar(ScalarValidRange::new(8, 1, 255).unwrap()),
+                );
+                (0, 1)
+            }
+            // Restricted target_ty stays wide conservatively.
+            2 => {
+                f.graph.oracle.record_scalar_validity(
+                    f.target_ty,
+                    ScalarValidity::Scalar(ScalarValidRange::new(64, 1, u64::MAX as u128).unwrap()),
+                );
+                (17, 1)
+            }
+            _ => {
+                f.graph.set_control(f.extension, f.control);
+                (17, 1)
+            }
+        };
+        let comparison = f.compare(ComparePredicate::Equal, constant, false);
         f.finish(&[comparison]);
         let before = f.optimize();
         assert_eq!(
             count(&f.graph, Opcode::IntCast),
-            1,
+            expected_casts,
             "restriction={restriction}"
         );
         for value in [1, 17, 255] {

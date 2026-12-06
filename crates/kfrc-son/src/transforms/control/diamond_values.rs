@@ -77,13 +77,11 @@ pub(super) fn replacement(
 }
 
 fn ordinary_mask(graph: &FunctionGraph, ty: TyId) -> Option<u64> {
-    if graph.oracle.scalar_validity(ty).is_some() {
-        return None;
-    }
     match graph.oracle.shape(ty) {
         TypeShape::Int { width, .. } if width.bits(64) <= 64 => {
             Some(u64::MAX >> (64 - width.bits(64)))
         }
+        TypeShape::Char => Some(u64::from(u32::MAX)),
         _ => None,
     }
 }

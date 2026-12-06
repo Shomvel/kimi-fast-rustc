@@ -481,6 +481,7 @@ pub(crate) enum GraphInput {
 
 pub(crate) struct Permissions {
     pub arguments: Vec<kfrc_son::ArgPermission>,
+    pub field_arguments: BTreeMap<(usize, u32), kfrc_son::ArgPermission>,
     pub calls: BTreeMap<String, Vec<kfrc_son::ArgPermission>>,
 }
 
@@ -514,6 +515,7 @@ pub(crate) fn prepare_graph(job: GraphJob) -> Result<kfrc_son::FunctionGraph, Co
     };
     if let Some(permissions) = permissions {
         graph.arg_permissions = permissions.arguments;
+        graph.arg_field_permissions = permissions.field_arguments;
         graph.callee_permissions = permissions
             .calls
             .into_iter()

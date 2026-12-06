@@ -4,16 +4,21 @@ use super::{Integer, constant};
 use crate::{ComparePredicate, FunctionGraph, NodeId, Opcode};
 use kfrc_body::{TyId, TypeOracle, TypeShape};
 
-fn ordinary_integer(graph: &FunctionGraph, ty: TyId) -> Option<Integer> {
-    if graph.oracle.scalar_validity(ty).is_some() {
-        return None;
-    }
+fn integer_info(graph: &FunctionGraph, ty: TyId) -> Option<Integer> {
     match graph.oracle.shape(ty) {
         TypeShape::Int { width, signed } if width.bits(64) <= 64 => Some(Integer {
             bits: width.bits(64),
             signed: *signed,
         }),
         _ => None,
+    }
+}
+
+fn value_valid_for_ty(graph: &FunctionGraph, ty: TyId, value: u64) -> bool {
+    match graph.oracle.scalar_validity(ty) {
+        None => true,
+        Some(kfrc_body::ScalarValidity::Scalar(range)) => range.contains(u128::from(value)),
+        Some(kfrc_body::ScalarValidity::Pair { .. }) => false,
     }
 }
 
@@ -91,15 +96,21 @@ pub(super) fn combine(graph: &mut FunctionGraph, node: NodeId) -> Option<NodeId>
     if graph.rust_type(constant_node) != Some(target_ty) {
         return None;
     }
-    let target = ordinary_integer(graph, target_ty)?;
+    let target = integer_info(graph, target_ty)?;
+    if graph.oracle.scalar_validity(target_ty).is_some() {
+        return None;
+    }
     let source_node = graph.resolve(graph.input(extension, 0));
     let source_ty = graph.rust_type(source_node)?;
-    let source = ordinary_integer(graph, source_ty)?;
+    let source = integer_info(graph, source_ty)?;
     if source.bits >= target.bits {
         return None;
     }
     let wide = constant(graph, constant_node)?;
     let narrow = source.normalize(wide);
+    if !value_valid_for_ty(graph, source_ty, narrow) {
+        return None;
+    }
     let extended = if source.signed {
         source.signed(narrow) as u64
     } else {

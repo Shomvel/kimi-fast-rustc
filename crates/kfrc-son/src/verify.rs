@@ -9,7 +9,7 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
-use kfrc_body::{Mutability, PassMode, TypeOracle, TypeShape};
+use kfrc_body::{Mutability, PassMode, TyId, TypeOracle, TypeShape};
 
 use crate::analysis::{
     cfg::{ControlFlow, is_anchored_value, is_control_flow},
@@ -145,8 +145,12 @@ fn permissions(graph: &FunctionGraph) -> Result<(), VerifyError> {
         .arg_permissions
         .iter()
         .any(|permission| *permission != ArgPermission::None);
+    let any_field = graph
+        .arg_field_permissions
+        .values()
+        .any(|permission| *permission != ArgPermission::None);
     if graph.level != GraphLevel::Specialized {
-        if any_argument || !graph.callee_permissions.is_empty() {
+        if any_argument || any_field || !graph.callee_permissions.is_empty() {
             return Err(mismatch(
                 graph.start,
                 "only Specialized graphs carry argument permissions",
@@ -167,24 +171,71 @@ fn permissions(graph: &FunctionGraph) -> Result<(), VerifyError> {
             ),
         ));
     }
-    for (parameter, permission) in graph.arg_permissions.iter().enumerate() {
+    let check_perm_ty = |ty: TyId, permission: ArgPermission| -> bool {
         let required = match permission {
-            ArgPermission::None => continue,
+            ArgPermission::None => return true,
             ArgPermission::Frozen { .. } => Mutability::Not,
             ArgPermission::Unique { .. } => Mutability::Mut,
         };
-        let reference = match &start[parameter + 2] {
-            ValueType::Rust(ty) => match graph.oracle.semantic().shape(*ty) {
-                TypeShape::Reference { mutability, .. } => Some(*mutability),
-                _ => None,
-            },
-            _ => None,
+        match graph.oracle.semantic().shape(ty) {
+            TypeShape::Reference { mutability, .. } => *mutability == required,
+            TypeShape::Adt { .. }
+                if !graph.oracle.semantic().is_enum(ty) && !graph.oracle.semantic().is_union(ty) =>
+            {
+                // RSU-4.1: `Box<T, Global>` is a single-pointer transparent struct chain
+                // (`Box -> Unique -> NonNull -> *const T`) carrying `Unique` ownership.
+                matches!(permission, ArgPermission::Unique { .. })
+                    && is_single_pointer_wrapper_ty(graph, ty)
+            }
+            _ => false,
+        }
+    };
+    for (parameter, &permission) in graph.arg_permissions.iter().enumerate() {
+        if permission == ArgPermission::None {
+            continue;
+        }
+        let ok = match &start[parameter + 2] {
+            ValueType::Rust(ty) => check_perm_ty(*ty, permission),
+            _ => false,
         };
-        if reference != Some(required) {
+        if !ok {
+            return Err(mismatch(
+                graph.start,
+                format!("parameter {parameter} permission {permission:?} disagrees with its type"),
+            ));
+        }
+    }
+    for (&(parameter, field), &permission) in &graph.arg_field_permissions {
+        if permission == ArgPermission::None {
+            continue;
+        }
+        if parameter >= parameters {
+            return Err(mismatch(
+                graph.start,
+                format!("field permission for out-of-range parameter {parameter}"),
+            ));
+        }
+        let ok = match &start[parameter + 2] {
+            ValueType::Rust(ty)
+                if matches!(
+                    graph.oracle.semantic().shape(*ty),
+                    TypeShape::Adt { .. } | TypeShape::Tuple(_)
+                ) && !graph.oracle.semantic().is_enum(*ty)
+                    && !graph.oracle.semantic().is_union(*ty) =>
+            {
+                graph
+                    .oracle
+                    .semantic()
+                    .field_type(*ty, None, field)
+                    .is_some_and(|field_ty| check_perm_ty(field_ty, permission))
+            }
+            _ => false,
+        };
+        if !ok {
             return Err(mismatch(
                 graph.start,
                 format!(
-                    "parameter {parameter} permission {permission:?} needs a {required:?} reference"
+                    "parameter {parameter}.{field} permission {permission:?} disagrees with its field type"
                 ),
             ));
         }
@@ -205,6 +256,40 @@ fn permissions(graph: &FunctionGraph) -> Result<(), VerifyError> {
         }
     }
     Ok(())
+}
+
+fn is_single_pointer_wrapper_ty(graph: &FunctionGraph, mut ty: TyId) -> bool {
+    for _ in 0..8 {
+        match graph.oracle.semantic().shape(ty) {
+            TypeShape::RawPointer { .. } | TypeShape::Reference { .. } => return true,
+            TypeShape::Adt { .. }
+                if !graph.oracle.semantic().is_enum(ty) && !graph.oracle.semantic().is_union(ty) =>
+            {
+                let Some(fields) = graph.oracle.semantic().field_types(ty, None) else {
+                    return false;
+                };
+                let mut non_zst = None;
+                for field_ty in fields {
+                    let is_zst = graph
+                        .oracle
+                        .size_align(field_ty)
+                        .is_some_and(|layout| layout.size == 0);
+                    if !is_zst {
+                        if non_zst.is_some() {
+                            return false;
+                        }
+                        non_zst = Some(field_ty);
+                    }
+                }
+                let Some(inner) = non_zst else {
+                    return false;
+                };
+                ty = inner;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn arity(node: NodeId, expected: &str, actual: usize, ok: bool) -> Result<(), VerifyError> {

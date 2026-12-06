@@ -6,6 +6,7 @@
 
 mod clone;
 mod count;
+pub(crate) mod load_licm;
 mod plan;
 pub(crate) mod strength_reduce;
 mod values;

@@ -549,14 +549,17 @@ fn try_prepare_instance_input<'tcx>(
     // before its first optimization, from the instance's own rustc types.
     let permissions =
         if permissions::enabled().map_err(|error| fail("argument permissions", error))? {
-            let (arguments, calls) = profile::measure("permissions_s", &symbol, || {
+            let (def_perms, calls) = profile::measure("permissions_s", &symbol, || {
                 (
                     permissions::definition_permissions(tcx, instance, permission_totals),
                     permissions::callee_permissions(tcx, instance),
                 )
             });
+            let (arguments, field_arguments) =
+                def_perms.map_err(|error| fail("argument permissions", error))?;
             Some(codegen::Permissions {
-                arguments: arguments.map_err(|error| fail("argument permissions", error))?,
+                arguments,
+                field_arguments,
                 calls: calls.map_err(|error| fail("call permissions", error))?,
             })
         } else {

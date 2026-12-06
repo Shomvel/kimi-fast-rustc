@@ -182,14 +182,17 @@ impl Plan {
             return None;
         }
         let ty = graph.rust_type(chain.value)?;
-        let TypeShape::Int { width, .. } = graph.oracle.shape(ty) else {
-            return None;
+        let width = match graph.oracle.shape(ty) {
+            TypeShape::Int { width, .. } if width.bits(64) <= 64 => width.bits(64),
+            TypeShape::Char => 32,
+            _ => return None,
         };
-        if graph.oracle.scalar_validity(ty).is_some() {
-            return None;
-        }
-        let width = width.bits(64);
+        let needs_unconstrained = matches!(graph.oracle.shape(ty), TypeShape::Char)
+            || graph.oracle.scalar_validity(ty).is_some();
         let bounds = if policy == Membership::Typed {
+            if needs_unconstrained {
+                return None;
+            }
             Bounds::Typed(certified_load(graph, chain.value, width)?)
         } else {
             Bounds::Guarded((1u128 << width) - 1)
@@ -241,8 +244,35 @@ impl Plan {
         self.redundant.len() + 1
     }
 
-    pub(super) fn apply(self, graph: &mut FunctionGraph, chain: Chain) {
-        let ty = graph.rust_type(chain.value).unwrap();
+    pub(super) fn apply(self, graph: &mut FunctionGraph, chain: Chain) -> bool {
+        let orig_ty = graph.rust_type(chain.value).unwrap();
+        let (work_val, ty) = if matches!(graph.oracle.shape(orig_ty), TypeShape::Char)
+            || graph.oracle.scalar_validity(orig_ty).is_some()
+        {
+            let width = match graph.oracle.shape(orig_ty) {
+                TypeShape::Int { width, .. } => *width,
+                TypeShape::Char => IntegerWidth::W32,
+                _ => return false,
+            };
+            let bytes = u64::from(width.bits(64) / 8);
+            let unconstrained = graph.oracle.intern(
+                TypeShape::Int {
+                    width,
+                    signed: false,
+                },
+                Some(SizeAlign {
+                    size: bytes,
+                    align: bytes,
+                }),
+            );
+            if graph.oracle.scalar_validity(unconstrained).is_some() {
+                return false;
+            }
+            let cast = pure(graph, Opcode::IntCast, &[chain.value], 0, unconstrained);
+            (cast, unconstrained)
+        } else {
+            (chain.value, orig_ty)
+        };
         let boolean = graph
             .rust_type(graph.input(chain.cases[0].branch, 0))
             .unwrap();
@@ -253,10 +283,10 @@ impl Plan {
         // Keep the subtraction and guard in the original width. In particular,
         // a larger word must not alias a set bit when narrowed for the shift.
         let offset = if low == 0 {
-            chain.value
+            work_val
         } else {
             let low = graph.add_constant(low, ty);
-            pure(graph, Opcode::Sub, &[chain.value, low], 0, ty)
+            pure(graph, Opcode::Sub, &[work_val, low], 0, ty)
         };
         let check = limit.map(|limit| {
             let limit = graph.add_constant(limit, ty);
@@ -347,6 +377,7 @@ impl Plan {
             }
         }
         chain.retire_chain(graph);
+        true
     }
 }
 

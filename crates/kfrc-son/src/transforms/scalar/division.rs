@@ -25,6 +25,14 @@ pub fn run(graph: &mut FunctionGraph) -> DivisionStats {
     if graph.level != GraphLevel::Specialized {
         return stats;
     }
+    if !graph.ids().any(|node| {
+        matches!(
+            graph.op(node),
+            Opcode::DivSigned | Opcode::DivUnsigned | Opcode::RemSigned | Opcode::RemUnsigned
+        )
+    }) {
+        return stats;
+    }
     graph.resolve_edges();
     let mut defined = vec![None; graph.len()];
     let nodes: Vec<_> = graph.ids().collect();

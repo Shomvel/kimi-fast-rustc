@@ -2,9 +2,9 @@
 
 use super::Converter;
 use kfrc_body::{
-    BinaryOp, BlockId, CastKind, Constant, ConstantKind, FieldIndex, LocalDecl, Mutability,
-    Operand, PassMode, Place, ProjectionElem, Rvalue, StatementKind, SwitchTargets, Terminator,
-    UnwindAction,
+    AggregateKind, BinaryOp, BlockId, CastKind, Constant, ConstantKind, FieldIndex, LocalDecl,
+    LocalId, Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue, StatementKind,
+    SwitchTargets, Terminator, UnaryOp, UnwindAction,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TypingEnv};
@@ -161,6 +161,109 @@ impl<'tcx> Converter<'tcx> {
         ))
     }
 
+    /// Project an unsized `dyn Trait` tail field out of an unsized container
+    /// (such as `ArcInner<dyn Trait>`, `RcInner<dyn Trait>`, `Mutex<dyn Trait>`,
+    /// or `UnsafeCell<dyn Trait>`), returning a temp local holding `*mut field_ty`.
+    ///
+    /// When the unaligned prefix offset is 0 (transparent wrappers), the data
+    /// pointer is reused unchanged; otherwise the tail offset is dynamically
+    /// rounded up to the vtable's runtime alignment word:
+    /// `aligned = (unaligned_offset + (align - 1)) & !(align - 1)`.
+    pub(super) fn project_dyn_tail_field(
+        &mut self,
+        prefix_place: Place,
+        parent_ty: Ty<'tcx>,
+        field_index: usize,
+        field_ty: Ty<'tcx>,
+    ) -> Result<LocalId, String> {
+        let typing_env = TypingEnv::fully_monomorphized();
+        let parent_layout = self
+            .tcx
+            .layout_of(typing_env.as_query_input(parent_ty))
+            .map_err(|error| format!("dyn tail container layout `{parent_ty}`: {error:?}"))?;
+        let unaligned_offset = parent_layout.fields.offset(field_index).bytes();
+
+        let parent_ptr_ty = Ty::new_mut_ptr(self.tcx, parent_ty);
+        let parent_ptr_op = self.object_temp(
+            parent_ptr_ty,
+            Rvalue::RawPointer(Mutability::Mut, prefix_place),
+        );
+        let cx = rustc_middle::ty::layout::LayoutCx::new(self.tcx, typing_env);
+        let parent_ptr_layout = self
+            .tcx
+            .layout_of(typing_env.as_query_input(parent_ptr_ty))
+            .map_err(|error| format!("dyn tail pointer layout `{parent_ptr_ty}`: {error:?}"))?;
+        if parent_ptr_layout.size.bytes() != 16 {
+            return Err(format!(
+                "dyn tail container pointer `{parent_ptr_ty}` is not a wide pointer"
+            ));
+        }
+        let unit_ptr_ty = Ty::new_imm_ptr(self.tcx, self.tcx.types.unit);
+        let src_vtable_ty = parent_ptr_layout.field(&cx, 1).ty;
+        let data_unit_ptr = self.object_field(parent_ptr_op, parent_ptr_ty, 0, unit_ptr_ty)?;
+        let vtable = self.object_field(parent_ptr_op, parent_ptr_ty, 1, src_vtable_ty)?;
+
+        let adjusted_data = if unaligned_offset == 0 {
+            data_unit_ptr
+        } else {
+            let align = self.vtable_slot(vtable, ty::COMMON_VTABLE_ENTRIES_ALIGN)?;
+            let usize_ty = self.tcx.types.usize;
+            let usize_id = self.ty(usize_ty);
+            let one = Operand::Constant(self.builder.add_constant(Constant {
+                ty: usize_id,
+                kind: ConstantKind::Scalar(1),
+            }));
+            let unaligned = Operand::Constant(self.builder.add_constant(Constant {
+                ty: usize_id,
+                kind: ConstantKind::Scalar(u128::from(unaligned_offset)),
+            }));
+            let mask = self.object_temp(usize_ty, Rvalue::BinaryOp(BinaryOp::Sub, align, one));
+            let sum = self.object_temp(usize_ty, Rvalue::BinaryOp(BinaryOp::Add, unaligned, mask));
+            let inv_mask = self.object_temp(usize_ty, Rvalue::UnaryOp(UnaryOp::Not, mask));
+            let aligned_offset =
+                self.object_temp(usize_ty, Rvalue::BinaryOp(BinaryOp::BitAnd, sum, inv_mask));
+
+            let u8_ptr_ty = Ty::new_imm_ptr(self.tcx, self.tcx.types.u8);
+            let u8_ptr_id = self.ty(u8_ptr_ty);
+            let data_u8 = self.object_temp(
+                u8_ptr_ty,
+                Rvalue::Cast(CastKind::PtrToPtr, data_unit_ptr, u8_ptr_id),
+            );
+            let offset_u8 = self.object_temp(
+                u8_ptr_ty,
+                Rvalue::BinaryOp(BinaryOp::Offset, data_u8, aligned_offset),
+            );
+            let unit_ptr_id = self.ty(unit_ptr_ty);
+            self.object_temp(
+                unit_ptr_ty,
+                Rvalue::Cast(CastKind::PtrToPtr, offset_u8, unit_ptr_id),
+            )
+        };
+
+        let field_ptr_ty = Ty::new_mut_ptr(self.tcx, field_ty);
+        let field_ptr_layout = self
+            .tcx
+            .layout_of(typing_env.as_query_input(field_ptr_ty))
+            .map_err(|error| format!("dyn tail field pointer layout `{field_ptr_ty}`: {error:?}"))?;
+        let dst_vtable_ty = field_ptr_layout.field(&cx, 1).ty;
+        let dst_vtable = if dst_vtable_ty == src_vtable_ty {
+            vtable
+        } else {
+            let dst_vtable_id = self.ty(dst_vtable_ty);
+            self.object_temp(
+                dst_vtable_ty,
+                Rvalue::Cast(CastKind::PtrToPtr, vtable, dst_vtable_id),
+            )
+        };
+        let Operand::Copy(wide_place) = self.object_temp(
+            field_ptr_ty,
+            Rvalue::Aggregate(AggregateKind::Tuple, vec![adjusted_data, dst_vtable]),
+        ) else {
+            unreachable!()
+        };
+        Ok(wide_place.local)
+    }
+
     pub(super) fn dynamic_drop(
         &mut self,
         place: mir::Place<'tcx>,
@@ -168,16 +271,12 @@ impl<'tcx> Converter<'tcx> {
         target: BlockId,
         unwind: UnwindAction,
     ) -> Result<Terminator, String> {
-        let Some((&mir::ProjectionElem::Deref, prefix)) = place.projection.split_last() else {
-            return Err("dynamic drop requires a dereferenced trait-object pointer".into());
-        };
-        let pointer = mir::Place {
-            local: place.local,
-            projection: self.tcx.mk_place_elems(prefix),
-        };
-        let mir = self.tcx.instance_mir(self.instance.def);
-        let pointer_ty = self.monomorphize(pointer.ty(&mir.local_decls, self.tcx).ty);
-        let pointer = Operand::Copy(self.place(pointer)?);
+        let converted = self.place(place)?;
+        let pointer_ty = Ty::new_mut_ptr(self.tcx, dropped_ty);
+        let pointer = self.object_temp(
+            pointer_ty,
+            Rvalue::RawPointer(Mutability::Mut, converted),
+        );
         let (data, vtable) = self.object_parts(pointer, pointer_ty)?;
         let function = self.vtable_function(vtable, ty::COMMON_VTABLE_ENTRIES_DROPINPLACE)?;
         let drop = Instance::resolve_drop_in_place(self.tcx, dropped_ty);

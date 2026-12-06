@@ -728,6 +728,10 @@ pub struct FunctionGraph {
     /// R graphs and Layout graphs keep it empty. Kept apart from `abi` so
     /// function-pointer ABI equality is unchanged.
     pub arg_permissions: Vec<ArgPermission>,
+    /// RSU-4.2: Permissions of direct reference/`Box` fields inside shallow
+    /// value-passed struct or tuple S parameters, keyed by `(parameter, field)`.
+    /// Empty in R and Layout graphs.
+    pub arg_field_permissions: std::collections::BTreeMap<(usize, u32), ArgPermission>,
     /// Parameter permissions of direct call targets, by callee symbol and call
     /// argument index. A symbol names one instance, so this table survives
     /// callee interning, splicing and lowering-added callees unchanged.
@@ -808,6 +812,7 @@ impl FunctionGraph {
             callees: Vec::new(),
             runtime_comparisons: std::collections::BTreeMap::new(),
             arg_permissions: Vec::new(),
+            arg_field_permissions: std::collections::BTreeMap::new(),
             callee_permissions: std::collections::BTreeMap::new(),
             callee_attrs: std::collections::BTreeMap::new(),
             callee_hints: std::collections::BTreeMap::new(),
@@ -1221,6 +1226,15 @@ impl FunctionGraph {
             .unwrap_or_default()
     }
 
+    /// Permission of direct field `field` inside shallow aggregate S parameter
+    /// `parameter` (0-based, `Start` projection 2+).
+    pub fn arg_field_permission(&self, parameter: usize, field: u32) -> ArgPermission {
+        self.arg_field_permissions
+            .get(&(parameter, field))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Permission of argument `argument` (0-based, after the effect input) of
     /// a direct call through callee table entry `callee`.
     pub fn callee_permission(&self, callee: u32, argument: usize) -> ArgPermission {
@@ -1538,13 +1552,19 @@ impl FunctionGraph {
             .arg_permissions
             .iter()
             .any(|permission| *permission != ArgPermission::None)
+            || !self.arg_field_permissions.is_empty()
         {
-            let permissions: Vec<String> = self
+            let mut permissions: Vec<String> = self
                 .arg_permissions
                 .iter()
                 .enumerate()
                 .map(|(parameter, permission)| format!("p{parameter}:{}", permission.text()))
                 .collect();
+            for (&(parameter, field), permission) in &self.arg_field_permissions {
+                if *permission != ArgPermission::None {
+                    permissions.push(format!("p{parameter}.{field}:{}", permission.text()));
+                }
+            }
             let _ = writeln!(out, "  permissions {}", permissions.join(" "));
         }
         for node in self.ids() {
