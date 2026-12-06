@@ -243,6 +243,16 @@ name = "kfrc-body"
 version = "0.1.0"
 
 [[package]]
+name = "kfrc-cfg"
+version = "0.1.0"
+dependencies = [
+ "kfrc-body",
+ "kfrc-object",
+ "kfrc-son",
+ "kfrc-x86",
+]
+
+[[package]]
 name = "kfrc-cranelift"
 version = "0.1.0"
 dependencies = [

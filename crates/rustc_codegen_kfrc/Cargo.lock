@@ -243,6 +243,13 @@ name = "kfrc-body"
 version = "0.1.0"
 
 [[package]]
+name = "kfrc-cfg"
+version = "0.1.0"
+dependencies = [
+ "kfrc-body",
+]
+
+[[package]]
 name = "kfrc-cranelift"
 version = "0.1.0"
 dependencies = [
@@ -348,6 +355,7 @@ name = "rustc_codegen_kfrc"
 version = "0.1.0"
 dependencies = [
  "kfrc-body",
+ "kfrc-cfg",
  "kfrc-cranelift",
  "kfrc-object",
  "kfrc-son",

@@ -1,0 +1,240 @@
+//! `kfrc-cfg`: First-principles semantic CFG-SSA Rust backend (fusing Issue #24).
+//!
+//! Architecture summary:
+//! - **Flat RPO CFG-SSA + Block Arguments** (`ir.rs`): 16-byte fixed `InstRec`, no
+//!   bidirectional use-lists (1-byte saturating refcount), zero Sea-of-Nodes scheduling tax.
+//! - **Value-First Rust Semantics + O(1) Static Alias Domains** (`alias.rs`, `build.rs`):
+//!   Aggregates, enums, and slices stay first-class SSA values; borrowck provenance maps to
+//!   1-byte `AliasDomain` + flow-sensitive per-block `EscapeState` bitsets.
+//! - **Unified Combined Optimistic Lattice + Double-Buffered Fused Forward Reducer**
+//!   (`opt/lattice.rs`, `opt/forward.rs`): Joint SCCP/Range/KnownBits/Enum-Variant-Mask +
+//!   on-the-fly partial-evaluation inlining + scoped dominator GVN + alias-domain forwarding +
+//!   cold tailmerge + linear DCE.
+//! - **Hot-Loop-Only Beyond-O3 Quartet** (`opt/loops.rs`): Semantic BCE, Alias-Domain LICM,
+//!   Guardless SIMD vectorization proof, and Ownership Heap-to-Stack Elision + Perceus
+//!   in-place heap reuse.
+//! - **Tracked Query Closure (F14) + Shape Polymorphism + CodeCache** (`summary.rs`, `abi.rs`).
+//! - **Direct Native x86-64 Machine Layer** (`codegen/`): Hot/Cold `FuncTier` selection,
+//!   cold-path block reordering, custom internal ABI (`InternalFast` / `DualChannelResult`),
+//!   tiered linear-scan / loop-weighted rematerializing RegAlloc, and direct ELF-ready
+//!   binary encoding with zero Cranelift/LLVM middle layer.
+
+pub mod abi;
+pub mod alias;
+pub mod build;
+pub mod codegen;
+pub mod dump;
+pub mod eval;
+pub mod ir;
+pub mod opt;
+pub mod summary;
+pub mod verify;
+
+use std::fmt;
+
+use kfrc_body::fx_hash::{HashMap, HashSet};
+use kfrc_body::{Body, EncodedFunction};
+
+use crate::abi::{lower_layout, select_calling_conv};
+use crate::build::{BuildError, build_function};
+use crate::codegen::{LoweredMachine, lower_to_x86_64};
+use crate::ir::Function;
+use crate::opt::forward::{CalleeProvider, MapCalleeProvider, NoCallees};
+use crate::opt::{OptConfig, OptStats, optimize_function};
+use crate::summary::{CacheKey, CodeCache, FunctionSummary, ShapeKey, TrackedQueryOracle};
+use crate::verify::{VerifyError, verify_function};
+
+#[derive(Clone, Debug)]
+pub enum CompileError {
+    Build(BuildError),
+    Verify(VerifyError),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Build(e) => write!(f, "cfg build failed: {e}"),
+            Self::Verify(e) => write!(f, "cfg verify failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+impl From<BuildError> for CompileError {
+    fn from(e: BuildError) -> Self {
+        Self::Build(e)
+    }
+}
+
+impl From<VerifyError> for CompileError {
+    fn from(e: VerifyError) -> Self {
+        Self::Verify(e)
+    }
+}
+
+/// Complete output and telemetry of compiling one function through `kfrc-cfg`.
+#[derive(Clone, Debug)]
+pub struct CompiledOutput {
+    pub ir: Function,
+    pub machine: LoweredMachine,
+    pub opt_stats: OptStats,
+    pub shape_key: ShapeKey,
+    pub cache_key: CacheKey,
+    pub cache_hit: bool,
+}
+
+/// Compile a single `kfrc_body::Body` end-to-end into native x86-64 machine code.
+pub fn compile_body(body: &Body, cfg: OptConfig) -> Result<CompiledOutput, CompileError> {
+    let mut cache = CodeCache::new();
+    compile_body_with_context(
+        body,
+        &NoCallees,
+        &HashMap::default(),
+        false,
+        false,
+        cfg,
+        &mut cache,
+    )
+}
+
+/// Compile a single `Body` with crate-wide callee summaries, internal ABI eligibility,
+/// and function-level content-addressed `CodeCache`.
+pub fn compile_body_with_context(
+    body: &Body,
+    callees: &dyn CalleeProvider,
+    summaries: &HashMap<String, FunctionSummary>,
+    is_internal: bool,
+    is_address_taken: bool,
+    cfg: OptConfig,
+    cache: &mut CodeCache,
+) -> Result<CompiledOutput, CompileError> {
+    let mut func = build_function(body)?;
+    verify_function(&func)?;
+
+    // Choose optimal calling convention (SysV vs InternalFast vs DualChannelResult).
+    let oracle_cc = TrackedQueryOracle::new(&body.types, summaries);
+    func.calling_conv = select_calling_conv(&func, is_internal, is_address_taken, &oracle_cc);
+    let _cc_deps = oracle_cc.finish_deps();
+
+    // Optimize in S-IR.
+    let (mut opt_func, opt_stats) = optimize_function(func, callees, cfg);
+    verify_function(&opt_func)?;
+
+    // Lower layout through TrackedQueryOracle (F14 closure!).
+    let layout_deps = lower_layout(&mut opt_func, summaries);
+    verify_function(&opt_func)?;
+
+    let shape_key = ShapeKey::compute(&opt_func);
+    let cache_key = CacheKey::compute(&shape_key, &layout_deps, cfg.optimize);
+
+    if let Some(cached_encoded) = cache.get(cache_key, &body.symbol) {
+        let mfunc = codegen::isel::select_instructions(&opt_func);
+        return Ok(CompiledOutput {
+            ir: opt_func,
+            machine: LoweredMachine {
+                mfunc,
+                encoded: cached_encoded,
+                regalloc: Default::default(),
+            },
+            opt_stats,
+            shape_key,
+            cache_key,
+            cache_hit: true,
+        });
+    }
+
+    let machine = lower_to_x86_64(&opt_func);
+    cache.insert(cache_key, shape_key.clone(), machine.encoded.clone());
+
+    Ok(CompiledOutput {
+        ir: opt_func,
+        machine,
+        opt_stats,
+        shape_key,
+        cache_key,
+        cache_hit: false,
+    })
+}
+
+/// Crate-wide compilation output supporting interprocedural partial-evaluation inlining,
+/// internal ABI selection, Shape Polymorphism deduplication, and function-level `CodeCache`.
+#[derive(Clone, Debug, Default)]
+pub struct CrateCompileReport {
+    pub encoded: HashMap<String, EncodedFunction>,
+    pub shape_deduplicated: usize,
+    pub cache_hits: u64,
+    pub calls_inlined: u32,
+    pub total_text_bytes: usize,
+}
+
+/// Compile an entire set of crate bodies together using `kfrc-cfg`.
+pub fn compile_crate(
+    bodies: &[Body],
+    internal_symbols: &HashSet<String>,
+    address_taken: &HashSet<String>,
+    cfg: OptConfig,
+    cache: &mut CodeCache,
+) -> Result<CrateCompileReport, CompileError> {
+    // 1. Build S-IR and lightweight Semantic Summaries for all functions in parallel-ready pass.
+    let mut s_irs: HashMap<String, Function> = HashMap::default();
+    let mut summaries: HashMap<String, FunctionSummary> = HashMap::default();
+    for body in bodies {
+        let f = build_function(body)?;
+        verify_function(&f)?;
+        let sum = FunctionSummary::compute(&f);
+        summaries.insert(body.symbol.clone(), sum);
+        s_irs.insert(body.symbol.clone(), f);
+    }
+
+    let provider = MapCalleeProvider {
+        bodies: &s_irs,
+        summaries: &summaries,
+    };
+
+    let mut report = CrateCompileReport::default();
+
+    // 2. Optimize, layout-lower, deduplicate shapes, and encode each function.
+    for body in bodies {
+        let is_internal = internal_symbols.contains(&body.symbol);
+        let is_addr_taken = address_taken.contains(&body.symbol);
+
+        let mut func = s_irs[&body.symbol].clone();
+        let oracle_cc = TrackedQueryOracle::new(&body.types, &summaries);
+        func.calling_conv = select_calling_conv(&func, is_internal, is_addr_taken, &oracle_cc);
+        let _ = oracle_cc.finish_deps();
+
+        let (mut opt_func, opt_stats) = optimize_function(func, &provider, cfg);
+        verify_function(&opt_func)?;
+        report.calls_inlined += opt_stats.forward.calls_inlined;
+
+        let deps = lower_layout(&mut opt_func, &summaries);
+        verify_function(&opt_func)?;
+
+        let shape_key = ShapeKey::compute(&opt_func);
+        let cache_key = CacheKey::compute(&shape_key, &deps, cfg.optimize);
+
+        // Check exact CacheKey first, then Layout-Shape polymorphism canonical body!
+        let encoded = if let Some(hit) = cache.get(cache_key, &body.symbol) {
+            report.cache_hits += 1;
+            hit
+        } else if let Some(canon_sym) = cache.find_shape_canonical(&shape_key).map(str::to_owned)
+            && let Some(canon_code) = report.encoded.get(&canon_sym)
+        {
+            report.shape_deduplicated += 1;
+            let mut aliased = canon_code.clone();
+            aliased.symbol = body.symbol.clone();
+            cache.insert(cache_key, shape_key, aliased.clone());
+            aliased
+        } else {
+            let machine = lower_to_x86_64(&opt_func);
+            cache.insert(cache_key, shape_key, machine.encoded.clone());
+            machine.encoded
+        };
+
+        report.total_text_bytes += encoded.bytes.len();
+        report.encoded.insert(body.symbol.clone(), encoded);
+    }
+
+    Ok(report)
+}
