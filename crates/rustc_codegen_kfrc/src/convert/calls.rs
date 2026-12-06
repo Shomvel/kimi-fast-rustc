@@ -33,7 +33,7 @@ impl<'tcx> Converter<'tcx> {
     }
 
     fn function_callee(
-        &self,
+        &mut self,
         instance: Instance<'tcx>,
         extra_args: Option<&'tcx ty::List<ty::Ty<'tcx>>>,
     ) -> Result<Callee, String> {
@@ -45,6 +45,8 @@ impl<'tcx> Converter<'tcx> {
             Some(extra_args) => crate::abi::call_instance_abi(self.tcx, instance, extra_args)?,
             None => crate::abi::instance_abi(self.tcx, instance)?,
         };
+        let hints = crate::abi::instance_callee_hints(self.tcx, instance, extra_args);
+        self.builder.record_callee_hints(symbol.clone(), hints);
         Ok(Callee::Function { symbol, abi })
     }
 

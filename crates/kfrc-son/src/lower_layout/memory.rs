@@ -202,13 +202,28 @@ impl LayoutLowering<'_> {
             ));
         }
         self.graph.set_value_type(node, ValueType::LayoutValue(ty));
-        let before: Vec<_> = self.graph.ids().collect();
         let old_control = self.projection(source, 0, ValueType::Control);
         let old_effect = self.projection(source, 1, ValueType::Effect);
         // Earlier parameter snapshots may already follow the start projection.
-        // Insert this snapshot immediately after the source, before those reads.
-        let mut control = old_control;
-        let mut effect = old_effect;
+        // Allocate fresh projections right after `source`, emit this snapshot
+        // from them, and forward the prior projections to the snapshot's exit
+        // in O(1) instead of scanning the entire graph.
+        let fresh_control = self.graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[source],
+            0,
+            ValueType::Control,
+        );
+        let fresh_effect = self.graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[source],
+            1,
+            ValueType::Effect,
+        );
+        let mut control = fresh_control;
+        let mut effect = fresh_effect;
         let value = if self.whole_transport.contains(&node) {
             self.transport_boundary(node, ty, &mut control, &mut effect)?
         } else if self.encoded_values.contains(&node) {
@@ -225,19 +240,10 @@ impl LayoutLowering<'_> {
         } else {
             self.decode_fields_demand(node, ty, &mut control, &mut effect, &self.demand(node))?
         };
-        for user in before {
-            // Earlier lowering may have forwarded a dead typed read's
-            // continuation without resolving its consumers' edges yet.
-            if self.graph.resolve(self.graph.control(user)) == old_control {
-                self.graph.set_control(user, control);
-            }
-            let inputs = self.graph.inputs(user).to_vec();
-            for (index, input) in inputs.into_iter().enumerate() {
-                if self.graph.resolve(input) == old_effect {
-                    self.graph.set_input(user, index, effect);
-                }
-            }
-        }
+        self.graph.replace(old_control, control);
+        self.graph.replace(old_effect, effect);
+        self.projections.register(self.graph, fresh_control);
+        self.projections.register(self.graph, fresh_effect);
         self.values.insert(node, value.clone());
         Ok(value)
     }

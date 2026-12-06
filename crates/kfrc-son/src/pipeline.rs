@@ -241,6 +241,7 @@ pub fn optimize_specialized_graph(
     let conditions_before = stats.conditions_folded;
     fold_scoped_conditions(graph, &mut stats)?;
     let sccp_dirty = propagate_constants(graph, &mut stats);
+    let noreturn_pruned = crate::transforms::control::noreturn::run(graph);
     let control = simplify::run(graph).map_err(PipelineError::Control)?;
     // Check the atomic CFG mutation before allowing another value transform.
     verify_pipeline_step(graph).map_err(PipelineError::Verification)?;
@@ -254,6 +255,7 @@ pub fn optimize_specialized_graph(
         || !range_dirty.is_empty()
         || stats.conditions_folded != conditions_before
         || !sccp_dirty.is_empty()
+        || noreturn_pruned != 0
         || control.branches_folded
             + control.predecessor_edges_removed
             + control.nodes_removed
@@ -294,7 +296,7 @@ pub fn optimize_specialized_graph(
     let has_merge_region = graph
         .ids()
         .any(|node| graph.op(node) == Opcode::Region && graph.inputs(node).len() >= 2);
-    if has_merge_region {
+    if !graph.is_cold && has_merge_region {
         let unrolled = unroll_small_loops(graph, &mut stats)?;
         let strength_reduced = reduce_loop_products(graph, &mut stats)?;
         let redundancy_removed = eliminate_partial_redundancy(graph, &mut stats);

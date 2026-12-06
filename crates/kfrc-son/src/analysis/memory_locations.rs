@@ -167,16 +167,92 @@ impl MemoryLocations {
     /// Lifetime operations target the allocation root and affect every field.
     /// Different SSA roots alone do not prove different allocations: duplicate
     /// LocalSlot nodes with the same source-local identity alias each other.
+    ///
+    /// RSU-2.1 / RSU-2.2: proves disjointness for:
+    /// - distinct LocalSlots;
+    /// - an unescaped LocalSlot vs any parameter, static, or call result;
+    /// - distinct static `SymbolAddress` objects (when not both mergeable unnamed consts);
+    /// - an `ArgPermission::Unique` (`&mut T`, `T: Unpin`) parameter vs any other
+    ///   parameter, static `SymbolAddress`, or frame `LocalSlot`.
     pub fn separate_allocations(&self, graph: &FunctionGraph, a: NodeId, b: NodeId) -> bool {
-        let roots = (
-            self.facts.root(graph.resolve(a)),
-            self.facts.root(graph.resolve(b)),
-        );
-        let (Some(a), Some(b)) = roots else {
+        let a_res = graph.resolve(a);
+        let b_res = graph.resolve(b);
+        let root_a = self.facts.root(a_res);
+        let root_b = self.facts.root(b_res);
+        let local_a = root_a.and_then(|r| self.facts.local_identity(r));
+        let local_b = root_b.and_then(|r| self.facts.local_identity(r));
+        if let (Some(la), Some(lb)) = (local_a, local_b) {
+            return la != lb;
+        }
+        // Distinct non-mergeable SymbolAddresses (RSU-2.1).
+        if let (Some(ra), Some(rb)) = (root_a, root_b)
+            && graph.op(ra) == Opcode::SymbolAddress
+            && graph.op(rb) == Opcode::SymbolAddress
+        {
+            if let (Some((sa, _)), Some((sb, _))) = (
+                graph.symbols.get(graph.payload(ra) as usize),
+                graph.symbols.get(graph.payload(rb) as usize),
+            ) && sa != sb
+            {
+                let oa = graph.data_object(sa);
+                let ob = graph.data_object(sb);
+                if oa.is_some_and(|o| o.writable || !o.unnamed_address)
+                    || ob.is_some_and(|o| o.writable || !o.unnamed_address)
+                {
+                    return true;
+                }
+            }
+        }
+        // Unescaped LocalSlot vs any non-local pointer (RSU-2.1). Because
+        // `MemoryFacts` traces every safe address projection from each
+        // `LocalSlot` and marks the local escaped on any other use, no node
+        // outside `{ n | local_identity(root(n)) == Some(la) }` can alias `la`.
+        if let Some(la) = local_a
+            && self.facts.is_unescaped_local(la)
+            && local_b != Some(la)
+        {
+            return true;
+        }
+        if let Some(lb) = local_b
+            && self.facts.is_unescaped_local(lb)
+            && local_a != Some(lb)
+        {
+            return true;
+        }
+        let param_a = super::parameter_root(graph, a_res);
+        let param_b = super::parameter_root(graph, b_res);
+        // ArgPermission::Unique (`&mut T` where `T: Unpin`) noalias (RSU-2.2).
+        let is_unique = |p: usize| matches!(graph.arg_permission(p), ArgPermission::Unique { .. });
+        if let Some(pa) = param_a
+            && is_unique(pa)
+        {
+            if param_b.is_some_and(|pb| pb != pa)
+                || local_b.is_some()
+                || root_b.is_some_and(|r| graph.op(r) == Opcode::SymbolAddress)
+            {
+                return true;
+            }
+        }
+        if let Some(pb) = param_b
+            && is_unique(pb)
+        {
+            if param_a.is_some_and(|pa| pa != pb)
+                || local_a.is_some()
+                || root_a.is_some_and(|r| graph.op(r) == Opcode::SymbolAddress)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_non_write_escaped_local_addr(&self, graph: &FunctionGraph, addr: NodeId) -> bool {
+        let Some(root) = self.facts.root(graph.resolve(addr)) else {
             return false;
         };
-        matches!((self.facts.local_identity(a), self.facts.local_identity(b)),
-            (Some(a), Some(b)) if a != b)
+        self.facts
+            .local_identity(root)
+            .is_some_and(|local| self.facts.is_non_write_escaped_local(local))
     }
 
     /// The byte version alone is not enough for typed snapshot forwarding:

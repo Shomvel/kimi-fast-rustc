@@ -153,6 +153,14 @@ pub struct DataObject {
 }
 
 /// What a call resolves to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CalleeHints {
+    /// Call target returns an uninhabited type (`!`) and never returns normally.
+    pub noreturn: bool,
+    /// Call target carries `#[cold]` in Rust source / std metadata.
+    pub cold: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Callee {
     /// A concrete function instance, by its linker symbol.
@@ -695,6 +703,8 @@ pub struct Body {
     pub data_objects: Vec<DataObject>,
     pub abi: FunctionAbi,
     pub types: RecordedTypes,
+    pub callee_hints: std::collections::BTreeMap<String, CalleeHints>,
+    pub is_cold: bool,
 }
 
 impl Body {
@@ -756,6 +766,8 @@ impl BodyBuilder {
                 data_objects: Vec::new(),
                 abi,
                 types,
+                callee_hints: std::collections::BTreeMap::new(),
+                is_cold: false,
             },
             open_statements: Vec::new(),
         }
@@ -772,6 +784,18 @@ impl BodyBuilder {
 
     pub fn set_arg_count(&mut self, count: usize) {
         self.body.arg_count = count;
+    }
+
+    pub fn set_cold(&mut self, cold: bool) {
+        self.body.is_cold = cold;
+    }
+
+    pub fn record_callee_hints(&mut self, symbol: String, hints: CalleeHints) {
+        if hints.noreturn || hints.cold {
+            let entry = self.body.callee_hints.entry(symbol).or_default();
+            entry.noreturn |= hints.noreturn;
+            entry.cold |= hints.cold;
+        }
     }
 
     pub fn add_data_object(&mut self, object: DataObject) {

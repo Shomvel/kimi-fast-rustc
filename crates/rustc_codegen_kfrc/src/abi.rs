@@ -29,6 +29,25 @@ pub struct DefinitionArgs<'tcx> {
     pub spread_local: Option<mir::Local>,
 }
 
+pub fn instance_callee_hints<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    extra_args: Option<&'tcx ty::List<Ty<'tcx>>>,
+) -> kfrc_body::CalleeHints {
+    let cold = instance_is_cold(tcx, instance);
+    let extra = extra_args.unwrap_or_else(ty::List::empty);
+    let noreturn = tcx
+        .fn_abi_of_instance(TypingEnv::fully_monomorphized().as_query_input((instance, extra)))
+        .is_ok_and(|abi| abi.ret.layout.is_uninhabited());
+    kfrc_body::CalleeHints { noreturn, cold }
+}
+
+pub fn instance_is_cold<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
+    tcx.codegen_fn_attrs(instance.def_id())
+        .flags
+        .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::COLD)
+}
+
 pub fn instance_abi<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,

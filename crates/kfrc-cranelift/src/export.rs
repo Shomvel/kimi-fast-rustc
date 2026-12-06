@@ -347,16 +347,43 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
     }
 
     /// Blocks that end in `Unreachable` (after a diverging call or behind
-    /// undefined behaviour), and blocks all of whose successors are cold.
+    /// undefined behaviour), non-loop-header blocks that invoke a `#[cold]`
+    /// callee (RSU-1.3), and blocks all of whose successors are cold.
     fn cold_blocks(&self) -> Vec<bool> {
         let blocks = &self.schedule.blocks;
+        // Identify loop headers conservatively as blocks targeted by a backedge
+        // in schedule order (pred >= target).
+        let mut loop_header = vec![false; blocks.len()];
+        for (pred, block) in blocks.iter().enumerate() {
+            for &succ in &block.successors {
+                if succ <= pred {
+                    loop_header[succ] = true;
+                }
+            }
+        }
         let mut cold: Vec<bool> = blocks
             .iter()
-            .map(|block| {
-                block
+            .enumerate()
+            .map(|(index, block)| {
+                let ends_unreachable = block
                     .chain
                     .last()
-                    .is_some_and(|&last| self.graph.op(last) == Opcode::Unreachable)
+                    .is_some_and(|&last| self.graph.op(last) == Opcode::Unreachable);
+                if ends_unreachable {
+                    return true;
+                }
+                if index == 0 || loop_header[index] || self.graph.callee_hints.is_empty() {
+                    return false;
+                }
+                block.chain.iter().any(|&node| {
+                    self.graph.op(node) == Opcode::Call
+                        && self
+                            .graph
+                            .callees
+                            .get(self.graph.payload(node) as usize)
+                            .and_then(|callee| self.graph.callee_hints.get(&callee.symbol))
+                            .is_some_and(|hints| hints.cold)
+                })
             })
             .collect();
         loop {

@@ -551,12 +551,18 @@ fn range_queries_distinguish_overlap_unknown_indices_unions_and_storage_lifetime
     );
     let union = f.local(0, union);
     let union_field = f.field(union, 0);
+    let union_field_other = f.field(union, 1);
     let mut locations = MemoryLocations::new(&f.graph);
     assert!(locations.disjoint(&f.graph, left, right));
     assert!(!locations.disjoint(&f.graph, left, overlap));
     assert!(!locations.disjoint(&f.graph, left, dynamic));
     assert!(!locations.disjoint(&f.graph, left, unknown_pointer));
-    assert!(!locations.disjoint(&f.graph, left, union_field));
+    // Union fields on the same allocation never prove disjointness or a
+    // single byte-range location, while an unescaped local allocation is
+    // disjoint from a function parameter (RSU-2.1).
+    assert!(locations.location(&f.graph, union_field).is_none());
+    assert!(!locations.disjoint(&f.graph, union_field, union_field_other));
+    assert!(locations.disjoint(&f.graph, left, union_field));
     assert!(!locations.separate_allocations(&f.graph, left, right));
 }
 

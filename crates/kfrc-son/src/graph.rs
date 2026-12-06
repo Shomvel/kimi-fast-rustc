@@ -736,6 +736,10 @@ pub struct FunctionGraph {
     /// consumers must use `callee_attrs` to reject stale signature metadata.
     pub callee_attrs:
         std::collections::BTreeMap<String, crate::analysis::function_attrs::FunctionAttrs>,
+    /// Rustc-certified cross-crate callee hints (`noreturn`, `#[cold]`).
+    pub callee_hints: std::collections::BTreeMap<String, kfrc_body::CalleeHints>,
+    /// Whether this function itself carries `#[cold]` in Rust source.
+    pub is_cold: bool,
     pub call_abis: Vec<kfrc_body::FunctionAbi>,
     pub stack_slots: Vec<kfrc_body::SizeAlign>,
     /// L-level physical slot index -> source LocalSlot identity. ABI temporary
@@ -806,6 +810,8 @@ impl FunctionGraph {
             arg_permissions: Vec::new(),
             callee_permissions: std::collections::BTreeMap::new(),
             callee_attrs: std::collections::BTreeMap::new(),
+            callee_hints: std::collections::BTreeMap::new(),
+            is_cold: false,
             call_abis: Vec::new(),
             stack_slots: Vec::new(),
             stack_slot_locals: kfrc_body::fx_hash::HashMap::default(),

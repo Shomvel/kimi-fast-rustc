@@ -121,6 +121,8 @@ impl<'a> Builder<'a> {
         let mut graph =
             FunctionGraph::new(body.symbol.clone(), body.abi.clone(), body.types.clone());
         graph.data_objects = body.data_objects.clone();
+        graph.callee_hints = body.callee_hints.clone();
+        graph.is_cold = body.is_cold;
         graph.level = GraphLevel::Specialized;
         Ok(Self {
             body,
