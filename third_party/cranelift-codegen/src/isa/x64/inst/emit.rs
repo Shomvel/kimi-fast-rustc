@@ -780,6 +780,53 @@ pub(crate) fn emit(
             one_way_jmp(sink, *cc2, trap_label);
         }
 
+        Inst::KfrcSimd128Bin { op, lhs, rhs, dst } => {
+            let lhs_reg = lhs.to_reg();
+            let rhs_reg = rhs.to_reg();
+            let dst_reg = dst.to_writable_reg().to_reg();
+            debug_assert_eq!(lhs_reg, dst_reg);
+            let r = dst_reg.to_real_reg().unwrap().hw_enc();
+            let rm = rhs_reg.to_real_reg().unwrap().hw_enc();
+            sink.put1(0x66);
+            if r >= 8 || rm >= 8 {
+                sink.put1(0x40 | (u8::from(r >= 8) << 2) | u8::from(rm >= 8));
+            }
+            let modrm = 0xc0 | ((r & 7) << 3) | (rm & 7);
+            match *op {
+                0..=3 => {
+                    const IMMS: [u8; 4] = [0x00, 0x01, 0x10, 0x11];
+                    sink.put1(0x0f);
+                    sink.put1(0x3a);
+                    sink.put1(0x44);
+                    sink.put1(modrm);
+                    sink.put1(IMMS[*op as usize]);
+                }
+                4 => {
+                    sink.put1(0x0f);
+                    sink.put1(0x38);
+                    sink.put1(0x00);
+                    sink.put1(modrm);
+                }
+                5 => {
+                    sink.put1(0x0f);
+                    sink.put1(0x38);
+                    sink.put1(0x04);
+                    sink.put1(modrm);
+                }
+                6 => {
+                    sink.put1(0x0f);
+                    sink.put1(0xf5);
+                    sink.put1(modrm);
+                }
+                7 => {
+                    sink.put1(0x0f);
+                    sink.put1(0xf6);
+                    sink.put1(modrm);
+                }
+                _ => unreachable!("invalid KfrcSimd128Bin op"),
+            }
+        }
+
         Inst::XmmMinMaxSeq {
             size,
             is_min,

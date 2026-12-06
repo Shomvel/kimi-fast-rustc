@@ -101,6 +101,7 @@ impl Inst {
             | Inst::TrapIfOr { .. }
             | Inst::XmmCmove { .. }
             | Inst::XmmMinMaxSeq { .. }
+            | Inst::KfrcSimd128Bin { .. }
             | Inst::XmmUninitializedValue { .. }
             | Inst::GprUninitializedValue { .. }
             | Inst::ElfTlsGetAddr { .. }
@@ -441,6 +442,27 @@ impl PrettyPrint for Inst {
                     format!("f{}", size.to_bits()),
                 );
                 format!("{op} {lhs}, {rhs}, {dst}")
+            }
+
+            Inst::KfrcSimd128Bin {
+                op,
+                lhs: _,
+                rhs,
+                dst,
+            } => {
+                let rhs = pretty_print_reg(rhs.to_reg(), 16);
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 16);
+                match *op {
+                    0 => format!("pclmulqdq $0x00, {rhs}, {dst}"),
+                    1 => format!("pclmulqdq $0x01, {rhs}, {dst}"),
+                    2 => format!("pclmulqdq $0x10, {rhs}, {dst}"),
+                    3 => format!("pclmulqdq $0x11, {rhs}, {dst}"),
+                    4 => format!("pshufb {rhs}, {dst}"),
+                    5 => format!("pmaddubsw {rhs}, {dst}"),
+                    6 => format!("pmaddwd {rhs}, {dst}"),
+                    7 => format!("psadbw {rhs}, {dst}"),
+                    _ => format!("kfrc_simd128_bin#{op} {rhs}, {dst}"),
+                }
             }
 
             Inst::XmmUninitializedValue { dst } => {
@@ -903,6 +925,11 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rhs);
             collector.reg_use(lhs);
             collector.reg_reuse_def(dst, 0); // Reuse RHS.
+        }
+        Inst::KfrcSimd128Bin { lhs, rhs, dst, .. } => {
+            collector.reg_use(lhs);
+            collector.reg_use(rhs);
+            collector.reg_reuse_def(dst, 0); // Reuse LHS (2-address SSE dst).
         }
         Inst::MovFromPReg { dst, src } => {
             debug_assert!(dst.to_reg().to_reg().is_virtual());

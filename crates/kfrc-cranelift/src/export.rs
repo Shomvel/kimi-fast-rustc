@@ -105,6 +105,8 @@ pub(crate) struct Exporter<'graph, 'function> {
     symbol_index: HashMap<String, u32>,
     signatures: Vec<(ir::Signature, ir::SigRef)>,
     functions: HashMap<(u32, ir::SigRef), ir::FuncRef>,
+    /// Cached `FuncRef`s for inline x64 128-bit SIMD intrinsics (namespace `0x4b46_5243`).
+    pub(crate) inline_simd_funcs: [Option<ir::FuncRef>; 8],
     /// The caller's result storage of an indirectly returning function.
     pub(crate) return_pointer: Option<Value>,
     current_block: usize,
@@ -144,6 +146,7 @@ impl<'graph, 'function> Exporter<'graph, 'function> {
             symbol_index: HashMap::default(),
             signatures: Vec::new(),
             functions: HashMap::default(),
+            inline_simd_funcs: [None; 8],
             return_pointer: None,
             current_block: 0,
             cold: Vec::new(),

@@ -448,6 +448,36 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         )
     }
 
+    fn kfrc_inline_simd_func(&mut self, func_ref: FuncRef) -> Option<u8> {
+        const KFRC_SIMD_INLINE_NS: u32 = 0x4b46_5243;
+        let ExternalName::User(user_ref) = self.lower_ctx.dfg().ext_funcs[func_ref].name else {
+            return None;
+        };
+        let user = &self.lower_ctx.user_named_funcs()[user_ref];
+        if user.namespace == KFRC_SIMD_INLINE_NS && user.index <= 7 {
+            Some(user.index as u8)
+        } else {
+            None
+        }
+    }
+
+    fn kfrc_inline_simd_lower(&mut self, op: u8, (list, offset): ValueSlice) -> ValueRegsVec {
+        let v0 = list
+            .get(offset, &self.lower_ctx.dfg().value_lists)
+            .expect("kfrc_inline_simd_lower arg 0");
+        let v1 = list
+            .get(offset + 1, &self.lower_ctx.dfg().value_lists)
+            .expect("kfrc_inline_simd_lower arg 1");
+        let lhs = Xmm::unwrap_new(self.put_in_reg(v0));
+        let rhs = Xmm::unwrap_new(self.put_in_reg(v1));
+        let dst = self.temp_writable_xmm();
+        self.lower_ctx
+            .emit(MInst::KfrcSimd128Bin { op, lhs, rhs, dst });
+        let mut out = ValueRegsVec::new();
+        out.push(ValueRegs::one(dst.to_reg().to_reg()));
+        out
+    }
+
     fn gen_call_info(
         &mut self,
         sig: Sig,

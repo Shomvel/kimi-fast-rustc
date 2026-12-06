@@ -84,34 +84,5 @@ pub(crate) fn register(
             .insert(clmul.clone(), kfrc_object::SymbolBinding::Local);
         adapters.insert(clmul, (function, Vec::new()));
     }
-    let mut needed_simd_helpers = std::collections::BTreeSet::new();
-    for graph in graphs.bodies.values() {
-        for node in graph.ids() {
-            if graph.op(node) == kfrc_son::Opcode::Simd128
-                && let Some(op) = kfrc_body::Simd128Op::from_payload(graph.payload(node))
-                && op.helper_symbol().is_some()
-            {
-                needed_simd_helpers.insert(op.to_payload());
-            }
-        }
-    }
-    for payload in needed_simd_helpers {
-        let op = kfrc_body::Simd128Op::from_payload(payload).unwrap();
-        let sym = op.helper_symbol().unwrap().to_owned();
-        let function = match op {
-            kfrc_body::Simd128Op::Pshufb => kfrc_cranelift::lower_pshufb_128(&sym),
-            kfrc_body::Simd128Op::PsadBw => kfrc_cranelift::lower_psadbw_128(&sym),
-            kfrc_body::Simd128Op::PmaddUbSw => kfrc_cranelift::lower_pmaddubsw_128(&sym),
-            kfrc_body::Simd128Op::PmaddWd => kfrc_cranelift::lower_pmaddwd_128(&sym),
-            _ => {
-                let imm = op.pclmul_imm().expect("known SIMD helper op");
-                kfrc_cranelift::lower_pclmul_128(&sym, imm)
-            }
-        };
-        jobs[0]
-            .pending_functions
-            .insert(sym.clone(), kfrc_object::SymbolBinding::Weak { hidden: true });
-        adapters.insert(sym, (function, Vec::new()));
-    }
     Ok(())
 }

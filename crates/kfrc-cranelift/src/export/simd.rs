@@ -91,19 +91,39 @@ impl Exporter<'_, '_> {
         self.xmm_values.insert(node, canonical);
     }
 
-    /// Emits a `PreserveAll` helper call `(xmm0, xmm1) -> xmm0` with zero clobbers.
-    fn emit_preserve_all_xmm_helper(&mut self, symbol: &str, a: Value, b: Value) -> Value {
-        let mut sig = cranelift_codegen::ir::Signature::new(
-            cranelift_codegen::isa::CallConv::PreserveAll,
-        );
-        sig.params
-            .push(cranelift_codegen::ir::AbiParam::new(types::I8X16));
-        sig.params
-            .push(cranelift_codegen::ir::AbiParam::new(types::I8X16));
-        sig.returns
-            .push(cranelift_codegen::ir::AbiParam::new(types::I8X16));
-        let sig_ref = self.signature_reference(sig);
-        let func_ref = self.function_reference(symbol, sig_ref);
+    /// Emits a native inline 2-address 128-bit XMM binary instruction via the
+    /// reserved Cranelift x64 ISLE namespace (`0x4b46_5243`), eliminating
+    /// external helper calls and ABI register constraints.
+    fn emit_inline_simd128_bin(&mut self, op_index: u32, a: Value, b: Value) -> Value {
+        const KFRC_SIMD_INLINE_NS: u32 = 0x4b46_5243;
+        let func_ref = if let Some(cached) = self.inline_simd_funcs[op_index as usize] {
+            cached
+        } else {
+            let mut sig = cranelift_codegen::ir::Signature::new(
+                cranelift_codegen::isa::CallConv::Fast,
+            );
+            sig.params
+                .push(cranelift_codegen::ir::AbiParam::new(types::I8X16));
+            sig.params
+                .push(cranelift_codegen::ir::AbiParam::new(types::I8X16));
+            sig.returns
+                .push(cranelift_codegen::ir::AbiParam::new(types::I8X16));
+            let sig_ref = self.signature_reference(sig);
+            let user_ref = self.builder.func.declare_imported_user_function(
+                cranelift_codegen::ir::UserExternalName {
+                    namespace: KFRC_SIMD_INLINE_NS,
+                    index: op_index,
+                },
+            );
+            let func_ref = self.builder.import_function(cranelift_codegen::ir::ExtFuncData {
+                name: cranelift_codegen::ir::ExternalName::user(user_ref),
+                signature: sig_ref,
+                colocated: true,
+                patchable: false,
+            });
+            self.inline_simd_funcs[op_index as usize] = Some(func_ref);
+            func_ref
+        };
         let call = self.builder.ins().call(func_ref, &[a, b]);
         self.builder.inst_results(call)[0]
     }
@@ -230,18 +250,28 @@ impl Exporter<'_, '_> {
                 let b = self.as_xmm(in1, types::I8X16)?;
                 self.builder.ins().smax(a, b)
             }
-            Simd128Op::Pshufb
-            | Simd128Op::Pclmul00
+            Simd128Op::Pclmul00
             | Simd128Op::Pclmul01
             | Simd128Op::Pclmul10
             | Simd128Op::Pclmul11
-            | Simd128Op::PsadBw
+            | Simd128Op::Pshufb
             | Simd128Op::PmaddUbSw
-            | Simd128Op::PmaddWd => {
+            | Simd128Op::PmaddWd
+            | Simd128Op::PsadBw => {
                 let a = self.as_xmm(in0, types::I8X16)?;
                 let b = self.as_xmm(in1, types::I8X16)?;
-                let sym = op.helper_symbol().expect("SIMD helper op has symbol");
-                self.emit_preserve_all_xmm_helper(sym, a, b)
+                let op_index = match op {
+                    Simd128Op::Pclmul00 => 0,
+                    Simd128Op::Pclmul01 => 1,
+                    Simd128Op::Pclmul10 => 2,
+                    Simd128Op::Pclmul11 => 3,
+                    Simd128Op::Pshufb => 4,
+                    Simd128Op::PmaddUbSw => 5,
+                    Simd128Op::PmaddWd => 6,
+                    Simd128Op::PsadBw => 7,
+                    _ => unreachable!(),
+                };
+                self.emit_inline_simd128_bin(op_index, a, b)
             }
             Simd128Op::Shl32 => {
                 let a = self.as_xmm(in0, types::I32X4)?;
@@ -301,5 +331,104 @@ impl Exporter<'_, '_> {
             .builder
             .ins()
             .bitcast(types::I128, simd_bitcast_flags(), vec))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Machine, MachineOptions, Optimization, lower_function_with_options};
+    use kfrc_body::{
+        FunctionAbi, IntegerWidth, PassMode, RecordedTypes, Simd128Op, SizeAlign, TypeShape,
+    };
+    use kfrc_son::lower_layout::LayoutOptions;
+    use kfrc_son::{FunctionGraph, GraphLevel, NodeId, Opcode, ValueType};
+
+    #[test]
+    fn inline_simd128_ops_emit_single_instructions_without_relocations() {
+        let machine = Machine::new(MachineOptions {
+            optimization: Optimization::Speed,
+            verify: true,
+            ..MachineOptions::default()
+        })
+        .unwrap();
+        let ops: &[(Simd128Op, &[u8])] = &[
+            (Simd128Op::Pclmul00, &[0x0f, 0x3a, 0x44]),
+            (Simd128Op::Pclmul01, &[0x0f, 0x3a, 0x44]),
+            (Simd128Op::Pclmul10, &[0x0f, 0x3a, 0x44]),
+            (Simd128Op::Pclmul11, &[0x0f, 0x3a, 0x44]),
+            (Simd128Op::Pshufb, &[0x0f, 0x38, 0x00]),
+            (Simd128Op::PmaddUbSw, &[0x0f, 0x38, 0x04]),
+            (Simd128Op::PmaddWd, &[0x0f, 0xf5]),
+            (Simd128Op::PsadBw, &[0x0f, 0xf6]),
+        ];
+        for &(op, needle) in ops {
+            let mut oracle = RecordedTypes::new();
+            let u128_ty = oracle.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W128,
+                    signed: false,
+                },
+                Some(SizeAlign {
+                    size: 16,
+                    align: 16,
+                }),
+            );
+            let abi = FunctionAbi {
+                args: vec![PassMode::Direct, PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            };
+            let mut g = FunctionGraph::new("simd_inline_test", abi, oracle);
+            g.level = GraphLevel::Layout;
+            let start = g.add_node(
+                Opcode::Start,
+                NodeId::NONE,
+                &[],
+                0,
+                ValueType::Tuple(vec![
+                    ValueType::Control,
+                    ValueType::Effect,
+                    ValueType::Rust(u128_ty),
+                    ValueType::Rust(u128_ty),
+                ]),
+            );
+            g.start = start;
+            let ctrl = g.add_node(Opcode::Projection, NodeId::NONE, &[start], 0, ValueType::Control);
+            let eff = g.add_node(Opcode::Projection, NodeId::NONE, &[start], 1, ValueType::Effect);
+            let a = g.add_node(
+                Opcode::Projection,
+                NodeId::NONE,
+                &[start],
+                2,
+                ValueType::Rust(u128_ty),
+            );
+            let b = g.add_node(
+                Opcode::Projection,
+                NodeId::NONE,
+                &[start],
+                3,
+                ValueType::Rust(u128_ty),
+            );
+            let res = g.add_node(
+                Opcode::Simd128,
+                NodeId::NONE,
+                &[a, b],
+                op.to_payload(),
+                ValueType::Rust(u128_ty),
+            );
+            g.add_node(Opcode::Return, ctrl, &[eff, res], 0, ValueType::Control);
+            kfrc_son::verify::verify_pipeline_step(&mut g).unwrap();
+            let encoded = lower_function_with_options(&g, &machine, LayoutOptions::default()).unwrap();
+            assert!(
+                encoded.relocations.is_empty(),
+                "expected zero relocations for {op:?}, got {:?}",
+                encoded.relocations
+            );
+            assert!(
+                encoded.bytes.windows(needle.len()).any(|w| w == needle),
+                "expected opcode bytes {needle:02x?} in code {:02x?} for {op:?}",
+                encoded.bytes
+            );
+        }
     }
 }

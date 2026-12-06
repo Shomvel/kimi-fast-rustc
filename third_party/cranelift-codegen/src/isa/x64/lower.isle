@@ -3500,6 +3500,17 @@
 (decl x64_direct_call_args (Sig bool ValueSlice) ValueRegsVec)
 (extern constructor x64_direct_call_args x64_direct_call_args)
 
+;; kfrc: inline 128-bit SIMD intrinsics (pclmulqdq, pshufb, pmaddubsw, pmaddwd, psadbw)
+;; emitted directly as single x86_64 instructions with full XMM0-15 register allocation.
+(decl kfrc_inline_simd_func (u8) FuncRef)
+(extern extractor kfrc_inline_simd_func kfrc_inline_simd_func)
+
+(decl kfrc_inline_simd_lower (u8 ValueSlice) ValueRegsVec)
+(extern constructor kfrc_inline_simd_lower kfrc_inline_simd_lower)
+
+(rule 2 (lower (call (kfrc_inline_simd_func op) args))
+      (kfrc_inline_simd_lower op args))
+
 ;; Direct call to an in-range function.
 (rule 1 (lower (call (func_ref_data sig_ref name (RelocDistance.Near) patchable) args))
       (let ((output ValueRegsVec (gen_call_output sig_ref))

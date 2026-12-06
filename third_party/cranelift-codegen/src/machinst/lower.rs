@@ -1518,6 +1518,13 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         &self.f.dfg
     }
 
+    pub fn user_named_funcs(
+        &self,
+    ) -> &cranelift_entity::PrimaryMap<crate::ir::UserExternalNameRef, crate::ir::UserExternalName>
+    {
+        self.f.params.user_named_funcs()
+    }
+
     /// Get the `Callee`.
     pub fn abi(&self) -> &Callee<I::ABIMachineSpec> {
         self.vcode.abi()

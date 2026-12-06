@@ -94,6 +94,14 @@
                      (rhs Xmm)
                      (dst WritableXmm))
 
+       ;; kfrc: inline 2-address 128-bit XMM binary op (dst reuses lhs).
+       ;; op: 0..=3 = pclmulqdq imm={0x00,0x01,0x10,0x11}, 4 = pshufb,
+       ;;     5 = pmaddubsw, 6 = pmaddwd, 7 = psadbw.
+       (KfrcSimd128Bin (op u8)
+                       (lhs Xmm)
+                       (rhs Xmm)
+                       (dst WritableXmm))
+
        ;; =========================================
        ;; Control flow instructions.
 
