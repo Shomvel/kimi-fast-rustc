@@ -196,6 +196,12 @@ impl CodegenBackend for KfrcCodegenBackend {
                         }
                         let binding = match data.linkage {
                             rustc_hir::attrs::Linkage::Internal => SymbolBinding::Local,
+                            rustc_hir::attrs::Linkage::LinkOnceODR
+                            | rustc_hir::attrs::Linkage::WeakODR
+                            | rustc_hir::attrs::Linkage::LinkOnceAny
+                            | rustc_hir::attrs::Linkage::WeakAny => SymbolBinding::Weak {
+                                hidden: data.visibility == Visibility::Hidden,
+                            },
                             _ => SymbolBinding::Global {
                                 hidden: data.visibility == Visibility::Hidden,
                             },
@@ -219,6 +225,15 @@ impl CodegenBackend for KfrcCodegenBackend {
                             (rustc_hir::attrs::Linkage::Internal, _) => {
                                 kfrc_body::DataBinding::Local
                             }
+                            (
+                                rustc_hir::attrs::Linkage::LinkOnceODR
+                                | rustc_hir::attrs::Linkage::WeakODR
+                                | rustc_hir::attrs::Linkage::LinkOnceAny
+                                | rustc_hir::attrs::Linkage::WeakAny,
+                                vis,
+                            ) => kfrc_body::DataBinding::Weak {
+                                hidden: vis == Visibility::Hidden,
+                            },
                             (rustc_hir::attrs::Linkage::External, Visibility::Hidden) => {
                                 kfrc_body::DataBinding::Global { hidden: true }
                             }

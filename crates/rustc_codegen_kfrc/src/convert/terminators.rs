@@ -173,7 +173,118 @@ impl<'tcx> Converter<'tcx> {
                     },
                 }
             }
+            mir::TerminatorKind::InlineAsm {
+                template,
+                operands,
+                targets,
+                ..
+            } => {
+                if !is_noop_inline_asm(template) || targets.len() != 1 {
+                    return Err("terminator \"InlineAsm\"".to_owned());
+                }
+                for operand in operands.iter() {
+                    match operand {
+                        mir::InlineAsmOperand::In { value, .. } => {
+                            let val = self.operand(value)?;
+                            let mir = self.tcx.instance_mir(self.instance.def);
+                            let val_ty = self.monomorphize(value.ty(&mir.local_decls, self.tcx));
+                            let local_ty = self.ty(val_ty);
+                            let sink = self.builder.add_local(LocalDecl {
+                                ty: local_ty,
+                                mutability: Mutability::Not,
+                                name: None,
+                            });
+                            self.builder.push_statement(StatementKind::Assign(
+                                Place::local(sink),
+                                Rvalue::Opaque(val),
+                            ));
+                        }
+                        mir::InlineAsmOperand::InOut {
+                            in_value,
+                            out_place,
+                            ..
+                        } => {
+                            let val = self.operand(in_value)?;
+                            if let Some(place) = out_place {
+                                let dst = self.place(*place)?;
+                                self.builder
+                                    .push_statement(StatementKind::Assign(dst, Rvalue::Opaque(val)));
+                            } else {
+                                let mir = self.tcx.instance_mir(self.instance.def);
+                                let val_ty =
+                                    self.monomorphize(in_value.ty(&mir.local_decls, self.tcx));
+                                let local_ty = self.ty(val_ty);
+                                let sink = self.builder.add_local(LocalDecl {
+                                    ty: local_ty,
+                                    mutability: Mutability::Not,
+                                    name: None,
+                                });
+                                self.builder.push_statement(StatementKind::Assign(
+                                    Place::local(sink),
+                                    Rvalue::Opaque(val),
+                                ));
+                            }
+                        }
+                        mir::InlineAsmOperand::Const { .. }
+                        | mir::InlineAsmOperand::SymFn { .. }
+                        | mir::InlineAsmOperand::SymStatic { .. } => {}
+                        mir::InlineAsmOperand::Out { .. } | mir::InlineAsmOperand::Label { .. } => {
+                            return Err("terminator \"InlineAsm\"".to_owned());
+                        }
+                    }
+                }
+                Terminator::Goto(block(&targets[0]))
+            }
             other => return Err(format!("terminator {:?}", other.name())),
         })
     }
+}
+
+/// Returns `true` when an `asm!` template contains only whitespace and
+/// assembler comments (`/* ... */`, `# ...`, `// ...`, `; ...`), so it emits
+/// zero machine instructions and acts purely as an optimization barrier.
+fn is_noop_inline_asm(template: &[rustc_ast::InlineAsmTemplatePiece]) -> bool {
+    let mut rendered = String::new();
+    for piece in template {
+        match piece {
+            rustc_ast::InlineAsmTemplatePiece::String(s) => rendered.push_str(s),
+            rustc_ast::InlineAsmTemplatePiece::Placeholder { .. } => rendered.push('X'),
+        }
+    }
+    let bytes = rendered.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' | b';' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }

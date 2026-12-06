@@ -64,20 +64,14 @@ impl Builder<'_> {
                     variant = Some(index.0);
                 }
                 ProjectionElem::Field(index, expected) => {
-                    if self
-                        .graph
-                        .oracle
-                        .semantic()
-                        .maybe_uninit_inner(ty)
-                        .is_some()
-                    {
+                    if self.graph.oracle.semantic().is_opaque_union(ty) {
                         if variant.is_some()
                             || self.graph.oracle.semantic().field_type(ty, None, index.0)
                                 != Some(expected)
                         {
-                            return self.unsupported("MaybeUninit field projection type mismatch");
+                            return self.unsupported("union field projection type mismatch");
                         }
-                        value = self.maybe_uninit_field(value, expected, block, control)?;
+                        value = self.union_field(value, ty, expected, block, control)?;
                     } else {
                         value = self.semantic_field(value, ty, variant, index.0)?;
                         if variant.is_some() {
@@ -235,20 +229,14 @@ impl Builder<'_> {
         if self.graph.oracle.semantic().field_type(ty, None, index) != Some(expected) {
             return self.unsupported("assigned field disagrees with semantic field type");
         }
-        if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        if self.graph.oracle.semantic().is_opaque_union(ty) {
             let updated = if tail.is_empty() {
                 value
             } else {
-                let field = self.maybe_uninit_field(old, expected, block, control)?;
+                let field = self.union_field(old, ty, expected, block, control)?;
                 self.semantic_update(field, expected, tail, value, block, control)?
             };
-            return self.maybe_uninit_pack(updated, ty, expected, block, control);
+            return self.union_pack(updated, ty, expected, block, control);
         }
         let updated = if tail.is_empty() {
             value

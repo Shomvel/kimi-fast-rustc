@@ -9,13 +9,7 @@ impl LayoutLowering<'_> {
         bits: u128,
         offset: u64,
     ) -> Result<Value, LayoutError> {
-        if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        if self.graph.oracle.semantic().is_opaque_union(ty) {
             return self.opaque_constant(ty, bits, offset);
         }
         if self.graph.oracle.semantic().is_enum(ty) {

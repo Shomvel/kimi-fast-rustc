@@ -556,11 +556,7 @@ impl LayoutLowering<'_> {
     }
 
     fn composite(&self, ty: TyId) -> bool {
-        self.graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
+        self.graph.oracle.semantic().is_opaque_union(ty)
             || self.graph.oracle.semantic().is_enum(ty)
             || self.graph.oracle.semantic().is_product(ty)
                 && !matches!(self.graph.oracle.shape(ty), TypeShape::Unit)

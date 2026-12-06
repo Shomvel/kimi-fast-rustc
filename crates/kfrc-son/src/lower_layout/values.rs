@@ -252,13 +252,7 @@ impl LayoutLowering<'_> {
         if demand.is_none() {
             return Ok(self.omitted(ty));
         }
-        let parts = if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        let parts = if self.graph.oracle.semantic().is_opaque_union(ty) {
             Parts::OpaqueStorage(self.opaque_slot(ty)?)
         } else if let Some(plan) = self
             .graph
@@ -382,13 +376,7 @@ impl LayoutLowering<'_> {
         if demand.is_none() {
             return Ok(self.omitted(ty));
         }
-        let parts = if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        let parts = if self.graph.oracle.semantic().is_opaque_union(ty) {
             let address = self.opaque_slot(ty)?;
             self.opaque_phi_regions.insert(address, region);
             Parts::OpaqueStorage(address)

@@ -14,6 +14,47 @@ impl<'tcx> Converter<'tcx> {
         if input.lanes != result.lanes {
             return Err("SIMD binary operation has different input/output lengths".to_owned());
         }
+        if matches!(name, "simd_imax" | "simd_imin") {
+            if input.element != result.element {
+                return Err("SIMD min/max has incompatible result lane type".to_owned());
+            }
+            let cmp_op = if name == "simd_imax" {
+                BinaryOp::Gt
+            } else {
+                BinaryOp::Lt
+            };
+            let left = self.simd_read_lanes(args[0], input);
+            let right = self.simd_read_lanes(args[1], input);
+            let mut values = Vec::with_capacity(left.len());
+            for (l, r) in left.into_iter().zip(right) {
+                let cond = self.intrinsic_temp(
+                    self.tcx.types.bool,
+                    Rvalue::BinaryOp(cmp_op, l, r),
+                );
+                values.push(self.simd_choose(cond, result.element, l, r));
+            }
+            return self.simd_write_lanes(destination, result, &values);
+        }
+        if matches!(name, "simd_saturating_add" | "simd_saturating_sub") {
+            if input.element != result.element {
+                return Err("SIMD saturating op has incompatible result lane type".to_owned());
+            }
+            let op = if name == "simd_saturating_add" {
+                kfrc_body::IntegerIntrinsic::SaturatingAdd
+            } else {
+                kfrc_body::IntegerIntrinsic::SaturatingSub
+            };
+            let left = self.simd_read_lanes(args[0], input);
+            let right = self.simd_read_lanes(args[1], input);
+            let mut values = Vec::with_capacity(left.len());
+            for (l, r) in left.into_iter().zip(right) {
+                values.push(self.intrinsic_temp(
+                    result.element,
+                    Rvalue::IntegerIntrinsic(op.clone(), vec![l, r]),
+                ));
+            }
+            return self.simd_write_lanes(destination, result, &values);
+        }
         let (op, comparison) = match name {
             "simd_and" => (BinaryOp::BitAnd, false),
             "simd_or" => (BinaryOp::BitOr, false),
@@ -33,7 +74,8 @@ impl<'tcx> Converter<'tcx> {
         };
         if (!comparison && input.element != result.element)
             || (comparison
-                && (input.bits != result.bits || !matches!(result.element.kind(), ty::Int(_))))
+                && (input.bits != result.bits
+                    || !matches!(result.element.kind(), ty::Int(_) | ty::Uint(_))))
         {
             return Err("SIMD operation has incompatible result lane type".to_owned());
         }

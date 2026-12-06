@@ -45,10 +45,8 @@ fn address_function(symbol: &str) -> FunctionCode {
         },
     ));
     body.finish_block(Terminator::Return, false);
-    assert!(
-        matches!(build_graph(&body.finish()), Err(BuildError::Unsupported { what, .. })
-        if what.contains("TLS") || what.contains("thread-local") || what.contains("ThreadLocal"))
-    );
+    let mut graph = build_graph(&body.finish()).expect("TLS body builds into semantic graph");
+    kfrc_son::verify_graph(&mut graph).expect("TLS semantic graph verifies");
     // Machine encoding and ELF TLS remain independently tested. This does not
     // grant TLS support to the semantic Rust input pipeline.
     let mut function = MachineFunction::new(format!("address_{symbol}"));

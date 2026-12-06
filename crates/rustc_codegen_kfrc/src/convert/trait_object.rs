@@ -217,7 +217,7 @@ impl<'tcx> Converter<'tcx> {
         })
     }
 
-    fn object_field(
+    pub(super) fn object_field(
         &mut self,
         operand: Operand,
         ty: Ty<'tcx>,

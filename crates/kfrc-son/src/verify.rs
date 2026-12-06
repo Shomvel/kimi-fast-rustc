@@ -1507,7 +1507,7 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
                 }
                 if graph.level == GraphLevel::Layout
                     && (semantic.is_enum(*ty)
-                        || semantic.maybe_uninit_inner(*ty).is_some()
+                        || semantic.is_opaque_union(*ty)
                         || (semantic.is_product(*ty)
                             && !matches!(semantic.shape(*ty), TypeShape::Unit)))
                 {
@@ -1517,9 +1517,7 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
                     ));
                 }
                 if matches!(graph.level, GraphLevel::Rust | GraphLevel::Specialized) {
-                    if (semantic.is_union(*ty)
-                        && (graph.level == GraphLevel::Rust
-                            || semantic.maybe_uninit_inner(*ty).is_none()))
+                    if (semantic.is_union(*ty) && graph.level == GraphLevel::Rust)
                         || matches!(
                             semantic.shape(*ty),
                             TypeShape::Float { bits } if !matches!(bits, 32 | 64)
@@ -1591,10 +1589,7 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
             ));
         }
         if matches!(graph.level, GraphLevel::Rust | GraphLevel::Specialized)
-            && matches!(
-                op,
-                Opcode::StackSlot | Opcode::Load | Opcode::Store | Opcode::ThreadLocalAddress
-            )
+            && matches!(op, Opcode::StackSlot | Opcode::Load | Opcode::Store)
         {
             return Err(mismatch(
                 node,

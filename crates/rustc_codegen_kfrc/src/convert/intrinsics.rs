@@ -177,24 +177,131 @@ impl<'tcx> Converter<'tcx> {
                         u128::from(if name == "size_of_val" { size } else { align }),
                     )
                 } else {
-                    let (element_size, align) = match ty.kind() {
-                        ty::Slice(element) => self.intrinsic_layout(*element)?,
-                        ty::Str => (1, 1),
+                    let env = TypingEnv::fully_monomorphized();
+                    let head_layout = self
+                        .tcx
+                        .layout_of(env.as_query_input(ty))
+                        .map_err(|error| format!("layout of `{ty}`: {error:?}"))?;
+                    let head_size = head_layout.size.bytes();
+                    let head_align = head_layout.align.abi.bytes();
+                    let tail = self.tcx.struct_tail_for_codegen(ty, env);
+                    match tail.kind() {
+                        ty::Slice(_) | ty::Str => {
+                            let (element_size, tail_align) = match tail.kind() {
+                                ty::Slice(element) => self.intrinsic_layout(*element)?,
+                                ty::Str => (1, 1),
+                                _ => unreachable!(),
+                            };
+                            let align = head_align.max(tail_align);
+                            if name != "size_of_val" {
+                                self.intrinsic_constant(self.tcx.types.usize, u128::from(align))
+                            } else {
+                                let meta = self.intrinsic_temp(
+                                    self.tcx.types.usize,
+                                    Rvalue::UnaryOp(UnaryOp::PtrMetadata, args[0]),
+                                );
+                                let scale = self.intrinsic_constant(
+                                    self.tcx.types.usize,
+                                    u128::from(element_size),
+                                );
+                                let tail_size = self.intrinsic_temp(
+                                    self.tcx.types.usize,
+                                    Rvalue::BinaryOp(BinaryOp::Mul, meta, scale),
+                                );
+                                let mut size = if head_size == 0 {
+                                    tail_size
+                                } else {
+                                    let head = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(head_size),
+                                    );
+                                    self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, head, tail_size),
+                                    )
+                                };
+                                if align > 1 && (head_size != 0 || align > tail_align) {
+                                    let align_minus_1 = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(align - 1),
+                                    );
+                                    let mask = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(!(align - 1)),
+                                    );
+                                    let bumped = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, size, align_minus_1),
+                                    );
+                                    size = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::BitAnd, bumped, mask),
+                                    );
+                                }
+                                size
+                            }
+                        }
+                        ty::Dynamic(..) => {
+                            let ptr_ty = Ty::new_imm_ptr(self.tcx, ty);
+                            let cx = rustc_middle::ty::layout::LayoutCx::new(self.tcx, env);
+                            let ptr_layout = self
+                                .tcx
+                                .layout_of(env.as_query_input(ptr_ty))
+                                .map_err(|error| format!("wide pointer layout `{ptr_ty}`: {error:?}"))?;
+                            let vtable_ty = ptr_layout.field(&cx, 1).ty;
+                            let vtable = self.object_field(args[0], ptr_ty, 1, vtable_ty)?;
+                            let dyn_align =
+                                self.vtable_slot(vtable, ty::COMMON_VTABLE_ENTRIES_ALIGN)?;
+                            let align = if head_align <= 1 {
+                                dyn_align
+                            } else {
+                                let head_c = self.intrinsic_constant(
+                                    self.tcx.types.usize,
+                                    u128::from(head_align),
+                                );
+                                let head_gt = self.intrinsic_temp(
+                                    self.tcx.types.bool,
+                                    Rvalue::BinaryOp(BinaryOp::Gt, head_c, dyn_align),
+                                );
+                                self.simd_choose(head_gt, self.tcx.types.usize, head_c, dyn_align)
+                            };
+                            if name != "size_of_val" {
+                                align
+                            } else {
+                                let dyn_size =
+                                    self.vtable_slot(vtable, ty::COMMON_VTABLE_ENTRIES_SIZE)?;
+                                if head_size == 0 && head_align <= 1 {
+                                    dyn_size
+                                } else {
+                                    let head = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(head_size),
+                                    );
+                                    let unaligned = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, head, dyn_size),
+                                    );
+                                    let one = self.intrinsic_constant(self.tcx.types.usize, 1);
+                                    let align_minus_1 = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Sub, align, one),
+                                    );
+                                    let bumped = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, unaligned, align_minus_1),
+                                    );
+                                    let mask = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::UnaryOp(UnaryOp::Not, align_minus_1),
+                                    );
+                                    self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::BitAnd, bumped, mask),
+                                    )
+                                }
+                            }
+                        }
                         _ => return Err(format!("intrinsic `{name}` on unsized `{ty}`")),
-                    };
-                    if name != "size_of_val" {
-                        self.intrinsic_constant(self.tcx.types.usize, u128::from(align))
-                    } else {
-                        let meta = self.intrinsic_temp(
-                            self.tcx.types.usize,
-                            Rvalue::UnaryOp(UnaryOp::PtrMetadata, args[0]),
-                        );
-                        let scale =
-                            self.intrinsic_constant(self.tcx.types.usize, u128::from(element_size));
-                        self.intrinsic_temp(
-                            self.tcx.types.usize,
-                            Rvalue::BinaryOp(BinaryOp::Mul, meta, scale),
-                        )
                     }
                 };
                 assign(self, Rvalue::Use(value));

@@ -232,7 +232,7 @@ fn scalar(graph: &FunctionGraph, ty: TyId) -> bool {
         .oracle
         .size_align(ty)
         .is_some_and(|layout| layout.size == size)
-        && graph.oracle.semantic().maybe_uninit_inner(ty).is_none()
+        && !graph.oracle.semantic().is_opaque_union(ty)
 }
 
 /// Passing a new scalar observes poison at the call boundary. Require each

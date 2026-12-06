@@ -17,7 +17,7 @@ fn scalar_leaves(graph: &FunctionGraph, ty: TyId) -> Option<u64> {
     if layout.size == 0 {
         return Some(0);
     }
-    if graph.oracle.semantic().maybe_uninit_inner(ty).is_some() {
+    if graph.oracle.semantic().is_opaque_union(ty) {
         return Some(layout.size.div_ceil(8));
     }
     if graph.oracle.semantic().is_enum(ty) {

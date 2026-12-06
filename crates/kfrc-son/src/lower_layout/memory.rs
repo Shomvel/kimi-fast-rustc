@@ -120,13 +120,7 @@ impl LayoutLowering<'_> {
         if demand.is_none() {
             return Ok(self.omitted(ty));
         }
-        if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        if self.graph.oracle.semantic().is_opaque_union(ty) {
             return self.decode_opaque(address, ty, control, effect);
         }
         if self.graph.oracle.semantic().is_enum(ty) {

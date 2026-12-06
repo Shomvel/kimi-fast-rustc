@@ -644,7 +644,17 @@ fn eligible(source: &FunctionGraph) -> bool {
                 | Opcode::FunnelShift
                 | Opcode::SaturatingAdd
                 | Opcode::SaturatingSub
+                | Opcode::FloatAdd
+                | Opcode::FloatSub
+                | Opcode::FloatMul
+                | Opcode::FloatDiv
+                | Opcode::FloatRem
+                | Opcode::FloatNeg
+                | Opcode::FloatCompare
+                | Opcode::FloatCast
+                | Opcode::FloatIntrinsic
                 | Opcode::SymbolAddress
+                | Opcode::ThreadLocalAddress
                 | Opcode::PointerCast
                 | Opcode::LocalSlot
                 | Opcode::FieldAddr

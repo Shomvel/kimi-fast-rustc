@@ -343,7 +343,7 @@ impl SemanticMemory {
         ty: TyId,
     ) -> Result<Value, InterpretError> {
         let semantic = types.semantic();
-        if semantic.maybe_uninit_inner(ty).is_some() {
+        if semantic.is_opaque_union(ty) {
             let size = types
                 .size_align(ty)
                 .ok_or_else(|| malformed("MaybeUninit representation missing"))?
@@ -515,7 +515,7 @@ impl SemanticMemory {
             return Ok(());
         }
         let semantic = types.semantic();
-        if semantic.maybe_uninit_inner(ty).is_some() {
+        if semantic.is_opaque_union(ty) {
             let Value::Uninit { bytes } = value else {
                 return Err(malformed(
                     "MaybeUninit store requires an opaque representation",

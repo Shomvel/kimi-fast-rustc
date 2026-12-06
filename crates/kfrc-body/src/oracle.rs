@@ -231,7 +231,7 @@ impl SemanticTypes<'_> {
     /// A logical product, including arrays and wide pointer components.
     /// Enum variants require an explicit variant and are not products here.
     pub fn is_product(&self, ty: TyId) -> bool {
-        self.maybe_uninit_inner(ty).is_none() && self.field_count(ty, None).is_some()
+        !self.is_opaque_union(ty) && self.field_count(ty, None).is_some()
     }
 
     pub fn field_types(&self, ty: TyId, variant: Option<u32>) -> Option<Vec<TyId>> {
@@ -321,6 +321,12 @@ impl SemanticTypes<'_> {
 
     pub fn is_union(&self, ty: TyId) -> bool {
         self.unions.contains(&ty)
+    }
+
+    /// Any union type (including `MaybeUninit<T>`), represented as an opaque
+    /// raw-byte container in SoN and layout lowering.
+    pub fn is_opaque_union(&self, ty: TyId) -> bool {
+        self.is_union(ty) || self.maybe_uninit_inner(ty).is_some()
     }
 
     pub fn is_vector(&self, ty: TyId) -> bool {

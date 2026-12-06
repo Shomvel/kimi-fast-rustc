@@ -32,15 +32,13 @@ impl Builder<'_> {
             if !seen.insert(ty) {
                 continue;
             }
-            if let Some(inner) = types.maybe_uninit_inner(ty) {
-                pending.push(inner);
+            if types.is_opaque_union(ty) {
+                if let Some(fields) = types.field_types(ty, None) {
+                    pending.extend(fields);
+                } else if let Some(inner) = types.maybe_uninit_inner(ty) {
+                    pending.push(inner);
+                }
                 continue;
-            }
-            if types.is_union(ty) {
-                return self.unsupported(format!(
-                    "union value is outside the semantic path: {}",
-                    self.body.types.describe(ty)
-                ));
             }
             match types.shape(ty) {
                 TypeShape::Bool

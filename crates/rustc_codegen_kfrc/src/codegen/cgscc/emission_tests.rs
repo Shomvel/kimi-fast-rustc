@@ -79,7 +79,7 @@ fn all_callers_use_one_prepared_body_and_a_cross_cgu_callee_has_one_owner() {
     assert_eq!(names(&serial[1]), ["root"]);
     assert_eq!(
         serial[0].functions[0].binding,
-        SymbolBinding::Global { hidden: true }
+        SymbolBinding::Weak { hidden: true }
     );
     for (serial, parallel) in serial.iter().zip(&parallel) {
         assert_eq!(object(serial), object(parallel));

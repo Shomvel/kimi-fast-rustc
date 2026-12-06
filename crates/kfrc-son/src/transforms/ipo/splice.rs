@@ -151,7 +151,9 @@ pub(super) fn splice(
             }
             Opcode::Call => callees[source.payload(id) as usize],
             Opcode::CallIndirect => call_abis[source.payload(id) as usize],
-            Opcode::SymbolAddress => symbols[source.payload(id) as usize],
+            Opcode::SymbolAddress | Opcode::ThreadLocalAddress => {
+                symbols[source.payload(id) as usize]
+            }
             Opcode::VariantSwitch => {
                 let index = graph.variant_switches.len() as u32;
                 graph

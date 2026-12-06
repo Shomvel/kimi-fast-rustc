@@ -42,7 +42,8 @@ impl<'tcx> Converter<'tcx> {
         match name {
             "simd_and" | "simd_or" | "simd_xor" | "simd_add" | "simd_sub" | "simd_mul"
             | "simd_shl" | "simd_shr" | "simd_eq" | "simd_ne" | "simd_lt" | "simd_le"
-            | "simd_gt" | "simd_ge" => {
+            | "simd_gt" | "simd_ge" | "simd_imax" | "simd_imin" | "simd_saturating_add"
+            | "simd_saturating_sub" => {
                 intrinsic_arity(name, args, 2)?;
                 let result = self.simd_type(result_ty)?;
                 self.simd_binary(name, input, result, args, destination)

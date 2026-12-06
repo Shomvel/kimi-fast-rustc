@@ -130,6 +130,8 @@ pub enum DataBinding {
     Local,
     /// A named static with the visibility selected by its producer.
     Global { hidden: bool },
+    /// Weakly bound across objects (`STB_WEAK`), deduplicated by the linker.
+    Weak { hidden: bool },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -27,7 +27,20 @@ impl Builder<'_> {
         self.projection(cast, 2, ValueType::Rust(target))
     }
 
-    pub(in super::super) fn maybe_uninit_pack(
+    fn fresh_temp_slot(&mut self, ty: TyId) -> NodeId {
+        let id = self.next_temp_slot;
+        self.next_temp_slot += 1;
+        let pointer_ty = self.pointer_type(ty);
+        self.graph.add_node(
+            Opcode::LocalSlot,
+            NodeId::NONE,
+            &[],
+            id,
+            ValueType::Rust(pointer_ty),
+        )
+    }
+
+    pub(in super::super) fn union_pack(
         &mut self,
         value: NodeId,
         wrapper: TyId,
@@ -35,8 +48,26 @@ impl Builder<'_> {
         block: usize,
         control: &mut NodeId,
     ) -> Result<NodeId, BuildError> {
-        if matches!(self.graph.oracle.shape(field), TypeShape::Unit) {
-            // The uninit field initializes no T bytes. Fixed evaluation of
+        let wrapper_size = self
+            .graph
+            .oracle
+            .size_align(wrapper)
+            .ok_or_else(|| BuildError::Unsupported {
+                block: self.current_block,
+                what: "unsized union".into(),
+            })?
+            .size;
+        let field_size = self
+            .graph
+            .oracle
+            .size_align(field)
+            .ok_or_else(|| BuildError::Unsupported {
+                block: self.current_block,
+                what: "unsized union field".into(),
+            })?
+            .size;
+        if field_size == 0 {
+            // A zero-sized union field initializes no bytes. Fixed evaluation of
             // its operand has already happened before this container is made.
             Ok(self.graph.add_node(
                 Opcode::Undefined,
@@ -45,24 +76,55 @@ impl Builder<'_> {
                 0,
                 ValueType::Rust(wrapper),
             ))
-        } else {
+        } else if field_size == wrapper_size {
             Ok(self.semantic_transmute(value, wrapper, block, control))
+        } else {
+            let slot = self.fresh_temp_slot(wrapper);
+            let field_ptr_ty = self.pointer_type(field);
+            let field_ptr = self.pointer_cast(slot, field_ptr_ty);
+            self.store(field_ptr, value, block, control);
+            Ok(self.load(slot, wrapper, block, control))
         }
     }
 
-    pub(in super::super) fn maybe_uninit_field(
+    pub(in super::super) fn union_field(
         &mut self,
         value: NodeId,
+        wrapper: TyId,
         field: TyId,
         block: usize,
         control: &mut NodeId,
     ) -> Result<NodeId, BuildError> {
-        if matches!(self.graph.oracle.shape(field), TypeShape::Unit) {
+        let wrapper_size = self
+            .graph
+            .oracle
+            .size_align(wrapper)
+            .ok_or_else(|| BuildError::Unsupported {
+                block: self.current_block,
+                what: "unsized union".into(),
+            })?
+            .size;
+        let field_size = self
+            .graph
+            .oracle
+            .size_align(field)
+            .ok_or_else(|| BuildError::Unsupported {
+                block: self.current_block,
+                what: "unsized union field".into(),
+            })?
+            .size;
+        if field_size == 0 {
             self.semantic_empty_value(field)
-        } else {
-            // Extracting value is a typed decoding boundary. Invalid bool,
+        } else if field_size == wrapper_size {
+            // Extracting a union field is a typed decoding boundary. Invalid bool,
             // enum tags, or uninitialized payloads cannot masquerade as T.
             Ok(self.semantic_transmute(value, field, block, control))
+        } else {
+            let slot = self.fresh_temp_slot(wrapper);
+            self.store(slot, value, block, control);
+            let field_ptr_ty = self.pointer_type(field);
+            let field_ptr = self.pointer_cast(slot, field_ptr_ty);
+            Ok(self.load(field_ptr, field, block, control))
         }
     }
 }

@@ -17,6 +17,8 @@ use kfrc_body::{CodeRelocationKind, DataBinding, DataObject, EncodedFunction};
 pub enum SymbolBinding {
     /// Visible to other objects (`STB_GLOBAL`).
     Global { hidden: bool },
+    /// Weakly bound across objects (`STB_WEAK`), deduplicated by the linker.
+    Weak { hidden: bool },
     /// Only within this object (`STB_LOCAL`).
     Local,
 }
@@ -106,6 +108,8 @@ pub fn write_object_with_data(
         let (scope, weak) = match code.binding {
             SymbolBinding::Global { hidden: false } => (SymbolScope::Dynamic, false),
             SymbolBinding::Global { hidden: true } => (SymbolScope::Linkage, false),
+            SymbolBinding::Weak { hidden: false } => (SymbolScope::Dynamic, true),
+            SymbolBinding::Weak { hidden: true } => (SymbolScope::Linkage, true),
             SymbolBinding::Local => (SymbolScope::Compilation, false),
         };
         object.add_symbol(Symbol {
@@ -158,6 +162,13 @@ pub fn write_object_with_data(
         } else {
             object.append_section_data(section, &datum.bytes, datum.align.max(1))
         };
+        let (scope, weak) = match datum.binding {
+            DataBinding::Local => (SymbolScope::Compilation, false),
+            DataBinding::Global { hidden: true } => (SymbolScope::Linkage, false),
+            DataBinding::Global { hidden: false } => (SymbolScope::Dynamic, false),
+            DataBinding::Weak { hidden: true } => (SymbolScope::Linkage, true),
+            DataBinding::Weak { hidden: false } => (SymbolScope::Dynamic, true),
+        };
         object.add_symbol(Symbol {
             name: datum.symbol.as_bytes().to_vec(),
             value: offset,
@@ -167,12 +178,8 @@ pub fn write_object_with_data(
             } else {
                 SymbolKind::Data
             },
-            scope: match datum.binding {
-                DataBinding::Local => SymbolScope::Compilation,
-                DataBinding::Global { hidden: true } => SymbolScope::Linkage,
-                DataBinding::Global { hidden: false } => SymbolScope::Dynamic,
-            },
-            weak: false,
+            scope,
+            weak,
             section: SymbolSection::Section(section),
             flags: SymbolFlags::None,
         });

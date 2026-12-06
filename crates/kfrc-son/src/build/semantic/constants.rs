@@ -96,21 +96,10 @@ impl Builder<'_> {
                 "representation-encoded aggregate constant requires semantic constant decoding",
             );
         }
-        if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        if self.graph.oracle.semantic().is_opaque_union(ty) {
             let ptr_ty = self.erased_thin_pointer_type();
             let address = self.intern_symbol_address(symbol, addend, ptr_ty);
             return Ok(self.semantic_transmute(address, ty, block, control));
-        }
-        if self.graph.oracle.semantic().is_union(ty) {
-            return self.unsupported(
-                "representation-encoded aggregate constant requires semantic constant decoding",
-            );
         }
         if self.graph.oracle.semantic().is_enum(ty) {
             let Some(enum_layout) = self.graph.oracle.enums.get(&ty).cloned() else {
@@ -325,11 +314,8 @@ impl Builder<'_> {
 
     fn can_build_empty_value(&self, ty: TyId) -> bool {
         let semantic = self.graph.oracle.semantic();
-        if semantic.maybe_uninit_inner(ty).is_some() {
+        if semantic.is_opaque_union(ty) {
             return true;
-        }
-        if semantic.is_union(ty) {
-            return false;
         }
         match semantic.shape(ty) {
             TypeShape::Unit | TypeShape::FunctionItem { .. } => true,
@@ -371,13 +357,10 @@ impl Builder<'_> {
             return false;
         }
         let semantic = self.graph.oracle.semantic();
-        if semantic.maybe_uninit_inner(ty).is_some() {
-            // Keep top-level non-empty MaybeUninit as ConstRepr, while allowing
-            // nested MaybeUninit fields to decode to ConstRepr/Undefined.
+        if semantic.is_opaque_union(ty) {
+            // Keep top-level non-empty unions as ConstRepr, while allowing
+            // nested union fields to decode to ConstRepr/Undefined.
             return !top_level || layout.size == 0;
-        }
-        if semantic.is_union(ty) {
-            return false;
         }
         if layout.size == 0 {
             return self.can_build_empty_value(ty);
@@ -483,13 +466,7 @@ impl Builder<'_> {
             .oracle
             .size_align(ty)
             .expect("validated layout");
-        if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        if self.graph.oracle.semantic().is_opaque_union(ty) {
             if layout.size == 0 {
                 return Ok(self.graph.add_node(
                     Opcode::Undefined,

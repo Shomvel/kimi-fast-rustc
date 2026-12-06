@@ -53,6 +53,34 @@ impl<'tcx> Converter<'tcx> {
                 let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
                 Ok(Some(Terminator::Goto(next)))
             }
+            "llvm.x86.sse2.psad.bw"
+            | "llvm.x86.avx2.psad.bw"
+            | "llvm.x86.avx512.psad.bw.512" => {
+                self.lower_x86_psad_bw(symbol, instance, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
+            "llvm.x86.ssse3.pmadd.ub.sw.128"
+            | "llvm.x86.avx2.pmadd.ub.sw"
+            | "llvm.x86.avx512.pmaddubs.w.512" => {
+                self.lower_x86_pmadd_ub_sw(symbol, instance, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
+            "llvm.x86.sse2.pmadd.wd"
+            | "llvm.x86.avx2.pmadd.wd"
+            | "llvm.x86.avx512.pmaddw.d.512" => {
+                self.lower_x86_pmadd_wd(symbol, instance, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
+            "llvm.x86.sse2.pslli.d"
+            | "llvm.x86.avx2.pslli.d"
+            | "llvm.x86.avx512.pslli.d.512" => {
+                self.lower_x86_pslli_d(symbol, instance, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
             _ => Ok(None),
         }
     }
@@ -315,6 +343,249 @@ impl<'tcx> Converter<'tcx> {
             out_lanes.push(chosen);
         }
 
+        self.simd_write_lanes(destination, simd, &out_lanes)
+    }
+
+    /// Lowers `llvm.x86.{sse2,avx2,avx512}.psad.bw` (sum of absolute differences
+    /// of unsigned bytes in 8-byte groups, stored as u64 lanes).
+    fn lower_x86_psad_bw(
+        &mut self,
+        symbol: &str,
+        instance: Instance<'tcx>,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        if args.len() != 2 {
+            return Err(format!("{symbol} expects 2 arguments"));
+        }
+        let sig = self
+            .tcx
+            .fn_sig(instance.def_id())
+            .instantiate(self.tcx, instance.args)
+            .skip_binder();
+        let in0_ty = self.monomorphize(sig.inputs()[0]);
+        let in1_ty = self.monomorphize(sig.inputs()[1]);
+        let out_ty = self.monomorphize(sig.output());
+        let a_simd = self.simd_type(in0_ty)?;
+        let b_simd = self.simd_type(in1_ty)?;
+        let out_simd = self.simd_type(out_ty)?;
+        if a_simd.bits != 8
+            || b_simd.bits != 8
+            || a_simd.lanes != b_simd.lanes
+            || out_simd.bits != 64
+            || a_simd.lanes != out_simd.lanes * 8
+        {
+            return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
+        }
+        let a = self.simd_read_lanes(args[0], a_simd);
+        let b = self.simd_read_lanes(args[1], b_simd);
+        let mut out_lanes = Vec::with_capacity(out_simd.lanes as usize);
+        for group in 0..(out_simd.lanes as usize) {
+            let mut sum = self.intrinsic_constant(self.tcx.types.u16, 0);
+            for j in 0..8 {
+                let av = self.intrinsic_cast(a[group * 8 + j], self.tcx.types.u8);
+                let bv = self.intrinsic_cast(b[group * 8 + j], self.tcx.types.u8);
+                let gt = self.intrinsic_temp(
+                    self.tcx.types.bool,
+                    Rvalue::BinaryOp(BinaryOp::Gt, av, bv),
+                );
+                let d1 = self.intrinsic_temp(
+                    self.tcx.types.u8,
+                    Rvalue::BinaryOp(BinaryOp::Sub, av, bv),
+                );
+                let d2 = self.intrinsic_temp(
+                    self.tcx.types.u8,
+                    Rvalue::BinaryOp(BinaryOp::Sub, bv, av),
+                );
+                let diff = self.simd_choose(gt, self.tcx.types.u8, d1, d2);
+                let diff16 = self.intrinsic_cast(diff, self.tcx.types.u16);
+                sum = self.intrinsic_temp(
+                    self.tcx.types.u16,
+                    Rvalue::BinaryOp(BinaryOp::Add, sum, diff16),
+                );
+            }
+            let lane = self.intrinsic_cast(sum, out_simd.element);
+            out_lanes.push(lane);
+        }
+        self.simd_write_lanes(destination, out_simd, &out_lanes)
+    }
+
+    /// Lowers `llvm.x86.{ssse3,avx2,avx512}.pmadd.ub.sw` (multiply pairs of
+    /// unsigned u8 * signed i8 and add with signed 16-bit saturation).
+    fn lower_x86_pmadd_ub_sw(
+        &mut self,
+        symbol: &str,
+        instance: Instance<'tcx>,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        if args.len() != 2 {
+            return Err(format!("{symbol} expects 2 arguments"));
+        }
+        let sig = self
+            .tcx
+            .fn_sig(instance.def_id())
+            .instantiate(self.tcx, instance.args)
+            .skip_binder();
+        let in0_ty = self.monomorphize(sig.inputs()[0]);
+        let in1_ty = self.monomorphize(sig.inputs()[1]);
+        let out_ty = self.monomorphize(sig.output());
+        let a_simd = self.simd_type(in0_ty)?;
+        let b_simd = self.simd_type(in1_ty)?;
+        let out_simd = self.simd_type(out_ty)?;
+        if a_simd.bits != 8
+            || b_simd.bits != 8
+            || a_simd.lanes != b_simd.lanes
+            || out_simd.bits != 16
+            || a_simd.lanes != out_simd.lanes * 2
+        {
+            return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
+        }
+        let a = self.simd_read_lanes(args[0], a_simd);
+        let b = self.simd_read_lanes(args[1], b_simd);
+        let i16_min = self.intrinsic_constant(self.tcx.types.i32, (-32768i32) as u32 as u128);
+        let i16_max = self.intrinsic_constant(self.tcx.types.i32, 32767u128);
+        let mut out_lanes = Vec::with_capacity(out_simd.lanes as usize);
+        for i in 0..(out_simd.lanes as usize) {
+            let a0_u8 = self.intrinsic_cast(a[2 * i], self.tcx.types.u8);
+            let a0 = self.intrinsic_cast(a0_u8, self.tcx.types.i32);
+            let b0_i8 = self.intrinsic_cast(b[2 * i], self.tcx.types.i8);
+            let b0 = self.intrinsic_cast(b0_i8, self.tcx.types.i32);
+            let p0 = self.intrinsic_temp(
+                self.tcx.types.i32,
+                Rvalue::BinaryOp(BinaryOp::Mul, a0, b0),
+            );
+            let a1_u8 = self.intrinsic_cast(a[2 * i + 1], self.tcx.types.u8);
+            let a1 = self.intrinsic_cast(a1_u8, self.tcx.types.i32);
+            let b1_i8 = self.intrinsic_cast(b[2 * i + 1], self.tcx.types.i8);
+            let b1 = self.intrinsic_cast(b1_i8, self.tcx.types.i32);
+            let p1 = self.intrinsic_temp(
+                self.tcx.types.i32,
+                Rvalue::BinaryOp(BinaryOp::Mul, a1, b1),
+            );
+            let sum = self.intrinsic_temp(
+                self.tcx.types.i32,
+                Rvalue::BinaryOp(BinaryOp::Add, p0, p1),
+            );
+            let too_high = self.intrinsic_temp(
+                self.tcx.types.bool,
+                Rvalue::BinaryOp(BinaryOp::Gt, sum, i16_max),
+            );
+            let clamped_hi = self.simd_choose(too_high, self.tcx.types.i32, i16_max, sum);
+            let too_low = self.intrinsic_temp(
+                self.tcx.types.bool,
+                Rvalue::BinaryOp(BinaryOp::Lt, clamped_hi, i16_min),
+            );
+            let clamped = self.simd_choose(too_low, self.tcx.types.i32, i16_min, clamped_hi);
+            let lane = self.intrinsic_cast(clamped, out_simd.element);
+            out_lanes.push(lane);
+        }
+        self.simd_write_lanes(destination, out_simd, &out_lanes)
+    }
+
+    /// Lowers `llvm.x86.{sse2,avx2,avx512}.pmadd.wd` (multiply pairs of
+    /// signed i16 * i16 and add into i32).
+    fn lower_x86_pmadd_wd(
+        &mut self,
+        symbol: &str,
+        instance: Instance<'tcx>,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        if args.len() != 2 {
+            return Err(format!("{symbol} expects 2 arguments"));
+        }
+        let sig = self
+            .tcx
+            .fn_sig(instance.def_id())
+            .instantiate(self.tcx, instance.args)
+            .skip_binder();
+        let in0_ty = self.monomorphize(sig.inputs()[0]);
+        let in1_ty = self.monomorphize(sig.inputs()[1]);
+        let out_ty = self.monomorphize(sig.output());
+        let a_simd = self.simd_type(in0_ty)?;
+        let b_simd = self.simd_type(in1_ty)?;
+        let out_simd = self.simd_type(out_ty)?;
+        if a_simd.bits != 16
+            || b_simd.bits != 16
+            || a_simd.lanes != b_simd.lanes
+            || out_simd.bits != 32
+            || a_simd.lanes != out_simd.lanes * 2
+        {
+            return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
+        }
+        let a = self.simd_read_lanes(args[0], a_simd);
+        let b = self.simd_read_lanes(args[1], b_simd);
+        let mut out_lanes = Vec::with_capacity(out_simd.lanes as usize);
+        for i in 0..(out_simd.lanes as usize) {
+            let a0_i16 = self.intrinsic_cast(a[2 * i], self.tcx.types.i16);
+            let a0 = self.intrinsic_cast(a0_i16, self.tcx.types.i32);
+            let b0_i16 = self.intrinsic_cast(b[2 * i], self.tcx.types.i16);
+            let b0 = self.intrinsic_cast(b0_i16, self.tcx.types.i32);
+            let p0 = self.intrinsic_temp(
+                self.tcx.types.i32,
+                Rvalue::BinaryOp(BinaryOp::Mul, a0, b0),
+            );
+            let a1_i16 = self.intrinsic_cast(a[2 * i + 1], self.tcx.types.i16);
+            let a1 = self.intrinsic_cast(a1_i16, self.tcx.types.i32);
+            let b1_i16 = self.intrinsic_cast(b[2 * i + 1], self.tcx.types.i16);
+            let b1 = self.intrinsic_cast(b1_i16, self.tcx.types.i32);
+            let p1 = self.intrinsic_temp(
+                self.tcx.types.i32,
+                Rvalue::BinaryOp(BinaryOp::Mul, a1, b1),
+            );
+            let sum = self.intrinsic_temp(
+                self.tcx.types.i32,
+                Rvalue::BinaryOp(BinaryOp::Add, p0, p1),
+            );
+            let lane = self.intrinsic_cast(sum, out_simd.element);
+            out_lanes.push(lane);
+        }
+        self.simd_write_lanes(destination, out_simd, &out_lanes)
+    }
+
+    /// Lowers `llvm.x86.{sse2,avx2,avx512}.pslli.d` (shift each 32-bit lane
+    /// left logically by `count`; counts >= 32 produce 0).
+    fn lower_x86_pslli_d(
+        &mut self,
+        symbol: &str,
+        instance: Instance<'tcx>,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        if args.len() != 2 {
+            return Err(format!("{symbol} expects 2 arguments"));
+        }
+        let sig = self
+            .tcx
+            .fn_sig(instance.def_id())
+            .instantiate(self.tcx, instance.args)
+            .skip_binder();
+        let simd = self.simd_type(self.monomorphize(sig.output()))?;
+        if simd.bits != 32 {
+            return Err(format!("{symbol} expects 32-bit lanes"));
+        }
+        let a = self.simd_read_lanes(args[0], simd);
+        let count_u32 = self.intrinsic_cast(args[1], self.tcx.types.u32);
+        let limit = self.intrinsic_constant(self.tcx.types.u32, 32);
+        let in_range = self.intrinsic_temp(
+            self.tcx.types.bool,
+            Rvalue::BinaryOp(BinaryOp::Lt, count_u32, limit),
+        );
+        let zero = self.intrinsic_constant(simd.element, 0);
+        let mask31 = self.intrinsic_constant(self.tcx.types.u32, 31);
+        let safe_count = self.intrinsic_temp(
+            self.tcx.types.u32,
+            Rvalue::BinaryOp(BinaryOp::BitAnd, count_u32, mask31),
+        );
+        let mut out_lanes = Vec::with_capacity(simd.lanes as usize);
+        for lane in a {
+            let shifted = self.intrinsic_temp(
+                simd.element,
+                Rvalue::BinaryOp(BinaryOp::Shl, lane, safe_count),
+            );
+            out_lanes.push(self.simd_choose(in_range, simd.element, shifted, zero));
+        }
         self.simd_write_lanes(destination, simd, &out_lanes)
     }
 }

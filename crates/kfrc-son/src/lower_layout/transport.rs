@@ -24,7 +24,7 @@ pub(super) fn select(graph: &FunctionGraph) -> HashSet<NodeId> {
             if !graph.oracle.semantic().is_product(ty)
                 && !graph.oracle.semantic().is_enum(ty)
                 && !matches!(graph.oracle.shape(ty), TypeShape::Array { .. })
-                && graph.oracle.semantic().maybe_uninit_inner(ty).is_none()
+                && !graph.oracle.semantic().is_opaque_union(ty)
             {
                 return false;
             }
