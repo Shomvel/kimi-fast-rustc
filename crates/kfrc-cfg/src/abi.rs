@@ -95,9 +95,44 @@ pub fn lower_layout(
             match rec.op {
                 Opcode::MakeVariant => {
                     let enum_ty = func.ty(v);
-                    let _ = oracle.size_align(enum_ty);
+                    let enum_sa = oracle.size_align(enum_ty);
                     let variant = rec.aux;
                     let fields: Vec<u32> = func.extra_slice(rec.a, rec.b).to_vec();
+
+                    // Single-word Niche enum (e.g. `Option<&T>`, `Option<NonNull<T>>`,
+                    // `Option<NonZero*>`): untagged variant IS the payload word itself, and
+                    // empty niche variant IS `niche_start` (0 for null-pointer niche)!
+                    if enum_sa.is_some_and(|sa| sa.size <= 8)
+                        && let Some(el) = types_clone.enums.get(&enum_ty)
+                        && let TagEncoding::Niche {
+                            untagged_variant,
+                            niche_start,
+                            ..
+                        } = &el.encoding
+                    {
+                        if variant == *untagged_variant && fields.len() == 1 {
+                            let payload = ValueId(fields[0]);
+                            let alias = func.inst(payload).alias;
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
+                            func.facts[v.index()] = func.fact(payload);
+                        } else if fields.is_empty() {
+                            let niche_val = *niche_start as u64;
+                            let cid = func.add_const(ConstData::Scalar(*niche_start));
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
+                            func.facts[v.index()] = ValueFact::Const(niche_val);
+                        } else {
+                            let payload = ValueId(fields[0]);
+                            let alias = func.inst(payload).alias;
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
+                            func.facts[v.index()] = func.fact(payload);
+                        }
+                        new_insts.push(v);
+                        continue;
+                    }
+
                     let tag_val = encode_variant_tag(&types_clone, enum_ty, variant);
 
                     // Lower to packed scalar (tag, payload0) when <= 2 words (fast register form!).
@@ -175,11 +210,15 @@ pub fn lower_layout(
                                     ValueFact::Const(*niche_start as u64),
                                 );
                                 new_insts.push(niche_v);
-                                let _ = untagged_variant;
+                                let cmp_op = if *untagged_variant == 0 {
+                                    kfrc_body::BinaryOp::Eq
+                                } else {
+                                    kfrc_body::BinaryOp::Ne
+                                };
                                 func.insts[v.index()] = InstRec::new(
                                     Opcode::BinOp,
                                     AliasDomain::NONE,
-                                    encode_binop(kfrc_body::BinaryOp::Ne),
+                                    encode_binop(cmp_op),
                                     w0.0,
                                     niche_v.0,
                                 );
@@ -205,9 +244,22 @@ pub fn lower_layout(
                     let src = ValueId(rec.a);
                     let src_ty = func.ty(src);
                     let _ = oracle.field_offset(src_ty, Some(rec.aux), rec.b);
-                    // Word 0 holds tag, payload field `b` sits at word `b + 1`.
+                    let is_single_word_niche = oracle
+                        .size_align(src_ty)
+                        .is_some_and(|sa| sa.size <= 8)
+                        && types_clone
+                            .enums
+                            .get(&src_ty)
+                            .is_some_and(|el| matches!(el.encoding, TagEncoding::Niche { .. }));
+                    // Single-word Niche enum stores payload directly in word 0; tagged enums store
+                    // tag in word 0 and payload field `b` in word `b + 1`.
+                    let word_idx = if is_single_word_niche {
+                        rec.b
+                    } else {
+                        rec.b + 1
+                    };
                     func.insts[v.index()] =
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, rec.b + 1, src.0, 0);
+                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, word_idx, src.0, 0);
                     new_insts.push(v);
                 }
 
@@ -450,7 +502,125 @@ fn post_layout_cleanup(func: &mut Function) {
         kept.reverse();
         func.blocks[bb.index()].insts = kept;
     }
+    // Re-run dead local-slot DSE after reverse DCE in case a slot's only Load was just deleted!
+    eliminate_dead_local_slot_stores(func, &rpo);
+    // Run lightweight L-IR CFG cleanup (jump-threading, diamond Select, dead BlockParam drop,
+    // linear block coalescing) without introducing extra BlockParams or spills!
+    crate::opt::forward::cleanup_layout_cfg(func);
+    let rpo_final = func.compute_rpo();
+    // Sink single-use 0-operand `Const`/`SymbolAddr` (e.g. `&'static Location` for cold panic
+    // blocks) out of hot blocks into their sole consumer block so they never occupy registers
+    // or spill on the hot path!
+    sink_single_use_constants(func, &rpo_final);
     func.recompute_uses();
+}
+
+fn sink_single_use_constants(func: &mut Function, rpo: &[crate::ir::BlockId]) {
+    let n = func.insts.len();
+    if n == 0 || func.blocks.len() < 2 {
+        return;
+    }
+    let mut def_bb: Vec<Option<usize>> = vec![None; n];
+    let mut use_count: Vec<u32> = vec![0; n];
+    let mut use_bb: Vec<usize> = vec![usize::MAX; n];
+
+    for &bb in rpo {
+        let bi = bb.index();
+        for &v in &func.blocks[bi].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            if matches!(rec.op, Opcode::Const | Opcode::SymbolAddr) {
+                def_bb[v.index()] = Some(bi);
+            }
+            func.for_each_operand(v, |op| {
+                if op.is_valid() && op.index() < n {
+                    use_count[op.index()] = use_count[op.index()].saturating_add(1);
+                    use_bb[op.index()] = bi;
+                }
+            });
+        }
+        let mut mark = |op: ValueId| {
+            if op.is_valid() && op.index() < n {
+                use_count[op.index()] = use_count[op.index()].saturating_add(1);
+                use_bb[op.index()] = bi;
+            }
+        };
+        match &func.blocks[bi].term {
+            crate::ir::Terminator::Goto(t) => {
+                for &a in func.edge_arg_slice(t.args) {
+                    mark(a);
+                }
+            }
+            crate::ir::Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                mark(*cond);
+                for &a in func.edge_arg_slice(then_target.args) {
+                    mark(a);
+                }
+                for &a in func.edge_arg_slice(else_target.args) {
+                    mark(a);
+                }
+            }
+            crate::ir::Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                mark(*discriminant);
+                for &(_, t) in cases {
+                    for &a in func.edge_arg_slice(t.args) {
+                        mark(a);
+                    }
+                }
+                for &a in func.edge_arg_slice(otherwise.args) {
+                    mark(a);
+                }
+            }
+            crate::ir::Terminator::Return(Some(rv)) => mark(*rv),
+            _ => {}
+        }
+    }
+
+    let block_meta: Vec<(u16, bool)> = func
+        .blocks
+        .iter()
+        .map(|b| (b.loop_depth, b.is_cold))
+        .collect();
+    let mut to_prepend: Vec<Vec<ValueId>> = vec![Vec::new(); func.blocks.len()];
+    let mut moved_any = false;
+    for &bb in rpo {
+        let bi = bb.index();
+        let (def_depth, def_cold) = block_meta[bi];
+        func.blocks[bi].insts.retain(|&v| {
+            if def_bb[v.index()] == Some(bi) && use_count[v.index()] == 1 {
+                let target_bi = use_bb[v.index()];
+                if target_bi != bi
+                    && target_bi < block_meta.len()
+                    && (block_meta[target_bi].0 <= def_depth
+                        || (block_meta[target_bi].1 && !def_cold))
+                {
+                    to_prepend[target_bi].push(v);
+                    moved_any = true;
+                    return false;
+                }
+            }
+            true
+        });
+    }
+    if moved_any {
+        for (bi, mut prefix) in to_prepend.into_iter().enumerate() {
+            if !prefix.is_empty() {
+                let old = std::mem::take(&mut func.blocks[bi].insts);
+                prefix.extend(old);
+                func.blocks[bi].insts = prefix;
+            }
+        }
+    }
 }
 
 /// Delete stores to unescaped `Local` stack slots that are never read or passed anywhere.

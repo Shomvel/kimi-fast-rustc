@@ -67,21 +67,49 @@ pub fn optimize_function(
     };
     stats.tier = Some(tier);
 
+    let check_ir = std::env::var_os("KFRC_VERIFY").is_some();
+    if check_ir && let Err(e) = crate::verify::verify_function(&func) {
+        panic!("verify pre-opt `{}` failed: {e}", func.symbol);
+    }
+
     // Phase 1a: Unified Combined Optimistic Lattice (SCCP + Range + KnownBits + Enum Mask).
     let lat = solve_combined_lattice(&mut func);
     stats.lattice_rounds = lat.iterations;
 
     // Phase 1b: Double-Buffered Turboshaft Fused Forward Reducer (with on-the-fly inlining).
     let (mut reduced, fstats) = fused_forward_reduce(&func, Some(&lat), callees, cfg.inline);
+    if check_ir && let Err(e) = crate::verify::verify_function(&reduced) {
+        panic!("verify post-round0 `{}` failed: {e}", reduced.symbol);
+    }
     stats.forward = fstats;
 
-    // If round 1 inlined wrappers or folded branches, run 1 follow-up fused pass to
-    // fold newly exposed straight-line GVN / store->load / nested small closures.
-    if ((cfg.inline && stats.forward.calls_inlined > 0) || stats.forward.branches_folded > 0)
-        && reduced.live_inst_count() <= 640
-    {
+    // If round 1 inlined wrappers, folded branches, or forwarded loads, run up to 3 follow-up
+    // fused passes to fold newly exposed GVN / Mem2Reg / nested wrappers (like `drop_in_place`
+    // chains or `from_ascii_radix` / `atomic_compare_exchange`).
+    // If a round inlined into a large function (> 2400 live insts), still run one no-inline
+    // cleanup round so newly inlined constants / ControlFlow slots are ALWAYS folded!
+    let mut prev_progress = (cfg.inline && stats.forward.calls_inlined > 0)
+        || stats.forward.branches_folded > 0
+        || stats.forward.loads_forwarded > 0;
+    let mut prev_inlined = cfg.inline && stats.forward.calls_inlined > 0;
+    for _round in 0..4 {
+        let too_big = reduced.live_inst_count() > 2600;
+        if !prev_progress || (too_big && !prev_inlined) {
+            break;
+        }
+        let allow_inline = cfg.inline && !too_big;
         let lat_mid = solve_combined_lattice(&mut reduced);
-        let (reduced2, f2) = fused_forward_reduce(&reduced, Some(&lat_mid), callees, cfg.inline);
+        let (reduced2, f2) =
+            fused_forward_reduce(&reduced, Some(&lat_mid), callees, allow_inline);
+        if check_ir && let Err(e) = crate::verify::verify_function(&reduced2) {
+            panic!(
+                "verify post-round{} `{}` failed: {e}",
+                _round + 1,
+                reduced2.symbol
+            );
+        }
+        prev_inlined = allow_inline && f2.calls_inlined > 0;
+        prev_progress = prev_inlined || f2.branches_folded > 0 || f2.loads_forwarded > 0;
         stats.forward.calls_inlined += f2.calls_inlined;
         stats.forward.dead_callee_blocks_skipped += f2.dead_callee_blocks_skipped;
         stats.forward.constants_folded += f2.constants_folded;
@@ -93,6 +121,9 @@ pub fn optimize_function(
         stats.forward.cold_tails_merged += f2.cold_tails_merged;
         stats.forward.dead_insts_removed += f2.dead_insts_removed;
         reduced = reduced2;
+        if too_big {
+            break;
+        }
     }
 
     // Phase 2: Perceus/Heap Elision + Hot-Loop Quartet (BCE, Alias LICM, Guardless SIMD Proof).

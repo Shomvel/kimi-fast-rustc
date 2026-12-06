@@ -19,14 +19,14 @@
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    AggregateLayout, BinaryOp, FieldLayout, TyId, TypeOracle, TypeShape, UnaryOp,
+    AggregateLayout, BinaryOp, CastKind, FieldLayout, TyId, TypeOracle, TypeShape, UnaryOp,
 };
 
 use crate::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use crate::eval::eval_binop;
 use crate::ir::{
     BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
-    TrapKind, ValueFact, ValueId, decode_binop, decode_unop, encode_binop,
+    TrapKind, ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
 };
 use crate::opt::lattice::LatticeResult;
 use crate::summary::FunctionSummary;
@@ -37,6 +37,14 @@ pub trait CalleeProvider {
     fn get_summary(&self, symbol: &str) -> Option<&FunctionSummary>;
     /// True if `symbol` is crate-internal, non-address-taken, and has exactly one call site.
     fn is_sole_call_site(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// True if the callee is marked `#[inline(never)]` or `#[cold]` in Rust source.
+    fn is_no_inline(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// True if the callee is marked `#[inline(always)]` in Rust source.
+    fn is_always_inline(&self, _symbol: &str) -> bool {
         false
     }
 }
@@ -57,6 +65,8 @@ pub struct MapCalleeProvider<'a> {
     pub bodies: &'a HashMap<String, Function>,
     pub summaries: &'a HashMap<String, FunctionSummary>,
     pub sole_call_sites: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
+    pub no_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
+    pub always_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
 }
 
 impl CalleeProvider for MapCalleeProvider<'_> {
@@ -69,6 +79,12 @@ impl CalleeProvider for MapCalleeProvider<'_> {
     fn is_sole_call_site(&self, symbol: &str) -> bool {
         self.sole_call_sites
             .is_some_and(|set| set.contains(symbol))
+    }
+    fn is_no_inline(&self, symbol: &str) -> bool {
+        self.no_inline.is_some_and(|set| set.contains(symbol))
+    }
+    fn is_always_inline(&self, symbol: &str) -> bool {
+        self.always_inline.is_some_and(|set| set.contains(symbol))
     }
 }
 
@@ -163,10 +179,11 @@ pub fn fused_forward_reduce(
         }
     }
 
-    // Walk blocks in RPO, maintaining a dominator-scoped GVN table and single-pred mem_cache.
+    // Walk blocks in RPO, maintaining dominator-scoped GVN, path-sensitive facts, and mem_cache.
     let mut gvn_by_block: Vec<HashMap<GvnKey, ValueId>> = vec![HashMap::default(); out.blocks.len()];
     let mut mem_by_block: Vec<HashMap<MemLocKey, CachedMemVal>> =
         vec![HashMap::default(); out.blocks.len()];
+    let mut path_by_block: Vec<PathFacts> = vec![PathFacts::default(); out.blocks.len()];
     let input_preds = input.predecessors();
     // Track canonical shared cold trap blocks for Cold TailMerge (Issue #24 P1.5).
     let mut cold_trap_blocks: HashMap<TrapKind, BlockId> = HashMap::default();
@@ -174,24 +191,38 @@ pub fn fused_forward_reduce(
     let mut deferred_terms: Vec<(BlockId, BlockId)> = Vec::new();
     // Tracks the actual exit block for each old block (changes if inlining splits the block!).
     let mut block_tail: Vec<Option<BlockId>> = block_map.clone();
+    // Tracks old blocks aborted by statically-false `Assume(0)` so dominated successors
+    // never read unmapped `ValueId`s from an aborted block!
+    let mut aborted_old_block = vec![false; input.blocks.len()];
 
     for &old_bb in &dom.rpo {
         let Some(start_bb) = block_map[old_bb.index()] else {
             continue;
         };
+        if old_bb != BlockId(0)
+            && dom.idom[old_bb.index()].is_valid()
+            && aborted_old_block[dom.idom[old_bb.index()].index()]
+        {
+            aborted_old_block[old_bb.index()] = true;
+            out.blocks[start_bb.index()].params.clear();
+            out.blocks[start_bb.index()].term = Terminator::Unreachable;
+            continue;
+        }
         let mut cur_bb = start_bb;
 
-        // Inherit GVN map from immediate dominator.
-        let mut gvn = if dom.idom[old_bb.index()].is_valid()
+        // Inherit GVN map and dominator-scoped PathFacts from immediate dominator.
+        let (mut gvn, mut path_facts) = if dom.idom[old_bb.index()].is_valid()
             && let Some(dom_new) = block_map[dom.idom[old_bb.index()].index()]
         {
-            gvn_by_block[dom_new.index()].clone()
+            (
+                gvn_by_block[dom_new.index()].clone(),
+                path_by_block[dom_new.index()].clone(),
+            )
         } else {
-            HashMap::default()
+            (HashMap::default(), PathFacts::default())
         };
 
-        // Cross-block alias-domain memory cache:
-        // If `old_bb` has a unique reachable predecessor, inherit its exact exit `mem_cache`!
+        // Cross-block alias-domain memory cache & single-predecessor edge refinement!
         let reachable_preds: Vec<BlockId> = input_preds[old_bb.index()]
             .iter()
             .copied()
@@ -201,11 +232,15 @@ pub fn fused_forward_reduce(
             && let Some(p_new) = block_map[reachable_preds[0].index()]
             && p_new.index() < mem_by_block.len()
         {
+            // Refine path_facts from the unique incoming Branch or Switch edge!
+            let pred_old = reachable_preds[0];
+            refine_path_facts_from_edge(input, &out, &val_map, pred_old, old_bb, &mut path_facts);
             mem_by_block[p_new.index()].clone()
         } else {
             HashMap::default()
         };
         let mut cur_escape = input.blocks[old_bb.index()].escape_in;
+        let mut aborted_unreachable = false;
 
         for &old_v in &input.blocks[old_bb.index()].insts {
             let rec = input.inst(old_v);
@@ -213,6 +248,22 @@ pub fn fused_forward_reduce(
                 continue;
             }
             let ty = input.ty(old_v);
+
+            // 0. Statically false `Assume(0)` -> immediate `Unreachable`!
+            //    Eliminates Rust `core::ub_checks::precondition_check` blocks when UB checks are off.
+            if rec.op == Opcode::Assume {
+                let cond = resolve_val(&val_map, ValueId(rec.a));
+                let cond = path_facts.subst_const(&mut out, cur_bb, cond, &mut gvn);
+                if const_scalar_of(&out, cond) == Some(0)
+                    || path_facts.known_bool_of(cond) == Some(false)
+                {
+                    aborted_unreachable = true;
+                    stats.branches_folded += 1;
+                    break;
+                }
+                // Record `Assume(cond)` as a dominated true fact for subsequent instructions!
+                path_facts.record_true(&out, cond);
+            }
 
             // 1. Check if the combined optimistic lattice already proved this pure inst a constant!
             if !rec.is_pinned()
@@ -251,17 +302,52 @@ pub fn fused_forward_reduce(
                         .cloned()
                         .unwrap_or_else(|| FunctionSummary::compute(callee_fn));
 
+                    let is_no_inline = callees.is_no_inline(&callee_decl.symbol);
+                    let is_always_inline = callees.is_always_inline(&callee_decl.symbol);
                     let is_sole = callees.is_sole_call_site(&callee_decl.symbol);
-                    let caller_not_huge = out.insts.len() <= 450;
-                    let profitable = if in_cold {
-                        // In cold blocks, inline trivial wrappers or tiny sole-call-site helpers (zero bloat!).
+                    let caller_not_huge = out.insts.len() <= 400;
+                    let const_switch_collapse = has_const_or_variant
+                        && summary.switches_on_param
+                        && !summary.has_loops
+                        && (summary.live_insts <= 56
+                            || (summary.atomic_or_leaf_dispatcher && summary.live_insts <= 130));
+                    let pure_combinator = summary.is_pure
+                        && !summary.has_loops
+                        && summary.hot_insts <= 26
+                        && summary.block_count <= 7;
+                    let loop_leaf_helper = in_loop
+                        && summary.atomic_or_leaf_dispatcher
+                        && !summary.has_loops
+                        && summary.hot_insts <= 30
+                        && summary.block_count <= 10
+                        && out.insts.len() <= 1600;
+                    let profitable = if is_no_inline {
+                        // Respect Rust `#[inline(never)]` and `#[cold]` slow-path boundaries
+                        // (`grow_amortized`, `alloc_layout_slow`, `reserve_internal_or_panic`, etc.)!
+                        false
+                    } else if is_always_inline
+                        && !summary.has_loops
+                        && (summary.live_insts <= 32
+                            || (!in_cold && summary.live_insts <= 60 && out.insts.len() <= 450))
+                    {
+                        true
+                    } else if in_cold {
+                        // In cold blocks, inline trivial/pure wrappers, small sole-call-site helpers,
+                        // or constant-arg atomic/leaf dispatchers (e.g. `atomic::fence(Ordering)`).
                         summary.passthrough_param.is_some()
-                            || summary.hot_insts <= 4
-                            || (is_sole && summary.live_insts <= 20)
+                            || summary.hot_insts <= 8
+                            || pure_combinator
+                            || (is_sole && summary.live_insts <= 50 && summary.block_count <= 10)
+                            || (const_switch_collapse && summary.block_count <= 28)
                     } else if is_sole {
-                        summary.live_insts <= 160 && summary.block_count <= 20
+                        // Zero-duplication sole-call-site inlining: standalone copy is completely pruned!
+                        summary.live_insts <= 700 && summary.block_count <= 110
                     } else {
-                        (caller_not_huge || summary.hot_insts <= 6)
+                        (caller_not_huge
+                            || summary.hot_insts <= 10
+                            || pure_combinator
+                            || loop_leaf_helper
+                            || const_switch_collapse)
                             && summary.should_inline_at(in_loop, has_const_or_variant)
                     };
                     if profitable
@@ -290,7 +376,7 @@ pub fn fused_forward_reduce(
                 }
             }
 
-            // 3. Single-instruction fused reduction (semantic fold + algebraic + GVN + alias mem).
+            // 3. Single-instruction fused reduction (semantic fold + algebraic + GVN + alias mem + path BCE).
             let new_v = reduce_single_inst(
                 input,
                 &mut out,
@@ -298,6 +384,7 @@ pub fn fused_forward_reduce(
                 old_v,
                 &val_map,
                 &mut gvn,
+                &path_facts,
                 &mut mem_cache,
                 &mut cur_escape,
                 &mut stats,
@@ -308,13 +395,22 @@ pub fn fused_forward_reduce(
         if cur_bb.index() >= gvn_by_block.len() {
             gvn_by_block.resize_with(cur_bb.index() + 1, HashMap::default);
         }
+        if start_bb.index() >= path_by_block.len() {
+            path_by_block.resize_with(start_bb.index() + 1, PathFacts::default);
+        }
         if start_bb.index() >= mem_by_block.len() {
             mem_by_block.resize_with(start_bb.index() + 1, HashMap::default);
         }
         gvn_by_block[start_bb.index()] = gvn;
+        path_by_block[start_bb.index()] = path_facts;
         mem_by_block[start_bb.index()] = mem_cache;
         block_tail[old_bb.index()] = Some(cur_bb);
-        deferred_terms.push((old_bb, cur_bb));
+        if aborted_unreachable {
+            aborted_old_block[old_bb.index()] = true;
+            out.blocks[cur_bb.index()].term = Terminator::Unreachable;
+        } else {
+            deferred_terms.push((old_bb, cur_bb));
+        }
     }
 
     // Wire terminators with constant-branch folding and Cold TailMerge!
@@ -322,7 +418,7 @@ pub fn fused_forward_reduce(
         let map_target = |out: &mut Function, t: JumpTarget| -> JumpTarget {
             let dst = block_map[t.block.index()].expect("live target block mapped");
             let old_args = input.edge_arg_slice(t.args);
-            if old_args.is_empty() {
+            if old_args.is_empty() || out.blocks[dst.index()].params.is_empty() {
                 JumpTarget {
                     block: dst,
                     args: RangeU32::EMPTY,
@@ -341,20 +437,43 @@ pub fn fused_forward_reduce(
         };
 
         let new_term = match &input.blocks[old_bb.index()].term {
-            Terminator::Goto(t) => Terminator::Goto(map_target(&mut out, *t)),
+            Terminator::Goto(t) => {
+                if block_map[t.block.index()].is_some() {
+                    Terminator::Goto(map_target(&mut out, *t))
+                } else {
+                    Terminator::Unreachable
+                }
+            }
             Terminator::Branch {
                 cond,
                 then_target,
                 else_target,
             } => {
                 let c = resolve_val(&val_map, *cond);
-                if let Some(cv) = const_scalar_of(&out, c) {
+                let start_bb = block_map[old_bb.index()].unwrap();
+                let path_known = path_by_block
+                    .get(start_bb.index())
+                    .and_then(|pf| pf.known_bool_of(c))
+                    .map(u64::from);
+                let t_live = block_map[then_target.block.index()].is_some();
+                let e_live = block_map[else_target.block.index()].is_some();
+                if let Some(cv) = const_scalar_of(&out, c).or(path_known) {
                     stats.branches_folded += 1;
-                    if cv != 0 {
-                        Terminator::Goto(map_target(&mut out, *then_target))
+                    let chosen = if cv != 0 { *then_target } else { *else_target };
+                    if block_map[chosen.block.index()].is_some() {
+                        Terminator::Goto(map_target(&mut out, chosen))
                     } else {
-                        Terminator::Goto(map_target(&mut out, *else_target))
+                        Terminator::Unreachable
                     }
+                } else if t_live && !e_live {
+                    stats.branches_folded += 1;
+                    Terminator::Goto(map_target(&mut out, *then_target))
+                } else if !t_live && e_live {
+                    stats.branches_folded += 1;
+                    Terminator::Goto(map_target(&mut out, *else_target))
+                } else if !t_live && !e_live {
+                    stats.branches_folded += 1;
+                    Terminator::Unreachable
                 } else if then_target.block == else_target.block
                     && input.edge_arg_slice(then_target.args)
                         == input.edge_arg_slice(else_target.args)
@@ -367,8 +486,30 @@ pub fn fused_forward_reduce(
                     // Cold TailMerge: collapse identical empty Trap target blocks into one shared cold trap!
                     tt = maybe_merge_cold_trap(&mut out, tt, &mut cold_trap_blocks, &mut stats);
                     et = maybe_merge_cold_trap(&mut out, et, &mut cold_trap_blocks, &mut stats);
+                    // `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`! Eliminates 27B of
+                    // `Ordering` materialization (`seta/setb/sub/and/test`) in `binary_search`!
+                    let final_cond = if out.inst(c).op == Opcode::BinOp
+                        && decode_binop(out.inst(c).aux) == BinaryOp::Cmp
+                    {
+                        let crec = out.inst(c);
+                        let bool_ty = out.types.table.intern(kfrc_body::TypeShape::Bool);
+                        let mut nrec = InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(BinaryOp::Ne),
+                            crec.a,
+                            crec.b,
+                        );
+                        if crec.is_signed() {
+                            nrec.flags |= crate::ir::inst_flags::SIGNED;
+                        }
+                        stats.constants_folded += 1;
+                        out.append_inst(cur_bb, nrec, bool_ty, ValueFact::Unknown)
+                    } else {
+                        c
+                    };
                     Terminator::Branch {
-                        cond: c,
+                        cond: final_cond,
                         then_target: tt,
                         else_target: et,
                     }
@@ -380,16 +521,29 @@ pub fn fused_forward_reduce(
                 otherwise,
             } => {
                 let d = resolve_val(&val_map, *discriminant);
-                if let Some(dv) = const_scalar_of(&out, d) {
+                let start_bb = block_map[old_bb.index()].unwrap();
+                let path_dv = path_by_block
+                    .get(start_bb.index())
+                    .and_then(|pf| pf.known_const_of(d));
+                if let Some(dv) = const_scalar_of(&out, d).or(path_dv) {
                     stats.branches_folded += 1;
-                    if let Some(&(_, t)) = cases.iter().find(|&&(k, _)| k == dv) {
-                        Terminator::Goto(map_target(&mut out, t))
+                    let chosen = cases
+                        .iter()
+                        .find(|&&(k, _)| k == dv)
+                        .map_or(*otherwise, |&(_, t)| t);
+                    if block_map[chosen.block.index()].is_some() {
+                        Terminator::Goto(map_target(&mut out, chosen))
                     } else {
-                        Terminator::Goto(map_target(&mut out, *otherwise))
+                        Terminator::Unreachable
                     }
                 } else {
-                    let mapped_cases: Vec<(u64, JumpTarget)> = cases
+                    let start_pf = path_by_block.get(start_bb.index());
+                    let mut mapped_cases: Vec<(u64, JumpTarget)> = cases
                         .iter()
+                        .filter(|&&(k, t)| {
+                            block_map[t.block.index()].is_some()
+                                && start_pf.is_none_or(|pf| !pf.is_not_eq_const(d, k))
+                        })
                         .map(|&(k, t)| {
                             let mt = map_target(&mut out, t);
                             (
@@ -398,12 +552,117 @@ pub fn fused_forward_reduce(
                             )
                         })
                         .collect();
-                    let mo = map_target(&mut out, *otherwise);
-                    let mo = maybe_merge_cold_trap(&mut out, mo, &mut cold_trap_blocks, &mut stats);
-                    Terminator::Switch {
-                        discriminant: d,
-                        cases: mapped_cases,
-                        otherwise: mo,
+                    let otherwise_live = block_map[otherwise.block.index()].is_some();
+                    let otherwise_unreachable = !otherwise_live || {
+                        let ob = &input.blocks[otherwise.block.index()];
+                        matches!(ob.term, Terminator::Unreachable)
+                            && ob.insts.iter().all(|&v| input.inst(v).is_dead())
+                    };
+                    let mut mo = if otherwise_live {
+                        let m = map_target(&mut out, *otherwise);
+                        maybe_merge_cold_trap(&mut out, m, &mut cold_trap_blocks, &mut stats)
+                    } else if let Some((_, last_t)) = mapped_cases.pop() {
+                        stats.branches_folded += 1;
+                        last_t
+                    } else {
+                        // All targets proven unreachable by lattice!
+                        out.blocks[cur_bb.index()].term = Terminator::Unreachable;
+                        continue;
+                    };
+
+                    // Exhaustive Switch simplification:
+                    // If `otherwise` is an empty `Unreachable` block, OR if `mapped_cases` covers
+                    // the entire known `[min, max]` range of `d` (e.g. `bool`/`[0,1]`, `x & 3`, enums),
+                    // promote the last case to `otherwise` so the impossible default disappears!
+                    let range_covered = if is_zero_or_one_val(&out, d) {
+                        (0..=1u64).all(|val| {
+                            mapped_cases.iter().any(|&(k, _)| k == val)
+                                || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, val))
+                        })
+                    } else if let Some((rmin, rmax)) = match out.fact(d) {
+                        ValueFact::UnsignedRange { min, max } if max >= min && max - min <= 16 => {
+                            Some((min, max))
+                        }
+                        _ => start_pf
+                            .and_then(|pf| pf.max_u_of(&out, d, 3))
+                            .filter(|&m| m <= 16)
+                            .map(|m| (0u64, m)),
+                    } {
+                        (rmin..=rmax).all(|val| {
+                            mapped_cases.iter().any(|&(k, _)| k == val)
+                                || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, val))
+                        })
+                    } else {
+                        false
+                    };
+                    if otherwise_live && (otherwise_unreachable || range_covered) && !mapped_cases.is_empty() {
+                        mo = mapped_cases.pop().unwrap().1;
+                        stats.branches_folded += 1;
+                    }
+
+                    // Drop any case whose target is identical to `otherwise`!
+                    let mo_args = out.edge_arg_slice(mo.args).to_vec();
+                    mapped_cases.retain(|&(_, t)| {
+                        !(t.block == mo.block && out.edge_arg_slice(t.args) == mo_args.as_slice())
+                    });
+
+                    if mapped_cases.is_empty() {
+                        stats.branches_folded += 1;
+                        Terminator::Goto(mo)
+                    } else if mapped_cases.len() == 1
+                        && out.inst(d).op == Opcode::BinOp
+                        && decode_binop(out.inst(d).aux) == BinaryOp::Cmp
+                        && let Some(cmp_op) = match mapped_cases[0].0 {
+                            0 => Some(BinaryOp::Eq),
+                            1 => Some(BinaryOp::Gt),
+                            0xff | u64::MAX => Some(BinaryOp::Lt),
+                            _ => None,
+                        }
+                    {
+                        // Fold `Switch(Cmp(a, b), [(val, t)], otherwise: o)` into `Branch(cmp_op(a, b), t, o)`!
+                        let crec = out.inst(d);
+                        let bool_ty = out.types.table.intern(kfrc_body::TypeShape::Bool);
+                        let mut nrec = InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(cmp_op),
+                            crec.a,
+                            crec.b,
+                        );
+                        if crec.is_signed() {
+                            nrec.flags |= crate::ir::inst_flags::SIGNED;
+                        }
+                        let cond_v = out.append_inst(cur_bb, nrec, bool_ty, ValueFact::Unknown);
+                        stats.branches_folded += 1;
+                        Terminator::Branch {
+                            cond: cond_v,
+                            then_target: mapped_cases[0].1,
+                            else_target: mo,
+                        }
+                    } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {
+                        // `Switch(d, [(0, t0)], otherwise: t_nz)` == `Branch(d != 0 ? t_nz : t0)`!
+                        stats.branches_folded += 1;
+                        Terminator::Branch {
+                            cond: d,
+                            then_target: mo,
+                            else_target: mapped_cases[0].1,
+                        }
+                    } else if mapped_cases.len() == 1
+                        && mapped_cases[0].0 == 1
+                        && is_zero_or_one_val(&out, d)
+                    {
+                        stats.branches_folded += 1;
+                        Terminator::Branch {
+                            cond: d,
+                            then_target: mapped_cases[0].1,
+                            else_target: mo,
+                        }
+                    } else {
+                        Terminator::Switch {
+                            discriminant: d,
+                            cases: mapped_cases,
+                            otherwise: mo,
+                        }
                     }
                 }
             }
@@ -424,7 +683,40 @@ pub fn fused_forward_reduce(
         let mut kept = Vec::with_capacity(insts.len());
         for &v in insts.iter().rev() {
             let rec = out.inst(v);
-            if !rec.is_pinned() && rec.uses == 0 && rec.op != Opcode::Param && rec.op != Opcode::BlockParam {
+            let is_safe_dead_local_load = rec.op == Opcode::Load
+                && rec.uses == 0
+                && {
+                    let mut cur = ValueId(rec.a);
+                    let mut off = rec.aux;
+                    for _ in 0..4 {
+                        let crec = out.inst(cur);
+                        if crec.op == Opcode::Copy {
+                            cur = ValueId(crec.a);
+                        } else if crec.op == Opcode::FieldAddr
+                            && let Some(no) = off.checked_add(crec.aux)
+                        {
+                            off = no;
+                            cur = ValueId(crec.a);
+                        } else {
+                            break;
+                        }
+                    }
+                    let crec = out.inst(cur);
+                    if crec.op == Opcode::SlotAddr && (crec.aux as usize) < out.slots.len() {
+                        let sz = out
+                            .types
+                            .size_align(out.ty(v))
+                            .map_or(8, |sa| sa.size.max(1) as u32);
+                        off.saturating_add(sz) <= out.slots[crec.aux as usize].size
+                    } else {
+                        false
+                    }
+                };
+            if (!rec.is_pinned() || is_safe_dead_local_load)
+                && rec.uses == 0
+                && rec.op != Opcode::Param
+                && rec.op != Opcode::BlockParam
+            {
                 out.insts[v.index()].mark_dead();
                 // Decrement operand refcounts so cascading dead chains vanish in ONE sweep!
                 let mut ops = Vec::new();
@@ -443,31 +735,1956 @@ pub fn fused_forward_reduce(
         out.blocks[bb.index()].insts = kept;
     }
 
-    // 5. Linear Block Coalescing (O(B) per merge): merge `bbA -> Goto(bbB(args))` whenever `bbB`
+    let check_sub = std::env::var_os("KFRC_VERIFY_PASSES").is_some();
+    let chk = |f: &Function, stage: &str| {
+        if check_sub && let Err(e) = crate::verify::verify_function(f) {
+            panic!("verify after {stage} in `{}` failed: {e}", f.symbol);
+        }
+    };
+    chk(&out, "dce");
+
+    // 4.5. Prune Branch/Switch arms targeting pure `Unreachable` blocks (e.g. truncated `Assume(0)`
+    //      UB-check blocks) so `NonZero::new_unchecked`, `get_unchecked`, `ptr::add` collapse to 0 checks!
+    prune_unreachable_targets(&mut out, &mut stats);
+    chk(&out, "prune_unreachable");
+
+    // 5. Jump-thread empty `Goto`-forwarding blocks, empty `Branch(bp)` blocks, AND
+    //    variant-discriminant join blocks (`Option`/`Result`/`ControlFlow` `?` cascades)!
+    thread_empty_goto_blocks(&mut out);
+    chk(&out, "thread_empty_goto");
+    thread_empty_branch_blocks(&mut out, &mut stats);
+    chk(&out, "thread_empty_branch");
+    thread_variant_branch_blocks(&mut out, &mut stats);
+    chk(&out, "thread_variant_branch");
+
+    // 5.5. Narrow discriminant-only enum BlockParams (drops dead `Result::Err`/`Option::Some`
+    //      payloads in `.is_ok()`/`.is_some()`) and fold constant-arg join comparisons (`Ordering`).
+    narrow_discriminant_only_block_params(&mut out, &mut stats);
+    chk(&out, "narrow_disc_bp");
+    fold_const_block_param_cmps(&mut out, &mut stats);
+    chk(&out, "fold_const_bp_cmp");
+
+    // 6. Diamond `Branch -> Select/Copy` folding (collapses branch-to-const diamonds into
+    //    branchless `Select` / `cmov` or `Copy(cond)`!).
+    simplify_diamond_branches(&mut out, &mut stats);
+    chk(&out, "simplify_diamond");
+
+    // 7. Redundant & dead `BlockParam` elimination (drops unused params & identical-edge params).
+    eliminate_redundant_block_params(&mut out);
+    chk(&out, "elim_redundant_bp");
+
+    // 8. Linear Block Coalescing (O(B) per merge): merge `bbA -> Goto(bbB(args))` whenever `bbB`
     //    has a single predecessor (`bbA`), turning folded branch/inlined chains into straight-line blocks!
     merge_linear_blocks(&mut out);
+    chk(&out, "merge_linear");
 
-    // 6. Cross-Block Dominator Single-Store Local-Slot Promotion (Mem2Reg):
-    //    For any unescaped `Local` slot written exactly once at offset 0 (no escapes, no partial
-    //    field writes) where that single store dominates every load of the slot, replace every
-    //    load directly with the stored SSA value!
-    promote_single_store_local_slots(&mut out, &mut stats);
+    // 9. General Unescaped `Local`-Slot Promotion (Field-Level SROA + Multi-Store Mem2Reg + Dead-Slot DSE)!
+    promote_local_slots(&mut out, &mut stats);
+    chk(&out, "promote_local_slots");
 
     out.analyze_cfg_and_escapes();
     out.recompute_uses();
     (out, stats)
 }
 
-/// Promote single-store unescaped `Local` stack slots to pure SSA values across basic blocks!
-fn promote_single_store_local_slots(func: &mut Function, stats: &mut ForwardStats) {
+/// Thread jumps through empty `Goto`-forwarding blocks (`mid(p0..): goto dst(args)`).
+/// Eliminates chained trampoline jumps and redundant block-param copies across nested `if`/`match`!
+fn thread_empty_goto_blocks(func: &mut Function) {
+    func.recompute_uses();
+    let n = func.blocks.len();
+    let mut forward_info: Vec<Option<(BlockId, Vec<ValueId>, Vec<ValueId>)>> = vec![None; n];
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        if bi == 0 {
+            continue;
+        }
+        if let Terminator::Goto(t) = blk.term
+            && t.block.index() != bi
+            && blk.insts.iter().all(|&v| func.inst(v).is_dead())
+        {
+            let t_args = func.edge_arg_slice(t.args);
+            // Every BlockParam of `mid` must ONLY be used inside `mid`'s `Goto` edge args
+            // (never directly read in a dominated successor, which would lose dominance after threading!).
+            let params_only_forwarded = blk.params.iter().all(|&p| {
+                let in_args = t_args.iter().filter(|&&a| a == p).count();
+                (func.inst(p).uses as usize) <= in_args
+            });
+            if params_only_forwarded {
+                forward_info[bi] = Some((t.block, blk.params.clone(), t_args.to_vec()));
+            }
+        }
+    }
+    if forward_info.iter().all(Option::is_none) {
+        return;
+    }
+
+    let rpo = func.compute_rpo();
+    for &bb in &rpo {
+        let mut term = std::mem::replace(
+            &mut func.blocks[bb.index()].term,
+            Terminator::Unreachable,
+        );
+        let mut thread_target = |t: &mut JumpTarget| {
+            let mut cur_blk = t.block;
+            let mut cur_args = func.edge_arg_slice(t.args).to_vec();
+            let mut changed = false;
+            for _ in 0..8 {
+                let Some((next_blk, ref mid_params, ref mid_args)) = forward_info[cur_blk.index()]
+                else {
+                    break;
+                };
+                if next_blk == cur_blk || mid_params.len() != cur_args.len() {
+                    break;
+                }
+                let mut next_args = Vec::with_capacity(mid_args.len());
+                for &ma in mid_args {
+                    if let Some(pos) = mid_params.iter().position(|&p| p == ma) {
+                        next_args.push(cur_args[pos]);
+                    } else {
+                        next_args.push(ma);
+                    }
+                }
+                cur_blk = next_blk;
+                cur_args = next_args;
+                changed = true;
+            }
+            if changed {
+                t.block = cur_blk;
+                t.args = func.push_edge_args(&cur_args);
+            }
+        };
+        match &mut term {
+            Terminator::Goto(t) => thread_target(t),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                thread_target(then_target);
+                thread_target(else_target);
+            }
+            Terminator::Switch {
+                cases, otherwise, ..
+            } => {
+                for (_, t) in cases {
+                    thread_target(t);
+                }
+                thread_target(otherwise);
+            }
+            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+        func.blocks[bb.index()].term = term;
+    }
+}
+
+/// Thread `Goto(join(args...))` directly through an empty `Branch(bp ? T : E)` block!
+/// Works for BOTH 1-param AND multi-param join blocks (`Option`/`Result`/`ControlFlow`
+/// `(tag, payload)` joins!) as long as every `BlockParam` of `join` is only used inside
+/// `join`'s `Branch` condition or target edge arguments (preserving strict SSA dominance!).
+fn thread_empty_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
+    func.recompute_uses();
+    let n = func.blocks.len();
+    // `(cond_param_idx, join_params, then_target, else_target)`
+    let mut branch_info: Vec<Option<(usize, Vec<ValueId>, JumpTarget, JumpTarget)>> = vec![None; n];
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        if bi == 0 || blk.params.is_empty() {
+            continue;
+        }
+        if let Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } = blk.term
+            && let Some(cond_pi) = blk.params.iter().position(|&p| p == cond)
+            && blk.insts.iter().all(|&v| func.inst(v).is_dead())
+            && then_target.block.index() != bi
+            && else_target.block.index() != bi
+        {
+            let t_args = func.edge_arg_slice(then_target.args);
+            let e_args = func.edge_arg_slice(else_target.args);
+            // Every BlockParam of `bi` must ONLY be used inside `bi`'s own Branch terminator
+            // (never read directly in a dominated successor, which would break dominance!).
+            let params_only_local = blk.params.iter().all(|&p| {
+                let mut local_uses = usize::from(p == cond);
+                local_uses += t_args.iter().filter(|&&a| a == p).count();
+                local_uses += e_args.iter().filter(|&&a| a == p).count();
+                (func.inst(p).uses as usize) <= local_uses
+            });
+            if params_only_local {
+                branch_info[bi] = Some((cond_pi, blk.params.clone(), then_target, else_target));
+            }
+        }
+    }
+    if branch_info.iter().all(Option::is_none) {
+        return;
+    }
+
+    let rpo = func.compute_rpo();
+    for &bb in &rpo {
+        let Terminator::Goto(t) = func.blocks[bb.index()].term else {
+            continue;
+        };
+        let Some((cond_pi, ref join_params, then_t, else_t)) = branch_info[t.block.index()] else {
+            continue;
+        };
+        let args = func.edge_arg_slice(t.args).to_vec();
+        if args.len() != join_params.len() {
+            continue;
+        }
+        let subst_target = |func: &mut Function, target: JumpTarget| -> JumpTarget {
+            let old_a = func.edge_arg_slice(target.args);
+            if old_a.is_empty() {
+                return target;
+            }
+            let mapped: Vec<ValueId> = old_a
+                .iter()
+                .map(|&a| {
+                    if let Some(pos) = join_params.iter().position(|&p| p == a) {
+                        args[pos]
+                    } else {
+                        a
+                    }
+                })
+                .collect();
+            let range = func.push_edge_args(&mapped);
+            JumpTarget {
+                block: target.block,
+                args: range,
+            }
+        };
+        let cond_arg = args[cond_pi];
+        if let Some(cv) = const_scalar_of(func, cond_arg) {
+            let chosen = if cv != 0 { then_t } else { else_t };
+            let new_t = subst_target(func, chosen);
+            func.blocks[bb.index()].term = Terminator::Goto(new_t);
+            stats.branches_folded += 1;
+        } else {
+            let new_then = subst_target(func, then_t);
+            let new_else = subst_target(func, else_t);
+            func.blocks[bb.index()].term = Terminator::Branch {
+                cond: cond_arg,
+                then_target: new_then,
+                else_target: new_else,
+            };
+            stats.branches_folded += 1;
+        }
+    }
+}
+
+/// Lightweight L-IR CFG cleanup (post-`lower_layout_and_abi`): jump-threads trivial blocks,
+/// drops redundant `BlockParam`s, and coalesces linear `Goto` chains without introducing any
+/// extra `BlockParam`s or stack-slot spills.
+pub fn cleanup_layout_cfg(func: &mut Function) {
+    let mut dummy = ForwardStats::default();
+    thread_empty_goto_blocks(func);
+    thread_empty_branch_blocks(func, &mut dummy);
+    simplify_diamond_branches(func, &mut dummy);
+    eliminate_redundant_block_params(func);
+    merge_linear_blocks(func);
+}
+
+fn known_discriminant_of(func: &Function, v: ValueId) -> Option<u64> {
+    let mut cur = v;
+    for _ in 0..4 {
+        let rec = func.inst(cur);
+        if rec.op == Opcode::Copy
+            || (rec.op == Opcode::Cast
+                && matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ))
+        {
+            cur = ValueId(rec.a);
+        } else {
+            break;
+        }
+    }
+    let rec = func.inst(cur);
+    let known_var = match func.fact(cur) {
+        ValueFact::KnownVariant(var) => Some(var),
+        _ if rec.op == Opcode::MakeVariant => Some(rec.aux),
+        _ => None,
+    };
+    if let Some(var) = known_var {
+        let disc = func
+            .types
+            .semantic()
+            .discriminant(func.ty(cur), var)
+            .unwrap_or(u128::from(var));
+        return Some(disc as u64);
+    }
+    if rec.op == Opcode::PackWords
+        && let Some(tag_c) = const_scalar_of(func, ValueId(rec.a))
+        && let Some(el) = func.types.enums.get(&func.ty(cur))
+        && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
+    {
+        return Some(tag_c);
+    }
+    if let Some(c) = const_scalar_of(func, cur) {
+        let cur_ty = func.ty(cur);
+        if let Some(el) = func.types.enums.get(&cur_ty) {
+            return match &el.encoding {
+                kfrc_body::TagEncoding::Single { discriminant, .. } => Some(*discriminant as u64),
+                kfrc_body::TagEncoding::Direct { .. } => Some(c),
+                kfrc_body::TagEncoding::Empty => None,
+                kfrc_body::TagEncoding::Niche {
+                    untagged_variant,
+                    niche_start,
+                    ..
+                } => {
+                    let is_niche = u128::from(c) == *niche_start;
+                    let var = if is_niche {
+                        if *untagged_variant == 0 { 1 } else { 0 }
+                    } else {
+                        *untagged_variant
+                    };
+                    Some(
+                        func.types
+                            .semantic()
+                            .discriminant(cur_ty, var)
+                            .map_or(u64::from(var), |d| d as u64),
+                    )
+                }
+            };
+        }
+        return Some(c);
+    }
+    None
+}
+
+fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: ValueId, new_v: ValueId) {
+    let insts = func.blocks[bb.index()].insts.clone();
+    for v in insts {
+        let rec = func.insts[v.index()];
+        if rec.is_dead() {
+            continue;
+        }
+        if rec.op.uses_extra_slice() {
+            let start = rec.a as usize;
+            let end = start + rec.b as usize;
+            for slot in &mut func.extra[start..end] {
+                if *slot == old_v.0 {
+                    *slot = new_v.0;
+                }
+            }
+        } else {
+            let r = &mut func.insts[v.index()];
+            match r.op {
+                Opcode::Select => {
+                    if r.aux == old_v.0 {
+                        r.aux = new_v.0;
+                    }
+                    if r.a == old_v.0 {
+                        r.a = new_v.0;
+                    }
+                    if r.b == old_v.0 {
+                        r.b = new_v.0;
+                    }
+                }
+                Opcode::BinOp
+                | Opcode::CheckedBinOp
+                | Opcode::UpdateField
+                | Opcode::MakeSlice
+                | Opcode::PackWords
+                | Opcode::IndexAddr
+                | Opcode::Store
+                | Opcode::BoundsCheck
+                | Opcode::HeapAlloc
+                | Opcode::HeapFree => {
+                    if r.a == old_v.0 {
+                        r.a = new_v.0;
+                    }
+                    if r.b == old_v.0 {
+                        r.b = new_v.0;
+                    }
+                }
+                Opcode::Copy
+                | Opcode::Opaque
+                | Opcode::Cast
+                | Opcode::UnaryOp
+                | Opcode::Field
+                | Opcode::Discriminant
+                | Opcode::VariantPayload
+                | Opcode::SlicePtr
+                | Opcode::SliceLen
+                | Opcode::FieldAddr
+                | Opcode::Load
+                | Opcode::ExtractWord
+                | Opcode::Assume
+                | Opcode::Escape => {
+                    if r.a == old_v.0 {
+                        r.a = new_v.0;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut term = std::mem::replace(
+        &mut func.blocks[bb.index()].term,
+        Terminator::Unreachable,
+    );
+    let mut rw_t = |t: &mut JumpTarget| {
+        let args = func.edge_arg_slice(t.args);
+        if args.contains(&old_v) {
+            let mapped: Vec<ValueId> = args
+                .iter()
+                .map(|&a| if a == old_v { new_v } else { a })
+                .collect();
+            t.args = func.push_edge_args(&mapped);
+        }
+    };
+    match &mut term {
+        Terminator::Goto(t) => rw_t(t),
+        Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } => {
+            if *cond == old_v {
+                *cond = new_v;
+            }
+            rw_t(then_target);
+            rw_t(else_target);
+        }
+        Terminator::Switch {
+            discriminant,
+            cases,
+            otherwise,
+        } => {
+            if *discriminant == old_v {
+                *discriminant = new_v;
+            }
+            for (_, t) in cases {
+                rw_t(t);
+            }
+            rw_t(otherwise);
+        }
+        Terminator::Return(Some(rv)) => {
+            if *rv == old_v {
+                *rv = new_v;
+            }
+        }
+        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+    }
+    func.blocks[bb.index()].term = term;
+}
+
+/// SSA-dominance-preserving jump threading for `Option`/`Result`/`ControlFlow` discriminant
+/// joins (and multi-param boolean joins whose payload params are read directly in dominated
+/// single-predecessor arms!).
+/// Collapses Rust `?` / `ok_or` / `map_err` / `Try::branch` / `slice::get` cascades directly
+/// into straight-line branches with zero intermediate tag bounces.
+fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
+    for _iter in 0..16 {
+        func.recompute_uses();
+        let dom = DomTree::build(func);
+        let preds = func.predecessors();
+        let n = func.blocks.len();
+        let mut in_rpo = vec![false; n];
+        for &bb in &dom.rpo {
+            in_rpo[bb.index()] = true;
+        }
+
+        // Precompute which reachable blocks use each `BlockParam` or live inst of non-entry blocks.
+        let mut use_blocks: HashMap<ValueId, Vec<BlockId>> = HashMap::default();
+        let mut has_any_param = false;
+        let mut tracked_val = vec![false; func.insts.len()];
+        for &bb in &dom.rpo {
+            if bb != BlockId(0) {
+                for &p in &func.blocks[bb.index()].params {
+                    tracked_val[p.index()] = true;
+                    has_any_param = true;
+                }
+                for &v in &func.blocks[bb.index()].insts {
+                    if !func.inst(v).is_dead() {
+                        tracked_val[v.index()] = true;
+                    }
+                }
+            }
+        }
+        if !has_any_param {
+            break;
+        }
+        for &bb in &dom.rpo {
+            for &v in &func.blocks[bb.index()].insts {
+                if func.inst(v).is_dead() {
+                    continue;
+                }
+                func.for_each_operand(v, |op| {
+                    if op.is_valid() && op.index() < tracked_val.len() && tracked_val[op.index()]
+                    {
+                        let entry = use_blocks.entry(op).or_default();
+                        if !entry.contains(&bb) {
+                            entry.push(bb);
+                        }
+                    }
+                });
+            }
+            let mut rec_term_use = |op: ValueId| {
+                if op.is_valid() && op.index() < tracked_val.len() && tracked_val[op.index()] {
+                    let entry = use_blocks.entry(op).or_default();
+                    if !entry.contains(&bb) {
+                        entry.push(bb);
+                    }
+                }
+            };
+            match &func.blocks[bb.index()].term {
+                Terminator::Goto(t) => {
+                    for &a in func.edge_arg_slice(t.args) {
+                        rec_term_use(a);
+                    }
+                }
+                Terminator::Branch {
+                    cond,
+                    then_target,
+                    else_target,
+                } => {
+                    rec_term_use(*cond);
+                    for &a in func.edge_arg_slice(then_target.args) {
+                        rec_term_use(a);
+                    }
+                    for &a in func.edge_arg_slice(else_target.args) {
+                        rec_term_use(a);
+                    }
+                }
+                Terminator::Switch {
+                    discriminant,
+                    cases,
+                    otherwise,
+                } => {
+                    rec_term_use(*discriminant);
+                    for &(_, t) in cases {
+                        for &a in func.edge_arg_slice(t.args) {
+                            rec_term_use(a);
+                        }
+                    }
+                    for &a in func.edge_arg_slice(otherwise.args) {
+                        rec_term_use(a);
+                    }
+                }
+                Terminator::Return(Some(rv)) => rec_term_use(*rv),
+                _ => {}
+            }
+        }
+
+        let mut threaded_any = false;
+        for &join in &dom.rpo {
+            if join == BlockId(0) {
+                continue;
+            }
+            let blk = &func.blocks[join.index()];
+            if blk.params.is_empty() {
+                continue;
+            }
+            let live_insts: Vec<ValueId> = blk
+                .insts
+                .iter()
+                .copied()
+                .filter(|&v| !func.inst(v).is_dead())
+                .collect();
+            if live_insts.len() > 2 {
+                continue;
+            }
+            // No live instruction defined inside `join` may be used in any other block
+            // (otherwise threading a predecessor past `join` breaks SSA dominance!).
+            let inst_used_externally = live_insts.iter().any(|lv| {
+                use_blocks
+                    .get(lv)
+                    .is_some_and(|ubbs| ubbs.iter().any(|&u| u != join))
+            });
+            if inst_used_externally {
+                continue;
+            }
+
+            // Recognize `join` as either:
+            // (a) Empty block branching/switching directly on `join.params[bp_pi]`
+            // (b) Block computing `d = Discriminant(join.params[bp_pi])` (and optional `Eq/Ne(d, c)`)
+            //     and branching/switching on `d` (or `Eq/Ne`).
+            enum JoinTest {
+                DirectScalar { bp_pi: usize },
+                Discriminant { bp_pi: usize, cmp: Option<(BinaryOp, u64)> },
+            }
+
+            let term_val = match &blk.term {
+                Terminator::Branch { cond, .. } => *cond,
+                Terminator::Switch { discriminant, .. } => *discriminant,
+                _ => continue,
+            };
+
+            let join_test = if live_insts.is_empty() {
+                let Some(bp_pi) = blk.params.iter().position(|&p| p == term_val) else {
+                    continue;
+                };
+                JoinTest::DirectScalar { bp_pi }
+            } else if live_insts.len() == 1 {
+                let d_v = live_insts[0];
+                let d_rec = func.inst(d_v);
+                if d_v == term_val
+                    && d_rec.op == Opcode::Discriminant
+                    && d_rec.uses <= 1
+                    && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == d_rec.a)
+                {
+                    JoinTest::Discriminant { bp_pi, cmp: None }
+                } else {
+                    continue;
+                }
+            } else {
+                // `live_insts.len() == 2`: `d = Discriminant(bp); c = BinOp(Eq|Ne, d, Const(k))`
+                let d_v = live_insts[0];
+                let c_v = live_insts[1];
+                let d_rec = func.inst(d_v);
+                let c_rec = func.inst(c_v);
+                if c_v == term_val
+                    && d_rec.op == Opcode::Discriminant
+                    && d_rec.uses <= 1
+                    && c_rec.op == Opcode::BinOp
+                    && c_rec.uses <= 1
+                    && matches!(decode_binop(c_rec.aux), BinaryOp::Eq | BinaryOp::Ne)
+                    && c_rec.a == d_v.0
+                    && let Some(k) = const_scalar_of(func, ValueId(c_rec.b))
+                    && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == d_rec.a)
+                {
+                    JoinTest::Discriminant {
+                        bp_pi,
+                        cmp: Some((decode_binop(c_rec.aux), k)),
+                    }
+                } else {
+                    continue;
+                }
+            };
+
+            let bp_pi = match join_test {
+                JoinTest::DirectScalar { bp_pi } | JoinTest::Discriminant { bp_pi, .. } => bp_pi,
+            };
+
+            // Collect distinct successor targets (none self-looping).
+            let mut targets: Vec<BlockId> = Vec::new();
+            let mut self_loop = false;
+            blk.term.for_each_target(|t| {
+                if t.block == join {
+                    self_loop = true;
+                } else if !targets.contains(&t.block) {
+                    targets.push(t.block);
+                }
+            });
+            if self_loop || targets.is_empty() || targets.len() > 6 {
+                continue;
+            }
+
+            // Evaluate whether an incoming `arg` resolves `join`'s terminator to a known constant target.
+            let eval_target = |arg: ValueId| -> Option<JumpTarget> {
+                let val = match join_test {
+                    JoinTest::DirectScalar { .. } => const_scalar_of(func, arg)?,
+                    JoinTest::Discriminant { cmp, .. } => {
+                        let d = known_discriminant_of(func, arg)?;
+                        match cmp {
+                            None => d,
+                            Some((BinaryOp::Eq, k)) => u64::from(d == k),
+                            Some((BinaryOp::Ne, k)) => u64::from(d != k),
+                            _ => return None,
+                        }
+                    }
+                };
+                match &func.blocks[join.index()].term {
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => Some(if val != 0 { *then_target } else { *else_target }),
+                    Terminator::Switch {
+                        cases, otherwise, ..
+                    } => Some(
+                        cases
+                            .iter()
+                            .find(|&&(k, _)| k == val)
+                            .map_or(*otherwise, |&(_, t)| t),
+                    ),
+                    _ => None,
+                }
+            };
+
+            // Check if at least one reachable `Goto` predecessor resolves to a constant target!
+            let rpreds: Vec<BlockId> = preds[join.index()]
+                .iter()
+                .copied()
+                .filter(|p| in_rpo[p.index()] && *p != join)
+                .collect();
+            let mut threadable_preds: Vec<(BlockId, Vec<ValueId>, JumpTarget)> = Vec::new();
+            for &p_bb in &rpreds {
+                if let Terminator::Goto(t) = func.blocks[p_bb.index()].term
+                    && t.block == join
+                {
+                    let args = func.edge_arg_slice(t.args);
+                    if args.len() == blk.params.len()
+                        && let Some(chosen) = eval_target(args[bp_pi])
+                    {
+                        threadable_preds.push((p_bb, args.to_vec(), chosen));
+                    }
+                }
+            }
+            if threadable_preds.is_empty() {
+                continue;
+            }
+
+            // Verify every external use of every `join` param is dominated by a single-predecessor target!
+            // Record `(param_idx, target_bb)` pairs that need to be sunk into `target_bb.params`.
+            let mut sink_pairs: Vec<(usize, BlockId)> = Vec::new();
+            let mut ok_to_thread = true;
+            for (pi, &p) in blk.params.iter().enumerate() {
+                let Some(ubbs) = use_blocks.get(&p) else {
+                    continue;
+                };
+                for &u_bb in ubbs {
+                    if u_bb == join {
+                        continue;
+                    }
+                    let dom_target = targets.iter().copied().find(|&t| dom.dominates(t, u_bb));
+                    let Some(t_bb) = dom_target else {
+                        ok_to_thread = false;
+                        break;
+                    };
+                    // `t_bb` must have `join` as its ONLY reachable predecessor!
+                    let t_rpreds = preds[t_bb.index()]
+                        .iter()
+                        .filter(|p2| in_rpo[p2.index()])
+                        .count();
+                    if t_rpreds != 1 {
+                        ok_to_thread = false;
+                        break;
+                    }
+                    if !sink_pairs.contains(&(pi, t_bb)) {
+                        sink_pairs.push((pi, t_bb));
+                    }
+                }
+                if !ok_to_thread {
+                    break;
+                }
+            }
+            if !ok_to_thread {
+                continue;
+            }
+
+            // Step 1: Sink externally-used `join` params into their dominating single-pred target blocks!
+            let join_params = func.blocks[join.index()].params.clone();
+            for &(pi, t_bb) in &sink_pairs {
+                let p = join_params[pi];
+                let p_ty = func.ty(p);
+                let new_bp = func.add_block_param(t_bb, p_ty);
+                // Append `p` to every edge from `join` targeting `t_bb`.
+                let mut jterm = std::mem::replace(
+                    &mut func.blocks[join.index()].term,
+                    Terminator::Unreachable,
+                );
+                let mut add_arg = |t: &mut JumpTarget| {
+                    if t.block == t_bb {
+                        let mut a = func.edge_arg_slice(t.args).to_vec();
+                        a.push(p);
+                        t.args = func.push_edge_args(&a);
+                    }
+                };
+                match &mut jterm {
+                    Terminator::Goto(t) => add_arg(t),
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => {
+                        add_arg(then_target);
+                        add_arg(else_target);
+                    }
+                    Terminator::Switch {
+                        cases, otherwise, ..
+                    } => {
+                        for (_, t) in cases {
+                            add_arg(t);
+                        }
+                        add_arg(otherwise);
+                    }
+                    _ => {}
+                }
+                func.blocks[join.index()].term = jterm;
+
+                // Rewrite all uses of `p` in blocks dominated by `t_bb` to `new_bp`!
+                for &u_bb in &dom.rpo {
+                    if u_bb != join && dom.dominates(t_bb, u_bb) {
+                        rewrite_val_in_block(func, u_bb, p, new_bp);
+                    }
+                }
+            }
+
+            // Step 2: Thread every resolvable predecessor directly to its chosen target,
+            // re-reading `p_bb`'s edge args AFTER Step 1 (so any backedge carrying a sunk
+            // `join` param uses the newly rewritten `new_bp`, never stale `p`!), and
+            // substituting `join_params[i] -> pred_args[i]` on the updated target edge args!
+            for (p_bb, _stale_args, orig_chosen) in threadable_preds {
+                let pred_args = match func.blocks[p_bb.index()].term {
+                    Terminator::Goto(t) if t.block == join => {
+                        func.edge_arg_slice(t.args).to_vec()
+                    }
+                    _ => continue,
+                };
+                if pred_args.len() != join_params.len() {
+                    continue;
+                }
+                // Re-fetch `chosen` from `join`'s updated terminator so newly sunk args are included!
+                let updated_chosen = match &func.blocks[join.index()].term {
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => {
+                        if then_target.block == orig_chosen.block {
+                            *then_target
+                        } else {
+                            *else_target
+                        }
+                    }
+                    Terminator::Switch {
+                        cases, otherwise, ..
+                    } => cases
+                        .iter()
+                        .find(|&&(_, t)| t.block == orig_chosen.block)
+                        .map_or(*otherwise, |&(_, t)| t),
+                    _ => continue,
+                };
+                let old_a = func.edge_arg_slice(updated_chosen.args);
+                let mapped: Vec<ValueId> = old_a
+                    .iter()
+                    .map(|&a| {
+                        if let Some(pos) = join_params.iter().position(|&jp| jp == a) {
+                            pred_args[pos]
+                        } else {
+                            a
+                        }
+                    })
+                    .collect();
+                let range = func.push_edge_args(&mapped);
+                func.blocks[p_bb.index()].term = Terminator::Goto(JumpTarget {
+                    block: updated_chosen.block,
+                    args: range,
+                });
+                stats.branches_folded += 1;
+            }
+            threaded_any = true;
+            break;
+        }
+
+        if !threaded_any {
+            break;
+        }
+    }
+}
+
+/// Narrow enum/variant `BlockParam`s whose ONLY live uses across the entire function are
+/// `Opcode::Discriminant(bp)` (e.g. `Result::is_ok()`, `Option::is_some()`, `binary_search().is_ok()`).
+/// Replaces the 16-byte `Result`/`Option` block parameter with its scalar discriminant type and
+/// projects incoming `MakeVariant(tag, payload)` edges directly to `Const(tag)`, making the dead
+/// payload computation (`Err(base + (val < c))`) vanish completely in DCE!
+fn narrow_discriminant_only_block_params(func: &mut Function, stats: &mut ForwardStats) {
+    let rpo = func.compute_rpo();
+    let n_insts = func.insts.len();
+    if n_insts == 0 {
+        return;
+    }
+
+    let mut is_bp = vec![false; n_insts];
+    for &bb in &rpo {
+        if bb == BlockId(0) {
+            continue;
+        }
+        for &bp in &func.blocks[bb.index()].params {
+            is_bp[bp.index()] = true;
+        }
+    }
+    if !is_bp.iter().any(|&x| x) {
+        return;
+    }
+
+    let mut bad_use = vec![false; n_insts];
+    let mut disc_uses: Vec<Vec<ValueId>> = vec![Vec::new(); n_insts];
+
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            if rec.op == Opcode::Discriminant {
+                let src = ValueId(rec.a);
+                if src.is_valid() && src.index() < n_insts && is_bp[src.index()] {
+                    disc_uses[src.index()].push(v);
+                    continue;
+                }
+            }
+            func.for_each_operand(v, |op| {
+                if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
+                    bad_use[op.index()] = true;
+                }
+            });
+        }
+        let mut mark_bad = |op: ValueId| {
+            if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
+                bad_use[op.index()] = true;
+            }
+        };
+        match &func.blocks[bb.index()].term {
+            Terminator::Goto(t) => {
+                for &a in func.edge_arg_slice(t.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                mark_bad(*cond);
+                for &a in func.edge_arg_slice(then_target.args) {
+                    mark_bad(a);
+                }
+                for &a in func.edge_arg_slice(else_target.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                mark_bad(*discriminant);
+                for &(_, t) in cases {
+                    for &a in func.edge_arg_slice(t.args) {
+                        mark_bad(a);
+                    }
+                }
+                for &a in func.edge_arg_slice(otherwise.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Return(Some(rv)) => mark_bad(*rv),
+            _ => {}
+        }
+    }
+
+    // `narrow_plan[bi]` = `Option<Vec<Option<TyId>>>` indexed by param idx.
+    let mut narrow_plan: Vec<Option<Vec<Option<TyId>>>> = vec![None; func.blocks.len()];
+    let mut any_narrow = false;
+
+    for &bb in &rpo {
+        if bb == BlockId(0) {
+            continue;
+        }
+        let params = func.blocks[bb.index()].params.clone();
+        if params.is_empty() {
+            continue;
+        }
+        let mut plan = vec![None; params.len()];
+        let mut blk_changed = false;
+        for (pi, &bp) in params.iter().enumerate() {
+            if !bad_use[bp.index()] && !disc_uses[bp.index()].is_empty() {
+                let disc_ty = func.ty(disc_uses[bp.index()][0]);
+                if disc_uses[bp.index()].iter().all(|&u| func.ty(u) == disc_ty) {
+                    func.tys[bp.index()] = disc_ty;
+                    func.facts[bp.index()] = ValueFact::Unknown;
+                    for &u in &disc_uses[bp.index()] {
+                        func.insts[u.index()] =
+                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, bp.0, 0);
+                        func.facts[u.index()] = ValueFact::Unknown;
+                    }
+                    plan[pi] = Some(disc_ty);
+                    blk_changed = true;
+                    any_narrow = true;
+                    stats.variants_folded += 1;
+                }
+            }
+        }
+        if blk_changed {
+            narrow_plan[bb.index()] = Some(plan);
+        }
+    }
+
+    if !any_narrow {
+        return;
+    }
+
+    // Rewrite incoming edge args on all reachable predecessors.
+    for &bb in &rpo {
+        let mut term = std::mem::replace(
+            &mut func.blocks[bb.index()].term,
+            Terminator::Unreachable,
+        );
+        let mut rewrite_target = |t: &mut JumpTarget| {
+            let Some(ref plan) = narrow_plan[t.block.index()] else {
+                return;
+            };
+            let mut new_args = func.edge_arg_slice(t.args).to_vec();
+            for (pi, arg_slot) in new_args.iter_mut().enumerate() {
+                let Some(disc_ty) = plan.get(pi).and_then(|x| *x) else {
+                    continue;
+                };
+                let orig = *arg_slot;
+                let new_val = if let Some(disc) = known_discriminant_of(func, orig) {
+                    let cid = func.add_const(ConstData::Scalar(disc as u128));
+                    func.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        disc_ty,
+                        ValueFact::Const(disc),
+                    )
+                } else {
+                    func.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, orig.0, 0),
+                        disc_ty,
+                        ValueFact::Unknown,
+                    )
+                };
+                *arg_slot = new_val;
+            }
+            t.args = func.push_edge_args(&new_args);
+        };
+        match &mut term {
+            Terminator::Goto(t) => rewrite_target(t),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                rewrite_target(then_target);
+                rewrite_target(else_target);
+            }
+            Terminator::Switch {
+                cases, otherwise, ..
+            } => {
+                for (_, t) in cases {
+                    rewrite_target(t);
+                }
+                rewrite_target(otherwise);
+            }
+            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+        func.blocks[bb.index()].term = term;
+    }
+}
+
+/// Evaluate a constant integer comparison at exact `bits` width and signedness.
+fn eval_const_int_cmp(op: BinaryOp, signed: bool, bits: u8, lhs: u64, rhs: u64) -> Option<bool> {
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let a = lhs & mask;
+    let b = rhs & mask;
+    if signed {
+        let shift = 64u32.saturating_sub(bits as u32);
+        let sa = ((a << shift) as i64) >> shift;
+        let sb = ((b << shift) as i64) >> shift;
+        Some(match op {
+            BinaryOp::Eq => sa == sb,
+            BinaryOp::Ne => sa != sb,
+            BinaryOp::Lt => sa < sb,
+            BinaryOp::Le => sa <= sb,
+            BinaryOp::Gt => sa > sb,
+            BinaryOp::Ge => sa >= sb,
+            _ => return None,
+        })
+    } else {
+        Some(match op {
+            BinaryOp::Eq => a == b,
+            BinaryOp::Ne => a != b,
+            BinaryOp::Lt => a < b,
+            BinaryOp::Le => a <= b,
+            BinaryOp::Gt => a > b,
+            BinaryOp::Ge => a >= b,
+            _ => return None,
+        })
+    }
+}
+
+/// Fold constant-arg join comparisons: when a `BlockParam` `bp` receives a scalar constant `c_i`
+/// on EVERY reachable incoming edge, and its ONLY use in the entire function is a comparison
+/// `BinOp(Eq|Ne|Lt|Le|Gt|Ge, bp, Const(k))` (or `Const(k)` on LHS) inside the same block (e.g.
+/// `Ordering` join followed by `ord == Greater` in `binary_search_by`), evaluate the comparison
+/// on every incoming edge and pass the resulting `bool` (`0`/`1`) directly!
+/// Immediately collapses dead diamonds (`Less` and `Equal` both mapping to `false`)!
+fn fold_const_block_param_cmps(func: &mut Function, stats: &mut ForwardStats) {
+    let rpo = func.compute_rpo();
+    let n_insts = func.insts.len();
+    if n_insts == 0 {
+        return;
+    }
+
+    let mut is_bp = vec![false; n_insts];
+    let mut bp_block = vec![BlockId(0); n_insts];
+    for &bb in &rpo {
+        if bb == BlockId(0) {
+            continue;
+        }
+        for &bp in &func.blocks[bb.index()].params {
+            if func.scalar_int_info(func.ty(bp)).is_some() {
+                is_bp[bp.index()] = true;
+                bp_block[bp.index()] = bb;
+            }
+        }
+    }
+    if !is_bp.iter().any(|&x| x) {
+        return;
+    }
+
+    let mut bad_use = vec![false; n_insts];
+    let mut sole_use: Vec<Option<ValueId>> = vec![None; n_insts];
+
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            if func.inst(v).is_dead() {
+                continue;
+            }
+            func.for_each_operand(v, |op| {
+                if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
+                    if sole_use[op.index()].is_none() && bb == bp_block[op.index()] {
+                        sole_use[op.index()] = Some(v);
+                    } else {
+                        bad_use[op.index()] = true;
+                    }
+                }
+            });
+        }
+        let mut mark_bad = |op: ValueId| {
+            if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
+                bad_use[op.index()] = true;
+            }
+        };
+        match &func.blocks[bb.index()].term {
+            Terminator::Goto(t) => {
+                for &a in func.edge_arg_slice(t.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                mark_bad(*cond);
+                for &a in func.edge_arg_slice(then_target.args) {
+                    mark_bad(a);
+                }
+                for &a in func.edge_arg_slice(else_target.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                mark_bad(*discriminant);
+                for &(_, t) in cases {
+                    for &a in func.edge_arg_slice(t.args) {
+                        mark_bad(a);
+                    }
+                }
+                for &a in func.edge_arg_slice(otherwise.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Return(Some(rv)) => mark_bad(*rv),
+            _ => {}
+        }
+    }
+
+    // Check which candidate `(bb, pi)` params receive a scalar constant on EVERY incoming edge.
+    let mut all_const_edges: Vec<Vec<bool>> = func
+        .blocks
+        .iter()
+        .map(|b| vec![true; b.params.len()])
+        .collect();
+    let mut edge_count = vec![0u32; func.blocks.len()];
+    for &bb in &rpo {
+        func.blocks[bb.index()].term.for_each_target(|t| {
+            edge_count[t.block.index()] += 1;
+            let args = func.edge_arg_slice(t.args);
+            for (pi, &a) in args.iter().enumerate() {
+                if pi < all_const_edges[t.block.index()].len()
+                    && const_scalar_of(func, a).is_none()
+                {
+                    all_const_edges[t.block.index()][pi] = false;
+                }
+            }
+        });
+    }
+
+    // Plan: `(cmp_op, signed, bits, bp_is_lhs, const_k, cmp_ty)`
+    #[derive(Clone, Copy)]
+    struct CmpFoldPlan {
+        op: BinaryOp,
+        signed: bool,
+        bits: u8,
+        bp_is_lhs: bool,
+        const_k: u64,
+        cmp_ty: TyId,
+    }
+    let mut fold_plan: Vec<Option<Vec<Option<CmpFoldPlan>>>> = vec![None; func.blocks.len()];
+    let mut any_fold = false;
+
+    for &bb in &rpo {
+        if bb == BlockId(0) || edge_count[bb.index()] == 0 {
+            continue;
+        }
+        let params = func.blocks[bb.index()].params.clone();
+        if params.is_empty() {
+            continue;
+        }
+        let mut plan = vec![None; params.len()];
+        let mut blk_changed = false;
+        for (pi, &bp) in params.iter().enumerate() {
+            if !is_bp[bp.index()]
+                || bad_use[bp.index()]
+                || !all_const_edges[bb.index()][pi]
+            {
+                continue;
+            }
+            let Some(cmp_v) = sole_use[bp.index()] else {
+                continue;
+            };
+            let crec = func.inst(cmp_v);
+            if crec.op != Opcode::BinOp {
+                continue;
+            }
+            let op = decode_binop(crec.aux);
+            if !matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            ) {
+                continue;
+            }
+            let (bp_is_lhs, const_k) = if ValueId(crec.a) == bp && ValueId(crec.b) != bp {
+                let Some(k) = const_scalar_of(func, ValueId(crec.b)) else {
+                    continue;
+                };
+                (true, k)
+            } else if ValueId(crec.b) == bp && ValueId(crec.a) != bp {
+                let Some(k) = const_scalar_of(func, ValueId(crec.a)) else {
+                    continue;
+                };
+                (false, k)
+            } else {
+                continue;
+            };
+            let Some((bits, _)) = func.scalar_int_info(func.ty(bp)) else {
+                continue;
+            };
+            let cmp_ty = func.ty(cmp_v);
+            func.tys[bp.index()] = cmp_ty;
+            func.facts[bp.index()] = ValueFact::UnsignedRange { min: 0, max: 1 };
+            func.insts[cmp_v.index()] =
+                InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, bp.0, 0);
+            func.facts[cmp_v.index()] = ValueFact::UnsignedRange { min: 0, max: 1 };
+            plan[pi] = Some(CmpFoldPlan {
+                op,
+                signed: crec.is_signed(),
+                bits,
+                bp_is_lhs,
+                const_k,
+                cmp_ty,
+            });
+            blk_changed = true;
+            any_fold = true;
+            stats.branches_folded += 1;
+        }
+        if blk_changed {
+            fold_plan[bb.index()] = Some(plan);
+        }
+    }
+
+    if !any_fold {
+        return;
+    }
+
+    for &bb in &rpo {
+        let mut term = std::mem::replace(
+            &mut func.blocks[bb.index()].term,
+            Terminator::Unreachable,
+        );
+        let mut rewrite_target = |t: &mut JumpTarget| {
+            let Some(ref plan) = fold_plan[t.block.index()] else {
+                return;
+            };
+            let mut new_args = func.edge_arg_slice(t.args).to_vec();
+            for (pi, arg_slot) in new_args.iter_mut().enumerate() {
+                let Some(fp) = plan.get(pi).and_then(|x| *x) else {
+                    continue;
+                };
+                let c = const_scalar_of(func, *arg_slot).expect("verified const edge arg");
+                let (lhs, rhs) = if fp.bp_is_lhs {
+                    (c, fp.const_k)
+                } else {
+                    (fp.const_k, c)
+                };
+                let res = eval_const_int_cmp(fp.op, fp.signed, fp.bits, lhs, rhs).unwrap() as u64;
+                let cid = func.add_const(ConstData::Scalar(res as u128));
+                *arg_slot = func.append_inst(
+                    bb,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                    fp.cmp_ty,
+                    ValueFact::Const(res),
+                );
+            }
+            t.args = func.push_edge_args(&new_args);
+        };
+        match &mut term {
+            Terminator::Goto(t) => rewrite_target(t),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                rewrite_target(then_target);
+                rewrite_target(else_target);
+            }
+            Terminator::Switch {
+                cases, otherwise, ..
+            } => {
+                for (_, t) in cases {
+                    rewrite_target(t);
+                }
+                rewrite_target(otherwise);
+            }
+            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+        func.blocks[bb.index()].term = term;
+    }
+}
+
+/// Scalarization of 2-word (`9..=16B`) L-IR `BlockParam`s (`PackWords` / `&[T]` / `Option` /
+/// `Result` / `ControlFlow`)!
+/// Whenever a `BlockParam` `bp` of size `9..=16` bytes is ONLY consumed by `ExtractWord(bp, 0|1)`,
+/// splits `bp` into two scalar `u64` `BlockParam`s `(bp_lo, bp_hi)`, unwrapping `PackWords(a, b)`
+/// on incoming edges. This immediately exposes constant tags (`0`/`1`) and constant slice lengths
+/// (`2`) to `thread_empty_branch_blocks` and `PathFacts`!
+pub fn split_pair_block_params(func: &mut Function) -> bool {
+    let rpo = func.compute_rpo();
+    let n_insts = func.insts.len();
+    if n_insts == 0 {
+        return false;
+    }
+
+    // Track whether a value is ONLY ever used as the base of `ExtractWord(_, 0|1)`.
+    let mut is_pair_bp = vec![false; n_insts];
+    let mut bad_use = vec![false; n_insts];
+    let mut extract_uses: Vec<Vec<(ValueId, u32)>> = vec![Vec::new(); n_insts];
+
+    for &bb in &rpo {
+        if bb == BlockId(0) {
+            continue;
+        }
+        for &bp in &func.blocks[bb.index()].params {
+            if func
+                .types
+                .size_align(func.ty(bp))
+                .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
+            {
+                is_pair_bp[bp.index()] = true;
+            }
+        }
+    }
+    if !is_pair_bp.iter().any(|&x| x) {
+        return false;
+    }
+
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            if rec.op == Opcode::ExtractWord && rec.aux <= 1 {
+                let src = ValueId(rec.a);
+                if src.is_valid() && src.index() < n_insts && is_pair_bp[src.index()] {
+                    extract_uses[src.index()].push((v, rec.aux));
+                    continue;
+                }
+            }
+            func.for_each_operand(v, |op| {
+                if op.is_valid() && op.index() < n_insts && is_pair_bp[op.index()] {
+                    bad_use[op.index()] = true;
+                }
+            });
+        }
+        let mut mark_bad = |op: ValueId| {
+            if op.is_valid() && op.index() < n_insts && is_pair_bp[op.index()] {
+                bad_use[op.index()] = true;
+            }
+        };
+        match &func.blocks[bb.index()].term {
+            Terminator::Goto(t) => {
+                for &a in func.edge_arg_slice(t.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                mark_bad(*cond);
+                for &a in func.edge_arg_slice(then_target.args) {
+                    mark_bad(a);
+                }
+                for &a in func.edge_arg_slice(else_target.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                mark_bad(*discriminant);
+                for &(_, t) in cases {
+                    for &a in func.edge_arg_slice(t.args) {
+                        mark_bad(a);
+                    }
+                }
+                for &a in func.edge_arg_slice(otherwise.args) {
+                    mark_bad(a);
+                }
+            }
+            Terminator::Return(Some(rv)) => mark_bad(*rv),
+            _ => {}
+        }
+    }
+
+    let u64_ty = func.types.table.intern(kfrc_body::TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W64,
+        signed: false,
+    });
+
+    // Per block: `split_plan[bi]` = `Option<Vec<Option<(ValueId, ValueId)>>>` indexed by original param idx.
+    let mut split_plan: Vec<Option<Vec<Option<(ValueId, ValueId)>>>> =
+        vec![None; func.blocks.len()];
+    let mut any_split = false;
+
+    for &bb in &rpo {
+        if bb == BlockId(0) {
+            continue;
+        }
+        let orig_params = func.blocks[bb.index()].params.clone();
+        if orig_params.is_empty() {
+            continue;
+        }
+        let mut plan: Vec<Option<(ValueId, ValueId)>> = vec![None; orig_params.len()];
+        let mut new_params: Vec<ValueId> = Vec::with_capacity(orig_params.len() + 2);
+        let mut blk_changed = false;
+
+        for (pi, &bp) in orig_params.iter().enumerate() {
+            if is_pair_bp[bp.index()] && !bad_use[bp.index()] && !extract_uses[bp.index()].is_empty()
+            {
+                let bp_lo = func.alloc_inst(
+                    InstRec::new(
+                        Opcode::BlockParam,
+                        AliasDomain::NONE,
+                        new_params.len() as u32,
+                        bb.0,
+                        0,
+                    ),
+                    u64_ty,
+                    ValueFact::Unknown,
+                );
+                new_params.push(bp_lo);
+                let bp_hi = func.alloc_inst(
+                    InstRec::new(
+                        Opcode::BlockParam,
+                        AliasDomain::NONE,
+                        new_params.len() as u32,
+                        bb.0,
+                        0,
+                    ),
+                    u64_ty,
+                    ValueFact::Unknown,
+                );
+                new_params.push(bp_hi);
+                func.insts[bp.index()].mark_dead();
+                for &(use_v, word_idx) in &extract_uses[bp.index()] {
+                    let chosen = if word_idx == 0 { bp_lo } else { bp_hi };
+                    func.insts[use_v.index()] =
+                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, chosen.0, 0);
+                    func.facts[use_v.index()] = ValueFact::Unknown;
+                }
+                plan[pi] = Some((bp_lo, bp_hi));
+                blk_changed = true;
+                any_split = true;
+            } else {
+                func.insts[bp.index()].aux = new_params.len() as u32;
+                new_params.push(bp);
+            }
+        }
+        if blk_changed {
+            func.blocks[bb.index()].params = new_params;
+            split_plan[bb.index()] = Some(plan);
+        }
+    }
+
+    if !any_split {
+        return false;
+    }
+
+    // Rewrite every reachable predecessor edge targeting a split block!
+    for &bb in &rpo {
+        let mut term = std::mem::replace(
+            &mut func.blocks[bb.index()].term,
+            Terminator::Unreachable,
+        );
+        let mut rewrite_target = |t: &mut JumpTarget| {
+            let Some(ref plan) = split_plan[t.block.index()] else {
+                return;
+            };
+            let old_args = func.edge_arg_slice(t.args).to_vec();
+            let mut new_args = Vec::with_capacity(old_args.len() + 2);
+            for (pi, &arg) in old_args.iter().enumerate() {
+                if plan.get(pi).and_then(|x| *x).is_some() {
+                    // Peel trivial Copy / PtrToPtr / Transmute to unwrap `PackWords(lo, hi)` directly!
+                    let mut cur = arg;
+                    for _ in 0..4 {
+                        let crec = func.inst(cur);
+                        if crec.op == Opcode::Copy
+                            || (crec.op == Opcode::Cast
+                                && matches!(
+                                    decode_cast(crec.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                ))
+                        {
+                            cur = ValueId(crec.a);
+                        } else {
+                            break;
+                        }
+                    }
+                    let crec = func.inst(cur);
+                    if crec.op == Opcode::PackWords || crec.op == Opcode::MakeSlice {
+                        new_args.push(ValueId(crec.a));
+                        new_args.push(ValueId(crec.b));
+                    } else if crec.op == Opcode::MakeAggregate && crec.b >= 2 {
+                        let fs = func.extra_slice(crec.a, crec.b);
+                        new_args.push(ValueId(fs[0]));
+                        new_args.push(ValueId(fs[1]));
+                    } else if crec.op == Opcode::Const
+                        && let ConstData::Scalar(c) = func.consts[crec.aux as usize]
+                    {
+                        let c0 = func.add_const(ConstData::Scalar(u128::from(c as u64)));
+                        let v0 = func.append_inst(
+                            bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
+                            u64_ty,
+                            ValueFact::Const(c as u64),
+                        );
+                        let c1 = func.add_const(ConstData::Scalar(u128::from((c >> 64) as u64)));
+                        let v1 = func.append_inst(
+                            bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
+                            u64_ty,
+                            ValueFact::Const((c >> 64) as u64),
+                        );
+                        new_args.push(v0);
+                        new_args.push(v1);
+                    } else {
+                        let v0 = func.append_inst(
+                            bb,
+                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, cur.0, 0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        let v1 = func.append_inst(
+                            bb,
+                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, cur.0, 0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        new_args.push(v0);
+                        new_args.push(v1);
+                    }
+                } else {
+                    new_args.push(arg);
+                }
+            }
+            t.args = func.push_edge_args(&new_args);
+        };
+        match &mut term {
+            Terminator::Goto(t) => rewrite_target(t),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                rewrite_target(then_target);
+                rewrite_target(else_target);
+            }
+            Terminator::Switch {
+                cases, otherwise, ..
+            } => {
+                for (_, t) in cases {
+                    rewrite_target(t);
+                }
+                rewrite_target(otherwise);
+            }
+            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+        func.blocks[bb.index()].term = term;
+    }
+
+    func.recompute_uses();
+    true
+}
+
+/// Returns true if `ty` fits cleanly in a single scalar/pointer register (safe for `Select`/`CMov`
+/// and scalar Mem2Reg).
+fn is_single_reg_scalar_or_ptr(func: &Function, ty: TyId) -> bool {
+    if func.scalar_int_info(ty).is_some() {
+        return true;
+    }
+    matches!(
+        func.types.shape(ty),
+        TypeShape::Reference { .. }
+            | TypeShape::RawPointer { .. }
+            | TypeShape::PlaceAddress { .. }
+    ) && func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
+}
+
+/// Collapse empty/const-only diamond branches (`Branch(cond, bb_t -> join(a), bb_e -> join(b))`)
+/// directly into `Goto(join, [Select(cond, a, b), ...])` (or `Copy(cond)` for `1`/`0`).
+fn simplify_diamond_branches(func: &mut Function, stats: &mut ForwardStats) {
+    let rpo = func.compute_rpo();
+    let preds = func.predecessors();
+
+    // Helper: if `target` is a direct join or a single-pred pure-const trampoline `Goto(join)`,
+    // return `(join_block, resolved_args, trampoline_consts_needed)`.
+    fn resolve_arm(
+        func: &Function,
+        preds: &[Vec<BlockId>],
+        target: JumpTarget,
+    ) -> Option<(BlockId, Vec<ValueId>, Vec<(ValueId, ConstData, TyId)>)> {
+        let bb = target.block;
+        let block = &func.blocks[bb.index()];
+        if block.params.is_empty()
+            && preds[bb.index()].len() == 1
+            && let Terminator::Goto(inner) = block.term
+            && inner.block != bb
+        {
+            // Check every live inst in `bb` is a pure scalar `Const` or `Copy`.
+            let mut local_consts: Vec<(ValueId, ConstData, TyId)> = Vec::new();
+            let mut copy_map: HashMap<ValueId, ValueId> = HashMap::default();
+            let mut local_set: HashMap<ValueId, usize> = HashMap::default();
+            for &v in &block.insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Const => {
+                        let data = func.consts[rec.aux as usize].clone();
+                        local_set.insert(v, local_consts.len());
+                        local_consts.push((v, data, func.ty(v)));
+                    }
+                    Opcode::Copy => {
+                        let mut src = ValueId(rec.a);
+                        while let Some(&next) = copy_map.get(&src) {
+                            src = next;
+                        }
+                        copy_map.insert(v, src);
+                    }
+                    _ => return None,
+                }
+            }
+            let args: Vec<ValueId> = func
+                .edge_arg_slice(inner.args)
+                .iter()
+                .map(|&a| *copy_map.get(&a).unwrap_or(&a))
+                .collect();
+            return Some((inner.block, args, local_consts));
+        }
+        let args = func.edge_arg_slice(target.args).to_vec();
+        Some((bb, args, Vec::new()))
+    }
+
+    for &bb in &rpo {
+        let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => (cond, then_target, else_target),
+            _ => continue,
+        };
+        let Some((t_join, t_args, t_consts)) = resolve_arm(func, &preds, then_t) else {
+            continue;
+        };
+        let Some((e_join, e_args, e_consts)) = resolve_arm(func, &preds, else_t) else {
+            continue;
+        };
+        if t_join != e_join || t_args.len() != e_args.len() || t_join == bb {
+            continue;
+        }
+        // Only fold if at most 4 differing params and every differing param is a single-reg scalar/ptr.
+        let mut diff_count = 0usize;
+        let mut all_ok = true;
+        for (i, (&ta, &ea)) in t_args.iter().zip(&e_args).enumerate() {
+            if ta != ea {
+                diff_count += 1;
+                let pty = func.ty(func.blocks[t_join.index()].params[i]);
+                if !is_single_reg_scalar_or_ptr(func, pty) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if !all_ok || diff_count > 4 {
+            continue;
+        }
+        // Materialize any trampoline constants directly into `bb`.
+        let mut remapped: HashMap<ValueId, ValueId> = HashMap::default();
+        for (old_v, data, ty) in t_consts.into_iter().chain(e_consts) {
+            let fact = match data {
+                ConstData::Scalar(c) => ValueFact::Const(c as u64),
+                _ => ValueFact::Unknown,
+            };
+            let cid = func.add_const(data);
+            let nv = func.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                ty,
+                fact,
+            );
+            remapped.insert(old_v, nv);
+        }
+        let mut merged_args = Vec::with_capacity(t_args.len());
+        for (i, (&ta_raw, &ea_raw)) in t_args.iter().zip(&e_args).enumerate() {
+            let ta = *remapped.get(&ta_raw).unwrap_or(&ta_raw);
+            let ea = *remapped.get(&ea_raw).unwrap_or(&ea_raw);
+            if ta == ea {
+                merged_args.push(ta);
+                continue;
+            }
+            let pty = func.ty(func.blocks[t_join.index()].params[i]);
+            // Special case: `if cond { 1 } else { 0 }` -> `cond` directly when types match!
+            if const_scalar_of(func, ta) == Some(1)
+                && const_scalar_of(func, ea) == Some(0)
+                && func.ty(cond) == pty
+            {
+                merged_args.push(cond);
+                continue;
+            }
+            let sel = func.append_inst(
+                bb,
+                InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, ta.0, ea.0),
+                pty,
+                ValueFact::Unknown,
+            );
+            merged_args.push(sel);
+        }
+        let range = func.push_edge_args(&merged_args);
+        func.blocks[bb.index()].term = Terminator::Goto(JumpTarget {
+            block: t_join,
+            args: range,
+        });
+        stats.branches_folded += 1;
+    }
+}
+
+/// Remove unused `BlockParam`s and fold `BlockParam`s whose incoming edges all pass the same value.
+fn eliminate_redundant_block_params(func: &mut Function) {
+    for _ in 0..3 {
+        func.recompute_uses();
+        let rpo = func.compute_rpo();
+        let mut in_rpo = vec![false; func.blocks.len()];
+        for &bb in &rpo {
+            in_rpo[bb.index()] = true;
+        }
+        // Collect incoming arguments per block from reachable predecessors.
+        let mut incoming: Vec<Vec<Vec<ValueId>>> = vec![Vec::new(); func.blocks.len()];
+        for &bb in &rpo {
+            func.blocks[bb.index()].term.for_each_target(|t| {
+                if t.block.index() < func.blocks.len() {
+                    incoming[t.block.index()].push(func.edge_arg_slice(t.args).to_vec());
+                }
+            });
+        }
+
+        let mut keep_masks: Vec<Option<Vec<bool>>> = vec![None; func.blocks.len()];
+        let mut changed = false;
+
+        for &bb in &rpo {
+            let params = func.blocks[bb.index()].params.clone();
+            if params.is_empty() {
+                continue;
+            }
+            let mut keep = vec![true; params.len()];
+            let mut any_drop = false;
+            let mut prepend_copies: Vec<ValueId> = Vec::new();
+            for (pi, &bp) in params.iter().enumerate() {
+                // 1. Unused BlockParam -> drop!
+                if func.inst(bp).uses == 0 {
+                    keep[pi] = false;
+                    any_drop = true;
+                    func.insts[bp.index()].mark_dead();
+                    continue;
+                }
+                // 2. All incoming edges pass the exact same value `v` (ignoring self-loops `bp`).
+                let edges = &incoming[bb.index()];
+                if !edges.is_empty() {
+                    let mut unique: Option<ValueId> = None;
+                    let mut same = true;
+                    for edge in edges {
+                        let Some(&arg) = edge.get(pi) else {
+                            same = false;
+                            break;
+                        };
+                        if arg == bp {
+                            continue;
+                        }
+                        match unique {
+                            None => unique = Some(arg),
+                            Some(prev) if prev == arg => {}
+                            Some(_) => {
+                                same = false;
+                                break;
+                            }
+                        }
+                    }
+                    // Never emit `Copy(sibling_bp)` in the same sweep as dropping `sibling_bp`
+                    // (the next sweep resolves chained sibling params in strict def-before-use order!).
+                    if same && let Some(v) = unique && !params.contains(&v) {
+                        keep[pi] = false;
+                        any_drop = true;
+                        let alias = func.inst(v).alias;
+                        func.insts[bp.index()] =
+                            InstRec::new(Opcode::Copy, alias, 0, v.0, 0);
+                        func.facts[bp.index()] = func.fact(v);
+                        prepend_copies.push(bp);
+                    }
+                }
+            }
+            if !prepend_copies.is_empty() {
+                let old_insts = std::mem::take(&mut func.blocks[bb.index()].insts);
+                prepend_copies.extend(old_insts);
+                func.blocks[bb.index()].insts = prepend_copies;
+            }
+            if any_drop {
+                changed = true;
+                let new_params: Vec<ValueId> = func.blocks[bb.index()]
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| keep[i].then_some(p))
+                    .collect();
+                func.blocks[bb.index()].params = new_params;
+                keep_masks[bb.index()] = Some(keep);
+            }
+        }
+
+        if !changed {
+            break;
+        }
+        // Rewrite edge arguments on all reachable blocks to match the narrowed `params`.
+        for &bb in &rpo {
+            let mut term = std::mem::replace(
+                &mut func.blocks[bb.index()].term,
+                Terminator::Unreachable,
+            );
+            let mut rewrite_target = |t: &mut JumpTarget| {
+                if let Some(ref mask) = keep_masks[t.block.index()] {
+                    let old_args = func.edge_arg_slice(t.args);
+                    let filtered: Vec<ValueId> = old_args
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &a)| mask.get(i).copied().unwrap_or(false).then_some(a))
+                        .collect();
+                    t.args = func.push_edge_args(&filtered);
+                }
+            };
+            match &mut term {
+                Terminator::Goto(t) => rewrite_target(t),
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    rewrite_target(then_target);
+                    rewrite_target(else_target);
+                }
+                Terminator::Switch {
+                    cases, otherwise, ..
+                } => {
+                    for (_, t) in cases {
+                        rewrite_target(t);
+                    }
+                    rewrite_target(otherwise);
+                }
+                Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+            }
+            func.blocks[bb.index()].term = term;
+        }
+    }
+}
+
+/// Return `(byte_size, is_signed)` if `ty` fits in one scalar/pointer register.
+fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool)> {
+    if let Some((bits, signed)) = func.scalar_int_info(ty) {
+        return Some((bits.div_ceil(8).clamp(1, 8) as u32, signed));
+    }
+    if matches!(
+        func.types.shape(ty),
+        TypeShape::Reference { .. }
+            | TypeShape::RawPointer { .. }
+            | TypeShape::PlaceAddress { .. }
+    ) && let Some(sa) = func.types.size_align(ty)
+        && sa.size <= 8
+    {
+        return Some((sa.size.max(1) as u32, false));
+    }
+    // Single-register transparent wrappers (`MaybeUninit<usize>`, `ManuallyDrop<T>`,
+    // `NonZero<usize>`, `NonNull<T>`) AND 2-word register-pair values (`&[T]`, `&str`,
+    // `Option<usize>`, `Result<usize, E>`, `ControlFlow<B, C>`): size `<= 16` bytes!
+    if let Some(sa) = func.types.size_align(ty)
+        && (matches!(sa.size, 1 | 2 | 4 | 8) || (sa.size > 8 && sa.size <= 16))
+    {
+        return Some((sa.size as u32, false));
+    }
+    None
+}
+
+/// Full Field-Level SROA + Multi-Store SSA Mem2Reg + Dead-Slot DSE for unescaped `Local` slots!
+/// Promotes both whole scalar slots (`char`/`u32`, pointers, loop vars) AND disjoint constant-offset
+/// struct/tuple/Option/Result fields accessed via `FieldAddr`, zeroing any fully-promoted stack slot.
+/// Iterates up to 4 fixed-point passes so nested closure captures (`S_f -> S_closure -> S_c`)
+/// unwrap and promote completely in one round!
+fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
+    for _pass in 0..4 {
+        if !promote_local_slots_once(func, stats) {
+            break;
+        }
+    }
+}
+
+fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bool {
     let n_slots = func.slots.len();
     let dom = DomTree::build(func);
+    let preds = func.predecessors();
+    let mut in_rpo = vec![false; func.blocks.len()];
+    for &bb in &dom.rpo {
+        in_rpo[bb.index()] = true;
+    }
+    let mut promoted_any = false;
 
-    // Identify ValueIds directly equal to `SlotAddr(si)` (offset 0, no FieldAddr/IndexAddr).
-    let mut exact_slot_ptr: Vec<Option<usize>> = vec![None; func.insts.len()];
+    // Track exact `(slot_idx, const_byte_off)` through `SlotAddr`, `Copy`, `PtrToPtr`, and `FieldAddr`!
+    let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; func.insts.len()];
     let mut any_slot_ptr: Vec<Option<usize>> = vec![None; func.insts.len()];
     for &bb in &dom.rpo {
         for &v in &func.blocks[bb.index()].insts {
@@ -478,14 +2695,51 @@ fn promote_single_store_local_slots(func: &mut Function, stats: &mut ForwardStat
             match rec.op {
                 Opcode::SlotAddr => {
                     let si = rec.aux as usize;
-                    exact_slot_ptr[v.index()] = Some(si);
-                    any_slot_ptr[v.index()] = Some(si);
+                    if si < n_slots {
+                        exact_slot_off[v.index()] = Some((si, 0));
+                        any_slot_ptr[v.index()] = Some(si);
+                    }
                 }
                 Opcode::Copy => {
-                    exact_slot_ptr[v.index()] = exact_slot_ptr[rec.a as usize];
+                    exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
                     any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
                 }
-                Opcode::FieldAddr | Opcode::IndexAddr => {
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
+                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                }
+                Opcode::MakeAggregate if rec.b == 1 => {
+                    let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
+                    if func.types.size_align(func.ty(v)).map(|s| s.size)
+                        == func.types.size_align(func.ty(f0)).map(|s| s.size)
+                    {
+                        exact_slot_off[v.index()] = exact_slot_off[f0.index()];
+                        any_slot_ptr[v.index()] = any_slot_ptr[f0.index()];
+                    }
+                }
+                Opcode::Field if rec.aux == 0 => {
+                    let base = ValueId(rec.a);
+                    if func.types.size_align(func.ty(v)).map(|s| s.size)
+                        == func.types.size_align(func.ty(base)).map(|s| s.size)
+                    {
+                        exact_slot_off[v.index()] = exact_slot_off[base.index()];
+                        any_slot_ptr[v.index()] = any_slot_ptr[base.index()];
+                    }
+                }
+                Opcode::FieldAddr => {
+                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                        && let Some(off) = base_off.checked_add(rec.aux)
+                    {
+                        exact_slot_off[v.index()] = Some((si, off));
+                    }
+                }
+                Opcode::IndexAddr => {
                     any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
                 }
                 _ => {}
@@ -493,20 +2747,18 @@ fn promote_single_store_local_slots(func: &mut Function, stats: &mut ForwardStat
         }
     }
 
-    // Check eligibility per slot:
-    // - not indirect return
-    // - exactly 1 `Store(exact_slot_ptr, val)` with offset 0
-    // - zero escapes / calls / FieldAddr / IndexAddr / partial stores
-    // - every `Load` uses `exact_slot_ptr` with offset 0 and matching type
     let mut ineligible = vec![false; n_slots];
     for (si, s) in func.slots.iter().enumerate() {
         if s.is_indirect_ret || s.size == 0 {
             ineligible[si] = true;
         }
     }
-    // `(store_block, store_inst, stored_val, store_pos)`
-    let mut single_store: Vec<Option<(BlockId, ValueId, ValueId, usize)>> = vec![None; n_slots];
-    let mut loads_of_slot: Vec<Vec<(BlockId, ValueId, usize)>> = vec![Vec::new(); n_slots];
+    // `(bb, inst, val, pos, byte_off, byte_size)`
+    let mut stores_of_slot: Vec<Vec<(BlockId, ValueId, ValueId, usize, u32, u32)>> =
+        vec![Vec::new(); n_slots];
+    // `(bb, inst, pos, byte_off, byte_size)`
+    let mut loads_of_slot: Vec<Vec<(BlockId, ValueId, usize, u32, u32)>> =
+        vec![Vec::new(); n_slots];
 
     for &bb in &dom.rpo {
         let block = &func.blocks[bb.index()];
@@ -528,8 +2780,23 @@ fn promote_single_store_local_slots(func: &mut Function, stats: &mut ForwardStat
                 continue;
             }
             match rec.op {
-                Opcode::SlotAddr | Opcode::Copy => {}
-                Opcode::FieldAddr | Opcode::IndexAddr => {
+                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) => {}
+                Opcode::MakeAggregate
+                    if rec.b == 1 && {
+                        let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
+                        func.types.size_align(func.ty(v)).map(|s| s.size)
+                            == func.types.size_align(func.ty(f0)).map(|s| s.size)
+                    } => {}
+                Opcode::Field
+                    if rec.aux == 0
+                        && func.types.size_align(func.ty(v)).map(|s| s.size)
+                            == func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size) => {}
+                Opcode::IndexAddr => {
                     if let Some(si) = any_slot_ptr[rec.a as usize] {
                         ineligible[si] = true;
                     }
@@ -538,22 +2805,32 @@ fn promote_single_store_local_slots(func: &mut Function, stats: &mut ForwardStat
                     if let Some(si) = any_slot_ptr[rec.b as usize] {
                         ineligible[si] = true;
                     }
-                    if let Some(si) = exact_slot_ptr[rec.a as usize] {
-                        if rec.aux != 0 || single_store[si].is_some() {
+                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
+                        if rec.alias == AliasDomain::SHARED_UNKNOWN {
                             ineligible[si] = true;
+                        } else if let Some(off) = base_off.checked_add(rec.aux) {
+                            let sz = func
+                                .types
+                                .size_align(func.ty(ValueId(rec.b)))
+                                .map_or(8, |sa| sa.size.max(1) as u32);
+                            stores_of_slot[si].push((bb, v, ValueId(rec.b), pos, off, sz));
                         } else {
-                            single_store[si] = Some((bb, v, ValueId(rec.b), pos));
+                            ineligible[si] = true;
                         }
                     } else if let Some(si) = any_slot_ptr[rec.a as usize] {
                         ineligible[si] = true;
                     }
                 }
                 Opcode::Load => {
-                    if let Some(si) = exact_slot_ptr[rec.a as usize] {
-                        if rec.aux != 0 {
-                            ineligible[si] = true;
+                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
+                        if let Some(off) = base_off.checked_add(rec.aux) {
+                            let sz = func
+                                .types
+                                .size_align(func.ty(v))
+                                .map_or(8, |sa| sa.size.max(1) as u32);
+                            loads_of_slot[si].push((bb, v, pos, off, sz));
                         } else {
-                            loads_of_slot[si].push((bb, v, pos));
+                            ineligible[si] = true;
                         }
                     } else if let Some(si) = any_slot_ptr[rec.a as usize] {
                         ineligible[si] = true;
@@ -574,30 +2851,305 @@ fn promote_single_store_local_slots(func: &mut Function, stats: &mut ForwardStat
     }
 
     for si in 0..n_slots {
-        if ineligible[si] || loads_of_slot[si].is_empty() {
+        if ineligible[si] {
             continue;
         }
-        let Some((s_bb, s_inst, stored_val, s_pos)) = single_store[si] else {
-            continue;
-        };
-        let stored_ty = func.ty(stored_val);
-        let all_dominated = loads_of_slot[si].iter().all(|&(l_bb, l_inst, l_pos)| {
-            func.ty(l_inst) == stored_ty
-                && ((l_bb == s_bb && s_pos < l_pos) || (l_bb != s_bb && dom.dominates(s_bb, l_bb)))
-        });
-        if !all_dominated {
+        // Case 0: Unescaped dead slot (0 loads across all offsets!) -> kill all stores & zero slot!
+        if loads_of_slot[si].is_empty() {
+            for &(_, s_inst, _, _, _, _) in &stores_of_slot[si] {
+                func.insts[s_inst.index()].mark_dead();
+                stats.dead_insts_removed += 1;
+            }
+            func.slots[si].size = 0;
+            promoted_any = true;
             continue;
         }
-        // Promote every load to `Copy(stored_val)` and kill the single store + stack slot!
-        for &(_, l_inst, _) in &loads_of_slot[si] {
-            let alias = func.inst(stored_val).alias;
-            func.insts[l_inst.index()] = InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
-            func.facts[l_inst.index()] = func.fact(stored_val);
-            stats.loads_forwarded += 1;
+        if stores_of_slot[si].is_empty() {
+            continue;
         }
-        func.insts[s_inst.index()].mark_dead();
-        func.slots[si].size = 0;
+
+        // Collect all accessed `(offset, size)` sub-fields and verify pairwise disjointness!
+        let mut fields: Vec<(u32, u32)> = Vec::new();
+        for &(_, _, _, _, off, sz) in &stores_of_slot[si] {
+            if !fields.contains(&(off, sz)) {
+                fields.push((off, sz));
+            }
+        }
+        for &(_, _, _, off, sz) in &loads_of_slot[si] {
+            if !fields.contains(&(off, sz)) {
+                fields.push((off, sz));
+            }
+        }
+        let mut overlaps = false;
+        for i in 0..fields.len() {
+            for j in (i + 1)..fields.len() {
+                let (o1, s1) = fields[i];
+                let (o2, s2) = fields[j];
+                if o1 < o2.saturating_add(s2) && o2 < o1.saturating_add(s1) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if overlaps {
+                break;
+            }
+        }
+        if overlaps {
+            continue;
+        }
+
+        // Promote each disjoint `(off, sz)` field independently!
+        let mut all_fields_promoted = true;
+        for &(foff, fsz) in &fields {
+            let fstores: Vec<(BlockId, ValueId, ValueId, usize)> = stores_of_slot[si]
+                .iter()
+                .filter(|x| x.4 == foff && x.5 == fsz)
+                .map(|&(b, inst, sv, pos, _, _)| (b, inst, sv, pos))
+                .collect();
+            let floads: Vec<(BlockId, ValueId, usize)> = loads_of_slot[si]
+                .iter()
+                .filter(|x| x.3 == foff && x.4 == fsz)
+                .map(|&(b, inst, pos, _, _)| (b, inst, pos))
+                .collect();
+
+            if floads.is_empty() {
+                for &(_, s_inst, _, _) in &fstores {
+                    func.insts[s_inst.index()].mark_dead();
+                    stats.dead_insts_removed += 1;
+                }
+                continue;
+            }
+            if fstores.is_empty() {
+                all_fields_promoted = false;
+                continue;
+            }
+
+            let slot_ty = func.ty(fstores[0].2);
+            let slot_layout = single_reg_layout(func, slot_ty);
+            let types_compatible = |ty: TyId| -> bool {
+                if ty == slot_ty {
+                    return true;
+                }
+                if let (Some(l1), Some(l2)) = (slot_layout, single_reg_layout(func, ty)) {
+                    // For 2-word (> 8B) types, require exact `ty == slot_ty` (handled above) so
+                    // enum/struct word layouts never alias mismatched types; for 1-word (<= 8B)
+                    // types, allow exact `(size, signed)` or matching 4B/8B register width.
+                    l1.0 <= 8 && (l1 == l2 || (l1.0 == l2.0 && (l1.0 == 4 || l1.0 == 8)))
+                } else {
+                    false
+                }
+            };
+            let all_compat = fstores.iter().all(|&(_, _, sv, _)| types_compatible(func.ty(sv)))
+                && floads.iter().all(|&(_, li, _)| types_compatible(func.ty(li)));
+            if !all_compat {
+                all_fields_promoted = false;
+                continue;
+            }
+
+            // Fast path: single dominating store -> direct `Copy(stored_val)`!
+            if fstores.len() == 1 {
+                let (s_bb, s_inst, stored_val, s_pos) = fstores[0];
+                let all_dominated = floads.iter().all(|&(l_bb, _, l_pos)| {
+                    (l_bb == s_bb && s_pos < l_pos) || (l_bb != s_bb && dom.dominates(s_bb, l_bb))
+                });
+                if all_dominated {
+                    for &(_, l_inst, _) in &floads {
+                        let alias = func.inst(stored_val).alias;
+                        func.insts[l_inst.index()] =
+                            InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
+                        func.facts[l_inst.index()] = func.fact(stored_val);
+                        stats.loads_forwarded += 1;
+                    }
+                    func.insts[s_inst.index()].mark_dead();
+                    promoted_any = true;
+                    continue;
+                }
+            }
+
+            // General path: multi-store single-register scalar/pointer field -> SSA BlockParams!
+            if slot_layout.is_none() {
+                all_fields_promoted = false;
+                continue;
+            }
+
+            let n_blocks = func.blocks.len();
+            let mut block_last_store: Vec<Option<ValueId>> = vec![None; n_blocks];
+            let mut block_first_store_pos: Vec<Option<usize>> = vec![None; n_blocks];
+            for &(s_bb, _, sv, s_pos) in &fstores {
+                block_last_store[s_bb.index()] = Some(sv);
+                if block_first_store_pos[s_bb.index()].is_none() {
+                    block_first_store_pos[s_bb.index()] = Some(s_pos);
+                }
+            }
+            let mut live_in = vec![false; n_blocks];
+            let mut work = Vec::new();
+            for &(l_bb, _, l_pos) in &floads {
+                let dominated_in_bb =
+                    block_first_store_pos[l_bb.index()].is_some_and(|sp| sp < l_pos);
+                if !dominated_in_bb && !live_in[l_bb.index()] {
+                    live_in[l_bb.index()] = true;
+                    work.push(l_bb);
+                }
+            }
+            let mut uninit_risk = false;
+            while let Some(bb) = work.pop() {
+                if bb == BlockId(0) {
+                    uninit_risk = true;
+                    break;
+                }
+                for &p in &preds[bb.index()] {
+                    if !in_rpo[p.index()] {
+                        continue;
+                    }
+                    if block_last_store[p.index()].is_none() && !live_in[p.index()] {
+                        live_in[p.index()] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            if uninit_risk {
+                all_fields_promoted = false;
+                continue;
+            }
+
+            let mut def_available = vec![true; n_blocks];
+            def_available[0] = block_last_store[0].is_some();
+            loop {
+                let mut changed = false;
+                for &bb in &dom.rpo {
+                    if bb == BlockId(0) {
+                        continue;
+                    }
+                    let avail = if block_last_store[bb.index()].is_some() {
+                        true
+                    } else {
+                        let rpreds: Vec<BlockId> = preds[bb.index()]
+                            .iter()
+                            .copied()
+                            .filter(|p| in_rpo[p.index()])
+                            .collect();
+                        !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
+                    };
+                    if def_available[bb.index()] != avail {
+                        def_available[bb.index()] = avail;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let all_live_defined = (0..n_blocks).all(|b| {
+                if !live_in[b] {
+                    return true;
+                }
+                let rpreds: Vec<BlockId> = preds[b]
+                    .iter()
+                    .copied()
+                    .filter(|p| in_rpo[p.index()])
+                    .collect();
+                !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
+            });
+            if !all_live_defined {
+                all_fields_promoted = false;
+                continue;
+            }
+
+            let mut entry_val: Vec<Option<ValueId>> = vec![None; n_blocks];
+            for &bb in &dom.rpo {
+                if live_in[bb.index()] {
+                    let bp = func.add_block_param(bb, slot_ty);
+                    entry_val[bb.index()] = Some(bp);
+                }
+            }
+            let mut exit_val: Vec<Option<ValueId>> = vec![None; n_blocks];
+            for &bb in &dom.rpo {
+                exit_val[bb.index()] = block_last_store[bb.index()].or(entry_val[bb.index()]);
+            }
+            for &bb in &dom.rpo {
+                let mut term = std::mem::replace(
+                    &mut func.blocks[bb.index()].term,
+                    Terminator::Unreachable,
+                );
+                let out_v = exit_val[bb.index()];
+                let mut wire = |t: &mut JumpTarget| {
+                    if live_in[t.block.index()] {
+                        let v = out_v.expect("verified live_in predecessor has exit_val");
+                        let mut args = func.edge_arg_slice(t.args).to_vec();
+                        args.push(v);
+                        t.args = func.push_edge_args(&args);
+                    }
+                };
+                match &mut term {
+                    Terminator::Goto(t) => wire(t),
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => {
+                        wire(then_target);
+                        wire(else_target);
+                    }
+                    Terminator::Switch {
+                        cases, otherwise, ..
+                    } => {
+                        for (_, t) in cases {
+                            wire(t);
+                        }
+                        wire(otherwise);
+                    }
+                    Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+                }
+                func.blocks[bb.index()].term = term;
+            }
+
+            let mut store_set: HashMap<ValueId, ValueId> = HashMap::default();
+            for &(_, s_inst, sv, _) in &fstores {
+                store_set.insert(s_inst, sv);
+            }
+            let mut load_set: HashMap<ValueId, ()> = HashMap::default();
+            for &(_, l_inst, _) in &floads {
+                load_set.insert(l_inst, ());
+            }
+            for &bb in &dom.rpo {
+                let mut cur = entry_val[bb.index()];
+                let insts = func.blocks[bb.index()].insts.clone();
+                for v in insts {
+                    if let Some(&sv) = store_set.get(&v) {
+                        cur = Some(sv);
+                        func.insts[v.index()].mark_dead();
+                    } else if load_set.contains_key(&v) {
+                        let src = cur.expect("verified load has reaching def");
+                        let alias = func.inst(src).alias;
+                        func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
+                        func.facts[v.index()] = func.fact(src);
+                        stats.loads_forwarded += 1;
+                        promoted_any = true;
+                    }
+                }
+            }
+        }
+        if all_fields_promoted {
+            func.slots[si].size = 0;
+            promoted_any = true;
+        }
     }
+    // Erase stale `Escape` markers targeting slots that were just fully promoted/zeroed so
+    // their `SlotAddr` chains also vanish completely in the next DCE sweep!
+    for &bb in &dom.rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if !rec.is_dead()
+                && rec.op == Opcode::Escape
+                && (rec.a as usize) < any_slot_ptr.len()
+                && let Some(si) = any_slot_ptr[rec.a as usize]
+                && func.slots[si].size == 0
+            {
+                func.insts[v.index()].mark_dead();
+            }
+        }
+    }
+    promoted_any
 }
 
 /// Merge single-predecessor `Goto` chains (`bbA -> bbB`) in O(B) time.
@@ -690,6 +3242,7 @@ fn reduce_single_inst(
     old_v: ValueId,
     val_map: &[ValueId],
     gvn: &mut HashMap<GvnKey, ValueId>,
+    path_facts: &PathFacts,
     mem_cache: &mut HashMap<MemLocKey, CachedMemVal>,
     cur_escape: &mut EscapeState,
     stats: &mut ForwardStats,
@@ -720,6 +3273,10 @@ fn reduce_single_inst(
         Opcode::Field => {
             let base = resolve_val(val_map, ValueId(rec.a));
             let brec = out.inst(base);
+            if (brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords) && rec.aux <= 1 {
+                stats.aggregates_folded += 1;
+                return ValueId(if rec.aux == 0 { brec.a } else { brec.b });
+            }
             if brec.op == Opcode::MakeAggregate {
                 let fields = out.extra_slice(brec.a, brec.b);
                 if let Some(&raw) = fields.get(rec.aux as usize) {
@@ -769,6 +3326,23 @@ fn reduce_single_inst(
 
         Opcode::Discriminant => {
             let base = resolve_val(val_map, ValueId(rec.a));
+            // `BinaryOp::Cmp` already directly produces the `core::cmp::Ordering` discriminant
+            // (`0xff` Less, `0x00` Equal, `0x01` Greater) — stripping `Discriminant` exposes it
+            // directly to `Eq/Ne(Cmp(a, b), c)` and `Switch(Cmp(a, b))` folding!
+            if out.inst(base).op == Opcode::BinOp
+                && decode_binop(out.inst(base).aux) == BinaryOp::Cmp
+            {
+                stats.variants_folded += 1;
+                return base;
+            }
+            if out.inst(base).op == Opcode::PackWords
+                && let Some(tag_c) = const_scalar_of(out, ValueId(out.inst(base).a))
+                && let Some(el) = out.types.enums.get(&out.ty(base))
+                && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
+            {
+                stats.variants_folded += 1;
+                return emit_const_scalar(out, bb, tag_c, ty, gvn);
+            }
             let known_var = match out.fact(base) {
                 ValueFact::KnownVariant(v) => Some(v),
                 _ if out.inst(base).op == Opcode::MakeVariant => Some(out.inst(base).aux),
@@ -782,6 +3356,43 @@ fn reduce_single_inst(
                     .unwrap_or(u128::from(var));
                 stats.variants_folded += 1;
                 return emit_const_scalar(out, bb, disc as u64, ty, gvn);
+            }
+            // Fold `Discriminant(Const(c))` (e.g. `Ordering::Acquire`, `Level::Info`, `None`)!
+            if let Some(c) = const_scalar_of(out, base) {
+                let base_ty = out.ty(base);
+                let disc = if let Some(el) = out.types.enums.get(&base_ty) {
+                    match &el.encoding {
+                        kfrc_body::TagEncoding::Single { discriminant, .. } => {
+                            Some(*discriminant as u64)
+                        }
+                        kfrc_body::TagEncoding::Direct { .. } => Some(c),
+                        kfrc_body::TagEncoding::Empty => None,
+                        kfrc_body::TagEncoding::Niche {
+                            untagged_variant,
+                            niche_start,
+                            ..
+                        } => {
+                            let is_niche = u128::from(c) == *niche_start;
+                            let var = if is_niche {
+                                if *untagged_variant == 0 { 1 } else { 0 }
+                            } else {
+                                *untagged_variant
+                            };
+                            Some(
+                                out.types
+                                    .semantic()
+                                    .discriminant(base_ty, var)
+                                    .map_or(u64::from(var), |d| d as u64),
+                            )
+                        }
+                    }
+                } else {
+                    Some(c)
+                };
+                if let Some(dval) = disc {
+                    stats.variants_folded += 1;
+                    return emit_const_scalar(out, bb, dval, ty, gvn);
+                }
             }
             emit_gvn_inst(
                 out,
@@ -817,9 +3428,30 @@ fn reduce_single_inst(
 
         Opcode::SlicePtr => {
             let base = resolve_val(val_map, ValueId(rec.a));
-            if out.inst(base).op == Opcode::MakeSlice {
+            let mut cur = base;
+            for _ in 0..6 {
+                let crec = out.inst(cur);
+                if crec.op == Opcode::Copy
+                    || (crec.op == Opcode::Cast
+                        && matches!(
+                            decode_cast(crec.aux),
+                            CastKind::PtrToPtr | CastKind::Transmute
+                        ))
+                {
+                    cur = ValueId(crec.a);
+                } else {
+                    break;
+                }
+            }
+            let crec = out.inst(cur);
+            if crec.op == Opcode::MakeSlice || crec.op == Opcode::PackWords {
                 stats.aggregates_folded += 1;
-                return ValueId(out.inst(base).a);
+                return ValueId(crec.a);
+            }
+            if crec.op == Opcode::MakeAggregate && crec.b >= 1 {
+                let fields = out.extra_slice(crec.a, crec.b);
+                stats.aggregates_folded += 1;
+                return ValueId(fields[0]);
             }
             emit_gvn_inst(
                 out,
@@ -834,9 +3466,46 @@ fn reduce_single_inst(
 
         Opcode::SliceLen => {
             let base = resolve_val(val_map, ValueId(rec.a));
-            if out.inst(base).op == Opcode::MakeSlice {
+            let mut cur = base;
+            for _ in 0..6 {
+                let crec = out.inst(cur);
+                if crec.op == Opcode::Copy
+                    || (crec.op == Opcode::Cast
+                        && matches!(
+                            decode_cast(crec.aux),
+                            CastKind::PtrToPtr | CastKind::Transmute
+                        ))
+                {
+                    cur = ValueId(crec.a);
+                } else {
+                    break;
+                }
+            }
+            let crec = out.inst(cur);
+            if crec.op == Opcode::MakeSlice || crec.op == Opcode::PackWords {
                 stats.aggregates_folded += 1;
-                return ValueId(out.inst(base).b);
+                return ValueId(crec.b);
+            }
+            if crec.op == Opcode::MakeAggregate && crec.b >= 2 {
+                let fields = out.extra_slice(crec.a, crec.b);
+                stats.aggregates_folded += 1;
+                return ValueId(fields[1]);
+            }
+            // Also fold static array length (`[T; N]` / `&[T; N]`) directly to `Const(N)`!
+            let static_len = match out.types.shape(out.ty(base)) {
+                TypeShape::Array { length, .. } => Some(*length),
+                TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. } => {
+                    if let TypeShape::Array { length, .. } = out.types.shape(*pointee) {
+                        Some(*length)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(len) = static_len {
+                stats.aggregates_folded += 1;
+                return emit_const_scalar(out, bb, len, ty, gvn);
             }
             emit_gvn_inst(
                 out,
@@ -849,10 +3518,10 @@ fn reduce_single_inst(
             )
         }
 
-        // --- Algebraic & Constant Folding + Scoped GVN ---
+        // --- Algebraic & Constant Folding + Scoped GVN + Path-Sensitive BCE ---
         Opcode::BinOp => {
-            let l = resolve_val(val_map, ValueId(rec.a));
-            let r = resolve_val(val_map, ValueId(rec.b));
+            let l = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.a)), gvn);
+            let r = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.b)), gvn);
             let op = decode_binop(rec.aux);
 
             if let (Some(lc), Some(rc)) = (const_scalar_of(out, l), const_scalar_of(out, r))
@@ -860,6 +3529,56 @@ fn reduce_single_inst(
             {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, res, ty, gvn);
+            }
+
+            // Semantic three-way `Ordering` (`BinaryOp::Cmp`) folding:
+            // `Eq/Ne(Cmp(a, b), 0 / 1 / 0xff / -1)` -> direct `Eq/Ne/Gt/Le/Lt/Ge(a, b)`!
+            // Collapses `core::cmp::Ord::cmp` in `binary_search`, `sort`, `semver`, `unicode-*`
+            // directly into single `cmp + jcc/cmov` machine instructions!
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                let cmp_and_const = if let Some(rc) = const_scalar_of(out, r) {
+                    Some((l, rc))
+                } else if let Some(lc) = const_scalar_of(out, l) {
+                    Some((r, lc))
+                } else {
+                    None
+                };
+                if let Some((cmp_v, c)) = cmp_and_const {
+                    let crec = out.inst(cmp_v);
+                    if crec.op == Opcode::BinOp && decode_binop(crec.aux) == BinaryOp::Cmp {
+                        let is_eq = op == BinaryOp::Eq;
+                        let folded_op = if c == 0 {
+                            Some(if is_eq { BinaryOp::Eq } else { BinaryOp::Ne })
+                        } else if c == 1 {
+                            Some(if is_eq { BinaryOp::Gt } else { BinaryOp::Le })
+                        } else if c == 0xff || c == u64::MAX {
+                            Some(if is_eq { BinaryOp::Lt } else { BinaryOp::Ge })
+                        } else {
+                            None
+                        };
+                        if let Some(fop) = folded_op {
+                            let ca = ValueId(crec.a);
+                            let cb = ValueId(crec.b);
+                            let csigned = crec.is_signed();
+                            if let Some(b_res) = path_facts.eval_cmp(out, fop, csigned, ca, cb) {
+                                stats.constants_folded += 1;
+                                return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
+                            }
+                            let mut nrec = InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(fop),
+                                ca.0,
+                                cb.0,
+                            );
+                            if csigned {
+                                nrec.flags |= crate::ir::inst_flags::SIGNED;
+                            }
+                            stats.constants_folded += 1;
+                            return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                        }
+                    }
+                }
             }
 
             // Strength reduction & algebraic identities!
@@ -914,6 +3633,153 @@ fn reduce_single_inst(
                         stats.constants_folded += 1;
                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                     }
+                    // `x % 1` -> `0`
+                    BinaryOp::Rem if rc == 1 => {
+                        stats.constants_folded += 1;
+                        return emit_const_scalar(out, bb, 0, ty, gvn);
+                    }
+                    // Unsigned `x % 2^k` -> `x & (2^k - 1)` (eliminates hardware `divq`!)
+                    BinaryOp::Rem if !rec.is_signed() && rc.is_power_of_two() => {
+                        let mask_val = emit_const_scalar(out, bb, rc - 1, ty, gvn);
+                        let nrec = InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(BinaryOp::BitAnd),
+                            l.0,
+                            mask_val.0,
+                        );
+                        stats.constants_folded += 1;
+                        return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                    }
+                    // Shift-chain & mask-chain combining:
+                    // `(x >> a) >> b -> x >> (a + b)`, `(x << a) << b -> x << (a + b)`,
+                    // `(zext_narrow(x) << a) >> b -> x << (a - b) / x >> (b - a)`,
+                    // `(x & m1) & m2 -> x & (m1 & m2)`.
+                    BinaryOp::Shr | BinaryOp::ShrUnchecked if !rec.is_signed() => {
+                        let bits = out.scalar_int_info(ty).map_or(64, |(b, _)| b) as u64;
+                        let lrec = out.inst(l);
+                        if lrec.op == Opcode::BinOp
+                            && let Some(prev_c) = const_scalar_of(out, ValueId(lrec.b))
+                        {
+                            let lop = decode_binop(lrec.aux);
+                            if matches!(lop, BinaryOp::Shr | BinaryOp::ShrUnchecked)
+                                && !lrec.is_signed()
+                                && prev_c.saturating_add(rc) < bits
+                            {
+                                let sh_val = emit_const_scalar(out, bb, prev_c + rc, ty, gvn);
+                                let nrec = InstRec::new(
+                                    Opcode::BinOp,
+                                    AliasDomain::NONE,
+                                    encode_binop(BinaryOp::Shr),
+                                    lrec.a,
+                                    sh_val.0,
+                                );
+                                stats.constants_folded += 1;
+                                return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                            }
+                            // `(zext(narrow) << a) >> b`: safe when `narrow_bits + a <= bits`.
+                            if matches!(lop, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
+                                let base = ValueId(lrec.a);
+                                let base_fits = match out.inst(base).op {
+                                    Opcode::Cast => {
+                                        let src_ty = out.ty(ValueId(out.inst(base).a));
+                                        out.scalar_int_info(src_ty).is_some_and(|(sb, sgn)| {
+                                            !sgn && (sb as u64) + prev_c <= bits
+                                        })
+                                    }
+                                    _ => match out.fact(base) {
+                                        ValueFact::UnsignedRange { max, .. } => {
+                                            prev_c < bits && max <= (u64::MAX >> (64 - bits + prev_c))
+                                        }
+                                        _ => false,
+                                    },
+                                };
+                                if base_fits {
+                                    stats.constants_folded += 1;
+                                    if prev_c == rc {
+                                        return base;
+                                    } else if prev_c > rc {
+                                        let sh_val =
+                                            emit_const_scalar(out, bb, prev_c - rc, ty, gvn);
+                                        let nrec = InstRec::new(
+                                            Opcode::BinOp,
+                                            AliasDomain::NONE,
+                                            encode_binop(BinaryOp::Shl),
+                                            base.0,
+                                            sh_val.0,
+                                        );
+                                        return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                                    } else {
+                                        let sh_val =
+                                            emit_const_scalar(out, bb, rc - prev_c, ty, gvn);
+                                        let nrec = InstRec::new(
+                                            Opcode::BinOp,
+                                            AliasDomain::NONE,
+                                            encode_binop(BinaryOp::Shr),
+                                            base.0,
+                                            sh_val.0,
+                                        );
+                                        return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BinaryOp::Shl | BinaryOp::ShlUnchecked => {
+                        let bits = out.scalar_int_info(ty).map_or(64, |(b, _)| b) as u64;
+                        let lrec = out.inst(l);
+                        if lrec.op == Opcode::BinOp
+                            && matches!(
+                                decode_binop(lrec.aux),
+                                BinaryOp::Shl | BinaryOp::ShlUnchecked
+                            )
+                            && let Some(prev_c) = const_scalar_of(out, ValueId(lrec.b))
+                            && prev_c.saturating_add(rc) < bits
+                        {
+                            let sh_val = emit_const_scalar(out, bb, prev_c + rc, ty, gvn);
+                            let nrec = InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(BinaryOp::Shl),
+                                lrec.a,
+                                sh_val.0,
+                            );
+                            stats.constants_folded += 1;
+                            return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                        }
+                    }
+                    BinaryOp::BitAnd => {
+                        let lrec = out.inst(l);
+                        if lrec.op == Opcode::BinOp
+                            && decode_binop(lrec.aux) == BinaryOp::BitAnd
+                            && let Some(prev_c) = const_scalar_of(out, ValueId(lrec.b))
+                        {
+                            let mask_val = emit_const_scalar(out, bb, prev_c & rc, ty, gvn);
+                            let nrec = InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(BinaryOp::BitAnd),
+                                lrec.a,
+                                mask_val.0,
+                            );
+                            stats.constants_folded += 1;
+                            return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                        }
+                    }
+                    // Boolean normalization collapse: `(x & 1) != 0` or `bool != 0` -> `x`,
+                    // `(x & 1) == 1` or `bool == 1` -> `x` (eliminates `test + setne + movzbl`!).
+                    BinaryOp::Ne if rc == 0 => {
+                        if is_zero_or_one_val(out, l) {
+                            stats.constants_folded += 1;
+                            return l;
+                        }
+                    }
+                    BinaryOp::Eq if rc == 1 => {
+                        if is_zero_or_one_val(out, l) {
+                            stats.constants_folded += 1;
+                            return l;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -924,6 +3790,18 @@ fn reduce_single_inst(
                     {
                         stats.constants_folded += 1;
                         return r;
+                    }
+                    // `0 - x` -> `UnaryOp::Neg(x)` (3B `neg` vs 12B `xor + mov + sub`!)
+                    BinaryOp::Sub | BinaryOp::SubUnchecked if lc == 0 => {
+                        stats.constants_folded += 1;
+                        let nrec = InstRec::new(
+                            Opcode::UnaryOp,
+                            AliasDomain::NONE,
+                            crate::ir::encode_unop(UnaryOp::Neg),
+                            r.0,
+                            0,
+                        );
+                        return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                     }
                     BinaryOp::Mul | BinaryOp::MulUnchecked if lc == 1 => {
                         stats.constants_folded += 1;
@@ -954,14 +3832,83 @@ fn reduce_single_inst(
                     _ => {}
                 }
             }
+            // Modular cancellation identities (100% sound in two's-complement arithmetic!):
+            // `(x + y) - x -> y`, `(y + x) - x -> y`, `x - (x - y) -> y`, `(x - y) + y -> x`!
+            // Directly folds `SliceLen(&buf[i..i + 32]) = (i + 32) - i -> 32`, crushing chunk BCE!
+            if matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
+                let lrec = out.inst(l);
+                if lrec.op == Opcode::BinOp
+                    && matches!(decode_binop(lrec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
+                {
+                    if ValueId(lrec.a) == r {
+                        stats.constants_folded += 1;
+                        return ValueId(lrec.b);
+                    }
+                    if ValueId(lrec.b) == r {
+                        stats.constants_folded += 1;
+                        return ValueId(lrec.a);
+                    }
+                }
+                let rrec = out.inst(r);
+                if rrec.op == Opcode::BinOp
+                    && matches!(decode_binop(rrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+                    && ValueId(rrec.a) == l
+                {
+                    stats.constants_folded += 1;
+                    return ValueId(rrec.b);
+                }
+            } else if matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked) {
+                let lrec = out.inst(l);
+                if lrec.op == Opcode::BinOp
+                    && matches!(decode_binop(lrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+                    && ValueId(lrec.b) == r
+                {
+                    stats.constants_folded += 1;
+                    return ValueId(lrec.a);
+                }
+                let rrec = out.inst(r);
+                if rrec.op == Opcode::BinOp
+                    && matches!(decode_binop(rrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+                    && ValueId(rrec.b) == l
+                {
+                    stats.constants_folded += 1;
+                    return ValueId(rrec.a);
+                }
+            }
 
-            // Canonicalize commutative operands for better GVN hits (`a + b == b + a`).
-            let (ca, cb) = if is_commutative(op) && l.0 > r.0 {
-                (r, l)
+            // Canonicalize constants to the RHS so ISel always folds immediates (`cmp $imm, %reg`,
+            // `add $imm, %reg`, `and $imm, %reg`), including flipping ordered comparisons!
+            let l_is_const = const_scalar_of(out, l).is_some();
+            let r_is_const = const_scalar_of(out, r).is_some();
+            let (final_op, ca, cb) = if l_is_const && !r_is_const {
+                match op {
+                    BinaryOp::Lt => (BinaryOp::Gt, r, l),
+                    BinaryOp::Le => (BinaryOp::Ge, r, l),
+                    BinaryOp::Gt => (BinaryOp::Lt, r, l),
+                    BinaryOp::Ge => (BinaryOp::Le, r, l),
+                    _ if is_commutative(op) => (op, r, l),
+                    _ => (op, l, r),
+                }
+            } else if is_commutative(op) && !r_is_const && l.0 > r.0 {
+                (op, r, l)
             } else {
-                (l, r)
+                (op, l, r)
             };
-            let mut nrec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, rec.aux, ca.0, cb.0);
+            if matches!(
+                final_op,
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+            ) && let Some(b_res) = path_facts.eval_cmp(out, final_op, rec.is_signed(), ca, cb)
+            {
+                stats.constants_folded += 1;
+                return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
+            }
+            let mut nrec = InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(final_op),
+                ca.0,
+                cb.0,
+            );
             nrec.flags = rec.flags;
             if nrec.is_pinned() {
                 out.append_inst(bb, nrec, ty, fact)
@@ -997,6 +3944,81 @@ fn reduce_single_inst(
                 stats.constants_folded += 1;
                 return if cv != 0 { t } else { e };
             }
+            // Fold `Select(bool_c, 1, 0) -> bool_c` and `Select(bool_c, 0, 1) -> !bool_c`!
+            // Eliminates 18B `xor+mov+cmp+mov+cmov` in favor of 7B `cmp+setcc`!
+            if is_zero_or_one_val(out, c)
+                && let (Some(tc), Some(ec)) = (const_scalar_of(out, t), const_scalar_of(out, e))
+            {
+                if tc == 1 && ec == 0 {
+                    stats.constants_folded += 1;
+                    if out.ty(c) == ty {
+                        return c;
+                    }
+                    let nrec = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        crate::ir::encode_cast(CastKind::IntToInt),
+                        c.0,
+                        0,
+                    );
+                    return emit_gvn_inst(out, bb, nrec, ty, ValueFact::UnsignedRange { min: 0, max: 1 }, gvn, stats);
+                }
+                if tc == 0 && ec == 1 {
+                    let crec = out.inst(c);
+                    if crec.op == Opcode::BinOp
+                        && let Some(inv_op) = match decode_binop(crec.aux) {
+                            BinaryOp::Eq => Some(BinaryOp::Ne),
+                            BinaryOp::Ne => Some(BinaryOp::Eq),
+                            BinaryOp::Lt => Some(BinaryOp::Ge),
+                            BinaryOp::Le => Some(BinaryOp::Gt),
+                            BinaryOp::Gt => Some(BinaryOp::Le),
+                            BinaryOp::Ge => Some(BinaryOp::Lt),
+                            _ => None,
+                        }
+                    {
+                        let bool_ty = out.types.table.intern(kfrc_body::TypeShape::Bool);
+                        let mut inv = InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(inv_op),
+                            crec.a,
+                            crec.b,
+                        );
+                        if crec.is_signed() {
+                            inv.flags |= crate::ir::inst_flags::SIGNED;
+                        }
+                        let inv_v = emit_gvn_inst(
+                            out,
+                            bb,
+                            inv,
+                            bool_ty,
+                            ValueFact::UnsignedRange { min: 0, max: 1 },
+                            gvn,
+                            stats,
+                        );
+                        stats.constants_folded += 1;
+                        if bool_ty == ty {
+                            return inv_v;
+                        }
+                        let nrec = InstRec::new(
+                            Opcode::Cast,
+                            AliasDomain::NONE,
+                            crate::ir::encode_cast(CastKind::IntToInt),
+                            inv_v.0,
+                            0,
+                        );
+                        return emit_gvn_inst(
+                            out,
+                            bb,
+                            nrec,
+                            ty,
+                            ValueFact::UnsignedRange { min: 0, max: 1 },
+                            gvn,
+                            stats,
+                        );
+                    }
+                }
+            }
             let nrec = InstRec::new(Opcode::Select, AliasDomain::NONE, c.0, t.0, e.0);
             emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats)
         }
@@ -1004,6 +4026,9 @@ fn reduce_single_inst(
         // --- Alias-Domain Memory Forwarding & Clobbering ---
         Opcode::Load => {
             let addr = resolve_val(val_map, ValueId(rec.a));
+            if let Some(folded) = try_fold_rodata_load(out, bb, addr, rec.aux, ty, gvn, stats) {
+                return folded;
+            }
             let key = MemLocKey {
                 base: addr,
                 offset: rec.aux,
@@ -1119,17 +4144,90 @@ fn reduce_single_inst(
                 out.append_inst(bb, nrec, ty, out_fact)
             } else {
                 match rec.op {
-                    Opcode::Opaque
-                    | Opcode::Cast
-                    | Opcode::FieldAddr
-                    | Opcode::Assume
-                    | Opcode::ExtractWord => {
+                    Opcode::FieldAddr => {
+                        let base = resolve_val(val_map, ValueId(rec.a));
+                        if rec.aux == 0 {
+                            stats.constants_folded += 1;
+                            return base;
+                        }
+                        nrec.a = base.0;
+                    }
+                    Opcode::IndexAddr => {
+                        let base = resolve_val(val_map, ValueId(rec.a));
+                        let idx = resolve_val(val_map, ValueId(rec.b));
+                        let stride = rec.aux;
+                        if let Some(k) = const_scalar_of(out, idx) {
+                            if k == 0 || stride == 0 {
+                                stats.constants_folded += 1;
+                                return base;
+                            }
+                            if let Some(byte_off) = k.checked_mul(u64::from(stride))
+                                && let Ok(off_u32) = u32::try_from(byte_off)
+                            {
+                                stats.constants_folded += 1;
+                                let fa = InstRec::new(
+                                    Opcode::FieldAddr,
+                                    rec.alias,
+                                    off_u32,
+                                    base.0,
+                                    0,
+                                );
+                                return emit_gvn_inst(out, bb, fa, ty, fact, gvn, stats);
+                            }
+                        }
+                        nrec.a = base.0;
+                        nrec.b = idx.0;
+                    }
+                    Opcode::ExtractWord => {
+                        let base = resolve_val(val_map, ValueId(rec.a));
+                        let mut cur = base;
+                        for _ in 0..6 {
+                            let crec = out.inst(cur);
+                            if crec.op == Opcode::Copy
+                                || (crec.op == Opcode::Cast
+                                    && matches!(
+                                        decode_cast(crec.aux),
+                                        CastKind::PtrToPtr | CastKind::Transmute
+                                    ))
+                            {
+                                cur = ValueId(crec.a);
+                            } else {
+                                break;
+                            }
+                        }
+                        let crec = out.inst(cur);
+                        if (crec.op == Opcode::PackWords || crec.op == Opcode::MakeSlice)
+                            && rec.aux <= 1
+                        {
+                            stats.aggregates_folded += 1;
+                            return ValueId(if rec.aux == 0 { crec.a } else { crec.b });
+                        }
+                        if crec.op == Opcode::MakeAggregate && (rec.aux as usize) < (crec.b as usize)
+                        {
+                            let fs = out.extra_slice(crec.a, crec.b);
+                            stats.aggregates_folded += 1;
+                            return ValueId(fs[rec.aux as usize]);
+                        }
+                        if crec.op == Opcode::Const
+                            && let ConstData::Scalar(c) = out.consts[crec.aux as usize]
+                            && rec.aux <= 1
+                        {
+                            let w = if rec.aux == 0 {
+                                c as u64
+                            } else {
+                                (c >> 64) as u64
+                            };
+                            stats.constants_folded += 1;
+                            return emit_const_scalar(out, bb, w, ty, gvn);
+                        }
+                        nrec.a = cur.0;
+                    }
+                    Opcode::Opaque | Opcode::Cast | Opcode::Assume => {
                         nrec.a = resolve_val(val_map, ValueId(rec.a)).0;
                     }
                     Opcode::CheckedBinOp
                     | Opcode::UpdateField
                     | Opcode::MakeSlice
-                    | Opcode::IndexAddr
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
                     | Opcode::PackWords => {
@@ -1163,18 +4261,25 @@ fn inline_callee_partial_eval(
     gvn: &mut HashMap<GvnKey, ValueId>,
     stats: &mut ForwardStats,
 ) -> Option<(BlockId, ValueId)> {
-    // Only inline callees without internal StackSlots in the fast single-pass path for now
-    // (or remap their stack slots directly into the caller!).
+    let callee_dom = DomTree::build(callee);
+    let rpo = &callee_dom.rpo;
+    if rpo.is_empty() {
+        return None;
+    }
+
+    let mut ty_cache: Vec<Option<TyId>> = vec![None; callee.types.table.len()];
+
+    // Remap callee's local stack slots directly into the caller (including slot types!).
+    // Clear `is_indirect_ret` because the inlined callee returns via SSA `cont_ret_param`
+    // rather than the caller's hidden sret pointer — enabling SROA, Mem2Reg, DSE, and slot coloring!
     let slot_base = out.slots.len() as u32;
     for slot in &callee.slots {
         let mut s = slot.clone();
-        s.alias = AliasDomain::local(slot_base + out.slots.len() as u32 - slot_base);
+        let new_idx = out.slots.len() as u32;
+        s.alias = AliasDomain::local(new_idx);
+        s.is_indirect_ret = false;
+        s.ty = remap_ty(callee, out, &mut ty_cache, s.ty);
         out.slots.push(s);
-    }
-
-    let rpo = callee.compute_rpo();
-    if rpo.is_empty() {
-        return None;
     }
 
     // Value mapping from callee ValueId -> caller ValueId.
@@ -1182,8 +4287,6 @@ fn inline_callee_partial_eval(
     for (i, &cp) in callee.param_values.iter().enumerate() {
         cmap[cp.index()] = *args.get(i)?;
     }
-
-    let mut ty_cache: Vec<Option<TyId>> = vec![None; callee.types.table.len()];
 
     // Fast path: single-block pure/straight-line callee (most Rust wrappers, getters, `?`, closures)!
     if rpo.len() == 1
@@ -1219,72 +4322,106 @@ fn inline_callee_partial_eval(
     }
 
     // Multi-block partial-evaluation inlining:
-    // Reachability is discovered dynamically while substituting callsite facts!
+    // Reachability is discovered dynamically in RPO while substituting callsite facts,
+    // using dominator-scoped GVN so sibling callee branches never share non-dominating values!
     let cont_bb = out.new_block();
     let cont_ret_param = out.add_block_param(cont_bb, ret_ty);
 
     let mut cblock_map: Vec<Option<BlockId>> = vec![None; callee.blocks.len()];
     cblock_map[rpo[0].index()] = Some(call_bb);
 
-    let mut work_order: Vec<BlockId> = vec![rpo[0]];
-    let mut visited = vec![false; callee.blocks.len()];
-    visited[rpo[0].index()] = true;
+    let caller_entry_gvn = gvn.clone();
+    let mut cgvn_by_block: Vec<Option<HashMap<GvnKey, ValueId>>> =
+        vec![None; callee.blocks.len()];
+    let mut emitted = vec![false; callee.blocks.len()];
 
-    let mut wi = 0usize;
-    while wi < work_order.len() {
-        let cbb = work_order[wi];
-        wi += 1;
-        let out_bb = cblock_map[cbb.index()].unwrap();
-
-        let mut mem_cache = HashMap::default();
-        let mut esc = EscapeState::EMPTY;
-        for &cv in &callee.blocks[cbb.index()].insts {
-            let rec = callee.inst(cv);
-            if rec.is_dead() {
+    loop {
+        let mut progressed = false;
+        for &cbb in rpo {
+            let Some(out_bb) = cblock_map[cbb.index()] else {
+                continue;
+            };
+            if emitted[cbb.index()] {
                 continue;
             }
-            let nv = reduce_inlined_inst(
-                callee,
-                out,
-                out_bb,
-                cv,
-                slot_base,
-                &cmap,
-                &mut ty_cache,
-                gvn,
-                &mut mem_cache,
-                &mut esc,
-                stats,
-            );
-            cmap[cv.index()] = nv;
-        }
+            emitted[cbb.index()] = true;
+            progressed = true;
 
-        let mut ensure_block =
-            |out: &mut Function,
-             cmap: &mut [ValueId],
-             ty_cache: &mut [Option<TyId>],
-             target_cbb: BlockId|
-             -> BlockId {
-                if let Some(existing) = cblock_map[target_cbb.index()] {
-                    return existing;
+            let mut local_gvn = if cbb == rpo[0] {
+                caller_entry_gvn.clone()
+            } else {
+                let idom = callee_dom.idom[cbb.index()];
+                if idom.is_valid()
+                    && let Some(ref dom_gvn) = cgvn_by_block[idom.index()]
+                {
+                    dom_gvn.clone()
+                } else {
+                    caller_entry_gvn.clone()
                 }
-                let nb = out.new_block();
-                out.blocks[nb.index()].is_cold = callee.blocks[target_cbb.index()].is_cold;
-                for &bp in &callee.blocks[target_cbb.index()].params {
-                    let mapped_ty = remap_ty(callee, out, ty_cache, callee.ty(bp));
-                    let nbp = out.add_block_param(nb, mapped_ty);
-                    cmap[bp.index()] = nbp;
-                }
-                cblock_map[target_cbb.index()] = Some(nb);
-                if !visited[target_cbb.index()] {
-                    visited[target_cbb.index()] = true;
-                    work_order.push(target_cbb);
-                }
-                nb
             };
 
-        let make_edge =
-            |out: &mut Function, cmap: &[ValueId], dst: BlockId, old_args: RangeU32| -> JumpTarget {
+            let mut mem_cache = HashMap::default();
+            let mut esc = EscapeState::EMPTY;
+            let mut callee_aborted_unreachable = false;
+            for &cv in &callee.blocks[cbb.index()].insts {
+                let rec = callee.inst(cv);
+                if rec.is_dead() {
+                    continue;
+                }
+                if rec.op == Opcode::Assume {
+                    let cond = resolve_val(&cmap, ValueId(rec.a));
+                    if const_scalar_of(out, cond) == Some(0) {
+                        callee_aborted_unreachable = true;
+                        stats.branches_folded += 1;
+                        break;
+                    }
+                }
+                let nv = reduce_inlined_inst(
+                    callee,
+                    out,
+                    out_bb,
+                    cv,
+                    slot_base,
+                    &cmap,
+                    &mut ty_cache,
+                    &mut local_gvn,
+                    &mut mem_cache,
+                    &mut esc,
+                    stats,
+                );
+                cmap[cv.index()] = nv;
+            }
+            if callee_aborted_unreachable {
+                cgvn_by_block[cbb.index()] = Some(local_gvn);
+                out.blocks[out_bb.index()].term = Terminator::Unreachable;
+                continue;
+            }
+
+            let mut ensure_block =
+                |out: &mut Function,
+                 cmap: &mut [ValueId],
+                 ty_cache: &mut [Option<TyId>],
+                 target_cbb: BlockId|
+                 -> BlockId {
+                    if let Some(existing) = cblock_map[target_cbb.index()] {
+                        return existing;
+                    }
+                    let nb = out.new_block();
+                    out.blocks[nb.index()].is_cold = callee.blocks[target_cbb.index()].is_cold;
+                    for &bp in &callee.blocks[target_cbb.index()].params {
+                        let mapped_ty = remap_ty(callee, out, ty_cache, callee.ty(bp));
+                        let nbp = out.add_block_param(nb, mapped_ty);
+                        cmap[bp.index()] = nbp;
+                    }
+                    cblock_map[target_cbb.index()] = Some(nb);
+                    nb
+                };
+
+            let make_edge = |out: &mut Function,
+                             cmap: &[ValueId],
+                             dst: BlockId,
+                             old_args: RangeU32|
+             -> JumpTarget {
                 let slice = callee.edge_arg_slice(old_args);
                 if slice.is_empty() {
                     JumpTarget {
@@ -1299,79 +4436,88 @@ fn inline_callee_partial_eval(
                 }
             };
 
-        let term = match &callee.blocks[cbb.index()].term {
-            Terminator::Goto(t) => {
-                let dst = ensure_block(out, &mut cmap, &mut ty_cache, t.block);
-                Terminator::Goto(make_edge(out, &cmap, dst, t.args))
-            }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                let c = resolve_val(&cmap, *cond);
-                // Partial evaluation: if branch condition folded to a constant from caller args,
-                // the dead arm is NEVER EVEN ALLOCATED in `out`!
-                if let Some(cv) = const_scalar_of(out, c) {
-                    stats.branches_folded += 1;
-                    stats.dead_callee_blocks_skipped += 1;
-                    let chosen = if cv != 0 { *then_target } else { *else_target };
-                    let dst = ensure_block(out, &mut cmap, &mut ty_cache, chosen.block);
-                    Terminator::Goto(make_edge(out, &cmap, dst, chosen.args))
-                } else {
-                    let td = ensure_block(out, &mut cmap, &mut ty_cache, then_target.block);
-                    let ed = ensure_block(out, &mut cmap, &mut ty_cache, else_target.block);
-                    Terminator::Branch {
-                        cond: c,
-                        then_target: make_edge(out, &cmap, td, then_target.args),
-                        else_target: make_edge(out, &cmap, ed, else_target.args),
+            let term = match &callee.blocks[cbb.index()].term {
+                Terminator::Goto(t) => {
+                    let dst = ensure_block(out, &mut cmap, &mut ty_cache, t.block);
+                    Terminator::Goto(make_edge(out, &cmap, dst, t.args))
+                }
+                Terminator::Branch {
+                    cond,
+                    then_target,
+                    else_target,
+                } => {
+                    let c = resolve_val(&cmap, *cond);
+                    // Partial evaluation: if branch condition folded to a constant from caller args,
+                    // the dead arm is NEVER EVEN ALLOCATED in `out`!
+                    if let Some(cv) = const_scalar_of(out, c) {
+                        stats.branches_folded += 1;
+                        stats.dead_callee_blocks_skipped += 1;
+                        let chosen = if cv != 0 { *then_target } else { *else_target };
+                        let dst = ensure_block(out, &mut cmap, &mut ty_cache, chosen.block);
+                        Terminator::Goto(make_edge(out, &cmap, dst, chosen.args))
+                    } else {
+                        let td = ensure_block(out, &mut cmap, &mut ty_cache, then_target.block);
+                        let ed = ensure_block(out, &mut cmap, &mut ty_cache, else_target.block);
+                        Terminator::Branch {
+                            cond: c,
+                            then_target: make_edge(out, &cmap, td, then_target.args),
+                            else_target: make_edge(out, &cmap, ed, else_target.args),
+                        }
                     }
                 }
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                let d = resolve_val(&cmap, *discriminant);
-                if let Some(dv) = const_scalar_of(out, d) {
-                    stats.branches_folded += 1;
-                    stats.dead_callee_blocks_skipped += cases.len() as u32;
-                    let chosen = cases
-                        .iter()
-                        .find(|&&(k, _)| k == dv)
-                        .map_or(*otherwise, |&(_, t)| t);
-                    let dst = ensure_block(out, &mut cmap, &mut ty_cache, chosen.block);
-                    Terminator::Goto(make_edge(out, &cmap, dst, chosen.args))
-                } else {
-                    let mut mcases = Vec::with_capacity(cases.len());
-                    for &(k, t) in cases {
-                        let dst = ensure_block(out, &mut cmap, &mut ty_cache, t.block);
-                        mcases.push((k, make_edge(out, &cmap, dst, t.args)));
-                    }
-                    let odst = ensure_block(out, &mut cmap, &mut ty_cache, otherwise.block);
-                    Terminator::Switch {
-                        discriminant: d,
-                        cases: mcases,
-                        otherwise: make_edge(out, &cmap, odst, otherwise.args),
+                Terminator::Switch {
+                    discriminant,
+                    cases,
+                    otherwise,
+                } => {
+                    let d = resolve_val(&cmap, *discriminant);
+                    if let Some(dv) = const_scalar_of(out, d) {
+                        stats.branches_folded += 1;
+                        stats.dead_callee_blocks_skipped += cases.len() as u32;
+                        let chosen = cases
+                            .iter()
+                            .find(|&&(k, _)| k == dv)
+                            .map_or(*otherwise, |&(_, t)| t);
+                        let dst = ensure_block(out, &mut cmap, &mut ty_cache, chosen.block);
+                        Terminator::Goto(make_edge(out, &cmap, dst, chosen.args))
+                    } else {
+                        let mut mcases = Vec::with_capacity(cases.len());
+                        for &(k, t) in cases {
+                            let dst = ensure_block(out, &mut cmap, &mut ty_cache, t.block);
+                            mcases.push((k, make_edge(out, &cmap, dst, t.args)));
+                        }
+                        let odst = ensure_block(out, &mut cmap, &mut ty_cache, otherwise.block);
+                        Terminator::Switch {
+                            discriminant: d,
+                            cases: mcases,
+                            otherwise: make_edge(out, &cmap, odst, otherwise.args),
+                        }
                     }
                 }
+                Terminator::Return(rv) => {
+                    let val = match rv {
+                        Some(v) => resolve_val(&cmap, *v),
+                        None => emit_const_scalar(out, out_bb, 0, ret_ty, &mut local_gvn),
+                    };
+                    let r = out.push_edge_args(&[val]);
+                    Terminator::Goto(JumpTarget {
+                        block: cont_bb,
+                        args: r,
+                    })
+                }
+                Terminator::Trap { reason } => Terminator::Trap { reason: *reason },
+                Terminator::Unreachable => Terminator::Unreachable,
+            };
+            out.blocks[out_bb.index()].term = term;
+            if cbb == rpo[0] {
+                // Only `call_bb` (callee entry) is guaranteed to dominate `cont_bb`!
+                *gvn = local_gvn.clone();
             }
-            Terminator::Return(rv) => {
-                let val = match rv {
-                    Some(v) => resolve_val(&cmap, *v),
-                    None => emit_const_scalar(out, out_bb, 0, ret_ty, gvn),
-                };
-                let r = out.push_edge_args(&[val]);
-                Terminator::Goto(JumpTarget {
-                    block: cont_bb,
-                    args: r,
-                })
-            }
-            Terminator::Trap { reason } => Terminator::Trap { reason: *reason },
-            Terminator::Unreachable => Terminator::Unreachable,
-        };
-        out.blocks[out_bb.index()].term = term;
+            cgvn_by_block[cbb.index()] = Some(local_gvn);
+        }
+        if !progressed {
+            break;
+        }
     }
 
     Some((cont_bb, cont_ret_param))
@@ -1570,7 +4716,8 @@ fn reduce_inlined_inst(
         }
         _ => {}
     }
-    let nv = reduce_single_inst(callee, out, bb, cv, cmap, gvn, mem_cache, esc, stats);
+    let empty_path = PathFacts::default();
+    let nv = reduce_single_inst(callee, out, bb, cv, cmap, gvn, &empty_path, mem_cache, esc, stats);
     // Ensure the emitted instruction's type in `out.tys` uses `mapped_ty` (never stale callee TyId!).
     if nv.index() < out.tys.len() && out.inst(nv).op != Opcode::Param && out.inst(nv).op != Opcode::BlockParam {
         out.tys[nv.index()] = mapped_ty;
@@ -1584,6 +4731,22 @@ fn resolve_val(map: &[ValueId], v: ValueId) -> ValueId {
     } else {
         v
     }
+}
+
+fn is_zero_or_one_val(func: &Function, v: ValueId) -> bool {
+    if !v.is_valid() || v.index() >= func.insts.len() {
+        return false;
+    }
+    if matches!(func.types.shape(func.ty(v)), TypeShape::Bool) {
+        return true;
+    }
+    if matches!(func.fact(v), ValueFact::UnsignedRange { max, .. } if max <= 1) {
+        return true;
+    }
+    let rec = func.inst(v);
+    rec.op == Opcode::BinOp
+        && decode_binop(rec.aux) == BinaryOp::BitAnd
+        && const_scalar_of(func, ValueId(rec.b)) == Some(1)
 }
 
 pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
@@ -1667,4 +4830,911 @@ fn is_commutative(op: BinaryOp) -> bool {
             | BinaryOp::Eq
             | BinaryOp::Ne
     )
+}
+
+/// Dominator-scoped path-sensitive facts inherited down the dominator tree and refined on
+/// single-predecessor `Branch` / `Switch` edges and `Assume` instructions.
+///
+/// Enables sound deduplication of dominated comparisons, edge constant substitution, and
+/// offset-implied bounds-check elimination (BCE) for Rust slice splits and chunked loops.
+#[derive(Clone, Default)]
+struct PathFacts {
+    eq_const: Vec<(ValueId, u64)>,
+    not_eq_const: Vec<(ValueId, u64)>,
+    known_bool: Vec<(ValueId, bool)>,
+    /// Canonical true comparisons `(op, is_signed, lhs, rhs)`.
+    known_cmps: Vec<(BinaryOp, bool, ValueId, ValueId)>,
+}
+
+impl PathFacts {
+    fn known_const_of(&self, v: ValueId) -> Option<u64> {
+        self.eq_const.iter().rev().find(|&&(k, _)| k == v).map(|&(_, c)| c)
+    }
+
+    fn is_not_eq_const(&self, v: ValueId, c: u64) -> bool {
+        self.not_eq_const.iter().any(|&(k, val)| k == v && val == c)
+    }
+
+    fn known_bool_of(&self, v: ValueId) -> Option<bool> {
+        self.known_bool.iter().rev().find(|&&(k, _)| k == v).map(|&(_, b)| b)
+    }
+
+    fn subst_const(
+        &self,
+        out: &mut Function,
+        bb: BlockId,
+        v: ValueId,
+        gvn: &mut HashMap<GvnKey, ValueId>,
+    ) -> ValueId {
+        if let Some(c) = self.known_const_of(v) {
+            let ty = out.ty(v);
+            if out.scalar_int_info(ty).is_some() {
+                return emit_const_scalar(out, bb, c, ty, gvn);
+            }
+        }
+        v
+    }
+
+    fn record_const(&mut self, v: ValueId, c: u64) {
+        if self.eq_const.len() < 32 && !self.eq_const.iter().any(|&(k, _)| k == v) {
+            self.eq_const.push((v, c));
+        }
+    }
+
+    fn record_not_const(&mut self, v: ValueId, c: u64) {
+        if self.not_eq_const.len() < 32
+            && !self.not_eq_const.iter().any(|&(k, val)| k == v && val == c)
+        {
+            self.not_eq_const.push((v, c));
+        }
+    }
+
+    fn record_true(&mut self, out: &Function, cond: ValueId) {
+        if self.known_bool.len() < 32 && !self.known_bool.iter().any(|&(k, _)| k == cond) {
+            self.known_bool.push((cond, true));
+        }
+        let rec = out.inst(cond);
+        if rec.op == Opcode::BinOp {
+            let op = decode_binop(rec.aux);
+            let a = ValueId(rec.a);
+            let b = ValueId(rec.b);
+            let signed = rec.is_signed();
+            if matches!(
+                op,
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+            ) {
+                if op == BinaryOp::Eq {
+                    if let Some(c) = const_scalar_of(out, b) {
+                        self.record_const(a, c);
+                    } else if let Some(c) = const_scalar_of(out, a) {
+                        self.record_const(b, c);
+                    }
+                } else if op == BinaryOp::Ne {
+                    if let Some(c) = const_scalar_of(out, b) {
+                        self.record_not_const(a, c);
+                    } else if let Some(c) = const_scalar_of(out, a) {
+                        self.record_not_const(b, c);
+                    }
+                }
+                if self.known_cmps.len() < 32 {
+                    self.known_cmps.push((op, signed, a, b));
+                }
+            }
+        }
+    }
+
+    fn record_false(&mut self, out: &Function, cond: ValueId) {
+        if self.known_bool.len() < 32 && !self.known_bool.iter().any(|&(k, _)| k == cond) {
+            self.known_bool.push((cond, false));
+        }
+        let rec = out.inst(cond);
+        if rec.op == Opcode::BinOp {
+            let op = decode_binop(rec.aux);
+            let a = ValueId(rec.a);
+            let b = ValueId(rec.b);
+            let signed = rec.is_signed();
+            if let Some(neg_op) = invert_cmp_op(op) {
+                if neg_op == BinaryOp::Eq {
+                    if let Some(c) = const_scalar_of(out, b) {
+                        self.record_const(a, c);
+                    } else if let Some(c) = const_scalar_of(out, a) {
+                        self.record_const(b, c);
+                    }
+                } else if neg_op == BinaryOp::Ne {
+                    if let Some(c) = const_scalar_of(out, b) {
+                        self.record_not_const(a, c);
+                    } else if let Some(c) = const_scalar_of(out, a) {
+                        self.record_not_const(b, c);
+                    }
+                }
+                if self.known_cmps.len() < 32 {
+                    self.known_cmps.push((neg_op, signed, a, b));
+                }
+            }
+        }
+    }
+
+    fn proves_u_ge_const(&self, out: &Function, v: ValueId, k: u64) -> bool {
+        if k == 0 {
+            return true;
+        }
+        if k == 1 && self.is_not_eq_const(v, 0) {
+            return true;
+        }
+        if let Some(c) = const_scalar_of(out, v) {
+            return c >= k;
+        }
+        if let ValueFact::UnsignedRange { min, .. } = out.fact(v)
+            && min >= k
+        {
+            return true;
+        }
+        for &(kop, ks, ka, kb) in &self.known_cmps {
+            if ks {
+                continue;
+            }
+            if ka == v && let Some(c) = const_scalar_of(out, kb) {
+                match kop {
+                    BinaryOp::Ge if c >= k => return true,
+                    BinaryOp::Gt if c.saturating_add(1) >= k => return true,
+                    BinaryOp::Eq if c >= k => return true,
+                    BinaryOp::Ne if c == 0 && k == 1 => return true,
+                    _ => {}
+                }
+            }
+            if kb == v && let Some(c) = const_scalar_of(out, ka) {
+                match kop {
+                    BinaryOp::Le if c >= k => return true,
+                    BinaryOp::Lt if c.saturating_add(1) >= k => return true,
+                    BinaryOp::Eq if c >= k => return true,
+                    BinaryOp::Ne if c == 0 && k == 1 => return true,
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
+        if let Some(c) = const_scalar_of(out, v) {
+            return Some(c);
+        }
+        let mut best = match out.fact(v) {
+            ValueFact::Const(c) => Some(c),
+            ValueFact::UnsignedRange { max, .. } => Some(max),
+            _ => None,
+        };
+        if let Some((bits, false)) = out.scalar_int_info(out.ty(v))
+            && bits < 64
+        {
+            let type_max = (1u64 << bits) - 1;
+            best = Some(best.map_or(type_max, |b| b.min(type_max)));
+        }
+        for &(kop, ks, ka, kb) in &self.known_cmps {
+            if ks {
+                continue;
+            }
+            if ka == v && let Some(c) = const_scalar_of(out, kb) {
+                let bound = match kop {
+                    BinaryOp::Lt => c.checked_sub(1),
+                    BinaryOp::Le | BinaryOp::Eq => Some(c),
+                    _ => None,
+                };
+                if let Some(b) = bound {
+                    best = Some(best.map_or(b, |prev| prev.min(b)));
+                }
+            } else if kb == v && let Some(c) = const_scalar_of(out, ka) {
+                let bound = match kop {
+                    BinaryOp::Gt => c.checked_sub(1),
+                    BinaryOp::Ge | BinaryOp::Eq => Some(c),
+                    _ => None,
+                };
+                if let Some(b) = bound {
+                    best = Some(best.map_or(b, |prev| prev.min(b)));
+                }
+            }
+        }
+        if depth > 0 {
+            let rec = out.inst(v);
+            match rec.op {
+                Opcode::BinOp => {
+                    let op = decode_binop(rec.aux);
+                    if op == BinaryOp::Shr && !rec.is_signed()
+                        && let Some(sh) = const_scalar_of(out, ValueId(rec.b))
+                        && sh < 64
+                        && let Some(am) = self.max_u_of(out, ValueId(rec.a), depth - 1)
+                    {
+                        let shifted = am >> (sh as u32);
+                        best = Some(best.map_or(shifted, |prev| prev.min(shifted)));
+                    } else if op == BinaryOp::Rem && !rec.is_signed()
+                        && let Some(k) = const_scalar_of(out, ValueId(rec.b))
+                        && k > 0
+                    {
+                        let rmax = k - 1;
+                        best = Some(best.map_or(rmax, |prev| prev.min(rmax)));
+                    } else if op == BinaryOp::BitAnd {
+                        if let Some(m) = const_scalar_of(out, ValueId(rec.b)) {
+                            let am = self
+                                .max_u_of(out, ValueId(rec.a), depth - 1)
+                                .unwrap_or(u64::MAX);
+                            let b = am.min(m);
+                            best = Some(best.map_or(b, |prev| prev.min(b)));
+                        } else if let Some(m) = const_scalar_of(out, ValueId(rec.a)) {
+                            let bm = self
+                                .max_u_of(out, ValueId(rec.b), depth - 1)
+                                .unwrap_or(u64::MAX);
+                            let b = bm.min(m);
+                            best = Some(best.map_or(b, |prev| prev.min(b)));
+                        }
+                    }
+                }
+                Opcode::Cast if decode_cast(rec.aux) == CastKind::IntToInt => {
+                    let src = ValueId(rec.a);
+                    if let (Some((sb, false)), Some((db, false))) = (
+                        out.scalar_int_info(out.ty(src)),
+                        out.scalar_int_info(out.ty(v)),
+                    ) && sb <= db
+                        && let Some(sm) = self.max_u_of(out, src, depth - 1)
+                    {
+                        best = Some(best.map_or(sm, |prev| prev.min(sm)));
+                    }
+                }
+                Opcode::Copy => {
+                    if let Some(sm) = self.max_u_of(out, ValueId(rec.a), depth - 1) {
+                        best = Some(best.map_or(sm, |prev| prev.min(sm)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        best
+    }
+
+    fn eval_cmp(
+        &self,
+        out: &Function,
+        op: BinaryOp,
+        is_signed: bool,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<bool> {
+        let a_const = const_scalar_of(out, a);
+        let b_const = const_scalar_of(out, b);
+
+        // 0. Direct `not_eq_const` checks (from `Branch(x != K)` and `Switch` `otherwise` edges!):
+        //    proves `x == K -> false`, `x != K -> true`, and unsigned `x != 0 => x >= 1`!
+        if !self.not_eq_const.is_empty() {
+            if let Some(d) = b_const {
+                if self.is_not_eq_const(a, d) {
+                    if let Some(res) = cmp_implies(BinaryOp::Ne, op) {
+                        return Some(res);
+                    }
+                }
+                if !is_signed && self.is_not_eq_const(a, 0) {
+                    if d == 1 && let Some(res) = cmp_implies(BinaryOp::Ge, op) {
+                        return Some(res);
+                    }
+                    if d == 0 && let Some(res) = cmp_implies(BinaryOp::Gt, op) {
+                        return Some(res);
+                    }
+                }
+            } else if let Some(d) = a_const {
+                let swapped = swap_cmp_op(op);
+                if self.is_not_eq_const(b, d) {
+                    if let Some(res) = cmp_implies(BinaryOp::Ne, swapped) {
+                        return Some(res);
+                    }
+                }
+                if !is_signed && self.is_not_eq_const(b, 0) {
+                    if d == 1 && let Some(res) = cmp_implies(BinaryOp::Ge, swapped) {
+                        return Some(res);
+                    }
+                    if d == 0 && let Some(res) = cmp_implies(BinaryOp::Gt, swapped) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+
+        // 0.5. Unsigned upper-bound propagation through `Shr`, `BitAnd`, `Cast(IntToInt)`
+        //      (e.g. `b <= 0x7f` => `(b as usize) >> 5 <= 3 < 4` -> eliminates array BCE!).
+        if !is_signed {
+            if let Some(d) = b_const
+                && let Some(a_max) = self.max_u_of(out, a, 3)
+            {
+                if a_max < d {
+                    if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
+                        return Some(res);
+                    }
+                } else if a_max == d {
+                    if let Some(res) = cmp_implies(BinaryOp::Le, op) {
+                        return Some(res);
+                    }
+                }
+            } else if let Some(d) = a_const
+                && let Some(b_max) = self.max_u_of(out, b, 3)
+            {
+                let swapped = swap_cmp_op(op);
+                if b_max < d {
+                    if let Some(res) = cmp_implies(BinaryOp::Lt, swapped) {
+                        return Some(res);
+                    }
+                } else if b_max == d {
+                    if let Some(res) = cmp_implies(BinaryOp::Le, swapped) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+
+        if self.known_cmps.is_empty() {
+            return None;
+        }
+
+        // 1. Direct & swapped comparison implication + constant bound tightening.
+        for &(kop, ks, ka, kb) in &self.known_cmps {
+            if ks != is_signed {
+                continue;
+            }
+            if ka == a && kb == b {
+                if let Some(res) = cmp_implies(kop, op) {
+                    return Some(res);
+                }
+            } else if ka == b && kb == a {
+                if let Some(res) = cmp_implies(swap_cmp_op(kop), op) {
+                    return Some(res);
+                }
+            } else if !is_signed && ka == a && let (Some(c), Some(d)) = (const_scalar_of(out, kb), b_const) {
+                if let Some(res) = unsigned_const_bound_implies(kop, c, op, d) {
+                    return Some(res);
+                }
+            } else if !is_signed && kb == a && let (Some(c), Some(d)) = (const_scalar_of(out, ka), b_const) {
+                if let Some(res) = unsigned_const_bound_implies(swap_cmp_op(kop), c, op, d) {
+                    return Some(res);
+                }
+            }
+        }
+
+        // 2. Unsigned 64-bit Offset-Implied BCE (slice splits & chunked buffer windows)!
+        if !is_signed && out.scalar_int_info(out.ty(a)) == Some((64, false)) {
+            let (a_base, a_off) = split_add_const(out, a);
+            let (b_base, b_off) = split_add_const(out, b);
+
+            for &(kop, ks, ka, kb) in &self.known_cmps {
+                if ks {
+                    continue;
+                }
+                // Normalize `kop` so we test `lo_v < hi_v` or `lo_v <= hi_v`.
+                let (norm_op, lo_v, hi_v) = match kop {
+                    BinaryOp::Lt | BinaryOp::Le => (kop, ka, kb),
+                    BinaryOp::Gt => (BinaryOp::Lt, kb, ka),
+                    BinaryOp::Ge => (BinaryOp::Le, kb, ka),
+                    _ => continue,
+                };
+
+                // Case A: Known `i < len` => `i + 1 <= len` (no overflow since `i < len <= u64::MAX`)
+                // and `i + 1 > i`! Eliminates redundant slice-split checks (`&s[..i]`, `&s[i..i+1]`, `&s[i+1..]`).
+                if norm_op == BinaryOp::Lt {
+                    if a_base == lo_v && a_off == 1 && b == hi_v {
+                        if let Some(res) = cmp_implies(BinaryOp::Le, op) {
+                            return Some(res);
+                        }
+                    } else if b_base == lo_v && b_off == 1 && a == hi_v {
+                        if let Some(res) = cmp_implies(BinaryOp::Ge, op) {
+                            return Some(res);
+                        }
+                    } else if a_base == lo_v && a_off == 1 && b == lo_v {
+                        if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
+                            return Some(res);
+                        }
+                    } else if b_base == lo_v && b_off == 1 && a == lo_v {
+                        if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
+                            return Some(res);
+                        }
+                    }
+                }
+
+                // Case B: Known `i < len - K` (or `i <= len - K`) with `len >= K` (no underflow!)
+                // => for all `0 <= k <= K`: `i + k < len` (and `i + K + 1 <= len`)!
+                if let Some((len_v, big_k)) = split_sub_const(out, hi_v)
+                    && self.proves_u_ge_const(out, len_v, big_k)
+                {
+                    let strict_max = if norm_op == BinaryOp::Lt {
+                        big_k
+                    } else {
+                        big_k.saturating_sub(1)
+                    };
+                    let le_max = if norm_op == BinaryOp::Lt {
+                        big_k.saturating_add(1)
+                    } else {
+                        big_k
+                    };
+                    if a_base == lo_v && b == len_v {
+                        if a_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
+                            if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
+                                return Some(res);
+                            }
+                        } else if a_off <= le_max {
+                            if let Some(res) = cmp_implies(BinaryOp::Le, op) {
+                                return Some(res);
+                            }
+                        }
+                    } else if b_base == lo_v && a == len_v {
+                        if b_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
+                            if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
+                                return Some(res);
+                            }
+                        } else if b_off <= le_max {
+                            if let Some(res) = cmp_implies(BinaryOp::Ge, op) {
+                                return Some(res);
+                            }
+                        }
+                    }
+                }
+
+                // Case C: Known `i + K < len` (or `i + K <= len`) where `i + K` cannot overflow
+                // (e.g. `AddUnchecked` OR `len <= isize::MAX` from Rust slice invariant with `i < len`)
+                // => for all `0 <= k <= K`, `i + k < len` (or `<= len`)!
+                let (lo_base, lo_off) = split_add_const(out, lo_v);
+                if lo_off > 0 && lo_off <= (i64::MAX as u64) {
+                    let lo_rec = out.inst(lo_v);
+                    let no_wrap = (lo_rec.op == Opcode::BinOp
+                        && decode_binop(lo_rec.aux) == BinaryOp::AddUnchecked)
+                        || (matches!(out.fact(hi_v), ValueFact::UnsignedRange { max, .. } if max <= i64::MAX as u64)
+                            && self.known_cmps.iter().any(|&(k2, s2, a2, b2)| {
+                                !s2 && ((k2 == BinaryOp::Lt && a2 == lo_base && b2 == hi_v)
+                                    || (k2 == BinaryOp::Gt && a2 == hi_v && b2 == lo_base))
+                            }));
+                    if no_wrap {
+                        if a_base == lo_base && b == hi_v && a_off <= lo_off {
+                            let implied = if norm_op == BinaryOp::Lt || a_off < lo_off {
+                                BinaryOp::Lt
+                            } else {
+                                BinaryOp::Le
+                            };
+                            if let Some(res) = cmp_implies(implied, op) {
+                                return Some(res);
+                            }
+                        } else if b_base == lo_base && a == hi_v && b_off <= lo_off {
+                            let implied = if norm_op == BinaryOp::Lt || b_off < lo_off {
+                                BinaryOp::Gt
+                            } else {
+                                BinaryOp::Ge
+                            };
+                            if let Some(res) = cmp_implies(implied, op) {
+                                return Some(res);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
+    Some(match op {
+        BinaryOp::Eq => BinaryOp::Ne,
+        BinaryOp::Ne => BinaryOp::Eq,
+        BinaryOp::Lt => BinaryOp::Ge,
+        BinaryOp::Le => BinaryOp::Gt,
+        BinaryOp::Gt => BinaryOp::Le,
+        BinaryOp::Ge => BinaryOp::Lt,
+        _ => return None,
+    })
+}
+
+fn swap_cmp_op(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::Le => BinaryOp::Ge,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::Ge => BinaryOp::Le,
+        other => other,
+    }
+}
+
+fn cmp_implies(known: BinaryOp, query: BinaryOp) -> Option<bool> {
+    match known {
+        BinaryOp::Eq => Some(matches!(query, BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge)),
+        BinaryOp::Ne => match query {
+            BinaryOp::Ne => Some(true),
+            BinaryOp::Eq => Some(false),
+            _ => None,
+        },
+        BinaryOp::Lt => Some(matches!(query, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Ne)),
+        BinaryOp::Le => match query {
+            BinaryOp::Le => Some(true),
+            BinaryOp::Gt => Some(false),
+            _ => None,
+        },
+        BinaryOp::Gt => Some(matches!(query, BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Ne)),
+        BinaryOp::Ge => match query {
+            BinaryOp::Ge => Some(true),
+            BinaryOp::Lt => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unsigned_const_bound_implies(known: BinaryOp, c: u64, query: BinaryOp, d: u64) -> Option<bool> {
+    match known {
+        BinaryOp::Eq => Some(match query {
+            BinaryOp::Eq => c == d,
+            BinaryOp::Ne => c != d,
+            BinaryOp::Lt => c < d,
+            BinaryOp::Le => c <= d,
+            BinaryOp::Gt => c > d,
+            BinaryOp::Ge => c >= d,
+            _ => return None,
+        }),
+        BinaryOp::Ne if c == d => cmp_implies(BinaryOp::Ne, query),
+        BinaryOp::Ne if c == 0 && d == 1 => cmp_implies(BinaryOp::Ge, query),
+        BinaryOp::Ne if c == 0 && d == 0 => cmp_implies(BinaryOp::Gt, query),
+        BinaryOp::Lt if d >= c => cmp_implies(BinaryOp::Lt, query),
+        BinaryOp::Le if d > c => cmp_implies(BinaryOp::Lt, query),
+        BinaryOp::Le if d == c => cmp_implies(BinaryOp::Le, query),
+        BinaryOp::Gt if d <= c => cmp_implies(BinaryOp::Gt, query),
+        BinaryOp::Ge if d < c => cmp_implies(BinaryOp::Gt, query),
+        BinaryOp::Ge if d == c => cmp_implies(BinaryOp::Ge, query),
+        _ => None,
+    }
+}
+
+fn split_add_const(out: &Function, v: ValueId) -> (ValueId, u64) {
+    let rec = out.inst(v);
+    if rec.op == Opcode::BinOp
+        && matches!(decode_binop(rec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
+    {
+        if let Some(c) = const_scalar_of(out, ValueId(rec.b)) {
+            return (ValueId(rec.a), c);
+        }
+        if let Some(c) = const_scalar_of(out, ValueId(rec.a)) {
+            return (ValueId(rec.b), c);
+        }
+    }
+    (v, 0)
+}
+
+fn split_sub_const(out: &Function, v: ValueId) -> Option<(ValueId, u64)> {
+    let rec = out.inst(v);
+    if rec.op == Opcode::BinOp
+        && matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+        && let Some(c) = const_scalar_of(out, ValueId(rec.b))
+    {
+        return Some((ValueId(rec.a), c));
+    }
+    None
+}
+
+fn refine_path_facts_from_edge(
+    input: &Function,
+    out: &Function,
+    val_map: &[ValueId],
+    pred_old: BlockId,
+    dst_old: BlockId,
+    facts: &mut PathFacts,
+) {
+    match &input.blocks[pred_old.index()].term {
+        Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } => {
+            if then_target.block == dst_old && else_target.block != dst_old {
+                let c = resolve_val(val_map, *cond);
+                if c.is_valid() && c.index() < out.insts.len() {
+                    facts.record_true(out, c);
+                }
+            } else if else_target.block == dst_old && then_target.block != dst_old {
+                let c = resolve_val(val_map, *cond);
+                if c.is_valid() && c.index() < out.insts.len() {
+                    facts.record_false(out, c);
+                }
+            }
+        }
+        Terminator::Switch {
+            discriminant,
+            cases,
+            otherwise,
+        } => {
+            let matching: Vec<u64> = cases
+                .iter()
+                .filter(|&&(_, t)| t.block == dst_old)
+                .map(|&(k, _)| k)
+                .collect();
+            if matching.len() == 1 && otherwise.block != dst_old {
+                let d = resolve_val(val_map, *discriminant);
+                if d.is_valid() && d.index() < out.insts.len() {
+                    facts.record_const(d, matching[0]);
+                }
+            } else if matching.is_empty() && otherwise.block == dst_old {
+                // On the `otherwise` edge of a `Switch`, `d` is provably NOT equal to any case key!
+                let d = resolve_val(val_map, *discriminant);
+                if d.is_valid() && d.index() < out.insts.len() {
+                    for &(k, _) in cases {
+                        facts.record_not_const(d, k);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Prune `Branch` / `Switch` arms that target pure `Terminator::Unreachable` blocks
+/// (such as `Assume(0)` UB-check blocks truncated during forward pass!).
+fn prune_unreachable_targets(func: &mut Function, stats: &mut ForwardStats) {
+    let n = func.blocks.len();
+    if n < 2 {
+        return;
+    }
+    let mut is_pure_unreach = vec![false; n];
+    let mut any_unreach = false;
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        if bi == 0 {
+            continue;
+        }
+        if matches!(blk.term, Terminator::Unreachable)
+            && blk.insts.iter().all(|&v| {
+                let rec = func.inst(v);
+                rec.is_dead() || !rec.is_pinned()
+            })
+        {
+            is_pure_unreach[bi] = true;
+            any_unreach = true;
+        }
+    }
+    if !any_unreach {
+        return;
+    }
+    for bi in 0..n {
+        let mut term = std::mem::replace(&mut func.blocks[bi].term, Terminator::Unreachable);
+        match &mut term {
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                let t_u = is_pure_unreach[then_target.block.index()];
+                let e_u = is_pure_unreach[else_target.block.index()];
+                if t_u && !e_u {
+                    term = Terminator::Goto(*else_target);
+                    stats.branches_folded += 1;
+                } else if e_u && !t_u {
+                    term = Terminator::Goto(*then_target);
+                    stats.branches_folded += 1;
+                } else if t_u && e_u {
+                    term = Terminator::Unreachable;
+                    stats.branches_folded += 1;
+                }
+            }
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                let before = cases.len();
+                cases.retain(|&(_, t)| !is_pure_unreach[t.block.index()]);
+                let oth_u = is_pure_unreach[otherwise.block.index()];
+                if cases.len() < before || oth_u {
+                    stats.branches_folded += 1;
+                    if oth_u {
+                        if let Some((_, last_t)) = cases.pop() {
+                            *otherwise = last_t;
+                        } else {
+                            func.blocks[bi].term = Terminator::Unreachable;
+                            continue;
+                        }
+                    }
+                    if cases.is_empty() {
+                        term = Terminator::Goto(*otherwise);
+                    } else if cases.len() == 1 && cases[0].0 == 0 {
+                        term = Terminator::Branch {
+                            cond: *discriminant,
+                            then_target: *otherwise,
+                            else_target: cases[0].1,
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+        func.blocks[bi].term = term;
+    }
+}
+
+/// Fold loads from immutable, relocation-free `.rodata` data objects (e.g. promoted Rust
+/// `Option::None`, `Result::Err(0)`, `size_hint` constants) directly into `Const` / `PackWords`!
+fn try_fold_rodata_load(
+    out: &mut Function,
+    bb: BlockId,
+    addr: ValueId,
+    load_off: u32,
+    ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    stats: &mut ForwardStats,
+) -> Option<ValueId> {
+    if out.data_objects.is_empty() {
+        return None;
+    }
+    let mut cur = addr;
+    let mut total_off = i64::from(load_off);
+    for _ in 0..8 {
+        let rec = out.inst(cur);
+        match rec.op {
+            Opcode::Copy => cur = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                cur = ValueId(rec.a);
+            }
+            Opcode::FieldAddr => {
+                total_off = total_off.checked_add(i64::from(rec.aux))?;
+                cur = ValueId(rec.a);
+            }
+            Opcode::SymbolAddr => {
+                let sym = out.symbols.get(rec.aux as usize)?.clone();
+                return fold_rodata_bytes(out, bb, &sym, total_off, ty, gvn, stats);
+            }
+            Opcode::Const => {
+                if let ConstData::SymbolAddress { symbol, addend } =
+                    out.consts.get(rec.aux as usize)?
+                {
+                    let sym = out.symbols.get(symbol.index())?.clone();
+                    let off = total_off.checked_add(*addend)?;
+                    return fold_rodata_bytes(out, bb, &sym, off, ty, gvn, stats);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn fold_rodata_bytes(
+    out: &mut Function,
+    bb: BlockId,
+    sym: &str,
+    byte_off: i64,
+    ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    stats: &mut ForwardStats,
+) -> Option<ValueId> {
+    if byte_off < 0 {
+        return None;
+    }
+    let off = byte_off as usize;
+    let obj = out
+        .data_objects
+        .iter()
+        .find(|o| o.symbol == sym && !o.writable && !o.thread_local)?;
+    let bytes = obj.bytes.clone();
+    let relocs = obj.relocations.clone();
+
+    let overlaps_reloc = |start: usize, len: usize| -> bool {
+        let end = start.saturating_add(len);
+        relocs.iter().any(|r| {
+            let rs = r.offset as usize;
+            let re = rs.saturating_add(8);
+            rs < end && re > start
+        })
+    };
+
+    let read_le = |start: usize, len: usize| -> Option<u64> {
+        if start.checked_add(len)? > bytes.len() || len == 0 || len > 8 {
+            return None;
+        }
+        if overlaps_reloc(start, len) {
+            return None;
+        }
+        let mut buf = [0u8; 8];
+        buf[..len].copy_from_slice(&bytes[start..start + len]);
+        Some(u64::from_le_bytes(buf))
+    };
+
+    // 1. Scalar / 1-word load (`1..=8` bytes) with no overlapping relocation: fold directly into `Const`!
+    if let Some((bits, _)) = out.scalar_int_info(ty) {
+        let n = bits.div_ceil(8) as usize;
+        let val = read_le(off, n)?;
+        stats.constants_folded += 1;
+        return Some(emit_const_scalar(out, bb, val, ty, gvn));
+    }
+    let sa = out.types.size_align(ty)?;
+    if sa.size >= 1 && sa.size <= 8 {
+        if let Some(val) = read_le(off, sa.size as usize) {
+            stats.constants_folded += 1;
+            return Some(emit_const_scalar(out, bb, val, ty, gvn));
+        }
+        // Single 8-byte relocated pointer stored in `.rodata` -> `Const(SymbolAddress)`!
+        if sa.size == 8
+            && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+            && matches!(
+                out.types.shape(ty),
+                TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+            )
+        {
+            let sym_id = out.intern_symbol(&r.target);
+            let cid = out.add_const(ConstData::SymbolAddress {
+                symbol: sym_id,
+                addend: r.addend,
+            });
+            stats.constants_folded += 1;
+            return Some(out.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                ty,
+                ValueFact::Unknown,
+            ));
+        }
+        return None;
+    }
+    // 2. 2-word (`9..=16` byte) immutable `.rodata` fat pointer (`&'static [T]` / `&'static str`),
+    //    struct, tuple, or enum constant: fold directly to `PackWords(w0, w1)`!
+    if sa.size == 16
+        && matches!(
+            out.types.shape(ty),
+            TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+        )
+        && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+        && let Some(len_val) = read_le(off + 8, 8)
+    {
+        let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W64,
+            signed: false,
+        });
+        let sym_id = out.intern_symbol(&r.target);
+        let cid = out.add_const(ConstData::SymbolAddress {
+            symbol: sym_id,
+            addend: r.addend,
+        });
+        let ptr_v = out.append_inst(
+            bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        let len_v = emit_const_scalar(out, bb, len_val, u64_ty, gvn);
+        let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, ptr_v.0, len_v.0);
+        stats.constants_folded += 1;
+        return Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats));
+    }
+    if sa.size > 8 && sa.size <= 16 {
+        let w0 = if let Some(el) = out.types.enums.get(&ty)
+            && matches!(
+                el.encoding,
+                kfrc_body::TagEncoding::Direct { .. } | kfrc_body::TagEncoding::Niche { .. }
+            )
+            && let Some(tag_field) = el.tag
+            && tag_field.offset == 0
+        {
+            let tag_sz = out.types.size_align(tag_field.ty)?.size as usize;
+            read_le(off, tag_sz)?
+        } else if matches!(
+            out.types.shape(ty),
+            TypeShape::Adt { .. } | TypeShape::Tuple(_)
+        ) && !out.types.enums.contains_key(&ty) {
+            read_le(off, 8)?
+        } else {
+            return None;
+        };
+        let rem = (sa.size as usize).saturating_sub(8);
+        let w1 = if rem > 0 { read_le(off + 8, rem)? } else { 0 };
+        let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W64,
+            signed: false,
+        });
+        let c0 = emit_const_scalar(out, bb, w0, u64_ty, gvn);
+        let c1 = emit_const_scalar(out, bb, w1, u64_ty, gvn);
+        let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, c0.0, c1.0);
+        stats.constants_folded += 1;
+        return Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats));
+    }
+    None
 }

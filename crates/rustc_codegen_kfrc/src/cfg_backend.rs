@@ -45,6 +45,8 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let mut bodies = Vec::new();
     let mut seen_symbols = BTreeSet::new();
     let mut internal_symbols = HashSet::default();
+    let mut no_inline_symbols = HashSet::default();
+    let mut always_inline_symbols = HashSet::default();
     let mut root_symbols = BTreeSet::new();
     if let Some(entry) = &entry_symbol {
         root_symbols.insert(entry.clone());
@@ -83,6 +85,16 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             root_symbols.insert(symbol.clone());
                             adapters.insert(symbol, adapter);
                         } else {
+                            let fn_attrs = tcx.codegen_fn_attrs(instance.def_id());
+                            if fn_attrs.inline == rustc_hir::attrs::InlineAttr::Never
+                                || fn_attrs
+                                    .flags
+                                    .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::COLD)
+                            {
+                                no_inline_symbols.insert(symbol.clone());
+                            } else if fn_attrs.inline == rustc_hir::attrs::InlineAttr::Always {
+                                always_inline_symbols.insert(symbol.clone());
+                            }
                             let body = rustc_middle::ty::print::with_no_trimmed_paths!(
                                 convert::convert_instance(tcx, instance)
                             )
@@ -197,53 +209,233 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let t_build = cfg.phase_timings.then(std::time::Instant::now);
 
     // Compute sole-call-site crate-internal non-address-taken callees for guaranteed
-    // zero-bloat inlining (e.g., monomorphized `binary_search_by` & iterator closures!).
-    let mut call_counts: HashMap<String, usize> = HashMap::default();
-    for func in s_irs.values() {
-        for block in &func.blocks {
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if !rec.is_dead() && rec.op == kfrc_cfg::ir::Opcode::Call {
-                    let sym = &func.callees[rec.aux as usize].symbol;
-                    *call_counts.entry(sym.clone()).or_default() += 1;
+    // zero-bloat inlining, recording each callee's unique caller symbol!
+    let compute_sole_call_sites = |irs: &HashMap<String, kfrc_cfg::ir::Function>,
+                                   sums: &HashMap<String, FunctionSummary>,
+                                   internals: &HashSet<String>,
+                                   addr_taken: &HashSet<String>,
+                                   roots: &BTreeSet<String>|
+     -> HashMap<String, String> {
+        // First find functions reachable in the S-IR call graph from exported roots/data
+        // so dead internal functions don't inflate call counts!
+        let mut reachable: HashSet<String> = HashSet::default();
+        let mut q: Vec<String> = roots.iter().cloned().collect();
+        for sym in addr_taken {
+            if irs.contains_key(sym) {
+                q.push(sym.clone());
+            }
+        }
+        while let Some(sym) = q.pop() {
+            if !reachable.insert(sym.clone()) {
+                continue;
+            }
+            if let Some(func) = irs.get(&sym) {
+                for block in &func.blocks {
+                    for &v in &block.insts {
+                        let rec = func.inst(v);
+                        if !rec.is_dead() && rec.op == kfrc_cfg::ir::Opcode::Call {
+                            let target = &func.callees[rec.aux as usize].symbol;
+                            if !reachable.contains(target) {
+                                q.push(target.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
-    let mut sole_call_sites: HashSet<String> = HashSet::default();
-    for (sym, &count) in &call_counts {
-        if count == 1 && internal_symbols.contains(sym) && !address_taken.contains(sym) {
-            sole_call_sites.insert(sym.clone());
+
+        let mut call_counts: HashMap<String, (usize, Option<String>)> = HashMap::default();
+        for sym in &reachable {
+            if let Some(func) = irs.get(sym) {
+                for block in &func.blocks {
+                    for &v in &block.insts {
+                        let rec = func.inst(v);
+                        if !rec.is_dead() && rec.op == kfrc_cfg::ir::Opcode::Call {
+                            let target = &func.callees[rec.aux as usize].symbol;
+                            let entry = call_counts
+                                .entry(target.clone())
+                                .or_insert_with(|| (0, Some(sym.clone())));
+                            entry.0 += 1;
+                            if entry.1.as_deref() != Some(sym.as_str()) {
+                                entry.1 = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut sole = HashMap::default();
+        for (sym, (count, unique_caller)) in call_counts {
+            if let Some(caller) = unique_caller
+                && internals.contains(&sym)
+                && !addr_taken.contains(&sym)
+                && (count == 1
+                    || (count == 2
+                        && sums.get(&sym).is_some_and(|s| {
+                            s.atomic_or_leaf_dispatcher && !s.has_loops && s.hot_insts <= 45
+                        })))
+            {
+                sole.insert(sym, caller);
+            }
+        }
+        sole
+    };
+
+    // Phase 1.5: Bottom-up internal pre-inlining pass (parallel across all threads!).
+    // First protect exported thin wrappers (e.g. `SpecFromIter::from_iter` owning a large/loop
+    // sole callee `SpecFromIterNested::from_iter`) from being inlined BEFORE Phase 1.5, so
+    // callers emit a 5B call to the exported wrapper instead of duplicating the loop!
+    if cfg.optimize && cfg.inline {
+        let initial_sole_map = compute_sole_call_sites(
+            &s_irs,
+            &summaries,
+            &internal_symbols,
+            &address_taken,
+            &root_symbols,
+        );
+        for (callee_sym, owner_sym) in &initial_sole_map {
+            if !internal_symbols.contains(owner_sym)
+                && summaries
+                    .get(owner_sym)
+                    .is_some_and(|s| s.live_insts <= 65)
+                && summaries
+                    .get(callee_sym)
+                    .is_some_and(|s| s.has_loops || s.live_insts > 40)
+            {
+                no_inline_symbols.insert(owner_sym.clone());
+            }
+        }
+        let initial_sole: HashSet<String> = initial_sole_map.keys().cloned().collect();
+        let small_sole: HashSet<String> = initial_sole
+            .iter()
+            .filter(|s| {
+                summaries
+                    .get(*s)
+                    .is_some_and(|sum| sum.live_insts <= 40 && !sum.has_loops)
+            })
+            .cloned()
+            .collect();
+        let snap_irs = Arc::new(s_irs);
+        let snap_sums = Arc::new(summaries);
+        let snap_sole = Arc::new(initial_sole);
+        let snap_small_sole = Arc::new(small_sole);
+        let snap_no_inline = Arc::new(no_inline_symbols.clone());
+        let snap_always_inline = Arc::new(always_inline_symbols.clone());
+        let internal_list: Vec<String> = work_symbols
+            .iter()
+            .filter(|s| internal_symbols.contains(*s))
+            .cloned()
+            .collect();
+        let pre_inlined = pool.map(internal_list, {
+            let snap_irs = snap_irs.clone();
+            let snap_sums = snap_sums.clone();
+            let snap_sole = snap_sole.clone();
+            let snap_small_sole = snap_small_sole.clone();
+            let snap_no_inline = snap_no_inline.clone();
+            let snap_always_inline = snap_always_inline.clone();
+            move |sym| {
+                let func = snap_irs[&sym].clone();
+                if snap_sums[&sym].live_insts > 160 {
+                    return (sym, None);
+                }
+                let has_call = func.callees.iter().any(|c| {
+                    c.symbol != func.symbol && snap_irs.contains_key(&c.symbol)
+                });
+                if !has_call {
+                    return (sym, None);
+                }
+                // Only allow large sole-call-site absorption if this internal caller is ITSELF
+                // a sole call site (otherwise absorbing a large sole callee into a multi-caller
+                // wrapper duplicates the large callee across every caller!). Small sole helpers
+                // (<= 60 insts) are still absorbed so deep helper chains collapse cleanly.
+                let caller_sole_set = if snap_sole.contains(&sym) {
+                    &snap_sole
+                } else {
+                    &snap_small_sole
+                };
+                let provider = MapCalleeProvider {
+                    bodies: &snap_irs,
+                    summaries: &snap_sums,
+                    sole_call_sites: Some(caller_sole_set),
+                    no_inline: Some(&snap_no_inline),
+                    always_inline: Some(&snap_always_inline),
+                };
+                let (opt_f, _) = kfrc_cfg::opt::optimize_function(
+                    func,
+                    &provider,
+                    OptConfig {
+                        optimize: true,
+                        inline: true,
+                    },
+                );
+                let new_sum = FunctionSummary::compute(&opt_f);
+                (sym, Some((opt_f, new_sum)))
+            }
+        });
+        s_irs = Arc::try_unwrap(snap_irs).unwrap_or_else(|a| (*a).clone());
+        summaries = Arc::try_unwrap(snap_sums).unwrap_or_else(|a| (*a).clone());
+        for (sym, updated) in pre_inlined {
+            if let Some((opt_f, new_sum)) = updated {
+                summaries.insert(sym.clone(), new_sum);
+                s_irs.insert(sym, opt_f);
+            }
         }
     }
 
-    // 2. Optimize, layout-lower, and encode directly to x86-64 in parallel!
+    let sole_caller_map = compute_sole_call_sites(
+        &s_irs,
+        &summaries,
+        &internal_symbols,
+        &address_taken,
+        &root_symbols,
+    );
+    for (callee_sym, owner_sym) in &sole_caller_map {
+        if !internal_symbols.contains(owner_sym)
+            && summaries
+                .get(owner_sym)
+                .is_some_and(|s| s.live_insts <= 65)
+            && summaries
+                .get(callee_sym)
+                .is_some_and(|s| s.has_loops || s.live_insts > 40)
+        {
+            no_inline_symbols.insert(owner_sym.clone());
+        }
+    }
+    let sole_call_sites: HashSet<String> = sole_caller_map.keys().cloned().collect();
+
+    // 2a. Optimize and layout-lower all functions into L-IR in parallel!
     let shared_irs = Arc::new(s_irs);
     let shared_sums = Arc::new(summaries);
     let shared_internal = Arc::new(internal_symbols.clone());
     let shared_addr = Arc::new(address_taken.clone());
     let shared_sole = Arc::new(sole_call_sites);
+    let shared_no_inline = Arc::new(no_inline_symbols);
+    let shared_always_inline = Arc::new(always_inline_symbols);
     let opt_cfg = OptConfig {
         optimize: cfg.optimize,
         inline: cfg.inline,
     };
 
-    let compiled_results = pool.map(work_symbols, {
+    let lowered_results = pool.map(work_symbols.clone(), {
         let shared_irs = shared_irs.clone();
         let shared_sums = shared_sums.clone();
         let shared_internal = shared_internal.clone();
         let shared_addr = shared_addr.clone();
         let shared_sole = shared_sole.clone();
+        let shared_no_inline = shared_no_inline.clone();
+        let shared_always_inline = shared_always_inline.clone();
         move |sym| {
             let provider = MapCalleeProvider {
                 bodies: &shared_irs,
                 summaries: &shared_sums,
                 sole_call_sites: Some(&shared_sole),
+                no_inline: Some(&shared_no_inline),
+                always_inline: Some(&shared_always_inline),
             };
             let func = shared_irs[&sym].clone();
             let is_internal = shared_internal.contains(&sym);
             let is_addr_taken = shared_addr.contains(&sym);
-            let (encoded, shape_key, _cache_key, inlined) = kfrc_cfg::compile_prepared_function(
+            let (lowered, inlined) = kfrc_cfg::optimize_and_lower_prepared_function(
                 func,
                 &provider,
                 &shared_sums,
@@ -253,33 +445,142 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 opt_cfg,
             )
             .map_err(|e| format!("{sym}: {e}"))?;
-            Ok::<_, String>((sym, encoded, shape_key, inlined))
+            Ok::<_, String>((sym, lowered, inlined))
         }
+    });
+
+    let mut lowered_map: HashMap<String, kfrc_cfg::ir::Function> = HashMap::default();
+    let mut total_inlined = 0u32;
+    for res in lowered_results {
+        let (sym, lowered, inlined) =
+            res.unwrap_or_else(|e| tcx.dcx().fatal(format!("kfrc-cfg: {e}")));
+        total_inlined += inlined;
+        lowered_map.insert(sym, lowered);
+    }
+
+    // 2b. Crate-wide Parameterized Safe Function Merging (MergeFunctions, Issue #24 P1.2)!
+    //     Run on live post-opt L-IR functions (reachable from roots/data) so parameterized
+    //     duplicates (`word`/`sentence`/`grapheme`/`emoji_category`, `XID_Start`/`XID_Continue`,
+    //     etc.) share ONE compiled internal body via 12-17B sibling tail-call thunks!
+    let mut shape_dedup = 0usize;
+    if cfg.optimize && !cgu_plans.is_empty() {
+        let mut live_lir: HashSet<String> = HashSet::default();
+        let mut q: Vec<String> = root_symbols.iter().cloned().collect();
+        for sym in &address_taken {
+            if lowered_map.contains_key(sym) {
+                q.push(sym.clone());
+            }
+        }
+        while let Some(sym) = q.pop() {
+            if !live_lir.insert(sym.clone()) {
+                continue;
+            }
+            if let Some(func) = lowered_map.get(&sym) {
+                for block in &func.blocks {
+                    for &v in &block.insts {
+                        let rec = func.inst(v);
+                        if !rec.is_dead() && rec.op == kfrc_cfg::ir::Opcode::Call {
+                            let target = &func.callees[rec.aux as usize].symbol;
+                            if !live_lir.contains(target) {
+                                q.push(target.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let live_order: Vec<String> = work_symbols
+            .iter()
+            .filter(|s| live_lir.contains(*s))
+            .cloned()
+            .collect();
+        let merged_groups =
+            kfrc_cfg::summary::merge_parameterized_functions(&lowered_map, &live_order);
+        for grp in merged_groups {
+            let helper_sym = grp.helper.symbol.clone();
+            internal_symbols.insert(helper_sym.clone());
+            cgu_plans[0]
+                .2
+                .insert(helper_sym.clone(), SymbolBinding::Global { hidden: true });
+            work_symbols.push(helper_sym.clone());
+            lowered_map.insert(helper_sym, grp.helper);
+            shape_dedup += grp.wrappers.len().saturating_sub(1);
+            for (wsym, wfn, desc_obj) in grp.wrappers {
+                if let Some(obj) = desc_obj {
+                    all_data
+                        .entry(obj.symbol.clone())
+                        .or_insert_with(|| obj.clone());
+                    // Attach the local `.rodata` descriptor to the CGU that owns `wsym`!
+                    if let Some(plan) = cgu_plans.iter_mut().find(|p| p.2.contains_key(&wsym)) {
+                        merge_data_objects(tcx, &mut plan.3, vec![obj]);
+                    } else {
+                        merge_data_objects(tcx, &mut cgu_plans[0].3, vec![obj]);
+                    }
+                }
+                lowered_map.insert(wsym, wfn);
+            }
+        }
+    }
+
+    // 2c. Encode all live L-IR functions directly to x86-64 in parallel!
+    let encode_list: Vec<(String, kfrc_cfg::ir::Function)> = work_symbols
+        .into_iter()
+        .filter_map(|s| lowered_map.remove(&s).map(|f| (s, f)))
+        .collect();
+    let compiled_results = pool.map(encode_list, |(sym, func)| {
+        let encoded = kfrc_cfg::encode_lowered_function(&func);
+        (sym, encoded)
     });
 
     let mut encoded_map: HashMap<String, kfrc_body::EncodedFunction> = HashMap::default();
     let mut icf_canonical: HashMap<u64, String> = HashMap::default();
+    let mut global_icf_canonical: HashMap<u64, String> = HashMap::default();
     let mut icf_redirect: HashMap<String, String> = HashMap::default();
-    let mut shape_dedup = 0usize;
-    let mut total_inlined = 0u32;
-    for res in compiled_results {
-        let (sym, encoded, _shape_key, inlined) =
-            res.unwrap_or_else(|e| tcx.dcx().fatal(format!("kfrc-cfg: {e}")));
-        total_inlined += inlined;
-        // Safe ICF (Issue #24 P1.5): internal, non-address-taken functions with identical
-        // encoded machine bytes + relocations redirect callers to a single canonical body!
-        if cfg.optimize && internal_symbols.contains(&sym) && !address_taken.contains(&sym) {
+    for (sym, encoded) in compiled_results {
+        // Safe ICF (Issue #24 P1.5):
+        // 1. Internal, non-address-taken functions with identical machine bytes + relocations
+        //    redirect callers directly to one canonical body (0B duplicate!).
+        // 2. Exported Global functions (INCLUDING address-taken vtable entries!) with identical
+        //    machine bytes + relocations become a 5-byte sibling `jmp canonical` thunk —
+        //    preserving distinct symbol addresses (`&fn_a != &fn_b`) & exact ABI!
+        if cfg.optimize {
             let fp = kfrc_cfg::summary::safe_icf_fingerprint(&encoded);
-            if let Some(canon) = icf_canonical.get(&fp)
-                && encoded_map
-                    .get(canon)
-                    .is_some_and(|c| c.bytes == encoded.bytes && c.relocations == encoded.relocations)
-            {
-                icf_redirect.insert(sym.clone(), canon.clone());
-                shape_dedup += 1;
-                continue;
+            if internal_symbols.contains(&sym) {
+                if !address_taken.contains(&sym) {
+                    if let Some(canon) = icf_canonical.get(&fp)
+                        && encoded_map.get(canon).is_some_and(|c| {
+                            c.bytes == encoded.bytes && c.relocations == encoded.relocations
+                        })
+                    {
+                        icf_redirect.insert(sym.clone(), canon.clone());
+                        shape_dedup += 1;
+                        continue;
+                    }
+                    icf_canonical.insert(fp, sym.clone());
+                }
+            } else if encoded.bytes.len() > 8 {
+                if let Some(canon) = global_icf_canonical.get(&fp)
+                    && encoded_map.get(canon).is_some_and(|c| {
+                        c.bytes == encoded.bytes && c.relocations == encoded.relocations
+                    })
+                {
+                    let thunk = kfrc_body::EncodedFunction {
+                        symbol: sym.clone(),
+                        bytes: vec![0xE9, 0x00, 0x00, 0x00, 0x00],
+                        align: 16,
+                        relocations: vec![kfrc_body::CodeRelocation {
+                            offset: 1,
+                            target: canon.clone(),
+                            addend: -4,
+                            kind: kfrc_body::CodeRelocationKind::Call,
+                        }],
+                    };
+                    encoded_map.insert(sym, thunk);
+                    shape_dedup += 1;
+                    continue;
+                }
+                global_icf_canonical.insert(fp, sym.clone());
             }
-            icf_canonical.insert(fp, sym.clone());
         }
         encoded_map.insert(sym, encoded);
     }

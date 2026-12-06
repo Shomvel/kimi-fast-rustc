@@ -22,16 +22,24 @@ from pathlib import Path
 CRATES = [
     ("semver", "semver-1.0.28", "semver", "2021", ["--cfg", 'feature="std"']),
     ("base64", "base64-0.13.1", "base64", "2018", ["--cfg", 'feature="alloc"', "--cfg", 'feature="std"']),
+    ("httparse", "httparse-1.10.1", "httparse", "2018", ["--cfg", 'feature="std"']),
+    ("bumpalo", "bumpalo-3.20.4", "bumpalo", "2021", ["--cfg", 'feature="collections"']),
+    ("anyhow", "anyhow-1.0.105", "anyhow", "2018", ["--cfg", 'feature="std"']),
+    ("matchit", "matchit-0.8.4", "matchit", "2021", []),
+    ("mime", "mime-0.3.18", "mime", "2015", []),
+    ("bitflags", "bitflags-2.13.2", "bitflags", "2021", ["--cfg", 'feature="std"']),
+    ("shlex", "shlex-2.0.1", "shlex", "2015", ["--cfg", 'feature="std"']),
+    ("percent-encoding", "percent-encoding-2.3.2", "percent_encoding", "2018", ["--cfg", 'feature="alloc"']),
+    ("minimal-lexical", "minimal-lexical-0.2.1", "minimal_lexical", "2018", ["--cfg", 'feature="std"']),
     ("unicode-segmentation", "unicode-segmentation-1.13.3", "unicode_segmentation", "2018", []),
     ("unicode-width", "unicode-width-0.2.3", "unicode_width", "2021", ["--cfg", 'feature="default"']),
     ("unicode-ident", "unicode-ident-1.0.27", "unicode_ident", "2018", []),
     ("unicode-xid", "unicode-xid-0.2.6", "unicode_xid", "2015", []),
-    ("byteorder", "byteorder-1.5.1", "byteorder", "2021", ["--cfg", 'feature="std"']),
-    ("fnv", "fnv-1.0.7", "fnv", "2015", ["--cfg", 'feature="std"']),
-    ("either", "either-1.19.0", "either", "2021", ["--cfg", 'feature="use_std"']),
+    ("unicode_categories", "unicode_categories-0.1.1", "unicode_categories", "2015", []),
     ("log", "log-0.4.35", "log", "2021", ["--cfg", 'feature="std"']),
     ("once_cell", "once_cell-1.21.4", "once_cell", "2021", ["--cfg", 'feature="std"', "--cfg", 'feature="alloc"', "--cfg", 'feature="race"']),
     ("smallvec", "smallvec-1.16.5", "smallvec", "2021", []),
+    ("byteorder", "byteorder-1.5.1", "byteorder", "2021", ["--cfg", 'feature="std"']),
 ]
 
 COMMON_FLAGS = [

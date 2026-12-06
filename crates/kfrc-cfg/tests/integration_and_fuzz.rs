@@ -1114,3 +1114,282 @@ fn test_head_to_head_benchmark_cfg_vs_son_and_x86() {
     assert!(!cfg_out.machine.encoded.bytes.is_empty());
     assert!(cfg_out.machine.encoded.bytes.len() <= son_encoded.bytes.len() * 2);
 }
+
+#[test]
+fn test_div_rem_crosses_div_soundness_and_rem_exhaustive_switch() {
+    // Regression test for Wave 24:
+    // 1. A divisor/live value spanning `Rem(x, 3)` followed by `Div(x, 3)` must NOT be
+    //    clobbered by `divq` writing Rax/Rdx (`crosses_div` register exclusion).
+    // 2. `PathFacts` proves `x % 3 <= 2`, and `x % 3 != 0` makes `Switch(rem, [1, 2], otherwise: trap)`
+    //    exhaustive — eliminating the unreachable trap branch!
+    let (types, u64_ty, bool_ty, _unit_ty) = make_u64_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("div_rem_switch", abi, u64_ty, types);
+    let p_x = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+    let p_div = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+    f.param_values = vec![p_x, p_div];
+    f.param_tys = vec![u64_ty, u64_ty];
+
+    let bb0 = f.new_block();
+    let bb_nz = f.new_block();
+    let bb_z = f.new_block();
+    let bb_one = f.new_block();
+    let bb_two = f.new_block();
+    let bb_trap = f.new_block();
+
+    let c0 = f.add_const(ConstData::Scalar(0));
+    let c3 = f.add_const(ConstData::Scalar(3));
+    let c10 = f.add_const(ConstData::Scalar(10));
+    let c20 = f.add_const(ConstData::Scalar(20));
+
+    let v0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+    let v3 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c3.0, 0, 0), u64_ty, ValueFact::Const(3));
+    // Compute `rem = x % 3`, then `quot = x / p_div` (where `v3` and `rem` both stay live across `div`!).
+    let rem = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Rem), p_x.0, v3.0), u64_ty, ValueFact::Unknown);
+    let quot = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), p_x.0, p_div.0), u64_ty, ValueFact::Unknown);
+    let quot3 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), p_x.0, v3.0), u64_ty, ValueFact::Unknown);
+    let sum_q = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), quot.0, quot3.0), u64_ty, ValueFact::Unknown);
+    let is_nz = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Ne), rem.0, v0.0), bool_ty, ValueFact::Unknown);
+    f.blocks[bb0.index()].term = Terminator::Branch {
+        cond: is_nz,
+        then_target: JumpTarget { block: bb_nz, args: RangeU32::EMPTY },
+        else_target: JumpTarget { block: bb_z, args: RangeU32::EMPTY },
+    };
+
+    f.blocks[bb_z.index()].term = Terminator::Return(Some(sum_q));
+    f.blocks[bb_nz.index()].term = Terminator::Switch {
+        discriminant: rem,
+        cases: vec![
+            (1, JumpTarget { block: bb_one, args: RangeU32::EMPTY }),
+            (2, JumpTarget { block: bb_two, args: RangeU32::EMPTY }),
+        ],
+        otherwise: JumpTarget { block: bb_trap, args: RangeU32::EMPTY },
+    };
+
+    let v10 = f.append_inst(bb_one, InstRec::new(Opcode::Const, AliasDomain::NONE, c10.0, 0, 0), u64_ty, ValueFact::Const(10));
+    let r1 = f.append_inst(bb_one, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), sum_q.0, v10.0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb_one.index()].term = Terminator::Return(Some(r1));
+
+    let v20 = f.append_inst(bb_two, InstRec::new(Opcode::Const, AliasDomain::NONE, c20.0, 0, 0), u64_ty, ValueFact::Const(20));
+    let r2 = f.append_inst(bb_two, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), sum_q.0, v20.0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb_two.index()].term = Terminator::Return(Some(r2));
+
+    f.blocks[bb_trap.index()].term = Terminator::Trap { reason: kfrc_cfg::ir::TrapKind::BoundsCheck };
+
+    verify_function(&f).unwrap();
+    let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+    verify_function(&opt_f).unwrap();
+    // Trap block must be completely pruned via `rem <= 2` + `rem != 0` exhaustive Switch folding!
+    assert!(
+        !opt_f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap { .. })),
+        "exhaustive Switch on x % 3 != 0 should eliminate Trap arm"
+    );
+
+    let lowered = lower_to_x86_64(&opt_f);
+
+    let empty = HashMap::default();
+    for x in [0u64, 1, 2, 3, 7, 14, 99, 1000] {
+        for d in [1u64, 2, 3, 5, 7] {
+            let expected = (x / d) + (x / 3) + match x % 3 { 0 => 0, 1 => 10, _ => 20 };
+            let r_unopt = eval_function(&f, &[EvalValue::Scalar(x), EvalValue::Scalar(d)], &empty)
+                .unwrap().value.as_u64().unwrap();
+            let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(x), EvalValue::Scalar(d)], &empty)
+                .unwrap().value.as_u64().unwrap();
+            let (r_mach, _) = eval_machine(&lowered.mfunc, &[x, d]).unwrap();
+            assert_eq!(r_unopt, expected);
+            assert_eq!(r_opt, expected);
+            assert_eq!(r_mach, expected, "x86 machine mismatch for x={x}, d={d}");
+        }
+    }
+}
+
+#[test]
+fn test_path_facts_not_eq_shr_bce_and_ordering_cmp_lowering() {
+    // Tests:
+    // 1. `PathFacts` `not_eq_const` + `Shr` upper bound (`b <= 127 => (b >> 5) < 4`) eliminates BCE trap.
+    // 2. `BinaryOp::Cmp` (`Ordering`) lowering agrees 3-way across `<`, `==`, `>`.
+    // 3. `Assume(0)` truncates unreachable UB-check path.
+    let (types, u64_ty, bool_ty, unit_ty) = make_u64_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("path_bce_and_cmp", abi, u64_ty, types);
+    let p_a = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+    let p_b = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+    f.param_values = vec![p_a, p_b];
+    f.param_tys = vec![u64_ty, u64_ty];
+
+    let bb0 = f.new_block();
+    let bb_small = f.new_block();
+    let bb_big = f.new_block();
+    let bb_ok = f.new_block();
+    let bb_trap = f.new_block();
+
+    let c0 = f.add_const(ConstData::Scalar(0));
+    let c4 = f.add_const(ConstData::Scalar(4));
+    let c5 = f.add_const(ConstData::Scalar(5));
+    let c127 = f.add_const(ConstData::Scalar(127));
+
+    let v127 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c127.0, 0, 0), u64_ty, ValueFact::Const(127));
+    let le127 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Le), p_a.0, v127.0), bool_ty, ValueFact::Unknown);
+    f.blocks[bb0.index()].term = Terminator::Branch {
+        cond: le127,
+        then_target: JumpTarget { block: bb_small, args: RangeU32::EMPTY },
+        else_target: JumpTarget { block: bb_big, args: RangeU32::EMPTY },
+    };
+
+    // In `bb_small`, `p_a <= 127`, so `p_a >> 5 <= 3 < 4` -> `lt4` must fold to `true`!
+    let v5 = f.append_inst(bb_small, InstRec::new(Opcode::Const, AliasDomain::NONE, c5.0, 0, 0), u64_ty, ValueFact::Const(5));
+    let v4 = f.append_inst(bb_small, InstRec::new(Opcode::Const, AliasDomain::NONE, c4.0, 0, 0), u64_ty, ValueFact::Const(4));
+    let idx = f.append_inst(bb_small, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Shr), p_a.0, v5.0), u64_ty, ValueFact::Unknown);
+    let lt4 = f.append_inst(bb_small, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), idx.0, v4.0), bool_ty, ValueFact::Unknown);
+    f.blocks[bb_small.index()].term = Terminator::Branch {
+        cond: lt4,
+        then_target: JumpTarget { block: bb_ok, args: RangeU32::EMPTY },
+        else_target: JumpTarget { block: bb_trap, args: RangeU32::EMPTY },
+    };
+
+    // `bb_trap` has `Assume(0)` -> truncated to `Unreachable`.
+    let v0 = f.append_inst(bb_trap, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), bool_ty, ValueFact::Const(0));
+    f.append_inst(bb_trap, InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, v0.0, 0), unit_ty, ValueFact::Unknown);
+    f.blocks[bb_trap.index()].term = Terminator::Trap { reason: kfrc_cfg::ir::TrapKind::BoundsCheck };
+
+    // `bb_ok` returns `BinaryOp::Cmp(p_a, p_b)` (`0xff` / `0` / `1`).
+    let ord = f.append_inst(bb_ok, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Cmp), p_a.0, p_b.0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb_ok.index()].term = Terminator::Return(Some(ord));
+
+    // `bb_big` returns `BinaryOp::Cmp(p_a, p_b)`.
+    let ord2 = f.append_inst(bb_big, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Cmp), p_a.0, p_b.0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb_big.index()].term = Terminator::Return(Some(ord2));
+
+    verify_function(&f).unwrap();
+    let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+    verify_function(&opt_f).unwrap();
+    assert!(
+        !opt_f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap { .. })),
+        "Shr upper-bound PathFacts should eliminate bounds check trap"
+    );
+
+    let lowered = lower_to_x86_64(&opt_f);
+    // Leaf function with 0 local frame & 0 spills should omit `%rbp` frame!
+    assert_eq!(lowered.mfunc.total_frame_bytes, 0);
+
+    let empty = HashMap::default();
+    for (a, b) in [(0u64, 0), (5, 10), (100, 50), (127, 127), (200, 10), (200, 300)] {
+        let r_unopt = eval_function(&f, &[EvalValue::Scalar(a), EvalValue::Scalar(b)], &empty)
+            .unwrap().value.as_u64().unwrap();
+        let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(a), EvalValue::Scalar(b)], &empty)
+            .unwrap().value.as_u64().unwrap();
+        let (r_mach, _) = eval_machine(&lowered.mfunc, &[a, b]).unwrap();
+        assert_eq!(r_unopt & 0xff, r_opt & 0xff);
+        assert_eq!(r_unopt & 0xff, r_mach & 0xff, "Cmp mismatch for ({a}, {b})");
+    }
+}
+
+#[test]
+fn test_const_join_cmp_folding_and_backedge_coalescing() {
+    // Regression test for Wave 20:
+    // Loop with a constant-arg `Ordering`-like join (`0xff`, `0`, `1`) compared against `1`
+    // (`fold_const_block_param_cmps`) + backedge `ParallelCopy` coalescing (`sub r, 1` in-place!).
+    let (types, u64_ty, bool_ty, _unit_ty) = make_u64_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("const_join_and_loop", abi, u64_ty, types);
+    let p_n = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+    f.param_values = vec![p_n];
+    f.param_tys = vec![u64_ty];
+
+    let bb0 = f.new_block();
+    let bb_hdr = f.new_block();
+    let bb_body = f.new_block();
+    let bb_gt = f.new_block();
+    let bb_le = f.new_block();
+    let bb_lt = f.new_block();
+    let bb_eq = f.new_block();
+    let bb_join = f.new_block();
+    let bb_exit = f.new_block();
+
+    let c0 = f.add_const(ConstData::Scalar(0));
+    let c1 = f.add_const(ConstData::Scalar(1));
+    let c5 = f.add_const(ConstData::Scalar(5));
+    let cff = f.add_const(ConstData::Scalar(0xff));
+
+    let v0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+    let e0 = f.push_edge_args(&[p_n, v0]);
+    f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget { block: bb_hdr, args: e0 });
+
+    let bp_i = f.add_block_param(bb_hdr, u64_ty);
+    let bp_acc = f.add_block_param(bb_hdr, u64_ty);
+    let h0 = f.append_inst(bb_hdr, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+    let cont = f.append_inst(bb_hdr, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Gt), bp_i.0, h0.0), bool_ty, ValueFact::Unknown);
+    f.blocks[bb_hdr.index()].term = Terminator::Branch {
+        cond: cont,
+        then_target: JumpTarget { block: bb_body, args: RangeU32::EMPTY },
+        else_target: JumpTarget { block: bb_exit, args: RangeU32::EMPTY },
+    };
+
+    let v5 = f.append_inst(bb_body, InstRec::new(Opcode::Const, AliasDomain::NONE, c5.0, 0, 0), u64_ty, ValueFact::Const(5));
+    let is_gt = f.append_inst(bb_body, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Gt), bp_i.0, v5.0), bool_ty, ValueFact::Unknown);
+    f.blocks[bb_body.index()].term = Terminator::Branch {
+        cond: is_gt,
+        then_target: JumpTarget { block: bb_gt, args: RangeU32::EMPTY },
+        else_target: JumpTarget { block: bb_le, args: RangeU32::EMPTY },
+    };
+
+    let v1_gt = f.append_inst(bb_gt, InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0), u64_ty, ValueFact::Const(1));
+    let e_gt = f.push_edge_args(&[v1_gt]);
+    f.blocks[bb_gt.index()].term = Terminator::Goto(JumpTarget { block: bb_join, args: e_gt });
+
+    let is_lt = f.append_inst(bb_le, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), bp_i.0, v5.0), bool_ty, ValueFact::Unknown);
+    f.blocks[bb_le.index()].term = Terminator::Branch {
+        cond: is_lt,
+        then_target: JumpTarget { block: bb_lt, args: RangeU32::EMPTY },
+        else_target: JumpTarget { block: bb_eq, args: RangeU32::EMPTY },
+    };
+
+    let vff = f.append_inst(bb_lt, InstRec::new(Opcode::Const, AliasDomain::NONE, cff.0, 0, 0), u64_ty, ValueFact::Const(0xff));
+    let e_lt = f.push_edge_args(&[vff]);
+    f.blocks[bb_lt.index()].term = Terminator::Goto(JumpTarget { block: bb_join, args: e_lt });
+
+    let v0_eq = f.append_inst(bb_eq, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+    let e_eq = f.push_edge_args(&[v0_eq]);
+    f.blocks[bb_eq.index()].term = Terminator::Goto(JumpTarget { block: bb_join, args: e_eq });
+
+    let bp_ord = f.add_block_param(bb_join, u64_ty);
+    let v1_j = f.append_inst(bb_join, InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0), u64_ty, ValueFact::Const(1));
+    let is_greater = f.append_inst(bb_join, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), bp_ord.0, v1_j.0), bool_ty, ValueFact::Unknown);
+    let v0_j = f.append_inst(bb_join, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+    let add_val = f.append_inst(bb_join, InstRec::new(Opcode::Select, AliasDomain::NONE, is_greater.0, bp_i.0, v0_j.0), u64_ty, ValueFact::Unknown);
+    let next_acc = f.append_inst(bb_join, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), bp_acc.0, add_val.0), u64_ty, ValueFact::Unknown);
+    let next_i = f.append_inst(bb_join, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Sub), bp_i.0, v1_j.0), u64_ty, ValueFact::Unknown);
+    let e_back = f.push_edge_args(&[next_i, next_acc]);
+    f.blocks[bb_join.index()].term = Terminator::Goto(JumpTarget { block: bb_hdr, args: e_back });
+
+    f.blocks[bb_exit.index()].term = Terminator::Return(Some(bp_acc));
+
+    verify_function(&f).unwrap();
+    let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+    verify_function(&opt_f).unwrap();
+
+    let lowered = lower_to_x86_64(&opt_f);
+
+    let empty = HashMap::default();
+    for n in [0u64, 3, 5, 6, 10, 20] {
+        let expected: u64 = (1..=n).filter(|&x| x > 5).sum();
+        let r_unopt = eval_function(&f, &[EvalValue::Scalar(n)], &empty).unwrap().value.as_u64().unwrap();
+        let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(n)], &empty).unwrap().value.as_u64().unwrap();
+        let (r_mach, _) = eval_machine(&lowered.mfunc, &[n]).unwrap();
+        assert_eq!(r_unopt, expected);
+        assert_eq!(r_opt, expected);
+        assert_eq!(r_mach, expected, "loop mismatch for n={n}");
+    }
+}

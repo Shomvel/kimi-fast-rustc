@@ -17,8 +17,16 @@ use crate::summary::FuncTier;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Location {
     Reg(PReg),
-    Spill(i32), // `[rbp + offset]` (negative offset)
-    Remat(i64), // Rematerialized constant (zero stack traffic!)
+    Spill(i32),     // `[rbp + offset]` (negative offset)
+    Remat(i64),     // Rematerialized integer constant (zero stack traffic!)
+    RematSym(u32),  // Rematerialized `LeaSymbol` (index into `remat_syms`, zero stack traffic!)
+}
+
+#[derive(Clone, Debug)]
+struct SymRemat {
+    symbol: String,
+    addend: i64,
+    is_tls: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,295 +44,1822 @@ struct Interval {
     start: u32,
     end: u32,
     crosses_call: bool,
+    crosses_div: bool,
     spill_weight: u64,
     remat_const: Option<i64>,
+    remat_sym: Option<u32>,
     hint: Option<PReg>,
 }
 
 /// Allocate physical x86-64 registers in place on `mfunc`, rewriting all `Reg::Virt`
 /// operands into `Reg::Phys` and expanding `ParallelCopy` / `Call` / `Div` constraints.
 pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
+    coalesce_block_parallel_copies(mfunc);
     let n_vregs = mfunc.vreg_count as usize;
+    let n_blocks = mfunc.blocks.len();
     let mut start = vec![u32::MAX; n_vregs];
     let mut end = vec![0u32; n_vregs];
     let mut weight = vec![0u64; n_vregs];
+    let mut read_count = vec![0u32; n_vregs];
+    let mut non_copy_read = vec![false; n_vregs];
     let mut call_positions: Vec<u32> = Vec::new();
+    let mut div_positions: Vec<u32> = Vec::new();
+    let mut label_to_idx: HashMap<u32, usize> = HashMap::default();
+    for (bi, block) in mfunc.blocks.iter().enumerate() {
+        label_to_idx.insert(block.label, bi);
+    }
 
-    // 1. Compute live intervals and loop-depth spill weights in one linear pass over blocks.
+    // 1. Scan linear instruction positions, collect per-block `use` / `def` bitsets,
+    //    and collect ABI + 2-address + copy coalescing hints.
+    let words = n_vregs.div_ceil(64);
+    let mut block_use = vec![vec![0u64; words]; n_blocks];
+    let mut block_def = vec![vec![0u64; words]; n_blocks];
+    let mut block_start_pos = vec![0u32; n_blocks];
+    let mut block_end_pos = vec![0u32; n_blocks];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+
+    let mut coalesce_partner: Vec<Option<VReg>> = vec![None; n_vregs];
+    let mut avoid_partner: Vec<Option<VReg>> = vec![None; n_vregs];
+    let mut avoid_rcx: Vec<bool> = vec![false; n_vregs];
+    let mut has_indirect_call = false;
+    let mut remat_syms: Vec<SymRemat> = Vec::new();
+    let mut vreg_remat_sym: Vec<Option<u32>> = vec![None; n_vregs];
+    let mut vreg_def_count: Vec<u32> = vec![0; n_vregs];
+    let mut inferred_hint: Vec<Option<PReg>> = vec![None; n_vregs];
+    for (&vr, &pr) in &mfunc.reg_hints {
+        if (vr.0 as usize) < n_vregs {
+            inferred_hint[vr.0 as usize] = Some(pr);
+        }
+    }
+
     let mut pos = 0u32;
-    let mut block_start_pos: HashMap<u32, u32> = HashMap::default();
-    let mut block_end_pos: HashMap<u32, u32> = HashMap::default();
-
-    let mut coalesce_src: Vec<Option<VReg>> = vec![None; n_vregs];
-
-    for block in &mfunc.blocks {
-        block_start_pos.insert(block.label, pos);
+    let mut local_def = vec![0u64; words];
+    for (bi, block) in mfunc.blocks.iter().enumerate() {
+        block_start_pos[bi] = pos;
+        local_def.fill(0);
+        let mut seen_branch = false;
         let depth_mult = match block.loop_depth {
             0 => 1u64,
             1 => 16,
             2 => 256,
             _ => 4096,
         };
-        // A call inside a diverging cold block (ending in `Trap`) never returns to the hot path,
-        // so live hot values do NOT need callee-saved registers across it!
-        let is_diverging_cold =
-            block.is_cold && matches!(block.insts.last(), Some(MInst::Trap));
+        // A call inside a diverging block (`Trap`/`Unreachable` or diverging panic call) NEVER
+        // returns to the hot path, so live hot values do NOT need callee-saved registers across it!
+        let is_diverging_cold = block.is_diverging
+            || (block.is_cold && matches!(block.insts.last(), Some(MInst::Trap)));
+        let mut falls_through = !block.is_diverging;
         for inst in &block.insts {
             if !is_diverging_cold
                 && matches!(inst, MInst::CallDirect { .. } | MInst::CallIndirect { .. })
             {
                 call_positions.push(pos);
             }
-            if let MInst::Mov {
-                dst: Reg::Virt(d),
-                src: Reg::Virt(s),
-            } = *inst
-                && (d.0 as usize) < n_vregs
-                && coalesce_src[d.0 as usize].is_none()
-            {
-                coalesce_src[d.0 as usize] = Some(s);
+            if matches!(inst, MInst::Div { .. }) {
+                div_positions.push(pos);
             }
-            for_each_vreg(inst, |vr| {
+            match inst {
+                MInst::Jmp { target } => {
+                    if let Some(&ti) = label_to_idx.get(target) {
+                        succs[bi].push(ti);
+                    }
+                    falls_through = false;
+                    seen_branch = true;
+                }
+                MInst::Jcc { target, .. } => {
+                    if let Some(&ti) = label_to_idx.get(target) {
+                        succs[bi].push(ti);
+                    }
+                    seen_branch = true;
+                }
+                MInst::Ret { .. } | MInst::Trap => {
+                    falls_through = false;
+                    seen_branch = true;
+                }
+                MInst::TailCallDirect { args, .. } => {
+                    falls_through = false;
+                    seen_branch = true;
+                    for (ai, &a) in args.iter().enumerate() {
+                        if let Reg::Virt(v) = a
+                            && let Some(&pr_code) = SYSV_ARG_REGS.get(ai)
+                            && (v.0 as usize) < n_vregs
+                            && inferred_hint[v.0 as usize].is_none()
+                        {
+                            inferred_hint[v.0 as usize] = Some(PReg::from_u8(pr_code));
+                        }
+                    }
+                }
+                MInst::Mov {
+                    dst: Reg::Phys(pr),
+                    src: Reg::Virt(s),
+                } => {
+                    if (s.0 as usize) < n_vregs && inferred_hint[s.0 as usize].is_none() {
+                        inferred_hint[s.0 as usize] = Some(*pr);
+                    }
+                }
+                MInst::Mov {
+                    dst: Reg::Virt(d),
+                    src: Reg::Virt(s),
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*s);
+                    }
+                }
+                MInst::AluRR {
+                    op,
+                    dst: Reg::Virt(d),
+                    lhs: Reg::Virt(l),
+                    rhs,
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*l);
+                    }
+                    // Non-commutative 2-address `d = l - r` / `l << r` / `l >> r`: avoid assigning
+                    // `d` to `r`'s physical register (which forces a 12-byte scratch swap!).
+                    if matches!(
+                        op,
+                        crate::codegen::isel::AluOp::Sub
+                            | crate::codegen::isel::AluOp::Shl
+                            | crate::codegen::isel::AluOp::Shr
+                            | crate::codegen::isel::AluOp::Sar
+                    ) && let Reg::Virt(rv) = *rhs
+                        && (d.0 as usize) < n_vregs
+                        && avoid_partner[d.0 as usize].is_none()
+                    {
+                        avoid_partner[d.0 as usize] = Some(rv);
+                    }
+                    // Variable shift uses `cl` (`rcx`) on x86-64: hint `rhs -> Rcx` and avoid
+                    // assigning `dst`/`lhs` to `Rcx` (eliminates 12-byte `%r11` shift swap dance!).
+                    if matches!(
+                        op,
+                        crate::codegen::isel::AluOp::Shl
+                            | crate::codegen::isel::AluOp::Shr
+                            | crate::codegen::isel::AluOp::Sar
+                    ) {
+                        if (d.0 as usize) < n_vregs {
+                            avoid_rcx[d.0 as usize] = true;
+                        }
+                        if (l.0 as usize) < n_vregs {
+                            avoid_rcx[l.0 as usize] = true;
+                        }
+                        if let Reg::Virt(rv) = *rhs
+                            && (rv.0 as usize) < n_vregs
+                            && inferred_hint[rv.0 as usize].is_none()
+                        {
+                            inferred_hint[rv.0 as usize] = Some(PReg::Rcx);
+                        }
+                    }
+                }
+                MInst::AluRI {
+                    dst: Reg::Virt(d),
+                    lhs: Reg::Virt(l),
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*l);
+                    }
+                }
+                MInst::CMov {
+                    dst: Reg::Virt(d),
+                    src,
+                    fallback: Reg::Virt(fb),
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*fb);
+                    }
+                    if let Reg::Virt(sv) = *src
+                        && (d.0 as usize) < n_vregs
+                        && avoid_partner[d.0 as usize].is_none()
+                    {
+                        avoid_partner[d.0 as usize] = Some(sv);
+                    }
+                }
+                MInst::Div {
+                    dst,
+                    lhs,
+                    is_rem,
+                    ..
+                } => {
+                    if let Reg::Virt(l) = *lhs
+                        && (l.0 as usize) < n_vregs
+                        && inferred_hint[l.0 as usize].is_none()
+                    {
+                        inferred_hint[l.0 as usize] = Some(PReg::Rax);
+                    }
+                    if let Reg::Virt(d) = *dst
+                        && (d.0 as usize) < n_vregs
+                        && inferred_hint[d.0 as usize].is_none()
+                    {
+                        inferred_hint[d.0 as usize] =
+                            Some(if *is_rem { PReg::Rdx } else { PReg::Rax });
+                    }
+                }
+                MInst::CallDirect { args, ret, ret2, .. } => {
+                    for (ai, &a) in args.iter().enumerate() {
+                        if let Reg::Virt(v) = a
+                            && let Some(&pr_code) = SYSV_ARG_REGS.get(ai)
+                            && (v.0 as usize) < n_vregs
+                            && inferred_hint[v.0 as usize].is_none()
+                        {
+                            inferred_hint[v.0 as usize] = Some(PReg::from_u8(pr_code));
+                        }
+                    }
+                    if let Some(Reg::Virt(r)) = *ret
+                        && (r.0 as usize) < n_vregs
+                        && inferred_hint[r.0 as usize].is_none()
+                    {
+                        inferred_hint[r.0 as usize] = Some(PReg::Rax);
+                    }
+                    if let Some(Reg::Virt(r2)) = *ret2
+                        && (r2.0 as usize) < n_vregs
+                        && inferred_hint[r2.0 as usize].is_none()
+                    {
+                        inferred_hint[r2.0 as usize] = Some(PReg::Rdx);
+                    }
+                }
+                MInst::CallIndirect { args, ret, .. } => {
+                    has_indirect_call = true;
+                    for (ai, &a) in args.iter().enumerate() {
+                        if let Reg::Virt(v) = a
+                            && let Some(&pr_code) = SYSV_ARG_REGS.get(ai)
+                            && (v.0 as usize) < n_vregs
+                            && inferred_hint[v.0 as usize].is_none()
+                        {
+                            inferred_hint[v.0 as usize] = Some(PReg::from_u8(pr_code));
+                        }
+                    }
+                    if let Some(Reg::Virt(r)) = *ret
+                        && (r.0 as usize) < n_vregs
+                        && inferred_hint[r.0 as usize].is_none()
+                    {
+                        inferred_hint[r.0 as usize] = Some(PReg::Rax);
+                    }
+                }
+                MInst::LeaSymbol {
+                    dst: Reg::Virt(d),
+                    symbol,
+                    addend,
+                    is_tls,
+                } if !*is_tls => {
+                    if (d.0 as usize) < n_vregs && vreg_remat_sym[d.0 as usize].is_none() {
+                        let idx = remat_syms.len() as u32;
+                        remat_syms.push(SymRemat {
+                            symbol: symbol.clone(),
+                            addend: *addend,
+                            is_tls: false,
+                        });
+                        vreg_remat_sym[d.0 as usize] = Some(idx);
+                    }
+                }
+                MInst::ParallelCopy(pairs) => {
+                    for &(d, s) in pairs {
+                        if let (Reg::Virt(dv), Reg::Virt(sv)) = (d, s)
+                            && (dv.0 as usize) < n_vregs
+                            && coalesce_partner[dv.0 as usize].is_none()
+                        {
+                            coalesce_partner[dv.0 as usize] = Some(sv);
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            // Record reads FIRST (upward-exposed if not yet defined in this block), then defs!
+            // Note: defs occurring AFTER a mid-block `Jcc`/`Jmp` do NOT kill values live-in to
+            // the earlier branch's target, so they only update `local_def`, not `block_def[bi]`!
+            let is_copy_only_reader = matches!(
+                inst,
+                MInst::Mov { .. }
+                    | MInst::ParallelCopy(_)
+                    | MInst::CallDirect { .. }
+                    | MInst::TailCallDirect { .. }
+                    | MInst::CallIndirect { .. }
+            );
+            for_each_use_vreg(inst, |vr| {
                 let i = vr.0 as usize;
                 if i < n_vregs {
                     start[i] = start[i].min(pos);
                     end[i] = end[i].max(pos);
                     weight[i] = weight[i].saturating_add(depth_mult);
+                    read_count[i] = read_count[i].saturating_add(1);
+                    if !is_copy_only_reader {
+                        non_copy_read[i] = true;
+                    }
+                    let w = i / 64;
+                    let mask = 1u64 << (i % 64);
+                    if (local_def[w] & mask) == 0 {
+                        block_use[bi][w] |= mask;
+                    }
+                }
+            });
+            for_each_def_vreg(inst, |vr| {
+                let i = vr.0 as usize;
+                if i < n_vregs {
+                    vreg_def_count[i] = vreg_def_count[i].saturating_add(1);
+                    start[i] = start[i].min(pos);
+                    end[i] = end[i].max(pos);
+                    weight[i] = weight[i].saturating_add(depth_mult);
+                    let w = i / 64;
+                    let mask = 1u64 << (i % 64);
+                    local_def[w] |= mask;
+                    if !seen_branch {
+                        block_def[bi][w] |= mask;
+                    }
                 }
             });
             pos += 1;
         }
-        block_end_pos.insert(block.label, pos);
+        if falls_through && bi + 1 < n_blocks {
+            succs[bi].push(bi + 1);
+        }
+        block_end_pos[bi] = pos;
     }
 
-    // Extend intervals across back-edges so loop-carried values stay live for the entire loop!
-    for block in &mfunc.blocks {
-        let cur_end = block_end_pos[&block.label];
-        for inst in &block.insts {
-            let target = match inst {
-                MInst::Jmp { target } | MInst::Jcc { target, .. } => Some(*target),
-                _ => None,
-            };
-            if let Some(t) = target
-                && let Some(&t_start) = block_start_pos.get(&t)
-                && t_start <= cur_end
-            {
-                for i in 0..n_vregs {
-                    if start[i] <= t_start && end[i] >= t_start && end[i] < cur_end {
-                        end[i] = cur_end;
+    // 2. True backward block-level bitset liveness (`live_in` / `live_out`).
+    //    Replaces naive back-edge interval stretching with exact liveness so dead/short-lived
+    //    values never spill across loops or sibling branches!
+    let mut live_in = vec![vec![0u64; words]; n_blocks];
+    let mut live_out = vec![vec![0u64; words]; n_blocks];
+    if words > 0 {
+        loop {
+            let mut changed = false;
+            for bi in (0..n_blocks).rev() {
+                for w in 0..words {
+                    let mut out_w = 0u64;
+                    for &si in &succs[bi] {
+                        out_w |= live_in[si][w];
+                    }
+                    let in_w = block_use[bi][w] | (out_w & !block_def[bi][w]);
+                    if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
+                        live_out[bi][w] = out_w;
+                        live_in[bi][w] = in_w;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for bi in 0..n_blocks {
+            let bs = block_start_pos[bi];
+            let be = block_end_pos[bi];
+            for w in 0..words {
+                let mut bits_in = live_in[bi][w];
+                while bits_in != 0 {
+                    let tz = bits_in.trailing_zeros() as usize;
+                    bits_in &= bits_in - 1;
+                    let i = w * 64 + tz;
+                    if i < n_vregs {
+                        start[i] = start[i].min(bs);
+                        end[i] = end[i].max(bs);
+                    }
+                }
+                let mut bits_out = live_out[bi][w];
+                while bits_out != 0 {
+                    let tz = bits_out.trailing_zeros() as usize;
+                    bits_out &= bits_out - 1;
+                    let i = w * 64 + tz;
+                    if i < n_vregs {
+                        start[i] = start[i].min(bs);
+                        end[i] = end[i].max(be);
                     }
                 }
             }
         }
     }
 
+    // Propagate fixed ABI/return/shift hints backward along coalescing chains (`dst -> partner`)
+    // so e.g. `val -> shift -> and -> return Rax` allocates `val` directly into `Rax`!
+    for _ in 0..3 {
+        for i in (0..n_vregs).rev() {
+            if let Some(h) = inferred_hint[i]
+                && let Some(p) = coalesce_partner[i]
+                && (p.0 as usize) < n_vregs
+                && inferred_hint[p.0 as usize].is_none()
+            {
+                inferred_hint[p.0 as usize] = Some(h);
+            }
+        }
+    }
+
+    // Pre-rematerialize copy-only `MovImm` constants BEFORE linear scan!
+    // When a constant is only consumed by `Mov`/`ParallelCopy`/`Call` args, emitting `MovImm`
+    // directly into the target register eliminates both the intermediate register AND the `mov`!
+    let mut locations: Vec<Location> = vec![Location::Reg(PReg::Rax); n_vregs];
+    let mut pre_remat_count = 0u32;
     let mut intervals: Vec<Interval> = Vec::with_capacity(n_vregs);
     for i in 0..n_vregs {
         if start[i] == u32::MAX {
             continue;
         }
         let vr = VReg(i as u32);
+        let remat_const = mfunc.remat_consts.get(&vr).copied();
+        let remat_sym = if vreg_def_count[i] == 1 {
+            vreg_remat_sym[i]
+        } else {
+            None
+        };
+        if let Some(imm) = remat_const
+            && !non_copy_read[i]
+            && read_count[i] <= 2
+            && i32::try_from(imm).is_ok()
+        {
+            locations[i] = Location::Remat(imm);
+            pre_remat_count += 1;
+            continue;
+        }
+        // Pre-rematerialize single-use `LeaSymbol` (e.g. cold panic `&'static Location` strings
+        // or static table addresses) so they NEVER occupy a register or spill to `[rbp - off]`!
+        if let Some(sidx) = remat_sym && read_count[i] <= 1 {
+            locations[i] = Location::RematSym(sidx);
+            pre_remat_count += 1;
+            continue;
+        }
         let crosses_call = call_positions
             .iter()
             .any(|&cp| start[i] < cp && cp < end[i]);
-        // Enable zero-spill constant rematerialization across ALL tiers (`FastScalar` + `HotLoop`)!
-        let remat_const = mfunc.remat_consts.get(&vr).copied();
+        let crosses_div = div_positions
+            .iter()
+            .any(|&dp| start[i] < dp && dp < end[i]);
         intervals.push(Interval {
             vreg: vr,
             start: start[i],
             end: end[i],
             crosses_call,
+            crosses_div,
             spill_weight: weight[i],
             remat_const,
-            hint: mfunc.reg_hints.get(&vr).copied(),
+            remat_sym,
+            hint: inferred_hint[i],
         });
     }
     intervals.sort_by_key(|iv| (iv.start, iv.end));
 
-    // 2. Linear-scan (FastScalar) or loop-weighted priority scan (HotLoop) allocation.
-    let mut locations: Vec<Location> = vec![Location::Reg(PReg::Rax); n_vregs];
-    let mut active: Vec<(Interval, PReg)> = Vec::new();
-    let mut free_caller: Vec<PReg> = vec![
-        PReg::R10,
-        PReg::R9,
-        PReg::R8,
-        PReg::Rdi,
-        PReg::Rsi,
-        PReg::Rdx,
-        PReg::Rcx,
-        PReg::Rax,
-    ];
-    let mut free_callee: Vec<PReg> = vec![
-        PReg::R15,
-        PReg::R14,
-        PReg::R13,
-        PReg::R12,
-        PReg::Rbx,
-    ];
+    // 3. Linear-scan (FastScalar) or loop-weighted priority scan (HotLoop) allocation
+    //    with spill-slot reuse (free list) and dynamic `R10` reclaim (13 allocatable GPRs
+    //    when 0 spills/evictions occur; otherwise reserves both `R10` and `R11` as scratches!).
+    let base_locations = locations;
+    let spill_first = mfunc.local_frame_bytes > 96;
+    let attempts: &[bool] = if has_indirect_call {
+        &[false]
+    } else {
+        &[true, false]
+    };
+    let mut final_locations = Vec::new();
     let mut used_callee: Vec<PReg> = Vec::new();
-    let mut spill_cursor = mfunc.local_frame_bytes;
-    let mut stats = RegAllocStats {
-        vregs_total: intervals.len() as u32,
-        ..Default::default()
-    };
+    let mut spill_cursor = 0u32;
+    let mut stats = RegAllocStats::default();
+    let mut r10_is_scratch = true;
 
-    let alloc_spill = |cursor: &mut u32| -> i32 {
-        *cursor = align_up(*cursor, 8) + 8;
-        -(*cursor as i32)
-    };
-
-    for iv in intervals {
-        // Expire finished intervals.
-        let mut idx = 0;
-        while idx < active.len() {
-            if active[idx].0.end < iv.start {
-                let (_, pr) = active.swap_remove(idx);
-                if pr.is_callee_saved() {
-                    free_callee.push(pr);
-                } else {
-                    free_caller.push(pr);
-                }
-            } else {
-                idx += 1;
-            }
-        }
-
-        // Try ABI/coalescing hint first (checking both explicit hints and copy-coalescing partner!).
-        let effective_hint = iv.hint.or_else(|| {
-            coalesce_src[iv.vreg.0 as usize].and_then(|partner| {
-                match locations[partner.0 as usize] {
-                    Location::Reg(pr) => Some(pr),
-                    _ => None,
-                }
-            })
-        });
-        let picked = if let Some(hint) = effective_hint
-            && (!iv.crosses_call || hint.is_callee_saved())
-        {
-            if let Some(p) = free_caller.iter().position(|&r| r == hint) {
-                Some(free_caller.swap_remove(p))
-            } else if let Some(p) = free_callee.iter().position(|&r| r == hint) {
-                Some(free_callee.swap_remove(p))
-            } else {
-                None
-            }
+    for &allow_r10 in attempts {
+        let mut locations = base_locations.clone();
+        let mut active: Vec<(Interval, PReg)> = Vec::new();
+        let mut active_spills: Vec<(u32, i32)> = Vec::new();
+        let mut free_spills: Vec<(u32, i32)> = Vec::new();
+        let mut free_caller: Vec<PReg> = if allow_r10 {
+            vec![
+                PReg::R10,
+                PReg::R9,
+                PReg::R8,
+                PReg::Rdi,
+                PReg::Rsi,
+                PReg::Rdx,
+                PReg::Rcx,
+                PReg::Rax,
+            ]
         } else {
-            None
+            vec![
+                PReg::R9,
+                PReg::R8,
+                PReg::Rdi,
+                PReg::Rsi,
+                PReg::Rdx,
+                PReg::Rcx,
+                PReg::Rax,
+            ]
+        };
+        let mut free_callee: Vec<PReg> = vec![
+            PReg::R15,
+            PReg::R14,
+            PReg::R13,
+            PReg::R12,
+            PReg::Rbx,
+        ];
+        let mut cur_used_callee: Vec<PReg> = Vec::new();
+        let mut cur_spill_cursor = if spill_first {
+            0u32
+        } else {
+            mfunc.local_frame_bytes
+        };
+        let mut cur_stats = RegAllocStats {
+            vregs_total: intervals.len() as u32 + pre_remat_count,
+            vregs_rematerialized: pre_remat_count,
+            ..Default::default()
         };
 
-        let reg = picked.or_else(|| {
-            if iv.crosses_call {
-                free_callee.pop()
+        let alloc_spill = |iv_start: u32,
+                           iv_end: u32,
+                           cursor: &mut u32,
+                           free_spills: &mut Vec<(u32, i32)>,
+                           active_spills: &mut Vec<(u32, i32)>|
+         -> i32 {
+            let off = if let Some(pos) = free_spills.iter().position(|&(ended, _)| ended < iv_start) {
+                free_spills.swap_remove(pos).1
             } else {
-                free_caller.pop().or_else(|| free_callee.pop())
-            }
-        });
+                *cursor = align_up(*cursor, 8) + 8;
+                -(*cursor as i32)
+            };
+            active_spills.push((iv_end, off));
+            off
+        };
 
-        if let Some(pr) = reg {
-            if pr.is_callee_saved() && !used_callee.contains(&pr) {
-                used_callee.push(pr);
+        let pop_avoiding = |pool: &mut Vec<PReg>, avoid: Option<PReg>| -> Option<PReg> {
+            if let Some(av) = avoid
+                && pool.len() > 1
+                && let Some(pos) = pool.iter().rposition(|&r| r != av)
+            {
+                return Some(pool.remove(pos));
             }
-            locations[iv.vreg.0 as usize] = Location::Reg(pr);
-            active.push((iv, pr));
-            stats.vregs_in_regs += 1;
-        } else if let Some(imm) = iv.remat_const {
-            // Zero-spill constant rematerialization (Issue #24 P1.5)!
-            locations[iv.vreg.0 as usize] = Location::Remat(imm);
-            stats.vregs_rematerialized += 1;
-        } else {
-            // Pick victim to spill: in HotLoop tier prefer evicting lower loop-weight or
-            // rematerializable constants; in FastScalar evict furthest end point.
-            let victim_idx = active
-                .iter()
-                .enumerate()
-                .filter(|(_, (_a, pr))| !iv.crosses_call || pr.is_callee_saved())
-                .filter(|(_, (a, _))| {
-                    if mfunc.tier == FuncTier::HotLoop {
-                        a.remat_const.is_some() || a.spill_weight < iv.spill_weight
-                    } else {
-                        a.end > iv.end
-                    }
-                })
-                .min_by_key(|(_, (a, _))| {
-                    if mfunc.tier == FuncTier::HotLoop {
-                        (if a.remat_const.is_some() { 0 } else { 1 }, a.spill_weight)
-                    } else {
-                        (0, u64::MAX - u64::from(a.end))
-                    }
-                })
-                .map(|(i, _)| i);
+            pool.pop()
+        };
 
-            if let Some(vi) = victim_idx {
-                let (victim_iv, pr) = active.swap_remove(vi);
-                if let Some(vimm) = victim_iv.remat_const {
-                    locations[victim_iv.vreg.0 as usize] = Location::Remat(vimm);
-                    stats.vregs_rematerialized += 1;
+        for &iv in &intervals {
+            // Expire finished register intervals AND finished spill slots!
+            let mut idx = 0;
+            while idx < active.len() {
+                if active[idx].0.end <= iv.start && active[idx].0.start < iv.start {
+                    let (_, pr) = active.swap_remove(idx);
+                    if pr.is_callee_saved() {
+                        free_callee.push(pr);
+                    } else {
+                        free_caller.push(pr);
+                    }
                 } else {
-                    let off = alloc_spill(&mut spill_cursor);
-                    locations[victim_iv.vreg.0 as usize] = Location::Spill(off);
-                    stats.vregs_spilled += 1;
+                    idx += 1;
+                }
+            }
+            let mut sidx = 0;
+            while sidx < active_spills.len() {
+                if active_spills[sidx].0 < iv.start {
+                    let (ended, off) = active_spills.swap_remove(sidx);
+                    free_spills.push((ended, off));
+                } else {
+                    sidx += 1;
+                }
+            }
+
+            let avoid_pr = avoid_partner[iv.vreg.0 as usize]
+                .and_then(|ap| match locations[ap.0 as usize] {
+                    Location::Reg(pr) => Some(pr),
+                    _ => None,
+                })
+                .or_else(|| avoid_rcx[iv.vreg.0 as usize].then_some(PReg::Rcx));
+            let effective_hint = iv.hint.or_else(|| {
+                coalesce_partner[iv.vreg.0 as usize].and_then(|partner| {
+                    match locations[partner.0 as usize] {
+                        Location::Reg(pr) if Some(pr) != avoid_pr => Some(pr),
+                        _ => None,
+                    }
+                })
+            });
+            let is_reg_allowed = |r: PReg| -> bool {
+                (!iv.crosses_call || r.is_callee_saved())
+                    && (!iv.crosses_div || (r != PReg::Rax && r != PReg::Rdx))
+            };
+            let picked = if let Some(hint) = effective_hint
+                && Some(hint) != avoid_pr
+                && is_reg_allowed(hint)
+            {
+                if let Some(p) = free_caller.iter().position(|&r| r == hint) {
+                    Some(free_caller.swap_remove(p))
+                } else if let Some(p) = free_callee.iter().position(|&r| r == hint) {
+                    Some(free_callee.swap_remove(p))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let pop_filtered = |pool: &mut Vec<PReg>| -> Option<PReg> {
+                if let Some(av) = avoid_pr
+                    && let Some(pos) = pool.iter().rposition(|&r| r != av && is_reg_allowed(r))
+                {
+                    return Some(pool.remove(pos));
+                }
+                if let Some(pos) = pool.iter().rposition(|&r| is_reg_allowed(r)) {
+                    return Some(pool.remove(pos));
+                }
+                None
+            };
+
+            let reg = picked.or_else(|| {
+                if iv.crosses_call {
+                    pop_filtered(&mut free_callee)
+                } else if iv.crosses_div {
+                    pop_filtered(&mut free_caller).or_else(|| pop_filtered(&mut free_callee))
+                } else {
+                    pop_avoiding(&mut free_caller, avoid_pr)
+                        .or_else(|| pop_avoiding(&mut free_callee, avoid_pr))
+                }
+            });
+
+            if let Some(pr) = reg {
+                if pr.is_callee_saved() && !cur_used_callee.contains(&pr) {
+                    cur_used_callee.push(pr);
                 }
                 locations[iv.vreg.0 as usize] = Location::Reg(pr);
                 active.push((iv, pr));
+                cur_stats.vregs_in_regs += 1;
+            } else if let Some(imm) = iv.remat_const {
+                locations[iv.vreg.0 as usize] = Location::Remat(imm);
+                cur_stats.vregs_rematerialized += 1;
+            } else if let Some(sidx) = iv.remat_sym {
+                locations[iv.vreg.0 as usize] = Location::RematSym(sidx);
+                cur_stats.vregs_rematerialized += 1;
             } else {
-                let off = alloc_spill(&mut spill_cursor);
-                locations[iv.vreg.0 as usize] = Location::Spill(off);
-                stats.vregs_spilled += 1;
+                let victim_idx = active
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_a, pr))| is_reg_allowed(*pr))
+                    .filter(|(_, (a, _))| {
+                        if mfunc.tier == FuncTier::HotLoop {
+                            a.remat_const.is_some()
+                                || a.remat_sym.is_some()
+                                || a.spill_weight < iv.spill_weight
+                        } else {
+                            a.end > iv.end
+                        }
+                    })
+                    .min_by_key(|(_, (a, _))| {
+                        if mfunc.tier == FuncTier::HotLoop {
+                            (
+                                if a.remat_const.is_some() || a.remat_sym.is_some() {
+                                    0
+                                } else {
+                                    1
+                                },
+                                a.spill_weight,
+                            )
+                        } else {
+                            (0, u64::MAX - u64::from(a.end))
+                        }
+                    })
+                    .map(|(i, _)| i);
+
+                if let Some(vi) = victim_idx {
+                    let (victim_iv, pr) = active.swap_remove(vi);
+                    if let Some(vimm) = victim_iv.remat_const {
+                        locations[victim_iv.vreg.0 as usize] = Location::Remat(vimm);
+                        cur_stats.vregs_rematerialized += 1;
+                    } else if let Some(sidx) = victim_iv.remat_sym {
+                        locations[victim_iv.vreg.0 as usize] = Location::RematSym(sidx);
+                        cur_stats.vregs_rematerialized += 1;
+                    } else {
+                        let off = alloc_spill(
+                            victim_iv.start,
+                            victim_iv.end,
+                            &mut cur_spill_cursor,
+                            &mut free_spills,
+                            &mut active_spills,
+                        );
+                        locations[victim_iv.vreg.0 as usize] = Location::Spill(off);
+                        cur_stats.vregs_spilled += 1;
+                    }
+                    locations[iv.vreg.0 as usize] = Location::Reg(pr);
+                    active.push((iv, pr));
+                } else {
+                    let off = alloc_spill(
+                        iv.start,
+                        iv.end,
+                        &mut cur_spill_cursor,
+                        &mut free_spills,
+                        &mut active_spills,
+                    );
+                    locations[iv.vreg.0 as usize] = Location::Spill(off);
+                    cur_stats.vregs_spilled += 1;
+                }
             }
         }
+
+        if !allow_r10
+            || (cur_stats.vregs_spilled == 0 && cur_stats.vregs_rematerialized == pre_remat_count)
+        {
+            final_locations = locations;
+            used_callee = cur_used_callee;
+            spill_cursor = cur_spill_cursor;
+            stats = cur_stats;
+            r10_is_scratch = !allow_r10;
+            break;
+        }
     }
+    let locations = final_locations;
 
     used_callee.sort_by_key(|r| *r as u8);
     mfunc.used_callee_saved = used_callee;
-    mfunc.total_frame_bytes = align_up(spill_cursor, 16);
+    let local_shift = if spill_first && spill_cursor > 0 {
+        align_up(spill_cursor, 16) as i32
+    } else {
+        0
+    };
+    mfunc.total_frame_bytes = if spill_first {
+        align_up(local_shift as u32 + mfunc.local_frame_bytes, 16)
+    } else {
+        align_up(spill_cursor, 16)
+    };
     stats.callee_saved_used = mfunc.used_callee_saved.len() as u32;
 
-    // 3. Rewrite all virtual instructions into pure physical-register x86-64 instructions.
-    //    `R11` is reserved as scratch; `R10` serves as secondary scratch only when loading
-    //    spilled operands (guaranteed non-overlapping within a single rewritten instruction).
+    // 4. Rewrite all virtual instructions into pure physical-register x86-64 instructions.
+    //    `R11` and `R10` are strictly reserved clobber-free scratches.
     let old_blocks = std::mem::take(&mut mfunc.blocks);
     let mut new_blocks = Vec::with_capacity(old_blocks.len());
-    for blk in old_blocks {
+    for mut blk in old_blocks {
+        if local_shift > 0 {
+            for inst in &mut blk.insts {
+                shift_local_rbp_offsets(inst, local_shift);
+            }
+        }
         let mut out = Vec::with_capacity(blk.insts.len());
         for inst in blk.insts {
-            rewrite_inst(inst, &locations, &mut out);
+            rewrite_inst(inst, &locations, &remat_syms, &read_count, &mut out);
         }
-        peephole_phys_block(&mut out);
+        peephole_phys_block(&mut out, r10_is_scratch);
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,
             is_cold: blk.is_cold,
+            is_diverging: blk.is_diverging,
             insts: out,
         });
     }
     mfunc.blocks = new_blocks;
+    // Post-allocation physical tail merging & zero-frame `jmp ret -> ret` folding!
+    post_alloc_cfg_cleanup(mfunc);
     stats
 }
 
-/// Fast local physical-register peephole after allocation:
-/// removes redundant back-to-back `mov a, b; mov b, a` and identical duplicate `mov`s.
-fn peephole_phys_block(insts: &mut Vec<MInst>) {
-    let mut out = Vec::with_capacity(insts.len());
-    for inst in insts.drain(..) {
-        if let MInst::Mov { dst, src } = inst {
-            if dst == src {
+fn shift_mem_if_local(mem: &mut MemOp, shift: i32) {
+    if mem.base == Reg::Phys(PReg::Rbp) && mem.disp < 0 {
+        mem.disp -= shift;
+    }
+}
+
+fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
+    match inst {
+        MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset -= shift,
+        MInst::Load { mem, .. }
+        | MInst::Store { mem, .. }
+        | MInst::StoreImm { mem, .. }
+        | MInst::Lea { mem, .. }
+        | MInst::CmpRM { mem, .. }
+        | MInst::CmpMI { mem, .. }
+        | MInst::AluRM { mem, .. } => shift_mem_if_local(mem, shift),
+        _ => {}
+    }
+}
+
+/// Post-regalloc physical CFG cleanup:
+/// 1. For 0-epilogue leaf functions (`total_frame_bytes == 0 && used_callee_saved.is_empty() && !has_calls`),
+///    replace `Jmp { target: ret_blk }` where `ret_blk` is `[Ret]` (1B) directly with `Ret`!
+/// 2. Merge byte-identical physical tail blocks (`Trap`, `Ret`, `TailCallDirect`, `Jmp` up to 10 insts).
+fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
+    let zero_epilogue = mfunc.total_frame_bytes == 0
+        && mfunc.used_callee_saved.is_empty()
+        && !mfunc.has_calls;
+
+    if zero_epilogue && mfunc.blocks.len() >= 2 {
+        let mut bare_rets: HashMap<u32, Vec<MInst>> = HashMap::default();
+        for blk in &mfunc.blocks {
+            if blk.insts.len() == 1 && matches!(blk.insts[0], MInst::Ret { .. }) {
+                bare_rets.insert(blk.label, blk.insts.clone());
+            }
+        }
+        if !bare_rets.is_empty() {
+            for blk in &mut mfunc.blocks {
+                if let Some(MInst::Jmp { target }) = blk.insts.last()
+                    && let Some(ret_seq) = bare_rets.get(target)
+                {
+                    blk.insts.pop();
+                    blk.insts.extend_from_slice(ret_seq);
+                }
+            }
+        }
+    }
+
+    // Merge identical physical tail blocks across the function!
+    if mfunc.blocks.len() < 2 {
+        return;
+    }
+    let mut remap: HashMap<u32, u32> = HashMap::default();
+    let mut seen: Vec<(u32, usize)> = Vec::new();
+    for (bi, blk) in mfunc.blocks.iter().enumerate() {
+        if bi == 0 {
+            continue;
+        }
+        // Never remove a block that the preceding block falls through into!
+        let prev_falls_through = !mfunc.blocks[bi - 1].is_diverging
+            && !matches!(
+                mfunc.blocks[bi - 1].insts.last(),
+                Some(MInst::Jmp { .. } | MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. })
+            );
+        if prev_falls_through {
+            continue;
+        }
+        let is_tail = blk.is_diverging
+            || matches!(
+                blk.insts.last(),
+                Some(MInst::Trap | MInst::Ret { .. } | MInst::TailCallDirect { .. } | MInst::Jmp { .. })
+            );
+        if !is_tail || blk.insts.is_empty() || blk.insts.len() > 10 {
+            continue;
+        }
+        if let Some(&(canon, _)) = seen
+            .iter()
+            .find(|&&(_, prev_bi)| mfunc.blocks[prev_bi].insts == blk.insts)
+        {
+            if blk.label != canon {
+                remap.insert(blk.label, canon);
+            }
+        } else {
+            seen.push((blk.label, bi));
+        }
+    }
+    if !remap.is_empty() {
+        for blk in &mut mfunc.blocks {
+            for inst in &mut blk.insts {
+                match inst {
+                    MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                        if let Some(&c) = remap.get(target) {
+                            *target = c;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        mfunc.blocks.retain(|b| !remap.contains_key(&b.label));
+    }
+
+    // Generalized Physical Tail-Suffix Merging (`MachineBranchFolding`):
+    // Merge shared trailing straight-line instruction sequences across terminating/diverging
+    // blocks (panic tails, `Err`/`None` returns, shared epilogues) into a single shared suffix!
+    tail_merge_phys_blocks(mfunc);
+
+    // Strip trampoline `[Jmp t]` redirects and redundant fallthrough `Jmp next_block` (`jmp +0`)!
+    let mut tramp: HashMap<u32, u32> = HashMap::default();
+    for (bi, blk) in mfunc.blocks.iter().enumerate() {
+        if bi != 0 && blk.insts.len() == 1
+            && let MInst::Jmp { target } = blk.insts[0]
+            && target != blk.label
+        {
+            tramp.insert(blk.label, target);
+        }
+    }
+    if !tramp.is_empty() {
+        for blk in &mut mfunc.blocks {
+            for inst in &mut blk.insts {
+                match inst {
+                    MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                        let mut cur = *target;
+                        for _ in 0..8 {
+                            if let Some(&next) = tramp.get(&cur) {
+                                cur = next;
+                            } else {
+                                break;
+                            }
+                        }
+                        *target = cur;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Prune any completely unreachable blocks (e.g. a bare `ret` block whose jumps were all inlined!).
+    let mut referenced = vec![false; mfunc.blocks.len()];
+    let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
+    for (bi, blk) in mfunc.blocks.iter().enumerate() {
+        lbl_to_bi.insert(blk.label, bi);
+    }
+    let mut stack = vec![0usize];
+    while let Some(bi) = stack.pop() {
+        if referenced[bi] {
+            continue;
+        }
+        referenced[bi] = true;
+        let mut falls_through = !mfunc.blocks[bi].is_diverging;
+        for inst in &mfunc.blocks[bi].insts {
+            match inst {
+                MInst::Jmp { target } => {
+                    if let Some(&ti) = lbl_to_bi.get(target) {
+                        stack.push(ti);
+                    }
+                    falls_through = false;
+                }
+                MInst::Jcc { target, .. } => {
+                    if let Some(&ti) = lbl_to_bi.get(target) {
+                        stack.push(ti);
+                    }
+                }
+                MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. } => {
+                    falls_through = false;
+                }
+                _ => {}
+            }
+        }
+        if falls_through && bi + 1 < mfunc.blocks.len() {
+            stack.push(bi + 1);
+        }
+    }
+    if referenced.iter().any(|&r| !r) {
+        let mut keep = Vec::with_capacity(mfunc.blocks.len());
+        for (bi, blk) in mfunc.blocks.drain(..).enumerate() {
+            if referenced[bi] {
+                keep.push(blk);
+            }
+        }
+        mfunc.blocks = keep;
+    }
+
+    // Strip zero-offset fallthrough `Jmp`/`Jcc` targeting the immediately following block
+    // (and any dead `Cmp`/`Test` whose sole consumer was that stripped `Jcc`)!
+    for bi in 0..mfunc.blocks.len().saturating_sub(1) {
+        let next_lbl = mfunc.blocks[bi + 1].label;
+        while let Some(last) = mfunc.blocks[bi].insts.last() {
+            match *last {
+                MInst::Jmp { target } if target == next_lbl => {
+                    mfunc.blocks[bi].insts.pop();
+                }
+                MInst::Jcc { target, .. } if target == next_lbl => {
+                    mfunc.blocks[bi].insts.pop();
+                    if matches!(
+                        mfunc.blocks[bi].insts.last(),
+                        Some(
+                            MInst::CmpRR { .. }
+                                | MInst::CmpRI { .. }
+                                | MInst::CmpRM { .. }
+                                | MInst::CmpMI { .. }
+                                | MInst::TestRI { .. }
+                        )
+                    ) {
+                        mfunc.blocks[bi].insts.pop();
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
+    match inst {
+        MInst::Ret { .. } => epilogue_bytes,
+        MInst::TailCallDirect { .. } => epilogue_bytes.saturating_sub(1) + 5,
+        MInst::MFence => 3,
+        MInst::Trap => 2,
+        MInst::CallDirect { .. } => 5,
+        MInst::CallIndirect { .. } => 3,
+        MInst::LeaSymbol { .. } => 7,
+        MInst::MovImm { imm, .. } => {
+            if *imm == 0 {
+                2
+            } else if u32::try_from(*imm).is_ok() {
+                5
+            } else {
+                10
+            }
+        }
+        MInst::StoreImm { .. } => 7,
+        MInst::Load { .. }
+        | MInst::Store { .. }
+        | MInst::Lea { .. }
+        | MInst::CmpRM { .. }
+        | MInst::CmpMI { .. }
+        | MInst::AluRM { .. } => 4,
+        MInst::Jmp { .. } | MInst::Mov32 { .. } => 2,
+        MInst::Nop => 0,
+        _ => 3,
+    }
+}
+
+fn is_non_branch_phys_inst(inst: &MInst) -> bool {
+    !matches!(
+        inst,
+        MInst::Jmp { .. }
+            | MInst::Jcc { .. }
+            | MInst::Ret { .. }
+            | MInst::Trap
+            | MInst::TailCallDirect { .. }
+    )
+}
+
+/// Generalized physical tail-suffix merging (`MachineBranchFolding`):
+/// Identifies non-fallthrough blocks sharing a common trailing suffix of straight-line
+/// physical instructions (panic calls, `Err`/`None` returns, shared epilogues), splits the
+/// canonical block with zero fallthrough overhead, and replaces duplicate suffixes with `Jmp`.
+fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
+    if mfunc.blocks.len() < 2 {
+        return;
+    }
+    let has_frame = mfunc.total_frame_bytes > 0;
+    let has_cs = !mfunc.used_callee_saved.is_empty();
+    let epilogue_bytes = 1
+        + mfunc.used_callee_saved.len() * 2
+        + if has_frame {
+            5
+        } else if mfunc.has_calls && (mfunc.used_callee_saved.len() % 2 == 0) {
+            1
+        } else if has_cs {
+            0
+        } else {
+            0
+        };
+
+    for _round in 0..24 {
+        let eligible: Vec<usize> = mfunc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                !b.insts.is_empty()
+                    && (b.is_diverging
+                        || matches!(
+                            b.insts.last(),
+                            Some(
+                                MInst::Ret { .. }
+                                    | MInst::Trap
+                                    | MInst::TailCallDirect { .. }
+                                    | MInst::Jmp { .. }
+                            )
+                        ))
+                    && !matches!(b.insts.last(), Some(MInst::Jcc { .. }))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if eligible.len() < 2 || eligible.len() > 384 {
+            break;
+        }
+
+        // Find the `(canon_bi, suffix_len, matching_other_bis)` with maximum estimated byte savings.
+        let mut best: Option<(usize, usize, usize, Vec<usize>)> = None; // (savings, canon, k, others)
+
+        for idx_a in 0..eligible.len() {
+            let bi = eligible[idx_a];
+            let a_insts = &mfunc.blocks[bi].insts;
+            let a_last = a_insts.last().unwrap();
+            // Quick scan for other blocks ending in the exact same last instruction.
+            let mut max_k = 0usize;
+            for &bj in &eligible[idx_a + 1..] {
+                let b_insts = &mfunc.blocks[bj].insts;
+                if b_insts.last() != Some(a_last) {
+                    continue;
+                }
+                let mut k = 1usize;
+                let limit = a_insts.len().min(b_insts.len());
+                while k < limit {
+                    let ai = &a_insts[a_insts.len() - 1 - k];
+                    let bi_inst = &b_insts[b_insts.len() - 1 - k];
+                    if ai == bi_inst && is_non_branch_phys_inst(ai) {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if k > max_k {
+                    max_k = k;
+                }
+            }
+            if max_k == 0 {
                 continue;
             }
-            if let Some(&MInst::Mov {
-                dst: prev_d,
-                src: prev_s,
-            }) = out.last()
-                && ((prev_d == src && prev_s == dst) || (prev_d == dst && prev_s == src))
-            {
+            // Test both `max_k` (longest match) and shorter `k` (in case more blocks share a shorter suffix).
+            let tried_ks = [max_k, max_k.min(2), 1];
+            for k in tried_ks {
+                if k == 0 || k > a_insts.len() {
+                    continue;
+                }
+                if k == 1 && !matches!(a_last, MInst::Ret { .. } | MInst::TailCallDirect { .. }) {
+                    continue;
+                }
+                let suffix = &a_insts[a_insts.len() - k..];
+                let suffix_bytes: usize = suffix
+                    .iter()
+                    .map(|inst| est_phys_inst_bytes(inst, epilogue_bytes))
+                    .sum();
+                // Require at least 6 bytes in the shared suffix so a short `Jmp` wins!
+                if suffix_bytes < 6 {
+                    continue;
+                }
+                let mut group = Vec::new();
+                for &bj in &eligible {
+                    if bj == bi {
+                        continue;
+                    }
+                    let b_insts = &mfunc.blocks[bj].insts;
+                    if b_insts.len() >= k && &b_insts[b_insts.len() - k..] == suffix {
+                        group.push(bj);
+                    }
+                }
+                if group.is_empty() {
+                    continue;
+                }
+                let savings = group.len() * suffix_bytes.saturating_sub(3);
+                if savings == 0 {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| savings > b.0) {
+                    best = Some((savings, bi, k, group));
+                }
+            }
+        }
+
+        let Some((_, canon_bi, k, others)) = best else {
+            break;
+        };
+
+        // Check if any non-entry block in the group IS already the exact suffix!
+        // Never reuse block 0 as a jump target (encode.rs prepends the prologue at block 0!).
+        let existing_full = std::iter::once(canon_bi)
+            .chain(others.iter().copied())
+            .find(|&bi| bi != 0 && mfunc.blocks[bi].insts.len() == k);
+
+        if let Some(target_bi) = existing_full {
+            let target_lbl = mfunc.blocks[target_bi].label;
+            for bi in std::iter::once(canon_bi).chain(others.into_iter()) {
+                if bi == target_bi {
+                    continue;
+                }
+                let new_len = mfunc.blocks[bi].insts.len() - k;
+                mfunc.blocks[bi].insts.truncate(new_len);
+                mfunc.blocks[bi].insts.push(MInst::Jmp { target: target_lbl });
+                mfunc.blocks[bi].is_diverging = false;
+            }
+        } else {
+            // Split `canon_bi` right before its last `k` instructions into a fresh fallthrough block!
+            let max_label = mfunc.blocks.iter().map(|b| b.label).max().unwrap_or(0);
+            let new_lbl = max_label + 1;
+            let split_at = mfunc.blocks[canon_bi].insts.len() - k;
+            let suffix = mfunc.blocks[canon_bi].insts.split_off(split_at);
+            let new_blk = MBlock {
+                label: new_lbl,
+                loop_depth: mfunc.blocks[canon_bi].loop_depth,
+                is_cold: mfunc.blocks[canon_bi].is_cold,
+                is_diverging: mfunc.blocks[canon_bi].is_diverging,
+                insts: suffix,
+            };
+            mfunc.blocks[canon_bi].is_diverging = false;
+            for bi in others {
+                let new_len = mfunc.blocks[bi].insts.len() - k;
+                mfunc.blocks[bi].insts.truncate(new_len);
+                mfunc.blocks[bi].insts.push(MInst::Jmp { target: new_lbl });
+                mfunc.blocks[bi].is_diverging = false;
+            }
+            mfunc.blocks.insert(canon_bi + 1, new_blk);
+        }
+    }
+}
+
+/// Fast local physical-register peephole after allocation:
+/// removes redundant `mov a, a`, `mov a, b; mov b, a`, duplicate `mov`, and folds
+/// `mov_imm/lea_sym/load %tmp; mov %tmp, %dst` when `%tmp` is a scratch or dead right before `Call`.
+fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool) {
+    let is_scratch = |r: Reg| -> bool {
+        r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
+    };
+    let mut out = Vec::with_capacity(insts.len());
+    for inst in insts.drain(..) {
+        match inst {
+            MInst::Mov { dst, src } => {
+                if dst == src {
+                    continue;
+                }
+                if let Some(&MInst::Mov {
+                    dst: prev_d,
+                    src: prev_s,
+                }) = out.last()
+                    && ((prev_d == src && prev_s == dst) || (prev_d == dst && prev_s == src))
+                {
+                    continue;
+                }
+                // Fold `MovImm/LeaSymbol/Load/Mov -> scratch; Mov dst, scratch` directly into `dst`!
+                if is_scratch(src) {
+                    match out.last_mut() {
+                        Some(MInst::MovImm { dst: pd, .. }) if *pd == src => {
+                            *pd = dst;
+                            continue;
+                        }
+                        Some(MInst::LeaSymbol { dst: pd, .. }) if *pd == src => {
+                            *pd = dst;
+                            continue;
+                        }
+                        Some(MInst::Load { dst: pd, .. }) if *pd == src => {
+                            *pd = dst;
+                            continue;
+                        }
+                        Some(MInst::Mov { dst: pd, src: ps }) if *pd == src => {
+                            if dst == *ps {
+                                out.pop();
+                            } else {
+                                *pd = dst;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                // Dead pure overwrite: `Mov/MovImm/Lea/LeaSymbol d, _; Mov d, s` (with `s != d`)
+                if matches!(
+                    out.last(),
+                    Some(
+                        MInst::Mov { dst: pd, .. }
+                            | MInst::MovImm { dst: pd, .. }
+                            | MInst::Lea { dst: pd, .. }
+                            | MInst::LeaSymbol { dst: pd, .. }
+                    ) if *pd == dst
+                ) {
+                    out.pop();
+                }
+                out.push(MInst::Mov { dst, src });
+            }
+            // Fuse `Mov d, s; AluRI(Add|Sub|Imul|Shl1, d, d, imm)` -> 3-operand `AluRI(op, d, s, imm)`
+            // so `encode.rs` emits 1 compact `lea d, [s + imm]` / `imul d, s, imm` (3-4B vs 7-10B)!
+            MInst::AluRI {
+                op,
+                dst,
+                lhs,
+                imm,
+                is_32,
+            } => {
+                if dst == lhs
+                    && (matches!(
+                        op,
+                        crate::codegen::isel::AluOp::Add
+                            | crate::codegen::isel::AluOp::Sub
+                            | crate::codegen::isel::AluOp::Imul
+                    ) || (op == crate::codegen::isel::AluOp::Shl && imm == 1))
+                    && let Some(&MInst::Mov { dst: md, src: ms }) = out.last()
+                    && md == dst
+                    && ms != dst
+                {
+                    out.pop();
+                    out.push(MInst::AluRI {
+                        op,
+                        dst,
+                        lhs: ms,
+                        imm,
+                        is_32,
+                    });
+                    continue;
+                }
+                out.push(MInst::AluRI {
+                    op,
+                    dst,
+                    lhs,
+                    imm,
+                    is_32,
+                });
+            }
+            // Fuse `Mov d, s; AluRR(Add, d, d, r)` -> 3-operand `lea d, [s + r]`!
+            MInst::AluRR {
+                op,
+                dst,
+                lhs,
+                rhs,
+                is_32,
+            } => {
+                if op == crate::codegen::isel::AluOp::Add
+                    && dst == lhs
+                    && rhs != dst
+                    && let Some(&MInst::Mov { dst: md, src: ms }) = out.last()
+                    && md == dst
+                    && ms != dst
+                {
+                    out.pop();
+                    out.push(MInst::AluRR {
+                        op,
+                        dst,
+                        lhs: ms,
+                        rhs,
+                        is_32,
+                    });
+                    continue;
+                }
+                out.push(MInst::AluRR {
+                    op,
+                    dst,
+                    lhs,
+                    rhs,
+                    is_32,
+                });
+            }
+            // Fold `MovImm scratch, imm32; Store [mem], scratch` -> direct `StoreImm [mem], imm32`!
+            MInst::Store { mem, src, bytes } => {
+                if is_scratch(src)
+                    && mem.base != src
+                    && mem.index.is_none_or(|(ir, _)| ir != src)
+                    && let Some(&MInst::MovImm { dst: pd, imm }) = out.last()
+                    && pd == src
+                    && let Ok(i32v) = i32::try_from(imm)
+                {
+                    out.pop();
+                    out.push(MInst::StoreImm {
+                        mem,
+                        imm: i32v,
+                        bytes,
+                    });
+                    continue;
+                }
+                out.push(MInst::Store { mem, src, bytes });
+            }
+            // Fold `MovImm scratch, imm32; CmpRR lhs, scratch` -> `CmpRI lhs, imm32`!
+            MInst::CmpRR { lhs, rhs, is_32 } => {
+                if is_scratch(rhs)
+                    && lhs != rhs
+                    && let Some(&MInst::MovImm { dst: pd, imm }) = out.last()
+                    && pd == rhs
+                    && let Ok(i32v) = i32::try_from(imm)
+                {
+                    out.pop();
+                    out.push(MInst::CmpRI {
+                        lhs,
+                        imm: i32v,
+                        is_32,
+                    });
+                    continue;
+                }
+                out.push(MInst::CmpRR { lhs, rhs, is_32 });
+            }
+            // Eliminate immediate redundant reload right after a matching store:
+            // `Store [mem], s (8B); Load d, [mem] (8B)` -> `Store [mem], s; Mov d, s` (or drop if `d == s`)!
+            MInst::Load { dst, mem, bytes } => {
+                if let Some(&MInst::Store {
+                    mem: sm,
+                    src: ss,
+                    bytes: sb,
+                }) = out.last()
+                    && sm == mem
+                    && sb == bytes
+                    && bytes >= 4
+                {
+                    if dst != ss {
+                        out.push(MInst::Mov { dst, src: ss });
+                    }
+                    continue;
+                }
+                if let Some(&MInst::Load {
+                    dst: pd,
+                    mem: pm,
+                    bytes: pb,
+                }) = out.last()
+                    && pm == mem
+                    && pb == bytes
+                    && pm.base != pd
+                    && pm.index.is_none_or(|(ir, _)| ir != pd)
+                {
+                    if dst != pd {
+                        out.push(MInst::Mov { dst, src: pd });
+                    }
+                    continue;
+                }
+                out.push(MInst::Load { dst, mem, bytes });
+            }
+            other => out.push(other),
+        }
+    }
+
+    // Pass 1.5: Intra-block physical register constant & memory-load forwarding cache!
+    // Eliminates repeated `[rbp-off]` spill reloads, `Store [rbp-off], r; ...; Load d, [rbp-off]`,
+    // and duplicate `MovImm` separated by non-clobbering instructions (`cmp`/`lea`/`sub`/`mov`).
+    let mut mem_cache: Vec<(MemOp, u8, PReg, bool)> = Vec::new(); // (mem, bytes, reg, from_store)
+    let mut reg_imm: [Option<i64>; 16] = [None; 16];
+    let mut cached_out = Vec::with_capacity(out.len());
+
+    let inval_reg = |p: PReg,
+                     mc: &mut Vec<(MemOp, u8, PReg, bool)>,
+                     ri: &mut [Option<i64>; 16]| {
+        ri[p as usize] = None;
+        mc.retain(|&(m, _, r, _)| {
+            r != p
+                && m.base != Reg::Phys(p)
+                && m.index.is_none_or(|(ir, _)| ir != Reg::Phys(p))
+        });
+    };
+    let inval_mem_write =
+        |wmem: MemOp, wbytes: u8, mc: &mut Vec<(MemOp, u8, PReg, bool)>| {
+            if wmem.base == Reg::Phys(PReg::Rbp) && wmem.index.is_none() {
+                let w_lo = wmem.disp as i64;
+                let w_hi = w_lo + wbytes as i64;
+                mc.retain(|&(m, b, _, _)| {
+                    if m.base != Reg::Phys(PReg::Rbp) || m.index.is_some() {
+                        return false;
+                    }
+                    let m_lo = m.disp as i64;
+                    let m_hi = m_lo + b as i64;
+                    !(w_lo < m_hi && m_lo < w_hi)
+                });
+            } else {
+                mc.clear();
+            }
+        };
+
+    for inst in out {
+        match inst {
+            MInst::Load {
+                dst: Reg::Phys(d),
+                mem,
+                bytes,
+            } => {
+                if let Some(&(_, _, cached_reg, from_store)) =
+                    mem_cache.iter().find(|&&(m, b, _, _)| m == mem && b == bytes)
+                {
+                    if from_store && bytes == 4 {
+                        // A 4-byte Store only wrote low 32 bits; 4-byte Load must zero-extend!
+                        inval_reg(d, &mut mem_cache, &mut reg_imm);
+                        cached_out.push(MInst::Mov32 {
+                            dst: Reg::Phys(d),
+                            src: Reg::Phys(cached_reg),
+                        });
+                        if mem.base != Reg::Phys(d)
+                            && mem.index.is_none_or(|(ir, _)| ir != Reg::Phys(d))
+                        {
+                            mem_cache.push((mem, bytes, d, false));
+                        }
+                    } else if d == cached_reg {
+                        // Exact value already in `d`!
+                    } else {
+                        let cached_imm = reg_imm[cached_reg as usize];
+                        inval_reg(d, &mut mem_cache, &mut reg_imm);
+                        reg_imm[d as usize] = cached_imm;
+                        cached_out.push(MInst::Mov {
+                            dst: Reg::Phys(d),
+                            src: Reg::Phys(cached_reg),
+                        });
+                        if mem.base != Reg::Phys(d)
+                            && mem.index.is_none_or(|(ir, _)| ir != Reg::Phys(d))
+                        {
+                            mem_cache.push((mem, bytes, d, false));
+                        }
+                    }
+                    continue;
+                }
+                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                if mem.base != Reg::Phys(d)
+                    && mem.index.is_none_or(|(ir, _)| ir != Reg::Phys(d))
+                {
+                    mem_cache.push((mem, bytes, d, false));
+                }
+                cached_out.push(MInst::Load {
+                    dst: Reg::Phys(d),
+                    mem,
+                    bytes,
+                });
+            }
+            MInst::Store {
+                mem,
+                src: Reg::Phys(s),
+                bytes,
+            } => {
+                inval_mem_write(mem, bytes, &mut mem_cache);
+                if bytes == 8 || bytes == 4 {
+                    mem_cache.push((mem, bytes, s, true));
+                }
+                cached_out.push(MInst::Store {
+                    mem,
+                    src: Reg::Phys(s),
+                    bytes,
+                });
+            }
+            MInst::StoreImm { mem, imm, bytes } => {
+                inval_mem_write(mem, bytes, &mut mem_cache);
+                cached_out.push(MInst::StoreImm { mem, imm, bytes });
+            }
+            MInst::MovImm {
+                dst: Reg::Phys(d),
+                imm,
+            } => {
+                if reg_imm[d as usize] == Some(imm) {
+                    continue;
+                }
+                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                reg_imm[d as usize] = Some(imm);
+                cached_out.push(MInst::MovImm {
+                    dst: Reg::Phys(d),
+                    imm,
+                });
+            }
+            MInst::Mov {
+                dst: Reg::Phys(d),
+                src: Reg::Phys(s),
+            } => {
+                if d == s {
+                    continue;
+                }
+                let s_imm = reg_imm[s as usize];
+                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                reg_imm[d as usize] = s_imm;
+                cached_out.push(MInst::Mov {
+                    dst: Reg::Phys(d),
+                    src: Reg::Phys(s),
+                });
+            }
+            MInst::Mov32 {
+                dst: Reg::Phys(d),
+                src: Reg::Phys(s),
+            } => {
+                let s_imm = reg_imm[s as usize].map(|v| (v as u32) as i64);
+                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                reg_imm[d as usize] = s_imm;
+                cached_out.push(MInst::Mov32 {
+                    dst: Reg::Phys(d),
+                    src: Reg::Phys(s),
+                });
+            }
+            MInst::MFence => {
+                mem_cache.clear();
+                cached_out.push(MInst::MFence);
+            }
+            MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
+                mem_cache.clear();
+                for p in [
+                    PReg::Rax,
+                    PReg::Rcx,
+                    PReg::Rdx,
+                    PReg::Rsi,
+                    PReg::Rdi,
+                    PReg::R8,
+                    PReg::R9,
+                    PReg::R10,
+                    PReg::R11,
+                ] {
+                    reg_imm[p as usize] = None;
+                }
+                cached_out.push(inst);
+            }
+            MInst::Div {
+                dst: Reg::Phys(d), ..
+            } => {
+                inval_reg(PReg::Rax, &mut mem_cache, &mut reg_imm);
+                inval_reg(PReg::Rdx, &mut mem_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                cached_out.push(inst);
+            }
+            other => {
+                if let Some(Reg::Phys(d)) = match &other {
+                    MInst::AluRR { dst, .. }
+                    | MInst::AluRI { dst, .. }
+                    | MInst::AluRM { dst, .. }
+                    | MInst::UnaryNeg { dst, .. }
+                    | MInst::UnaryNot { dst, .. }
+                    | MInst::SetCc { dst, .. }
+                    | MInst::CMov { dst, .. }
+                    | MInst::Lea { dst, .. }
+                    | MInst::LeaSymbol { dst, .. }
+                    | MInst::SlotAddr { dst, .. }
+                    | MInst::Load { dst, .. }
+                    | MInst::Mov { dst, .. }
+                    | MInst::Mov32 { dst, .. }
+                    | MInst::MovImm { dst, .. }
+                    | MInst::Div { dst, .. } => Some(*dst),
+                    _ => None,
+                } {
+                    inval_reg(d, &mut mem_cache, &mut reg_imm);
+                }
+                cached_out.push(other);
+            }
+        }
+    }
+    let out = cached_out;
+
+    // Pass 2: Provable zero-extended 32-bit register narrowing (`movq` -> 2B `movl`,
+    // `testq`/`cmpq` -> 2B `testl`/`cmpl`, `cmovq` -> 3B `cmovl`) + redundant `test reg, reg`
+    // elision right after flag-setting `sub`/`and`/`or`/`xor`/`add`/`dec`/`inc`!
+    let mut zext32: u16 = 0;
+    let reg_bit = |r: Reg| -> Option<u16> {
+        match r {
+            Reg::Phys(p) => Some(1u16 << (p as u8)),
+            Reg::Virt(_) => None,
+        }
+    };
+    let is_z = |mask: u16, r: Reg| -> bool { reg_bit(r).is_some_and(|b| (mask & b) != 0) };
+    let set_z = |mask: &mut u16, r: Reg, val: bool| {
+        if let Some(b) = reg_bit(r) {
+            if val {
+                *mask |= b;
+            } else {
+                *mask &= !b;
+            }
+        }
+    };
+    let caller_saved_mask: u16 = (1 << (PReg::Rax as u8))
+        | (1 << (PReg::Rcx as u8))
+        | (1 << (PReg::Rdx as u8))
+        | (1 << (PReg::Rsi as u8))
+        | (1 << (PReg::Rdi as u8))
+        | (1 << (PReg::R8 as u8))
+        | (1 << (PReg::R9 as u8))
+        | (1 << (PReg::R10 as u8))
+        | (1 << (PReg::R11 as u8));
+
+    let mut narrowed = Vec::with_capacity(out.len());
+    let len = out.len();
+    for i in 0..len {
+        let next_cc = out.get(i + 1).and_then(|ni| match *ni {
+            MInst::Jcc { cc, .. } | MInst::SetCc { cc, .. } | MInst::CMov { cc, .. } => Some(cc),
+            _ => None,
+        });
+        let next_is_eq_or_unsigned = next_cc.is_some_and(|cc| {
+            matches!(
+                cc,
+                crate::codegen::isel::CondCode::E
+                    | crate::codegen::isel::CondCode::Ne
+                    | crate::codegen::isel::CondCode::B
+                    | crate::codegen::isel::CondCode::Be
+                    | crate::codegen::isel::CondCode::A
+                    | crate::codegen::isel::CondCode::Ae
+            )
+        });
+        let next_is_eq_only = next_cc.is_some_and(|cc| {
+            matches!(
+                cc,
+                crate::codegen::isel::CondCode::E | crate::codegen::isel::CondCode::Ne
+            )
+        });
+
+        let mut cur = out[i].clone();
+        // Elide redundant `CmpRI { lhs, imm: 0, is_32 }` right after a flag-setting ALU op on `lhs`
+        // when the immediately following instruction ONLY tests ZF (`E`/`Ne`)!
+        if let MInst::CmpRI { lhs, imm: 0, is_32 } = cur
+            && next_is_eq_only
+            && let Some(prev) = narrowed.last()
+        {
+            let flags_already_set = match *prev {
+                MInst::AluRR {
+                    op,
+                    dst,
+                    is_32: a32,
+                    ..
+                } => {
+                    dst == lhs
+                        && a32 == is_32
+                        && matches!(
+                            op,
+                            crate::codegen::isel::AluOp::Sub
+                                | crate::codegen::isel::AluOp::And
+                                | crate::codegen::isel::AluOp::Or
+                                | crate::codegen::isel::AluOp::Xor
+                        )
+                }
+                MInst::AluRI {
+                    op,
+                    dst,
+                    lhs: alhs,
+                    imm,
+                    is_32: a32,
+                } => {
+                    let eff_32 = a32 || (op == crate::codegen::isel::AluOp::And && imm >= 0);
+                    dst == lhs
+                        && dst == alhs
+                        && eff_32 == is_32
+                        && matches!(
+                            op,
+                            crate::codegen::isel::AluOp::Add
+                                | crate::codegen::isel::AluOp::Sub
+                                | crate::codegen::isel::AluOp::And
+                                | crate::codegen::isel::AluOp::Or
+                                | crate::codegen::isel::AluOp::Xor
+                        )
+                }
+                _ => false,
+            };
+            if flags_already_set {
                 continue;
             }
         }
-        out.push(inst);
+
+        match &mut cur {
+            MInst::Mov { dst, src } => {
+                if is_z(zext32, *src) {
+                    let (d, s) = (*dst, *src);
+                    set_z(&mut zext32, d, true);
+                    narrowed.push(MInst::Mov32 { dst: d, src: s });
+                    continue;
+                }
+                set_z(&mut zext32, *dst, false);
+            }
+            MInst::Mov32 { dst, .. } => {
+                set_z(&mut zext32, *dst, true);
+            }
+            MInst::MovImm { dst, imm } => {
+                let z = *imm >= 0 && *imm <= u32::MAX as i64;
+                set_z(&mut zext32, *dst, z);
+            }
+            MInst::Load { dst, bytes, .. } => {
+                set_z(&mut zext32, *dst, *bytes <= 4);
+            }
+            MInst::SetCc { dst, .. } => {
+                set_z(&mut zext32, *dst, true);
+            }
+            MInst::AluRR {
+                op,
+                dst,
+                lhs,
+                rhs,
+                is_32,
+            } => {
+                if !*is_32
+                    && matches!(
+                        op,
+                        crate::codegen::isel::AluOp::And
+                            | crate::codegen::isel::AluOp::Or
+                            | crate::codegen::isel::AluOp::Xor
+                    )
+                    && is_z(zext32, *lhs)
+                    && is_z(zext32, *rhs)
+                {
+                    *is_32 = true;
+                }
+                set_z(&mut zext32, *dst, *is_32);
+            }
+            MInst::AluRI {
+                op,
+                dst,
+                lhs,
+                imm,
+                is_32,
+            } => {
+                if !*is_32
+                    && *imm >= 0
+                    && matches!(
+                        op,
+                        crate::codegen::isel::AluOp::And
+                            | crate::codegen::isel::AluOp::Or
+                            | crate::codegen::isel::AluOp::Xor
+                    )
+                    && is_z(zext32, *lhs)
+                {
+                    *is_32 = true;
+                }
+                let eff_z = *is_32 || (*op == crate::codegen::isel::AluOp::And && *imm >= 0);
+                set_z(&mut zext32, *dst, eff_z);
+            }
+            MInst::AluRM { dst, is_32, .. }
+            | MInst::UnaryNeg { dst, is_32, .. }
+            | MInst::UnaryNot { dst, is_32, .. } => {
+                set_z(&mut zext32, *dst, *is_32);
+            }
+            MInst::CMov {
+                dst,
+                src,
+                fallback,
+                is_32,
+                ..
+            } => {
+                if !*is_32 && is_z(zext32, *src) && is_z(zext32, *fallback) {
+                    *is_32 = true;
+                }
+                set_z(&mut zext32, *dst, *is_32);
+            }
+            MInst::CmpRR { lhs, rhs, is_32 } => {
+                if !*is_32 && next_is_eq_or_unsigned && is_z(zext32, *lhs) && is_z(zext32, *rhs) {
+                    *is_32 = true;
+                }
+            }
+            MInst::CmpRI { lhs, imm, is_32 } => {
+                if !*is_32 && *imm >= 0 && next_is_eq_or_unsigned && is_z(zext32, *lhs) {
+                    *is_32 = true;
+                }
+            }
+            MInst::Lea { dst, .. }
+            | MInst::LeaSymbol { dst, .. }
+            | MInst::SlotAddr { dst, .. } => {
+                set_z(&mut zext32, *dst, false);
+            }
+            MInst::Div { dst, .. } => {
+                set_z(&mut zext32, Reg::Phys(PReg::Rax), false);
+                set_z(&mut zext32, Reg::Phys(PReg::Rdx), false);
+                set_z(&mut zext32, *dst, false);
+            }
+            MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
+                zext32 &= !caller_saved_mask;
+            }
+            _ => {}
+        }
+        narrowed.push(cur);
     }
-    *insts = out;
+    *insts = narrowed;
 }
 
-fn resolve_read(r: Reg, locs: &[Location], scratch: PReg, out: &mut Vec<MInst>) -> PReg {
+fn resolve_read(
+    r: Reg,
+    locs: &[Location],
+    remat_syms: &[SymRemat],
+    scratch: PReg,
+    out: &mut Vec<MInst>,
+) -> PReg {
     match r {
         Reg::Phys(p) => p,
         Reg::Virt(v) => match locs[v.0 as usize] {
@@ -333,6 +1868,16 @@ fn resolve_read(r: Reg, locs: &[Location], scratch: PReg, out: &mut Vec<MInst>) 
                 out.push(MInst::MovImm {
                     dst: Reg::Phys(scratch),
                     imm,
+                });
+                scratch
+            }
+            Location::RematSym(sidx) => {
+                let s = &remat_syms[sidx as usize];
+                out.push(MInst::LeaSymbol {
+                    dst: Reg::Phys(scratch),
+                    symbol: s.symbol.clone(),
+                    addend: s.addend,
+                    is_tls: s.is_tls,
                 });
                 scratch
             }
@@ -354,7 +1899,7 @@ fn dst_reg_and_store(r: Reg, locs: &[Location], scratch: PReg) -> (PReg, Option<
         Reg::Virt(v) => match locs[v.0 as usize] {
             Location::Reg(p) => (p, None, false),
             Location::Spill(off) => (scratch, Some(off), false),
-            Location::Remat(_) => (scratch, None, true), // Remat def is dropped!
+            Location::Remat(_) | Location::RematSym(_) => (scratch, None, true),
         },
     }
 }
@@ -369,10 +1914,10 @@ fn finish_write(pr: PReg, spill: Option<i32>, out: &mut Vec<MInst>) {
     }
 }
 
-fn resolve_mem(mem: MemOp, locs: &[Location], out: &mut Vec<MInst>) -> MemOp {
-    let base = resolve_read(mem.base, locs, PReg::R11, out);
+fn resolve_mem(mem: MemOp, locs: &[Location], remat_syms: &[SymRemat], out: &mut Vec<MInst>) -> MemOp {
+    let base = resolve_read(mem.base, locs, remat_syms, PReg::R11, out);
     let index = mem.index.map(|(ir, scale)| {
-        let idx_p = resolve_read(ir, locs, PReg::R10, out);
+        let idx_p = resolve_read(ir, locs, remat_syms, PReg::R10, out);
         (Reg::Phys(idx_p), scale)
     });
     MemOp {
@@ -382,83 +1927,187 @@ fn resolve_mem(mem: MemOp, locs: &[Location], out: &mut Vec<MInst>) -> MemOp {
     }
 }
 
-fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
+fn rewrite_inst(
+    inst: MInst,
+    locs: &[Location],
+    remat_syms: &[SymRemat],
+    read_count: &[u32],
+    out: &mut Vec<MInst>,
+) {
     match inst {
         MInst::MovImm { dst, imm } => {
-            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
-            if skip {
-                return;
+            match dst {
+                Reg::Virt(v) => match locs[v.0 as usize] {
+                    Location::Remat(_) | Location::RematSym(_) => return,
+                    Location::Reg(dp) => out.push(MInst::MovImm {
+                        dst: Reg::Phys(dp),
+                        imm,
+                    }),
+                    Location::Spill(off) => {
+                        if let Ok(i32_val) = i32::try_from(imm) {
+                            out.push(MInst::StoreImm {
+                                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                                imm: i32_val,
+                                bytes: 8,
+                            });
+                        } else {
+                            out.push(MInst::MovImm {
+                                dst: Reg::Phys(PReg::R11),
+                                imm,
+                            });
+                            out.push(MInst::Store {
+                                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                                src: Reg::Phys(PReg::R11),
+                                bytes: 8,
+                            });
+                        }
+                    }
+                },
+                Reg::Phys(dp) => out.push(MInst::MovImm {
+                    dst: Reg::Phys(dp),
+                    imm,
+                }),
             }
-            out.push(MInst::MovImm {
-                dst: Reg::Phys(d),
-                imm,
-            });
-            finish_write(d, spill, out);
         }
-        MInst::Mov { dst, src } => {
-            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
-            if skip {
+        MInst::Mov { dst, src } | MInst::Mov32 { dst, src } => {
+            let dloc = match dst {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locs[v.0 as usize],
+            };
+            if matches!(dloc, Location::Remat(_) | Location::RematSym(_)) {
                 return;
             }
-            let s = resolve_read(src, locs, PReg::R11, out);
-            if d != s {
-                out.push(MInst::Mov {
-                    dst: Reg::Phys(d),
-                    src: Reg::Phys(s),
-                });
+            let sloc = match src {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locs[v.0 as usize],
+            };
+            if dloc == sloc {
+                return;
             }
-            finish_write(d, spill, out);
+            emit_single_loc_move(dloc, sloc, remat_syms, out);
         }
-        MInst::AluRR { op, dst, lhs, rhs } => {
+        MInst::AluRR {
+            op,
+            dst,
+            lhs,
+            rhs,
+            is_32,
+        } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
             if skip {
                 return;
             }
-            let l = resolve_read(lhs, locs, PReg::R11, out);
-            let r = resolve_read(rhs, locs, PReg::R10, out);
+            // Memory-operand ALU folding: `op dst_reg, [rbp+off]` directly when one operand is spilled!
+            let is_mem_alu = matches!(
+                op,
+                crate::codegen::isel::AluOp::Add
+                    | crate::codegen::isel::AluOp::Sub
+                    | crate::codegen::isel::AluOp::And
+                    | crate::codegen::isel::AluOp::Or
+                    | crate::codegen::isel::AluOp::Xor
+            );
+            let is_comm = matches!(
+                op,
+                crate::codegen::isel::AluOp::Add
+                    | crate::codegen::isel::AluOp::And
+                    | crate::codegen::isel::AluOp::Or
+                    | crate::codegen::isel::AluOp::Xor
+            );
+            if is_mem_alu && spill.is_none() {
+                let l_loc = match lhs {
+                    Reg::Phys(p) => Location::Reg(p),
+                    Reg::Virt(v) => locs[v.0 as usize],
+                };
+                let r_loc = match rhs {
+                    Reg::Phys(p) => Location::Reg(p),
+                    Reg::Virt(v) => locs[v.0 as usize],
+                };
+                if let (Location::Reg(lp), Location::Spill(off)) = (l_loc, r_loc) {
+                    if d != lp {
+                        out.push(MInst::Mov {
+                            dst: Reg::Phys(d),
+                            src: Reg::Phys(lp),
+                        });
+                    }
+                    out.push(MInst::AluRM {
+                        op,
+                        dst: Reg::Phys(d),
+                        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                        is_32,
+                    });
+                    return;
+                }
+                if is_comm && let (Location::Spill(off), Location::Reg(rp)) = (l_loc, r_loc) {
+                    if d != rp {
+                        out.push(MInst::Mov {
+                            dst: Reg::Phys(d),
+                            src: Reg::Phys(rp),
+                        });
+                    }
+                    out.push(MInst::AluRM {
+                        op,
+                        dst: Reg::Phys(d),
+                        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                        is_32,
+                    });
+                    return;
+                }
+            }
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+            let r = resolve_read(rhs, locs, remat_syms, PReg::R10, out);
             out.push(MInst::AluRR {
                 op,
                 dst: Reg::Phys(d),
                 lhs: Reg::Phys(l),
                 rhs: Reg::Phys(r),
+                is_32,
             });
             finish_write(d, spill, out);
         }
-        MInst::AluRI { op, dst, lhs, imm } => {
+        MInst::AluRI {
+            op,
+            dst,
+            lhs,
+            imm,
+            is_32,
+        } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
             if skip {
                 return;
             }
-            let l = resolve_read(lhs, locs, PReg::R11, out);
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
             out.push(MInst::AluRI {
                 op,
                 dst: Reg::Phys(d),
                 lhs: Reg::Phys(l),
                 imm,
+                is_32,
             });
             finish_write(d, spill, out);
         }
-        MInst::UnaryNeg { dst, src } => {
+        MInst::UnaryNeg { dst, src, is_32 } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
             if skip {
                 return;
             }
-            let s = resolve_read(src, locs, PReg::R11, out);
+            let s = resolve_read(src, locs, remat_syms, PReg::R11, out);
             out.push(MInst::UnaryNeg {
                 dst: Reg::Phys(d),
                 src: Reg::Phys(s),
+                is_32,
             });
             finish_write(d, spill, out);
         }
-        MInst::UnaryNot { dst, src } => {
+        MInst::UnaryNot { dst, src, is_32 } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
             if skip {
                 return;
             }
-            let s = resolve_read(src, locs, PReg::R11, out);
+            let s = resolve_read(src, locs, remat_syms, PReg::R11, out);
             out.push(MInst::UnaryNot {
                 dst: Reg::Phys(d),
                 src: Reg::Phys(s),
+                is_32,
             });
             finish_write(d, spill, out);
         }
@@ -473,8 +2122,8 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
             if skip {
                 return;
             }
-            let l = resolve_read(lhs, locs, PReg::R11, out);
-            let r = resolve_read(rhs, locs, PReg::R10, out);
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+            let r = resolve_read(rhs, locs, remat_syms, PReg::R10, out);
             out.push(MInst::Div {
                 dst: Reg::Phys(d),
                 lhs: Reg::Phys(l),
@@ -484,20 +2133,130 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
             });
             finish_write(d, spill, out);
         }
-        MInst::CmpRR { lhs, rhs } => {
-            let l = resolve_read(lhs, locs, PReg::R11, out);
-            let r = resolve_read(rhs, locs, PReg::R10, out);
-            out.push(MInst::CmpRR {
-                lhs: Reg::Phys(l),
-                rhs: Reg::Phys(r),
-            });
+        MInst::CmpRR { lhs, rhs, is_32 } => {
+            let l_loc = match lhs {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locs[v.0 as usize],
+            };
+            let r_loc = match rhs {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locs[v.0 as usize],
+            };
+            // Memory-operand comparison folding (`cmp [rbp+off], reg` / `cmp reg, [rbp+off]`):
+            // 4 bytes instead of `mov -off(%rbp), %r11; cmp %r11, %reg` = 7-10 bytes!
+            match (l_loc, r_loc) {
+                (Location::Spill(off), Location::Reg(rp)) => {
+                    out.push(MInst::CmpRM {
+                        reg: Reg::Phys(rp),
+                        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                        mem_is_lhs: true,
+                        is_32,
+                    });
+                }
+                (Location::Reg(lp), Location::Spill(off)) => {
+                    out.push(MInst::CmpRM {
+                        reg: Reg::Phys(lp),
+                        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                        mem_is_lhs: false,
+                        is_32,
+                    });
+                }
+                (Location::Spill(loff), Location::Spill(roff)) => {
+                    out.push(MInst::Load {
+                        dst: Reg::Phys(PReg::R11),
+                        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), loff),
+                        bytes: 8,
+                    });
+                    out.push(MInst::CmpRM {
+                        reg: Reg::Phys(PReg::R11),
+                        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), roff),
+                        mem_is_lhs: false,
+                        is_32,
+                    });
+                }
+                _ => {
+                    let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+                    let r = resolve_read(rhs, locs, remat_syms, PReg::R10, out);
+                    out.push(MInst::CmpRR {
+                        lhs: Reg::Phys(l),
+                        rhs: Reg::Phys(r),
+                        is_32,
+                    });
+                }
+            }
         }
-        MInst::CmpRI { lhs, imm } => {
-            let l = resolve_read(lhs, locs, PReg::R11, out);
-            out.push(MInst::CmpRI {
+        MInst::CmpRI { lhs, imm, is_32 } => {
+            if let Reg::Virt(v) = lhs
+                && let Location::Spill(off) = locs[v.0 as usize]
+            {
+                out.push(MInst::CmpMI {
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                    imm,
+                    is_32,
+                });
+            } else {
+                let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+                out.push(MInst::CmpRI {
+                    lhs: Reg::Phys(l),
+                    imm,
+                    is_32,
+                });
+            }
+        }
+        MInst::TestRI { lhs, imm, is_32 } => {
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+            out.push(MInst::TestRI {
                 lhs: Reg::Phys(l),
                 imm,
+                is_32,
             });
+        }
+        MInst::CmpRM {
+            reg,
+            mem,
+            mem_is_lhs,
+            is_32,
+        } => {
+            let m = resolve_mem(mem, locs, remat_syms, out);
+            let r_scratch = if m.base == Reg::Phys(PReg::R11) {
+                PReg::R10
+            } else {
+                PReg::R11
+            };
+            let r = resolve_read(reg, locs, remat_syms, r_scratch, out);
+            out.push(MInst::CmpRM {
+                reg: Reg::Phys(r),
+                mem: m,
+                mem_is_lhs,
+                is_32,
+            });
+        }
+        MInst::CmpMI { mem, imm, is_32 } => {
+            let m = resolve_mem(mem, locs, remat_syms, out);
+            out.push(MInst::CmpMI {
+                mem: m,
+                imm,
+                is_32,
+            });
+        }
+        MInst::AluRM {
+            op,
+            dst,
+            mem,
+            is_32,
+        } => {
+            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
+            if skip {
+                return;
+            }
+            let m = resolve_mem(mem, locs, remat_syms, out);
+            out.push(MInst::AluRM {
+                op,
+                dst: Reg::Phys(d),
+                mem: m,
+                is_32,
+            });
+            finish_write(d, spill, out);
         }
         MInst::SetCc { dst, cc } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
@@ -515,18 +2274,20 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
             cc,
             src,
             fallback,
+            is_32,
         } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
             if skip {
                 return;
             }
-            let s = resolve_read(src, locs, PReg::R10, out);
-            let fb = resolve_read(fallback, locs, PReg::R11, out);
+            let s = resolve_read(src, locs, remat_syms, PReg::R10, out);
+            let fb = resolve_read(fallback, locs, remat_syms, PReg::R11, out);
             out.push(MInst::CMov {
                 dst: Reg::Phys(d),
                 cc,
                 src: Reg::Phys(s),
                 fallback: Reg::Phys(fb),
+                is_32,
             });
             finish_write(d, spill, out);
         }
@@ -535,7 +2296,7 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
             if skip {
                 return;
             }
-            let m = resolve_mem(mem, locs, out);
+            let m = resolve_mem(mem, locs, remat_syms, out);
             out.push(MInst::Load {
                 dst: Reg::Phys(d),
                 mem: m,
@@ -544,11 +2305,35 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
             finish_write(d, spill, out);
         }
         MInst::Store { mem, src, bytes } => {
-            let m = resolve_mem(mem, locs, out);
-            let s = resolve_read(src, locs, PReg::R11, out);
+            let mut m = resolve_mem(mem, locs, remat_syms, out);
+            // If BOTH base and index used scratches `R11` and `R10`, fold address into `R11`
+            // via `Lea` so `R10` is guaranteed free for `src`!
+            let base_is_r11 = m.base == Reg::Phys(PReg::R11);
+            let idx_is_r10 = m.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::R10));
+            if base_is_r11 && idx_is_r10 {
+                out.push(MInst::Lea {
+                    dst: Reg::Phys(PReg::R11),
+                    mem: m,
+                });
+                m = MemOp::base_disp(Reg::Phys(PReg::R11), 0);
+            }
+            let src_scratch = if m.base == Reg::Phys(PReg::R11) {
+                PReg::R10
+            } else {
+                PReg::R11
+            };
+            let s = resolve_read(src, locs, remat_syms, src_scratch, out);
             out.push(MInst::Store {
                 mem: m,
                 src: Reg::Phys(s),
+                bytes,
+            });
+        }
+        MInst::StoreImm { mem, imm, bytes } => {
+            let m = resolve_mem(mem, locs, remat_syms, out);
+            out.push(MInst::StoreImm {
+                mem: m,
+                imm,
                 bytes,
             });
         }
@@ -557,7 +2342,7 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
             if skip {
                 return;
             }
-            let m = resolve_mem(mem, locs, out);
+            let m = resolve_mem(mem, locs, remat_syms, out);
             out.push(MInst::Lea {
                 dst: Reg::Phys(d),
                 mem: m,
@@ -599,8 +2384,10 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
             ret,
             ret2,
         } => {
-            // Move call arguments into SysV ABI argument registers via parallel copy!
+            // Move call arguments into SysV ABI argument registers via parallel copy,
+            // then materialize any Remat/Spill arguments directly into their ABI target regs!
             let mut reg_moves = Vec::new();
+            let mut late_loads: Vec<(PReg, Location)> = Vec::new();
             let mut phys_args = Vec::new();
             for (i, a) in args.into_iter().enumerate() {
                 if let Some(&pr_code) = SYSV_ARG_REGS.get(i) {
@@ -609,138 +2396,325 @@ fn rewrite_inst(inst: MInst, locs: &[Location], out: &mut Vec<MInst>) {
                         Reg::Phys(p) => reg_moves.push((target, p)),
                         Reg::Virt(v) => match locs[v.0 as usize] {
                             Location::Reg(p) => reg_moves.push((target, p)),
-                            Location::Remat(_) | Location::Spill(_) => {}
+                            other @ (Location::Remat(_)
+                            | Location::RematSym(_)
+                            | Location::Spill(_)) => {
+                                late_loads.push((target, other));
+                            }
                         },
                     }
                     phys_args.push(Reg::Phys(target));
                 }
             }
             emit_parallel_reg_moves(&mut reg_moves, out);
+            for (target, loc) in late_loads {
+                emit_single_loc_move(Location::Reg(target), loc, remat_syms, out);
+            }
+            let ret_live = ret.is_some_and(|r| match r {
+                Reg::Phys(_) => true,
+                Reg::Virt(v) => read_count.get(v.0 as usize).copied().unwrap_or(1) > 0,
+            });
+            let ret2_live = ret2.is_some_and(|r| match r {
+                Reg::Phys(_) => true,
+                Reg::Virt(v) => read_count.get(v.0 as usize).copied().unwrap_or(1) > 0,
+            });
             out.push(MInst::CallDirect {
                 symbol,
                 args: phys_args,
-                ret: ret.map(|_| Reg::Phys(PReg::Rax)),
-                ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
+                ret: ret_live.then_some(Reg::Phys(PReg::Rax)),
+                ret2: ret2_live.then_some(Reg::Phys(PReg::Rdx)),
             });
-            if let Some(r) = ret {
-                let (d, spill, skip) = dst_reg_and_store(r, locs, PReg::R11);
-                if !skip {
-                    if d != PReg::Rax {
-                        out.push(MInst::Mov {
+            if ret_live && let Some(r) = ret {
+                match r {
+                    Reg::Virt(v) => match locs[v.0 as usize] {
+                        Location::Reg(d) if d != PReg::Rax => out.push(MInst::Mov {
                             dst: Reg::Phys(d),
                             src: Reg::Phys(PReg::Rax),
-                        });
-                    }
-                    finish_write(d, spill, out);
+                        }),
+                        Location::Spill(off) => out.push(MInst::Store {
+                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                            src: Reg::Phys(PReg::Rax),
+                            bytes: 8,
+                        }),
+                        _ => {}
+                    },
+                    Reg::Phys(d) if d != PReg::Rax => out.push(MInst::Mov {
+                        dst: Reg::Phys(d),
+                        src: Reg::Phys(PReg::Rax),
+                    }),
+                    Reg::Phys(_) => {}
                 }
             }
-            if let Some(r2) = ret2 {
-                let (d, spill, skip) = dst_reg_and_store(r2, locs, PReg::R11);
-                if !skip {
-                    if d != PReg::Rdx {
-                        out.push(MInst::Mov {
+            if ret2_live && let Some(r2) = ret2 {
+                match r2 {
+                    Reg::Virt(v) => match locs[v.0 as usize] {
+                        Location::Reg(d) if d != PReg::Rdx => out.push(MInst::Mov {
                             dst: Reg::Phys(d),
                             src: Reg::Phys(PReg::Rdx),
-                        });
-                    }
-                    finish_write(d, spill, out);
+                        }),
+                        Location::Spill(off) => out.push(MInst::Store {
+                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                            src: Reg::Phys(PReg::Rdx),
+                            bytes: 8,
+                        }),
+                        _ => {}
+                    },
+                    Reg::Phys(d) if d != PReg::Rdx => out.push(MInst::Mov {
+                        dst: Reg::Phys(d),
+                        src: Reg::Phys(PReg::Rdx),
+                    }),
+                    Reg::Phys(_) => {}
                 }
             }
         }
-        MInst::CallIndirect { target, args, ret } => {
-            let t = resolve_read(target, locs, PReg::R11, out);
+        MInst::TailCallDirect { symbol, args } => {
             let mut reg_moves = Vec::new();
+            let mut late_loads: Vec<(PReg, Location)> = Vec::new();
             let mut phys_args = Vec::new();
             for (i, a) in args.into_iter().enumerate() {
                 if let Some(&pr_code) = SYSV_ARG_REGS.get(i) {
+                    let target = PReg::from_u8(pr_code);
+                    match a {
+                        Reg::Phys(p) => reg_moves.push((target, p)),
+                        Reg::Virt(v) => match locs[v.0 as usize] {
+                            Location::Reg(p) => reg_moves.push((target, p)),
+                            other @ (Location::Remat(_)
+                            | Location::RematSym(_)
+                            | Location::Spill(_)) => {
+                                late_loads.push((target, other));
+                            }
+                        },
+                    }
+                    phys_args.push(Reg::Phys(target));
+                }
+            }
+            emit_parallel_reg_moves(&mut reg_moves, out);
+            for (target, loc) in late_loads {
+                emit_single_loc_move(Location::Reg(target), loc, remat_syms, out);
+            }
+            out.push(MInst::TailCallDirect {
+                symbol,
+                args: phys_args,
+            });
+        }
+        MInst::CallIndirect { target, args, ret } => {
+            let mut reg_moves = Vec::new();
+            let mut late_loads: Vec<(PReg, Location)> = Vec::new();
+            let mut phys_args = Vec::new();
+            // Place call target safely in `R10` (never clobbered by arg moves or `R11` cycle break!).
+            let target_loc = match target {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locs[v.0 as usize],
+            };
+            match target_loc {
+                Location::Reg(p) => reg_moves.push((PReg::R10, p)),
+                other @ (Location::Remat(_) | Location::RematSym(_) | Location::Spill(_)) => {
+                    late_loads.push((PReg::R10, other));
+                }
+            }
+            for (i, a) in args.into_iter().enumerate() {
+                if let Some(&pr_code) = SYSV_ARG_REGS.get(i) {
                     let dst_r = PReg::from_u8(pr_code);
-                    let src_r = resolve_read(a, locs, PReg::R10, out);
-                    reg_moves.push((dst_r, src_r));
+                    match a {
+                        Reg::Phys(p) => reg_moves.push((dst_r, p)),
+                        Reg::Virt(v) => match locs[v.0 as usize] {
+                            Location::Reg(p) => reg_moves.push((dst_r, p)),
+                            other @ (Location::Remat(_)
+                            | Location::RematSym(_)
+                            | Location::Spill(_)) => {
+                                late_loads.push((dst_r, other));
+                            }
+                        },
+                    }
                     phys_args.push(Reg::Phys(dst_r));
                 }
             }
             emit_parallel_reg_moves(&mut reg_moves, out);
-            out.push(MInst::CallIndirect {
-                target: Reg::Phys(t),
-                args: phys_args,
-                ret: ret.map(|_| Reg::Phys(PReg::Rax)),
+            for (dst_r, loc) in late_loads {
+                emit_single_loc_move(Location::Reg(dst_r), loc, remat_syms, out);
+            }
+            let ret_live = ret.is_some_and(|r| match r {
+                Reg::Phys(_) => true,
+                Reg::Virt(v) => read_count.get(v.0 as usize).copied().unwrap_or(1) > 0,
             });
-            if let Some(r) = ret {
-                let (d, spill, skip) = dst_reg_and_store(r, locs, PReg::R11);
-                if !skip {
-                    if d != PReg::Rax {
-                        out.push(MInst::Mov {
+            out.push(MInst::CallIndirect {
+                target: Reg::Phys(PReg::R10),
+                args: phys_args,
+                ret: ret_live.then_some(Reg::Phys(PReg::Rax)),
+            });
+            if ret_live && let Some(r) = ret {
+                match r {
+                    Reg::Virt(v) => match locs[v.0 as usize] {
+                        Location::Reg(d) if d != PReg::Rax => out.push(MInst::Mov {
                             dst: Reg::Phys(d),
                             src: Reg::Phys(PReg::Rax),
-                        });
-                    }
-                    finish_write(d, spill, out);
+                        }),
+                        Location::Spill(off) => out.push(MInst::Store {
+                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                            src: Reg::Phys(PReg::Rax),
+                            bytes: 8,
+                        }),
+                        _ => {}
+                    },
+                    Reg::Phys(d) if d != PReg::Rax => out.push(MInst::Mov {
+                        dst: Reg::Phys(d),
+                        src: Reg::Phys(PReg::Rax),
+                    }),
+                    Reg::Phys(_) => {}
                 }
             }
         }
         MInst::ParallelCopy(pairs) => {
-            // Separate reg-to-reg parallel copies (cycle-safe!) from spill/remat moves.
-            let mut reg_moves: Vec<(PReg, PReg)> = Vec::new();
-            let mut post_moves: Vec<(Location, Location)> = Vec::new();
+            // Unified cycle-safe parallel move sequencer over ALL `Location`s (`Reg`, `Spill`, `Remat`)!
+            // Guarantees sound lowering even for swap cycles involving spilled VRegs, while
+            // emitting direct 1-instruction `Load`/`Store`/`MovImm` without `%r11` trampolines.
+            let mut moves: Vec<(Location, Location)> = Vec::with_capacity(pairs.len());
             for (dst, src) in pairs {
                 let dloc = match dst {
                     Reg::Phys(p) => Location::Reg(p),
                     Reg::Virt(v) => locs[v.0 as usize],
                 };
+                if matches!(dloc, Location::Remat(_) | Location::RematSym(_)) {
+                    continue;
+                }
                 let sloc = match src {
                     Reg::Phys(p) => Location::Reg(p),
                     Reg::Virt(v) => locs[v.0 as usize],
                 };
-                if dloc == sloc {
-                    continue;
-                }
-                if let (Location::Reg(dp), Location::Reg(sp)) = (dloc, sloc) {
-                    reg_moves.push((dp, sp));
-                } else {
-                    post_moves.push((dloc, sloc));
+                if dloc != sloc {
+                    moves.push((dloc, sloc));
                 }
             }
-            emit_parallel_reg_moves(&mut reg_moves, out);
-            for (dloc, sloc) in post_moves {
-                let tmp = match sloc {
-                    Location::Reg(p) => p,
-                    Location::Remat(imm) => {
-                        out.push(MInst::MovImm {
-                            dst: Reg::Phys(PReg::R11),
-                            imm,
-                        });
-                        PReg::R11
-                    }
-                    Location::Spill(off) => {
-                        out.push(MInst::Load {
-                            dst: Reg::Phys(PReg::R11),
-                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
-                            bytes: 8,
-                        });
-                        PReg::R11
-                    }
-                };
-                match dloc {
-                    Location::Reg(dp) if dp != tmp => {
-                        out.push(MInst::Mov {
-                            dst: Reg::Phys(dp),
-                            src: Reg::Phys(tmp),
-                        });
-                    }
-                    Location::Spill(off) => {
-                        out.push(MInst::Store {
-                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
-                            src: Reg::Phys(tmp),
-                            bytes: 8,
-                        });
-                    }
-                    _ => {}
-                }
-            }
+            emit_parallel_loc_moves(&mut moves, remat_syms, out);
         }
-        other @ (MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Ret { .. } | MInst::Trap | MInst::Nop) => {
+        other @ (MInst::Jmp { .. }
+        | MInst::Jcc { .. }
+        | MInst::Ret { .. }
+        | MInst::MFence
+        | MInst::Trap
+        | MInst::Nop) => {
             out.push(other);
         }
+    }
+}
+
+/// Unified cycle-safe parallel move sequencer over `Location`s (`Reg`, `Spill`, `Remat`, `RematSym`).
+/// Uses reserved `PReg::R10` as temporary for Spill<-Spill/Remat moves when `R11` holds a
+/// cycle-breaker value, and `PReg::R11` to break cycles across registers and/or spill slots.
+fn emit_parallel_loc_moves(
+    moves: &mut Vec<(Location, Location)>,
+    remat_syms: &[SymRemat],
+    out: &mut Vec<MInst>,
+) {
+    moves.retain(|&(d, s)| d != s && !matches!(d, Location::Remat(_) | Location::RematSym(_)));
+    while !moves.is_empty() {
+        if let Some(pos) = moves
+            .iter()
+            .position(|&(d, _)| !moves.iter().any(|&(_, s)| s == d))
+        {
+            let (d, s) = moves.swap_remove(pos);
+            emit_single_loc_move(d, s, remat_syms, out);
+        } else {
+            // Break cycle by saving the first move's source into `R11`.
+            let (_, s) = moves[0];
+            emit_single_loc_move(Location::Reg(PReg::R11), s, remat_syms, out);
+            for (_, src) in moves.iter_mut() {
+                if *src == s {
+                    *src = Location::Reg(PReg::R11);
+                }
+            }
+        }
+    }
+}
+
+fn emit_single_loc_move(
+    d: Location,
+    s: Location,
+    remat_syms: &[SymRemat],
+    out: &mut Vec<MInst>,
+) {
+    match (d, s) {
+        (Location::Reg(dp), Location::Reg(sp)) if dp != sp => {
+            out.push(MInst::Mov {
+                dst: Reg::Phys(dp),
+                src: Reg::Phys(sp),
+            });
+        }
+        (Location::Reg(dp), Location::Remat(imm)) => {
+            out.push(MInst::MovImm {
+                dst: Reg::Phys(dp),
+                imm,
+            });
+        }
+        (Location::Reg(dp), Location::RematSym(sidx)) => {
+            let sym = &remat_syms[sidx as usize];
+            out.push(MInst::LeaSymbol {
+                dst: Reg::Phys(dp),
+                symbol: sym.symbol.clone(),
+                addend: sym.addend,
+                is_tls: sym.is_tls,
+            });
+        }
+        (Location::Reg(dp), Location::Spill(off)) => {
+            out.push(MInst::Load {
+                dst: Reg::Phys(dp),
+                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                bytes: 8,
+            });
+        }
+        (Location::Spill(off), Location::Reg(sp)) => {
+            out.push(MInst::Store {
+                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), off),
+                src: Reg::Phys(sp),
+                bytes: 8,
+            });
+        }
+        (Location::Spill(doff), Location::Remat(imm)) => {
+            if let Ok(i32_val) = i32::try_from(imm) {
+                out.push(MInst::StoreImm {
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
+                    imm: i32_val,
+                    bytes: 8,
+                });
+            } else {
+                out.push(MInst::MovImm {
+                    dst: Reg::Phys(PReg::R10),
+                    imm,
+                });
+                out.push(MInst::Store {
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
+                    src: Reg::Phys(PReg::R10),
+                    bytes: 8,
+                });
+            }
+        }
+        (Location::Spill(doff), Location::RematSym(sidx)) => {
+            let sym = &remat_syms[sidx as usize];
+            out.push(MInst::LeaSymbol {
+                dst: Reg::Phys(PReg::R10),
+                symbol: sym.symbol.clone(),
+                addend: sym.addend,
+                is_tls: sym.is_tls,
+            });
+            out.push(MInst::Store {
+                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
+                src: Reg::Phys(PReg::R10),
+                bytes: 8,
+            });
+        }
+        (Location::Spill(doff), Location::Spill(soff)) if doff != soff => {
+            out.push(MInst::Load {
+                dst: Reg::Phys(PReg::R10),
+                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), soff),
+                bytes: 8,
+            });
+            out.push(MInst::Store {
+                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
+                src: Reg::Phys(PReg::R10),
+                bytes: 8,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -775,46 +2749,242 @@ fn emit_parallel_reg_moves(moves: &mut Vec<(PReg, PReg)>, out: &mut Vec<MInst>) 
     }
 }
 
-fn for_each_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
+/// In-place loop-backedge `ParallelCopy` coalescing before linear scan!
+/// When a single-use, single-def virtual register `src_v` is computed right before a block's
+/// `ParallelCopy` `(dst_v <- src_v)` (e.g. `v_new = Sub(v_size, half); ParallelCopy(v_size <- v_new)`),
+/// and `dst_v` is not read or written between `def_idx` and `pc_idx` nor read by any other pair in
+/// the `ParallelCopy`, rewrite `def_idx` in place to define `dst_v` directly!
+/// Turns 9-byte `mov tmp, acc; sub tmp, x; mov acc, tmp` loops into 3-byte `sub acc, x`!
+fn coalesce_block_parallel_copies(mfunc: &mut MFunc) {
+    let n_vregs = mfunc.vreg_count as usize;
+    if n_vregs == 0 {
+        return;
+    }
+    let mut def_count = vec![0u32; n_vregs];
+    let mut read_count = vec![0u32; n_vregs];
+    for blk in &mfunc.blocks {
+        for inst in &blk.insts {
+            for_each_def_vreg(inst, |v| {
+                if (v.0 as usize) < n_vregs {
+                    def_count[v.0 as usize] = def_count[v.0 as usize].saturating_add(1);
+                }
+            });
+            for_each_use_vreg(inst, |v| {
+                if (v.0 as usize) < n_vregs {
+                    read_count[v.0 as usize] = read_count[v.0 as usize].saturating_add(1);
+                }
+            });
+        }
+    }
+
+    for blk in &mut mfunc.blocks {
+        let mut pc_indices: Vec<usize> = Vec::new();
+        for (idx, inst) in blk.insts.iter().enumerate() {
+            if matches!(inst, MInst::ParallelCopy(_)) {
+                pc_indices.push(idx);
+            }
+        }
+        for pc_idx in pc_indices {
+            let pairs = match &blk.insts[pc_idx] {
+                MInst::ParallelCopy(p) => p.clone(),
+                _ => continue,
+            };
+            let mut keep = vec![true; pairs.len()];
+            let mut changed = false;
+
+            for (pi, &(d_reg, s_reg)) in pairs.iter().enumerate() {
+                let (Reg::Virt(dst_v), Reg::Virt(src_v)) = (d_reg, s_reg) else {
+                    continue;
+                };
+                if dst_v == src_v
+                    || (src_v.0 as usize) >= n_vregs
+                    || def_count[src_v.0 as usize] != 1
+                    || read_count[src_v.0 as usize] != 1
+                {
+                    continue;
+                }
+                // `dst_v` must not be read by ANY surviving pair in this ParallelCopy,
+                // and must appear only once as a destination.
+                let dst_read_in_pc = pairs
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &(_, s))| keep[j] && s == Reg::Virt(dst_v));
+                let dst_written_multi = pairs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, &(d, _))| keep[j] && d == Reg::Virt(dst_v))
+                    .count()
+                    > 1;
+                if dst_read_in_pc || dst_written_multi {
+                    continue;
+                }
+
+                // Scan backward from `pc_idx` for the unique def of `src_v` with no intervening
+                // branch or read/write of `dst_v`.
+                let mut found_def: Option<usize> = None;
+                for idx in (0..pc_idx).rev() {
+                    let inst = &blk.insts[idx];
+                    if matches!(
+                        inst,
+                        MInst::Jmp { .. }
+                            | MInst::Jcc { .. }
+                            | MInst::Ret { .. }
+                            | MInst::TailCallDirect { .. }
+                            | MInst::Trap
+                    ) {
+                        break;
+                    }
+                    let mut defs_src = false;
+                    for_each_def_vreg(inst, |v| {
+                        if v == src_v {
+                            defs_src = true;
+                        }
+                    });
+                    if defs_src {
+                        found_def = Some(idx);
+                        break;
+                    }
+                    let mut touches_dst = false;
+                    for_each_use_vreg(inst, |v| {
+                        if v == dst_v {
+                            touches_dst = true;
+                        }
+                    });
+                    for_each_def_vreg(inst, |v| {
+                        if v == dst_v {
+                            touches_dst = true;
+                        }
+                    });
+                    if touches_dst {
+                        break;
+                    }
+                }
+
+                let Some(def_idx) = found_def else {
+                    continue;
+                };
+                let can_rewrite = match &blk.insts[def_idx] {
+                    MInst::CMov { src, .. } => *src != Reg::Virt(dst_v),
+                    MInst::AluRR { op, lhs, rhs, .. } => {
+                        let non_comm = matches!(
+                            op,
+                            crate::codegen::isel::AluOp::Sub
+                                | crate::codegen::isel::AluOp::Shl
+                                | crate::codegen::isel::AluOp::Shr
+                                | crate::codegen::isel::AluOp::Sar
+                        );
+                        !(non_comm && *rhs == Reg::Virt(dst_v) && *lhs != Reg::Virt(dst_v))
+                    }
+                    MInst::AluRI { .. }
+                    | MInst::UnaryNeg { .. }
+                    | MInst::UnaryNot { .. }
+                    | MInst::Lea { .. }
+                    | MInst::Load { .. }
+                    | MInst::Mov { .. }
+                    | MInst::Mov32 { .. }
+                    | MInst::MovImm { .. }
+                    | MInst::SetCc { .. }
+                    | MInst::LeaSymbol { .. }
+                    | MInst::SlotAddr { .. } => true,
+                    _ => false,
+                };
+                if !can_rewrite {
+                    continue;
+                }
+
+                match &mut blk.insts[def_idx] {
+                    MInst::CMov { dst, .. }
+                    | MInst::AluRR { dst, .. }
+                    | MInst::AluRI { dst, .. }
+                    | MInst::UnaryNeg { dst, .. }
+                    | MInst::UnaryNot { dst, .. }
+                    | MInst::Lea { dst, .. }
+                    | MInst::Load { dst, .. }
+                    | MInst::Mov { dst, .. }
+                    | MInst::Mov32 { dst, .. }
+                    | MInst::MovImm { dst, .. }
+                    | MInst::SetCc { dst, .. }
+                    | MInst::LeaSymbol { dst, .. }
+                    | MInst::SlotAddr { dst, .. } => {
+                        *dst = Reg::Virt(dst_v);
+                    }
+                    _ => unreachable!(),
+                }
+                keep[pi] = false;
+                changed = true;
+            }
+
+            if changed {
+                let new_pairs: Vec<(Reg, Reg)> = pairs
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| if keep[i] { Some(p) } else { None })
+                    .collect();
+                if new_pairs.is_empty() {
+                    blk.insts[pc_idx] = MInst::Nop;
+                } else {
+                    blk.insts[pc_idx] = MInst::ParallelCopy(new_pairs);
+                }
+            }
+        }
+        blk.insts.retain(|i| !matches!(i, MInst::Nop));
+    }
+}
+
+fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
     let mut visit = |r: Reg| {
         if let Reg::Virt(v) = r {
             f(v);
         }
     };
     match inst {
-        MInst::MovImm { dst, .. }
-        | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
-        | MInst::SlotAddr { dst, .. } => visit(*dst),
-        MInst::Mov { dst, src } | MInst::UnaryNeg { dst, src } | MInst::UnaryNot { dst, src } => {
-            visit(*dst);
+        MInst::MovImm { .. }
+        | MInst::SetCc { .. }
+        | MInst::LeaSymbol { .. }
+        | MInst::SlotAddr { .. }
+        | MInst::Jmp { .. }
+        | MInst::Jcc { .. }
+        | MInst::Ret { .. }
+        | MInst::MFence
+        | MInst::Trap
+        | MInst::Nop => {}
+        MInst::Mov { src, .. }
+        | MInst::Mov32 { src, .. }
+        | MInst::UnaryNeg { src, .. }
+        | MInst::UnaryNot { src, .. } => {
             visit(*src);
         }
-        MInst::AluRR { dst, lhs, rhs, .. } | MInst::Div { dst, lhs, rhs, .. } => {
-            visit(*dst);
+        MInst::AluRR { lhs, rhs, .. } | MInst::Div { lhs, rhs, .. } => {
             visit(*lhs);
             visit(*rhs);
         }
-        MInst::AluRI { dst, lhs, .. } => {
-            visit(*dst);
-            visit(*lhs);
-        }
-        MInst::CmpRR { lhs, rhs } => {
+        MInst::AluRI { lhs, .. } => visit(*lhs),
+        MInst::CmpRR { lhs, rhs, .. } => {
             visit(*lhs);
             visit(*rhs);
         }
-        MInst::CmpRI { lhs, .. } => visit(*lhs),
-        MInst::CMov {
-            dst,
-            src,
-            fallback,
-            ..
-        } => {
-            visit(*dst);
+        MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => visit(*lhs),
+        MInst::CMov { src, fallback, .. } => {
             visit(*src);
             visit(*fallback);
         }
-        MInst::Load { dst, mem, .. } | MInst::Lea { dst, mem } => {
+        MInst::Load { mem, .. }
+        | MInst::Lea { mem, .. }
+        | MInst::StoreImm { mem, .. }
+        | MInst::CmpMI { mem, .. } => {
+            visit(mem.base);
+            if let Some((ir, _)) = mem.index {
+                visit(ir);
+            }
+        }
+        MInst::CmpRM { reg, mem, .. } => {
+            visit(*reg);
+            visit(mem.base);
+            if let Some((ir, _)) = mem.index {
+                visit(ir);
+            }
+        }
+        MInst::AluRM { dst, mem, .. } => {
             visit(*dst);
             visit(mem.base);
             if let Some((ir, _)) = mem.index {
@@ -828,12 +2998,48 @@ fn for_each_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
             }
             visit(*src);
         }
-        MInst::CallDirect {
-            args, ret, ret2, ..
-        } => {
+        MInst::CallDirect { args, .. } | MInst::TailCallDirect { args, .. } => {
             for &a in args {
                 visit(a);
             }
+        }
+        MInst::CallIndirect { target, args, .. } => {
+            visit(*target);
+            for &a in args {
+                visit(a);
+            }
+        }
+        MInst::ParallelCopy(pairs) => {
+            for &(_, s) in pairs {
+                visit(s);
+            }
+        }
+    }
+}
+
+fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
+    let mut visit = |r: Reg| {
+        if let Reg::Virt(v) = r {
+            f(v);
+        }
+    };
+    match inst {
+        MInst::MovImm { dst, .. }
+        | MInst::SetCc { dst, .. }
+        | MInst::LeaSymbol { dst, .. }
+        | MInst::SlotAddr { dst, .. }
+        | MInst::Mov { dst, .. }
+        | MInst::Mov32 { dst, .. }
+        | MInst::UnaryNeg { dst, .. }
+        | MInst::UnaryNot { dst, .. }
+        | MInst::AluRR { dst, .. }
+        | MInst::AluRM { dst, .. }
+        | MInst::Div { dst, .. }
+        | MInst::AluRI { dst, .. }
+        | MInst::CMov { dst, .. }
+        | MInst::Load { dst, .. }
+        | MInst::Lea { dst, .. } => visit(*dst),
+        MInst::CallDirect { ret, ret2, .. } => {
             if let Some(r) = ret {
                 visit(*r);
             }
@@ -841,21 +3047,29 @@ fn for_each_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
                 visit(*r2);
             }
         }
-        MInst::CallIndirect { target, args, ret } => {
-            visit(*target);
-            for &a in args {
-                visit(a);
-            }
+        MInst::CallIndirect { ret, .. } => {
             if let Some(r) = ret {
                 visit(*r);
             }
         }
         MInst::ParallelCopy(pairs) => {
-            for &(d, s) in pairs {
+            for &(d, _) in pairs {
                 visit(d);
-                visit(s);
             }
         }
-        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Ret { .. } | MInst::Trap | MInst::Nop => {}
+        MInst::CmpRR { .. }
+        | MInst::CmpRI { .. }
+        | MInst::TestRI { .. }
+        | MInst::CmpRM { .. }
+        | MInst::CmpMI { .. }
+        | MInst::Store { .. }
+        | MInst::StoreImm { .. }
+        | MInst::TailCallDirect { .. }
+        | MInst::Jmp { .. }
+        | MInst::Jcc { .. }
+        | MInst::Ret { .. }
+        | MInst::MFence
+        | MInst::Trap
+        | MInst::Nop => {}
     }
 }

@@ -5,7 +5,7 @@
 //! **single sparse optimistic fixpoint**, eliminating redundant multi-pass iteration while
 //! discovering strictly stronger dead-branch and tag-check eliminations.
 
-use kfrc_body::{BinaryOp, CastKind, UnaryOp};
+use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 
 use crate::eval::eval_binop;
 use crate::ir::{
@@ -264,10 +264,15 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
             }
             let block = &func.blocks[bb.index()];
 
+            let mut assumed_false = false;
             for &v in &block.insts {
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     continue;
+                }
+                if rec.op == Opcode::Assume && vals[rec.a as usize].as_const() == Some(0) {
+                    assumed_false = true;
+                    break;
                 }
                 let next = eval_inst_lattice(func, v, &vals);
                 let merged = if iterations >= MAX_ROUNDS - 1 && next != vals[v.index()] {
@@ -280,6 +285,9 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                     vals[v.index()] = merged;
                     changed = true;
                 }
+            }
+            if assumed_false {
+                continue;
             }
 
             // Propagate reachability and block-argument values along feasible outgoing edges only!
@@ -446,8 +454,77 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                     .discriminant(func.ty(ValueId(rec.a)), var)
                     .unwrap_or(u128::from(var));
                 LatticeVal::constant(disc as u64)
+            } else if let Some(c) = src.as_const() {
+                let base_ty = func.ty(ValueId(rec.a));
+                if let Some(el) = func.types.enums.get(&base_ty) {
+                    match &el.encoding {
+                        kfrc_body::TagEncoding::Single { discriminant, .. } => {
+                            LatticeVal::constant(*discriminant as u64)
+                        }
+                        kfrc_body::TagEncoding::Direct { .. } => LatticeVal::constant(c),
+                        kfrc_body::TagEncoding::Niche {
+                            untagged_variant,
+                            niche_start,
+                            ..
+                        } => {
+                            let is_niche = u128::from(c) == *niche_start;
+                            let var = if is_niche {
+                                if *untagged_variant == 0 { 1 } else { 0 }
+                            } else {
+                                *untagged_variant
+                            };
+                            let disc = func
+                                .types
+                                .semantic()
+                                .discriminant(base_ty, var)
+                                .map_or(u64::from(var), |d| d as u64);
+                            LatticeVal::constant(disc)
+                        }
+                        kfrc_body::TagEncoding::Empty => LatticeVal::Bottom,
+                    }
+                } else {
+                    LatticeVal::constant(c)
+                }
             } else {
-                LatticeVal::Bottom
+                lattice_from_type(func, func.ty(v))
+            }
+        }
+        Opcode::SliceLen => {
+            let mut base = ValueId(rec.a);
+            for _ in 0..6 {
+                let brec = func.inst(base);
+                if brec.op == Opcode::Copy
+                    || (brec.op == Opcode::Cast
+                        && matches!(
+                            crate::ir::decode_cast(brec.aux),
+                            CastKind::PtrToPtr | CastKind::Transmute
+                        ))
+                {
+                    base = ValueId(brec.a);
+                } else {
+                    break;
+                }
+            }
+            let brec = func.inst(base);
+            if brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords {
+                vals[brec.b as usize]
+            } else if brec.op == Opcode::MakeAggregate && brec.b >= 2 {
+                let fields = func.extra_slice(brec.a, brec.b);
+                vals[fields[1] as usize]
+            } else {
+                // Static array length from type shape (`[T; N]` or `&[T; N]`)!
+                match func.types.shape(func.ty(ValueId(rec.a))) {
+                    TypeShape::Array { length, .. } => LatticeVal::constant(*length),
+                    TypeShape::Reference { pointee, .. }
+                    | TypeShape::RawPointer { pointee, .. } => {
+                        if let TypeShape::Array { length, .. } = func.types.shape(*pointee) {
+                            LatticeVal::constant(*length)
+                        } else {
+                            LatticeVal::Bottom
+                        }
+                    }
+                    _ => LatticeVal::Bottom,
+                }
             }
         }
         Opcode::BinOp => {
@@ -517,8 +594,27 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             }
             lattice_from_type(func, func.ty(v))
         }
-        Opcode::Load => {
-            // Typed Rust loads inherit producer-certified scalar validity (`bool`, `char`, `u8`, `u16`, `u32`, niches)!
+        Opcode::Field => {
+            let brec = func.inst(ValueId(rec.a));
+            if (brec.op == Opcode::PackWords || brec.op == Opcode::MakeSlice) && rec.aux <= 1 {
+                vals[if rec.aux == 0 { brec.a } else { brec.b } as usize]
+            } else if brec.op == Opcode::MakeAggregate {
+                let fields = func.extra_slice(brec.a, brec.b);
+                if let Some(&raw) = fields.get(rec.aux as usize) {
+                    vals[raw as usize]
+                } else {
+                    lattice_from_type(func, func.ty(v))
+                }
+            } else {
+                lattice_from_type(func, func.ty(v))
+            }
+        }
+        Opcode::Load
+        | Opcode::Call
+        | Opcode::CallIndirect
+        | Opcode::VariantPayload
+        | Opcode::ExtractWord => {
+            // Typed Rust values inherit producer-certified scalar validity (`bool`, `char`, `u8`, `u16`, `u32`, niches)!
             lattice_from_type(func, func.ty(v))
         }
         Opcode::Select => {
@@ -612,6 +708,13 @@ fn eval_binop_abstract(op: BinaryOp, l: LatticeVal, r: LatticeVal, signed: bool)
         }
         BinaryOp::Sub | BinaryOp::SubUnchecked if lmin >= rmax => {
             LatticeVal::range(lmin - rmax, lmax - rmin)
+        }
+        BinaryOp::Mul | BinaryOp::MulUnchecked if !signed => {
+            if let (Some(min), Some(max)) = (lmin.checked_mul(rmin), lmax.checked_mul(rmax)) {
+                LatticeVal::range(min, max)
+            } else {
+                LatticeVal::Bottom
+            }
         }
         BinaryOp::Shr | BinaryOp::ShrUnchecked if !signed && rmax < 64 => {
             // Unsigned right shift: `[lmin >> rmax, lmax >> rmin]`!

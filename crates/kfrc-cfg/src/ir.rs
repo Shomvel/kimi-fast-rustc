@@ -770,8 +770,10 @@ impl Function {
         for rec in &mut self.insts {
             rec.uses = 0;
         }
+        let rpo = self.compute_rpo();
         let mut counts = vec![0u8; self.insts.len()];
-        for block in &self.blocks {
+        for &bb in &rpo {
+            let block = &self.blocks[bb.index()];
             for &v in &block.insts {
                 if self.insts[v.index()].is_dead() {
                     continue;

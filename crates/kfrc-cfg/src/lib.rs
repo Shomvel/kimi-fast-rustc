@@ -179,10 +179,9 @@ pub struct CrateCompileReport {
     pub total_text_bytes: usize,
 }
 
-/// Compile a single pre-built (and optionally pre-optimized) S-IR `Function` with shared
-/// crate-wide context (thread-safe). Skips redundant S-IR optimization when `pre_optimized`
-/// is true and the function contains no inlineable direct calls!
-pub fn compile_prepared_function(
+/// Optimize and layout-lower a prepared S-IR `Function` into L-IR (thread-safe).
+/// Used before crate-wide parameterized function merging (`merge_parameterized_functions`).
+pub fn optimize_and_lower_prepared_function(
     mut func: Function,
     callees: &dyn CalleeProvider,
     summaries: &HashMap<String, FunctionSummary>,
@@ -190,7 +189,7 @@ pub fn compile_prepared_function(
     is_address_taken: bool,
     pre_optimized: bool,
     cfg: OptConfig,
-) -> Result<(EncodedFunction, ShapeKey, CacheKey, u32), CompileError> {
+) -> Result<(Function, u32), CompileError> {
     let verify = should_verify();
     let oracle_cc = TrackedQueryOracle::new(&func.types, summaries);
     let cc = select_calling_conv(&func, is_internal, is_address_taken, &oracle_cc);
@@ -212,13 +211,41 @@ pub fn compile_prepared_function(
         (f, stats.forward.calls_inlined)
     };
 
-    let deps = lower_layout(&mut opt_func, summaries);
+    let _deps = lower_layout(&mut opt_func, summaries);
     if verify {
         verify_function(&opt_func)?;
     }
+    Ok((opt_func, calls_inlined))
+}
 
+/// Lower an already layout-lowered L-IR `Function` directly to encoded x86-64 bytes.
+pub fn encode_lowered_function(func: &Function) -> EncodedFunction {
+    lower_to_x86_64(func).encoded
+}
+
+/// Compile a single pre-built (and optionally pre-optimized) S-IR `Function` with shared
+/// crate-wide context (thread-safe). Skips redundant S-IR optimization when `pre_optimized`
+/// is true and the function contains no inlineable direct calls!
+pub fn compile_prepared_function(
+    func: Function,
+    callees: &dyn CalleeProvider,
+    summaries: &HashMap<String, FunctionSummary>,
+    is_internal: bool,
+    is_address_taken: bool,
+    pre_optimized: bool,
+    cfg: OptConfig,
+) -> Result<(EncodedFunction, ShapeKey, CacheKey, u32), CompileError> {
+    let (opt_func, calls_inlined) = optimize_and_lower_prepared_function(
+        func,
+        callees,
+        summaries,
+        is_internal,
+        is_address_taken,
+        pre_optimized,
+        cfg,
+    )?;
     let shape_key = ShapeKey::compute(&opt_func);
-    let cache_key = CacheKey::compute(&shape_key, &deps, cfg.optimize);
+    let cache_key = CacheKey::compute(&shape_key, &Default::default(), cfg.optimize);
     let machine = lower_to_x86_64(&opt_func);
     Ok((machine.encoded, shape_key, cache_key, calls_inlined))
 }
@@ -249,6 +276,8 @@ pub fn compile_crate(
         bodies: &s_irs,
         summaries: &summaries,
         sole_call_sites: None,
+        no_inline: None,
+        always_inline: None,
     };
 
     let mut report = CrateCompileReport::default();

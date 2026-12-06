@@ -1279,6 +1279,21 @@ impl<'a> BlockLowerCtx<'a> {
                 ))
             }
             Rvalue::Ref(kind, place) => {
+                let projs = self.body.projection(place.projection);
+                let is_fat_reborrow = projs.len() == 1
+                    && matches!(projs[0], ProjectionElem::Deref)
+                    && self
+                        .func
+                        .types
+                        .size_align(dst_ty)
+                        .is_some_and(|sa| sa.size > 8);
+                if is_fat_reborrow {
+                    let fat = self.read_local_value(place.local)?;
+                    let dom = self.func.inst(fat).alias;
+                    let mut rec = InstRec::new(Opcode::Copy, dom, 0, fat.0, 0);
+                    rec.alias = dom;
+                    return Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull));
+                }
                 let (addr, alias) = self.place_address(*place)?;
                 let dom = match kind {
                     BorrowKind::Shared if is_guaranteed_freeze(self.func, self.place_ty(*place)) => {
@@ -1291,6 +1306,32 @@ impl<'a> BlockLowerCtx<'a> {
                 Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull))
             }
             Rvalue::RawPointer(_, place) => {
+                let projs = self.body.projection(place.projection);
+                let is_fat_reborrow = projs.len() == 1
+                    && matches!(projs[0], ProjectionElem::Deref)
+                    && self
+                        .func
+                        .types
+                        .size_align(dst_ty)
+                        .is_some_and(|sa| sa.size > 8);
+                if is_fat_reborrow {
+                    let fat = self.read_local_value(place.local)?;
+                    let alias = self.func.inst(fat).alias;
+                    if alias.is_local() || alias.unique_index().is_some() {
+                        self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Escape, alias, 0, fat.0, 0),
+                            self.unit_ty,
+                            ValueFact::Unknown,
+                        );
+                    }
+                    return Ok(self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Copy, AliasDomain::SHARED_UNKNOWN, 0, fat.0, 0),
+                        dst_ty,
+                        ValueFact::Unknown,
+                    ));
+                }
                 let (addr, alias) = self.place_address(*place)?;
                 if alias.is_local() || alias.unique_index().is_some() {
                     self.func.append_inst(
