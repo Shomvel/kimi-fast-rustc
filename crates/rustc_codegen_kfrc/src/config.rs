@@ -13,6 +13,7 @@ pub(crate) struct InterpretRequest {
 
 #[derive(Debug)]
 pub(crate) struct Config {
+    pub use_cfg_backend: bool,
     pub optimize: bool,
     pub inline: bool,
     pub cgscc: bool,
@@ -54,6 +55,7 @@ impl Config {
             })
         });
         Self {
+            use_cfg_backend: std::env::var("KFRC_BACKEND").as_deref() == Ok("cfg"),
             optimize: enabled("KFRC_OPTIMIZE"),
             inline: enabled("KFRC_INLINE"),
             cgscc: enabled("KFRC_CGSCC"),

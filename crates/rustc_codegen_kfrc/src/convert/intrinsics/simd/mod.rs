@@ -38,6 +38,35 @@ impl<'tcx> Converter<'tcx> {
             let result = self.simd_type(result_ty)?;
             return self.simd_select_bitmask(instance.args.type_at(0), result, args, destination);
         }
+        if matches!(
+            name,
+            "simd_shuffle"
+                | "simd_shuffle_const_generic"
+                | "simd_extract"
+                | "simd_extract_dyn"
+                | "simd_insert"
+                | "simd_insert_dyn"
+                | "simd_select"
+        ) {
+            let input = self.simd_type_any(instance.args.type_at(0))?;
+            return match name {
+                "simd_select" => {
+                    intrinsic_arity(name, args, 3)?;
+                    let result = self.simd_type_any(result_ty)?;
+                    self.simd_select(input, result, args, destination)
+                }
+                "simd_shuffle" | "simd_shuffle_const_generic" => {
+                    intrinsic_arity(name, args, if name == "simd_shuffle" { 3 } else { 2 })?;
+                    let result = self.simd_type_any(result_ty)?;
+                    self.simd_shuffle(instance, input, result, args, mir_args, destination)
+                }
+                _ => {
+                    let insert = name.starts_with("simd_insert");
+                    intrinsic_arity(name, args, if insert { 3 } else { 2 })?;
+                    self.simd_lane_access(input, args, insert, destination)
+                }
+            };
+        }
         let input = self.simd_type(instance.args.type_at(0))?;
         match name {
             "simd_and" | "simd_or" | "simd_xor" | "simd_add" | "simd_sub" | "simd_mul"
@@ -61,25 +90,54 @@ impl<'tcx> Converter<'tcx> {
                 intrinsic_arity(name, args, 1)?;
                 self.simd_reduce_bool(input, args[0], name == "simd_reduce_all", destination)
             }
-            "simd_select" => {
-                intrinsic_arity(name, args, 3)?;
-                let result = self.simd_type(result_ty)?;
-                self.simd_select(input, result, args, destination)
-            }
-            "simd_shuffle" | "simd_shuffle_const_generic" => {
-                intrinsic_arity(name, args, if name == "simd_shuffle" { 3 } else { 2 })?;
-                let result = self.simd_type(result_ty)?;
-                self.simd_shuffle(instance, input, result, args, mir_args, destination)
-            }
-            "simd_extract" | "simd_extract_dyn" | "simd_insert" | "simd_insert_dyn" => {
-                let insert = name.starts_with("simd_insert");
-                intrinsic_arity(name, args, if insert { 3 } else { 2 })?;
-                self.simd_lane_access(input, args, insert, destination)
+            "simd_reduce_or"
+            | "simd_reduce_and"
+            | "simd_reduce_xor"
+            | "simd_reduce_add_ordered"
+            | "simd_reduce_add_unordered"
+            | "simd_reduce_mul_ordered"
+            | "simd_reduce_mul_unordered" => {
+                intrinsic_arity(name, args, 1)?;
+                let op = match name {
+                    "simd_reduce_or" => BinaryOp::BitOr,
+                    "simd_reduce_and" => BinaryOp::BitAnd,
+                    "simd_reduce_xor" => BinaryOp::BitXor,
+                    "simd_reduce_add_ordered" | "simd_reduce_add_unordered" => BinaryOp::Add,
+                    _ => BinaryOp::Mul,
+                };
+                self.simd_reduce_int(input, args[0], op, destination)
             }
             _ => Err(format!(
                 "integer SIMD intrinsic `{name}` is not implemented"
             )),
         }
+    }
+
+    pub(in super::super) fn simd_type_any(&self, ty: Ty<'tcx>) -> Result<SimdType<'tcx>, String> {
+        if !ty.is_simd() {
+            return Err(format!("SIMD intrinsic requires a SIMD type, got `{ty}`"));
+        }
+        let (lanes, element) = ty.simd_size_and_type(self.tcx);
+        if lanes == 0
+            || !matches!(
+                element.kind(),
+                ty::Int(_) | ty::Uint(_) | ty::Float(_)
+            )
+        {
+            return Err(format!(
+                "SIMD intrinsic requires nonempty numeric lanes, got `{ty}`"
+            ));
+        }
+        let bits = self.intrinsic_layout(element)?.0 * 8;
+        if !matches!(bits, 8 | 16 | 32 | 64) {
+            return Err(format!("SIMD intrinsic has unsupported {bits}-bit lanes"));
+        }
+        Ok(SimdType {
+            ty,
+            element,
+            lanes,
+            bits,
+        })
     }
 
     pub(in super::super) fn simd_type(&self, ty: Ty<'tcx>) -> Result<SimdType<'tcx>, String> {

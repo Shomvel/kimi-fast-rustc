@@ -35,6 +35,7 @@ extern crate rustc_interface;
 mod abi;
 mod allocator;
 mod atomic;
+mod cfg_backend;
 mod codegen;
 mod config;
 mod constants;
@@ -123,6 +124,9 @@ impl CodegenBackend for KfrcCodegenBackend {
             survey::run(tcx, std::path::Path::new(&directory));
         }
         let cfg = config::get();
+        if cfg.use_cfg_backend {
+            return cfg_backend::codegen_crate_cfg(tcx);
+        }
         let t_start = cfg.phase_timings.then(std::time::Instant::now);
         let threads = parallel::thread_limit().unwrap_or_else(|error| tcx.dcx().fatal(error));
         let pool = parallel::WorkPool::new(threads);

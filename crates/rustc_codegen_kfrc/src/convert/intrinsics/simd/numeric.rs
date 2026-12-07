@@ -79,6 +79,97 @@ impl<'tcx> Converter<'tcx> {
                 {
                     return Err("SIMD operation has incompatible result lane type".to_owned());
                 }
+                // Native 256-bit (AVX2 YMM) & 512-bit (AVX-512F ZMM) fast path!
+                let native_wide_ok = match chunks {
+                    2 => {
+                        self.cfg_supports_simd_wide(256)
+                            && matches!(
+                                op,
+                                kfrc_body::Simd128Op::BitAnd
+                                    | kfrc_body::Simd128Op::BitOr
+                                    | kfrc_body::Simd128Op::BitXor
+                                    | kfrc_body::Simd128Op::Add8
+                                    | kfrc_body::Simd128Op::Add16
+                                    | kfrc_body::Simd128Op::Add32
+                                    | kfrc_body::Simd128Op::Add64
+                                    | kfrc_body::Simd128Op::Sub8
+                                    | kfrc_body::Simd128Op::Sub16
+                                    | kfrc_body::Simd128Op::Sub32
+                                    | kfrc_body::Simd128Op::Sub64
+                                    | kfrc_body::Simd128Op::CmpEq8
+                                    | kfrc_body::Simd128Op::CmpEq16
+                                    | kfrc_body::Simd128Op::CmpEq32
+                                    | kfrc_body::Simd128Op::CmpEq64
+                                    | kfrc_body::Simd128Op::CmpGtS8
+                                    | kfrc_body::Simd128Op::CmpGtS16
+                                    | kfrc_body::Simd128Op::CmpGtS32
+                                    | kfrc_body::Simd128Op::CmpLtS8
+                                    | kfrc_body::Simd128Op::CmpLtS16
+                                    | kfrc_body::Simd128Op::CmpLtS32
+                                    | kfrc_body::Simd128Op::CmpGtU8
+                                    | kfrc_body::Simd128Op::CmpLtU8
+                                    | kfrc_body::Simd128Op::MinU8
+                                    | kfrc_body::Simd128Op::MaxU8
+                                    | kfrc_body::Simd128Op::MinS8
+                                    | kfrc_body::Simd128Op::MaxS8
+                            )
+                    }
+                    4 => {
+                        !invert
+                            && self.cfg_supports_simd_wide(512)
+                            && matches!(
+                                op,
+                                kfrc_body::Simd128Op::BitAnd
+                                    | kfrc_body::Simd128Op::BitOr
+                                    | kfrc_body::Simd128Op::BitXor
+                                    | kfrc_body::Simd128Op::Add32
+                                    | kfrc_body::Simd128Op::Add64
+                                    | kfrc_body::Simd128Op::Sub32
+                                    | kfrc_body::Simd128Op::Sub64
+                            )
+                    }
+                    _ => false,
+                };
+                if native_wide_ok {
+                    let wide_bits = (chunks as u16) * 128;
+                    if !invert {
+                        self.builder.push_statement(StatementKind::Assign(
+                            destination,
+                            Rvalue::SimdWide {
+                                bits: wide_bits,
+                                op,
+                                args: vec![args[0], args[1]],
+                            },
+                        ));
+                    } else {
+                        let cmp_v = self.intrinsic_temp(
+                            result.ty,
+                            Rvalue::SimdWide {
+                                bits: wide_bits,
+                                op,
+                                args: vec![args[0], args[1]],
+                            },
+                        );
+                        // All-ones mask via `vpcmpeqb(cmp_v, cmp_v)` — zero memory/splat!
+                        let ones_v = self.intrinsic_temp(
+                            result.ty,
+                            Rvalue::SimdWide {
+                                bits: wide_bits,
+                                op: kfrc_body::Simd128Op::CmpEq8,
+                                args: vec![cmp_v, cmp_v],
+                            },
+                        );
+                        self.builder.push_statement(StatementKind::Assign(
+                            destination,
+                            Rvalue::SimdWide {
+                                bits: wide_bits,
+                                op: kfrc_body::Simd128Op::BitXor,
+                                args: vec![cmp_v, ones_v],
+                            },
+                        ));
+                    }
+                    return Ok(());
+                }
                 let lhs = self.simd_read_chunks_128(args[0], input, chunks);
                 let rhs = self.simd_read_chunks_128(args[1], input, chunks);
                 let all_ones = if invert {
@@ -200,6 +291,19 @@ impl<'tcx> Converter<'tcx> {
     ) -> Result<(), String> {
         if input.lanes != result.lanes {
             return Err("SIMD cast has different input/output lengths".to_owned());
+        }
+        // Same-width integer sign-reinterpret (`i8x32 <-> u8x32`, `i8x16 <-> u8x16`,
+        // `i64x8 <-> u64x8`, etc.) is a pure bitwise identity (`Transmute`)!
+        if input.bits == result.bits
+            && matches!(input.element.kind(), ty::Int(_) | ty::Uint(_))
+            && matches!(result.element.kind(), ty::Int(_) | ty::Uint(_))
+        {
+            let dst_ty = self.ty(result.ty);
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::Cast(CastKind::Transmute, value, dst_ty),
+            ));
+            return Ok(());
         }
         let lanes = self.simd_read_lanes(value, input);
         let lanes = lanes

@@ -559,6 +559,12 @@ pub enum Rvalue {
     FloatIntrinsic(FloatIntrinsic, Vec<Operand>),
     /// 128-bit integer SIMD operations on `u128` bit patterns.
     Simd128(Simd128Op, Vec<Operand>),
+    /// Native 256-bit (AVX2 `ymm`) or 512-bit (AVX-512 `zmm`) integer SIMD operations.
+    SimdWide {
+        bits: u16,
+        op: Simd128Op,
+        args: Vec<Operand>,
+    },
     Cast(CastKind, Operand, TyId),
     Aggregate(AggregateKind, Vec<Operand>),
     Repeat(Operand, u64),
@@ -997,6 +1003,13 @@ impl Body {
                             .map(|operand| self.operand_text(operand))
                             .collect();
                         format!("simd128.{op:?}({})", operands.join(", "))
+                    }
+                    Rvalue::SimdWide { bits, op, args } => {
+                        let operands: Vec<_> = args
+                            .iter()
+                            .map(|operand| self.operand_text(operand))
+                            .collect();
+                        format!("simd{bits}.{op:?}({})", operands.join(", "))
                     }
                     Rvalue::Cast(kind, operand, ty) => {
                         format!(

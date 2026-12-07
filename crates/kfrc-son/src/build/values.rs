@@ -58,6 +58,7 @@ impl Builder<'_> {
                     ValueType::Rust(ty),
                 ))
             }
+            Rvalue::SimdWide { .. } => self.unsupported("simd wide requires cfg backend"),
             Rvalue::Simd128(op, operands) => {
                 if operands.len() != op.arity() {
                     return self.unsupported("simd128 operand arity");

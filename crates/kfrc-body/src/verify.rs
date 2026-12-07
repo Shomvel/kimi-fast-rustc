@@ -277,7 +277,7 @@ impl Checker<'_> {
                     .iter()
                     .try_for_each(|operand| self.operand(operand))
             }
-            Rvalue::Simd128(op, operands) => {
+            Rvalue::Simd128(op, operands) | Rvalue::SimdWide { op, args: operands, .. } => {
                 if operands.len() != op.arity() {
                     return Err(BodyError::IntrinsicArity {
                         block: self.block,

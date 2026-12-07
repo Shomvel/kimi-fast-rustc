@@ -179,6 +179,37 @@ impl<'tcx> Converter<'tcx> {
                 targets,
                 ..
             } => {
+                if targets.len() == 1 && is_x86_fence_inline_asm(template) {
+                    let unit_ty = self.ty(self.tcx.types.unit);
+                    let sink = self.builder.add_local(LocalDecl {
+                        ty: unit_ty,
+                        mutability: Mutability::Mut,
+                        name: None,
+                    });
+                    let callee = self.builder.add_constant(Constant {
+                        ty: unit_ty,
+                        kind: ConstantKind::Function(Callee::Function {
+                            symbol: crate::atomic::symbol(
+                                self.tcx,
+                                kfrc_cranelift::AtomicOperation::Fence,
+                                64,
+                                false,
+                            ),
+                            abi: kfrc_body::FunctionAbi {
+                                args: Vec::new(),
+                                ret: kfrc_body::PassMode::Ignore,
+                                c_variadic: false,
+                            },
+                        }),
+                    });
+                    return Ok(Terminator::Call {
+                        callee: Operand::Constant(callee),
+                        args: Vec::new(),
+                        destination: Place::local(sink),
+                        target: Some(block(&targets[0])),
+                        unwind: UnwindAction::Unreachable,
+                    });
+                }
                 if !is_noop_inline_asm(template) || targets.len() != 1 {
                     return Err("terminator \"InlineAsm\"".to_owned());
                 }
@@ -238,6 +269,33 @@ impl<'tcx> Converter<'tcx> {
             other => return Err(format!("terminator {:?}", other.name())),
         })
     }
+}
+
+fn is_x86_fence_inline_asm(template: &[rustc_ast::InlineAsmTemplatePiece]) -> bool {
+    let mut rendered = String::new();
+    for piece in template {
+        match piece {
+            rustc_ast::InlineAsmTemplatePiece::String(s) => rendered.push_str(s),
+            rustc_ast::InlineAsmTemplatePiece::Placeholder { .. } => return false,
+        }
+    }
+    let norm: String = rendered
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    matches!(
+        norm.as_str(),
+        "mfence"
+            | "lock or qword ptr [rsp], 0"
+            | "lock or dword ptr [rsp], 0"
+            | "lock or byte ptr [rsp], 0"
+            | "lock or qword ptr [rsp - 8], 0"
+            | "lock; orl $0, (%rsp)"
+            | "lock; orq $0, (%rsp)"
+            | "lock orl $0, (%rsp)"
+            | "lock orq $0, (%rsp)"
+    )
 }
 
 /// Returns `true` when an `asm!` template contains only whitespace and

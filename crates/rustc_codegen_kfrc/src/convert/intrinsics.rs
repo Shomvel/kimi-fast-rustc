@@ -700,6 +700,36 @@ impl<'tcx> Converter<'tcx> {
                     unwind,
                 });
             }
+            "catch_unwind" => {
+                intrinsic_arity(name, &args, 3)?;
+                if self.tcx.sess.panic_strategy() != rustc_target::spec::PanicStrategy::Abort {
+                    return Err("intrinsic `catch_unwind` requires `-Cpanic=abort`".into());
+                }
+                let unit_ty = self.ty(self.tcx.types.unit);
+                let unit_local = self.builder.add_local(LocalDecl {
+                    ty: unit_ty,
+                    mutability: Mutability::Mut,
+                    name: None,
+                });
+                let zero = self.intrinsic_constant(self.tcx.types.i32, 0);
+                let after = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
+                self.pending_blocks.push((
+                    vec![StatementKind::Assign(destination, Rvalue::Use(zero))],
+                    continuation(target)?,
+                ));
+                return Ok(Terminator::CallIndirect {
+                    function: args[0],
+                    abi: FunctionAbi {
+                        args: vec![PassMode::Direct],
+                        ret: PassMode::Ignore,
+                        c_variadic: false,
+                    },
+                    args: vec![args[1]],
+                    destination: Place::local(unit_local),
+                    target: Some(after),
+                    unwind,
+                });
+            }
             _ => return Err(format!("intrinsic `{name}` is not implemented")),
         }
         continuation(target)
