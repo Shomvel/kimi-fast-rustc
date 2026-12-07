@@ -54,7 +54,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             )
         })
     });
-    let needs_rbp_frame = mfunc.total_frame_bytes > 0 || uses_rbp_mem;
+    let needs_rbp_frame = !mfunc.rbp_as_gpr && (mfunc.total_frame_bytes > 0 || uses_rbp_mem);
     let has_cs = !mfunc.used_callee_saved.is_empty();
     // Without `%rbp`, `rsp` starts 8 mod 16 (return address). Pushing an EVEN number of
     // callee-saved regs leaves `rsp` 8 mod 16 -> need 1 dummy `push rax` (1B) iff `has_calls`.
@@ -87,6 +87,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     let mut relocations = Vec::new();
     let mut label_offsets: HashMap<u32, usize> = HashMap::default();
     let mut fixups: Vec<(usize, u32, usize, bool)> = Vec::new();
+    let mut jump_tables: Vec<(usize, Vec<u32>)> = Vec::new();
 
     let emit_epilogue_body = |bytes: &mut Vec<u8>, is_tail: bool| {
         if needs_rbp_frame {
@@ -149,6 +150,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         relocations.clear();
         label_offsets.clear();
         fixups.clear();
+        jump_tables.clear();
         let mut branch_idx = 0usize;
         let mut rets_seen = 0usize;
 
@@ -846,6 +848,34 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     }
                     branch_idx += 1;
                 }
+                MInst::JumpTable { idx, tmp, targets } => {
+                    // `leaq .Ljt(%rip), %r11` (7B: 4C 8D 1D rel32)
+                    bytes.extend_from_slice(&[0x4C, 0x8D, 0x1D]);
+                    let lea_patch = bytes.len();
+                    bytes.extend_from_slice(&0i32.to_le_bytes());
+                    jump_tables.push((lea_patch, targets.clone()));
+                    // `movslq (%r11, %idx, 4), %tmp`
+                    let t = phys(*tmp);
+                    emit_mem_op(
+                        &mut bytes,
+                        true,
+                        &[0x63],
+                        t as u8,
+                        MemOp {
+                            base: Reg::Phys(PReg::R11),
+                            index: Some((*idx, 4)),
+                            disp: 0,
+                        },
+                    );
+                    // `addq %r11, %tmp`
+                    emit_alu_rr_w(&mut bytes, true, 0x01, t, PReg::R11);
+                    // `jmpq *%tmp`
+                    if (t as u8) >= 8 {
+                        bytes.push(0x41);
+                    }
+                    bytes.push(0xFF);
+                    bytes.push(modrm(3, 4, t as u8));
+                }
                 MInst::Ret { .. } => {
                     rets_seen += 1;
                     if share_epilogue && rets_seen < ret_count {
@@ -1132,6 +1162,25 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             }
         }
         if !widened {
+            // Emit inline 4-byte-aligned PC-relative jump tables at the tail of `.text` (0 relocs!).
+            for (lea_patch, targets) in &jump_tables {
+                while (bytes.len() & 3) != 0 {
+                    bytes.push(0x90);
+                }
+                let jt_off = bytes.len();
+                let lea_rel = (jt_off as isize - (*lea_patch + 4) as isize) as i32;
+                bytes[*lea_patch..*lea_patch + 4].copy_from_slice(&lea_rel.to_le_bytes());
+                for &target_lbl in targets {
+                    let Some(&target_off) = label_offsets.get(&target_lbl) else {
+                        panic!(
+                            "kfrc-cfg encode: unresolved jump table label {target_lbl:#x} in {}",
+                            mfunc.symbol
+                        );
+                    };
+                    let rel = (target_off as isize - jt_off as isize) as i32;
+                    bytes.extend_from_slice(&rel.to_le_bytes());
+                }
+            }
             break;
         }
     }
@@ -2496,6 +2545,17 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         jumped = true;
                         break;
                     }
+                }
+                MInst::JumpTable { idx, targets, .. } => {
+                    let i = regs[phys(*idx) as usize] as usize;
+                    let target = *targets
+                        .get(i)
+                        .ok_or_else(|| format!("jump table index {i} OOB (len={})", targets.len()))?;
+                    cur_bi = *label_to_idx
+                        .get(&target)
+                        .ok_or_else(|| format!("unknown jump table label {target}"))?;
+                    jumped = true;
+                    break;
                 }
                 MInst::Ret { .. } => {
                     return Ok((regs[PReg::Rax as usize], executed));

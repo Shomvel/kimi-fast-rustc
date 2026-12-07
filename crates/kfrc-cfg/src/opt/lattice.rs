@@ -500,6 +500,35 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 } else {
                     LatticeVal::constant(c)
                 }
+            } else if matches!(
+                src,
+                LatticeVal::Known {
+                    non_null: true,
+                    ..
+                } | LatticeVal::Known { umin: 1.., .. }
+            ) {
+                let base_ty = func.ty(ValueId(rec.a));
+                let dst_ty = func.ty(v);
+                if func.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
+                    && let Some(el) = func.types.enums.get(&base_ty)
+                    && el.tag.is_some_and(|t| t.offset == 0)
+                    && let kfrc_body::TagEncoding::Niche {
+                        untagged_variant,
+                        niche_variants,
+                        niche_start,
+                    } = &el.encoding
+                    && *niche_start == 0
+                    && niche_variants.start() == niche_variants.end()
+                {
+                    let disc = func
+                        .types
+                        .semantic()
+                        .discriminant(base_ty, *untagged_variant)
+                        .unwrap_or(u128::from(*untagged_variant));
+                    LatticeVal::constant(crate::abi::normalize_disc_for_ty(func, dst_ty, disc))
+                } else {
+                    lattice_from_type(func, dst_ty)
+                }
             } else {
                 lattice_from_type(func, func.ty(v))
             }
@@ -628,11 +657,75 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 }
                 return LatticeVal::range(0, mask);
             }
+            let ckind = decode_cast(rec.aux);
+            if matches!(ckind, CastKind::PtrToPtr | CastKind::Transmute)
+                && func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size)
+                    == func.types.size_align(func.ty(v)).map(|s| s.size)
+            {
+                let ty_lv = lattice_from_type(func, func.ty(v));
+                if !matches!(ty_lv, LatticeVal::Bottom) {
+                    return ty_lv;
+                }
+                if matches!(
+                    x,
+                    LatticeVal::Known {
+                        non_null: true,
+                        ..
+                    } | LatticeVal::Known { umin: 1.., .. }
+                ) {
+                    return LatticeVal::Known {
+                        known_zero: 0,
+                        known_one: 0,
+                        umin: 1,
+                        umax: u64::MAX,
+                        variant_mask: 0,
+                        non_null: true,
+                    };
+                }
+            }
             lattice_from_type(func, func.ty(v))
+        }
+        Opcode::MakeAggregate if rec.b == 1 => {
+            let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
+            if func.types.size_align(func.ty(v)).map(|s| s.size)
+                == func.types.size_align(func.ty(f0)).map(|s| s.size)
+            {
+                let ty_lv = lattice_from_type(func, func.ty(v));
+                if !matches!(ty_lv, LatticeVal::Bottom) {
+                    ty_lv
+                } else {
+                    vals[f0.index()]
+                }
+            } else {
+                lattice_from_type(func, func.ty(v))
+            }
+        }
+        Opcode::FieldAddr | Opcode::IndexAddr => {
+            let base = vals[rec.a as usize];
+            if matches!(
+                base,
+                LatticeVal::Known {
+                    non_null: true,
+                    ..
+                } | LatticeVal::Known { umin: 1.., .. }
+            ) {
+                LatticeVal::Known {
+                    known_zero: 0,
+                    known_one: 0,
+                    umin: 1,
+                    umax: u64::MAX,
+                    variant_mask: 0,
+                    non_null: true,
+                }
+            } else {
+                LatticeVal::Bottom
+            }
         }
         Opcode::Field => {
             let brec = func.inst(ValueId(rec.a));
-            if (brec.op == Opcode::PackWords || brec.op == Opcode::MakeSlice) && rec.aux <= 1 {
+            let base_lv = if (brec.op == Opcode::PackWords || brec.op == Opcode::MakeSlice)
+                && rec.aux <= 1
+            {
                 vals[if rec.aux == 0 { brec.a } else { brec.b } as usize]
             } else if brec.op == Opcode::MakeAggregate {
                 let fields = func.extra_slice(brec.a, brec.b);
@@ -643,13 +736,72 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 }
             } else {
                 lattice_from_type(func, func.ty(v))
+            };
+            if rec.aux == 0
+                && matches!(
+                    func.types.shape(func.ty(ValueId(rec.a))),
+                    TypeShape::Reference { .. }
+                )
+            {
+                match base_lv {
+                    LatticeVal::Known {
+                        known_zero,
+                        known_one,
+                        umin,
+                        umax,
+                        variant_mask,
+                        ..
+                    } => LatticeVal::Known {
+                        known_zero,
+                        known_one,
+                        umin: umin.max(1),
+                        umax,
+                        variant_mask,
+                        non_null: true,
+                    },
+                    _ => LatticeVal::Known {
+                        known_zero: 0,
+                        known_one: 0,
+                        umin: 1,
+                        umax: u64::MAX,
+                        variant_mask: 0,
+                        non_null: true,
+                    },
+                }
+            } else {
+                base_lv
+            }
+        }
+        Opcode::Simd128 => match crate::ir::decode_simd128(rec.aux) {
+            kfrc_body::Simd128Op::Bitmask8 => LatticeVal::range(0, 0xFFFF),
+            kfrc_body::Simd128Op::Bitmask16 => LatticeVal::range(0, 0xFF),
+            kfrc_body::Simd128Op::Bitmask32 => LatticeVal::range(0, 0xF),
+            kfrc_body::Simd128Op::Bitmask64 => LatticeVal::range(0, 0x3),
+            _ => LatticeVal::Bottom,
+        },
+        Opcode::ExtractWord => {
+            if rec.aux == 0
+                && matches!(
+                    func.types.shape(func.ty(ValueId(rec.a))),
+                    TypeShape::Reference { .. }
+                )
+            {
+                LatticeVal::Known {
+                    known_zero: 0,
+                    known_one: 0,
+                    umin: 1,
+                    umax: u64::MAX,
+                    variant_mask: 0,
+                    non_null: true,
+                }
+            } else {
+                lattice_from_type(func, func.ty(v))
             }
         }
         Opcode::Load
         | Opcode::Call
         | Opcode::CallIndirect
-        | Opcode::VariantPayload
-        | Opcode::ExtractWord => {
+        | Opcode::VariantPayload => {
             // Typed Rust values inherit producer-certified scalar validity (`bool`, `char`, `u8`, `u16`, `u32`, niches)!
             lattice_from_type(func, func.ty(v))
         }
@@ -867,14 +1019,34 @@ fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
                 LatticeVal::Bottom
             }
         }
-        kfrc_body::TypeShape::Reference { .. } => LatticeVal::Known {
-            known_zero: 0,
-            known_one: 0,
-            umin: 1,
-            umax: u64::MAX,
-            variant_mask: 0,
-            non_null: true,
-        },
+        kfrc_body::TypeShape::Reference { .. }
+            if func.types.size_align(ty).is_some_and(|sa| sa.size <= 8) =>
+        {
+            LatticeVal::Known {
+                known_zero: 0,
+                known_one: 0,
+                umin: 1,
+                umax: u64::MAX,
+                variant_mask: 0,
+                non_null: true,
+            }
+        }
+        kfrc_body::TypeShape::Adt { name }
+            if func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
+                && (name.starts_with("core::ptr::non_null::NonNull<")
+                    || name.starts_with("alloc::boxed::Box<")
+                    || name.starts_with("core::num::nonzero::NonZero<")
+                    || name.starts_with("core::num::NonZero")) =>
+        {
+            LatticeVal::Known {
+                known_zero: 0,
+                known_one: 0,
+                umin: 1,
+                umax: u64::MAX,
+                variant_mask: 0,
+                non_null: true,
+            }
+        }
         _ => LatticeVal::Bottom,
     }
 }

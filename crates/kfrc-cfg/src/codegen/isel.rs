@@ -218,6 +218,8 @@ pub enum MInst {
     ParallelCopy(Vec<(Reg, Reg)>),
     Jmp { target: u32 },
     Jcc { cc: CondCode, target: u32 },
+    /// Dense RIP-relative 32-bit offset jump table (`0 <= idx < targets.len()`, clobbers `tmp` & `R11`).
+    JumpTable { idx: Reg, tmp: Reg, targets: Vec<u32> },
     Ret { ret_regs: Vec<PReg> },
     /// Hardware memory fence (`mfence`, 3 bytes: `0f ae f0`), zero register clobbers!
     MFence,
@@ -324,6 +326,8 @@ pub struct MFunc {
     pub total_frame_bytes: u32,
     /// True if function contains any Call instruction (affects red-zone / stack alignment).
     pub has_calls: bool,
+    /// True if register allocator allocated `PReg::Rbp` as a callee-saved GPR (0-frame function).
+    pub rbp_as_gpr: bool,
 }
 
 /// Lower a verified Layout-stage `Function` directly into x86-64 `MFunc` (no Cranelift!).
@@ -355,6 +359,8 @@ pub fn select_instructions(func: &Function) -> MFunc {
         xmm_only_vals: HashSet::default(),
         xmm_cur_pos: 0,
         xmm_rr_cursor: 3,
+        pinned_xmm_mask: 0,
+        narrow_written_slots: HashSet::default(),
         cur_block_hot_loop: false,
         cur_block_is_cold: false,
         uses_avx2: false,
@@ -365,19 +371,30 @@ pub fn select_instructions(func: &Function) -> MFunc {
         block_to_vec_plan: HashMap::default(),
         preheader_to_vec_plan: HashMap::default(),
         cur_loop_vec_plan: None,
+        loop_xmm_plans: Vec::new(),
+        block_to_xmm_plan: HashMap::default(),
+        preheader_to_xmm_plan: HashMap::default(),
+        cur_loop_xmm_plan: None,
+        loop_xmm_wb_tramps: HashMap::default(),
         loop_wb_tramps: HashMap::default(),
         tail_blocks: Vec::new(),
     };
+    let mut has_simd128 = false;
     for block in &func.blocks {
         for &v in &block.insts {
             let rec = func.inst(v);
-            if !rec.is_dead() && rec.op == Opcode::SimdWide {
+            if rec.is_dead() {
+                continue;
+            }
+            if rec.op == Opcode::SimdWide {
                 let (is_512, _) = crate::ir::decode_simd_wide(rec.aux);
                 if is_512 {
                     isel.uses_avx512 = true;
                 } else {
                     isel.uses_avx2 = true;
                 }
+            } else if rec.op == Opcode::Simd128 {
+                has_simd128 = true;
             }
         }
     }
@@ -409,6 +426,21 @@ pub fn select_instructions(func: &Function) -> MFunc {
         isel.loop_vec_plans = plans;
         isel.block_to_vec_plan = b2p;
         isel.preheader_to_vec_plan = pre2p;
+    }
+
+    // Track slots written by `< 16B` stores so 16B `LoadXmm128` on non-narrow slots avoids STLF stalls.
+    if has_simd128 {
+        isel.narrow_written_slots = compute_narrow_written_slots(func);
+        let (xplans, xb2p, xpre2p) = compute_loop_xmm_plans(
+            func,
+            &isel.slot_offsets,
+            &isel.slot_escaped,
+            &isel.slot_dead_at_block_exit,
+            &isel.block_to_vec_plan,
+        );
+        isel.loop_xmm_plans = xplans;
+        isel.block_to_xmm_plan = xb2p;
+        isel.preheader_to_xmm_plan = xpre2p;
     }
 
     // Pre-allocate VRegs for all entry parameters and block params so cross-block uses resolve.
@@ -557,6 +589,7 @@ pub fn select_instructions(func: &Function) -> MFunc {
         used_callee_saved: Vec::new(),
         total_frame_bytes: align_up(isel.local_frame_bytes, 16),
         has_calls: isel.has_calls,
+        rbp_as_gpr: false,
     };
     eliminate_dead_vreg_defs(&mut mfunc);
     merge_identical_tail_blocks(&mut mfunc);
@@ -1221,6 +1254,643 @@ fn compute_loop_vec_plans(
     (plans, block_to_plan, preheader_to_plan)
 }
 
+/// Collect stack slot indices written by any `< 16B` store (or `< 16B` CopyBytes) so 16-byte
+/// `LoadXmm128` avoids store-to-load forwarding (STLF) stalls on narrow-written slots.
+fn compute_narrow_written_slots(func: &Function) -> HashSet<usize> {
+    let mut narrow = HashSet::default();
+    let mut val_slot: Vec<Option<usize>> = vec![None; func.insts.len()];
+    let rpo = func.compute_rpo();
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr => val_slot[v.index()] = Some(rec.aux as usize),
+                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                    val_slot[v.index()] = val_slot[rec.a as usize];
+                }
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    val_slot[v.index()] = val_slot[rec.a as usize];
+                }
+                Opcode::Store => {
+                    if let Some(si) = val_slot[rec.a as usize] {
+                        let sz = func
+                            .types
+                            .size_align(func.ty(ValueId(rec.b)))
+                            .map_or(8, |sa| sa.size);
+                        if sz > 0 && sz < 16 {
+                            narrow.insert(si);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    narrow
+}
+
+/// Cross-block loop-resident 128-bit `XMM` register pinning for `Opcode::Simd128` hot loops.
+///
+/// Pins up to 8 hot 128-bit values (loop-carried 16B `BlockParam`s, 16B local `StackSlot`s,
+/// and loop-invariant 16B vectors like `memchr` needles / `crc32fast` folding constants /
+/// `hashbrown` control splats) into `xmm8..=xmm15` across loop iterations!
+fn compute_loop_xmm_plans(
+    func: &Function,
+    slot_offsets: &[i32],
+    slot_escaped: &[bool],
+    slot_dead_at_block_exit: &[bool],
+    claimed_by_vec: &HashMap<BlockId, usize>,
+) -> (
+    Vec<LoopXmmPlan>,
+    HashMap<BlockId, usize>,
+    HashMap<BlockId, usize>,
+) {
+    let mut plans: Vec<LoopXmmPlan> = Vec::new();
+    let mut block_to_plan: HashMap<BlockId, usize> = HashMap::default();
+    let mut preheader_to_plan: HashMap<BlockId, usize> = HashMap::default();
+    if func.blocks.len() > 256 {
+        return (plans, block_to_plan, preheader_to_plan);
+    }
+
+    let dom = crate::ir::DomTree::build(func);
+    let preds = func.predecessors();
+
+    // Map values to their defining block and local `(slot_id, const_byte_off)`.
+    let mut def_block: Vec<BlockId> = vec![BlockId::NONE; func.insts.len()];
+    for &pv in &func.param_values {
+        def_block[pv.index()] = BlockId(0);
+    }
+    let mut val_slot: Vec<Option<(usize, u32)>> = vec![None; func.insts.len()];
+    for &bb in &dom.rpo {
+        for &bp in &func.blocks[bb.index()].params {
+            def_block[bp.index()] = bb;
+        }
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            def_block[v.index()] = bb;
+            match rec.op {
+                Opcode::SlotAddr => {
+                    let si = rec.aux as usize;
+                    if si < func.slots.len() {
+                        val_slot[v.index()] = Some((si, 0));
+                    }
+                }
+                Opcode::Copy => val_slot[v.index()] = val_slot[rec.a as usize],
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    val_slot[v.index()] = val_slot[rec.a as usize];
+                }
+                Opcode::FieldAddr => {
+                    if let Some((si, off)) = val_slot[rec.a as usize]
+                        && let Some(no) = off.checked_add(rec.aux)
+                    {
+                        val_slot[v.index()] = Some((si, no));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut headers: Vec<BlockId> = dom.rpo.clone();
+    headers.sort_by_key(|&bb| std::cmp::Reverse(func.blocks[bb.index()].loop_depth));
+    let mut claimed_hot: HashSet<BlockId> = claimed_by_vec.keys().copied().collect();
+
+    for header in headers {
+        if func.blocks[header.index()].loop_depth == 0
+            || func.blocks[header.index()].is_cold
+            || claimed_hot.contains(&header)
+            || preheader_to_plan.contains_key(&header)
+        {
+            continue;
+        }
+        let h_pos = dom.rpo_pos[header.index()];
+        let mut outside_preds = Vec::new();
+        let mut back_preds = Vec::new();
+        for &p in &preds[header.index()] {
+            if dom.rpo_pos[p.index()] == u32::MAX {
+                continue;
+            }
+            if dom.rpo_pos[p.index()] >= h_pos {
+                back_preds.push(p);
+            } else {
+                outside_preds.push(p);
+            }
+        }
+        if back_preds.is_empty() || outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        if !dom.dominates(preheader, header)
+            || claimed_hot.contains(&preheader)
+            || preheader_to_plan.contains_key(&preheader)
+            || !matches!(
+                func.blocks[preheader.index()].term,
+                Terminator::Goto(t) if t.block == header
+            )
+        {
+            continue;
+        }
+
+        let mut loop_blocks: HashSet<BlockId> = HashSet::default();
+        loop_blocks.insert(header);
+        let mut work = back_preds.clone();
+        let mut is_natural = true;
+        while let Some(b) = work.pop() {
+            if !dom.dominates(header, b) {
+                is_natural = false;
+                break;
+            }
+            if loop_blocks.insert(b) {
+                for &p in &preds[b.index()] {
+                    if !loop_blocks.contains(&p) {
+                        work.push(p);
+                    }
+                }
+            }
+        }
+        if !is_natural {
+            continue;
+        }
+        let hot_blocks: HashSet<BlockId> = loop_blocks
+            .into_iter()
+            .filter(|&b| !func.blocks[b.index()].is_cold)
+            .collect();
+        if hot_blocks.is_empty()
+            || hot_blocks.len() > 32
+            || hot_blocks
+                .iter()
+                .any(|b| claimed_hot.contains(b) || preheader_to_plan.contains_key(b))
+        {
+            continue;
+        }
+
+        let mut loop_ok = true;
+        let mut has_simd = false;
+        let mut bad_slot: HashSet<usize> = HashSet::default();
+        let mut slot_info: HashMap<usize, (u32, bool)> = HashMap::default(); // (count, written)
+        let mut inv_use_counts: HashMap<ValueId, u32> = HashMap::default();
+        let mut inv_raw_aliases: HashMap<ValueId, Vec<ValueId>> = HashMap::default();
+
+        // Trace back through 16B `Copy`/`Cast(Transmute)` to find root 16B loop-invariant values.
+        let root_16b = |mut v: ValueId| -> ValueId {
+            for _ in 0..4 {
+                if !v.is_valid() || v.index() >= func.insts.len() {
+                    break;
+                }
+                let r = func.inst(v);
+                if r.op == Opcode::Copy
+                    || (r.op == Opcode::Cast
+                        && matches!(
+                            decode_cast(r.aux),
+                            CastKind::PtrToPtr | CastKind::Transmute
+                        ))
+                {
+                    let prev = ValueId(r.a);
+                    if func
+                        .types
+                        .size_align(func.ty(prev))
+                        .is_some_and(|sa| sa.size == 16)
+                    {
+                        v = prev;
+                        continue;
+                    }
+                }
+                break;
+            }
+            v
+        };
+
+        for &hb in &hot_blocks {
+            let blk = &func.blocks[hb.index()];
+            if matches!(blk.term, Terminator::Return(_)) {
+                loop_ok = false;
+                break;
+            }
+            for &v in &blk.insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Call
+                    | Opcode::CallIndirect
+                    | Opcode::SimdWide
+                    | Opcode::FloatIntrinsic
+                    | Opcode::HeapAlloc
+                    | Opcode::HeapFree
+                    | Opcode::Fence => {
+                        loop_ok = false;
+                        break;
+                    }
+                    Opcode::BinOp | Opcode::UnaryOp | Opcode::Cast => {
+                        if matches!(
+                            func.types.shape(func.ty(v)),
+                            TypeShape::Float { .. }
+                        ) || ((rec.a as usize) < func.insts.len()
+                            && matches!(
+                                func.types.shape(func.ty(ValueId(rec.a))),
+                                TypeShape::Float { .. }
+                            ))
+                        {
+                            loop_ok = false;
+                            break;
+                        }
+                    }
+                    Opcode::CopyBytes => {
+                        // Any CopyBytes inside a Simd128 loop may use xmm2 or call memcpy;
+                        // reject if it touches a candidate slot or could call memcpy.
+                        let args = func.extra_slice(rec.a, rec.b);
+                        let const_bytes = if args.len() >= 3 {
+                            let cnt_v = ValueId(args[2]);
+                            let cr = func.inst(cnt_v);
+                            if cr.op == Opcode::Const
+                                && let ConstData::Scalar(c) = func.consts[cr.aux as usize]
+                            {
+                                (c as u64).checked_mul(u64::from(rec.aux))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if !const_bytes.is_some_and(|b| b <= 64) {
+                            loop_ok = false;
+                            break;
+                        }
+                        for &raw in args.iter().take(2) {
+                            if (raw as usize) < val_slot.len()
+                                && let Some((si, _)) = val_slot[raw as usize]
+                            {
+                                bad_slot.insert(si);
+                            }
+                        }
+                    }
+                    Opcode::Simd128 => {
+                        has_simd = true;
+                        let sop = decode_simd128(rec.aux);
+                        let ops = func.extra_slice(rec.a, rec.b);
+                        for (oi, &raw) in ops.iter().enumerate() {
+                            if (oi == 0 && sop.splat_bits().is_some())
+                                || (oi == 1 && sop.is_shift_i32())
+                            {
+                                continue;
+                            }
+                            let raw_v = ValueId(raw);
+                            let rv = root_16b(raw_v);
+                            let dbb = def_block[rv.index()];
+                            if dbb.is_valid()
+                                && !hot_blocks.contains(&dbb)
+                                && dom.dominates(dbb, preheader)
+                                && func
+                                    .types
+                                    .size_align(func.ty(rv))
+                                    .is_some_and(|sa| sa.size == 16)
+                            {
+                                *inv_use_counts.entry(rv).or_insert(0) += 1;
+                                if raw_v != rv {
+                                    let entry = inv_raw_aliases.entry(rv).or_default();
+                                    if !entry.contains(&raw_v) {
+                                        entry.push(raw_v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Load => {
+                        let sz = func.types.size_align(func.ty(v)).map_or(8, |sa| sa.size);
+                        if let Some((si, off)) = val_slot[rec.a as usize] {
+                            let total_off = off.saturating_add(rec.aux);
+                            if sz == 16
+                                && total_off == 0
+                                && !slot_escaped[si]
+                                && !slot_dead_at_block_exit[si]
+                                && func.slots[si].size == 16
+                            {
+                                slot_info
+                                    .entry(si)
+                                    .and_modify(|e| e.0 += 1)
+                                    .or_insert((1, false));
+                            } else {
+                                bad_slot.insert(si);
+                            }
+                        }
+                    }
+                    Opcode::Store => {
+                        let val_v = ValueId(rec.b);
+                        let sz = func.types.size_align(func.ty(val_v)).map_or(8, |sa| sa.size);
+                        if let Some((si, _)) = val_slot[val_v.index()] {
+                            bad_slot.insert(si);
+                        }
+                        if let Some((si, off)) = val_slot[rec.a as usize] {
+                            let total_off = off.saturating_add(rec.aux);
+                            if sz == 16
+                                && total_off == 0
+                                && !slot_escaped[si]
+                                && !slot_dead_at_block_exit[si]
+                                && func.slots[si].size == 16
+                            {
+                                slot_info
+                                    .entry(si)
+                                    .and_modify(|e| {
+                                        e.0 += 1;
+                                        e.1 = true;
+                                    })
+                                    .or_insert((1, true));
+                            } else {
+                                bad_slot.insert(si);
+                            }
+                        }
+                        if sz == 16 {
+                            let rv = root_16b(val_v);
+                            let dbb = def_block[rv.index()];
+                            if dbb.is_valid()
+                                && !hot_blocks.contains(&dbb)
+                                && dom.dominates(dbb, preheader)
+                            {
+                                *inv_use_counts.entry(rv).or_insert(0) += 1;
+                                if val_v != rv {
+                                    let entry = inv_raw_aliases.entry(rv).or_default();
+                                    if !entry.contains(&val_v) {
+                                        entry.push(val_v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        func.for_each_operand(v, |op| {
+                            if op.is_valid()
+                                && op.index() < val_slot.len()
+                                && let Some((si, _)) = val_slot[op.index()]
+                            {
+                                bad_slot.insert(si);
+                            }
+                        });
+                    }
+                }
+            }
+            if !loop_ok {
+                break;
+            }
+        }
+        if !loop_ok || !has_simd {
+            continue;
+        }
+
+        // Identify pinnable 16-byte loop-carried `BlockParam`s on `header` whose EVERY use
+        // inside `hot_blocks` is XMM-compatible (`Simd128`, 16B `Store`, 16B `Copy`/`Transmute`,
+        // or backedge arg to `header`).
+        let mut bp_cands: Vec<(ValueId, bool)> = Vec::new();
+        for &bp in &func.blocks[header.index()].params {
+            if !func
+                .types
+                .size_align(func.ty(bp))
+                .is_some_and(|sa| sa.size == 16)
+            {
+                continue;
+            }
+            // Collect `bp` and any 16B `Copy`/`Cast(Transmute)` aliases inside `hot_blocks`.
+            let mut family: HashSet<ValueId> = HashSet::default();
+            family.insert(bp);
+            for _ in 0..3 {
+                let mut added = false;
+                for &hb in &hot_blocks {
+                    for &v in &func.blocks[hb.index()].insts {
+                        let r = func.inst(v);
+                        if r.is_dead() || family.contains(&v) {
+                            continue;
+                        }
+                        if (r.op == Opcode::Copy
+                            || (r.op == Opcode::Cast
+                                && matches!(
+                                    decode_cast(r.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                )))
+                            && family.contains(&ValueId(r.a))
+                            && func
+                                .types
+                                .size_align(func.ty(v))
+                                .is_some_and(|sa| sa.size == 16)
+                        {
+                            family.insert(v);
+                            added = true;
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            let mut ok_bp = true;
+            let mut used_in_simd = false;
+            let mut used_outside = false;
+            for &bb in &dom.rpo {
+                let in_hot = hot_blocks.contains(&bb);
+                let blk = &func.blocks[bb.index()];
+                for &v in &blk.insts {
+                    let r = func.inst(v);
+                    if r.is_dead() {
+                        continue;
+                    }
+                    let mut uses_fam = false;
+                    func.for_each_operand(v, |op| {
+                        if family.contains(&op) {
+                            uses_fam = true;
+                        }
+                    });
+                    if !uses_fam {
+                        continue;
+                    }
+                    if !in_hot {
+                        if family.contains(&bp) {
+                            used_outside = true;
+                        }
+                        // Non-bp alias from inside hot_blocks used outside: reject to keep unpack clean.
+                        let mut uses_alias_only = false;
+                        func.for_each_operand(v, |op| {
+                            if op != bp && family.contains(&op) {
+                                uses_alias_only = true;
+                            }
+                        });
+                        if uses_alias_only {
+                            ok_bp = false;
+                        }
+                        continue;
+                    }
+                    match r.op {
+                        Opcode::Simd128 => {
+                            let sop = decode_simd128(r.aux);
+                            let ops = func.extra_slice(r.a, r.b);
+                            for (oi, &raw) in ops.iter().enumerate() {
+                                if family.contains(&ValueId(raw)) {
+                                    if (oi == 0 && sop.splat_bits().is_some())
+                                        || (oi == 1 && sop.is_shift_i32())
+                                    {
+                                        ok_bp = false;
+                                    } else {
+                                        used_in_simd = true;
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::Store if family.contains(&ValueId(r.b)) && !family.contains(&ValueId(r.a)) => {
+                            used_in_simd = true;
+                        }
+                        Opcode::Copy | Opcode::Cast if family.contains(&v) => {}
+                        _ => {
+                            ok_bp = false;
+                        }
+                    }
+                }
+                match &blk.term {
+                    Terminator::Return(Some(rv)) if family.contains(rv) => {
+                        if in_hot || *rv != bp {
+                            ok_bp = false;
+                        } else {
+                            used_outside = true;
+                        }
+                    }
+                    Terminator::Branch { cond, .. } if family.contains(cond) => ok_bp = false,
+                    Terminator::Switch { discriminant, .. } if family.contains(discriminant) => {
+                        ok_bp = false
+                    }
+                    _ => {}
+                }
+                blk.term.for_each_target(|t| {
+                    let args = func.edge_arg_slice(t.args);
+                    for (ai, &a) in args.iter().enumerate() {
+                        if !family.contains(&a) {
+                            continue;
+                        }
+                        if in_hot && t.block == header {
+                            // Passing to a header param (must also be 16B).
+                            let dst_p = func.blocks[header.index()].params[ai];
+                            if !func
+                                .types
+                                .size_align(func.ty(dst_p))
+                                .is_some_and(|sa| sa.size == 16)
+                            {
+                                ok_bp = false;
+                            }
+                        } else if !in_hot && a == bp {
+                            used_outside = true;
+                        } else if in_hot && !hot_blocks.contains(&t.block) && a == bp {
+                            used_outside = true;
+                        } else {
+                            ok_bp = false;
+                        }
+                    }
+                });
+            }
+            if ok_bp && used_in_simd {
+                bp_cands.push((bp, used_outside));
+            }
+        }
+
+        // Allocate pinned registers from `xmm8..=xmm15` (max 8):
+        // Priority: 1) loop-carried 16B BlockParams, 2) 16B StackSlots, 3) loop-invariant 16B values.
+        let mut next_reg = 8u8;
+        let mut reg_mask = 0u16;
+        let mut pinned_bps: Vec<LoopXmmBp> = Vec::new();
+        for (bp, used_outside) in bp_cands {
+            if next_reg >= 16 {
+                break;
+            }
+            pinned_bps.push(LoopXmmBp {
+                bp,
+                reg: next_reg,
+                used_outside,
+            });
+            reg_mask |= 1u16 << next_reg;
+            next_reg += 1;
+        }
+
+        let mut slot_cands: Vec<(usize, u32, bool)> = slot_info
+            .into_iter()
+            .filter(|(si, _)| !bad_slot.contains(si))
+            .map(|(si, (cnt, written))| (si, cnt, written))
+            .collect();
+        slot_cands.sort_by_key(|&(si, cnt, _)| (std::cmp::Reverse(cnt), si));
+        let mut pinned_slots: Vec<LoopXmmSlot> = Vec::new();
+        for (si, _, written) in slot_cands {
+            if next_reg >= 16 {
+                break;
+            }
+            let so = slot_offsets[si];
+            if pinned_slots.iter().any(|s| s.slot_offset == so) {
+                continue;
+            }
+            pinned_slots.push(LoopXmmSlot {
+                slot_id: si,
+                slot_offset: so,
+                reg: next_reg,
+                written,
+            });
+            reg_mask |= 1u16 << next_reg;
+            next_reg += 1;
+        }
+
+        let mut inv_cands: Vec<(ValueId, u32)> = inv_use_counts.into_iter().collect();
+        inv_cands.sort_by_key(|&(v, cnt)| (std::cmp::Reverse(cnt), v.0));
+        let mut pinned_invs: Vec<(ValueId, u8)> = Vec::new();
+        let mut pinned_inv_aliases: Vec<(ValueId, u8)> = Vec::new();
+        for (iv, _) in inv_cands {
+            if next_reg >= 16 {
+                break;
+            }
+            pinned_invs.push((iv, next_reg));
+            if let Some(aliases) = inv_raw_aliases.get(&iv) {
+                for &al in aliases {
+                    pinned_inv_aliases.push((al, next_reg));
+                }
+            }
+            reg_mask |= 1u16 << next_reg;
+            next_reg += 1;
+        }
+
+        if pinned_bps.is_empty() && pinned_slots.is_empty() && pinned_invs.is_empty() {
+            continue;
+        }
+
+        let needs_exit_wb = pinned_slots.iter().any(|s| s.written)
+            || pinned_bps.iter().any(|b| b.used_outside);
+        let pi = plans.len();
+        for &hb in &hot_blocks {
+            claimed_hot.insert(hb);
+            block_to_plan.insert(hb, pi);
+        }
+        preheader_to_plan.insert(preheader, pi);
+        plans.push(LoopXmmPlan {
+            header,
+            hot_blocks,
+            inv_vals: pinned_invs,
+            inv_aliases: pinned_inv_aliases,
+            bp_vals: pinned_bps,
+            slots: pinned_slots,
+            reg_mask,
+            needs_exit_wb,
+        });
+    }
+
+    (plans, block_to_plan, preheader_to_plan)
+}
+
 /// Merge identical terminating tail blocks (bare `Trap`, identical `Ret`, identical `TailCallDirect`,
 /// or identical cold panic blocks) into one canonical block!
 fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
@@ -1235,7 +1905,13 @@ fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
         }
         let prev_falls_through = !matches!(
             mfunc.blocks[bi - 1].insts.last(),
-            Some(MInst::Jmp { .. } | MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. })
+            Some(
+                MInst::Jmp { .. }
+                    | MInst::Ret { .. }
+                    | MInst::Trap
+                    | MInst::TailCallDirect { .. }
+                    | MInst::JumpTable { .. }
+            )
         );
         if prev_falls_through {
             continue;
@@ -1267,6 +1943,13 @@ fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
                 MInst::Jmp { target } | MInst::Jcc { target, .. } => {
                     if let Some(&c) = remap.get(target) {
                         *target = c;
+                    }
+                }
+                MInst::JumpTable { targets, .. } => {
+                    for t in targets.iter_mut() {
+                        if let Some(&c) = remap.get(t) {
+                            *t = c;
+                        }
                     }
                 }
                 _ => {}
@@ -1323,7 +2006,9 @@ fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::CMov { dst, .. }
         | MInst::Lea { dst, .. }
         | MInst::LeaSymbol { dst, .. }
-        | MInst::SlotAddr { dst, .. } => *dst,
+        | MInst::SlotAddr { dst, .. }
+        | MInst::MovFromXmm { dst, .. }
+        | MInst::MovHiFromXmm { dst, .. } => *dst,
         _ => return None,
     };
     match dst {
@@ -1356,6 +2041,7 @@ fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
         MInst::AluRI { lhs, .. } | MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
             mark(*lhs)
         }
+        MInst::JumpTable { idx, .. } => mark(*idx),
         MInst::CMov { src, fallback, .. } => {
             mark(*src);
             mark(*fallback);
@@ -1464,6 +2150,8 @@ struct IselCtx<'a> {
     xmm_only_vals: HashSet<ValueId>,
     xmm_cur_pos: usize,
     xmm_rr_cursor: u8,
+    pinned_xmm_mask: u16,
+    narrow_written_slots: HashSet<usize>,
     cur_block_hot_loop: bool,
     cur_block_is_cold: bool,
     uses_avx2: bool,
@@ -1474,8 +2162,40 @@ struct IselCtx<'a> {
     block_to_vec_plan: HashMap<BlockId, usize>,
     preheader_to_vec_plan: HashMap<BlockId, usize>,
     cur_loop_vec_plan: Option<usize>,
+    loop_xmm_plans: Vec<LoopXmmPlan>,
+    block_to_xmm_plan: HashMap<BlockId, usize>,
+    preheader_to_xmm_plan: HashMap<BlockId, usize>,
+    cur_loop_xmm_plan: Option<usize>,
+    loop_xmm_wb_tramps: HashMap<(usize, u32), u32>,
     loop_wb_tramps: HashMap<(usize, u32), u32>,
     tail_blocks: Vec<MBlock>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoopXmmSlot {
+    slot_id: usize,
+    slot_offset: i32,
+    reg: u8,
+    written: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoopXmmBp {
+    bp: ValueId,
+    reg: u8,
+    used_outside: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LoopXmmPlan {
+    header: BlockId,
+    hot_blocks: HashSet<BlockId>,
+    inv_vals: Vec<(ValueId, u8)>,
+    inv_aliases: Vec<(ValueId, u8)>,
+    bp_vals: Vec<LoopXmmBp>,
+    slots: Vec<LoopXmmSlot>,
+    reg_mask: u16,
+    needs_exit_wb: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1535,6 +2255,9 @@ impl<'a> IselCtx<'a> {
     }
 
     fn is_xmm_reg_dead(&self, rx: u8) -> bool {
+        if (self.pinned_xmm_mask & (1u16 << rx)) != 0 {
+            return false;
+        }
         let idx = rx as usize;
         if self.xmm_alias_count[idx] == 0 {
             return true;
@@ -1551,6 +2274,9 @@ impl<'a> IselCtx<'a> {
     }
 
     fn is_xmm_reg_pinned(&self, rx: u8) -> bool {
+        if (self.pinned_xmm_mask & (1u16 << rx)) != 0 {
+            return true;
+        }
         self.val_to_xmm.iter().any(|(&val, &r)| {
             r == rx
                 && self.xmm_only_vals.contains(&val)
@@ -1562,9 +2288,9 @@ impl<'a> IselCtx<'a> {
     }
 
     fn alloc_xmm_reg(&mut self, avoid1: u8, avoid2: u8) -> Option<u8> {
-        // 1. Prefer an empty or dead register in `xmm3..=xmm15`.
+        // 1. Prefer an empty or dead register in `xmm3..=xmm15` (excluding loop-pinned regs).
         for r in 3..16u8 {
-            if r == avoid1 || r == avoid2 {
+            if r == avoid1 || r == avoid2 || (self.pinned_xmm_mask & (1u16 << r)) != 0 {
                 continue;
             }
             if self.is_xmm_reg_dead(r) {
@@ -1574,7 +2300,7 @@ impl<'a> IselCtx<'a> {
         // 2. Otherwise evict a non-pinned register (whose GPR copy already exists).
         for step in 0..13u8 {
             let r = 3 + ((self.xmm_rr_cursor - 3 + step) % 13);
-            if r == avoid1 || r == avoid2 {
+            if r == avoid1 || r == avoid2 || (self.pinned_xmm_mask & (1u16 << r)) != 0 {
                 continue;
             }
             if !self.is_xmm_reg_pinned(r) {
@@ -1585,17 +2311,82 @@ impl<'a> IselCtx<'a> {
         None
     }
 
-    fn can_reuse_xmm_in_place(&self, v: ValueId, rx: u8, other_rx: u8) -> bool {
-        if rx < 3 || rx >= 16 || rx == other_rx {
+    fn can_reuse_xmm_in_place(&self, _v: ValueId, rx: u8, other_rx: u8) -> bool {
+        if rx < 3 || rx >= 16 || rx == other_rx || (self.pinned_xmm_mask & (1u16 << rx)) != 0 {
             return false;
         }
-        let idx = rx as usize;
-        self.xmm_owner[idx] == Some(v)
-            && self.xmm_alias_count[idx] == 1
-            && self
-                .xmm_last_use
-                .get(&v)
-                .is_some_and(|&lu| lu <= self.xmm_cur_pos)
+        // Safe to overwrite `rx` in-place whenever EVERY value currently mapped to `rx`
+        // (including `Copy`/`Transmute` aliases!) has its last use at or before `cur_pos`.
+        self.val_to_xmm.iter().all(|(&val, &r)| {
+            if r != rx {
+                return true;
+            }
+            self.xmm_last_use
+                .get(&val)
+                .is_none_or(|&lu| lu <= self.xmm_cur_pos)
+        })
+    }
+
+    fn ptr_is_narrow_written_slot(&self, mut ptr: ValueId) -> bool {
+        for _ in 0..6 {
+            if !ptr.is_valid() || ptr.index() >= self.func.insts.len() {
+                return false;
+            }
+            let r = self.func.inst(ptr);
+            match r.op {
+                Opcode::SlotAddr => return self.narrow_written_slots.contains(&(r.aux as usize)),
+                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => ptr = ValueId(r.a),
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(r.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    ptr = ValueId(r.a);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn pinned_xmm_slot_reg(&self, mut ptr: ValueId, aux_off: u32) -> Option<u8> {
+        let pi = self.cur_loop_xmm_plan?;
+        let mut total_off = aux_off;
+        for _ in 0..6 {
+            if !ptr.is_valid() || ptr.index() >= self.func.insts.len() {
+                return None;
+            }
+            let r = self.func.inst(ptr);
+            match r.op {
+                Opcode::SlotAddr => {
+                    if total_off != 0 {
+                        return None;
+                    }
+                    let si = r.aux as usize;
+                    return self.loop_xmm_plans[pi]
+                        .slots
+                        .iter()
+                        .find(|s| s.slot_id == si)
+                        .map(|s| s.reg);
+                }
+                Opcode::Copy => ptr = ValueId(r.a),
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(r.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    ptr = ValueId(r.a);
+                }
+                Opcode::FieldAddr => {
+                    total_off = total_off.checked_add(r.aux)?;
+                    ptr = ValueId(r.a);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn prepare_block_xmm(&mut self, bb: BlockId) {
@@ -1604,16 +2395,36 @@ impl<'a> IselCtx<'a> {
         self.xmm_only_vals.clear();
         self.xmm_cur_pos = 0;
         self.xmm_rr_cursor = 3;
+        self.pinned_xmm_mask = 0;
+
+        // Pre-bind loop-pinned 128-bit XMM invariants & BlockParams when inside a `LoopXmmPlan`.
+        if let Some(pi) = self.cur_loop_xmm_plan {
+            self.pinned_xmm_mask = self.loop_xmm_plans[pi].reg_mask;
+            let invs = self.loop_xmm_plans[pi].inv_vals.clone();
+            let inv_als = self.loop_xmm_plans[pi].inv_aliases.clone();
+            let bps = self.loop_xmm_plans[pi].bp_vals.clone();
+            for (v, rx) in invs {
+                self.val_to_xmm.insert(v, rx);
+            }
+            for (al, rx) in inv_als {
+                self.val_to_xmm.insert(al, rx);
+            }
+            for b in bps {
+                self.val_to_xmm.insert(b.bp, b.reg);
+            }
+        }
 
         let block = &self.func.blocks[bb.index()];
-        let has_xmm_work = block.insts.iter().any(|&v| {
-            let r = self.func.inst(v);
-            !r.is_dead()
-                && (r.op == Opcode::Simd128
-                    || r.op == Opcode::FloatIntrinsic
-                    || (r.op == Opcode::BinOp
-                        && self.float_bits_of_ty(self.func.ty(ValueId(r.a))).is_some()))
-        });
+        let has_xmm_work = self.cur_loop_xmm_plan.is_some()
+            || self.preheader_to_xmm_plan.contains_key(&bb)
+            || block.insts.iter().any(|&v| {
+                let r = self.func.inst(v);
+                !r.is_dead()
+                    && (r.op == Opcode::Simd128
+                        || r.op == Opcode::FloatIntrinsic
+                        || (r.op == Opcode::BinOp
+                            && self.float_bits_of_ty(self.func.ty(ValueId(r.a))).is_some()))
+            });
         if !has_xmm_work {
             return;
         }
@@ -1622,6 +2433,8 @@ impl<'a> IselCtx<'a> {
         let mut def_pos: HashMap<ValueId, usize> = HashMap::default();
         let mut call_positions: Vec<usize> = Vec::new();
         let mut xmm_use_count: HashMap<ValueId, u32> = HashMap::default();
+        // Values whose uses include a terminator edge arg directly consumed by a pinned XMM target.
+        let mut term_xmm_use_vals: HashSet<ValueId> = HashSet::default();
 
         for (pos, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
@@ -1694,74 +2507,100 @@ impl<'a> IselCtx<'a> {
                 _ => {}
             }
         }
-        // Any operand used in the block terminator is NOT strictly inside block insts.
+        // Check terminator uses: if an edge arg goes directly into a pinned `LoopXmmPlan`
+        // header BlockParam, count it as an XMM use so the producer never unpacks to GPR!
         let term_pos = block.insts.len();
+        let active_plan = self
+            .cur_loop_xmm_plan
+            .or_else(|| self.preheader_to_xmm_plan.get(&bb).copied());
         match &block.term {
-            Terminator::Goto(t) => {
-                for &a in self.func.edge_arg_slice(t.args) {
-                    self.xmm_last_use.insert(a, term_pos);
-                }
-            }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
+            Terminator::Branch { cond, .. } => {
                 self.xmm_last_use.insert(*cond, term_pos);
-                for &a in self.func.edge_arg_slice(then_target.args) {
-                    self.xmm_last_use.insert(a, term_pos);
-                }
-                for &a in self.func.edge_arg_slice(else_target.args) {
-                    self.xmm_last_use.insert(a, term_pos);
-                }
             }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
+            Terminator::Switch { discriminant, .. } => {
                 self.xmm_last_use.insert(*discriminant, term_pos);
-                for &(_, t) in cases {
-                    for &a in self.func.edge_arg_slice(t.args) {
-                        self.xmm_last_use.insert(a, term_pos);
-                    }
-                }
-                for &a in self.func.edge_arg_slice(otherwise.args) {
-                    self.xmm_last_use.insert(a, term_pos);
-                }
             }
             Terminator::Return(Some(rv)) => {
                 self.xmm_last_use.insert(*rv, term_pos);
             }
             _ => {}
         }
-
-        // Mark values whose ALL uses are direct XMM consumers in this block with no intervening call.
-        for (&v, &dpos) in &def_pos {
-            let rec = self.func.inst(v);
-            let is_xmm_producer = match rec.op {
-                Opcode::Simd128 => !decode_simd128(rec.aux).is_bitmask(),
-                Opcode::BinOp => {
-                    let op = decode_binop(rec.aux);
-                    !matches!(
-                        op,
-                        BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge
-                            | BinaryOp::Rem
-                    ) && self.float_bits_of_ty(self.func.ty(ValueId(rec.a))).is_some()
+        let mut targets_to_record: Vec<JumpTarget> = Vec::new();
+        block.term.for_each_target(|t| targets_to_record.push(t));
+        for t in targets_to_record {
+            let args = self.func.edge_arg_slice(t.args);
+            let dst_params = &self.func.blocks[t.block.index()].params;
+            for (&dst_p, &a) in dst_params.iter().zip(args.iter()) {
+                self.xmm_last_use.insert(a, term_pos);
+                if let Some(pi) = active_plan
+                    && self.loop_xmm_plans[pi].header == t.block
+                    && self.loop_xmm_plans[pi]
+                        .bp_vals
+                        .iter()
+                        .any(|b| b.bp == dst_p)
+                {
+                    *xmm_use_count.entry(a).or_insert(0) += 1;
+                    term_xmm_use_vals.insert(a);
                 }
-                Opcode::Load => self
+            }
+        }
+        // In a preheader, loop-invariant pinned values preloaded before the terminator also
+        // consume their XMM register directly!
+        if let Some(&pi) = self.preheader_to_xmm_plan.get(&bb) {
+            for &(iv, _) in &self.loop_xmm_plans[pi].inv_vals {
+                if def_pos.contains_key(&iv) {
+                    self.xmm_last_use.insert(iv, term_pos);
+                }
+            }
+        }
+
+        // Walk block instructions in REVERSE order so 16-byte `Copy` / `Cast(Transmute)` chains
+        // propagate `xmm_only_vals` and `xmm_use_count` cleanly back to `Load` / `Simd128`!
+        for (pos, &v) in block.insts.iter().enumerate().rev() {
+            let rec = self.func.inst(v);
+            if rec.is_dead() || rec.uses == 0 || rec.uses == u8::MAX {
+                continue;
+            }
+            let is_copy_16 = (rec.op == Opcode::Copy
+                || (rec.op == Opcode::Cast
+                    && matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    )))
+                && self
                     .func
                     .types
                     .size_align(self.func.ty(v))
-                    .is_some_and(|sa| sa.size == 16),
-                _ => false,
-            };
-            if !is_xmm_producer || rec.uses == 0 || rec.uses == u8::MAX {
+                    .is_some_and(|sa| sa.size == 16)
+                && self
+                    .func
+                    .types
+                    .size_align(self.func.ty(ValueId(rec.a)))
+                    .is_some_and(|sa| sa.size == 16);
+            let is_xmm_producer = is_copy_16
+                || match rec.op {
+                    Opcode::Simd128 => !decode_simd128(rec.aux).is_bitmask(),
+                    Opcode::BinOp => {
+                        let op = decode_binop(rec.aux);
+                        !matches!(
+                            op,
+                            BinaryOp::Eq
+                                | BinaryOp::Ne
+                                | BinaryOp::Lt
+                                | BinaryOp::Le
+                                | BinaryOp::Gt
+                                | BinaryOp::Ge
+                                | BinaryOp::Rem
+                        ) && self.float_bits_of_ty(self.func.ty(ValueId(rec.a))).is_some()
+                    }
+                    Opcode::Load => self
+                        .func
+                        .types
+                        .size_align(self.func.ty(v))
+                        .is_some_and(|sa| sa.size == 16),
+                    _ => false,
+                };
+            if !is_xmm_producer {
                 continue;
             }
             let xuses = xmm_use_count.get(&v).copied().unwrap_or(0);
@@ -1771,13 +2610,22 @@ impl<'a> IselCtx<'a> {
             let Some(&lu) = self.xmm_last_use.get(&v) else {
                 continue;
             };
-            if lu >= term_pos {
+            if lu >= term_pos && !term_xmm_use_vals.contains(&v) {
                 continue;
             }
-            if call_positions.iter().any(|&cp| cp > dpos && cp < lu) {
+            if call_positions.iter().any(|&cp| cp > pos && cp < lu) {
                 continue;
             }
             self.xmm_only_vals.insert(v);
+            if is_copy_16 {
+                let src = ValueId(rec.a);
+                *xmm_use_count.entry(src).or_insert(0) += 1;
+                if term_xmm_use_vals.contains(&v) {
+                    term_xmm_use_vals.insert(src);
+                }
+                let prev_lu = self.xmm_last_use.get(&src).copied().unwrap_or(0);
+                self.xmm_last_use.insert(src, prev_lu.max(lu));
+            }
         }
     }
 
@@ -2573,6 +3421,7 @@ impl<'a> IselCtx<'a> {
         self.cur_block_hot_loop = block.loop_depth > 0 && !block.is_cold;
         self.cur_block_is_cold = block.is_cold;
         self.cur_loop_vec_plan = self.block_to_vec_plan.get(&bb).copied();
+        self.cur_loop_xmm_plan = self.block_to_xmm_plan.get(&bb).copied();
         self.vec_slots.clear();
         self.prepare_block_xmm(bb);
         for (pos, &v) in block.insts.iter().enumerate() {
@@ -2651,15 +3500,57 @@ impl<'a> IselCtx<'a> {
                 });
             }
         }
+        // If `bb` is the preheader of a loop-resident 128-bit `XMM` plan, preload all pinned
+        // 16B slots and loop-invariant 128-bit values into `xmm8..=15` ONCE before entering!
+        if let Some(&pi) = self.preheader_to_xmm_plan.get(&bb) {
+            let slots = self.loop_xmm_plans[pi].slots.clone();
+            let inv_vals = self.loop_xmm_plans[pi].inv_vals.clone();
+            for s in slots {
+                out.push(MInst::LoadXmm128 {
+                    xmm: s.reg,
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
+                });
+            }
+            for (iv, rx) in inv_vals {
+                if let Some(&cur_x) = self.val_to_xmm.get(&iv) {
+                    if cur_x != rx {
+                        out.push(MInst::MovXmm {
+                            dst: rx,
+                            src: cur_x,
+                        });
+                    }
+                } else {
+                    let lo = self.vreg_of(iv);
+                    out.push(MInst::MovToXmm {
+                        xmm: rx,
+                        src: Reg::Virt(lo),
+                        is_f32: false,
+                    });
+                    let hi = self.vreg_hi_or_zero(iv, &mut out);
+                    out.push(MInst::MovHiToXmm {
+                        xmm: rx,
+                        src: Reg::Virt(hi),
+                    });
+                }
+            }
+        }
 
         // Disable fallthrough to an exit block when `bb` is inside a loop-resident vector plan
         // with written pinned slots so the exit edge routes cleanly through the writeback block!
         let cur_plan_needs_wb = self
             .cur_loop_vec_plan
             .is_some_and(|pi| self.loop_vec_plans[pi].has_written);
+        let cur_xmm_needs_wb = self
+            .cur_loop_xmm_plan
+            .is_some_and(|pi| self.loop_xmm_plans[pi].needs_exit_wb);
         let fallthrough = if let Some(pi) = self.cur_loop_vec_plan
             && cur_plan_needs_wb
             && fallthrough.is_some_and(|fb| !self.loop_vec_plans[pi].hot_blocks.contains(&fb))
+        {
+            None
+        } else if let Some(pi) = self.cur_loop_xmm_plan
+            && cur_xmm_needs_wb
+            && fallthrough.is_some_and(|fb| !self.loop_xmm_plans[pi].hot_blocks.contains(&fb))
         {
             None
         } else {
@@ -2907,6 +3798,70 @@ impl<'a> IselCtx<'a> {
                         }
                         // Done lowering this Switch!
                         sorted.clear();
+                    }
+                }
+                if !sorted.is_empty()
+                    && otherwise.args.is_empty()
+                    && sorted.len() >= 6
+                    && sorted.iter().all(|(_, jt)| jt.args.is_empty())
+                {
+                    let lo = sorted[0].0;
+                    let hi = sorted[sorted.len() - 1].0;
+                    let span = hi.wrapping_sub(lo);
+                    if span <= 255
+                        && (sorted.len() as u64) * 10 >= (span + 1) * 3
+                        && let Ok(lo_i32) = i32::try_from(lo as i64)
+                    {
+                        let mut distinct: Vec<u32> = Vec::new();
+                        for &(_, jt) in &sorted {
+                            if !distinct.contains(&jt.block.0) {
+                                distinct.push(jt.block.0);
+                            }
+                        }
+                        if distinct.len() >= 3 {
+                            let idx_v = if lo_i32 == 0 {
+                                if is_32 {
+                                    let z = self.alloc_vreg();
+                                    out.push(MInst::Mov32 {
+                                        dst: Reg::Virt(z),
+                                        src: Reg::Virt(dv),
+                                    });
+                                    z
+                                } else {
+                                    dv
+                                }
+                            } else {
+                                let tmp = self.alloc_vreg();
+                                out.push(MInst::AluRI {
+                                    op: AluOp::Sub,
+                                    dst: Reg::Virt(tmp),
+                                    lhs: Reg::Virt(dv),
+                                    imm: lo_i32,
+                                    is_32,
+                                });
+                                tmp
+                            };
+                            out.push(MInst::CmpRI {
+                                lhs: Reg::Virt(idx_v),
+                                imm: span as i32,
+                                is_32,
+                            });
+                            out.push(MInst::Jcc {
+                                cc: CondCode::A,
+                                target: otherwise.block.0,
+                            });
+                            let mut targets = vec![otherwise.block.0; (span + 1) as usize];
+                            for &(k, jt) in &sorted {
+                                targets[(k - lo) as usize] = jt.block.0;
+                            }
+                            let jt_tmp = self.alloc_vreg();
+                            out.push(MInst::JumpTable {
+                                idx: Reg::Virt(idx_v),
+                                tmp: Reg::Virt(jt_tmp),
+                                targets,
+                            });
+                            sorted.clear();
+                        }
                     }
                 }
                 if !sorted.is_empty() {
@@ -3159,15 +4114,8 @@ impl<'a> IselCtx<'a> {
             let mut extra_tail = self.extra_blocks.split_off(extra_start);
             let n_orig_blocks = self.func.blocks.len() as u32;
             let mut rewrite_targets = |insts: &mut [MInst], extra_out: &mut Vec<MBlock>| {
-                for inst in insts.iter_mut() {
-                    let tgt_ref = match inst {
-                        MInst::Jmp { target } | MInst::Jcc { target, .. } => Some(target),
-                        _ => None,
-                    };
-                    if let Some(tgt) = tgt_ref
-                        && *tgt < n_orig_blocks
-                        && !hot_blocks.contains(&BlockId(*tgt))
-                    {
+                let mut rewrite_one = |tgt: &mut u32| {
+                    if *tgt < n_orig_blocks && !hot_blocks.contains(&BlockId(*tgt)) {
                         let orig = *tgt;
                         let orig_blk = &self.func.blocks[orig as usize];
                         // Unescaped local SIMD stack slots are dead on cold diverging aborts/traps.
@@ -3177,7 +4125,7 @@ impl<'a> IselCtx<'a> {
                                 Terminator::Trap { .. } | Terminator::Unreachable
                             )
                         {
-                            continue;
+                            return;
                         }
                         if let Some(&wb_lbl) = self.loop_wb_tramps.get(&(pi, orig)) {
                             *tgt = wb_lbl;
@@ -3203,6 +4151,17 @@ impl<'a> IselCtx<'a> {
                             *tgt = wb_lbl;
                         }
                     }
+                };
+                for inst in insts.iter_mut() {
+                    match inst {
+                        MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
+                        MInst::JumpTable { targets, .. } => {
+                            for target in targets.iter_mut() {
+                                rewrite_one(target);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             };
             let mut new_tramps = Vec::new();
@@ -3213,6 +4172,102 @@ impl<'a> IselCtx<'a> {
             self.extra_blocks.extend(extra_tail);
             // Append loop writeback trampolines to `tail_blocks` (placed after ALL ordered blocks)
             // so they NEVER break fallthrough between `bb` and `ordered_blocks[pos + 1]`!
+            self.tail_blocks.extend(new_tramps);
+        }
+
+        // Route any exit edges leaving a loop-resident 128-bit `XMM` plan with written pinned
+        // 16B slots or live-out pinned `BlockParam`s through a shared exit trampoline!
+        if let Some(pi) = self.cur_loop_xmm_plan
+            && cur_xmm_needs_wb
+        {
+            let hot_blocks = self.loop_xmm_plans[pi].hot_blocks.clone();
+            let written_slots: Vec<LoopXmmSlot> = self.loop_xmm_plans[pi]
+                .slots
+                .iter()
+                .copied()
+                .filter(|s| s.written)
+                .collect();
+            let live_out_raw: Vec<(ValueId, u8)> = self.loop_xmm_plans[pi]
+                .bp_vals
+                .iter()
+                .filter(|b| b.used_outside)
+                .map(|b| (b.bp, b.reg))
+                .collect();
+            let live_out_bps: Vec<(VReg, Option<VReg>, u8)> = live_out_raw
+                .into_iter()
+                .map(|(bp, rx)| (self.vreg_of(bp), self.val_to_vreg_hi[bp.index()], rx))
+                .collect();
+            let mut extra_tail = self.extra_blocks.split_off(extra_start);
+            let n_orig_blocks = self.func.blocks.len() as u32;
+            let mut rewrite_targets = |insts: &mut [MInst], extra_out: &mut Vec<MBlock>| {
+                let mut rewrite_one = |tgt: &mut u32| {
+                    if *tgt < n_orig_blocks && !hot_blocks.contains(&BlockId(*tgt)) {
+                        let orig = *tgt;
+                        let orig_blk = &self.func.blocks[orig as usize];
+                        if orig_blk.is_cold
+                            && matches!(
+                                orig_blk.term,
+                                Terminator::Trap { .. } | Terminator::Unreachable
+                            )
+                        {
+                            return;
+                        }
+                        if let Some(&wb_lbl) = self.loop_xmm_wb_tramps.get(&(pi, orig)) {
+                            *tgt = wb_lbl;
+                        } else {
+                            let wb_lbl = self.alloc_synth_label();
+                            self.loop_xmm_wb_tramps.insert((pi, orig), wb_lbl);
+                            let mut wb_insts =
+                                Vec::with_capacity(written_slots.len() + live_out_bps.len() * 2 + 1);
+                            for s in &written_slots {
+                                wb_insts.push(MInst::StoreXmm128 {
+                                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
+                                    xmm: s.reg,
+                                });
+                            }
+                            for &(bp_lo, bp_hi, rx) in &live_out_bps {
+                                wb_insts.push(MInst::MovFromXmm {
+                                    dst: Reg::Virt(bp_lo),
+                                    xmm: rx,
+                                    is_f32: false,
+                                });
+                                if let Some(hi) = bp_hi {
+                                    wb_insts.push(MInst::MovHiFromXmm {
+                                        dst: Reg::Virt(hi),
+                                        xmm: rx,
+                                    });
+                                }
+                            }
+                            wb_insts.push(MInst::Jmp { target: orig });
+                            extra_out.push(MBlock {
+                                label: wb_lbl,
+                                loop_depth: orig_blk.loop_depth,
+                                is_cold: orig_blk.is_cold,
+                                is_diverging: false,
+                                insts: wb_insts,
+                            });
+                            *tgt = wb_lbl;
+                        }
+                    }
+                };
+                for inst in insts.iter_mut() {
+                    match inst {
+                        MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
+                        MInst::JumpTable { targets, .. } => {
+                            for target in targets.iter_mut() {
+                                rewrite_one(target);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            let mut new_tramps = Vec::new();
+            rewrite_targets(&mut out, &mut new_tramps);
+            for eb in &mut extra_tail {
+                rewrite_targets(&mut eb.insts, &mut new_tramps);
+            }
+            self.extra_blocks.extend(extra_tail);
             self.tail_blocks.extend(new_tramps);
         }
 
@@ -3347,9 +4402,56 @@ impl<'a> IselCtx<'a> {
         if arg_vals.is_empty() {
             return;
         }
+        let target_xmm_plan = self
+            .loop_xmm_plans
+            .iter()
+            .position(|p| p.header == target.block);
         let dst_params = &self.func.blocks[target.block.index()].params;
         let mut copies = Vec::with_capacity(arg_vals.len());
+        let mut xmm_reg_moves: Vec<(u8, u8)> = Vec::new();
+        let mut xmm_gpr_loads: Vec<(u8, ValueId)> = Vec::new();
+
         for (&dst_p, &src_v) in dst_params.iter().zip(arg_vals.iter()) {
+            // If `dst_p` is a loop-pinned 128-bit XMM BlockParam on `target.block`, transfer it
+            // directly in XMM registers with zero GPR/stack traffic!
+            if let Some(tpi) = target_xmm_plan
+                && let Some(bp_info) = self.loop_xmm_plans[tpi]
+                    .bp_vals
+                    .iter()
+                    .find(|b| b.bp == dst_p)
+            {
+                let dst_rx = bp_info.reg;
+                if let Some(&src_rx) = self.val_to_xmm.get(&src_v) {
+                    if dst_rx != src_rx {
+                        xmm_reg_moves.push((dst_rx, src_rx));
+                    }
+                } else {
+                    xmm_gpr_loads.push((dst_rx, src_v));
+                }
+                continue;
+            }
+            // If leaving a `LoopXmmPlan` and passing a pinned `bp` as a GPR edge arg, unpack it first!
+            if let Some(cpi) = self.cur_loop_xmm_plan
+                && self.loop_xmm_plans[cpi].header != target.block
+                && let Some(bp_rx) = self.loop_xmm_plans[cpi]
+                    .bp_vals
+                    .iter()
+                    .find(|b| b.bp == src_v)
+                    .map(|b| b.reg)
+            {
+                let s = self.vreg_of(src_v);
+                out.push(MInst::MovFromXmm {
+                    dst: Reg::Virt(s),
+                    xmm: bp_rx,
+                    is_f32: false,
+                });
+                if let Some(s_hi) = self.val_to_vreg_hi[src_v.index()] {
+                    out.push(MInst::MovHiFromXmm {
+                        dst: Reg::Virt(s_hi),
+                        xmm: bp_rx,
+                    });
+                }
+            }
             let d = self.vreg_of(dst_p);
             let s = self.vreg_of(src_v);
             if d != s {
@@ -3370,6 +4472,39 @@ impl<'a> IselCtx<'a> {
                     copies.push((Reg::Virt(d_hi), Reg::Virt(zero_vr)));
                 }
             }
+        }
+        // Emit cycle-safe XMM parallel copies using `xmm0` scratch before any GPR->XMM loads.
+        while !xmm_reg_moves.is_empty() {
+            if let Some(pos) = xmm_reg_moves
+                .iter()
+                .position(|&(d, _)| !xmm_reg_moves.iter().any(|&(_, s)| s == d))
+            {
+                let (d, s) = xmm_reg_moves.swap_remove(pos);
+                out.push(MInst::MovXmm { dst: d, src: s });
+            } else {
+                // Break cycle via `xmm0`.
+                let (d0, s0) = xmm_reg_moves[0];
+                out.push(MInst::MovXmm { dst: 0, src: d0 });
+                for &mut (_, ref mut s) in &mut xmm_reg_moves {
+                    if *s == d0 {
+                        *s = 0;
+                    }
+                }
+                let _ = s0;
+            }
+        }
+        for (dst_rx, src_v) in xmm_gpr_loads {
+            let lo = self.vreg_of(src_v);
+            out.push(MInst::MovToXmm {
+                xmm: dst_rx,
+                src: Reg::Virt(lo),
+                is_f32: false,
+            });
+            let hi = self.vreg_hi_or_zero(src_v, out);
+            out.push(MInst::MovHiToXmm {
+                xmm: dst_rx,
+                src: Reg::Virt(hi),
+            });
         }
         if !copies.is_empty() {
             out.push(MInst::ParallelCopy(copies));
@@ -3645,6 +4780,9 @@ impl<'a> IselCtx<'a> {
                         && let Some(&rx) = self.val_to_xmm.get(&src_id)
                     {
                         self.alias_xmm(v, rx);
+                        if dst_is_pair && self.xmm_only_vals.contains(&v) {
+                            return;
+                        }
                     }
                     if self.val_to_vreg[v.index()].is_none() {
                         // Zero-copy VReg aliasing: no `mov` instruction emitted!
@@ -4207,6 +5345,22 @@ impl<'a> IselCtx<'a> {
                             disp: 0,
                         },
                     });
+                } else if stride.is_power_of_two() && stride > 8 {
+                    let scaled = self.alloc_vreg();
+                    out.push(MInst::AluRI {
+                        op: AluOp::Shl,
+                        dst: Reg::Virt(scaled),
+                        lhs: Reg::Virt(idx),
+                        imm: stride.trailing_zeros() as i32,
+                        is_32: false,
+                    });
+                    out.push(MInst::AluRR {
+                        op: AluOp::Add,
+                        dst: Reg::Virt(dst),
+                        lhs: Reg::Virt(base),
+                        rhs: Reg::Virt(scaled),
+                        is_32: false,
+                    });
                 } else {
                     let scaled = self.alloc_vreg();
                     out.push(MInst::AluRI {
@@ -4237,11 +5391,25 @@ impl<'a> IselCtx<'a> {
                         imm: 0,
                     });
                 } else if sa_size == 16
+                    && let Some(prx) = self.pinned_xmm_slot_reg(ValueId(rec.a), rec.aux)
+                {
+                    self.alias_xmm(v, prx);
+                    if !self.xmm_only_vals.contains(&v) {
+                        out.push(MInst::MovFromXmm {
+                            dst: Reg::Virt(dst),
+                            xmm: prx,
+                            is_f32: false,
+                        });
+                        let hi = self.alloc_vreg();
+                        self.val_to_vreg_hi[v.index()] = Some(hi);
+                        out.push(MInst::MovHiFromXmm {
+                            dst: Reg::Virt(hi),
+                            xmm: prx,
+                        });
+                    }
+                } else if sa_size == 16
                     && self.xmm_only_vals.contains(&v)
-                    && !matches!(
-                        self.func.inst(ValueId(rec.a)).op,
-                        Opcode::SlotAddr | Opcode::FieldAddr
-                    )
+                    && !self.ptr_is_narrow_written_slot(ValueId(rec.a))
                 {
                     if let Some(rx) = self.alloc_xmm_reg(0, 0) {
                         out.push(MInst::LoadXmm128 { xmm: rx, mem });
@@ -4304,6 +5472,28 @@ impl<'a> IselCtx<'a> {
                 let val_ty = self.func.ty(val_id);
                 let sa_size = self.func.types.size_align(val_ty).map_or(8, |sa| sa.size);
                 if sa_size == 0 {
+                    return;
+                }
+                if sa_size == 16
+                    && let Some(prx) = self.pinned_xmm_slot_reg(ValueId(rec.a), rec.aux)
+                {
+                    if let Some(&vrx) = self.val_to_xmm.get(&val_id) {
+                        if vrx != prx {
+                            out.push(MInst::MovXmm { dst: prx, src: vrx });
+                        }
+                    } else {
+                        let lo = self.vreg_of(val_id);
+                        let hi = self.vreg_hi_or_zero(val_id, out);
+                        out.push(MInst::MovToXmm {
+                            xmm: prx,
+                            src: Reg::Virt(lo),
+                            is_f32: false,
+                        });
+                        out.push(MInst::MovHiToXmm {
+                            xmm: prx,
+                            src: Reg::Virt(hi),
+                        });
+                    }
                     return;
                 }
                 if sa_size == 16
@@ -4660,6 +5850,38 @@ impl<'a> IselCtx<'a> {
                             lhs: Reg::Virt(a_hi),
                             rhs: Reg::Virt(b_hi),
                             is_32: false,
+                        });
+                    }
+                } else if sop.splat_bits().is_some() && self.const_i32(a_id) == Some(0) {
+                    // Zero-vector splat fast path: single 3B `pxor xmm, xmm` (0 latency, dependency break!).
+                    let dst_x = self.alloc_xmm_reg(0, 0).unwrap_or(0);
+                    out.push(MInst::Simd128Xmm {
+                        op: Simd128Op::BitXor,
+                        dst: dst_x,
+                        rhs: dst_x,
+                        bitmask_dst: None,
+                    });
+                    if dst_x >= 3 {
+                        self.bind_xmm(v, dst_x);
+                    }
+                    if !xmm_only || dst_x < 3 {
+                        let dst_lo = self.vreg_of(v);
+                        let dst_hi = if let Some(existing) = self.val_to_vreg_hi[v.index()] {
+                            existing
+                        } else {
+                            let hi = self.alloc_vreg();
+                            self.val_to_vreg_hi[v.index()] = Some(hi);
+                            hi
+                        };
+                        self.remat_consts.insert(dst_lo, 0);
+                        self.remat_consts.insert(dst_hi, 0);
+                        out.push(MInst::MovImm {
+                            dst: Reg::Virt(dst_lo),
+                            imm: 0,
+                        });
+                        out.push(MInst::MovImm {
+                            dst: Reg::Virt(dst_hi),
+                            imm: 0,
                         });
                     }
                 } else {

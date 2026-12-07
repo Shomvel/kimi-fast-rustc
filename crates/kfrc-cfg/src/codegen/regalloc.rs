@@ -78,7 +78,11 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     let mut block_def = vec![vec![0u64; words]; n_blocks];
     let mut block_start_pos = vec![0u32; n_blocks];
     let mut block_end_pos = vec![0u32; n_blocks];
+    // Per-block touched `(first_pos, last_pos)` for exact per-block live-range segments!
+    let mut block_touches: Vec<HashMap<u32, (u32, u32)>> = vec![HashMap::default(); n_blocks];
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    let mut block_falls_through = vec![false; n_blocks];
+    let mut block_tail_idx = vec![usize::MAX; n_blocks];
 
     let mut coalesce_partner: Vec<Option<VReg>> = vec![None; n_vregs];
     let mut coalesce_handover_ok: Vec<bool> = vec![false; n_vregs];
@@ -117,7 +121,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         let is_diverging_cold = block.is_diverging
             || (block.is_cold && matches!(block.insts.last(), Some(MInst::Trap)));
         let mut falls_through = !block.is_diverging;
-        for inst in &block.insts {
+        let block_inst_len = block.insts.len();
+        for (inst_idx, inst) in block.insts.iter().enumerate() {
             if !is_diverging_cold
                 && matches!(inst, MInst::CallDirect { .. } | MInst::CallIndirect { .. })
             {
@@ -138,6 +143,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             ) {
                 shift_positions.push(pos);
             }
+            let prev_seen_branch = seen_branch;
             match inst {
                 MInst::Jmp { target } => {
                     if let Some(&ti) = label_to_idx.get(target) {
@@ -150,6 +156,17 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     if let Some(&ti) = label_to_idx.get(target) {
                         succs[bi].push(ti);
                     }
+                    seen_branch = true;
+                }
+                MInst::JumpTable { targets, .. } => {
+                    for t in targets {
+                        if let Some(&ti) = label_to_idx.get(t)
+                            && !succs[bi].contains(&ti)
+                        {
+                            succs[bi].push(ti);
+                        }
+                    }
+                    falls_through = false;
                     seen_branch = true;
                 }
                 MInst::Ret { .. } | MInst::Trap => {
@@ -169,6 +186,18 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                         }
                     }
                 }
+                _ => {}
+            }
+            if !prev_seen_branch && seen_branch && inst_idx + 1 < block_inst_len {
+                block_tail_idx[bi] = inst_idx;
+            }
+            match inst {
+                MInst::Jmp { .. }
+                | MInst::Jcc { .. }
+                | MInst::JumpTable { .. }
+                | MInst::Ret { .. }
+                | MInst::Trap
+                | MInst::TailCallDirect { .. } => {}
                 MInst::Mov {
                     dst: Reg::Phys(pr),
                     src: Reg::Virt(s),
@@ -443,6 +472,13 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 if i < n_vregs {
                     start[i] = start[i].min(pos);
                     end[i] = end[i].max(pos);
+                    block_touches[bi]
+                        .entry(vr.0)
+                        .and_modify(|e| {
+                            e.0 = e.0.min(pos);
+                            e.1 = e.1.max(pos);
+                        })
+                        .or_insert((pos, pos));
                     weight[i] = weight[i].saturating_add(depth_mult);
                     read_count[i] = read_count[i].saturating_add(1);
                     if !is_copy_only_reader {
@@ -450,7 +486,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     }
                     let w = i / 64;
                     let mask = 1u64 << (i % 64);
-                    if (local_def[w] & mask) == 0 {
+                    if block_tail_idx[bi] == usize::MAX && (local_def[w] & mask) == 0 {
                         block_use[bi][w] |= mask;
                     }
                 }
@@ -461,42 +497,131 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     vreg_def_count[i] = vreg_def_count[i].saturating_add(1);
                     start[i] = start[i].min(pos);
                     end[i] = end[i].max(pos);
+                    block_touches[bi]
+                        .entry(vr.0)
+                        .and_modify(|e| {
+                            e.0 = e.0.min(pos);
+                            e.1 = e.1.max(pos);
+                        })
+                        .or_insert((pos, pos));
                     weight[i] = weight[i].saturating_add(depth_mult);
                     let w = i / 64;
                     let mask = 1u64 << (i % 64);
                     local_def[w] |= mask;
-                    if !seen_branch {
+                    if block_tail_idx[bi] == usize::MAX {
                         block_def[bi][w] |= mask;
                     }
                 }
             });
             pos += 1;
         }
+        block_falls_through[bi] = falls_through;
         if falls_through && bi + 1 < n_blocks {
             succs[bi].push(bi + 1);
         }
         block_end_pos[bi] = pos;
+        // 1-slot sentinel gap between blocks so `live_out[bi]` (ending at `block_end_pos[bi]`)
+        // strictly exceeds every inst in `bi` while staying strictly before `block_start_pos[bi+1]`.
+        pos += 1;
     }
 
-    // 2. True backward block-level bitset liveness (`live_in` / `live_out`).
-    //    Replaces naive back-edge interval stretching with exact liveness so dead/short-lived
-    //    values never spill across loops or sibling branches!
+    // 2. True backward block-level bitset liveness (`live_in` / `live_out`) + exact per-VReg
+    //    sorted live-range segments (`live_ranges[i]`) preserving lifetime holes across cold blocks
+    //    and sibling branches!
     let mut live_in = vec![vec![0u64; words]; n_blocks];
     let mut live_out = vec![vec![0u64; words]; n_blocks];
+    let mut live_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_vregs];
+    let push_seg = |segs: &mut Vec<(u32, u32)>, lo: u32, hi: u32| {
+        if let Some(last) = segs.last_mut()
+            && last.1.saturating_add(1) >= lo
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            segs.push((lo, hi));
+        }
+    };
     if words > 0 {
+        let mut tail_live = vec![0u64; words];
         loop {
             let mut changed = false;
             for bi in (0..n_blocks).rev() {
-                for w in 0..words {
-                    let mut out_w = 0u64;
-                    for &si in &succs[bi] {
-                        out_w |= live_in[si][w];
+                let tstart = block_tail_idx[bi];
+                if tstart == usize::MAX {
+                    for w in 0..words {
+                        let mut out_w = 0u64;
+                        for &si in &succs[bi] {
+                            out_w |= live_in[si][w];
+                        }
+                        let in_w = block_use[bi][w] | (out_w & !block_def[bi][w]);
+                        if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
+                            live_out[bi][w] = out_w;
+                            live_in[bi][w] = in_w;
+                            changed = true;
+                        }
                     }
-                    let in_w = block_use[bi][w] | (out_w & !block_def[bi][w]);
-                    if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
-                        live_out[bi][w] = out_w;
-                        live_in[bi][w] = in_w;
-                        changed = true;
+                } else {
+                    // Exact reverse intra-block transfer across post-branch edge copies so
+                    // `BlockParam` defs emitted after `Jcc` NEVER leak backward into `live_in[bi]`!
+                    if block_falls_through[bi] && bi + 1 < n_blocks {
+                        tail_live.copy_from_slice(&live_in[bi + 1]);
+                    } else {
+                        tail_live.fill(0);
+                    }
+                    for inst in mfunc.blocks[bi].insts[tstart..].iter().rev() {
+                        match inst {
+                            MInst::Jmp { target } => {
+                                if let Some(&ti) = label_to_idx.get(target) {
+                                    tail_live.copy_from_slice(&live_in[ti]);
+                                } else {
+                                    tail_live.fill(0);
+                                }
+                            }
+                            MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. } => {
+                                tail_live.fill(0);
+                            }
+                            MInst::JumpTable { targets, .. } => {
+                                tail_live.fill(0);
+                                for t in targets {
+                                    if let Some(&ti) = label_to_idx.get(t) {
+                                        for w in 0..words {
+                                            tail_live[w] |= live_in[ti][w];
+                                        }
+                                    }
+                                }
+                            }
+                            MInst::Jcc { target, .. } => {
+                                if let Some(&ti) = label_to_idx.get(target) {
+                                    for w in 0..words {
+                                        tail_live[w] |= live_in[ti][w];
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        for_each_def_vreg(inst, |vr| {
+                            let i = vr.0 as usize;
+                            if i < n_vregs {
+                                tail_live[i / 64] &= !(1u64 << (i % 64));
+                            }
+                        });
+                        for_each_use_vreg(inst, |vr| {
+                            let i = vr.0 as usize;
+                            if i < n_vregs {
+                                tail_live[i / 64] |= 1u64 << (i % 64);
+                            }
+                        });
+                    }
+                    for w in 0..words {
+                        let mut out_w = 0u64;
+                        for &si in &succs[bi] {
+                            out_w |= live_in[si][w];
+                        }
+                        let in_w = block_use[bi][w] | (tail_live[w] & !block_def[bi][w]);
+                        if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
+                            live_out[bi][w] = out_w;
+                            live_in[bi][w] = in_w;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -507,30 +632,83 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         for bi in 0..n_blocks {
             let bs = block_start_pos[bi];
             let be = block_end_pos[bi];
+            let touches = &block_touches[bi];
+            // Emit segments for all vregs live-in or live-out of block `bi`.
             for w in 0..words {
-                let mut bits_in = live_in[bi][w];
-                while bits_in != 0 {
-                    let tz = bits_in.trailing_zeros() as usize;
-                    bits_in &= bits_in - 1;
+                let mut bits_any = live_in[bi][w] | live_out[bi][w];
+                while bits_any != 0 {
+                    let tz = bits_any.trailing_zeros() as usize;
+                    let mask = 1u64 << tz;
+                    bits_any &= bits_any - 1;
                     let i = w * 64 + tz;
-                    if i < n_vregs {
-                        start[i] = start[i].min(bs);
-                        end[i] = end[i].max(bs);
+                    if i >= n_vregs {
+                        continue;
                     }
+                    let is_in = (live_in[bi][w] & mask) != 0;
+                    let is_out = (live_out[bi][w] & mask) != 0;
+                    let touch = touches.get(&(i as u32)).copied();
+                    let seg_lo = if is_in {
+                        bs
+                    } else {
+                        touch.map_or(bs, |(lo, _)| lo)
+                    };
+                    let seg_hi = if is_out {
+                        be
+                    } else {
+                        touch.map_or(bs, |(_, hi)| hi)
+                    };
+                    push_seg(&mut live_ranges[i], seg_lo, seg_hi.max(seg_lo));
+                    start[i] = start[i].min(seg_lo);
+                    end[i] = end[i].max(seg_hi);
                 }
-                let mut bits_out = live_out[bi][w];
-                while bits_out != 0 {
-                    let tz = bits_out.trailing_zeros() as usize;
-                    bits_out &= bits_out - 1;
-                    let i = w * 64 + tz;
-                    if i < n_vregs {
-                        start[i] = start[i].min(bs);
-                        end[i] = end[i].max(be);
-                    }
+            }
+            // Emit segments for strictly block-local vregs (neither live-in nor live-out of `bi`).
+            for (&vr_raw, &(lo, hi)) in touches {
+                let i = vr_raw as usize;
+                let w = i / 64;
+                let mask = 1u64 << (i % 64);
+                if ((live_in[bi][w] | live_out[bi][w]) & mask) == 0 {
+                    push_seg(&mut live_ranges[i], lo, hi);
                 }
             }
         }
     }
+
+    let ranges_cross_any = |segs: &[(u32, u32)], points: &[u32]| -> bool {
+        if segs.is_empty() || points.is_empty() {
+            return false;
+        }
+        let mut pi = 0usize;
+        for &(lo, hi) in segs {
+            if lo >= hi {
+                continue;
+            }
+            if pi < points.len() && points[pi] <= lo {
+                pi += points[pi..].partition_point(|&p| p <= lo);
+            }
+            if pi < points.len() && points[pi] < hi {
+                return true;
+            }
+        }
+        false
+    };
+
+    let ranges_overlap = |a: &[(u32, u32)], b: &[(u32, u32)]| -> bool {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            let (a0, a1) = a[i];
+            let (b0, b1) = b[j];
+            if a0 <= b1 && b0 <= a1 {
+                return true;
+            }
+            if a1 < b1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        false
+    };
 
     // Propagate fixed ABI/return/shift hints backward along coalescing chains (`dst -> partner`)
     // so e.g. `val -> shift -> and -> return Rax` allocates `val` directly into `Rax`!
@@ -589,15 +767,12 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             pre_remat_count += 1;
             continue;
         }
-        let crosses_call = call_positions
-            .iter()
-            .any(|&cp| start[i] < cp && cp < end[i]);
-        let crosses_div = div_positions
-            .iter()
-            .any(|&dp| start[i] < dp && dp < end[i]);
-        let crosses_shift = shift_positions
-            .iter()
-            .any(|&sp| start[i] < sp && sp < end[i]);
+        // Exact per-segment crossing tests: cold/sibling calls/divs/shifts in lifetime holes
+        // never falsely restrict hot-loop variables to callee-saved registers!
+        let segs = &live_ranges[i];
+        let crosses_call = ranges_cross_any(segs, &call_positions);
+        let crosses_div = ranges_cross_any(segs, &div_positions);
+        let crosses_shift = ranges_cross_any(segs, &shift_positions);
         intervals.push(Interval {
             vreg: vr,
             start: start[i],
@@ -614,14 +789,46 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     intervals.sort_by_key(|iv| (iv.start, iv.end));
 
     // 3. Linear-scan (FastScalar) or loop-weighted priority scan (HotLoop) allocation
-    //    with spill-slot reuse (free list) and dynamic `R10` reclaim (13 allocatable GPRs
-    //    when 0 spills/evictions occur; otherwise reserves both `R10` and `R11` as scratches!).
+    //    with spill-slot reuse (free list), dynamic `R10` reclaim, and frameless `Rbp` reclaim
+    //    (up to 14 allocatable GPRs when 0 frame/spills occur!).
     let base_locations = locations;
     let spill_first = mfunc.local_frame_bytes > 96;
-    let attempts: &[bool] = if has_indirect_call {
-        &[false]
-    } else {
-        &[true, false]
+    let base_uses_rbp = mfunc.local_frame_bytes > 0
+        || base_locations
+            .iter()
+            .any(|l| matches!(l, Location::RematSlot(_)))
+        || mfunc.blocks.iter().any(|b| {
+            b.insts.iter().any(|inst| match inst {
+                MInst::SlotAddr { .. } => true,
+                MInst::Load { mem, .. }
+                | MInst::AtomicLoad { mem, .. }
+                | MInst::LoadXmm128 { mem, .. }
+                | MInst::LoadVecWide { mem, .. }
+                | MInst::Store { mem, .. }
+                | MInst::StoreXmm128 { mem, .. }
+                | MInst::StoreVecWide { mem, .. }
+                | MInst::StoreImm { mem, .. }
+                | MInst::Lea { mem, .. }
+                | MInst::CmpRM { mem, .. }
+                | MInst::CmpMI { mem, .. }
+                | MInst::AluRM { mem, .. } => {
+                    mem.base == Reg::Phys(PReg::Rbp)
+                        || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
+                }
+                MInst::SimdWideXmm {
+                    rhs_mem: Some(mem), ..
+                } => {
+                    mem.base == Reg::Phys(PReg::Rbp)
+                        || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
+                }
+                _ => false,
+            })
+        });
+    let attempts: &[(bool, bool)] = match (has_indirect_call, base_uses_rbp) {
+        (false, false) => &[(true, true), (false, true), (false, false)],
+        (true, false) => &[(false, true), (false, false)],
+        (false, true) => &[(true, false), (false, false)],
+        (true, true) => &[(false, false)],
     };
     let mut final_locations = Vec::new();
     let mut used_callee: Vec<PReg> = Vec::new();
@@ -629,9 +836,29 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     let mut stats = RegAllocStats::default();
     let mut r10_is_scratch = true;
 
-    for &allow_r10 in attempts {
+    let eff_weight = |a: &Interval| -> u64 {
+        if let Some(c) = a.remat_const {
+            if i32::try_from(c).is_ok() {
+                a.spill_weight / 8
+            } else {
+                // Keep 10-byte 64-bit `movabsq` constants pinned in hot loops over colder values.
+                a.spill_weight / 2
+            }
+        } else if a.remat_sym.is_some() {
+            // Keep 7-byte `leaq sym(%rip)` symbol addresses pinned in hot loops over colder values.
+            a.spill_weight / 2
+        } else {
+            a.spill_weight
+        }
+    };
+    let is_cheap_remat = |a: &Interval| -> bool {
+        a.remat_const.is_some_and(|c| i32::try_from(c).is_ok()) && a.spill_weight < 16
+    };
+
+    for &(allow_r10, allow_rbp) in attempts {
         let mut locations = base_locations.clone();
-        let mut active: Vec<(Interval, PReg)> = Vec::new();
+        // Per-physical-register active intervals (pairwise disjoint by `live_ranges`!).
+        let mut reg_users: [Vec<Interval>; 16] = std::array::from_fn(|_| Vec::new());
         let mut active_spills: Vec<(u32, i32)> = Vec::new();
         let mut free_spills: Vec<(u32, i32)> = Vec::new();
         let mut free_caller: Vec<PReg> = if allow_r10 {
@@ -656,13 +883,30 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 PReg::Rax,
             ]
         };
-        let mut free_callee: Vec<PReg> = vec![
-            PReg::R15,
-            PReg::R14,
-            PReg::R13,
-            PReg::R12,
-            PReg::Rbx,
-        ];
+        let mut free_callee: Vec<PReg> = if allow_rbp {
+            vec![
+                PReg::Rbp,
+                PReg::R15,
+                PReg::R14,
+                PReg::R13,
+                PReg::R12,
+                PReg::Rbx,
+            ]
+        } else {
+            vec![
+                PReg::R15,
+                PReg::R14,
+                PReg::R13,
+                PReg::R12,
+                PReg::Rbx,
+            ]
+        };
+        let all_attempt_regs: Vec<PReg> = free_caller
+            .iter()
+            .rev()
+            .chain(free_callee.iter().rev())
+            .copied()
+            .collect();
         let mut cur_used_callee: Vec<PReg> = Vec::new();
         let mut cur_spill_cursor = if spill_first {
             0u32
@@ -703,17 +947,18 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
 
         for &iv in &intervals {
             // Expire finished register intervals AND finished spill slots!
-            let mut idx = 0;
-            while idx < active.len() {
-                if active[idx].0.end <= iv.start && active[idx].0.start < iv.start {
-                    let (_, pr) = active.swap_remove(idx);
+            for &pr in &all_attempt_regs {
+                let users = &mut reg_users[pr as usize];
+                if users.is_empty() {
+                    continue;
+                }
+                users.retain(|a| !(a.end <= iv.start && a.start < iv.start));
+                if users.is_empty() {
                     if pr.is_callee_saved() {
                         free_callee.push(pr);
                     } else {
                         free_caller.push(pr);
                     }
-                } else {
-                    idx += 1;
                 }
             }
             let mut sidx = 0;
@@ -726,6 +971,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 }
             }
 
+            let iv_segs = &live_ranges[iv.vreg.0 as usize];
             let avoid_pr = avoid_partner[iv.vreg.0 as usize]
                 .and_then(|ap| match locations[ap.0 as usize] {
                     Location::Reg(pr) => Some(pr),
@@ -745,6 +991,12 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     && (!iv.crosses_div || (r != PReg::Rax && r != PReg::Rdx))
                     && (!iv.crosses_shift || r != PReg::Rcx)
             };
+            let reg_hole_disjoint = |pr: PReg, users: &[Interval]| -> bool {
+                let _ = pr;
+                users
+                    .iter()
+                    .all(|a| !ranges_overlap(&live_ranges[a.vreg.0 as usize], iv_segs))
+            };
             let picked = if let Some(hint) = effective_hint
                 && Some(hint) != avoid_pr
                 && is_reg_allowed(hint)
@@ -756,14 +1008,24 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 } else if coalesce_handover_ok[iv.vreg.0 as usize]
                     && vreg_def_count[iv.vreg.0 as usize] == 1
                     && let Some(partner) = coalesce_partner[iv.vreg.0 as usize]
-                    && let Some(ai) = active
+                    && let Some(ai) = reg_users[hint as usize]
                         .iter()
-                        .position(|(a, pr)| a.vreg == partner && a.end == iv.start && *pr == hint)
+                        .position(|a| a.vreg == partner && a.end == iv.start)
+                    && reg_users[hint as usize]
+                        .iter()
+                        .enumerate()
+                        .all(|(ui, a)| {
+                            ui == ai || !ranges_overlap(&live_ranges[a.vreg.0 as usize], iv_segs)
+                        })
                 {
                     // 2-address live-range handover (`dst = lhs op rhs` where `lhs` dies at this
                     // exact instruction): reuse `lhs`'s physical register in-place with 0 moves!
-                    let (_, pr) = active.swap_remove(ai);
-                    Some(pr)
+                    reg_users[hint as usize].swap_remove(ai);
+                    Some(hint)
+                } else if all_attempt_regs.contains(&hint)
+                    && reg_hole_disjoint(hint, &reg_users[hint as usize])
+                {
+                    Some(hint)
                 } else {
                     None
                 }
@@ -783,75 +1045,135 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 None
             };
 
-            let reg = picked.or_else(|| {
-                if iv.crosses_call {
-                    pop_filtered(&mut free_callee)
-                } else if iv.crosses_div || iv.crosses_shift {
-                    pop_filtered(&mut free_caller).or_else(|| pop_filtered(&mut free_callee))
-                } else {
-                    pop_avoiding(&mut free_caller, avoid_pr)
-                        .or_else(|| pop_avoiding(&mut free_callee, avoid_pr))
-                }
-            });
+            let reg = picked
+                .or_else(|| {
+                    if iv.crosses_call {
+                        pop_filtered(&mut free_callee)
+                    } else if iv.crosses_div || iv.crosses_shift {
+                        pop_filtered(&mut free_caller).or_else(|| pop_filtered(&mut free_callee))
+                    } else {
+                        pop_avoiding(&mut free_caller, avoid_pr)
+                            .or_else(|| pop_avoiding(&mut free_callee, avoid_pr))
+                    }
+                })
+                .or_else(|| {
+                    // Lifetime-hole reuse: pack `iv` into an active register whose existing
+                    // live segments are 100% disjoint from `iv`'s live segments (ZERO spills!).
+                    all_attempt_regs
+                        .iter()
+                        .copied()
+                        .find(|&pr| {
+                            Some(pr) != avoid_pr
+                                && is_reg_allowed(pr)
+                                && !reg_users[pr as usize].is_empty()
+                                && reg_hole_disjoint(pr, &reg_users[pr as usize])
+                        })
+                        .or_else(|| {
+                            all_attempt_regs.iter().copied().find(|&pr| {
+                                is_reg_allowed(pr)
+                                    && !reg_users[pr as usize].is_empty()
+                                    && reg_hole_disjoint(pr, &reg_users[pr as usize])
+                            })
+                        })
+                });
 
             if let Some(pr) = reg {
                 if pr.is_callee_saved() && !cur_used_callee.contains(&pr) {
                     cur_used_callee.push(pr);
                 }
                 locations[iv.vreg.0 as usize] = Location::Reg(pr);
-                active.push((iv, pr));
+                reg_users[pr as usize].push(iv);
                 cur_stats.vregs_in_regs += 1;
-            } else if let Some(imm) = iv.remat_const {
-                locations[iv.vreg.0 as usize] = Location::Remat(imm);
-                cur_stats.vregs_rematerialized += 1;
-            } else if let Some(sidx) = iv.remat_sym {
-                locations[iv.vreg.0 as usize] = Location::RematSym(sidx);
+            } else if is_cheap_remat(&iv) {
+                locations[iv.vreg.0 as usize] = Location::Remat(iv.remat_const.unwrap());
                 cur_stats.vregs_rematerialized += 1;
             } else {
-                let victim_idx = active
+                let iv_w = eff_weight(&iv);
+                let iv_is_remat = iv.remat_const.is_some() || iv.remat_sym.is_some();
+                // Pick the best allowed register whose overlapping intervals are ALL cheaper than `iv`.
+                let victim_pr = all_attempt_regs
                     .iter()
-                    .enumerate()
-                    .filter(|(_, (_a, pr))| is_reg_allowed(*pr))
-                    .filter(|(_, (a, _))| {
-                        a.remat_const.is_some()
-                            || a.remat_sym.is_some()
-                            || a.spill_weight < iv.spill_weight
-                            || (a.spill_weight == iv.spill_weight && a.end > iv.end)
-                    })
-                    .min_by_key(|(_, (a, _))| {
-                        (
-                            if a.remat_const.is_some() || a.remat_sym.is_some() {
-                                0
+                    .copied()
+                    .filter(|&pr| is_reg_allowed(pr) && !reg_users[pr as usize].is_empty())
+                    .filter_map(|pr| {
+                        let users = &reg_users[pr as usize];
+                        let mut sum_w = 0u64;
+                        let mut all_cheap = true;
+                        let mut all_remat = true;
+                        let mut max_end = 0u32;
+                        let mut overlap_cnt = 0usize;
+                        for a in users {
+                            if !ranges_overlap(&live_ranges[a.vreg.0 as usize], iv_segs) {
+                                continue;
+                            }
+                            overlap_cnt += 1;
+                            let aw = eff_weight(a);
+                            let a_cheap = is_cheap_remat(a);
+                            let a_remat = a.remat_const.is_some() || a.remat_sym.is_some();
+                            let can_evict = if iv_is_remat {
+                                aw < iv_w
                             } else {
-                                1
-                            },
-                            a.spill_weight,
-                            u32::MAX - a.end,
-                        )
+                                a_cheap || aw < iv_w || (aw == iv_w && (a_remat || a.end > iv.end))
+                            };
+                            if !can_evict {
+                                return None;
+                            }
+                            sum_w = sum_w.saturating_add(aw);
+                            all_cheap &= a_cheap;
+                            all_remat &= a_remat;
+                            max_end = max_end.max(a.end);
+                        }
+                        if overlap_cnt == 0 || (overlap_cnt > 1 && sum_w >= iv_w) {
+                            return None;
+                        }
+                        Some((
+                            (
+                                if all_cheap { 0u8 } else { 1u8 },
+                                sum_w,
+                                if all_remat { 0u8 } else { 1u8 },
+                                u32::MAX - max_end,
+                            ),
+                            pr,
+                        ))
                     })
-                    .map(|(i, _)| i);
+                    .min_by_key(|&(key, _)| key)
+                    .map(|(_, pr)| pr);
 
-                if let Some(vi) = victim_idx {
-                    let (victim_iv, pr) = active.swap_remove(vi);
-                    if let Some(vimm) = victim_iv.remat_const {
-                        locations[victim_iv.vreg.0 as usize] = Location::Remat(vimm);
-                        cur_stats.vregs_rematerialized += 1;
-                    } else if let Some(sidx) = victim_iv.remat_sym {
-                        locations[victim_iv.vreg.0 as usize] = Location::RematSym(sidx);
-                        cur_stats.vregs_rematerialized += 1;
-                    } else {
-                        let off = alloc_spill(
-                            victim_iv.start,
-                            victim_iv.end,
-                            &mut cur_spill_cursor,
-                            &mut free_spills,
-                            &mut active_spills,
-                        );
-                        locations[victim_iv.vreg.0 as usize] = Location::Spill(off);
-                        cur_stats.vregs_spilled += 1;
+                if let Some(pr) = victim_pr {
+                    let users = &mut reg_users[pr as usize];
+                    let mut ui = 0usize;
+                    while ui < users.len() {
+                        if ranges_overlap(&live_ranges[users[ui].vreg.0 as usize], iv_segs) {
+                            let victim_iv = users.swap_remove(ui);
+                            if let Some(vimm) = victim_iv.remat_const {
+                                locations[victim_iv.vreg.0 as usize] = Location::Remat(vimm);
+                                cur_stats.vregs_rematerialized += 1;
+                            } else if let Some(sidx) = victim_iv.remat_sym {
+                                locations[victim_iv.vreg.0 as usize] = Location::RematSym(sidx);
+                                cur_stats.vregs_rematerialized += 1;
+                            } else {
+                                let off = alloc_spill(
+                                    victim_iv.start,
+                                    victim_iv.end,
+                                    &mut cur_spill_cursor,
+                                    &mut free_spills,
+                                    &mut active_spills,
+                                );
+                                locations[victim_iv.vreg.0 as usize] = Location::Spill(off);
+                                cur_stats.vregs_spilled += 1;
+                            }
+                        } else {
+                            ui += 1;
+                        }
                     }
                     locations[iv.vreg.0 as usize] = Location::Reg(pr);
-                    active.push((iv, pr));
+                    users.push(iv);
+                } else if let Some(imm) = iv.remat_const {
+                    locations[iv.vreg.0 as usize] = Location::Remat(imm);
+                    cur_stats.vregs_rematerialized += 1;
+                } else if let Some(sidx) = iv.remat_sym {
+                    locations[iv.vreg.0 as usize] = Location::RematSym(sidx);
+                    cur_stats.vregs_rematerialized += 1;
                 } else {
                     let off = alloc_spill(
                         iv.start,
@@ -866,9 +1188,10 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             }
         }
 
-        if !allow_r10
-            || (cur_stats.vregs_spilled == 0 && cur_stats.vregs_rematerialized == pre_remat_count)
-        {
+        let r10_ok = !allow_r10
+            || (cur_stats.vregs_spilled == 0 && cur_stats.vregs_rematerialized == pre_remat_count);
+        let rbp_ok = !allow_rbp || cur_stats.vregs_spilled == 0;
+        if r10_ok && rbp_ok {
             final_locations = locations;
             used_callee = cur_used_callee;
             spill_cursor = cur_spill_cursor;
@@ -880,6 +1203,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     let mut locations = final_locations;
 
     used_callee.sort_by_key(|r| *r as u8);
+    mfunc.rbp_as_gpr = used_callee.contains(&PReg::Rbp);
     mfunc.used_callee_saved = used_callee;
     let local_shift = if spill_first && spill_cursor > 0 {
         align_up(spill_cursor, 16) as i32
@@ -906,6 +1230,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     //    `R11` and `R10` are strictly reserved clobber-free scratches.
     let old_blocks = std::mem::take(&mut mfunc.blocks);
     let mut new_blocks = Vec::with_capacity(old_blocks.len());
+    let rbp_is_frame = !mfunc.rbp_as_gpr;
     for mut blk in old_blocks {
         if local_shift > 0 {
             for inst in &mut blk.insts {
@@ -916,7 +1241,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         for inst in blk.insts {
             rewrite_inst(inst, &locations, &remat_syms, &read_count, &mut out);
         }
-        peephole_phys_block(&mut out, r10_is_scratch);
+        peephole_phys_block(&mut out, r10_is_scratch, rbp_is_frame);
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,
@@ -926,6 +1251,22 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         });
     }
     mfunc.blocks = new_blocks;
+    // Eliminate dead regalloc spill stores (e.g. stores whose intra-block reloads were
+    // forwarded in registers by `peephole_phys_block`'s `mem_cache`, or overwritten spills).
+    if rbp_is_frame {
+        let mut spill_offsets: Vec<i32> = locations
+            .iter()
+            .filter_map(|l| match *l {
+                Location::Spill(off) => Some(off),
+                _ => None,
+            })
+            .collect();
+        if !spill_offsets.is_empty() {
+            spill_offsets.sort_unstable();
+            spill_offsets.dedup();
+            eliminate_dead_spill_stores(mfunc, &spill_offsets);
+        }
+    }
     // Post-allocation physical tail merging & zero-frame `jmp ret -> ret` folding!
     post_alloc_cfg_cleanup(mfunc);
     stats
@@ -952,7 +1293,262 @@ fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         | MInst::CmpRM { mem, .. }
         | MInst::CmpMI { mem, .. }
         | MInst::AluRM { mem, .. } => shift_mem_if_local(mem, shift),
+        MInst::SimdWideXmm {
+            rhs_mem: Some(mem), ..
+        } => shift_mem_if_local(mem, shift),
         _ => {}
+    }
+}
+
+/// Inter-block backward liveness-driven Dead Spill Store Elimination.
+///
+/// Regalloc spill slots (`spill_offsets`, sorted `[rbp + disp]`) are purely compiler-generated
+/// and never have their address taken. After `peephole_phys_block`'s `mem_cache` forwards
+/// intra-block spill reloads to registers, many spill stores become completely dead (0 remaining
+/// reads on any reachable path, or overwritten before any read). Removing them directly eliminates
+/// Store-Queue saturation in high-pressure loops (e.g. `base64`, `semver`, `ryu`).
+fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
+    let n_blocks = mfunc.blocks.len();
+    let n_spills = spill_offsets.len();
+    if n_blocks == 0 || n_spills == 0 {
+        return;
+    }
+    let words = n_spills.div_ceil(64);
+    let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        lbl_to_bi.insert(b.label, bi);
+    }
+
+    // Build exact physical CFG successors for each block.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        let mut falls_through = true;
+        for inst in &b.insts {
+            match *inst {
+                MInst::Jmp { target } => {
+                    if let Some(&tbi) = lbl_to_bi.get(&target)
+                        && !succs[bi].contains(&tbi)
+                    {
+                        succs[bi].push(tbi);
+                    }
+                    falls_through = false;
+                }
+                MInst::Jcc { target, .. } => {
+                    if let Some(&tbi) = lbl_to_bi.get(&target)
+                        && !succs[bi].contains(&tbi)
+                    {
+                        succs[bi].push(tbi);
+                    }
+                }
+                MInst::JumpTable { ref targets, .. } => {
+                    for &t in targets {
+                        if let Some(&tbi) = lbl_to_bi.get(&t)
+                            && !succs[bi].contains(&tbi)
+                        {
+                            succs[bi].push(tbi);
+                        }
+                    }
+                    falls_through = false;
+                }
+                MInst::Ret { .. } | MInst::TailCallDirect { .. } | MInst::Trap => {
+                    falls_through = false;
+                }
+                _ => {}
+            }
+        }
+        if falls_through && bi + 1 < n_blocks && !succs[bi].contains(&(bi + 1)) {
+            succs[bi].push(bi + 1);
+        }
+    }
+
+    let spill_index = |disp: i32| -> Option<usize> { spill_offsets.binary_search(&disp).ok() };
+    let mark_overlapping_reads = |mem: MemOp, access_bytes: i64, f: &mut dyn FnMut(usize)| {
+        if mem.base != Reg::Phys(PReg::Rbp) || mem.index.is_some() {
+            return;
+        }
+        let lo = i64::from(mem.disp);
+        let hi = lo + access_bytes;
+        // Fast exact check (99.9% of cases: 8-byte aligned spill reload).
+        if access_bytes == 8
+            && let Some(si) = spill_index(mem.disp)
+        {
+            f(si);
+            return;
+        }
+        // Conservative range check for any partial or wide `[rbp + disp]` access.
+        let start = spill_offsets.partition_point(|&off| i64::from(off) + 8 <= lo);
+        for (si, &off) in spill_offsets.iter().enumerate().skip(start) {
+            if i64::from(off) >= hi {
+                break;
+            }
+            f(si);
+        }
+    };
+
+    let visit_inst_mem = |inst: &MInst, on_access: &mut dyn FnMut(usize, bool)| {
+        match inst {
+            MInst::Store { mem, bytes: 8, .. }
+                if mem.base == Reg::Phys(PReg::Rbp) && mem.index.is_none() =>
+            {
+                if let Some(si) = spill_index(mem.disp) {
+                    on_access(si, true);
+                }
+            }
+            MInst::Store { mem, bytes, .. } | MInst::StoreImm { mem, bytes, .. } => {
+                // Partial non-8B store overlapping a spill slot: conservatively treat as read.
+                mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
+            }
+            MInst::Load { mem, bytes, .. } | MInst::AtomicLoad { mem, bytes, .. } => {
+                mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
+            }
+            MInst::CmpRM { mem, is_32, .. }
+            | MInst::CmpMI { mem, is_32, .. }
+            | MInst::AluRM { mem, is_32, .. } => {
+                mark_overlapping_reads(*mem, if *is_32 { 4 } else { 8 }, &mut |si| {
+                    on_access(si, false)
+                });
+            }
+            MInst::Lea { mem, .. } => {
+                mark_overlapping_reads(*mem, 8, &mut |si| on_access(si, false));
+            }
+            MInst::LoadXmm128 { mem, .. } | MInst::StoreXmm128 { mem, .. } => {
+                mark_overlapping_reads(*mem, 16, &mut |si| on_access(si, false));
+            }
+            MInst::LoadVecWide { mem, is_512, .. } | MInst::StoreVecWide { mem, is_512, .. } => {
+                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| {
+                    on_access(si, false)
+                });
+            }
+            MInst::SimdWideXmm {
+                rhs_mem: Some(mem),
+                is_512,
+                ..
+            } => {
+                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| {
+                    on_access(si, false)
+                });
+            }
+            MInst::MovImm { .. }
+            | MInst::Mov { .. }
+            | MInst::Mov32 { .. }
+            | MInst::AluRR { .. }
+            | MInst::AluRI { .. }
+            | MInst::UnaryNeg { .. }
+            | MInst::UnaryNot { .. }
+            | MInst::Div { .. }
+            | MInst::MulHi { .. }
+            | MInst::MulWide { .. }
+            | MInst::BitOp { .. }
+            | MInst::Bswap { .. }
+            | MInst::CmpRR { .. }
+            | MInst::CmpRI { .. }
+            | MInst::TestRI { .. }
+            | MInst::SetCc { .. }
+            | MInst::CMov { .. }
+            | MInst::LeaSymbol { .. }
+            | MInst::SlotAddr { .. }
+            | MInst::CallDirect { .. }
+            | MInst::TailCallDirect { .. }
+            | MInst::CallIndirect { .. }
+            | MInst::ParallelCopy(_)
+            | MInst::Jmp { .. }
+            | MInst::Jcc { .. }
+            | MInst::JumpTable { .. }
+            | MInst::Ret { .. }
+            | MInst::MFence
+            | MInst::MovToXmm { .. }
+            | MInst::MovHiToXmm { .. }
+            | MInst::MovFromXmm { .. }
+            | MInst::MovHiFromXmm { .. }
+            | MInst::MovXmm { .. }
+            | MInst::FloatBinOpXmm { .. }
+            | MInst::FloatCmpXmm { .. }
+            | MInst::FloatCastXmm { .. }
+            | MInst::FloatUnaryXmm { .. }
+            | MInst::Simd128Xmm { .. }
+            | MInst::MovVecWide { .. }
+            | MInst::SimdWideXmm { rhs_mem: None, .. }
+            | MInst::VZeroUpper
+            | MInst::Trap
+            | MInst::Nop => {}
+        }
+    };
+
+    // 1. Compute per-block `use_bits` (upward-exposed reads) and `def_bits` (kills).
+    let mut use_bits = vec![vec![0u64; words]; n_blocks];
+    let mut def_bits = vec![vec![0u64; words]; n_blocks];
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        let u = &mut use_bits[bi];
+        let d = &mut def_bits[bi];
+        for inst in &b.insts {
+            visit_inst_mem(inst, &mut |si, is_kill| {
+                let mask = 1u64 << (si & 63);
+                if is_kill {
+                    d[si >> 6] |= mask;
+                } else if (d[si >> 6] & mask) == 0 {
+                    u[si >> 6] |= mask;
+                }
+            });
+        }
+    }
+
+    // 2. Standard backward liveness fixpoint.
+    let mut live_in = vec![vec![0u64; words]; n_blocks];
+    let mut live_out = vec![vec![0u64; words]; n_blocks];
+    for _ in 0..64 {
+        let mut changed = false;
+        for bi in (0..n_blocks).rev() {
+            for w in 0..words {
+                let mut out_w = 0u64;
+                for &s in &succs[bi] {
+                    out_w |= live_in[s][w];
+                }
+                let in_w = use_bits[bi][w] | (out_w & !def_bits[bi][w]);
+                if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
+                    live_out[bi][w] = out_w;
+                    live_in[bi][w] = in_w;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 3. Backward sweep per block: delete any spill store to a dead spill slot.
+    let mut live = vec![0u64; words];
+    for (bi, b) in mfunc.blocks.iter_mut().enumerate() {
+        live.copy_from_slice(&live_out[bi]);
+        let mut keep = vec![true; b.insts.len()];
+        let mut removed_any = false;
+        for (ii, inst) in b.insts.iter().enumerate().rev() {
+            let mut is_dead_store = false;
+            visit_inst_mem(inst, &mut |si, is_kill| {
+                let mask = 1u64 << (si & 63);
+                if is_kill {
+                    if (live[si >> 6] & mask) == 0 {
+                        is_dead_store = true;
+                    } else {
+                        live[si >> 6] &= !mask;
+                    }
+                } else {
+                    live[si >> 6] |= mask;
+                }
+            });
+            if is_dead_store {
+                keep[ii] = false;
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let mut idx = 0usize;
+            b.insts.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+        }
     }
 }
 
@@ -1031,6 +1627,13 @@ fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
                             *target = c;
                         }
                     }
+                    MInst::JumpTable { targets, .. } => {
+                        for t in targets.iter_mut() {
+                            if let Some(&c) = remap.get(t) {
+                                *t = c;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1068,6 +1671,19 @@ fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
                         }
                         *target = cur;
                     }
+                    MInst::JumpTable { targets, .. } => {
+                        for t in targets.iter_mut() {
+                            let mut cur = *t;
+                            for _ in 0..8 {
+                                if let Some(&next) = tramp.get(&cur) {
+                                    cur = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                            *t = cur;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1099,6 +1715,14 @@ fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
                     if let Some(&ti) = lbl_to_bi.get(target) {
                         stack.push(ti);
                     }
+                }
+                MInst::JumpTable { targets, .. } => {
+                    for t in targets {
+                        if let Some(&ti) = lbl_to_bi.get(t) {
+                            stack.push(ti);
+                        }
+                    }
+                    falls_through = false;
                 }
                 MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. } => {
                     falls_through = false;
@@ -1209,6 +1833,7 @@ fn is_non_branch_phys_inst(inst: &MInst) -> bool {
         inst,
         MInst::Jmp { .. }
             | MInst::Jcc { .. }
+            | MInst::JumpTable { .. }
             | MInst::Ret { .. }
             | MInst::Trap
             | MInst::TailCallDirect { .. }
@@ -1384,7 +2009,7 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
 /// Fast local physical-register peephole after allocation:
 /// removes redundant `mov a, a`, `mov a, b; mov b, a`, duplicate `mov`, and folds
 /// `mov_imm/lea_sym/load %tmp; mov %tmp, %dst` when `%tmp` is a scratch or dead right before `Call`.
-fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool) {
+fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_frame: bool) {
     let is_scratch = |r: Reg| -> bool {
         r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
     };
@@ -1472,6 +2097,116 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool) {
                         is_32,
                     });
                     continue;
+                }
+                // Peephole: eliminate duplicate `and $M, r; and $M, r` AND dead `shl 56/48; sar 56/48`
+                // immediately overwritten by `and $0xff/$0xffff`!
+                if dst == lhs && op == crate::codegen::isel::AluOp::And {
+                    if let Some(&MInst::AluRI {
+                        op: crate::codegen::isel::AluOp::And,
+                        dst: pd,
+                        lhs: pl,
+                        imm: pimm,
+                        is_32: p32,
+                    }) = out.last()
+                        && pd == dst
+                        && pl == dst
+                        && pimm == imm
+                        && p32 == is_32
+                    {
+                        continue;
+                    }
+                    let dead_sext_sh = match imm {
+                        0xff => Some(56),
+                        0xffff => Some(48),
+                        _ => None,
+                    };
+                    if let Some(sh) = dead_sext_sh
+                        && out.len() >= 2
+                        && matches!(
+                            (&out[out.len() - 2], &out[out.len() - 1]),
+                            (
+                                MInst::AluRI {
+                                    op: crate::codegen::isel::AluOp::Shl,
+                                    dst: d1,
+                                    lhs: l1,
+                                    imm: s1,
+                                    is_32: false,
+                                },
+                                MInst::AluRI {
+                                    op: crate::codegen::isel::AluOp::Sar,
+                                    dst: d2,
+                                    lhs: l2,
+                                    imm: s2,
+                                    is_32: false,
+                                },
+                            ) if *d1 == dst && *l1 == dst && *d2 == dst && *l2 == dst && *s1 == sh && *s2 == sh
+                        )
+                    {
+                        out.pop();
+                        out.pop();
+                    }
+                }
+                // Peephole: eliminate duplicate `shl $K; sar $K; shl $K; sar $K` and dead `and $0xff/$0xffff`
+                // immediately before `shl 56/48; sar 56/48`!
+                if dst == lhs
+                    && !is_32
+                    && op == crate::codegen::isel::AluOp::Sar
+                    && matches!(imm, 32 | 48 | 56)
+                    && let Some(&MInst::AluRI {
+                        op: crate::codegen::isel::AluOp::Shl,
+                        dst: d1,
+                        lhs: l1,
+                        imm: s1,
+                        is_32: false,
+                    }) = out.last()
+                    && d1 == dst
+                    && l1 == dst
+                    && s1 == imm
+                {
+                    if out.len() >= 3
+                        && matches!(
+                            (&out[out.len() - 3], &out[out.len() - 2]),
+                            (
+                                MInst::AluRI {
+                                    op: crate::codegen::isel::AluOp::Shl,
+                                    dst: p1,
+                                    lhs: pl1,
+                                    imm: ps1,
+                                    is_32: false,
+                                },
+                                MInst::AluRI {
+                                    op: crate::codegen::isel::AluOp::Sar,
+                                    dst: p2,
+                                    lhs: pl2,
+                                    imm: ps2,
+                                    is_32: false,
+                                },
+                            ) if *p1 == dst && *pl1 == dst && *p2 == dst && *pl2 == dst && *ps1 == imm && *ps2 == imm
+                        )
+                    {
+                        out.pop();
+                        continue;
+                    }
+                    let dead_mask = match imm {
+                        56 => Some(0xff),
+                        48 => Some(0xffff),
+                        _ => None,
+                    };
+                    if let Some(dm) = dead_mask
+                        && out.len() >= 2
+                        && matches!(
+                            out[out.len() - 2],
+                            MInst::AluRI {
+                                op: crate::codegen::isel::AluOp::And,
+                                dst: ad,
+                                lhs: al,
+                                imm: am,
+                                ..
+                            } if ad == dst && al == dst && am == dm
+                        )
+                    {
+                        out.remove(out.len() - 2);
+                    }
                 }
                 out.push(MInst::AluRI {
                     op,
@@ -1608,7 +2343,7 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool) {
     };
     let inval_mem_write =
         |wmem: MemOp, wbytes: u8, mc: &mut Vec<(MemOp, u8, PReg, bool)>| {
-            if wmem.base == Reg::Phys(PReg::Rbp) && wmem.index.is_none() {
+            if rbp_is_frame && wmem.base == Reg::Phys(PReg::Rbp) && wmem.index.is_none() {
                 let w_lo = wmem.disp as i64;
                 let w_hi = w_lo + wbytes as i64;
                 mc.retain(|&(m, b, _, _)| {
@@ -1852,6 +2587,7 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool) {
                         bitmask_dst: Some(dst),
                         ..
                     } => Some(*dst),
+                    MInst::JumpTable { tmp, .. } => Some(*tmp),
                     _ => None,
                 } {
                     inval_reg(d, &mut mem_cache, &mut reg_imm);
@@ -1865,6 +2601,7 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool) {
                         | MInst::Simd128Xmm { .. }
                         | MInst::BitOp { .. }
                         | MInst::Bswap { .. }
+                        | MInst::JumpTable { .. }
                 ) {
                     inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
                 }
@@ -3200,6 +3937,21 @@ fn rewrite_inst(
                 });
             }
         }
+        MInst::JumpTable { idx, tmp, targets } => {
+            let ip = resolve_read(idx, locs, remat_syms, PReg::R10, out);
+            let tp = match tmp {
+                Reg::Phys(p) => p,
+                Reg::Virt(v) => match locs[v.0 as usize] {
+                    Location::Reg(p) => p,
+                    _ => PReg::R10,
+                },
+            };
+            out.push(MInst::JumpTable {
+                idx: Reg::Phys(ip),
+                tmp: Reg::Phys(tp),
+                targets,
+            });
+        }
         other @ (MInst::Jmp { .. }
         | MInst::Jcc { .. }
         | MInst::Ret { .. }
@@ -3649,6 +4401,7 @@ fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
             visit(*rhs);
         }
         MInst::AluRI { lhs, .. } => visit(*lhs),
+        MInst::JumpTable { idx, .. } => visit(*idx),
         MInst::CmpRR { lhs, rhs, .. } => {
             visit(*lhs);
             visit(*rhs);
@@ -3751,6 +4504,7 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::MovHiFromXmm { dst, .. }
         | MInst::FloatCmpXmm { dst, .. }
         | MInst::FloatCastXmm { dst, .. } => visit(*dst),
+        MInst::JumpTable { tmp, .. } => visit(*tmp),
         MInst::MulWide { dst_lo, dst_hi, .. } => {
             visit(*dst_lo);
             visit(*dst_hi);

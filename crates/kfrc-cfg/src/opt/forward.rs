@@ -2972,7 +2972,7 @@ fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStat
         let mut slot_non_promotable: Vec<bool> = func
             .slots
             .iter()
-            .map(|s| s.is_indirect_ret || s.size == 0 || s.size > 32)
+            .map(|s| s.is_indirect_ret || s.size == 0 || s.size > 64)
             .collect();
         let mut slot_is_wide_vec: Vec<bool> = func
             .slots
@@ -3208,13 +3208,27 @@ fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStat
                         .and_then(|c| c.checked_mul(u64::from(rec.aux)));
                     if let Some(total_u64) = total_opt
                         && total_u64 >= 1
-                        && total_u64 <= 32
+                        && total_u64 <= 64
                     {
                         let total = total_u64 as u32;
                         let dst_slot = exact_slot_off[dst.index()];
                         let src_slot = exact_slot_off[src.index()];
-                        let any_promotable = dst_slot.is_some_and(|(si, _)| !slot_non_promotable[si])
-                            || src_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
+                        let dst_promotable =
+                            dst_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
+                        let src_promotable =
+                            src_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
+                        let any_promotable = if total <= 32 {
+                            dst_promotable || src_promotable
+                        } else {
+                            // For 33..=64B structs (e.g. `ChunksExact` = 40B, `Split` = 40B,
+                            // `Version` = 48B), split when BOTH sides are unescaped promotable
+                            // local slots and either `<= 48B` or multi-field (`>= 2` accessed
+                            // fields on `src`), leaving sparse 64B narrow-copy structs to `memcpyopt`.
+                            dst_promotable
+                                && src_promotable
+                                && (total <= 48
+                                    || src_slot.is_some_and(|(si, _)| slot_acc[si].len() >= 2))
+                        };
                         let is_wide_vec_slot = (total == 32 || total == 64)
                             && (dst_slot.is_some_and(|(si, _)| slot_is_wide_vec[si])
                                 || src_slot.is_some_and(|(si, _)| slot_is_wide_vec[si]));
@@ -3475,9 +3489,11 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
                         ineligible[si] = true;
                     }
                     if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
-                        if rec.alias == AliasDomain::SHARED_UNKNOWN {
-                            ineligible[si] = true;
-                        } else if let Some(off) = base_off.checked_add(rec.aux) {
+                        // `exact_slot_off[rec.a]` already proves the store targets unescaped local
+                        // slot `si` at a constant offset; even if an inlined `&mut self` method
+                        // left `rec.alias == AliasDomain::SHARED_UNKNOWN`, slot `si` can still be
+                        // promoted whenever no pointer to `si` escaped anywhere in the function.
+                        if let Some(off) = base_off.checked_add(rec.aux) {
                             let sz = func
                                 .types
                                 .size_align(func.ty(ValueId(rec.b)))
@@ -3595,12 +3611,23 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
 
             let slot_ty = func.ty(fstores[0].2);
             let slot_layout = single_reg_layout(func, slot_ty);
+            let is_fat_ptr_16 = |ty: TyId| -> bool {
+                matches!(
+                    func.types.shape(ty),
+                    TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+                ) && func.types.size_align(ty).is_some_and(|sa| sa.size == 16)
+            };
             let types_compatible = |ty: TyId| -> bool {
                 if ty == slot_ty {
                     return true;
                 }
+                if is_fat_ptr_16(slot_ty) && is_fat_ptr_16(ty) {
+                    // `*const [T]` / `*mut [T]` <-> `&[T]` / `&mut [T]` share identical
+                    // 2-word `(data_ptr, metadata)` register-pair layout!
+                    return true;
+                }
                 if let (Some(l1), Some(l2)) = (slot_layout, single_reg_layout(func, ty)) {
-                    // For 2-word (> 8B) types, require exact `ty == slot_ty` (handled above) so
+                    // For 2-word (> 8B) non-fat-ptr types, require exact `ty == slot_ty` so
                     // enum/struct word layouts never alias mismatched types; for 1-word (<= 8B)
                     // types, require exact `(size, signed)` so signed `i32` (sign-extended)
                     // never aliases unsigned `u32` (zero-extended)!
@@ -3726,9 +3753,13 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
             }
 
             let mut entry_val: Vec<Option<ValueId>> = vec![None; n_blocks];
+            let bp_fact = type_value_fact(func, slot_ty);
             for &bb in &dom.rpo {
                 if live_in[bb.index()] {
                     let bp = func.add_block_param(bb, slot_ty);
+                    if bp_fact != ValueFact::Unknown {
+                        func.facts[bp.index()] = bp_fact;
+                    }
                     entry_val[bb.index()] = Some(bp);
                 }
             }
@@ -4074,6 +4105,37 @@ fn reduce_single_inst(
                     return emit_const_scalar(out, bb, dval, ty, gvn);
                 }
             }
+            // Fold `Discriminant(non_null_niche_enum)` (e.g. `Option<&u8>` from `.rodata`
+            // `Const(SymbolAddress)` or `NonNull` value where 0 is the sole niche variant)!
+            let base_is_nonnull = out.fact(base) == ValueFact::NonNull
+                || (out.inst(base).op == Opcode::Const
+                    && matches!(
+                        out.consts.get(out.inst(base).aux as usize),
+                        Some(ConstData::SymbolAddress { .. })
+                    ));
+            if base_is_nonnull {
+                let base_ty = out.ty(base);
+                if out.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
+                    && let Some(el) = out.types.enums.get(&base_ty)
+                    && el.tag.is_some_and(|t| t.offset == 0)
+                    && let kfrc_body::TagEncoding::Niche {
+                        untagged_variant,
+                        niche_variants,
+                        niche_start,
+                    } = &el.encoding
+                    && *niche_start == 0
+                    && niche_variants.start() == niche_variants.end()
+                {
+                    let disc = out
+                        .types
+                        .semantic()
+                        .discriminant(base_ty, *untagged_variant)
+                        .unwrap_or(u128::from(*untagged_variant));
+                    let dval = crate::abi::normalize_disc_for_ty(out, ty, disc);
+                    stats.variants_folded += 1;
+                    return emit_const_scalar(out, bb, dval, ty, gvn);
+                }
+            }
             emit_gvn_inst(
                 out,
                 bb,
@@ -4093,6 +4155,34 @@ fn reduce_single_inst(
                 if let Some(&raw) = fields.get(rec.b as usize) {
                     stats.variants_folded += 1;
                     return ValueId(raw);
+                }
+            }
+            // Unwrap 8-byte `.rodata` `Const(SymbolAddress)` niche enum payload (e.g.
+            // `Option<&'static u8>::Some(&b'=')` -> `&'static u8`), unlocking downstream
+            // `.rodata` constant load folding!
+            if brec.op == Opcode::Const
+                && let Some(&ConstData::SymbolAddress { symbol, addend }) =
+                    out.consts.get(brec.aux as usize)
+            {
+                let base_ty = out.ty(base);
+                let is_niche = out
+                    .types
+                    .enums
+                    .get(&base_ty)
+                    .is_some_and(|el| matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. }));
+                if is_niche
+                    && rec.b == 0
+                    && out.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
+                    && out.types.size_align(ty).is_some_and(|sa| sa.size == 8)
+                {
+                    let cid = out.add_const(ConstData::SymbolAddress { symbol, addend });
+                    stats.variants_folded += 1;
+                    return out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        ty,
+                        ValueFact::NonNull,
+                    );
                 }
             }
             emit_gvn_inst(
@@ -5017,8 +5107,13 @@ fn reduce_single_inst(
             } else {
                 rec.alias
             };
+            let load_fact = if fact != ValueFact::Unknown {
+                fact
+            } else {
+                type_value_fact(out, ty)
+            };
             let nrec = InstRec::new(Opcode::Load, reader_dom, rec.aux, addr.0, 0);
-            let loaded = out.append_inst(bb, nrec, ty, fact);
+            let loaded = out.append_inst(bb, nrec, ty, load_fact);
             mem_cache.insert(
                 key,
                 CachedMemVal {
@@ -5107,6 +5202,105 @@ fn reduce_single_inst(
             )
         }
 
+        Opcode::Simd128 => {
+            let mut mapped: Vec<u32> = input
+                .extra_slice(rec.a, rec.b)
+                .iter()
+                .map(|&raw| resolve_val(val_map, ValueId(raw)).0)
+                .collect();
+            let sop = crate::ir::decode_simd128(rec.aux);
+            // Algebraic fold: `Bitmask8(CmpLtS8(x, 0))` / `Bitmask8(CmpGtS8(0, x))` -> `Bitmask8(x)`!
+            // Both produce 0xFF iff bit 7 (MSB) of each byte lane is set, which is literally what
+            // `pmovmskb` (`Bitmask8`) already extracts directly!
+            if sop == kfrc_body::Simd128Op::Bitmask8 && mapped.len() == 1 {
+                let mut cur = ValueId(mapped[0]);
+                for _ in 0..4 {
+                    let cr = out.inst(cur);
+                    if cr.op == Opcode::Copy
+                        || (cr.op == Opcode::Cast
+                            && matches!(
+                                decode_cast(cr.aux),
+                                CastKind::Transmute | CastKind::PtrToPtr
+                            ))
+                    {
+                        cur = ValueId(cr.a);
+                    } else {
+                        break;
+                    }
+                }
+                let is_zero_vec = |out: &Function, mut v: ValueId| -> bool {
+                    for _ in 0..4 {
+                        let vr = out.inst(v);
+                        match vr.op {
+                            Opcode::Copy => v = ValueId(vr.a),
+                            Opcode::Cast
+                                if matches!(
+                                    decode_cast(vr.aux),
+                                    CastKind::Transmute | CastKind::PtrToPtr
+                                ) =>
+                            {
+                                v = ValueId(vr.a);
+                            }
+                            Opcode::Const => {
+                                return matches!(
+                                    out.consts.get(vr.aux as usize),
+                                    Some(ConstData::Scalar(0))
+                                );
+                            }
+                            Opcode::PackWords => {
+                                return const_scalar_of(out, ValueId(vr.a)) == Some(0)
+                                    && const_scalar_of(out, ValueId(vr.b)) == Some(0);
+                            }
+                            Opcode::Simd128 => {
+                                let inner = crate::ir::decode_simd128(vr.aux);
+                                if inner.splat_bits().is_some() {
+                                    let ops = out.extra_slice(vr.a, vr.b);
+                                    return ops
+                                        .first()
+                                        .is_some_and(|&r| const_scalar_of(out, ValueId(r)) == Some(0));
+                                }
+                                return false;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    false
+                };
+                let cr = out.inst(cur);
+                if cr.op == Opcode::Simd128 {
+                    let inner_op = crate::ir::decode_simd128(cr.aux);
+                    let cops = out.extra_slice(cr.a, cr.b);
+                    if cops.len() == 2 {
+                        if inner_op == kfrc_body::Simd128Op::CmpLtS8
+                            && is_zero_vec(out, ValueId(cops[1]))
+                        {
+                            mapped[0] = cops[0];
+                            stats.constants_folded += 1;
+                        } else if inner_op == kfrc_body::Simd128Op::CmpGtS8
+                            && is_zero_vec(out, ValueId(cops[0]))
+                        {
+                            mapped[0] = cops[1];
+                            stats.constants_folded += 1;
+                        }
+                    }
+                }
+            }
+            let out_fact = match sop {
+                kfrc_body::Simd128Op::Bitmask8 => ValueFact::UnsignedRange { min: 0, max: 0xFFFF },
+                kfrc_body::Simd128Op::Bitmask16 => ValueFact::UnsignedRange { min: 0, max: 0xFF },
+                kfrc_body::Simd128Op::Bitmask32 => ValueFact::UnsignedRange { min: 0, max: 0xF },
+                kfrc_body::Simd128Op::Bitmask64 => ValueFact::UnsignedRange { min: 0, max: 0x3 },
+                _ => fact,
+            };
+            let (start, len) = out.push_extra(&mapped);
+            out.append_inst(
+                bb,
+                InstRec::new(Opcode::Simd128, AliasDomain::NONE, rec.aux, start, len),
+                ty,
+                out_fact,
+            )
+        }
+
         // --- Generic remapping for all remaining ops ---
         _ => {
             let mut nrec = rec;
@@ -5121,6 +5315,25 @@ fn reduce_single_inst(
                 nrec.b = len;
                 if rec.op == Opcode::Call {
                     let callee = input.callees[rec.aux as usize].clone();
+                    if callee.atomic_kind.is_none()
+                        && mapped.len() == 3
+                        && matches!(callee.symbol.as_str(), "memcpy" | "memmove" | "memset")
+                        && let Some(inlined_v) = try_inline_mem_intrinsic_call(
+                            out,
+                            bb,
+                            &callee.symbol,
+                            ValueId(mapped[0]),
+                            ValueId(mapped[1]),
+                            ValueId(mapped[2]),
+                            ty,
+                            gvn,
+                            mem_cache,
+                            *cur_escape,
+                            stats,
+                        )
+                    {
+                        return inlined_v;
+                    }
                     let summary = if callee.atomic_kind.is_none() {
                         callees.get_summary(&callee.symbol)
                     } else {
@@ -5357,6 +5570,19 @@ fn reduce_single_inst(
                             return emit_const_scalar(out, bb, w, ty, gvn);
                         }
                         nrec.a = cur.0;
+                        if rec.aux == 0
+                            && matches!(
+                                out.types.shape(out.ty(base)),
+                                TypeShape::Reference { .. }
+                            )
+                        {
+                            let nn = if fact == ValueFact::Unknown {
+                                ValueFact::UnsignedRange { min: 1, max: u64::MAX }
+                            } else {
+                                fact
+                            };
+                            return emit_gvn_inst(out, bb, nrec, ty, nn, gvn, stats);
+                        }
                     }
                     Opcode::Opaque | Opcode::Cast | Opcode::Assume => {
                         nrec.a = resolve_val(val_map, ValueId(rec.a)).0;
@@ -6897,9 +7123,10 @@ fn fold_rodata_bytes(
     // 1. Scalar / 1-word load (`1..=8` bytes) with no overlapping relocation: fold directly into `Const`!
     if let Some((bits, _)) = out.scalar_int_info(ty) {
         let n = bits.div_ceil(8) as usize;
-        let val = read_le(off, n)?;
-        stats.constants_folded += 1;
-        return Some(emit_const_scalar(out, bb, val, ty, gvn));
+        if let Some(val) = read_le(off, n) {
+            stats.constants_folded += 1;
+            return Some(emit_const_scalar(out, bb, val, ty, gvn));
+        }
     }
     let sa = out.types.size_align(ty)?;
     if sa.size >= 1 && sa.size <= 8 {
@@ -6908,11 +7135,21 @@ fn fold_rodata_bytes(
             return Some(emit_const_scalar(out, bb, val, ty, gvn));
         }
         // Single 8-byte relocated pointer stored in `.rodata` -> `Const(SymbolAddress)`!
+        // Covers `&T`, `*const T`, `fn(...)` (`TypeShape::Other`), `usize`/`u64`,
+        // `Option<&T>`, `NonNull<T>`, and single-pointer 8B tuples/ADTs.
         if sa.size == 8
             && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
             && matches!(
                 out.types.shape(ty),
-                TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+                TypeShape::Reference { .. }
+                    | TypeShape::RawPointer { .. }
+                    | TypeShape::Int {
+                        width: kfrc_body::IntegerWidth::W64,
+                        ..
+                    }
+                    | TypeShape::Adt { .. }
+                    | TypeShape::Tuple(_)
+                    | TypeShape::Other { .. }
             )
         {
             let sym_id = out.intern_symbol(&r.target);
@@ -6925,7 +7162,7 @@ fn fold_rodata_bytes(
                 bb,
                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                 ty,
-                ValueFact::Unknown,
+                ValueFact::NonNull,
             ));
         }
         return None;
@@ -6935,7 +7172,10 @@ fn fold_rodata_bytes(
     if sa.size == 16
         && matches!(
             out.types.shape(ty),
-            TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+            TypeShape::Reference { .. }
+                | TypeShape::RawPointer { .. }
+                | TypeShape::Adt { .. }
+                | TypeShape::Tuple(_)
         )
         && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
         && let Some(len_val) = read_le(off + 8, 8)
@@ -6953,7 +7193,7 @@ fn fold_rodata_bytes(
             bb,
             InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
             u64_ty,
-            ValueFact::Unknown,
+            ValueFact::NonNull,
         );
         let len_v = emit_const_scalar(out, bb, len_val, u64_ty, gvn);
         let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, ptr_v.0, len_v.0);
@@ -7027,4 +7267,322 @@ fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<Strin
         }
     }
     None
+}
+
+/// Derive an intrinsic `ValueFact` from a Rust type (used on `Load` and promoted `BlockParam`s).
+pub(crate) fn type_value_fact(func: &Function, ty: TyId) -> ValueFact {
+    let is_thin = func.types.size_align(ty).is_some_and(|sa| sa.size <= 8);
+    match func.types.shape(ty) {
+        TypeShape::Reference { .. } if is_thin => ValueFact::NonNull,
+        TypeShape::Bool => ValueFact::UnsignedRange { min: 0, max: 1 },
+        TypeShape::Adt { name } if is_thin => {
+            if name.starts_with("core::ptr::non_null::NonNull<")
+                || name.starts_with("alloc::boxed::Box<")
+                || name.starts_with("core::num::nonzero::NonZero<")
+                || name.starts_with("core::num::NonZero")
+            {
+                ValueFact::NonNull
+            } else {
+                ValueFact::Unknown
+            }
+        }
+        _ => ValueFact::Unknown,
+    }
+}
+
+/// Inline small constant-length `memcpy`, `memmove`, and `memset` calls directly into
+/// scalar `Load`/`Store` sequences (or `CopyBytes` for 33..=64B `memcpy`).
+///
+/// For `memmove` (and `memcpy` <= 32B), ALL chunk `Load`s are emitted BEFORE any `Store`,
+/// making the transformation 100% overlap-safe while exposing the accesses to Mem2Reg/SROA,
+/// load-store forwarding, and avoiding `crosses_call` register clobbering in hot loops!
+#[allow(clippy::too_many_arguments)]
+fn try_inline_mem_intrinsic_call(
+    out: &mut Function,
+    bb: BlockId,
+    symbol: &str,
+    dst: ValueId,
+    arg1: ValueId,
+    len_v: ValueId,
+    ret_ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    mem_cache: &mut HashMap<MemLocKey, CachedMemVal>,
+    cur_escape: EscapeState,
+    stats: &mut ForwardStats,
+) -> Option<ValueId> {
+    let n = const_scalar_of(out, len_v)?;
+    let is_cold = out.blocks[bb.index()].is_cold;
+    let ret_val = |out: &mut Function, dst: ValueId, ret_ty: TyId| -> ValueId {
+        if out.types.size_align(ret_ty).is_some_and(|sa| sa.size == 0) {
+            let cid = out.add_const(ConstData::ZeroSized);
+            out.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                ret_ty,
+                ValueFact::Unknown,
+            )
+        } else if out.ty(dst) == ret_ty {
+            dst
+        } else {
+            out.append_inst(
+                bb,
+                InstRec::new(
+                    Opcode::Cast,
+                    out.value_ptr_alias(dst),
+                    crate::ir::encode_cast(CastKind::Transmute),
+                    dst.0,
+                    0,
+                ),
+                ret_ty,
+                out.fact(dst),
+            )
+        }
+    };
+
+    if n == 0 {
+        stats.loads_forwarded += 1;
+        return Some(ret_val(out, dst, ret_ty));
+    }
+
+    let dst_dom = {
+        let d = out.value_ptr_alias(dst);
+        if d.is_none() {
+            AliasDomain::SHARED_UNKNOWN
+        } else {
+            d
+        }
+    };
+    let unit_ty = out.types.intern(
+        TypeShape::Unit,
+        Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
+    );
+    let intern_uint = |out: &mut Function, w: u32| -> TyId {
+        let width = match w {
+            1 => kfrc_body::IntegerWidth::W8,
+            2 => kfrc_body::IntegerWidth::W16,
+            4 => kfrc_body::IntegerWidth::W32,
+            _ => kfrc_body::IntegerWidth::W64,
+        };
+        out.types.intern(
+            TypeShape::Int {
+                width,
+                signed: false,
+            },
+            Some(kfrc_body::SizeAlign {
+                size: u64::from(w),
+                align: u64::from(w),
+            }),
+        )
+    };
+
+    match symbol {
+        "memcpy" | "memmove" => {
+            let max_inline = if is_cold { 16 } else { 32 };
+            if n <= max_inline {
+                let src = arg1;
+                let src_dom = {
+                    let d = out.value_ptr_alias(src);
+                    if d.is_none() {
+                        AliasDomain::SHARED_UNKNOWN
+                    } else {
+                        d
+                    }
+                };
+                // Decompose `[0, n)` into greedy non-overlapping 8/4/2/1-byte chunks.
+                let mut chunks: Vec<(u32, u32)> = Vec::with_capacity(6);
+                let mut off = 0u32;
+                let mut rem = n as u32;
+                while rem > 0 {
+                    let w = if rem >= 8 {
+                        8
+                    } else if rem >= 4 {
+                        4
+                    } else if rem >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    chunks.push((off, w));
+                    off += w;
+                    rem -= w;
+                }
+                // Phase 1: emit ALL Loads before any Store (100% overlap-safe for `memmove`!).
+                let mut loaded: Vec<(u32, ValueId)> = Vec::with_capacity(chunks.len());
+                for &(co, cw) in &chunks {
+                    let cty = intern_uint(out, cw);
+                    let lv = out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Load, src_dom, co, src.0, 0),
+                        cty,
+                        ValueFact::Unknown,
+                    );
+                    loaded.push((co, lv));
+                }
+                // Invalidate clobbered `mem_cache` entries for `dst_dom`.
+                mem_cache.retain(|_, cached| {
+                    !write_may_clobber_read(dst_dom, cached.domain, cur_escape)
+                });
+                // Phase 2: emit ALL Stores.
+                for &(co, lv) in &loaded {
+                    out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Store, dst_dom, co, dst.0, lv.0),
+                        unit_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+                stats.loads_forwarded += 1;
+                return Some(ret_val(out, dst, ret_ty));
+            }
+            if symbol == "memcpy" && !is_cold && n <= 64 {
+                let (start, len) = out.push_extra(&[dst.0, arg1.0, len_v.0]);
+                mem_cache.retain(|_, cached| {
+                    !write_may_clobber_read(dst_dom, cached.domain, cur_escape)
+                });
+                out.append_inst(
+                    bb,
+                    InstRec::new(Opcode::CopyBytes, dst_dom, 1, start, len),
+                    unit_ty,
+                    ValueFact::Unknown,
+                );
+                stats.loads_forwarded += 1;
+                return Some(ret_val(out, dst, ret_ty));
+            }
+            None
+        }
+        "memset" => {
+            let const_byte = const_scalar_of(out, arg1).map(|v| (v & 0xff) as u64);
+            let max_inline = if is_cold {
+                16
+            } else if const_byte.is_some() {
+                64
+            } else {
+                32
+            };
+            if n > max_inline {
+                return None;
+            }
+            let mut chunks: Vec<(u32, u32)> = Vec::with_capacity(8);
+            let mut off = 0u32;
+            let mut rem = n as u32;
+            while rem > 0 {
+                let w = if rem >= 8 {
+                    8
+                } else if rem >= 4 {
+                    4
+                } else if rem >= 2 {
+                    2
+                } else {
+                    1
+                };
+                chunks.push((off, w));
+                off += w;
+                rem -= w;
+            }
+            mem_cache.retain(|_, cached| {
+                !write_may_clobber_read(dst_dom, cached.domain, cur_escape)
+            });
+            if let Some(byte) = const_byte {
+                let splat64 = byte.wrapping_mul(0x0101_0101_0101_0101u64);
+                for &(co, cw) in &chunks {
+                    let cty = intern_uint(out, cw);
+                    let mask = if cw == 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (cw * 8)) - 1
+                    };
+                    let sv = emit_const_scalar(out, bb, splat64 & mask, cty, gvn);
+                    out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Store, dst_dom, co, dst.0, sv.0),
+                        unit_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+            } else {
+                // Runtime byte value: compute `splat64 = (val & 0xff) * 0x0101_0101_0101_0101` once.
+                let u64_ty = intern_uint(out, 8);
+                let val64 = if out.ty(arg1) == u64_ty {
+                    arg1
+                } else {
+                    out.append_inst(
+                        bb,
+                        InstRec::new(
+                            Opcode::Cast,
+                            AliasDomain::NONE,
+                            crate::ir::encode_cast(CastKind::IntToInt),
+                            arg1.0,
+                            0,
+                        ),
+                        u64_ty,
+                        ValueFact::Unknown,
+                    )
+                };
+                let c_ff = emit_const_scalar(out, bb, 0xff, u64_ty, gvn);
+                let byte64 = emit_gvn_inst(
+                    out,
+                    bb,
+                    InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(BinaryOp::BitAnd),
+                        val64.0,
+                        c_ff.0,
+                    ),
+                    u64_ty,
+                    ValueFact::UnsignedRange { min: 0, max: 255 },
+                    gvn,
+                    stats,
+                );
+                let splat64 = if n >= 2 {
+                    let c_rep = emit_const_scalar(out, bb, 0x0101_0101_0101_0101, u64_ty, gvn);
+                    emit_gvn_inst(
+                        out,
+                        bb,
+                        InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(BinaryOp::Mul),
+                            byte64.0,
+                            c_rep.0,
+                        ),
+                        u64_ty,
+                        ValueFact::Unknown,
+                        gvn,
+                        stats,
+                    )
+                } else {
+                    byte64
+                };
+                for &(co, cw) in &chunks {
+                    let cty = intern_uint(out, cw);
+                    let sv = if cw == 8 {
+                        splat64
+                    } else {
+                        out.append_inst(
+                            bb,
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                splat64.0,
+                                0,
+                            ),
+                            cty,
+                            ValueFact::Unknown,
+                        )
+                    };
+                    out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Store, dst_dom, co, dst.0, sv.0),
+                        unit_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+            }
+            stats.loads_forwarded += 1;
+            Some(ret_val(out, dst, ret_ty))
+        }
+        _ => None,
+    }
 }
