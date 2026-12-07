@@ -7,7 +7,6 @@
 
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 
-use crate::eval::eval_binop;
 use crate::ir::{
     BlockId, ConstData, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop,
     decode_cast, decode_unop,
@@ -432,7 +431,17 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
     let rec = func.inst(v);
     match rec.op {
         Opcode::Const => match &func.consts[rec.aux as usize] {
-            ConstData::Scalar(c) => LatticeVal::constant(*c as u64),
+            ConstData::Scalar(c) => {
+                if func
+                    .types
+                    .size_align(func.ty(v))
+                    .is_some_and(|sa| sa.size > 8)
+                {
+                    LatticeVal::Bottom
+                } else {
+                    LatticeVal::constant(*c as u64)
+                }
+            }
             ConstData::ZeroSized => LatticeVal::constant(0),
             ConstData::SymbolAddress { .. } => LatticeVal::Known {
                 known_zero: 0,
@@ -453,32 +462,38 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                     .semantic()
                     .discriminant(func.ty(ValueId(rec.a)), var)
                     .unwrap_or(u128::from(var));
-                LatticeVal::constant(disc as u64)
+                LatticeVal::constant(crate::abi::normalize_disc_for_ty(func, func.ty(v), disc))
             } else if let Some(c) = src.as_const() {
                 let base_ty = func.ty(ValueId(rec.a));
+                let dst_ty = func.ty(v);
                 if let Some(el) = func.types.enums.get(&base_ty) {
                     match &el.encoding {
                         kfrc_body::TagEncoding::Single { discriminant, .. } => {
-                            LatticeVal::constant(*discriminant as u64)
+                            LatticeVal::constant(crate::abi::normalize_disc_for_ty(
+                                func,
+                                dst_ty,
+                                *discriminant,
+                            ))
                         }
-                        kfrc_body::TagEncoding::Direct { .. } => LatticeVal::constant(c),
-                        kfrc_body::TagEncoding::Niche {
-                            untagged_variant,
-                            niche_start,
-                            ..
-                        } => {
-                            let is_niche = u128::from(c) == *niche_start;
-                            let var = if is_niche {
-                                if *untagged_variant == 0 { 1 } else { 0 }
+                        kfrc_body::TagEncoding::Direct { .. } => {
+                            LatticeVal::constant(crate::abi::normalize_disc_for_ty(
+                                func,
+                                dst_ty,
+                                u128::from(c),
+                            ))
+                        }
+                        kfrc_body::TagEncoding::Niche { .. } => {
+                            if let Some((_, disc)) =
+                                crate::abi::decode_niche_variant(&func.types, base_ty, u128::from(c))
+                            {
+                                LatticeVal::constant(crate::abi::normalize_disc_for_ty(
+                                    func,
+                                    dst_ty,
+                                    u128::from(disc),
+                                ))
                             } else {
-                                *untagged_variant
-                            };
-                            let disc = func
-                                .types
-                                .semantic()
-                                .discriminant(base_ty, var)
-                                .map_or(u64::from(var), |d| d as u64);
-                            LatticeVal::constant(disc)
+                                LatticeVal::Bottom
+                            }
                         }
                         kfrc_body::TagEncoding::Empty => LatticeVal::Bottom,
                     }
@@ -533,44 +548,65 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             if l == LatticeVal::Top || r == LatticeVal::Top {
                 return LatticeVal::Top;
             }
+            let lhs_ty = func.ty(ValueId(rec.a));
+            let Some((bits, ty_signed)) = func.scalar_int_info(lhs_ty) else {
+                return LatticeVal::Bottom;
+            };
+            if bits == 0 || bits > 64 {
+                return LatticeVal::Bottom;
+            }
+            let signed = rec.is_signed() || ty_signed;
             let op = decode_binop(rec.aux);
             if let (Some(lc), Some(rc)) = (l.as_const(), r.as_const())
-                && let Ok(res) = eval_binop(op, lc, rc, rec.is_signed())
+                && let Ok(res) = crate::eval::eval_binop_typed(op, lc, rc, bits, signed)
             {
                 return LatticeVal::constant(res);
             }
-            eval_binop_abstract(op, l, r, rec.is_signed())
+            eval_binop_abstract(op, l, r, bits, signed)
         }
         Opcode::UnaryOp => {
             let x = vals[rec.a as usize];
             if x == LatticeVal::Top {
                 return LatticeVal::Top;
             }
+            let dst_ty = func.ty(v);
+            let shape = func.types.shape(dst_ty);
             if let Some(xc) = x.as_const() {
-                let res = match decode_unop(rec.aux) {
-                    UnaryOp::Not => !xc,
-                    UnaryOp::Neg => (xc as i64).wrapping_neg() as u64,
-                    UnaryOp::PtrMetadata => xc,
-                };
-                return LatticeVal::constant(res);
-            }
-            if decode_unop(rec.aux) == UnaryOp::Not
-                && let LatticeVal::Known {
-                    known_zero,
-                    known_one,
-                    ..
-                } = x
-            {
-                return LatticeVal::Known {
-                    known_zero: known_one,
-                    known_one: known_zero,
-                    umin: 0,
-                    umax: u64::MAX,
-                    variant_mask: 0,
-                    non_null: false,
+                return match crate::eval::eval_unop_typed(decode_unop(rec.aux), xc, shape) {
+                    Some(res) => LatticeVal::constant(res),
+                    None => LatticeVal::Bottom,
                 };
             }
-            LatticeVal::Bottom
+            if decode_unop(rec.aux) == UnaryOp::Not {
+                if matches!(shape, TypeShape::Bool) {
+                    return LatticeVal::range(0, 1);
+                }
+                if let Some((bits, false)) = func.scalar_int_info(dst_ty)
+                    && bits <= 64
+                    && let LatticeVal::Known {
+                        known_zero,
+                        known_one,
+                        ..
+                    } = x
+                {
+                    let mask = if bits == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << bits) - 1
+                    };
+                    let kz = (known_one & mask) | !mask;
+                    let ko = known_zero & mask;
+                    return LatticeVal::Known {
+                        known_zero: kz,
+                        known_one: ko,
+                        umin: ko,
+                        umax: (!kz) & mask,
+                        variant_mask: 0,
+                        non_null: ko != 0,
+                    };
+                }
+            }
+            lattice_from_type(func, dst_ty)
         }
         Opcode::Cast => {
             let x = vals[rec.a as usize];
@@ -654,16 +690,34 @@ fn unpack_bits_range(v: LatticeVal) -> (u64, u64, u64, u64) {
     }
 }
 
-fn eval_binop_abstract(op: BinaryOp, l: LatticeVal, r: LatticeVal, signed: bool) -> LatticeVal {
+fn eval_binop_abstract(
+    op: BinaryOp,
+    l: LatticeVal,
+    r: LatticeVal,
+    bits: u8,
+    signed: bool,
+) -> LatticeVal {
     if matches!(l, LatticeVal::Bottom) && matches!(r, LatticeVal::Bottom) {
         return LatticeVal::Bottom;
     }
+    let type_max = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let narrow_default = || {
+        if !signed && bits < 64 {
+            LatticeVal::range(0, type_max)
+        } else {
+            LatticeVal::Bottom
+        }
+    };
     let (lz, lo, lmin, lmax) = unpack_bits_range(l);
     let (rz, ro, rmin, rmax) = unpack_bits_range(r);
 
     match op {
         BinaryOp::BitAnd => {
-            let known_zero = lz | rz;
+            let known_zero = lz | rz | (!type_max & if !signed { u64::MAX } else { 0 });
             let known_one = lo & ro;
             let umax = lmax.min(rmax).min(!known_zero);
             LatticeVal::Known {
@@ -699,39 +753,43 @@ fn eval_binop_abstract(op: BinaryOp, l: LatticeVal, r: LatticeVal, signed: bool)
                 non_null: known_one != 0,
             }
         }
-        BinaryOp::Add | BinaryOp::AddUnchecked => {
-            if let (Some(min), Some(max)) = (lmin.checked_add(rmin), lmax.checked_add(rmax)) {
+        BinaryOp::Add | BinaryOp::AddUnchecked if !signed => {
+            if let (Some(min), Some(max)) = (lmin.checked_add(rmin), lmax.checked_add(rmax))
+                && max <= type_max
+            {
                 LatticeVal::range(min, max)
             } else {
-                LatticeVal::Bottom
+                narrow_default()
             }
         }
-        BinaryOp::Sub | BinaryOp::SubUnchecked if lmin >= rmax => {
+        BinaryOp::Sub | BinaryOp::SubUnchecked if !signed && lmin >= rmax && lmax <= type_max => {
             LatticeVal::range(lmin - rmax, lmax - rmin)
         }
         BinaryOp::Mul | BinaryOp::MulUnchecked if !signed => {
-            if let (Some(min), Some(max)) = (lmin.checked_mul(rmin), lmax.checked_mul(rmax)) {
+            if let (Some(min), Some(max)) = (lmin.checked_mul(rmin), lmax.checked_mul(rmax))
+                && max <= type_max
+            {
                 LatticeVal::range(min, max)
             } else {
-                LatticeVal::Bottom
+                narrow_default()
             }
         }
-        BinaryOp::Shr | BinaryOp::ShrUnchecked if !signed && rmax < 64 => {
+        BinaryOp::Shr | BinaryOp::ShrUnchecked if !signed && rmax < u64::from(bits) && lmax <= type_max => {
             // Unsigned right shift: `[lmin >> rmax, lmax >> rmin]`!
             // Proves `(c as usize) >> 13 <= 135` for `char`, eliminating table bounds checks!
             LatticeVal::range(lmin >> rmax, lmax >> rmin)
         }
-        BinaryOp::Shl | BinaryOp::ShlUnchecked if !signed && rmax < 64 => {
-            if rmin == rmax && lmax <= (u64::MAX >> rmin) {
+        BinaryOp::Shl | BinaryOp::ShlUnchecked if !signed && rmax < u64::from(bits) => {
+            if rmin == rmax && lmax <= (type_max >> rmin) {
                 LatticeVal::range(lmin << rmin, lmax << rmin)
             } else {
-                LatticeVal::Bottom
+                narrow_default()
             }
         }
-        BinaryOp::Div | BinaryOp::DivExact if !signed && rmin > 0 => {
+        BinaryOp::Div | BinaryOp::DivExact if !signed && rmin > 0 && lmax <= type_max => {
             LatticeVal::range(lmin / rmax, lmax / rmin)
         }
-        BinaryOp::Rem if !signed && rmin > 0 => {
+        BinaryOp::Rem if !signed && rmin > 0 && lmax <= type_max => {
             // Unsigned `x % d` is always in `[0, min(lmax, rmax - 1)]`!
             LatticeVal::range(0, lmax.min(rmax - 1))
         }

@@ -229,3 +229,79 @@ pub fn verify_function(func: &Function) -> Result<(), VerifyError> {
 
     Ok(())
 }
+
+/// Strict per-pass verifier (`KFRC_VERIFY_EACH_PASS=1`): checks structural & SSA dominance
+/// invariants PLUS fresh `DomTree`/CFG metadata consistency (back-edge `has_loops`, `deref_args`
+/// length, callee/slot/const indices).
+pub fn verify_function_strict(func: &Function) -> Result<(), VerifyError> {
+    verify_function(func)?;
+
+    if !func.deref_args.is_empty() && func.deref_args.len() != func.param_values.len() {
+        return Err(VerifyError {
+            block: Some(BlockId(0)),
+            value: None,
+            message: format!(
+                "deref_args length ({}) != param_values length ({})",
+                func.deref_args.len(),
+                func.param_values.len()
+            ),
+        });
+    }
+
+    // Verify all table indices (`ConstId`, `SlotId`, `CalleeId`) are in bounds for live insts.
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        for &v in &block.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Const if (rec.aux as usize) >= func.consts.len() => {
+                    return Err(VerifyError {
+                        block: Some(bb),
+                        value: Some(v),
+                        message: format!("ConstId {} out of bounds ({})", rec.aux, func.consts.len()),
+                    });
+                }
+                Opcode::SlotAddr if (rec.aux as usize) >= func.slots.len() => {
+                    return Err(VerifyError {
+                        block: Some(bb),
+                        value: Some(v),
+                        message: format!("SlotId {} out of bounds ({})", rec.aux, func.slots.len()),
+                    });
+                }
+                Opcode::Call if (rec.aux as usize) >= func.callees.len() => {
+                    return Err(VerifyError {
+                        block: Some(bb),
+                        value: Some(v),
+                        message: format!("CalleeId {} out of bounds ({})", rec.aux, func.callees.len()),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Verify `has_loops` consistency against fresh RPO back-edge detection.
+    let dom = DomTree::build(func);
+    let mut actual_has_back_edge = false;
+    for &bb in &dom.rpo {
+        let bb_pos = dom.rpo_pos[bb.index()];
+        func.blocks[bb.index()].term.for_each_target(|t| {
+            let t_pos = dom.rpo_pos[t.block.index()];
+            if t_pos != u32::MAX && t_pos <= bb_pos {
+                actual_has_back_edge = true;
+            }
+        });
+    }
+    if actual_has_back_edge && !func.has_loops {
+        return Err(VerifyError {
+            block: None,
+            value: None,
+            message: "CFG contains a back-edge but Function::has_loops is false".into(),
+        });
+    }
+
+    Ok(())
+}

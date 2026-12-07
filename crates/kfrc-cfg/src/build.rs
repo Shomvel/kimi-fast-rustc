@@ -15,9 +15,10 @@ use std::fmt;
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    AggregateKind, AssertKind, BinaryOp, BlockId as BodyBlockId, Body, BorrowKind, Callee,
-    ConstantKind, LocalId, Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue,
-    StatementKind, Terminator as BodyTerm, TyId, TypeOracle, TypeShape, UnaryOp,
+    AggregateKind, AssertKind, BinaryOp, BlockId as BodyBlockId, Body, Callee, CastKind,
+    ConstantKind, FunctionAbi, LocalId, Mutability, Operand, PassMode, Place, ProjectionElem,
+    RecordedTypes, Rvalue, StatementKind, TagEncoding, Terminator as BodyTerm, TyId, TypeOracle,
+    TypeShape, UnaryOp,
 };
 
 use crate::alias::AliasDomain;
@@ -55,9 +56,12 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     }
 
     let return_ty = body.return_ty();
+    let orig_abi = body.abi.clone();
+    let norm_abi = normalize_abi(&orig_abi);
+    let has_sret = orig_abi.ret == PassMode::Indirect;
     let mut func = Function::new(
         body.symbol.clone(),
-        body.abi.clone(),
+        norm_abi,
         return_ty,
         body.types.clone(),
     );
@@ -70,7 +74,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let unit_ty = func.types.table.intern(TypeShape::Unit);
 
     // 1. Classify locals: only locals whose address is taken, dynamically indexed,
-    //    or union/MaybeUninit need a StackSlot. Everything else stays pure SSA!
+    //    indirect ABI, or compound aggregates that don't fit 1-2 word SSA need a StackSlot.
     let needs_slot = classify_slot_locals(body);
     let mut local_slots: Vec<Option<SlotId>> = vec![None; body.locals.len()];
     for (li, decl) in body.locals.iter().enumerate() {
@@ -86,7 +90,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 size: sa.size as u32,
                 align: sa.align.max(1) as u32,
                 alias,
-                is_indirect_ret: li == 0 && body.abi.ret == PassMode::Indirect,
+                is_indirect_ret: li == 0 && has_sret,
                 name: decl.name.clone(),
             });
             local_slots[li] = Some(slot);
@@ -94,20 +98,62 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     }
 
     // 2. Create entry parameters with Rust static alias domains.
+    //    When `orig_abi.ret == PassMode::Indirect`, prepend hidden `sret_ptr` as param 0 (`%rdi`).
     let mut unique_counter = 0u32;
     let mut frozen_counter = 0u32;
     let mut initial_ssa_env: Vec<Option<ValueId>> = vec![None; body.locals.len()];
     let mut param_domains: Vec<AliasDomain> = vec![AliasDomain::NONE; body.locals.len()];
 
+    let sret_param = if has_sret {
+        let sret_ty = func.types.table.intern(TypeShape::PlaceAddress {
+            pointee: return_ty,
+        });
+        let alias = AliasDomain::unique(unique_counter);
+        unique_counter += 1;
+        let rec = InstRec::new(Opcode::Param, alias, 0, 0, 0);
+        let val = func.alloc_inst(rec, sret_ty, ValueFact::NonNull);
+        func.param_values.push(val);
+        func.param_tys.push(sret_ty);
+        let deref_bytes = func
+            .types
+            .size_align(return_ty)
+            .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32);
+        func.deref_args.push(deref_bytes);
+        Some(val)
+    } else {
+        None
+    };
+
     for arg_i in 0..body.arg_count {
         let local_idx = arg_i + 1;
         let ty = body.locals[local_idx].ty;
-        let alias = assign_param_alias(&func, ty, &mut unique_counter, &mut frozen_counter);
-        let rec = InstRec::new(Opcode::Param, alias, arg_i as u32, 0, 0);
-        let fact = param_fact(&func, ty);
-        let val = func.alloc_inst(rec, ty, fact);
+        let orig_mode = orig_abi.args.get(arg_i).copied().unwrap_or(PassMode::Direct);
+        let param_idx = arg_i + usize::from(has_sret);
+        let (param_ty, alias, fact, deref_bytes) = if orig_mode == PassMode::Indirect {
+            let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: ty });
+            let al = AliasDomain::unique(unique_counter);
+            unique_counter += 1;
+            let db = func
+                .types
+                .size_align(ty)
+                .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32);
+            (pty, al, ValueFact::NonNull, db)
+        } else {
+            let al = assign_param_alias(&func, ty, &mut unique_counter, &mut frozen_counter);
+            let db = match func.types.shape(ty) {
+                TypeShape::Reference { pointee, .. } => func
+                    .types
+                    .size_align(*pointee)
+                    .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32),
+                _ => 0,
+            };
+            (ty, al, param_fact(&func, ty), db)
+        };
+        let rec = InstRec::new(Opcode::Param, alias, param_idx as u32, 0, 0);
+        let val = func.alloc_inst(rec, param_ty, fact);
         func.param_values.push(val);
-        func.param_tys.push(ty);
+        func.param_tys.push(param_ty);
+        func.deref_args.push(deref_bytes);
         param_domains[local_idx] = alias;
         if local_slots[local_idx].is_none() {
             initial_ssa_env[local_idx] = Some(val);
@@ -154,8 +200,13 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     for arg_i in 0..body.arg_count {
         let local_idx = arg_i + 1;
         if let Some(slot) = local_slots[local_idx] {
+            let orig_mode = orig_abi.args.get(arg_i).copied().unwrap_or(PassMode::Direct);
+            if orig_mode == PassMode::Ignore {
+                continue;
+            }
+            let arg_ty = body.locals[local_idx].ty;
             let addr_ty = func.types.table.intern(TypeShape::PlaceAddress {
-                pointee: body.locals[local_idx].ty,
+                pointee: arg_ty,
             });
             let alias = func.slots[slot.index()].alias;
             let addr = func.append_inst(
@@ -164,13 +215,82 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 addr_ty,
                 ValueFact::NonNull,
             );
-            let pval = func.param_values[arg_i];
-            func.append_inst(
-                entry_bb,
-                InstRec::new(Opcode::Store, alias, 0, addr.0, pval.0),
-                unit_ty,
-                ValueFact::Unknown,
-            );
+            let pval = func.param_values[arg_i + usize::from(has_sret)];
+            if orig_mode == PassMode::Indirect {
+                let sz = func.types.size_align(arg_ty).map_or(0, |sa| sa.size);
+                if sz > 0 {
+                    let cid = func.add_const(ConstData::Scalar(u128::from(sz)));
+                    let cnt = func.append_inst(
+                        entry_bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        usize_ty,
+                        ValueFact::Const(sz),
+                    );
+                    let (start, len) = func.push_extra(&[addr.0, pval.0, cnt.0]);
+                    func.append_inst(
+                        entry_bb,
+                        InstRec::new(Opcode::CopyBytes, alias, 1, start, len),
+                        unit_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+            } else if matches!(orig_mode, PassMode::ScalarPair(_) | PassMode::Pair)
+                && let Some([f0, f1]) = func.types.abi_pairs.get(&arg_ty).copied()
+            {
+                let w0 = func.append_inst(
+                    entry_bb,
+                    InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, pval.0, 0),
+                    f0.ty,
+                    ValueFact::Unknown,
+                );
+                let a0 = if f0.offset == 0 {
+                    addr
+                } else {
+                    let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f0.ty });
+                    func.append_inst(
+                        entry_bb,
+                        InstRec::new(Opcode::FieldAddr, alias, f0.offset as u32, addr.0, 0),
+                        pty,
+                        ValueFact::NonNull,
+                    )
+                };
+                func.append_inst(
+                    entry_bb,
+                    InstRec::new(Opcode::Store, alias, 0, a0.0, w0.0),
+                    unit_ty,
+                    ValueFact::Unknown,
+                );
+                let w1 = func.append_inst(
+                    entry_bb,
+                    InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, pval.0, 0),
+                    f1.ty,
+                    ValueFact::Unknown,
+                );
+                let a1 = if f1.offset == 0 {
+                    addr
+                } else {
+                    let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f1.ty });
+                    func.append_inst(
+                        entry_bb,
+                        InstRec::new(Opcode::FieldAddr, alias, f1.offset as u32, addr.0, 0),
+                        pty,
+                        ValueFact::NonNull,
+                    )
+                };
+                func.append_inst(
+                    entry_bb,
+                    InstRec::new(Opcode::Store, alias, 0, a1.0, w1.0),
+                    unit_ty,
+                    ValueFact::Unknown,
+                );
+            } else {
+                func.append_inst(
+                    entry_bb,
+                    InstRec::new(Opcode::Store, alias, 0, addr.0, pval.0),
+                    unit_ty,
+                    ValueFact::Unknown,
+                );
+            }
         }
     }
 
@@ -271,9 +391,41 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             }
             BodyTerm::Return => {
                 let ret_val = if matches!(body.types.shape(return_ty), TypeShape::Unit | TypeShape::Never)
-                    || body.abi.ret == PassMode::Ignore
+                    || orig_abi.ret == PassMode::Ignore
                 {
                     None
+                } else if let Some(sret_ptr) = sret_param {
+                    if let Some(slot) = local_slots[0] {
+                        let sz = func.types.size_align(return_ty).map_or(0, |sa| sa.size);
+                        if sz > 0 {
+                            let alias = func.slots[slot.index()].alias;
+                            let addr_ty = func.types.table.intern(TypeShape::PlaceAddress {
+                                pointee: return_ty,
+                            });
+                            let src_addr = func.append_inst(
+                                pt.src_cfg,
+                                InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                                addr_ty,
+                                ValueFact::NonNull,
+                            );
+                            let cid = func.add_const(ConstData::Scalar(u128::from(sz)));
+                            let cnt = func.append_inst(
+                                pt.src_cfg,
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                                usize_ty,
+                                ValueFact::Const(sz),
+                            );
+                            let (start, len) = func.push_extra(&[sret_ptr.0, src_addr.0, cnt.0]);
+                            let dst_alias = func.inst(sret_ptr).alias;
+                            func.append_inst(
+                                pt.src_cfg,
+                                InstRec::new(Opcode::CopyBytes, dst_alias, 1, start, len),
+                                unit_ty,
+                                ValueFact::Unknown,
+                            );
+                        }
+                    }
+                    Some(sret_ptr)
                 } else if let Some(slot) = local_slots[0] {
                     let alias = func.slots[slot.index()].alias;
                     let addr_ty = func.types.table.intern(TypeShape::PlaceAddress {
@@ -285,13 +437,59 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         addr_ty,
                         ValueFact::NonNull,
                     );
-                    let load = func.append_inst(
-                        pt.src_cfg,
-                        InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-                        return_ty,
-                        ValueFact::Unknown,
-                    );
-                    Some(load)
+                    if matches!(orig_abi.ret, PassMode::ScalarPair(_) | PassMode::Pair)
+                        && let Some([f0, f1]) = func.types.abi_pairs.get(&return_ty).copied()
+                    {
+                        let a0 = if f0.offset == 0 {
+                            addr
+                        } else {
+                            let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f0.ty });
+                            func.append_inst(
+                                pt.src_cfg,
+                                InstRec::new(Opcode::FieldAddr, alias, f0.offset as u32, addr.0, 0),
+                                pty,
+                                ValueFact::NonNull,
+                            )
+                        };
+                        let w0 = func.append_inst(
+                            pt.src_cfg,
+                            InstRec::new(Opcode::Load, alias, 0, a0.0, 0),
+                            f0.ty,
+                            ValueFact::Unknown,
+                        );
+                        let a1 = if f1.offset == 0 {
+                            addr
+                        } else {
+                            let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f1.ty });
+                            func.append_inst(
+                                pt.src_cfg,
+                                InstRec::new(Opcode::FieldAddr, alias, f1.offset as u32, addr.0, 0),
+                                pty,
+                                ValueFact::NonNull,
+                            )
+                        };
+                        let w1 = func.append_inst(
+                            pt.src_cfg,
+                            InstRec::new(Opcode::Load, alias, 0, a1.0, 0),
+                            f1.ty,
+                            ValueFact::Unknown,
+                        );
+                        let packed = func.append_inst(
+                            pt.src_cfg,
+                            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0),
+                            return_ty,
+                            ValueFact::Unknown,
+                        );
+                        Some(packed)
+                    } else {
+                        let load = func.append_inst(
+                            pt.src_cfg,
+                            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
+                            return_ty,
+                            ValueFact::Unknown,
+                        );
+                        Some(load)
+                    }
                 } else {
                     Some(env[0].unwrap_or_else(|| emit_undef_or_zero(&mut func, pt.src_cfg, return_ty)))
                 };
@@ -327,6 +525,17 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     body.block_statements(targets.otherwise).is_empty()
                         && matches!(ob.terminator, BodyTerm::Unreachable)
                 };
+                let disc_int = func.scalar_int_info(func.ty(disc_val));
+                let disc_is_bool =
+                    matches!(func.types.shape(func.ty(disc_val)), TypeShape::Bool);
+                let norm_case_key = |val: u128| -> u64 {
+                    match disc_int {
+                        Some((bits, signed)) if bits < 64 => {
+                            crate::eval::mask_or_sext(val as u64, bits, signed)
+                        }
+                        _ => val as u64,
+                    }
+                };
                 if targets.cases.len() == 2 && otherwise_is_unreachable {
                     let (k0, d0) = targets.cases[0];
                     let (k1, d1) = targets.cases[1];
@@ -344,7 +553,10 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                             .cases
                             .iter()
                             .map(|&(val, dst)| {
-                                (val as u64, make_target(&mut func, &mut env, pt.src_cfg, dst))
+                                (
+                                    norm_case_key(val),
+                                    make_target(&mut func, &mut env, pt.src_cfg, dst),
+                                )
                             })
                             .collect();
                         let otherwise =
@@ -364,7 +576,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         then_target: then_t,
                         else_target: else_t,
                     }
-                } else if targets.cases.len() == 1 && targets.cases[0].0 == 1 {
+                } else if disc_is_bool && targets.cases.len() == 1 && targets.cases[0].0 == 1 {
                     let then_t = make_target(&mut func, &mut env, pt.src_cfg, targets.cases[0].1);
                     let else_t = make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);
                     Terminator::Branch {
@@ -377,7 +589,10 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         .cases
                         .iter()
                         .map(|&(val, dst)| {
-                            (val as u64, make_target(&mut func, &mut env, pt.src_cfg, dst))
+                            (
+                                norm_case_key(val),
+                                make_target(&mut func, &mut env, pt.src_cfg, dst),
+                            )
                         })
                         .collect();
                     let otherwise = make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);
@@ -541,32 +756,182 @@ fn param_fact(func: &Function, ty: TyId) -> ValueFact {
     match func.types.shape(ty) {
         TypeShape::Reference { .. } => ValueFact::NonNull,
         TypeShape::Bool => ValueFact::UnsignedRange { min: 0, max: 1 },
+        TypeShape::Adt { name } => {
+            if name.starts_with("core::ptr::non_null::NonNull<")
+                || name.starts_with("alloc::boxed::Box<")
+                || name.starts_with("core::num::nonzero::NonZero<")
+                || name.starts_with("core::num::NonZero")
+            {
+                ValueFact::NonNull
+            } else {
+                ValueFact::Unknown
+            }
+        }
         _ => ValueFact::Unknown,
+    }
+}
+
+fn normalize_abi(orig: &FunctionAbi) -> FunctionAbi {
+    let mut args = Vec::with_capacity(orig.args.len() + usize::from(orig.ret == PassMode::Indirect));
+    if orig.ret == PassMode::Indirect {
+        args.push(PassMode::Direct);
+    }
+    for &m in &orig.args {
+        args.push(if m == PassMode::Indirect {
+            PassMode::Direct
+        } else {
+            m
+        });
+    }
+    FunctionAbi {
+        args,
+        ret: if orig.ret == PassMode::Indirect {
+            PassMode::Direct
+        } else {
+            orig.ret
+        },
+        c_variadic: orig.c_variadic,
+    }
+}
+
+fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
+    let sem = types.semantic();
+    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() || sem.is_enum(ty) {
+        return false;
+    }
+    if sem.is_vector(ty) {
+        return true;
+    }
+    matches!(
+        types.shape(ty),
+        TypeShape::Int { .. }
+            | TypeShape::Float { .. }
+            | TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::Unit
+            | TypeShape::Never
+            | TypeShape::FunctionItem { .. }
+            | TypeShape::Reference { .. }
+            | TypeShape::RawPointer { .. }
+            | TypeShape::PlaceAddress { .. }
+    ) || (matches!(types.shape(ty), TypeShape::Other { .. })
+        && !types.aggregates.contains_key(&ty)
+        && types.size_align(ty).is_some_and(|sa| sa.size <= 8))
+}
+
+/// Returns `true` iff values of type `ty` can be represented bit-exactly in 1 or 2 SSA words
+/// without a `StackSlot`. Any aggregate with sub-word packing, >2 fields, >16B size, arrays,
+/// unions, or non-standard enum tag layouts uses a `StackSlot` with exact byte offsets (which
+/// `opt/forward.rs`'s Field-Level SROA + Mem2Reg then promotes back into SSA registers).
+fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
+    let sem = types.semantic();
+    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() {
+        return false;
+    }
+    if let Some(sa) = types.size_align(ty) {
+        if sa.size == 0 {
+            return true;
+        }
+        if sa.size > 16 {
+            return false;
+        }
+    }
+    if sem.is_vector(ty) {
+        return true;
+    }
+    match types.shape(ty) {
+        TypeShape::Int { .. }
+        | TypeShape::Float { .. }
+        | TypeShape::Bool
+        | TypeShape::Char
+        | TypeShape::Unit
+        | TypeShape::Never
+        | TypeShape::FunctionItem { .. }
+        | TypeShape::Reference { .. }
+        | TypeShape::RawPointer { .. }
+        | TypeShape::PlaceAddress { .. } => true,
+        TypeShape::Other { .. } => {
+            !types.aggregates.contains_key(&ty)
+                && !sem.is_enum(ty)
+                && types.size_align(ty).is_some_and(|sa| sa.size <= 8)
+        }
+        TypeShape::Array { .. } => false,
+        TypeShape::Tuple(elems) => {
+            if elems.len() == 2
+                && types.size_align(ty).is_some_and(|sa| sa.size == 16)
+                && is_primitive_scalar(types, elems[0])
+                && is_primitive_scalar(types, elems[1])
+                && types.size_align(elems[0]).is_none_or(|s| s.size <= 8)
+                && types.size_align(elems[1]).is_none_or(|s| s.size <= 8)
+            {
+                if let Some(agg) = types.aggregates.get(&ty) {
+                    agg.fields.len() == 2 && agg.fields[0].offset == 0 && agg.fields[1].offset == 8
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        }
+        _ => {
+            if sem.is_enum(ty) {
+                let sa_ok = types.size_align(ty).is_some_and(|sa| sa.size == 16);
+                if !sa_ok {
+                    return false;
+                }
+                if let Some(el) = types.enums.get(&ty) {
+                    let tag_ok = matches!(el.encoding, TagEncoding::Direct { .. })
+                        && el.tag.is_none_or(|t| {
+                            t.offset == 0 && types.size_align(t.ty).is_some_and(|s| s.size == 8)
+                        });
+                    if !tag_ok {
+                        return false;
+                    }
+                }
+                if let Some(agg) = types.aggregates.get(&ty) {
+                    return agg.variants.iter().all(|vfields| {
+                        vfields.is_empty()
+                            || (vfields.len() == 1
+                                && vfields[0].offset == 8
+                                && is_primitive_scalar(types, vfields[0].ty)
+                                && types.size_align(vfields[0].ty).is_some_and(|s| s.size <= 8))
+                    });
+                }
+                return true;
+            }
+            false
+        }
     }
 }
 
 fn classify_slot_locals(body: &Body) -> Vec<bool> {
     let mut needs = vec![false; body.locals.len()];
     for (li, decl) in body.locals.iter().enumerate() {
-        let sem = body.types.semantic();
-        if sem.is_union(decl.ty) || sem.maybe_uninit_inner(decl.ty).is_some() {
-            needs[li] = true;
-        }
-        if let TypeShape::Array { length, .. } = body.types.shape(decl.ty)
-            && *length > 8
-        {
+        if !can_be_pure_ssa(&body.types, decl.ty) {
             needs[li] = true;
         }
     }
     if body.abi.ret == PassMode::Indirect && !needs.is_empty() {
         needs[0] = true;
     }
+    for (arg_i, mode) in body.abi.args.iter().enumerate() {
+        if *mode == PassMode::Indirect && arg_i + 1 < needs.len() {
+            needs[arg_i + 1] = true;
+        }
+    }
 
-    let check_place_index = |body: &Body, place: Place, needs: &mut [bool]| {
+    let check_place_read = |body: &Body, place: Place, needs: &mut [bool]| {
         let proj = body.projection(place.projection);
-        for elem in proj {
+        let starts_with_deref = matches!(proj.first(), Some(ProjectionElem::Deref));
+        for (i, elem) in proj.iter().enumerate() {
             match elem {
-                ProjectionElem::Deref => break,
+                ProjectionElem::Deref => {
+                    // `(*(_x.f))` takes address of `_x` before dereferencing!
+                    if i > 0 && !starts_with_deref {
+                        needs[place.local.index()] = true;
+                    }
+                    break;
+                }
                 ProjectionElem::Index(_) | ProjectionElem::Subslice { .. } => {
                     needs[place.local.index()] = true;
                     break;
@@ -576,16 +941,30 @@ fn classify_slot_locals(body: &Body) -> Vec<bool> {
         }
     };
 
+    let check_place_write = |body: &Body, place: Place, needs: &mut [bool]| {
+        check_place_read(body, place, needs);
+        let proj = body.projection(place.projection);
+        // `write_place` only handles pure SSA writes for `proj.is_empty()` or a single `Field`.
+        // Any other non-Deref-leading write projection (`_x.a.b`, `(_x as Variant).0`, etc.)
+        // falls through to `place_address` and therefore requires a stack slot.
+        if !proj.is_empty()
+            && !matches!(proj.first(), Some(ProjectionElem::Deref))
+            && !(proj.len() == 1 && matches!(proj[0], ProjectionElem::Field(..)))
+        {
+            needs[place.local.index()] = true;
+        }
+    };
+
     let check_operand = |body: &Body, op: &Operand, needs: &mut [bool]| {
         if let Operand::Copy(p) | Operand::Move(p) = op {
-            check_place_index(body, *p, needs);
+            check_place_read(body, *p, needs);
         }
     };
 
     for stmt in &body.statements {
         match stmt {
             StatementKind::Assign(dst, rv) => {
-                check_place_index(body, *dst, &mut needs);
+                check_place_write(body, *dst, &mut needs);
                 match rv {
                     Rvalue::Ref(_, p) | Rvalue::RawPointer(_, p) => {
                         let proj = body.projection(p.projection);
@@ -600,13 +979,17 @@ fn classify_slot_locals(body: &Body) -> Vec<bool> {
                         check_operand(body, l, &mut needs);
                         check_operand(body, r, &mut needs);
                     }
-                    Rvalue::Aggregate(_, ops) | Rvalue::IntegerIntrinsic(_, ops) => {
+                    Rvalue::Aggregate(_, ops)
+                    | Rvalue::IntegerIntrinsic(_, ops)
+                    | Rvalue::FloatIntrinsic(_, ops)
+                    | Rvalue::Simd128(_, ops)
+                    | Rvalue::SimdWide { args: ops, .. } => {
                         for o in ops {
                             check_operand(body, o, &mut needs);
                         }
                     }
                     Rvalue::Discriminant(p) | Rvalue::Len(p) => {
-                        check_place_index(body, *p, &mut needs);
+                        check_place_read(body, *p, &mut needs);
                     }
                     Rvalue::ThreadLocalRef { .. } | Rvalue::Unsupported(_) => {}
                 }
@@ -619,7 +1002,7 @@ fn classify_slot_locals(body: &Body) -> Vec<bool> {
                 check_operand(body, dst, &mut needs);
                 check_operand(body, count, &mut needs);
             }
-            StatementKind::SetDiscriminant(p, _) => check_place_index(body, *p, &mut needs),
+            StatementKind::SetDiscriminant(p, _) => check_place_write(body, *p, &mut needs),
             StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
         }
     }
@@ -639,10 +1022,32 @@ fn classify_slot_locals(body: &Body) -> Vec<bool> {
                 for a in args {
                     check_operand(body, a, &mut needs);
                 }
-                check_place_index(body, *destination, &mut needs);
+                check_place_write(body, *destination, &mut needs);
+                if let Operand::Constant(cid) = callee
+                    && let ConstantKind::Function(Callee::Function { abi, .. }) =
+                        &body.constant(*cid).kind
+                {
+                    if abi.ret == PassMode::Indirect {
+                        let dproj = body.projection(destination.projection);
+                        if !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
+                            needs[destination.local.index()] = true;
+                        }
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        if abi.args.get(i) == Some(&PassMode::Indirect)
+                            && let Operand::Copy(p) | Operand::Move(p) = a
+                        {
+                            let pproj = body.projection(p.projection);
+                            if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                                needs[p.local.index()] = true;
+                            }
+                        }
+                    }
+                }
             }
             BodyTerm::CallIndirect {
                 function,
+                abi,
                 args,
                 destination,
                 ..
@@ -651,10 +1056,26 @@ fn classify_slot_locals(body: &Body) -> Vec<bool> {
                 for a in args {
                     check_operand(body, a, &mut needs);
                 }
-                check_place_index(body, *destination, &mut needs);
+                check_place_write(body, *destination, &mut needs);
+                if abi.ret == PassMode::Indirect {
+                    let dproj = body.projection(destination.projection);
+                    if !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
+                        needs[destination.local.index()] = true;
+                    }
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if abi.args.get(i) == Some(&PassMode::Indirect)
+                        && let Operand::Copy(p) | Operand::Move(p) = a
+                    {
+                        let pproj = body.projection(p.projection);
+                        if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                            needs[p.local.index()] = true;
+                        }
+                    }
+                }
             }
             BodyTerm::Assert { condition, .. } => check_operand(body, condition, &mut needs),
-            BodyTerm::Drop { place, .. } => check_place_index(body, *place, &mut needs),
+            BodyTerm::Drop { place, .. } => check_place_read(body, *place, &mut needs),
             _ => {}
         }
     }
@@ -790,7 +1211,11 @@ fn compute_ssa_live_in(
                             record_op(body, l, def, ubd);
                             record_op(body, r, def, ubd);
                         }
-                        Rvalue::Aggregate(_, ops) | Rvalue::IntegerIntrinsic(_, ops) => {
+                        Rvalue::Aggregate(_, ops)
+                        | Rvalue::IntegerIntrinsic(_, ops)
+                        | Rvalue::FloatIntrinsic(_, ops)
+                        | Rvalue::Simd128(_, ops)
+                        | Rvalue::SimdWide { args: ops, .. } => {
                             for o in ops {
                                 record_op(body, o, def, ubd);
                             }
@@ -911,10 +1336,790 @@ struct BlockLowerCtx<'a> {
 }
 
 impl<'a> BlockLowerCtx<'a> {
+    fn operand_ty(&self, op: &Operand) -> TyId {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty(*p),
+            Operand::Constant(cid) => self.body.constant(*cid).ty,
+        }
+    }
+
+    fn can_place_address(&self, place: Place) -> bool {
+        if self.local_slots[place.local.index()].is_some() {
+            return true;
+        }
+        matches!(
+            self.body.projection(place.projection).first(),
+            Some(ProjectionElem::Deref)
+        )
+    }
+
+    fn field_addr(&mut self, base: ValueId, alias: AliasDomain, offset: u64, pointee: TyId) -> ValueId {
+        if offset == 0 {
+            return base;
+        }
+        let addr_ty = self
+            .func
+            .types
+            .table
+            .intern(TypeShape::PlaceAddress { pointee });
+        self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::FieldAddr, alias, offset as u32, base.0, 0),
+            addr_ty,
+            ValueFact::NonNull,
+        )
+    }
+
+    fn emit_copy_bytes(&mut self, dst: ValueId, src: ValueId, byte_len: u64, dst_alias: AliasDomain) {
+        if byte_len == 0 {
+            return;
+        }
+        let cid = self.func.add_const(ConstData::Scalar(u128::from(byte_len)));
+        let cnt = self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+            self.usize_ty,
+            ValueFact::Const(byte_len),
+        );
+        let (start, len) = self.func.push_extra(&[dst.0, src.0, cnt.0]);
+        let dom = if dst_alias.is_none() {
+            AliasDomain::SHARED_UNKNOWN
+        } else {
+            dst_alias
+        };
+        self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::CopyBytes, dom, 1, start, len),
+            self.unit_ty,
+            ValueFact::Unknown,
+        );
+    }
+
+    fn store_operand_to_addr(
+        &mut self,
+        op: &Operand,
+        dst_addr: ValueId,
+        dst_ty: TyId,
+        dst_alias: AliasDomain,
+    ) -> Result<(), BuildError> {
+        let sz = self.func.types.size_align(dst_ty).map_or(8, |sa| sa.size);
+        if sz == 0 {
+            return Ok(());
+        }
+        if !can_be_pure_ssa(&self.func.types, dst_ty)
+            && let Operand::Copy(p) | Operand::Move(p) = op
+            && self.can_place_address(*p)
+        {
+            let (src_addr, _) = self.place_address(*p)?;
+            self.emit_copy_bytes(dst_addr, src_addr, sz, dst_alias);
+            return Ok(());
+        }
+        let val = self.lower_operand(op)?;
+        self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::Store, dst_alias, 0, dst_addr.0, val.0),
+            self.unit_ty,
+            ValueFact::Unknown,
+        );
+        Ok(())
+    }
+
+    fn write_discriminant_to_addr(
+        &mut self,
+        addr: ValueId,
+        enum_ty: TyId,
+        variant: u32,
+        alias: AliasDomain,
+    ) {
+        let Some(el) = self.func.types.enums.get(&enum_ty).cloned() else {
+            return;
+        };
+        let Some(tag) = el.tag else {
+            return;
+        };
+        let tag_bits = match &el.encoding {
+            TagEncoding::Empty | TagEncoding::Single { .. } => return,
+            TagEncoding::Direct { discriminants } => {
+                discriminants.get(variant as usize).copied().unwrap_or(u128::from(variant))
+            }
+            TagEncoding::Niche {
+                untagged_variant,
+                niche_variants,
+                niche_start,
+            } => {
+                if variant == *untagged_variant {
+                    return;
+                }
+                niche_start.wrapping_add(u128::from(variant.saturating_sub(*niche_variants.start())))
+            }
+        };
+        let tag_addr = self.field_addr(addr, alias, tag.offset, tag.ty);
+        let cid = self.func.add_const(ConstData::Scalar(tag_bits));
+        let tag_val = self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+            tag.ty,
+            ValueFact::Const(tag_bits as u64),
+        );
+        self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::Store, alias, 0, tag_addr.0, tag_val.0),
+            self.unit_ty,
+            ValueFact::Unknown,
+        );
+    }
+
+    fn read_discriminant_from_addr(
+        &mut self,
+        addr: ValueId,
+        enum_ty: TyId,
+        dst_ty: TyId,
+        alias: AliasDomain,
+    ) -> ValueId {
+        let Some(el) = self.func.types.enums.get(&enum_ty).cloned() else {
+            let cid = self.func.add_const(ConstData::Scalar(0));
+            return self.func.append_inst(
+                self.bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                dst_ty,
+                ValueFact::Const(0),
+            );
+        };
+        match &el.encoding {
+            TagEncoding::Empty => {
+                let cid = self.func.add_const(ConstData::Scalar(0));
+                self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                    dst_ty,
+                    ValueFact::Const(0),
+                )
+            }
+            TagEncoding::Single { discriminant, .. } => {
+                let dval = crate::abi::normalize_disc_for_ty(self.func, dst_ty, *discriminant);
+                let cid = self.func.add_const(ConstData::Scalar(u128::from(dval)));
+                self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                    dst_ty,
+                    ValueFact::Const(dval),
+                )
+            }
+            TagEncoding::Direct { .. } => {
+                let Some(tag) = el.tag else {
+                    let cid = self.func.add_const(ConstData::Scalar(0));
+                    return self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        dst_ty,
+                        ValueFact::Const(0),
+                    );
+                };
+                let tag_addr = self.field_addr(addr, alias, tag.offset, tag.ty);
+                let raw = self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Load, alias, 0, tag_addr.0, 0),
+                    tag.ty,
+                    ValueFact::Unknown,
+                );
+                if tag.ty == dst_ty {
+                    raw
+                } else {
+                    let mut rec = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        encode_cast(kfrc_body::CastKind::IntToInt),
+                        raw.0,
+                        0,
+                    );
+                    if let Some((_, true)) = self.func.scalar_int_info(tag.ty) {
+                        rec.flags |= inst_flags::SIGNED;
+                    }
+                    self.func
+                        .append_inst(self.bb, rec, dst_ty, ValueFact::Unknown)
+                }
+            }
+            TagEncoding::Niche {
+                untagged_variant,
+                niche_variants,
+                niche_start,
+            } => {
+                let Some(tag) = el.tag else {
+                    let disc = self
+                        .func
+                        .types
+                        .semantic()
+                        .discriminant(enum_ty, *untagged_variant)
+                        .unwrap_or(u128::from(*untagged_variant));
+                    let cid = self.func.add_const(ConstData::Scalar(disc));
+                    return self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        dst_ty,
+                        ValueFact::Const(disc as u64),
+                    );
+                };
+                let tag_sz = self.func.types.size_align(tag.ty).map_or(8, |sa| sa.size);
+                let tag_unsigned_ty = match tag_sz {
+                    1 => self.func.types.table.intern(TypeShape::Int {
+                        width: kfrc_body::IntegerWidth::W8,
+                        signed: false,
+                    }),
+                    2 => self.func.types.table.intern(TypeShape::Int {
+                        width: kfrc_body::IntegerWidth::W16,
+                        signed: false,
+                    }),
+                    4 => self.func.types.table.intern(TypeShape::Int {
+                        width: kfrc_body::IntegerWidth::W32,
+                        signed: false,
+                    }),
+                    _ => self.usize_ty,
+                };
+                let tag_addr = self.field_addr(addr, alias, tag.offset, tag_unsigned_ty);
+                let raw = self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Load, alias, 0, tag_addr.0, 0),
+                    tag_unsigned_ty,
+                    ValueFact::Unknown,
+                );
+                let tag_mask = if tag_sz >= 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (tag_sz * 8)) - 1
+                };
+                let niche_start_masked = (*niche_start as u64) & tag_mask;
+                let bool_ty = self.func.types.table.intern(TypeShape::Bool);
+                let untagged_disc = self
+                    .func
+                    .types
+                    .semantic()
+                    .discriminant(enum_ty, *untagged_variant)
+                    .unwrap_or(u128::from(*untagged_variant));
+
+                if niche_variants.start() == niche_variants.end() {
+                    let nv = *niche_variants.start();
+                    let niche_disc = self
+                        .func
+                        .types
+                        .semantic()
+                        .discriminant(enum_ty, nv)
+                        .unwrap_or(u128::from(nv));
+                    let ncid = self
+                        .func
+                        .add_const(ConstData::Scalar(u128::from(niche_start_masked)));
+                    let niche_c = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, ncid.0, 0, 0),
+                        tag_unsigned_ty,
+                        ValueFact::Const(niche_start_masked),
+                    );
+                    let is_niche = self.emit_binop(BinaryOp::Eq, raw, niche_c, bool_ty);
+                    let tval_norm =
+                        crate::abi::normalize_disc_for_ty(self.func, dst_ty, niche_disc);
+                    let tcid = self.func.add_const(ConstData::Scalar(u128::from(tval_norm)));
+                    let tval = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, tcid.0, 0, 0),
+                        dst_ty,
+                        ValueFact::Const(tval_norm),
+                    );
+                    let fval_norm =
+                        crate::abi::normalize_disc_for_ty(self.func, dst_ty, untagged_disc);
+                    let fcid = self.func.add_const(ConstData::Scalar(u128::from(fval_norm)));
+                    let fval = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, fcid.0, 0, 0),
+                        dst_ty,
+                        ValueFact::Const(fval_norm),
+                    );
+                    self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Select, AliasDomain::NONE, is_niche.0, tval.0, fval.0),
+                        dst_ty,
+                        ValueFact::Unknown,
+                    )
+                } else {
+                    let ncid = self
+                        .func
+                        .add_const(ConstData::Scalar(u128::from(niche_start_masked)));
+                    let niche_c = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, ncid.0, 0, 0),
+                        tag_unsigned_ty,
+                        ValueFact::Const(niche_start_masked),
+                    );
+                    let diff = self.emit_binop(BinaryOp::Sub, raw, niche_c, tag_unsigned_ty);
+                    let rel = if tag_sz < 8 {
+                        let mcid = self.func.add_const(ConstData::Scalar(u128::from(tag_mask)));
+                        let mc = self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, mcid.0, 0, 0),
+                            tag_unsigned_ty,
+                            ValueFact::Const(tag_mask),
+                        );
+                        self.emit_binop(BinaryOp::BitAnd, diff, mc, tag_unsigned_ty)
+                    } else {
+                        diff
+                    };
+                    let span = u64::from(*niche_variants.end() - *niche_variants.start());
+                    let scid = self.func.add_const(ConstData::Scalar(u128::from(span)));
+                    let span_c = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, scid.0, 0, 0),
+                        tag_unsigned_ty,
+                        ValueFact::Const(span),
+                    );
+                    let in_range = self.emit_binop(BinaryOp::Le, rel, span_c, bool_ty);
+                    let rel_dst = if tag_unsigned_ty == dst_ty {
+                        rel
+                    } else {
+                        self.func.append_inst(
+                            self.bb,
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                encode_cast(kfrc_body::CastKind::IntToInt),
+                                rel.0,
+                                0,
+                            ),
+                            dst_ty,
+                            ValueFact::Unknown,
+                        )
+                    };
+                    let start_v = *niche_variants.start();
+                    let all_identity = (*niche_variants.start()..=*niche_variants.end()).all(|v| {
+                        self.func
+                            .types
+                            .semantic()
+                            .discriminant(enum_ty, v)
+                            .is_none_or(|d| d == u128::from(v))
+                    });
+                    if all_identity {
+                        let base_cid = self.func.add_const(ConstData::Scalar(u128::from(start_v)));
+                        let base_c = self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, base_cid.0, 0, 0),
+                            dst_ty,
+                            ValueFact::Const(u64::from(start_v)),
+                        );
+                        let niche_idx = self.emit_binop(BinaryOp::Add, rel_dst, base_c, dst_ty);
+                        let uval_norm =
+                            crate::abi::normalize_disc_for_ty(self.func, dst_ty, untagged_disc);
+                        let ucid = self.func.add_const(ConstData::Scalar(u128::from(uval_norm)));
+                        let uval = self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, ucid.0, 0, 0),
+                            dst_ty,
+                            ValueFact::Const(uval_norm),
+                        );
+                        self.func.append_inst(
+                            self.bb,
+                            InstRec::new(
+                                Opcode::Select,
+                                AliasDomain::NONE,
+                                in_range.0,
+                                niche_idx.0,
+                                uval.0,
+                            ),
+                            dst_ty,
+                            ValueFact::Unknown,
+                        )
+                    } else {
+                        let uval_norm =
+                            crate::abi::normalize_disc_for_ty(self.func, dst_ty, untagged_disc);
+                        let ucid = self.func.add_const(ConstData::Scalar(u128::from(uval_norm)));
+                        let mut acc = self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, ucid.0, 0, 0),
+                            dst_ty,
+                            ValueFact::Const(uval_norm),
+                        );
+                        for v in *niche_variants.start()..=*niche_variants.end() {
+                            let off = u64::from(v - start_v);
+                            let ocid = self.func.add_const(ConstData::Scalar(u128::from(off)));
+                            let oc = self.func.append_inst(
+                                self.bb,
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, ocid.0, 0, 0),
+                                tag_unsigned_ty,
+                                ValueFact::Const(off),
+                            );
+                            let eq = self.emit_binop(BinaryOp::Eq, rel, oc, bool_ty);
+                            let d = self
+                                .func
+                                .types
+                                .semantic()
+                                .discriminant(enum_ty, v)
+                                .unwrap_or(u128::from(v));
+                            let d_norm = crate::abi::normalize_disc_for_ty(self.func, dst_ty, d);
+                            let dcid = self.func.add_const(ConstData::Scalar(u128::from(d_norm)));
+                            let dval = self.func.append_inst(
+                                self.bb,
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, dcid.0, 0, 0),
+                                dst_ty,
+                                ValueFact::Const(d_norm),
+                            );
+                            acc = self.func.append_inst(
+                                self.bb,
+                                InstRec::new(Opcode::Select, AliasDomain::NONE, eq.0, dval.0, acc.0),
+                                dst_ty,
+                                ValueFact::Unknown,
+                            );
+                        }
+                        acc
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_abi_arg(&mut self, op: &Operand, orig_mode: PassMode) -> Result<ValueId, BuildError> {
+        let ty = self.operand_ty(op);
+        match orig_mode {
+            PassMode::Ignore => Ok(emit_undef_or_zero(self.func, self.bb, ty)),
+            PassMode::Indirect => {
+                // SysV/Rust `PassMode::Indirect` passes a pointer to a caller-owned temporary copy
+                // so callees (including LLVM-compiled stdlib) may freely mutate the buffer in place.
+                let sa = self
+                    .func
+                    .types
+                    .size_align(ty)
+                    .unwrap_or(kfrc_body::SizeAlign { size: 8, align: 8 });
+                let slot_idx = self.func.slots.len() as u32;
+                let alias = AliasDomain::local(slot_idx);
+                let slot = self.func.add_slot(StackSlotDecl {
+                    ty,
+                    size: sa.size as u32,
+                    align: sa.align.max(1) as u32,
+                    alias,
+                    is_indirect_ret: false,
+                    name: None,
+                });
+                let addr_ty = self
+                    .func
+                    .types
+                    .table
+                    .intern(TypeShape::PlaceAddress { pointee: ty });
+                let tmp_addr = self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                    addr_ty,
+                    ValueFact::NonNull,
+                );
+                self.store_operand_to_addr(op, tmp_addr, ty, alias)?;
+                Ok(tmp_addr)
+            }
+            PassMode::ScalarPair(_) | PassMode::Pair
+                if !can_be_pure_ssa(&self.func.types, ty) =>
+            {
+                if let Operand::Copy(p) | Operand::Move(p) = op
+                    && self.can_place_address(*p)
+                    && let Some([f0, f1]) = self.func.types.abi_pairs.get(&ty).copied()
+                {
+                    let (addr, alias) = self.place_address(*p)?;
+                    let a0 = self.field_addr(addr, alias, f0.offset, f0.ty);
+                    let w0 = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Load, alias, 0, a0.0, 0),
+                        f0.ty,
+                        ValueFact::Unknown,
+                    );
+                    let a1 = self.field_addr(addr, alias, f1.offset, f1.ty);
+                    let w1 = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Load, alias, 0, a1.0, 0),
+                        f1.ty,
+                        ValueFact::Unknown,
+                    );
+                    return Ok(self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0),
+                        ty,
+                        ValueFact::Unknown,
+                    ));
+                }
+                self.lower_operand(op)
+            }
+            _ => self.lower_operand(op),
+        }
+    }
+
+    fn store_abi_call_result(
+        &mut self,
+        res: ValueId,
+        destination: Place,
+        orig_ret_mode: PassMode,
+    ) -> Result<(), BuildError> {
+        if orig_ret_mode == PassMode::Indirect || orig_ret_mode == PassMode::Ignore {
+            return Ok(());
+        }
+        let dst_ty = self.place_ty(destination);
+        if matches!(orig_ret_mode, PassMode::ScalarPair(_) | PassMode::Pair)
+            && !can_be_pure_ssa(&self.func.types, dst_ty)
+            && self.can_place_address(destination)
+            && let Some([f0, f1]) = self.func.types.abi_pairs.get(&dst_ty).copied()
+        {
+            let (addr, alias) = self.place_address(destination)?;
+            let w0 = self.func.append_inst(
+                self.bb,
+                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, res.0, 0),
+                f0.ty,
+                ValueFact::Unknown,
+            );
+            let a0 = self.field_addr(addr, alias, f0.offset, f0.ty);
+            self.func.append_inst(
+                self.bb,
+                InstRec::new(Opcode::Store, alias, 0, a0.0, w0.0),
+                self.unit_ty,
+                ValueFact::Unknown,
+            );
+            let w1 = self.func.append_inst(
+                self.bb,
+                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, res.0, 0),
+                f1.ty,
+                ValueFact::Unknown,
+            );
+            let a1 = self.field_addr(addr, alias, f1.offset, f1.ty);
+            self.func.append_inst(
+                self.bb,
+                InstRec::new(Opcode::Store, alias, 0, a1.0, w1.0),
+                self.unit_ty,
+                ValueFact::Unknown,
+            );
+            return Ok(());
+        }
+        self.write_place(destination, res)
+    }
+
     fn lower_statement(&mut self, stmt: &StatementKind) -> Result<(), BuildError> {
         match stmt {
             StatementKind::Assign(place, rv) => {
-                let val = self.lower_rvalue(rv, self.place_ty(*place))?;
+                let dst_ty = self.place_ty(*place);
+                if !can_be_pure_ssa(&self.func.types, dst_ty) && self.can_place_address(*place) {
+                    match rv {
+                        Rvalue::Use(op)
+                        | Rvalue::Opaque(op)
+                        | Rvalue::Cast(kfrc_body::CastKind::Transmute, op, _) => {
+                            let (dst_addr, dst_alias) = self.place_address(*place)?;
+                            self.store_operand_to_addr(op, dst_addr, dst_ty, dst_alias)?;
+                            return Ok(());
+                        }
+                        Rvalue::SimdWide { bits, op, args } if !op.is_bitmask() && args.len() == 2 => {
+                            let (dst_addr, dst_alias) = self.place_address(*place)?;
+                            let (lhs_addr, _) = self.operand_address(&args[0])?;
+                            let (rhs_addr, _) = self.operand_address(&args[1])?;
+                            let (start, len) = self
+                                .func
+                                .push_extra(&[dst_addr.0, lhs_addr.0, rhs_addr.0]);
+                            self.func.append_inst(
+                                self.bb,
+                                InstRec::new(
+                                    Opcode::SimdWide,
+                                    dst_alias,
+                                    crate::ir::encode_simd_wide(*bits == 512, *op),
+                                    start,
+                                    len,
+                                ),
+                                self.unit_ty,
+                                ValueFact::Unknown,
+                            );
+                            return Ok(());
+                        }
+                        Rvalue::Aggregate(kind, ops) => {
+                            let (dst_addr, dst_alias) = self.place_address(*place)?;
+                            match kind {
+                                AggregateKind::Union { ty, field } => {
+                                    if let Some(op) = ops.first() {
+                                        let off = self.field_byte_offset(*ty, None, field.0);
+                                        let fty = self.operand_ty(op);
+                                        let faddr = self.field_addr(dst_addr, dst_alias, off, fty);
+                                        self.store_operand_to_addr(op, faddr, fty, dst_alias)?;
+                                    }
+                                }
+                                AggregateKind::Array(elem_ty) => {
+                                    let stride = self
+                                        .func
+                                        .types
+                                        .size_align(*elem_ty)
+                                        .map_or(8, |sa| sa.size);
+                                    if !self.try_emit_uniform_splat_stores(
+                                        ops, *elem_ty, stride, dst_addr, dst_alias,
+                                    )? {
+                                        for (i, op) in ops.iter().enumerate() {
+                                            let faddr = self.field_addr(
+                                                dst_addr,
+                                                dst_alias,
+                                                (i as u64) * stride,
+                                                *elem_ty,
+                                            );
+                                            self.store_operand_to_addr(
+                                                op, faddr, *elem_ty, dst_alias,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                AggregateKind::Adt { ty, variant }
+                                    if self.func.types.semantic().is_enum(*ty) =>
+                                {
+                                    for (i, op) in ops.iter().enumerate() {
+                                        let off = self.field_byte_offset(
+                                            *ty,
+                                            Some(variant.0),
+                                            i as u32,
+                                        );
+                                        let fty = self.operand_ty(op);
+                                        let faddr = self.field_addr(dst_addr, dst_alias, off, fty);
+                                        self.store_operand_to_addr(op, faddr, fty, dst_alias)?;
+                                    }
+                                    self.write_discriminant_to_addr(
+                                        dst_addr,
+                                        *ty,
+                                        variant.0,
+                                        dst_alias,
+                                    );
+                                }
+                                _ => {
+                                    // Detect uniform SIMD / vector struct splats (`_mm_set1_epi8`,
+                                    // `_mm256_set1_epi8`, `i8x16(a, a, ..., a)`, `i16x8`, `i32x4`)
+                                    // where all fields share the exact same scalar operand at
+                                    // contiguous `0, stride, 2*stride, ...` offsets!
+                                    let mut handled_splat = false;
+                                    if ops.len() >= 2 {
+                                        let f0_ty = self.operand_ty(&ops[0]);
+                                        let stride = self
+                                            .func
+                                            .types
+                                            .size_align(f0_ty)
+                                            .map_or(0, |sa| sa.size);
+                                        let contiguous = matches!(stride, 1 | 2 | 4)
+                                            && ops.iter().enumerate().all(|(i, op)| {
+                                                self.operand_ty(op) == f0_ty
+                                                    && self.field_byte_offset(dst_ty, None, i as u32)
+                                                        == (i as u64) * stride
+                                            });
+                                        if contiguous {
+                                            handled_splat = self.try_emit_uniform_splat_stores(
+                                                ops, f0_ty, stride, dst_addr, dst_alias,
+                                            )?;
+                                        }
+                                    }
+                                    if !handled_splat {
+                                        for (i, op) in ops.iter().enumerate() {
+                                            let off = self.field_byte_offset(dst_ty, None, i as u32);
+                                            let fty = self.operand_ty(op);
+                                            let faddr =
+                                                self.field_addr(dst_addr, dst_alias, off, fty);
+                                            self.store_operand_to_addr(
+                                                op, faddr, fty, dst_alias,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Rvalue::Repeat(op, count) => {
+                            let (dst_addr, dst_alias) = self.place_address(*place)?;
+                            let elem_ty = match self.func.types.shape(dst_ty) {
+                                TypeShape::Array { element, .. } => *element,
+                                _ => self.operand_ty(op),
+                            };
+                            let elem_sz = self
+                                .func
+                                .types
+                                .size_align(elem_ty)
+                                .map_or(8, |sa| sa.size);
+                            if *count == 0 || elem_sz == 0 {
+                                return Ok(());
+                            }
+                            let total_bytes = count.saturating_mul(elem_sz);
+                            if matches!(elem_sz, 1 | 2 | 4)
+                                && total_bytes >= 8
+                                && total_bytes <= 64
+                                && total_bytes.is_multiple_of(8)
+                                && matches!(
+                                    self.func.types.shape(elem_ty),
+                                    TypeShape::Int { .. } | TypeShape::Bool
+                                )
+                            {
+                                let elem_val = self.lower_operand(op)?;
+                                self.emit_word_splat_stores(
+                                    elem_val, elem_sz, total_bytes, dst_addr, dst_alias,
+                                );
+                                return Ok(());
+                            }
+                            if elem_sz == 1 && *count > 32 {
+                                let byte_val = self.lower_operand(op)?;
+                                let cid = self
+                                    .func
+                                    .add_const(ConstData::Scalar(u128::from(*count)));
+                                let cnt = self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                                    self.usize_ty,
+                                    ValueFact::Const(*count),
+                                );
+                                let callee_id = self.func.add_callee(CalleeDecl {
+                                    symbol: "memset".to_owned(),
+                                    abi: FunctionAbi {
+                                        args: vec![PassMode::Direct; 3],
+                                        ret: PassMode::Direct,
+                                        c_variadic: false,
+                                    },
+                                    calling_conv: CallingConv::SysV,
+                                    atomic_kind: None,
+                                });
+                                let (start, len) =
+                                    self.func.push_extra(&[dst_addr.0, byte_val.0, cnt.0]);
+                                self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(
+                                        Opcode::Call,
+                                        dst_alias,
+                                        callee_id.0,
+                                        start,
+                                        len,
+                                    ),
+                                    self.usize_ty,
+                                    ValueFact::Unknown,
+                                );
+                            } else if *count <= 64 {
+                                for i in 0..*count {
+                                    let faddr = self.field_addr(
+                                        dst_addr,
+                                        dst_alias,
+                                        i * elem_sz,
+                                        elem_ty,
+                                    );
+                                    self.store_operand_to_addr(op, faddr, elem_ty, dst_alias)?;
+                                }
+                            } else {
+                                // Store element 0, then double with `CopyBytes` in O(log count) ops!
+                                self.store_operand_to_addr(op, dst_addr, elem_ty, dst_alias)?;
+                                let mut filled = 1u64;
+                                while filled < *count {
+                                    let chunk_elems = filled.min(*count - filled);
+                                    let chunk_bytes = chunk_elems * elem_sz;
+                                    let next_addr = self.field_addr(
+                                        dst_addr,
+                                        dst_alias,
+                                        filled * elem_sz,
+                                        elem_ty,
+                                    );
+                                    self.emit_copy_bytes(
+                                        next_addr,
+                                        dst_addr,
+                                        chunk_bytes,
+                                        dst_alias,
+                                    );
+                                    filled += chunk_elems;
+                                }
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                let val = self.lower_rvalue(rv, dst_ty)?;
                 self.write_place(*place, val)?;
             }
             StatementKind::Assume(op) => {
@@ -962,14 +2167,8 @@ impl<'a> BlockLowerCtx<'a> {
                     self.env[place.local.index()] = Some(v);
                 } else {
                     let ty = self.place_ty(*place);
-                    let (start, len) = self.func.push_extra(&[]);
-                    let v = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, variant.0, start, len),
-                        ty,
-                        ValueFact::KnownVariant(variant.0),
-                    );
-                    self.write_place(*place, v)?;
+                    let (addr, alias) = self.place_address(*place)?;
+                    self.write_discriminant_to_addr(addr, ty, variant.0, alias);
                 }
             }
             StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
@@ -986,16 +2185,16 @@ impl<'a> BlockLowerCtx<'a> {
                 ..
             } => {
                 let dst_ty = self.place_ty(*destination);
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_vals.push(self.lower_operand(a)?);
-                }
 
                 // Resolve static callee if constant.
                 if let Operand::Constant(cid) = callee {
                     let c = self.body.constant(*cid);
                     match &c.kind {
                         ConstantKind::Function(Callee::Intrinsic { name }) => {
+                            let mut arg_vals = Vec::with_capacity(args.len());
+                            for a in args {
+                                arg_vals.push(self.lower_operand(a)?);
+                            }
                             if let Some(res) =
                                 self.try_lower_intrinsic(name, &arg_vals, dst_ty)?
                             {
@@ -1010,10 +2209,10 @@ impl<'a> BlockLowerCtx<'a> {
                                     c_variadic: false,
                                 },
                                 calling_conv: CallingConv::SysV,
+                                atomic_kind: None,
                             });
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
-                            self.emit_call_escapes(&arg_vals);
                             let res = self.func.append_inst(
                                 self.bb,
                                 InstRec::new(
@@ -1030,14 +2229,37 @@ impl<'a> BlockLowerCtx<'a> {
                             return Ok(());
                         }
                         ConstantKind::Function(Callee::Function { symbol, abi }) => {
+                            let orig_abi = abi.clone();
+                            let norm_abi = normalize_abi(&orig_abi);
+                            let mut call_args = Vec::with_capacity(
+                                args.len() + usize::from(orig_abi.ret == PassMode::Indirect),
+                            );
+                            let call_ret_ty = if orig_abi.ret == PassMode::Indirect {
+                                let (dst_addr, _) = self.place_address(*destination)?;
+                                call_args.push(dst_addr);
+                                self.func
+                                    .types
+                                    .table
+                                    .intern(TypeShape::PlaceAddress { pointee: dst_ty })
+                            } else {
+                                dst_ty
+                            };
+                            for (i, a) in args.iter().enumerate() {
+                                let mode = orig_abi
+                                    .args
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(PassMode::Direct);
+                                call_args.push(self.load_abi_arg(a, mode)?);
+                            }
                             let callee_id = self.func.add_callee(CalleeDecl {
                                 symbol: symbol.clone(),
-                                abi: abi.clone(),
+                                abi: norm_abi,
                                 calling_conv: CallingConv::SysV,
+                                atomic_kind: None,
                             });
-                            let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
+                            let raw: Vec<u32> = call_args.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
-                            self.emit_call_escapes(&arg_vals);
                             let res = self.func.append_inst(
                                 self.bb,
                                 InstRec::new(
@@ -1047,17 +2269,22 @@ impl<'a> BlockLowerCtx<'a> {
                                     start,
                                     len,
                                 ),
-                                dst_ty,
+                                call_ret_ty,
                                 ValueFact::Unknown,
                             );
-                            self.write_place(*destination, res)?;
+                            self.store_abi_call_result(res, *destination, orig_abi.ret)?;
                             return Ok(());
                         }
                         ConstantKind::Function(Callee::RuntimeComparison(cmp)) => {
+                            let mut arg_vals = Vec::with_capacity(args.len());
+                            for a in args {
+                                arg_vals.push(self.lower_operand(a)?);
+                            }
                             let callee_id = self.func.add_callee(CalleeDecl {
                                 symbol: cmp.symbol().to_owned(),
                                 abi: cmp.abi(),
                                 calling_conv: CallingConv::SysV,
+                                atomic_kind: None,
                             });
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
@@ -1082,6 +2309,10 @@ impl<'a> BlockLowerCtx<'a> {
 
                 // Fallback: indirect call through operand.
                 let fn_val = self.lower_operand(callee)?;
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(self.lower_operand(a)?);
+                }
                 let mut raw = Vec::with_capacity(arg_vals.len() + 1);
                 raw.push(fn_val.0);
                 raw.extend(arg_vals.iter().map(|v| v.0));
@@ -1092,7 +2323,6 @@ impl<'a> BlockLowerCtx<'a> {
                     ret: PassMode::Direct,
                     c_variadic: false,
                 });
-                self.emit_call_escapes(&arg_vals);
                 let res = self.func.append_inst(
                     self.bb,
                     InstRec::new(
@@ -1115,18 +2345,32 @@ impl<'a> BlockLowerCtx<'a> {
                 ..
             } => {
                 let dst_ty = self.place_ty(*destination);
+                let orig_abi = abi.clone();
+                let norm_abi = normalize_abi(&orig_abi);
                 let fn_val = self.lower_operand(function)?;
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_vals.push(self.lower_operand(a)?);
+                let mut call_args = Vec::with_capacity(
+                    args.len() + usize::from(orig_abi.ret == PassMode::Indirect),
+                );
+                let call_ret_ty = if orig_abi.ret == PassMode::Indirect {
+                    let (dst_addr, _) = self.place_address(*destination)?;
+                    call_args.push(dst_addr);
+                    self.func
+                        .types
+                        .table
+                        .intern(TypeShape::PlaceAddress { pointee: dst_ty })
+                } else {
+                    dst_ty
+                };
+                for (i, a) in args.iter().enumerate() {
+                    let mode = orig_abi.args.get(i).copied().unwrap_or(PassMode::Direct);
+                    call_args.push(self.load_abi_arg(a, mode)?);
                 }
-                let mut raw = Vec::with_capacity(arg_vals.len() + 1);
+                let mut raw = Vec::with_capacity(call_args.len() + 1);
                 raw.push(fn_val.0);
-                raw.extend(arg_vals.iter().map(|v| v.0));
+                raw.extend(call_args.iter().map(|v| v.0));
                 let (start, len) = self.func.push_extra(&raw);
                 let abi_idx = self.func.indirect_abis.len() as u32;
-                self.func.indirect_abis.push(abi.clone());
-                self.emit_call_escapes(&arg_vals);
+                self.func.indirect_abis.push(norm_abi);
                 let res = self.func.append_inst(
                     self.bb,
                     InstRec::new(
@@ -1136,28 +2380,14 @@ impl<'a> BlockLowerCtx<'a> {
                         start,
                         len,
                     ),
-                    dst_ty,
+                    call_ret_ty,
                     ValueFact::Unknown,
                 );
-                self.write_place(*destination, res)?;
+                self.store_abi_call_result(res, *destination, orig_abi.ret)?;
             }
             _ => {}
         }
         Ok(())
-    }
-
-    fn emit_call_escapes(&mut self, args: &[ValueId]) {
-        for &a in args {
-            let dom = self.func.inst(a).alias;
-            if dom.is_local() || dom.unique_index().is_some() {
-                self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Escape, dom, 0, a.0, 0),
-                    self.unit_ty,
-                    ValueFact::Unknown,
-                );
-            }
-        }
     }
 
     fn try_lower_intrinsic(
@@ -1234,6 +2464,32 @@ impl<'a> BlockLowerCtx<'a> {
     }
 
     fn emit_binop(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TyId) -> ValueId {
+        if op == BinaryOp::Offset {
+            let pointee = match self.func.types.shape(self.func.ty(lhs)) {
+                TypeShape::RawPointer { pointee, .. }
+                | TypeShape::Reference { pointee, .. }
+                | TypeShape::PlaceAddress { pointee } => Some(*pointee),
+                _ => None,
+            };
+            let stride = pointee
+                .and_then(|p| self.func.types.size_align(p))
+                .map_or(1, |sa| sa.size) as u32;
+            let alias = self.func.inst(lhs).alias;
+            if stride == 0 {
+                return self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Copy, alias, 0, lhs.0, 0),
+                    ty,
+                    self.func.fact(lhs),
+                );
+            }
+            return self.func.append_inst(
+                self.bb,
+                InstRec::new(Opcode::IndexAddr, alias, stride, lhs.0, rhs.0),
+                ty,
+                ValueFact::Unknown,
+            );
+        }
         let mut rec = InstRec::new(
             if matches!(
                 op,
@@ -1278,43 +2534,58 @@ impl<'a> BlockLowerCtx<'a> {
                     ValueFact::NonNull,
                 ))
             }
-            Rvalue::Ref(kind, place) => {
+            Rvalue::Ref(_kind, place) => {
+                let is_fat_dst = self
+                    .func
+                    .types
+                    .size_align(dst_ty)
+                    .is_some_and(|sa| sa.size > 8);
                 let projs = self.body.projection(place.projection);
-                let is_fat_reborrow = projs.len() == 1
+                if is_fat_dst
+                    && projs.len() == 1
                     && matches!(projs[0], ProjectionElem::Deref)
-                    && self
-                        .func
-                        .types
-                        .size_align(dst_ty)
-                        .is_some_and(|sa| sa.size > 8);
-                if is_fat_reborrow {
+                    && self.local_slots[place.local.index()].is_none()
+                {
                     let fat = self.read_local_value(place.local)?;
                     let dom = self.func.inst(fat).alias;
                     let mut rec = InstRec::new(Opcode::Copy, dom, 0, fat.0, 0);
                     rec.alias = dom;
                     return Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull));
                 }
-                let (addr, alias) = self.place_address(*place)?;
-                let dom = match kind {
-                    BorrowKind::Shared if is_guaranteed_freeze(self.func, self.place_ty(*place)) => {
-                        alias
-                    }
-                    _ => alias,
-                };
-                let mut rec = InstRec::new(Opcode::Copy, dom, 0, addr.0, 0);
-                rec.alias = dom;
+                let (addr, meta, alias) = self.place_address_with_meta(*place)?;
+                if is_fat_dst {
+                    let meta_val = meta.unwrap_or_else(|| {
+                        let cid = self.func.add_const(ConstData::Scalar(0));
+                        self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                            self.usize_ty,
+                            ValueFact::Const(0),
+                        )
+                    });
+                    return Ok(self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::MakeSlice, alias, 0, addr.0, meta_val.0),
+                        dst_ty,
+                        ValueFact::NonNull,
+                    ));
+                }
+                let mut rec = InstRec::new(Opcode::Copy, alias, 0, addr.0, 0);
+                rec.alias = alias;
                 Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull))
             }
             Rvalue::RawPointer(_, place) => {
+                let is_fat_dst = self
+                    .func
+                    .types
+                    .size_align(dst_ty)
+                    .is_some_and(|sa| sa.size > 8);
                 let projs = self.body.projection(place.projection);
-                let is_fat_reborrow = projs.len() == 1
+                if is_fat_dst
+                    && projs.len() == 1
                     && matches!(projs[0], ProjectionElem::Deref)
-                    && self
-                        .func
-                        .types
-                        .size_align(dst_ty)
-                        .is_some_and(|sa| sa.size > 8);
-                if is_fat_reborrow {
+                    && self.local_slots[place.local.index()].is_none()
+                {
                     let fat = self.read_local_value(place.local)?;
                     let alias = self.func.inst(fat).alias;
                     if alias.is_local() || alias.unique_index().is_some() {
@@ -1332,7 +2603,7 @@ impl<'a> BlockLowerCtx<'a> {
                         ValueFact::Unknown,
                     ));
                 }
-                let (addr, alias) = self.place_address(*place)?;
+                let (addr, meta, alias) = self.place_address_with_meta(*place)?;
                 if alias.is_local() || alias.unique_index().is_some() {
                     self.func.append_inst(
                         self.bb,
@@ -1340,6 +2611,29 @@ impl<'a> BlockLowerCtx<'a> {
                         self.unit_ty,
                         ValueFact::Unknown,
                     );
+                }
+                if is_fat_dst {
+                    let meta_val = meta.unwrap_or_else(|| {
+                        let cid = self.func.add_const(ConstData::Scalar(0));
+                        self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                            self.usize_ty,
+                            ValueFact::Const(0),
+                        )
+                    });
+                    return Ok(self.func.append_inst(
+                        self.bb,
+                        InstRec::new(
+                            Opcode::MakeSlice,
+                            AliasDomain::SHARED_UNKNOWN,
+                            0,
+                            addr.0,
+                            meta_val.0,
+                        ),
+                        dst_ty,
+                        ValueFact::Unknown,
+                    ));
                 }
                 Ok(self.func.append_inst(
                     self.bb,
@@ -1422,6 +2716,26 @@ impl<'a> BlockLowerCtx<'a> {
                             ValueFact::KnownVariant(variant.0),
                         ))
                     }
+                    AggregateKind::Tuple
+                        if vals.len() == 2
+                            && matches!(
+                                self.func.types.shape(dst_ty),
+                                TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+                            )
+                            && self
+                                .func
+                                .types
+                                .size_align(dst_ty)
+                                .is_some_and(|sa| sa.size > 8) =>
+                    {
+                        let ptr_alias = self.func.inst(ValueId(vals[0])).alias;
+                        Ok(self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::MakeSlice, ptr_alias, 0, vals[0], vals[1]),
+                            dst_ty,
+                            ValueFact::Unknown,
+                        ))
+                    }
                     _ => Ok(self.func.append_inst(
                         self.bb,
                         InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len),
@@ -1442,6 +2756,13 @@ impl<'a> BlockLowerCtx<'a> {
                 ))
             }
             Rvalue::Discriminant(place) => {
+                let pty = self.place_ty(*place);
+                if (!can_be_pure_ssa(&self.func.types, pty) || self.can_place_address(*place))
+                    && self.can_place_address(*place)
+                {
+                    let (addr, alias) = self.place_address(*place)?;
+                    return Ok(self.read_discriminant_from_addr(addr, pty, dst_ty, alias));
+                }
                 let v = self.read_place(*place)?;
                 Ok(self.func.append_inst(
                     self.bb,
@@ -1462,16 +2783,13 @@ impl<'a> BlockLowerCtx<'a> {
                         ValueFact::Const(len_val),
                     ));
                 }
-                // Slice length: read the fat pointer base of the dereferenced place.
-                let proj = self.body.projection(place.projection);
-                if matches!(proj.first(), Some(ProjectionElem::Deref)) {
-                    let ptr_val = self.read_local_value(place.local)?;
-                    return Ok(self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, ptr_val.0, 0),
-                        self.usize_ty,
-                        ValueFact::Unknown,
-                    ));
+                // Slice length: walk the full projection chain to extract exact metadata
+                // (handles `*slice`, `*(*self).slice`, `(*slice)[from..to]`, etc.)!
+                if self.can_place_address(*place) {
+                    let (_, meta, _) = self.place_address_with_meta(*place)?;
+                    if let Some(m) = meta {
+                        return Ok(m);
+                    }
                 }
                 let v = self.read_place(*place)?;
                 Ok(self.func.append_inst(
@@ -1481,6 +2799,57 @@ impl<'a> BlockLowerCtx<'a> {
                     ValueFact::Unknown,
                 ))
             }
+            Rvalue::FloatIntrinsic(op, ops) => {
+                let mut vals = Vec::with_capacity(ops.len());
+                for o in ops {
+                    vals.push(self.lower_operand(o)?.0);
+                }
+                let (start, len) = self.func.push_extra(&vals);
+                Ok(self.func.append_inst(
+                    self.bb,
+                    InstRec::new(
+                        Opcode::FloatIntrinsic,
+                        AliasDomain::NONE,
+                        crate::ir::encode_float_intrinsic(*op),
+                        start,
+                        len,
+                    ),
+                    dst_ty,
+                    ValueFact::Unknown,
+                ))
+            }
+            Rvalue::Simd128(op, ops) => {
+                let mut vals = Vec::with_capacity(ops.len());
+                for o in ops {
+                    vals.push(self.lower_operand(o)?.0);
+                }
+                let (start, len) = self.func.push_extra(&vals);
+                Ok(self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Simd128, AliasDomain::NONE, op.to_payload(), start, len),
+                    dst_ty,
+                    ValueFact::Unknown,
+                ))
+            }
+            Rvalue::SimdWide { bits, op, args } if op.is_bitmask() && args.len() == 1 => {
+                let (src_addr, src_alias) = self.operand_address(&args[0])?;
+                let (start, len) = self.func.push_extra(&[src_addr.0]);
+                Ok(self.func.append_inst(
+                    self.bb,
+                    InstRec::new(
+                        Opcode::SimdWide,
+                        src_alias,
+                        crate::ir::encode_simd_wide(*bits == 512, *op),
+                        start,
+                        len,
+                    ),
+                    dst_ty,
+                    ValueFact::Unknown,
+                ))
+            }
+            Rvalue::SimdWide { bits, .. } => Err(BuildError::new(format!(
+                "non-bitmask SimdWide({bits}) requires addressable destination"
+            ))),
             Rvalue::Unsupported(name) => Err(BuildError::new(format!("unsupported rvalue `{name}`"))),
         }
     }
@@ -1492,7 +2861,22 @@ impl<'a> BlockLowerCtx<'a> {
                 let c = self.body.constant(*cid);
                 let (data, fact) = match &c.kind {
                     ConstantKind::Scalar(bits) => {
-                        (ConstData::Scalar(*bits), ValueFact::Const(*bits as u64))
+                        if self
+                            .func
+                            .types
+                            .size_align(c.ty)
+                            .is_some_and(|sa| sa.size > 8)
+                        {
+                            // Never truncate 128-bit (`u128`/`i128`) scalars into 64-bit `ValueFact::Const`!
+                            (ConstData::Scalar(*bits), ValueFact::Unknown)
+                        } else if let Some((w, signed)) = self.func.scalar_int_info(c.ty)
+                            && w < 64
+                        {
+                            let norm = crate::eval::mask_or_sext(*bits as u64, w, signed);
+                            (ConstData::Scalar(u128::from(norm)), ValueFact::Const(norm))
+                        } else {
+                            (ConstData::Scalar(*bits), ValueFact::Const(*bits as u64))
+                        }
                     }
                     ConstantKind::ZeroSized | ConstantKind::Function(_) => {
                         (ConstData::ZeroSized, ValueFact::Const(0))
@@ -1659,9 +3043,17 @@ impl<'a> BlockLowerCtx<'a> {
     }
 
     fn place_address(&mut self, place: Place) -> Result<(ValueId, AliasDomain), BuildError> {
+        let (addr, _, alias) = self.place_address_with_meta(place)?;
+        Ok((addr, alias))
+    }
+
+    fn place_address_with_meta(
+        &mut self,
+        place: Place,
+    ) -> Result<(ValueId, Option<ValueId>, AliasDomain), BuildError> {
         let proj = self.body.projection(place.projection);
         let mut cur_ty = self.body.locals[place.local.index()].ty;
-        let (mut addr, mut alias, start_idx) =
+        let (mut addr, mut meta, mut alias, start_idx) =
             if let Some(slot) = self.local_slots[place.local.index()] {
                 let alias = self.func.slots[slot.index()].alias;
                 let addr_ty = self
@@ -1675,7 +3067,7 @@ impl<'a> BlockLowerCtx<'a> {
                     addr_ty,
                     ValueFact::NonNull,
                 );
-                (a, alias, 0usize)
+                (a, None, alias, 0usize)
             } else if matches!(proj.first(), Some(ProjectionElem::Deref)) {
                 let ptr = self.read_local_value(place.local)?;
                 let alias = self.func.inst(ptr).alias;
@@ -1684,32 +3076,41 @@ impl<'a> BlockLowerCtx<'a> {
                 } else {
                     alias
                 };
+                let is_wide = self
+                    .func
+                    .types
+                    .size_align(cur_ty)
+                    .is_some_and(|sa| sa.size > 8);
                 let pointee = match self.func.types.shape(cur_ty) {
                     TypeShape::Reference { pointee, .. }
                     | TypeShape::RawPointer { pointee, .. }
                     | TypeShape::PlaceAddress { pointee } => *pointee,
                     _ => cur_ty,
                 };
-                let thin_ptr = if matches!(
-                    self.func.types.shape(pointee),
-                    TypeShape::Slice { .. } | TypeShape::Str
-                ) {
+                let (thin_ptr, m) = if is_wide {
                     let p_ty = self
                         .func
                         .types
                         .table
                         .intern(TypeShape::PlaceAddress { pointee });
-                    self.func.append_inst(
+                    let tp = self.func.append_inst(
                         self.bb,
                         InstRec::new(Opcode::SlicePtr, dom, 0, ptr.0, 0),
                         p_ty,
                         ValueFact::NonNull,
-                    )
+                    );
+                    let ml = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, ptr.0, 0),
+                        self.usize_ty,
+                        ValueFact::Unknown,
+                    );
+                    (tp, Some(ml))
                 } else {
-                    ptr
+                    (ptr, None)
                 };
                 cur_ty = pointee;
-                (thin_ptr, dom, 1usize)
+                (thin_ptr, m, dom, 1usize)
             } else {
                 return Err(BuildError::new(format!(
                     "cannot take address of pure SSA local _{}",
@@ -1727,13 +3128,45 @@ impl<'a> BlockLowerCtx<'a> {
                         cur_ty,
                         ValueFact::Unknown,
                     );
+                    let is_wide = self
+                        .func
+                        .types
+                        .size_align(cur_ty)
+                        .is_some_and(|sa| sa.size > 8);
                     cur_ty = match self.func.types.shape(cur_ty) {
                         TypeShape::Reference { pointee, .. }
                         | TypeShape::RawPointer { pointee, .. }
                         | TypeShape::PlaceAddress { pointee } => *pointee,
                         _ => cur_ty,
                     };
-                    addr = ptr_val;
+                    if is_wide {
+                        let p_ty = self
+                            .func
+                            .types
+                            .table
+                            .intern(TypeShape::PlaceAddress { pointee: cur_ty });
+                        addr = self.func.append_inst(
+                            self.bb,
+                            InstRec::new(
+                                Opcode::SlicePtr,
+                                AliasDomain::SHARED_UNKNOWN,
+                                0,
+                                ptr_val.0,
+                                0,
+                            ),
+                            p_ty,
+                            ValueFact::NonNull,
+                        );
+                        meta = Some(self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, ptr_val.0, 0),
+                            self.usize_ty,
+                            ValueFact::Unknown,
+                        ));
+                    } else {
+                        addr = ptr_val;
+                        meta = None;
+                    }
                     alias = AliasDomain::SHARED_UNKNOWN;
                 }
                 ProjectionElem::Downcast(v) => {
@@ -1753,6 +3186,9 @@ impl<'a> BlockLowerCtx<'a> {
                             addr_ty,
                             ValueFact::NonNull,
                         );
+                    }
+                    if !self.func.types.semantic().requires_pointer_metadata(*fty) {
+                        meta = None;
                     }
                     cur_ty = *fty;
                 }
@@ -1778,32 +3214,94 @@ impl<'a> BlockLowerCtx<'a> {
                         addr_ty,
                         ValueFact::NonNull,
                     );
+                    meta = None;
                     cur_ty = elem_ty;
                 }
-                ProjectionElem::ConstantIndex { offset, .. } => {
+                ProjectionElem::ConstantIndex {
+                    offset, from_end, ..
+                } => {
                     let elem_ty = match self.func.types.shape(cur_ty) {
                         TypeShape::Array { element, .. } | TypeShape::Slice { element } => *element,
                         _ => self.usize_ty,
                     };
                     let stride = self.func.types.size_align(elem_ty).map_or(8, |sa| sa.size);
-                    let byte_off = (*offset * stride) as u32;
-                    if byte_off != 0 {
-                        let addr_ty = self
-                            .func
-                            .types
-                            .table
-                            .intern(TypeShape::PlaceAddress { pointee: elem_ty });
-                        addr = self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
-                            addr_ty,
-                            ValueFact::NonNull,
-                        );
+                    if *from_end {
+                        if let TypeShape::Array { length, .. } = self.func.types.shape(cur_ty) {
+                            let idx = length.saturating_sub(*offset);
+                            let byte_off = (idx * stride) as u32;
+                            if byte_off != 0 {
+                                let addr_ty = self
+                                    .func
+                                    .types
+                                    .table
+                                    .intern(TypeShape::PlaceAddress { pointee: elem_ty });
+                                addr = self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                                    addr_ty,
+                                    ValueFact::NonNull,
+                                );
+                            }
+                        } else {
+                            let slen = meta.unwrap_or_else(|| {
+                                let cid = self.func.add_const(ConstData::Scalar(0));
+                                self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                                    self.usize_ty,
+                                    ValueFact::Const(0),
+                                )
+                            });
+                            let ocid = self.func.add_const(ConstData::Scalar(u128::from(*offset)));
+                            let oc = self.func.append_inst(
+                                self.bb,
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, ocid.0, 0, 0),
+                                self.usize_ty,
+                                ValueFact::Const(*offset),
+                            );
+                            let idx_val = self.emit_binop(BinaryOp::Sub, slen, oc, self.usize_ty);
+                            let addr_ty = self
+                                .func
+                                .types
+                                .table
+                                .intern(TypeShape::PlaceAddress { pointee: elem_ty });
+                            addr = self.func.append_inst(
+                                self.bb,
+                                InstRec::new(
+                                    Opcode::IndexAddr,
+                                    alias,
+                                    stride as u32,
+                                    addr.0,
+                                    idx_val.0,
+                                ),
+                                addr_ty,
+                                ValueFact::NonNull,
+                            );
+                        }
+                    } else {
+                        let byte_off = (*offset * stride) as u32;
+                        if byte_off != 0 {
+                            let addr_ty = self
+                                .func
+                                .types
+                                .table
+                                .intern(TypeShape::PlaceAddress { pointee: elem_ty });
+                            addr = self.func.append_inst(
+                                self.bb,
+                                InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                                addr_ty,
+                                ValueFact::NonNull,
+                            );
+                        }
                     }
+                    meta = None;
                     cur_ty = elem_ty;
                 }
                 ProjectionElem::Subslice {
-                    from, result_ty, ..
+                    from,
+                    to,
+                    from_end,
+                    result_ty,
                 } => {
                     let elem_ty = match self.func.types.shape(cur_ty) {
                         TypeShape::Array { element, .. } | TypeShape::Slice { element } => *element,
@@ -1822,10 +3320,197 @@ impl<'a> BlockLowerCtx<'a> {
                             ValueFact::NonNull,
                         );
                     }
+                    if self.func.types.semantic().requires_pointer_metadata(*result_ty) {
+                        let new_len = if *from_end {
+                            let arr_len = if let TypeShape::Array { length, .. } =
+                                self.func.types.shape(cur_ty)
+                            {
+                                Some(*length)
+                            } else {
+                                None
+                            };
+                            let orig_len = if let Some(length) = arr_len {
+                                let cid = self.func.add_const(ConstData::Scalar(u128::from(length)));
+                                self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                                    self.usize_ty,
+                                    ValueFact::Const(length),
+                                )
+                            } else {
+                                meta.unwrap_or_else(|| {
+                                    let cid = self.func.add_const(ConstData::Scalar(0));
+                                    self.func.append_inst(
+                                        self.bb,
+                                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                                        self.usize_ty,
+                                        ValueFact::Const(0),
+                                    )
+                                })
+                            };
+                            let trim = from.saturating_add(*to);
+                            if trim == 0 {
+                                orig_len
+                            } else {
+                                let tcid = self.func.add_const(ConstData::Scalar(u128::from(trim)));
+                                let tc = self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::Const, AliasDomain::NONE, tcid.0, 0, 0),
+                                    self.usize_ty,
+                                    ValueFact::Const(trim),
+                                );
+                                self.emit_binop(BinaryOp::Sub, orig_len, tc, self.usize_ty)
+                            }
+                        } else {
+                            let fixed = to.saturating_sub(*from);
+                            let cid = self.func.add_const(ConstData::Scalar(u128::from(fixed)));
+                            self.func.append_inst(
+                                self.bb,
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                                self.usize_ty,
+                                ValueFact::Const(fixed),
+                            )
+                        };
+                        meta = Some(new_len);
+                    } else {
+                        meta = None;
+                    }
                     cur_ty = *result_ty;
                 }
             }
         }
+        Ok((addr, meta, alias))
+    }
+
+    fn try_emit_uniform_splat_stores(
+        &mut self,
+        ops: &[Operand],
+        elem_ty: TyId,
+        stride: u64,
+        dst_addr: ValueId,
+        dst_alias: AliasDomain,
+    ) -> Result<bool, BuildError> {
+        let total_bytes = (ops.len() as u64).saturating_mul(stride);
+        if ops.len() < 2
+            || !matches!(stride, 1 | 2 | 4)
+            || total_bytes < 8
+            || total_bytes > 64
+            || !total_bytes.is_multiple_of(8)
+            || !matches!(
+                self.func.types.shape(elem_ty),
+                TypeShape::Int { .. } | TypeShape::Bool
+            )
+        {
+            return Ok(false);
+        }
+        let first = &ops[0];
+        if !ops[1..].iter().all(|o| o == first) {
+            return Ok(false);
+        }
+        let elem_val = self.lower_operand(first)?;
+        self.emit_word_splat_stores(elem_val, stride, total_bytes, dst_addr, dst_alias);
+        Ok(true)
+    }
+
+    /// Broadcast a 1/2/4-byte integer element into a 64-bit word via a single multiply
+    /// (`(elem & mask) * 0x0101_0101_0101_0101`) and emit `total_bytes / 8` aligned 8-byte stores.
+    /// Replaces 16/32-byte scalar store storms in `_mm_set1_epi8` / `_mm256_set1_epi8` and
+    /// eliminates x86-64 Store-to-Load Forwarding stalls.
+    fn emit_word_splat_stores(
+        &mut self,
+        elem_val: ValueId,
+        stride: u64,
+        total_bytes: u64,
+        dst_addr: ValueId,
+        dst_alias: AliasDomain,
+    ) {
+        let u64_ty = self.func.types.intern(
+            TypeShape::Int {
+                width: kfrc_body::IntegerWidth::W64,
+                signed: false,
+            },
+            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+        );
+        let widened = self.func.append_inst(
+            self.bb,
+            InstRec::new(
+                Opcode::Cast,
+                AliasDomain::NONE,
+                encode_cast(CastKind::IntToInt),
+                elem_val.0,
+                0,
+            ),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        let (mask_val, mult_val) = match stride {
+            1 => (0xffu64, 0x0101_0101_0101_0101u64),
+            2 => (0xffffu64, 0x0001_0001_0001_0001u64),
+            _ => (0xffff_ffffu64, 0x0000_0001_0000_0001u64),
+        };
+        let mcid = self.func.add_const(ConstData::Scalar(u128::from(mask_val)));
+        let mask_c = self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, mcid.0, 0, 0),
+            u64_ty,
+            ValueFact::Const(mask_val),
+        );
+        let masked = self.emit_binop(BinaryOp::BitAnd, widened, mask_c, u64_ty);
+        let kcid = self.func.add_const(ConstData::Scalar(u128::from(mult_val)));
+        let mult_c = self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, kcid.0, 0, 0),
+            u64_ty,
+            ValueFact::Const(mult_val),
+        );
+        let word = self.emit_binop(BinaryOp::Mul, masked, mult_c, u64_ty);
+        let mut off = 0u64;
+        while off < total_bytes {
+            let faddr = self.field_addr(dst_addr, dst_alias, off, u64_ty);
+            self.func.append_inst(
+                self.bb,
+                InstRec::new(Opcode::Store, dst_alias, 0, faddr.0, word.0),
+                self.unit_ty,
+                ValueFact::Unknown,
+            );
+            off += 8;
+        }
+    }
+
+    fn operand_address(&mut self, op: &Operand) -> Result<(ValueId, AliasDomain), BuildError> {
+        if let Operand::Copy(p) | Operand::Move(p) = op
+            && self.can_place_address(*p)
+        {
+            return self.place_address(*p);
+        }
+        let ty = self.operand_ty(op);
+        let sa = self
+            .func
+            .types
+            .size_align(ty)
+            .unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
+        let slot_idx = self.func.slots.len() as u32;
+        let alias = AliasDomain::local(slot_idx);
+        let slot = self.func.add_slot(StackSlotDecl {
+            ty,
+            size: sa.size as u32,
+            align: sa.align.max(16) as u32,
+            alias,
+            is_indirect_ret: false,
+            name: None,
+        });
+        let pty = self
+            .func
+            .types
+            .table
+            .intern(TypeShape::PlaceAddress { pointee: ty });
+        let addr = self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+            pty,
+            ValueFact::NonNull,
+        );
+        self.store_operand_to_addr(op, addr, ty, alias)?;
         Ok((addr, alias))
     }
 

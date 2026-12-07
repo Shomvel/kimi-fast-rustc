@@ -23,7 +23,6 @@ use kfrc_body::{
 };
 
 use crate::alias::{AliasDomain, EscapeState, write_may_clobber_read};
-use crate::eval::eval_binop;
 use crate::ir::{
     BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
     TrapKind, ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
@@ -47,6 +46,10 @@ pub trait CalleeProvider {
     fn is_always_inline(&self, _symbol: &str) -> bool {
         false
     }
+    /// True if the callee is marked `#[inline]` (`InlineAttr::Hint`) in Rust source.
+    fn is_hint_inline(&self, _symbol: &str) -> bool {
+        false
+    }
 }
 
 /// Empty provider when optimizing a single function in isolation.
@@ -67,6 +70,7 @@ pub struct MapCalleeProvider<'a> {
     pub sole_call_sites: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub no_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub always_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
+    pub hint_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
 }
 
 impl CalleeProvider for MapCalleeProvider<'_> {
@@ -86,11 +90,15 @@ impl CalleeProvider for MapCalleeProvider<'_> {
     fn is_always_inline(&self, symbol: &str) -> bool {
         self.always_inline.is_some_and(|set| set.contains(symbol))
     }
+    fn is_hint_inline(&self, symbol: &str) -> bool {
+        self.hint_inline.is_some_and(|set| set.contains(symbol))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForwardStats {
     pub calls_inlined: u32,
+    pub calls_devirtualized: u32,
     pub dead_callee_blocks_skipped: u32,
     pub constants_folded: u32,
     pub aggregates_folded: u32,
@@ -147,6 +155,7 @@ pub fn fused_forward_reduce(
     out.indirect_abis = input.indirect_abis.clone();
     out.intrinsics = input.intrinsics.clone();
     out.data_objects = input.data_objects.clone();
+    out.deref_args = input.deref_args.clone();
 
     // Map old ValueId -> new ValueId in `out`.
     let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.insts.len()];
@@ -183,6 +192,7 @@ pub fn fused_forward_reduce(
     let mut gvn_by_block: Vec<HashMap<GvnKey, ValueId>> = vec![HashMap::default(); out.blocks.len()];
     let mut mem_by_block: Vec<HashMap<MemLocKey, CachedMemVal>> =
         vec![HashMap::default(); out.blocks.len()];
+    let mut escape_by_block: Vec<EscapeState> = vec![EscapeState::EMPTY; out.blocks.len()];
     let mut path_by_block: Vec<PathFacts> = vec![PathFacts::default(); out.blocks.len()];
     let input_preds = input.predecessors();
     // Track canonical shared cold trap blocks for Cold TailMerge (Issue #24 P1.5).
@@ -240,6 +250,13 @@ pub fn fused_forward_reduce(
             HashMap::default()
         };
         let mut cur_escape = input.blocks[old_bb.index()].escape_in;
+        for &p_old in &reachable_preds {
+            if let Some(p_new) = block_map[p_old.index()]
+                && p_new.index() < escape_by_block.len()
+            {
+                cur_escape = cur_escape.merge(escape_by_block[p_new.index()]);
+            }
+        }
         let mut aborted_unreachable = false;
 
         for &old_v in &input.blocks[old_bb.index()].insts {
@@ -279,16 +296,39 @@ pub fn fused_forward_reduce(
             }
 
             // 2. On-the-fly Partial-Evaluation Inlining (Issue #24 P0.3)!
-            if enable_inline && rec.op == Opcode::Call {
-                let callee_decl = &input.callees[rec.aux as usize];
-                if callee_decl.symbol != input.symbol
-                    && let Some(callee_fn) = callees.get_body(&callee_decl.symbol)
+            //    Also devirtualizes `CallIndirect(SymbolAddr(sym), args)` on the fly so closures
+            //    (e.g. `hashbrown` key-equality) inline in the VERY SAME pass!
+            let direct_callee_sym: Option<(String, Vec<ValueId>)> = if !enable_inline {
+                None
+            } else if rec.op == Opcode::Call {
+                let sym = input.callees[rec.aux as usize].symbol.clone();
+                let args = input
+                    .extra_slice(rec.a, rec.b)
+                    .iter()
+                    .map(|&raw| resolve_val(&val_map, ValueId(raw)))
+                    .collect();
+                Some((sym, args))
+            } else if rec.op == Opcode::CallIndirect {
+                let slice = input.extra_slice(rec.a, rec.b);
+                if let Some(&fn_raw) = slice.first() {
+                    let fn_v = resolve_val(&val_map, ValueId(fn_raw));
+                    resolve_static_callee_symbol(&out, fn_v).map(|sym| {
+                        let args = slice[1..]
+                            .iter()
+                            .map(|&raw| resolve_val(&val_map, ValueId(raw)))
+                            .collect();
+                        (sym, args)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((callee_sym, args)) = direct_callee_sym {
+                if callee_sym != input.symbol
+                    && let Some(callee_fn) = callees.get_body(&callee_sym)
                 {
-                    let args: Vec<ValueId> = input
-                        .extra_slice(rec.a, rec.b)
-                        .iter()
-                        .map(|&raw| resolve_val(&val_map, ValueId(raw)))
-                        .collect();
                     let has_const_or_variant = args.iter().any(|&a| {
                         matches!(
                             out.fact(a),
@@ -298,13 +338,14 @@ pub fn fused_forward_reduce(
                     let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
                     let in_cold = input.blocks[old_bb.index()].is_cold;
                     let summary = callees
-                        .get_summary(&callee_decl.symbol)
+                        .get_summary(&callee_sym)
                         .cloned()
                         .unwrap_or_else(|| FunctionSummary::compute(callee_fn));
 
-                    let is_no_inline = callees.is_no_inline(&callee_decl.symbol);
-                    let is_always_inline = callees.is_always_inline(&callee_decl.symbol);
-                    let is_sole = callees.is_sole_call_site(&callee_decl.symbol);
+                    let is_no_inline = callees.is_no_inline(&callee_sym);
+                    let is_always_inline = callees.is_always_inline(&callee_sym);
+                    let is_hint_inline = callees.is_hint_inline(&callee_sym);
+                    let is_sole = callees.is_sole_call_site(&callee_sym);
                     let caller_not_huge = out.insts.len() <= 400;
                     let const_switch_collapse = has_const_or_variant
                         && summary.switches_on_param
@@ -321,15 +362,50 @@ pub fn fused_forward_reduce(
                         && summary.hot_insts <= 30
                         && summary.block_count <= 10
                         && out.insts.len() <= 1600;
+                    let loop_hint_leaf = in_loop
+                        && !in_cold
+                        && is_hint_inline
+                        && !summary.has_loops
+                        && ((summary.atomic_or_leaf_dispatcher
+                            && summary.hot_insts <= 96
+                            && summary.block_count <= 10)
+                            || (summary.hot_insts <= 64 && summary.block_count <= 8))
+                        && out.insts.len() <= 4000;
+                    // Small single/two-block leaf helpers (e.g. `slice::split_at_unchecked`,
+                    // `Rng::gen_u64`, `ChunksExact::next`) shrink caller after SROA.
+                    let tiny_leaf_helper = !in_cold
+                        && !summary.has_loops
+                        && summary.block_count <= 2
+                        && summary.hot_insts <= 26
+                        && out.insts.len() <= 2400;
+                    // Small constant-arg helper in a hot loop (e.g. `Rng::gen_mod_u64(1_000_000)`)
+                    // unlocks compile-time division/modulo folding even with a cold retry loop!
+                    let loop_const_helper = in_loop
+                        && !in_cold
+                        && has_const_or_variant
+                        && is_hint_inline
+                        && summary.hot_insts <= 48
+                        && summary.block_count <= 10
+                        && out.insts.len() <= 1600;
+                    let always_inline_ok = is_always_inline
+                        && !summary.has_loops
+                        && (summary.live_insts <= 36
+                            || (!in_cold
+                                && summary.live_insts <= 90
+                                && (out.insts.len() <= 800
+                                    || (in_loop && out.insts.len() <= 4000)))
+                            || (!in_cold
+                                && summary.atomic_or_leaf_dispatcher
+                                && summary.live_insts <= 160
+                                && (out.insts.len() <= 1200
+                                    || (in_loop && out.insts.len() <= 4000))));
                     let profitable = if is_no_inline {
                         // Respect Rust `#[inline(never)]` and `#[cold]` slow-path boundaries
                         // (`grow_amortized`, `alloc_layout_slow`, `reserve_internal_or_panic`, etc.)!
                         false
-                    } else if is_always_inline
-                        && !summary.has_loops
-                        && (summary.live_insts <= 32
-                            || (!in_cold && summary.live_insts <= 60 && out.insts.len() <= 450))
-                    {
+                    } else if always_inline_ok {
+                        true
+                    } else if loop_hint_leaf || tiny_leaf_helper || loop_const_helper {
                         true
                     } else if in_cold {
                         // In cold blocks, inline trivial/pure wrappers, small sole-call-site helpers,
@@ -358,6 +434,7 @@ pub fn fused_forward_reduce(
                             &args,
                             ty,
                             &mut gvn,
+                            &mut cur_escape,
                             &mut stats,
                         )
                     {
@@ -368,8 +445,19 @@ pub fn fused_forward_reduce(
                         }
                         if summary.may_write_memory {
                             mem_cache.clear();
+                        } else {
+                            mem_cache.retain(|_, cached| {
+                                !write_may_clobber_read(
+                                    AliasDomain::SHARED_UNKNOWN,
+                                    cached.domain,
+                                    cur_escape,
+                                )
+                            });
                         }
                         val_map[old_v.index()] = ret_val;
+                        if rec.op == Opcode::CallIndirect {
+                            stats.calls_devirtualized += 1;
+                        }
                         stats.calls_inlined += 1;
                         continue;
                     }
@@ -382,13 +470,32 @@ pub fn fused_forward_reduce(
                 &mut out,
                 cur_bb,
                 old_v,
+                ty,
+                None,
                 &val_map,
                 &mut gvn,
                 &path_facts,
                 &mut mem_cache,
                 &mut cur_escape,
+                callees,
                 &mut stats,
             );
+            let nocapture_mask = if new_v.index() < out.insts.len()
+                && out.inst(new_v).op == Opcode::Call
+            {
+                let cid = out.inst(new_v).aux as usize;
+                let cdecl = &out.callees[cid];
+                if cdecl.atomic_kind.is_none() {
+                    callees
+                        .get_summary(&cdecl.symbol)
+                        .map_or(0, |s| s.nocapture_mask)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            out.mark_inst_escapes_with_nocapture(new_v, &mut cur_escape, nocapture_mask);
             val_map[old_v.index()] = new_v;
         }
 
@@ -401,9 +508,13 @@ pub fn fused_forward_reduce(
         if start_bb.index() >= mem_by_block.len() {
             mem_by_block.resize_with(start_bb.index() + 1, HashMap::default);
         }
+        if start_bb.index() >= escape_by_block.len() {
+            escape_by_block.resize_with(start_bb.index() + 1, || EscapeState::EMPTY);
+        }
         gvn_by_block[start_bb.index()] = gvn;
         path_by_block[start_bb.index()] = path_facts;
         mem_by_block[start_bb.index()] = mem_cache;
+        escape_by_block[start_bb.index()] = cur_escape;
         block_tail[old_bb.index()] = Some(cur_bb);
         if aborted_unreachable {
             aborted_old_block[old_bb.index()] = true;
@@ -486,12 +597,32 @@ pub fn fused_forward_reduce(
                     // Cold TailMerge: collapse identical empty Trap target blocks into one shared cold trap!
                     tt = maybe_merge_cold_trap(&mut out, tt, &mut cold_trap_blocks, &mut stats);
                     et = maybe_merge_cold_trap(&mut out, et, &mut cold_trap_blocks, &mut stats);
-                    // `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`! Eliminates 27B of
-                    // `Ordering` materialization (`seta/setb/sub/and/test`) in `binary_search`!
-                    let final_cond = if out.inst(c).op == Opcode::BinOp
-                        && decode_binop(out.inst(c).aux) == BinaryOp::Cmp
+                    // 1) Unwrap widening `Cast(IntToInt, inner)` (e.g. `bool -> isize/u8/u64`):
+                    //    `x != 0` iff `zext/sext(x) != 0`! Eliminates `setne + movzx + test` on
+                    //    every Rust `Option`/`Result`/iterator branch!
+                    let c_unwrapped = if out.inst(c).op == Opcode::Cast
+                        && decode_cast(out.inst(c).aux) == CastKind::IntToInt
                     {
-                        let crec = out.inst(c);
+                        let inner = ValueId(out.inst(c).a);
+                        if let (Some((sbits, _)), Some((dbits, _))) = (
+                            out.scalar_int_info(out.ty(inner)),
+                            out.scalar_int_info(out.ty(c)),
+                        ) && sbits <= dbits
+                            && dbits <= 64
+                        {
+                            inner
+                        } else {
+                            c
+                        }
+                    } else {
+                        c
+                    };
+                    // 2) `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`! Eliminates 27B of
+                    // `Ordering` materialization (`seta/setb/sub/and/test`) in `binary_search`!
+                    let final_cond = if out.inst(c_unwrapped).op == Opcode::BinOp
+                        && decode_binop(out.inst(c_unwrapped).aux) == BinaryOp::Cmp
+                    {
+                        let crec = out.inst(c_unwrapped);
                         let bool_ty = out.types.table.intern(kfrc_body::TypeShape::Bool);
                         let mut nrec = InstRec::new(
                             Opcode::BinOp,
@@ -506,7 +637,7 @@ pub fn fused_forward_reduce(
                         stats.constants_folded += 1;
                         out.append_inst(cur_bb, nrec, bool_ty, ValueFact::Unknown)
                     } else {
-                        c
+                        c_unwrapped
                     };
                     Terminator::Branch {
                         cond: final_cond,
@@ -1026,23 +1157,9 @@ fn known_discriminant_of(func: &Function, v: ValueId) -> Option<u64> {
                 kfrc_body::TagEncoding::Single { discriminant, .. } => Some(*discriminant as u64),
                 kfrc_body::TagEncoding::Direct { .. } => Some(c),
                 kfrc_body::TagEncoding::Empty => None,
-                kfrc_body::TagEncoding::Niche {
-                    untagged_variant,
-                    niche_start,
-                    ..
-                } => {
-                    let is_niche = u128::from(c) == *niche_start;
-                    let var = if is_niche {
-                        if *untagged_variant == 0 { 1 } else { 0 }
-                    } else {
-                        *untagged_variant
-                    };
-                    Some(
-                        func.types
-                            .semantic()
-                            .discriminant(cur_ty, var)
-                            .map_or(u64::from(var), |d| d as u64),
-                    )
+                kfrc_body::TagEncoding::Niche { .. } => {
+                    crate::abi::decode_niche_variant(&func.types, cur_ty, u128::from(c))
+                        .map(|(_, d)| d)
                 }
             };
         }
@@ -1282,27 +1399,38 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
                 .copied()
                 .filter(|&v| !func.inst(v).is_dead())
                 .collect();
-            if live_insts.len() > 2 {
+            if live_insts.len() > 4 {
                 continue;
             }
             // No live instruction defined inside `join` may be used in any other block
-            // (otherwise threading a predecessor past `join` breaks SSA dominance!).
+            // OR passed as an outgoing edge arg (otherwise threading a predecessor past
+            // `join` copies that edge arg into `p_bb` and breaks SSA dominance!).
             let inst_used_externally = live_insts.iter().any(|lv| {
                 use_blocks
                     .get(lv)
                     .is_some_and(|ubbs| ubbs.iter().any(|&u| u != join))
             });
-            if inst_used_externally {
+            let mut edge_arg_uses_join_inst = false;
+            blk.term.for_each_target(|t| {
+                for &a in func.edge_arg_slice(t.args) {
+                    if live_insts.contains(&a) {
+                        edge_arg_uses_join_inst = true;
+                    }
+                }
+            });
+            if inst_used_externally || edge_arg_uses_join_inst {
                 continue;
             }
 
-            // Recognize `join` as either:
-            // (a) Empty block branching/switching directly on `join.params[bp_pi]`
-            // (b) Block computing `d = Discriminant(join.params[bp_pi])` (and optional `Eq/Ne(d, c)`)
-            //     and branching/switching on `d` (or `Eq/Ne`).
+            // Recognize `join` as:
+            // (a) Direct branch/switch on `join.params[bp_pi]` (or widening `Cast(IntToInt, bp)`)
+            // (b) `d = Discriminant(join.params[bp_pi])` (with optional `Eq/Ne(d, Const(k))` & widening Cast)
+            // (c) `c = BinOp(Eq|Ne, join.params[bp_pi], Const(k))` (with optional widening Cast)
+            //     — matches EVERY Rust niche-optimized `Option<&T>` / `Option<&[u8]>` iterator merge!
             enum JoinTest {
                 DirectScalar { bp_pi: usize },
                 Discriminant { bp_pi: usize, cmp: Option<(BinaryOp, u64)> },
+                ScalarCmp { bp_pi: usize, op: BinaryOp, rhs: u64 },
             }
 
             let term_val = match &blk.term {
@@ -1310,43 +1438,72 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
                 Terminator::Switch { discriminant, .. } => *discriminant,
                 _ => continue,
             };
+            // Ensure every non-Const instruction in `join` is pure and part of the test chain.
+            if live_insts.iter().any(|&v| {
+                !matches!(
+                    func.inst(v).op,
+                    Opcode::Const | Opcode::Copy | Opcode::Cast | Opcode::Discriminant | Opcode::BinOp
+                )
+            }) {
+                continue;
+            }
 
-            let join_test = if live_insts.is_empty() {
-                let Some(bp_pi) = blk.params.iter().position(|&p| p == term_val) else {
-                    continue;
-                };
+            // Unwrap optional widening `Cast(IntToInt)` / `Copy` from `term_val`.
+            let mut cur_test = term_val;
+            for _ in 0..2 {
+                let r = func.inst(cur_test);
+                if r.op == Opcode::Copy {
+                    cur_test = ValueId(r.a);
+                } else if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt {
+                    let inner = ValueId(r.a);
+                    if let (Some((sb, _)), Some((db, _))) = (
+                        func.scalar_int_info(func.ty(inner)),
+                        func.scalar_int_info(func.ty(cur_test)),
+                    ) && sb <= db
+                        && db <= 64
+                    {
+                        cur_test = inner;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let join_test = if let Some(bp_pi) = blk.params.iter().position(|&p| p == cur_test) {
                 JoinTest::DirectScalar { bp_pi }
-            } else if live_insts.len() == 1 {
-                let d_v = live_insts[0];
-                let d_rec = func.inst(d_v);
-                if d_v == term_val
-                    && d_rec.op == Opcode::Discriminant
-                    && d_rec.uses <= 1
-                    && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == d_rec.a)
+            } else {
+                let trec = func.inst(cur_test);
+                if trec.op == Opcode::Discriminant
+                    && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == trec.a)
                 {
                     JoinTest::Discriminant { bp_pi, cmp: None }
-                } else {
-                    continue;
-                }
-            } else {
-                // `live_insts.len() == 2`: `d = Discriminant(bp); c = BinOp(Eq|Ne, d, Const(k))`
-                let d_v = live_insts[0];
-                let c_v = live_insts[1];
-                let d_rec = func.inst(d_v);
-                let c_rec = func.inst(c_v);
-                if c_v == term_val
-                    && d_rec.op == Opcode::Discriminant
-                    && d_rec.uses <= 1
-                    && c_rec.op == Opcode::BinOp
-                    && c_rec.uses <= 1
-                    && matches!(decode_binop(c_rec.aux), BinaryOp::Eq | BinaryOp::Ne)
-                    && c_rec.a == d_v.0
-                    && let Some(k) = const_scalar_of(func, ValueId(c_rec.b))
-                    && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == d_rec.a)
+                } else if trec.op == Opcode::BinOp
+                    && matches!(decode_binop(trec.aux), BinaryOp::Eq | BinaryOp::Ne)
                 {
-                    JoinTest::Discriminant {
-                        bp_pi,
-                        cmp: Some((decode_binop(c_rec.aux), k)),
+                    let op = decode_binop(trec.aux);
+                    let lhs = ValueId(trec.a);
+                    let rhs = ValueId(trec.b);
+                    let (var_v, k) = if let Some(kv) = const_scalar_of(func, rhs) {
+                        (lhs, kv)
+                    } else if let Some(kv) = const_scalar_of(func, lhs) {
+                        (rhs, kv)
+                    } else {
+                        continue;
+                    };
+                    if let Some(bp_pi) = blk.params.iter().position(|&p| p == var_v) {
+                        JoinTest::ScalarCmp { bp_pi, op, rhs: k }
+                    } else if func.inst(var_v).op == Opcode::Discriminant
+                        && let Some(bp_pi) =
+                            blk.params.iter().position(|&p| p.0 == func.inst(var_v).a)
+                    {
+                        JoinTest::Discriminant {
+                            bp_pi,
+                            cmp: Some((op, k)),
+                        }
+                    } else {
+                        continue;
                     }
                 } else {
                     continue;
@@ -1354,7 +1511,9 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
             };
 
             let bp_pi = match join_test {
-                JoinTest::DirectScalar { bp_pi } | JoinTest::Discriminant { bp_pi, .. } => bp_pi,
+                JoinTest::DirectScalar { bp_pi }
+                | JoinTest::Discriminant { bp_pi, .. }
+                | JoinTest::ScalarCmp { bp_pi, .. } => bp_pi,
             };
 
             // Collect distinct successor targets (none self-looping).
@@ -1372,9 +1531,27 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
             }
 
             // Evaluate whether an incoming `arg` resolves `join`'s terminator to a known constant target.
+            let is_arg_nonzero = |arg: ValueId| -> bool {
+                matches!(
+                    func.fact(arg),
+                    ValueFact::NonNull
+                        | ValueFact::UnsignedRange { min: 1.., .. }
+                        | ValueFact::SignedRange { min: 1.., .. }
+                ) || matches!(func.inst(arg).op, Opcode::SlotAddr | Opcode::SymbolAddr)
+            };
             let eval_target = |arg: ValueId| -> Option<JumpTarget> {
                 let val = match join_test {
-                    JoinTest::DirectScalar { .. } => const_scalar_of(func, arg)?,
+                    JoinTest::DirectScalar { .. } => {
+                        if let Some(c) = const_scalar_of(func, arg) {
+                            c
+                        } else if matches!(func.blocks[join.index()].term, Terminator::Branch { .. })
+                            && is_arg_nonzero(arg)
+                        {
+                            1
+                        } else {
+                            return None;
+                        }
+                    }
                     JoinTest::Discriminant { cmp, .. } => {
                         let d = known_discriminant_of(func, arg)?;
                         match cmp {
@@ -1382,6 +1559,23 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
                             Some((BinaryOp::Eq, k)) => u64::from(d == k),
                             Some((BinaryOp::Ne, k)) => u64::from(d != k),
                             _ => return None,
+                        }
+                    }
+                    JoinTest::ScalarCmp { op, rhs, .. } => {
+                        if let Some(c) = const_scalar_of(func, arg) {
+                            match op {
+                                BinaryOp::Eq => u64::from(c == rhs),
+                                BinaryOp::Ne => u64::from(c != rhs),
+                                _ => return None,
+                            }
+                        } else if rhs == 0 && is_arg_nonzero(arg) {
+                            match op {
+                                BinaryOp::Eq => 0,
+                                BinaryOp::Ne => 1,
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
                         }
                     }
                 };
@@ -2449,7 +2643,14 @@ fn simplify_diamond_branches(func: &mut Function, stats: &mut ForwardStats) {
         let mut remapped: HashMap<ValueId, ValueId> = HashMap::default();
         for (old_v, data, ty) in t_consts.into_iter().chain(e_consts) {
             let fact = match data {
-                ConstData::Scalar(c) => ValueFact::Const(c as u64),
+                ConstData::Scalar(c)
+                    if !func
+                        .types
+                        .size_align(ty)
+                        .is_some_and(|sa| sa.size > 8) =>
+                {
+                    ValueFact::Const(c as u64)
+                }
                 _ => ValueFact::Unknown,
             };
             let cid = func.add_const(data);
@@ -2657,20 +2858,488 @@ fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool)> {
     None
 }
 
-/// Full Field-Level SROA + Multi-Store SSA Mem2Reg + Dead-Slot DSE for unescaped `Local` slots!
+/// Full Field-Level SROA + CopyBytes/Pair Splitting + Multi-Store SSA Mem2Reg + Dead-Slot DSE
+/// for unescaped `Local` slots!
 /// Promotes both whole scalar slots (`char`/`u32`, pointers, loop vars) AND disjoint constant-offset
-/// struct/tuple/Option/Result fields accessed via `FieldAddr`, zeroing any fully-promoted stack slot.
-/// Iterates up to 4 fixed-point passes so nested closure captures (`S_f -> S_closure -> S_c`)
-/// unwrap and promote completely in one round!
+/// struct/tuple/Option/Result fields accessed via `FieldAddr` or copied via `CopyBytes` chains,
+/// zeroing any fully-promoted stack slot.
 fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
-    for _pass in 0..4 {
-        if !promote_local_slots_once(func, stats) {
+    for _pass in 0..5 {
+        let split = sroa_split_slot_copies_and_pairs(func, stats);
+        let promoted = promote_local_slots_once(func, stats);
+        if !split && !promoted {
             break;
         }
     }
+}
+
+/// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
+/// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
+///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
+/// 2. Splits constant-size `CopyBytes(dst, src, N)` (`1 <= N <= 64`) touching at least one local
+///    slot into exact per-field `Load`s followed by `Store`s (filling any padding gaps with
+///    aligned `{8,4,2,1}` integer chunks so every byte is preserved), eliminating the `CopyBytes`
+///    blocker so `promote_local_slots_once` can promote the entire temporary copy chain into SSA!
+fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStats) -> bool {
+    let n_slots = func.slots.len();
+    if n_slots == 0 {
+        return false;
+    }
+    let mut changed_any = false;
+    let u8_ty = func.types.table.intern(TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W8,
+        signed: false,
+    });
+    let u16_ty = func.types.table.intern(TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W16,
+        signed: false,
+    });
+    let u32_ty = func.types.table.intern(TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W32,
+        signed: false,
+    });
+    let u64_ty = func.types.table.intern(TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W64,
+        signed: false,
+    });
+
+    // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
+    // field layouts hop-by-hop before any unguided fallback runs.
+    for iter in 0..4 {
+        let guided_only = iter < 3;
+        let rpo = func.compute_rpo();
+        let n_insts = func.insts.len();
+        let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; n_insts];
+        for &bb in &rpo {
+            for &v in &func.blocks[bb.index()].insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::SlotAddr => {
+                        let si = rec.aux as usize;
+                        if si < n_slots {
+                            exact_slot_off[v.index()] = Some((si, 0));
+                        }
+                    }
+                    Opcode::Copy => {
+                        exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
+                    }
+                    Opcode::Cast
+                        if matches!(
+                            decode_cast(rec.aux),
+                            CastKind::PtrToPtr | CastKind::Transmute
+                        ) =>
+                    {
+                        exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
+                    }
+                    Opcode::MakeAggregate if rec.b == 1 => {
+                        let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
+                        if func.types.size_align(func.ty(v)).map(|s| s.size)
+                            == func.types.size_align(func.ty(f0)).map(|s| s.size)
+                        {
+                            exact_slot_off[v.index()] = exact_slot_off[f0.index()];
+                        }
+                    }
+                    Opcode::Field if rec.aux == 0 => {
+                        let base = ValueId(rec.a);
+                        if func.types.size_align(func.ty(v)).map(|s| s.size)
+                            == func.types.size_align(func.ty(base)).map(|s| s.size)
+                        {
+                            exact_slot_off[v.index()] = exact_slot_off[base.index()];
+                        }
+                    }
+                    Opcode::FieldAddr => {
+                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                            && let Some(off) = base_off.checked_add(rec.aux)
+                        {
+                            exact_slot_off[v.index()] = Some((si, off));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Collect observed `(off, sz, ty)` scalar/pair accesses per slot AND track which slots
+        // are escaped / `is_indirect_ret` / oversized (`> 32B`) so we NEVER wastefully split
+        // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
+        let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
+        let mut slot_non_promotable: Vec<bool> = func
+            .slots
+            .iter()
+            .map(|s| s.is_indirect_ret || s.size == 0 || s.size > 32)
+            .collect();
+        let mut slot_is_wide_vec: Vec<bool> = func
+            .slots
+            .iter()
+            .map(|s| s.size >= 32 && func.types.semantic().is_vector(s.ty))
+            .collect();
+        let mut has_simd_wide = false;
+        for &bb in &rpo {
+            let blk = &func.blocks[bb.index()];
+            if let Terminator::Return(Some(rv)) = blk.term
+                && let Some((si, _)) = exact_slot_off[rv.index()]
+            {
+                slot_non_promotable[si] = true;
+            }
+            blk.term.for_each_target(|t| {
+                for &arg in func.edge_arg_slice(t.args) {
+                    if let Some((si, _)) = exact_slot_off[arg.index()] {
+                        slot_non_promotable[si] = true;
+                    }
+                }
+            });
+            for &v in &blk.insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
+                    Opcode::Cast
+                        if matches!(
+                            decode_cast(rec.aux),
+                            CastKind::PtrToPtr | CastKind::Transmute
+                        ) => {}
+                    Opcode::MakeAggregate if rec.b == 1 => {}
+                    Opcode::Field if rec.aux == 0 => {}
+                    Opcode::CopyBytes => {}
+                    Opcode::Load => {
+                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                            && let Some(off) = base_off.checked_add(rec.aux)
+                        {
+                            let ty = func.ty(v);
+                            let sz = crate::summary::mem_access_bytes(func, ty);
+                            if matches!(sz, 1 | 2 | 4 | 8 | 16)
+                                && !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz)
+                            {
+                                slot_acc[si].push((off, sz, ty));
+                            }
+                        }
+                    }
+                    Opcode::Store => {
+                        if let Some((si, _)) = exact_slot_off[rec.b as usize] {
+                            slot_non_promotable[si] = true;
+                        }
+                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                            && let Some(off) = base_off.checked_add(rec.aux)
+                        {
+                            let ty = func.ty(ValueId(rec.b));
+                            let sz = crate::summary::mem_access_bytes(func, ty);
+                            if matches!(sz, 1 | 2 | 4 | 8 | 16)
+                                && !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz)
+                            {
+                                slot_acc[si].push((off, sz, ty));
+                            }
+                        }
+                    }
+                    Opcode::SimdWide => {
+                        has_simd_wide = true;
+                        func.for_each_operand(v, |op| {
+                            if op.is_valid()
+                                && op.index() < exact_slot_off.len()
+                                && let Some((si, _)) = exact_slot_off[op.index()]
+                            {
+                                slot_non_promotable[si] = true;
+                                slot_is_wide_vec[si] = true;
+                            }
+                        });
+                    }
+                    _ => {
+                        func.for_each_operand(v, |op| {
+                            if op.is_valid()
+                                && op.index() < exact_slot_off.len()
+                                && let Some((si, _)) = exact_slot_off[op.index()]
+                            {
+                                slot_non_promotable[si] = true;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        let is_disjoint = |slices: &[(u32, u32, TyId)]| -> bool {
+            let mut tmp: Vec<(u32, u32)> = slices.iter().map(|&(o, s, _)| (o, s)).collect();
+            tmp.sort_by_key(|&(o, _)| o);
+            for w in tmp.windows(2) {
+                if w[0].0.saturating_add(w[0].1) > w[1].0 {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let fill_gaps = |mut slices: Vec<(u32, u32, TyId)>, total: u32| -> Vec<(u32, u32, TyId)> {
+            slices.sort_by_key(|&(o, _, _)| o);
+            let mut full = Vec::with_capacity(slices.len() + 4);
+            let mut cursor = 0u32;
+            let push_gap = |full: &mut Vec<(u32, u32, TyId)>, mut from: u32, to: u32| {
+                while from < to {
+                    let rem = to - from;
+                    let (sz, ty) = if rem >= 8 {
+                        (8, u64_ty)
+                    } else if rem >= 4 {
+                        (4, u32_ty)
+                    } else if rem >= 2 {
+                        (2, u16_ty)
+                    } else {
+                        (1, u8_ty)
+                    };
+                    full.push((from, sz, ty));
+                    from += sz;
+                }
+            };
+            for (o, s, ty) in slices {
+                if o > cursor {
+                    push_gap(&mut full, cursor, o);
+                }
+                full.push((o, s, ty));
+                cursor = o + s;
+            }
+            if cursor < total {
+                push_gap(&mut full, cursor, total);
+            }
+            full
+        };
+
+        let mut iter_changed = false;
+        for &bb in &rpo {
+            let old_insts = func.blocks[bb.index()].insts.clone();
+            let mut new_insts = Vec::with_capacity(old_insts.len());
+            let mut block_modified = false;
+
+            for v in old_insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    new_insts.push(v);
+                    continue;
+                }
+
+                // 1) 16-byte Pair-Splitting SROA when a local slot has overlapping <=8B accesses!
+                if rec.op == Opcode::Store
+                    && let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                    && let Some(off) = base_off.checked_add(rec.aux)
+                {
+                    let val_id = ValueId(rec.b);
+                    let val_ty = func.ty(val_id);
+                    let val_op = func.inst(val_id).op;
+                    if single_reg_layout(func, val_ty) == Some((16, false))
+                        && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
+                        && slot_acc[si]
+                            .iter()
+                            .any(|&(o, s, _)| s <= 8 && o < off + 16 && o + s > off)
+                    {
+                        let w0 = func.alloc_inst(
+                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, val_id.0, 0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        let w1 = func.alloc_inst(
+                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, val_id.0, 0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        let s0 = func.alloc_inst(
+                            InstRec::new(Opcode::Store, rec.alias, rec.aux, rec.a, w0.0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        let s1 = func.alloc_inst(
+                            InstRec::new(Opcode::Store, rec.alias, rec.aux + 8, rec.a, w1.0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        func.insts[v.index()].mark_dead();
+                        new_insts.push(w0);
+                        new_insts.push(w1);
+                        new_insts.push(s0);
+                        new_insts.push(s1);
+                        block_modified = true;
+                        iter_changed = true;
+                        continue;
+                    }
+                }
+                if rec.op == Opcode::Load
+                    && let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                    && let Some(off) = base_off.checked_add(rec.aux)
+                {
+                    let load_ty = func.ty(v);
+                    if single_reg_layout(func, load_ty) == Some((16, false))
+                        && slot_acc[si]
+                            .iter()
+                            .any(|&(o, s, _)| s <= 8 && o < off + 16 && o + s > off)
+                    {
+                        let w0 = func.alloc_inst(
+                            InstRec::new(Opcode::Load, rec.alias, rec.aux, rec.a, 0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        let w1 = func.alloc_inst(
+                            InstRec::new(Opcode::Load, rec.alias, rec.aux + 8, rec.a, 0),
+                            u64_ty,
+                            ValueFact::Unknown,
+                        );
+                        func.insts[v.index()] =
+                            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0);
+                        new_insts.push(w0);
+                        new_insts.push(w1);
+                        new_insts.push(v);
+                        block_modified = true;
+                        iter_changed = true;
+                        continue;
+                    }
+                }
+
+                // 2) Constant-size `CopyBytes` Splitting SROA (only on non-cold blocks, <= 32B,
+                //    when at least one side is a promotable local slot — avoiding `.text` bloat
+                //    on large escaped/sret error structs!).
+                if rec.op == Opcode::CopyBytes && rec.b >= 3 && !func.blocks[bb.index()].is_cold {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    let dst = ValueId(args[0]);
+                    let src = ValueId(args[1]);
+                    let count = ValueId(args[2]);
+                    let total_opt = const_scalar_of(func, count)
+                        .and_then(|c| c.checked_mul(u64::from(rec.aux)));
+                    if let Some(total_u64) = total_opt
+                        && total_u64 >= 1
+                        && total_u64 <= 32
+                    {
+                        let total = total_u64 as u32;
+                        let dst_slot = exact_slot_off[dst.index()];
+                        let src_slot = exact_slot_off[src.index()];
+                        let any_promotable = dst_slot.is_some_and(|(si, _)| !slot_non_promotable[si])
+                            || src_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
+                        let is_wide_vec_slot = (total == 32 || total == 64)
+                            && (dst_slot.is_some_and(|(si, _)| slot_is_wide_vec[si])
+                                || src_slot.is_some_and(|(si, _)| slot_is_wide_vec[si]));
+                        if any_promotable && !is_wide_vec_slot {
+                            let gather = |slot_opt: Option<(usize, u32)>| -> Vec<(u32, u32, TyId)> {
+                                let mut out = Vec::new();
+                                if let Some((si, base)) = slot_opt {
+                                    for &(o, s, ty) in &slot_acc[si] {
+                                        if o >= base && o.saturating_add(s) <= base + total {
+                                            let rel = o - base;
+                                            if !out.iter().any(|&(ro, rs, _)| ro == rel && rs == s) {
+                                                out.push((rel, s, ty));
+                                            }
+                                        }
+                                    }
+                                }
+                                out
+                            };
+                            let src_rel = gather(src_slot);
+                            let dst_rel = gather(dst_slot);
+                            // Never split an opaque 32B/64B copy inside an AVX2/AVX-512 function
+                            // into 4×/8× 8-byte scalar loads/stores (causes Zen/Intel 20-cycle STLF
+                            // stalls and blocks `memcpyopt`'s `SimdWide` build-in-place!).
+                            let opaque_wide_vec = (total == 32 || total == 64)
+                                && has_simd_wide
+                                && src_rel.is_empty()
+                                && dst_rel.is_empty();
+                            let plan_seeds: Option<Vec<(u32, u32, TyId)>> = if opaque_wide_vec {
+                                None
+                            } else {
+                                match (!src_rel.is_empty(), !dst_rel.is_empty()) {
+                                    (true, true) => {
+                                        let mut union = src_rel.clone();
+                                        for &(ro, rs, ty) in &dst_rel {
+                                            if !union
+                                                .iter()
+                                                .any(|&(uo, us, _)| uo == ro && us == rs)
+                                            {
+                                                union.push((ro, rs, ty));
+                                            }
+                                        }
+                                        if is_disjoint(&union) {
+                                            Some(union)
+                                        } else if is_disjoint(&src_rel) && is_disjoint(&dst_rel) {
+                                            if dst_rel.len() > src_rel.len() {
+                                                Some(dst_rel)
+                                            } else {
+                                                Some(src_rel)
+                                            }
+                                        } else if is_disjoint(&src_rel) {
+                                            Some(src_rel)
+                                        } else if is_disjoint(&dst_rel) {
+                                            Some(dst_rel)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    (true, false) if is_disjoint(&src_rel) => Some(src_rel),
+                                    (false, true) if is_disjoint(&dst_rel) => Some(dst_rel),
+                                    (false, false)
+                                        if !guided_only
+                                            && src_slot.is_some()
+                                            && dst_slot.is_some()
+                                            && total <= 32 =>
+                                    {
+                                        Some(Vec::new())
+                                    }
+                                    _ => None,
+                                }
+                            };
+
+                            if let Some(seeds) = plan_seeds {
+                                let plan = fill_gaps(seeds, total);
+                                let src_alias = src_slot.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| {
+                                    func.slots[si].alias
+                                });
+                                let dst_alias = dst_slot.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| {
+                                    func.slots[si].alias
+                                });
+                                // Emit ALL loads before ALL stores (safe even if src/dst ever alias!).
+                                let mut loaded: Vec<(u32, ValueId, TyId)> =
+                                    Vec::with_capacity(plan.len());
+                                for &(rel_o, _, chunk_ty) in &plan {
+                                    let lv = func.alloc_inst(
+                                        InstRec::new(Opcode::Load, src_alias, rel_o, src.0, 0),
+                                        chunk_ty,
+                                        ValueFact::Unknown,
+                                    );
+                                    new_insts.push(lv);
+                                    loaded.push((rel_o, lv, chunk_ty));
+                                }
+                                for (rel_o, lv, chunk_ty) in loaded {
+                                    let sv = func.alloc_inst(
+                                        InstRec::new(Opcode::Store, dst_alias, rel_o, dst.0, lv.0),
+                                        chunk_ty,
+                                        ValueFact::Unknown,
+                                    );
+                                    new_insts.push(sv);
+                                }
+                                func.insts[v.index()].mark_dead();
+                                stats.dead_insts_removed += 1;
+                                block_modified = true;
+                                iter_changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                new_insts.push(v);
+            }
+
+            if block_modified {
+                func.blocks[bb.index()].insts = new_insts;
+            }
+        }
+
+        if iter_changed {
+            changed_any = true;
+            // Extend exact_slot_off next iteration if needed.
+        } else if !guided_only {
+            break;
+        }
+    }
+    changed_any
 }
 
 fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bool {
@@ -2933,8 +3602,9 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
                 if let (Some(l1), Some(l2)) = (slot_layout, single_reg_layout(func, ty)) {
                     // For 2-word (> 8B) types, require exact `ty == slot_ty` (handled above) so
                     // enum/struct word layouts never alias mismatched types; for 1-word (<= 8B)
-                    // types, allow exact `(size, signed)` or matching 4B/8B register width.
-                    l1.0 <= 8 && (l1 == l2 || (l1.0 == l2.0 && (l1.0 == 4 || l1.0 == 8)))
+                    // types, require exact `(size, signed)` so signed `i32` (sign-extended)
+                    // never aliases unsigned `u32` (zero-extended)!
+                    l1.0 <= 8 && l1 == l2
                 } else {
                     false
                 }
@@ -3240,15 +3910,20 @@ fn reduce_single_inst(
     out: &mut Function,
     bb: BlockId,
     old_v: ValueId,
+    ty: TyId,
+    alias_override: Option<AliasDomain>,
     val_map: &[ValueId],
     gvn: &mut HashMap<GvnKey, ValueId>,
     path_facts: &PathFacts,
     mem_cache: &mut HashMap<MemLocKey, CachedMemVal>,
     cur_escape: &mut EscapeState,
+    callees: &dyn CalleeProvider,
     stats: &mut ForwardStats,
 ) -> ValueId {
-    let rec = input.inst(old_v);
-    let ty = input.ty(old_v);
+    let mut rec = input.inst(old_v);
+    if let Some(a) = alias_override {
+        rec.alias = a;
+    }
     let fact = input.fact(old_v);
 
     match rec.op {
@@ -3257,7 +3932,21 @@ fn reduce_single_inst(
         Opcode::Const => {
             let data = input.consts[rec.aux as usize].clone();
             if let ConstData::Scalar(c) = data {
-                emit_const_scalar(out, bb, c as u64, ty, gvn)
+                if out
+                    .types
+                    .size_align(ty)
+                    .is_some_and(|sa| sa.size > 8)
+                {
+                    let cid = out.add_const(ConstData::Scalar(c));
+                    out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
+                        ty,
+                        ValueFact::Unknown,
+                    )
+                } else {
+                    emit_const_scalar(out, bb, c as u64, ty, gvn)
+                }
             } else {
                 let cid = out.add_const(data);
                 out.append_inst(
@@ -3354,8 +4043,9 @@ fn reduce_single_inst(
                     .semantic()
                     .discriminant(out.ty(base), var)
                     .unwrap_or(u128::from(var));
+                let dval = crate::abi::normalize_disc_for_ty(out, ty, disc);
                 stats.variants_folded += 1;
-                return emit_const_scalar(out, bb, disc as u64, ty, gvn);
+                return emit_const_scalar(out, bb, dval, ty, gvn);
             }
             // Fold `Discriminant(Const(c))` (e.g. `Ordering::Acquire`, `Level::Info`, `None`)!
             if let Some(c) = const_scalar_of(out, base) {
@@ -3363,27 +4053,17 @@ fn reduce_single_inst(
                 let disc = if let Some(el) = out.types.enums.get(&base_ty) {
                     match &el.encoding {
                         kfrc_body::TagEncoding::Single { discriminant, .. } => {
-                            Some(*discriminant as u64)
+                            Some(crate::abi::normalize_disc_for_ty(out, ty, *discriminant))
                         }
-                        kfrc_body::TagEncoding::Direct { .. } => Some(c),
+                        kfrc_body::TagEncoding::Direct { .. } => {
+                            Some(crate::abi::normalize_disc_for_ty(out, ty, u128::from(c)))
+                        }
                         kfrc_body::TagEncoding::Empty => None,
-                        kfrc_body::TagEncoding::Niche {
-                            untagged_variant,
-                            niche_start,
-                            ..
-                        } => {
-                            let is_niche = u128::from(c) == *niche_start;
-                            let var = if is_niche {
-                                if *untagged_variant == 0 { 1 } else { 0 }
-                            } else {
-                                *untagged_variant
-                            };
-                            Some(
-                                out.types
-                                    .semantic()
-                                    .discriminant(base_ty, var)
-                                    .map_or(u64::from(var), |d| d as u64),
-                            )
+                        kfrc_body::TagEncoding::Niche { .. } => {
+                            crate::abi::decode_niche_variant(&out.types, base_ty, u128::from(c))
+                                .map(|(_, d)| {
+                                    crate::abi::normalize_disc_for_ty(out, ty, u128::from(d))
+                                })
                         }
                     }
                 } else {
@@ -3524,8 +4204,20 @@ fn reduce_single_inst(
             let r = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.b)), gvn);
             let op = decode_binop(rec.aux);
 
-            if let (Some(lc), Some(rc)) = (const_scalar_of(out, l), const_scalar_of(out, r))
-                && let Ok(res) = eval_binop(op, lc, rc, rec.is_signed())
+            let int_info = out
+                .scalar_int_info(out.ty(l))
+                .filter(|&(bits, _)| bits > 0 && bits <= 64);
+            let is_int_64 = int_info.is_some();
+
+            if let Some((int_bits, int_ty_signed)) = int_info
+                && let (Some(lc), Some(rc)) = (const_scalar_of(out, l), const_scalar_of(out, r))
+                && let Ok(res) = crate::eval::eval_binop_typed(
+                    op,
+                    lc,
+                    rc,
+                    int_bits,
+                    rec.is_signed() || int_ty_signed,
+                )
             {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, res, ty, gvn);
@@ -3581,8 +4273,12 @@ fn reduce_single_inst(
                 }
             }
 
-            // Strength reduction & algebraic identities!
-            if let Some(rc) = const_scalar_of(out, r) {
+            // Strength reduction & algebraic identities (strictly for `<= 64`-bit integers,
+            // NEVER for IEEE-754 floats or 128-bit integers)!
+            if let Some((int_bits, _)) = int_info
+                && let Some(rc) = const_scalar_of(out, r)
+            {
+                let int_bits_u64 = u64::from(int_bits);
                 match op {
                     BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Sub | BinaryOp::SubUnchecked
                     | BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor
@@ -3602,8 +4298,10 @@ fn reduce_single_inst(
                         stats.constants_folded += 1;
                         return emit_const_scalar(out, bb, 0, ty, gvn);
                     }
-                    // `x * 2^k` -> `x << k`
-                    BinaryOp::Mul | BinaryOp::MulUnchecked if rc.is_power_of_two() => {
+                    // `x * 2^k` -> `x << k` (only when `k < int_bits`)
+                    BinaryOp::Mul | BinaryOp::MulUnchecked
+                        if rc.is_power_of_two() && (rc.trailing_zeros() as u64) < int_bits_u64 =>
+                    {
                         let shift = rc.trailing_zeros() as u64;
                         let sh_val = emit_const_scalar(out, bb, shift, ty, gvn);
                         let mut nrec = InstRec::new(
@@ -3617,9 +4315,11 @@ fn reduce_single_inst(
                         stats.constants_folded += 1;
                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                     }
-                    // Unsigned `x / 2^k` -> `x >> k`
+                    // Unsigned `x / 2^k` -> `x >> k` (only when `k < int_bits`)
                     BinaryOp::Div | BinaryOp::DivExact
-                        if !rec.is_signed() && rc.is_power_of_two() =>
+                        if !rec.is_signed()
+                            && rc.is_power_of_two()
+                            && (rc.trailing_zeros() as u64) < int_bits_u64 =>
                     {
                         let shift = rc.trailing_zeros() as u64;
                         let sh_val = emit_const_scalar(out, bb, shift, ty, gvn);
@@ -3783,7 +4483,16 @@ fn reduce_single_inst(
                     _ => {}
                 }
             }
-            if let Some(lc) = const_scalar_of(out, l) {
+            if is_int_64 && l == r {
+                match op {
+                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitOrDisjoint => {
+                        stats.constants_folded += 1;
+                        return l;
+                    }
+                    _ => {}
+                }
+            }
+            if is_int_64 && let Some(lc) = const_scalar_of(out, l) {
                 match op {
                     BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::BitOr | BinaryOp::BitXor
                         if lc == 0 =>
@@ -3814,7 +4523,7 @@ fn reduce_single_inst(
                     _ => {}
                 }
             }
-            if l == r {
+            if is_int_64 && l == r {
                 match op {
                     BinaryOp::Sub | BinaryOp::SubUnchecked | BinaryOp::BitXor | BinaryOp::Lt
                     | BinaryOp::Gt | BinaryOp::Ne => {
@@ -3832,10 +4541,10 @@ fn reduce_single_inst(
                     _ => {}
                 }
             }
-            // Modular cancellation identities (100% sound in two's-complement arithmetic!):
+            // Modular cancellation identities (100% sound in two's-complement integer arithmetic!):
             // `(x + y) - x -> y`, `(y + x) - x -> y`, `x - (x - y) -> y`, `(x - y) + y -> x`!
             // Directly folds `SliceLen(&buf[i..i + 32]) = (i + 32) - i -> 32`, crushing chunk BCE!
-            if matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
+            if is_int_64 && matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
                 let lrec = out.inst(l);
                 if lrec.op == Opcode::BinOp
                     && matches!(decode_binop(lrec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
@@ -3857,7 +4566,7 @@ fn reduce_single_inst(
                     stats.constants_folded += 1;
                     return ValueId(rrec.b);
                 }
-            } else if matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked) {
+            } else if is_int_64 && matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked) {
                 let lrec = out.inst(l);
                 if lrec.op == Opcode::BinOp
                     && matches!(decode_binop(lrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
@@ -3919,12 +4628,10 @@ fn reduce_single_inst(
 
         Opcode::UnaryOp => {
             let x = resolve_val(val_map, ValueId(rec.a));
-            if let Some(xc) = const_scalar_of(out, x) {
-                let res = match decode_unop(rec.aux) {
-                    UnaryOp::Not => !xc,
-                    UnaryOp::Neg => (xc as i64).wrapping_neg() as u64,
-                    UnaryOp::PtrMetadata => xc,
-                };
+            if let Some(xc) = const_scalar_of(out, x)
+                && let Some(res) =
+                    crate::eval::eval_unop_typed(decode_unop(rec.aux), xc, out.types.shape(ty))
+            {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, res, ty, gvn);
             }
@@ -4029,22 +4736,294 @@ fn reduce_single_inst(
             if let Some(folded) = try_fold_rodata_load(out, bb, addr, rec.aux, ty, gvn, stats) {
                 return folded;
             }
+            let (norm_base, norm_off) = normalize_mem_base_off(out, addr, rec.aux);
             let key = MemLocKey {
-                base: addr,
-                offset: rec.aux,
+                base: norm_base,
+                offset: norm_off,
                 ty: ty.0,
             };
             if let Some(cached) = mem_cache.get(&key) {
                 stats.loads_forwarded += 1;
                 return cached.val;
             }
-            let nrec = InstRec::new(Opcode::Load, rec.alias, rec.aux, addr.0, 0);
+            // Sub-word & width-combining load forwarding (little-endian x86-64):
+            // 1) Extract narrow scalar (`1/2/4`B) from wider cached constant OR non-constant scalar
+            //    store at the same normalized base (with zero-cost unpacking of `lo32 | (hi32 << 32)`!).
+            // 2) Combine two contiguous cached 4-byte scalar stores into an 8-byte load
+            //    (`zext(lo32) | (zext(hi32) << 32)`), eliminating 20-cycle STLF stalls on `[u32; 4]`
+            //    copies (e.g. `adler2::U32X4`)!
+            if let Some((bits, is_signed)) = out.scalar_int_info(ty)
+                && bits <= 64
+            {
+                let load_bytes = bits.div_ceil(8) as u32;
+                let mut found_const: Option<u64> = None;
+                let mut found_wider: Option<(ValueId, u32)> = None;
+                for (ckey, cached) in mem_cache.iter() {
+                    if ckey.base == norm_base && ckey.offset <= norm_off {
+                        let c_bytes = crate::summary::mem_access_bytes(out, TyId(ckey.ty));
+                        if c_bytes > load_bytes
+                            && c_bytes <= 8
+                            && norm_off.saturating_add(load_bytes)
+                                <= ckey.offset.saturating_add(c_bytes)
+                        {
+                            let shift = (norm_off - ckey.offset) * 8;
+                            if let Some(cval) = const_scalar_of(out, cached.val) {
+                                let mask = if bits == 64 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << bits) - 1
+                                };
+                                found_const = Some((cval >> shift) & mask);
+                                break;
+                            } else if found_wider.is_none()
+                                && out
+                                    .scalar_int_info(out.ty(cached.val))
+                                    .is_some_and(|(cb, _)| cb <= 64)
+                            {
+                                found_wider = Some((cached.val, shift));
+                            }
+                        }
+                    }
+                }
+                if let Some(val) = found_const {
+                    stats.loads_forwarded += 1;
+                    stats.constants_folded += 1;
+                    return emit_const_scalar(out, bb, val, ty, gvn);
+                }
+                if let Some((wval, shift)) = found_wider {
+                    // Zero-cost direct unpack of our own `BitOr(zext(lo32), Shl(zext(hi32), 32))`!
+                    if load_bytes == 4 && (shift == 0 || shift == 32) {
+                        let wrec = out.inst(wval);
+                        if wrec.op == Opcode::BinOp
+                            && matches!(
+                                decode_binop(wrec.aux),
+                                BinaryOp::BitOr | BinaryOp::BitOrDisjoint
+                            )
+                        {
+                            let a_id = ValueId(wrec.a);
+                            let b_id = ValueId(wrec.b);
+                            let unpack_u32 = |v: ValueId| -> Option<ValueId> {
+                                let r = out.inst(v);
+                                if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt {
+                                    let inner = ValueId(r.a);
+                                    if out.scalar_int_info(out.ty(inner)) == Some((32, false)) {
+                                        return Some(inner);
+                                    }
+                                }
+                                None
+                            };
+                            let unpack_hi32 = |v: ValueId| -> Option<ValueId> {
+                                let r = out.inst(v);
+                                if r.op == Opcode::BinOp
+                                    && decode_binop(r.aux) == BinaryOp::Shl
+                                    && const_scalar_of(out, ValueId(r.b)) == Some(32)
+                                {
+                                    return unpack_u32(ValueId(r.a));
+                                }
+                                None
+                            };
+                            if let (Some(lo32), Some(hi32)) = (unpack_u32(a_id), unpack_hi32(b_id)) {
+                                let picked = if shift == 0 { lo32 } else { hi32 };
+                                stats.loads_forwarded += 1;
+                                if out.ty(picked) == ty {
+                                    return picked;
+                                }
+                                let mut crec = InstRec::new(
+                                    Opcode::Cast,
+                                    AliasDomain::NONE,
+                                    crate::ir::encode_cast(CastKind::IntToInt),
+                                    picked.0,
+                                    0,
+                                );
+                                if is_signed {
+                                    crec.flags |= crate::ir::inst_flags::SIGNED;
+                                }
+                                return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
+                            }
+                        }
+                    }
+                    // General sub-word shift+truncate in registers (`(wval >> shift) as ty`).
+                    let shifted = if shift == 0 {
+                        wval
+                    } else {
+                        let u64_ty = out.types.intern(
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W64,
+                                signed: false,
+                            },
+                            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+                        );
+                        let src_u64 = if out.scalar_int_info(out.ty(wval)) == Some((64, false)) {
+                            wval
+                        } else {
+                            let zrec = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                wval.0,
+                                0,
+                            );
+                            emit_gvn_inst(out, bb, zrec, u64_ty, ValueFact::Unknown, gvn, stats)
+                        };
+                        let sh_c = emit_const_scalar(out, bb, u64::from(shift), u64_ty, gvn);
+                        let srec = InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(BinaryOp::Shr),
+                            src_u64.0,
+                            sh_c.0,
+                        );
+                        emit_gvn_inst(out, bb, srec, u64_ty, ValueFact::Unknown, gvn, stats)
+                    };
+                    let mut crec = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        crate::ir::encode_cast(CastKind::IntToInt),
+                        shifted.0,
+                        0,
+                    );
+                    if is_signed {
+                        crec.flags |= crate::ir::inst_flags::SIGNED;
+                    }
+                    stats.loads_forwarded += 1;
+                    return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
+                }
+                // Width-combining 8B load from two contiguous cached 4B scalar stores!
+                if load_bytes == 8 {
+                    let mut lo4: Option<ValueId> = None;
+                    let mut hi4: Option<ValueId> = None;
+                    for (ckey, cached) in mem_cache.iter() {
+                        if ckey.base == norm_base
+                            && crate::summary::mem_access_bytes(out, TyId(ckey.ty)) == 4
+                            && out
+                                .scalar_int_info(out.ty(cached.val))
+                                .is_some_and(|(cb, _)| cb == 32)
+                        {
+                            if ckey.offset == norm_off {
+                                lo4 = Some(cached.val);
+                            } else if ckey.offset == norm_off.saturating_add(4) {
+                                hi4 = Some(cached.val);
+                            }
+                        }
+                    }
+                    if let (Some(l4), Some(h4)) = (lo4, hi4) {
+                        let u32_ty = out.types.intern(
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W32,
+                                signed: false,
+                            },
+                            Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
+                        );
+                        let u64_ty = out.types.intern(
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W64,
+                                signed: false,
+                            },
+                            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+                        );
+                        let lu32 = if out.scalar_int_info(out.ty(l4)) == Some((32, false)) {
+                            l4
+                        } else {
+                            let r = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                l4.0,
+                                0,
+                            );
+                            emit_gvn_inst(out, bb, r, u32_ty, ValueFact::Unknown, gvn, stats)
+                        };
+                        let hu32 = if out.scalar_int_info(out.ty(h4)) == Some((32, false)) {
+                            h4
+                        } else {
+                            let r = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                h4.0,
+                                0,
+                            );
+                            emit_gvn_inst(out, bb, r, u32_ty, ValueFact::Unknown, gvn, stats)
+                        };
+                        let lo64 = emit_gvn_inst(
+                            out,
+                            bb,
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                lu32.0,
+                                0,
+                            ),
+                            u64_ty,
+                            ValueFact::Unknown,
+                            gvn,
+                            stats,
+                        );
+                        let hi64 = emit_gvn_inst(
+                            out,
+                            bb,
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                hu32.0,
+                                0,
+                            ),
+                            u64_ty,
+                            ValueFact::Unknown,
+                            gvn,
+                            stats,
+                        );
+                        let c32 = emit_const_scalar(out, bb, 32, u64_ty, gvn);
+                        let hi_sh = emit_gvn_inst(
+                            out,
+                            bb,
+                            InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(BinaryOp::Shl),
+                                hi64.0,
+                                c32.0,
+                            ),
+                            u64_ty,
+                            ValueFact::Unknown,
+                            gvn,
+                            stats,
+                        );
+                        let combined = emit_gvn_inst(
+                            out,
+                            bb,
+                            InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(BinaryOp::BitOr),
+                                lo64.0,
+                                hi_sh.0,
+                            ),
+                            ty,
+                            fact,
+                            gvn,
+                            stats,
+                        );
+                        stats.loads_forwarded += 1;
+                        return combined;
+                    }
+                }
+            }
+            let addr_dom = out.inst(addr).alias;
+            let reader_dom = if rec.alias.is_none() || addr_dom == AliasDomain::SHARED_UNKNOWN {
+                AliasDomain::SHARED_UNKNOWN
+            } else {
+                rec.alias
+            };
+            let nrec = InstRec::new(Opcode::Load, reader_dom, rec.aux, addr.0, 0);
             let loaded = out.append_inst(bb, nrec, ty, fact);
             mem_cache.insert(
                 key,
                 CachedMemVal {
                     val: loaded,
-                    domain: rec.alias,
+                    domain: reader_dom,
                 },
             );
             loaded
@@ -4053,14 +5032,37 @@ fn reduce_single_inst(
         Opcode::Store => {
             let addr = resolve_val(val_map, ValueId(rec.a));
             let val = resolve_val(val_map, ValueId(rec.b));
-            let writer_dom = rec.alias;
-            // O(1) per-entry invalidation using static Rust alias domains + flow-sensitive escape!
-            mem_cache.retain(|_, cached| {
+            // Storing a pointer value into memory escapes its pointed-to domain!
+            cur_escape.mark_escaped(out.inst(val).alias);
+            let addr_dom = out.inst(addr).alias;
+            let writer_dom = if rec.alias.is_none() || addr_dom == AliasDomain::SHARED_UNKNOWN {
+                AliasDomain::SHARED_UNKNOWN
+            } else {
+                rec.alias
+            };
+            let (norm_base, norm_off) = normalize_mem_base_off(out, addr, rec.aux);
+            let w_bytes = crate::summary::mem_access_bytes(out, out.ty(val));
+            // O(1) per-entry invalidation using static Rust alias domains + flow-sensitive escape,
+            // preserving provably disjoint field offsets on the exact same base pointer!
+            mem_cache.retain(|ckey, cached| {
+                if ckey.base == norm_base && w_bytes > 0 {
+                    let c_bytes = crate::summary::mem_access_bytes(out, TyId(ckey.ty));
+                    if c_bytes > 0 {
+                        let w_start = u64::from(norm_off);
+                        let w_end = w_start + u64::from(w_bytes);
+                        let c_start = u64::from(ckey.offset);
+                        let c_end = c_start + u64::from(c_bytes);
+                        return w_end <= c_start || c_end <= w_start;
+                    }
+                }
                 !write_may_clobber_read(writer_dom, cached.domain, *cur_escape)
+                    && (addr_dom.is_none()
+                        || addr_dom == writer_dom
+                        || !write_may_clobber_read(addr_dom, cached.domain, *cur_escape))
             });
             let key = MemLocKey {
-                base: addr,
-                offset: rec.aux,
+                base: norm_base,
+                offset: norm_off,
                 ty: out.ty(val).0,
             };
             mem_cache.insert(
@@ -4077,6 +5079,7 @@ fn reduce_single_inst(
         Opcode::Escape => {
             let ptr = resolve_val(val_map, ValueId(rec.a));
             cur_escape.mark_escaped(rec.alias);
+            cur_escape.mark_escaped(out.inst(ptr).alias);
             let nrec = InstRec::new(Opcode::Escape, rec.alias, rec.aux, ptr.0, 0);
             out.append_inst(bb, nrec, ty, fact)
         }
@@ -4118,8 +5121,97 @@ fn reduce_single_inst(
                 nrec.b = len;
                 if rec.op == Opcode::Call {
                     let callee = input.callees[rec.aux as usize].clone();
+                    let summary = if callee.atomic_kind.is_none() {
+                        callees.get_summary(&callee.symbol)
+                    } else {
+                        None
+                    };
+                    let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
+                    let no_write = summary.is_some_and(|s| s.no_write);
+                    let mut arg_domains: Vec<AliasDomain> = Vec::new();
+                    for (ai, &arg_raw) in mapped.iter().enumerate() {
+                        let dom = out.value_ptr_alias(ValueId(arg_raw));
+                        if !dom.is_none() {
+                            arg_domains.push(dom);
+                        }
+                        if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
+                            cur_escape.mark_escaped(dom);
+                        }
+                    }
                     nrec.aux = out.add_callee(callee).0;
-                    // Calls only clobber domains that may alias SharedUnknown!
+                    // Non-atomic `no_write` callees cannot modify any caller-visible memory,
+                    // keeping `mem_cache` completely alive across pure/readonly helper calls!
+                    // Writing callees clobber `SharedUnknown` PLUS any pointer domain passed as an arg
+                    // (even if that argument is `nocapture`, the callee may still write through it!).
+                    if !no_write {
+                        mem_cache.retain(|_, cached| {
+                            if write_may_clobber_read(
+                                AliasDomain::SHARED_UNKNOWN,
+                                cached.domain,
+                                *cur_escape,
+                            ) {
+                                return false;
+                            }
+                            !arg_domains.iter().any(|&w| {
+                                write_may_clobber_read(w, cached.domain, *cur_escape)
+                            })
+                        });
+                    }
+                } else if rec.op == Opcode::CallIndirect {
+                    // Lightweight devirtualization (`devirt`): if the indirect callee pointer
+                    // resolved to a known static `SymbolAddr(sym)` (e.g., `hashbrown` key-equality
+                    // closure or trait helper after inlining), rewrite to a direct `Opcode::Call`
+                    // so the next round can inline and apply `fnattr`!
+                    if let Some(&fn_ptr_raw) = mapped.first()
+                        && let Some(sym_name) = resolve_static_callee_symbol(out, ValueId(fn_ptr_raw))
+                    {
+                        let call_args: Vec<u32> = mapped[1..].to_vec();
+                        let abi = input.indirect_abis[rec.aux as usize].clone();
+                        let cid = out.add_callee(crate::ir::CalleeDecl {
+                            symbol: sym_name.clone(),
+                            abi,
+                            calling_conv: crate::ir::CallingConv::SysV,
+                            atomic_kind: None,
+                        });
+                        let (cstart, clen) = out.push_extra(&call_args);
+                        let summary = callees.get_summary(&sym_name);
+                        let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
+                        let no_write = summary.is_some_and(|s| s.no_write);
+                        let mut arg_domains: Vec<AliasDomain> = Vec::new();
+                        for (ai, &arg_raw) in call_args.iter().enumerate() {
+                            let dom = out.value_ptr_alias(ValueId(arg_raw));
+                            if !dom.is_none() {
+                                arg_domains.push(dom);
+                            }
+                            if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
+                                cur_escape.mark_escaped(dom);
+                            }
+                        }
+                        if !no_write {
+                            mem_cache.retain(|_, cached| {
+                                if write_may_clobber_read(
+                                    AliasDomain::SHARED_UNKNOWN,
+                                    cached.domain,
+                                    *cur_escape,
+                                ) {
+                                    return false;
+                                }
+                                !arg_domains.iter().any(|&w| {
+                                    write_may_clobber_read(w, cached.domain, *cur_escape)
+                                })
+                            });
+                        }
+                        stats.calls_devirtualized += 1;
+                        return out.append_inst(
+                            bb,
+                            InstRec::new(Opcode::Call, rec.alias, cid.0, cstart, clen),
+                            ty,
+                            fact,
+                        );
+                    }
+                    for &arg_raw in &mapped {
+                        cur_escape.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
+                    }
                     mem_cache.retain(|_, cached| {
                         !write_may_clobber_read(
                             AliasDomain::SHARED_UNKNOWN,
@@ -4127,14 +5219,53 @@ fn reduce_single_inst(
                             *cur_escape,
                         )
                     });
-                } else if rec.op == Opcode::CallIndirect || rec.op == Opcode::CopyBytes {
+                } else if rec.op == Opcode::CopyBytes {
+                    let dst_dom = mapped
+                        .first()
+                        .map(|&r| out.inst(ValueId(r)).alias)
+                        .unwrap_or(AliasDomain::NONE);
+                    let unescaped_local_dst =
+                        dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
+                    let w_dom = if unescaped_local_dst {
+                        dst_dom
+                    } else if rec.alias.is_none() {
+                        AliasDomain::SHARED_UNKNOWN
+                    } else {
+                        rec.alias
+                    };
                     mem_cache.retain(|_, cached| {
-                        !write_may_clobber_read(
-                            AliasDomain::SHARED_UNKNOWN,
-                            cached.domain,
-                            *cur_escape,
-                        )
+                        !write_may_clobber_read(w_dom, cached.domain, *cur_escape)
+                            && (dst_dom.is_none()
+                                || !write_may_clobber_read(dst_dom, cached.domain, *cur_escape))
+                            && (unescaped_local_dst
+                                || !write_may_clobber_read(
+                                    AliasDomain::SHARED_UNKNOWN,
+                                    cached.domain,
+                                    *cur_escape,
+                                ))
                     });
+                } else if rec.op == Opcode::SimdWide {
+                    let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
+                    if !sop.is_bitmask() {
+                        let dst_dom = mapped
+                            .first()
+                            .map(|&r| out.inst(ValueId(r)).alias)
+                            .unwrap_or(AliasDomain::NONE);
+                        let w_dom = if rec.alias.is_none() {
+                            AliasDomain::SHARED_UNKNOWN
+                        } else {
+                            rec.alias
+                        };
+                        mem_cache.retain(|_, cached| {
+                            !write_may_clobber_read(w_dom, cached.domain, *cur_escape)
+                                && (dst_dom.is_none()
+                                    || !write_may_clobber_read(
+                                        dst_dom,
+                                        cached.domain,
+                                        *cur_escape,
+                                    ))
+                        });
+                    }
                 }
                 let out_fact = if rec.op == Opcode::MakeVariant {
                     ValueFact::KnownVariant(rec.aux)
@@ -4202,11 +5333,16 @@ fn reduce_single_inst(
                             stats.aggregates_folded += 1;
                             return ValueId(if rec.aux == 0 { crec.a } else { crec.b });
                         }
-                        if crec.op == Opcode::MakeAggregate && (rec.aux as usize) < (crec.b as usize)
+                        if crec.op == Opcode::MakeAggregate
+                            && crec.b == 2
+                            && rec.aux <= 1
                         {
                             let fs = out.extra_slice(crec.a, crec.b);
-                            stats.aggregates_folded += 1;
-                            return ValueId(fs[rec.aux as usize]);
+                            let f0_sz = out.types.size_align(out.ty(ValueId(fs[0]))).map(|s| s.size);
+                            if f0_sz == Some(8) {
+                                stats.aggregates_folded += 1;
+                                return ValueId(fs[rec.aux as usize]);
+                            }
                         }
                         if crec.op == Opcode::Const
                             && let ConstData::Scalar(c) = out.consts[crec.aux as usize]
@@ -4259,6 +5395,7 @@ fn inline_callee_partial_eval(
     args: &[ValueId],
     ret_ty: TyId,
     gvn: &mut HashMap<GvnKey, ValueId>,
+    caller_escape: &mut EscapeState,
     stats: &mut ForwardStats,
 ) -> Option<(BlockId, ValueId)> {
     let callee_dom = DomTree::build(callee);
@@ -4288,12 +5425,40 @@ fn inline_callee_partial_eval(
         cmap[cp.index()] = *args.get(i)?;
     }
 
+    // Remap every callee AliasDomain into the caller's namespace!
+    // - `Local(k)` -> `Local(slot_base + k)`
+    // - `Unique(u)` / `Frozen(f)` belonging to `callee.param_values[i]` -> `out.inst(args[i]).alias`
+    // - Any other `Unique`/`Frozen` (e.g. internal `HeapAlloc`) -> `SHARED_UNKNOWN`
+    let mut alias_map = [AliasDomain::SHARED_UNKNOWN; 256];
+    alias_map[AliasDomain::NONE.0 as usize] = AliasDomain::NONE;
+    alias_map[AliasDomain::READONLY_CONST.0 as usize] = AliasDomain::READONLY_CONST;
+    alias_map[AliasDomain::LOCAL_OVERFLOW.0 as usize] = AliasDomain::LOCAL_OVERFLOW;
+    for k in 0..AliasDomain::MAX_TRACKED_LOCALS {
+        alias_map[AliasDomain::local(k).0 as usize] = AliasDomain::local(slot_base + k);
+    }
+    for (i, &cp) in callee.param_values.iter().enumerate() {
+        let c_dom = callee.inst(cp).alias;
+        let a_dom = out.inst(args[i]).alias;
+        if c_dom.unique_index().is_some()
+            || (c_dom.is_frozen_or_const() && c_dom != AliasDomain::READONLY_CONST)
+        {
+            alias_map[c_dom.0 as usize] = if a_dom.is_none() {
+                AliasDomain::SHARED_UNKNOWN
+            } else {
+                a_dom
+            };
+        } else if a_dom.is_local() || a_dom.unique_index().is_some() {
+            // Argument passed to an untagged/raw/shared callee param escapes its caller domain.
+            caller_escape.mark_escaped(a_dom);
+        }
+    }
+
     // Fast path: single-block pure/straight-line callee (most Rust wrappers, getters, `?`, closures)!
     if rpo.len() == 1
         && let Terminator::Return(ret_opt) = &callee.blocks[rpo[0].index()].term
     {
         let mut mem_cache = HashMap::default();
-        let mut esc = EscapeState::EMPTY;
+        let mut esc = *caller_escape;
         for &cv in &callee.blocks[rpo[0].index()].insts {
             let rec = callee.inst(cv);
             if rec.is_dead() {
@@ -4305,6 +5470,7 @@ fn inline_callee_partial_eval(
                 call_bb,
                 cv,
                 slot_base,
+                &alias_map,
                 &cmap,
                 &mut ty_cache,
                 gvn,
@@ -4312,8 +5478,10 @@ fn inline_callee_partial_eval(
                 &mut esc,
                 stats,
             );
+            out.mark_inst_escapes(nv, &mut esc);
             cmap[cv.index()] = nv;
         }
+        *caller_escape = caller_escape.merge(esc);
         let ret_val = match ret_opt {
             Some(rv) => resolve_val(&cmap, *rv),
             None => emit_const_scalar(out, call_bb, 0, ret_ty, gvn),
@@ -4361,7 +5529,7 @@ fn inline_callee_partial_eval(
             };
 
             let mut mem_cache = HashMap::default();
-            let mut esc = EscapeState::EMPTY;
+            let mut esc = *caller_escape;
             let mut callee_aborted_unreachable = false;
             for &cv in &callee.blocks[cbb.index()].insts {
                 let rec = callee.inst(cv);
@@ -4382,6 +5550,7 @@ fn inline_callee_partial_eval(
                     out_bb,
                     cv,
                     slot_base,
+                    &alias_map,
                     &cmap,
                     &mut ty_cache,
                     &mut local_gvn,
@@ -4389,8 +5558,10 @@ fn inline_callee_partial_eval(
                     &mut esc,
                     stats,
                 );
+                out.mark_inst_escapes(nv, &mut esc);
                 cmap[cv.index()] = nv;
             }
+            *caller_escape = caller_escape.merge(esc);
             if callee_aborted_unreachable {
                 cgvn_by_block[cbb.index()] = Some(local_gvn);
                 out.blocks[out_bb.index()].term = Terminator::Unreachable;
@@ -4626,6 +5797,7 @@ fn reduce_inlined_inst(
     bb: BlockId,
     cv: ValueId,
     slot_base: u32,
+    alias_map: &[AliasDomain; 256],
     cmap: &[ValueId],
     ty_cache: &mut [Option<TyId>],
     gvn: &mut HashMap<GvnKey, ValueId>,
@@ -4635,6 +5807,7 @@ fn reduce_inlined_inst(
 ) -> ValueId {
     let rec = callee.inst(cv);
     let mapped_ty = remap_ty(callee, out, ty_cache, callee.ty(cv));
+    let mapped_alias = alias_map[rec.alias.0 as usize];
     match rec.op {
         Opcode::SlotAddr => {
             let new_slot = slot_base + rec.aux;
@@ -4647,9 +5820,19 @@ fn reduce_inlined_inst(
             );
         }
         Opcode::Const => {
+            let mut is_wide_scalar = false;
             let data = match &callee.consts[rec.aux as usize] {
                 ConstData::Scalar(c) => {
-                    return emit_const_scalar(out, bb, *c as u64, mapped_ty, gvn);
+                    if out
+                        .types
+                        .size_align(mapped_ty)
+                        .is_some_and(|sa| sa.size > 8)
+                    {
+                        is_wide_scalar = true;
+                        ConstData::Scalar(*c)
+                    } else {
+                        return emit_const_scalar(out, bb, *c as u64, mapped_ty, gvn);
+                    }
                 }
                 ConstData::ZeroSized => ConstData::ZeroSized,
                 ConstData::SymbolAddress { symbol, addend } => {
@@ -4663,16 +5846,20 @@ fn reduce_inlined_inst(
             let cid = out.add_const(data);
             return out.append_inst(
                 bb,
-                InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
+                InstRec::new(Opcode::Const, mapped_alias, cid.0, 0, 0),
                 mapped_ty,
-                callee.fact(cv),
+                if is_wide_scalar {
+                    ValueFact::Unknown
+                } else {
+                    callee.fact(cv)
+                },
             );
         }
         Opcode::SymbolAddr | Opcode::TlsAddr => {
             let new_sym = out.intern_symbol(&callee.symbols[rec.aux as usize]);
             return out.append_inst(
                 bb,
-                InstRec::new(rec.op, rec.alias, new_sym.0, 0, 0),
+                InstRec::new(rec.op, mapped_alias, new_sym.0, 0, 0),
                 mapped_ty,
                 callee.fact(cv),
             );
@@ -4689,7 +5876,21 @@ fn reduce_inlined_inst(
             let (s, l) = out.push_extra(&mapped_ops);
             return out.append_inst(
                 bb,
-                InstRec::new(Opcode::IntIntrinsic, rec.alias, new_idx, s, l),
+                InstRec::new(Opcode::IntIntrinsic, mapped_alias, new_idx, s, l),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
+        Opcode::FloatIntrinsic | Opcode::Simd128 => {
+            let mapped_ops: Vec<u32> = callee
+                .extra_slice(rec.a, rec.b)
+                .iter()
+                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
+                .collect();
+            let (s, l) = out.push_extra(&mapped_ops);
+            return out.append_inst(
+                bb,
+                InstRec::new(rec.op, mapped_alias, rec.aux, s, l),
                 mapped_ty,
                 callee.fact(cv),
             );
@@ -4703,13 +5904,16 @@ fn reduce_inlined_inst(
                 .iter()
                 .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
                 .collect();
+            for &arg_raw in &mapped_ops {
+                esc.mark_escaped(out.inst(ValueId(arg_raw)).alias);
+            }
             let (s, l) = out.push_extra(&mapped_ops);
             mem_cache.retain(|_, cached| {
                 !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *esc)
             });
             return out.append_inst(
                 bb,
-                InstRec::new(Opcode::CallIndirect, rec.alias, new_abi_idx, s, l),
+                InstRec::new(Opcode::CallIndirect, mapped_alias, new_abi_idx, s, l),
                 mapped_ty,
                 callee.fact(cv),
             );
@@ -4717,7 +5921,21 @@ fn reduce_inlined_inst(
         _ => {}
     }
     let empty_path = PathFacts::default();
-    let nv = reduce_single_inst(callee, out, bb, cv, cmap, gvn, &empty_path, mem_cache, esc, stats);
+    let nv = reduce_single_inst(
+        callee,
+        out,
+        bb,
+        cv,
+        mapped_ty,
+        Some(mapped_alias),
+        cmap,
+        gvn,
+        &empty_path,
+        mem_cache,
+        esc,
+        &NoCallees,
+        stats,
+    );
     // Ensure the emitted instruction's type in `out.tys` uses `mapped_ty` (never stale callee TyId!).
     if nv.index() < out.tys.len() && out.inst(nv).op != Opcode::Param && out.inst(nv).op != Opcode::BlockParam {
         out.tys[nv.index()] = mapped_ty;
@@ -4754,12 +5972,26 @@ pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
         return None;
     }
     if let ValueFact::Const(c) = func.fact(v) {
+        if func
+            .types
+            .size_align(func.ty(v))
+            .is_some_and(|sa| sa.size > 8)
+        {
+            return None;
+        }
         return Some(c);
     }
     let rec = func.inst(v);
     if rec.op == Opcode::Const
         && let ConstData::Scalar(c) = func.consts[rec.aux as usize]
     {
+        if func
+            .types
+            .size_align(func.ty(v))
+            .is_some_and(|sa| sa.size > 8)
+        {
+            return None;
+        }
         return Some(c as u64);
     }
     None
@@ -5548,6 +6780,29 @@ fn prune_unreachable_targets(func: &mut Function, stats: &mut ForwardStats) {
 
 /// Fold loads from immutable, relocation-free `.rodata` data objects (e.g. promoted Rust
 /// `Option::None`, `Result::Err(0)`, `size_hint` constants) directly into `Const` / `PackWords`!
+fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off: u32) -> (ValueId, u32) {
+    for _ in 0..8 {
+        if !addr.is_valid() || addr.index() >= out.insts.len() {
+            break;
+        }
+        let rec = out.inst(addr);
+        match rec.op {
+            Opcode::Copy => addr = ValueId(rec.a),
+            Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => addr = ValueId(rec.a),
+            Opcode::FieldAddr => {
+                if let Some(next_off) = off.checked_add(rec.aux) {
+                    off = next_off;
+                    addr = ValueId(rec.a);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (addr, off)
+}
+
 fn try_fold_rodata_load(
     out: &mut Function,
     bb: BlockId,
@@ -5735,6 +6990,41 @@ fn fold_rodata_bytes(
         let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, c0.0, c1.0);
         stats.constants_folded += 1;
         return Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats));
+    }
+    None
+}
+
+/// Trace a function pointer value back to a static symbol name if it comes directly from
+/// `Opcode::SymbolAddr` or `ConstData::SymbolAddress { addend: 0 }` (through `Copy` / `Cast`).
+fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<String> {
+    for _ in 0..8 {
+        if !v.is_valid() || v.index() >= func.insts.len() {
+            return None;
+        }
+        let rec = func.inst(v);
+        match rec.op {
+            Opcode::Copy => v = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                v = ValueId(rec.a);
+            }
+            Opcode::SymbolAddr => {
+                return func.symbols.get(rec.aux as usize).cloned();
+            }
+            Opcode::Const => {
+                if let Some(ConstData::SymbolAddress { symbol, addend: 0 }) =
+                    func.consts.get(rec.aux as usize)
+                {
+                    return func.symbols.get(symbol.index()).cloned();
+                }
+                return None;
+            }
+            _ => return None,
+        }
     }
     None
 }

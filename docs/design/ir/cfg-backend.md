@@ -101,5 +101,33 @@ Key takeaways:
    - Pre-regalloc in-place loop-backedge `ParallelCopy` coalescing, `Location::Remat` / `Location::RematSym`, `crosses_div` (`Rax`/`Rdx`) exclusion, dynamic `R10` reclaim, intra-block physical value/memory-load forwarding cache, `known_zext32` 32-bit narrowing (`Mov32`, 32-bit ALU/CMov/Cmp), redundant `CmpRI(0)` flag elision, trampoline/fallthrough jump stripping, and generalized physical tail-suffix merging (`tail_merge_phys_blocks`).
 
 ### Unit, Fuzz & Micro-Benchmark Verification (`cargo test -p kfrc-cfg --release`)
-- **13/13 passed (`kfrc-cfg`), 0 warnings** + full `cargo test --workspace` green (zero regressions to default `KFRC_BACKEND=son`).
-- **Structured differential fuzzer + regression suite**: 100 generated CFG-SSA programs × 3 input triples = **300/300 3-way checks** (`unopt S-IR == opt L-IR == physical x86-64 machine eval`) + dedicated 3-way regression tests for `crosses_div` & `Rem` exhaustive `Switch`, `PathFacts` `Shr` BCE & `Ordering::Cmp`, and constant-join `Ordering` loop coalescing.
+- **25/25 passed (`kfrc-cfg`, with `KFRC_VERIFY=1 KFRC_VERIFY_EACH_PASS=1`), 0 warnings** (2 unit tests + 23 integration/regression/fuzz tests).
+- **Structured differential fuzzer + `progen` IR/machine fuzzer + P1/runtime regression suite**: 100 structured CFG-SSA programs × 3 input triples + 80 `progen` programs covering loops, local slots, `CopyBytes`, `u128`, and x86-64 machine execution (`unopt S-IR == opt L-IR == physical x86-64 machine eval`), plus dedicated regression tests covering narrow `u8` wrapping, multi-variant `Niche` enum codec, exact atomic identity & `MInst::AtomicLoad` acquire barrier, `ShapeKey` call arg order & aggregate `mem_access_bytes`, dual-edge-arg `Branch` & `Switch` trampolines, stored-pointer escape across calls, `memcpyopt` copy/splat/DSE, `legalize_i128`, Granlund-Montgomery constant div/rem, and VEX/EVEX SIMD wide lowering.
+
+## 5. Top-500 Crates Scale-Out & 15-Crate PMU Runtime Verification
+
+Expanded verification to the **Top-500 crates.io Linux x86-64 library crates** (Rust 1.94.1, AMD EPYC 9Y24 Zen 4, `-Copt-level=3 -Cpanic=abort -Zmir-opt-level=0`, 12 threads, uncontended sequential benchmark `top500_bench_final.json` + full `KFRC_VERIFY=1` IR verification sweep `top500_verify_final.json`):
+- **Compilation & IR Verification**: **473/500 (94.6%)** pass both end-to-end compilation AND `KFRC_VERIFY=1` dominance/SSA/type verification (**100.0% of supported crates, 0 verifier failures**; the 27 unsupported crates are MIR frontend gaps: 22 `InlineAsm`, 4 `LLVM intrinsic`, 1 empty-lane SIMD intrinsic in `image`).
+- **Compile Wall Time (473 shared crates, 12T uncontended)**: **152.46 s** vs LLVM `-O3` **182.46 s** (**0.836× total**, **0.818× geomean**, faster than LLVM on **380/473 = 80.3%** of crates).
+- **Artifact `.text` Size (473 shared crates)**: **35.97 MB (`35,966,956 B`)** vs LLVM `-O3` **26.75 MB (`26,747,228 B`)** (**1.345× total**, down `-1.57 MB` from `37.54 MB` / `1.404×`).
+- **15-Crate Real Linked Executable PMU Runtime (`runtime_bench_final.json`, median of 5 runs)**: **15/15 bit-exact PASS**, **GEOMEAN = `2.570× insn` | `2.453× cycles` | `2.321× wall`** (down from `~5.2× insn / ~6.1× cycles` initial baseline):
+  - `flate2`: `1.001× insn / 1.010× cyc / 1.017× wall`
+  - `ryu`: `1.737× insn / 1.350× cyc / 1.316× wall`
+  - `shlex`: `1.586× insn / 1.458× cyc / 1.445× wall`
+  - `crc32fast`: `5.012× insn / 1.665× cyc / 1.527× wall` (down from `331× / 261×`!)
+  - `percent-encoding`: `1.659× insn / 1.698× cyc / 1.679× wall`
+  - `itoa`: `2.071× insn / 1.741× cyc / 1.625× wall`
+  - `unicode-segmentation`: `2.622× insn / 2.287× cyc / 2.258× wall`
+  - `fastrand`: `3.413× insn / 2.891× cyc / 2.520× wall`
+  - `hashbrown`: `3.169× insn / 3.071× cyc / 2.546× wall`
+  - `httparse`: `2.756× insn / 3.177× cyc / 3.065× wall`
+  - `memchr`: `3.223× insn / 3.347× cyc / 3.131× wall`
+  - `serde_json`: `2.295× insn / 3.428× cyc / 3.232× wall`
+  - `semver`: `3.013× insn / 3.872× cyc / 3.702× wall`
+  - `base64`: `3.083× insn / 4.513× cyc / 4.256× wall`
+  - `adler2`: `5.520× insn / 5.548× cyc / 5.372× wall` (down from `18–20×` cyc!)
+- **Architectural & Optimization Upgrades Completed**:
+  1. **Unified Semantic Core & Per-Pass Verification**: Width-aware modular arithmetic (`eval_binop_typed`, `mask_or_sext`), single multi-variant `Niche` codec (`abi.rs`), exact compiler-table `AtomicCallKind` + `MInst::AtomicLoad` acquire barrier, unified call/terminator escape analysis (`build.rs`, `ir.rs`), SysV `sret` & `u128` 2-GPR ABI, `KFRC_VERIFY_EACH_PASS=1` strict per-pass verifier, `KFRC_OPT_DISABLE` pass bisection, and `progen` differential fuzzer.
+  2. **Rust `memcpyopt` + SROA + STLF-Free Forwarding (`opt/memcpyopt.rs`, `opt/forward.rs`)**: Splat-store coalescing (`8/16/32B` broadcast multiply), unlimited-slot copy forwarding + intra-block overwrite DSE, 6-round fixpoint dead-slot-write DSE, disjoint-offset `mem_cache` retention, sub-word constant & non-constant load forwarding, and `4B+4B ⇄ 8B` width-combining/unpacking forwarding (eliminating Zen 4 20-cycle STLF stalls on `[u32; 4]` copies in `adler2`), plus `Branch(Cast)` unwrapping and `Option`/pointer `ScalarCmp` jump threading.
+  3. **Native AVX2 `YMM` & AVX-512 `ZMM` Vector Pipeline (`codegen/isel.rs`, `encode.rs`, `convert/calls.rs`, `convert/intrinsics/simd/`)**: Native 256/512-bit `Opcode::SimdWide` lowering (including `vpclmulqdq`, `vpmaxub`, `simd_select`, `CmpGtU8`/`CmpLtU8`, same-width `simd_cast` zero-cost transmutes), cross-block loop-resident `YMM`/`ZMM` slot pinning (`LoopVecPlan` with preheader preload + `tail_blocks` exit writebacks), VEX/EVEX memory-operand folding (`rhs_mem`), 16B loop-header NOP alignment, and pre-ISel dead-internal-function pruning.
+  4. **Standalone `u128` Legalization, Loop Optimization & RegAlloc (`opt/legalize.rs`, `opt/loops.rs`, `codegen/regalloc.rs`)**: Standalone `(lo, hi)` `u64` legalization (including 128-bit `Branch`/`Switch`), Granlund-Montgomery constant div/rem, `LoopRotate`, innermost-first `run_loop_scalar_promote` (with read-only invariant field hoisting and `sole_latch`/iterator-advance promotion), guarded 4× runtime unrolling (`run_runtime_unroll_4x`), cold-aware `spill_weight` RegAlloc eviction, 2-address `coalesce_partner` live-range handover (`end == start`), `ValueFact`-based extension elimination + 2B `Mov32`, and post-RA branch inversion.

@@ -172,7 +172,7 @@ impl<'tcx> Converter<'tcx> {
             // projected aggregate field. Their nominal type identifies the
             // direct target; reading their operand cannot supply an address.
             let sym_name = self.tcx.symbol_name(instance).name;
-            if sym_name.starts_with("llvm.x86.") {
+            if sym_name.starts_with("llvm.") {
                 let dest = self.place(*destination)?;
                 if let Some(term) = self.try_x86_llvm_intrinsic(
                     sym_name,
@@ -183,6 +183,69 @@ impl<'tcx> Converter<'tcx> {
                     self.unwind(unwind),
                 )? {
                     return Ok(term);
+                }
+            }
+            // Intercept 256-bit AVX2 stdarch helpers whose Rust body delegates to non-`avx2`
+            // `core_arch::simd` generics (which would otherwise emit 70 legacy SSE2 instructions
+            // + AVX-SSE transition stalls inside `httparse`'s AVX2 loop!). Note: the caller may
+            // be an `#[inline(always)]` helper (like `httparse::match_header_value_char_32_avx`)
+            // that inherits `avx2` from its caller, while the callee itself IS `avx2`-gated.
+            if self.is_cfg_backend()
+                && converted.len() == 2
+                && let Some(cont_bb) = target.as_ref().map(block)
+                && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
+            {
+                let simple_op = match item_name.as_str() {
+                    "_mm256_max_epu8" => Some(kfrc_body::Simd128Op::MaxU8),
+                    "_mm256_min_epu8" => Some(kfrc_body::Simd128Op::MinU8),
+                    "_mm256_max_epi8" => Some(kfrc_body::Simd128Op::MaxS8),
+                    "_mm256_min_epi8" => Some(kfrc_body::Simd128Op::MinS8),
+                    _ => None,
+                };
+                if let Some(op) = simple_op
+                    && self.tcx.def_path_str(instance.def_id()).contains("arch::")
+                {
+                    let dest = self.place(*destination)?;
+                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                        dest,
+                        Rvalue::SimdWide {
+                            bits: 256,
+                            op,
+                            args: vec![converted[0], converted[1]],
+                        },
+                    ));
+                    return Ok(Terminator::Goto(cont_bb));
+                }
+                if item_name.as_str() == "_mm256_andnot_si256"
+                    && self.tcx.def_path_str(instance.def_id()).contains("arch::")
+                {
+                    let dest = self.place(*destination)?;
+                    let ret_ty = self.monomorphize(fn_sig.output());
+                    let ones = self.intrinsic_temp(
+                        ret_ty,
+                        Rvalue::SimdWide {
+                            bits: 256,
+                            op: kfrc_body::Simd128Op::CmpEq8,
+                            args: vec![converted[0], converted[0]],
+                        },
+                    );
+                    let inv = self.intrinsic_temp(
+                        ret_ty,
+                        Rvalue::SimdWide {
+                            bits: 256,
+                            op: kfrc_body::Simd128Op::BitXor,
+                            args: vec![converted[0], ones],
+                        },
+                    );
+                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                        dest,
+                        Rvalue::SimdWide {
+                            bits: 256,
+                            op: kfrc_body::Simd128Op::BitAnd,
+                            args: vec![inv, converted[1]],
+                        },
+                    ));
+                    return Ok(Terminator::Goto(cont_bb));
                 }
             }
             let callee = self.function_callee(instance, Some(extra_args))?;

@@ -16,8 +16,8 @@ use std::fmt;
 use std::ops::Range;
 
 use kfrc_body::{
-    BinaryOp, CastKind, DataObject, FunctionAbi, IntegerIntrinsic, RecordedTypes, TyId, TypeShape,
-    UnaryOp,
+    BinaryOp, CastKind, DataObject, FloatIntrinsic, FunctionAbi, IntegerIntrinsic, RecordedTypes,
+    Simd128Op, TyId, TypeShape, UnaryOp,
 };
 
 use crate::alias::{AliasDomain, EscapeState};
@@ -90,6 +90,15 @@ pub enum Opcode {
     IntIntrinsic = 14,
     /// Conditional select (`aux` = cond `ValueId`, `a` = then_val, `b` = else_val).
     Select = 15,
+    /// Floating-point intrinsic (`aux` = encoded `FloatIntrinsic`, `a`/`b` = extra range).
+    FloatIntrinsic = 16,
+    /// 128-bit integer SIMD op (`aux` = `Simd128Op::to_payload()`, `a`/`b` = extra range).
+    Simd128 = 17,
+    /// Native 256-bit (AVX2 `ymm`) or 512-bit (AVX-512 `zmm`) integer SIMD op:
+    /// `aux` = `encode_simd_wide(is_512, op)`.
+    /// - Vector-producing ops (`!op.is_bitmask()`): `extra[a..a+3] = [dst_addr, lhs_addr, rhs_addr]`.
+    /// - Bitmask ops (`op.is_bitmask()`): `extra[a..a+1] = [src_addr]`, returns scalar `u32`.
+    SimdWide = 18,
 
     // --- First-class Rust semantic values (eliminated before machine codegen) ---
     /// Construct a product/tuple/struct/array value (`a` = extra_start, `b` = field_count).
@@ -185,6 +194,7 @@ impl Opcode {
             Self::Opaque
                 | Self::Store
                 | Self::CopyBytes
+                | Self::SimdWide
                 | Self::Fence
                 | Self::Escape
                 | Self::BoundsCheck
@@ -201,6 +211,9 @@ impl Opcode {
         matches!(
             self,
             Self::IntIntrinsic
+                | Self::FloatIntrinsic
+                | Self::Simd128
+                | Self::SimdWide
                 | Self::MakeAggregate
                 | Self::MakeVariant
                 | Self::CopyBytes
@@ -311,12 +324,21 @@ pub struct StackSlotDecl {
     pub name: Option<String>,
 }
 
+/// Exact compiler-synthesized atomic intrinsic identity (set only by the frontend
+/// on exact crate-private runtime symbols, never inferred from user symbol names).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtomicCallKind {
+    Fence,
+    Load { bytes: u8, signed: bool },
+}
+
 /// Target of a direct call in S-IR/L-IR.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CalleeDecl {
     pub symbol: String,
     pub abi: FunctionAbi,
     pub calling_conv: CallingConv,
+    pub atomic_kind: Option<AtomicCallKind>,
 }
 
 /// Calling convention selected for a function.
@@ -544,6 +566,45 @@ pub struct Function {
 
     /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
     pub has_loops: bool,
+    /// Guaranteed dereferenceable byte count for each entry parameter (`0` if unknown).
+    /// Populated from Rust `&T`, `&mut T`, `PassMode::Indirect`, and `sret` layouts.
+    pub deref_args: Vec<u32>,
+}
+
+/// 16-bit function feature flags computed in one O(N) linear scan (inspired by `forge-opt`
+/// `FuncFlags`), allowing irrelevant optimization passes to skip in O(1) with zero overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FuncFlags(pub u16);
+
+impl FuncFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const HAS_LOOPS: u16 = 1 << 0;
+    pub const HAS_SLOTS: u16 = 1 << 1;
+    pub const HAS_MEMOPS: u16 = 1 << 2;
+    pub const HAS_COPY_BYTES: u16 = 1 << 3;
+    pub const HAS_CALLS: u16 = 1 << 4;
+    pub const HAS_I128: u16 = 1 << 5;
+    pub const HAS_FLOAT: u16 = 1 << 6;
+    pub const HAS_SIMD: u16 = 1 << 7;
+    pub const HAS_HEAP_OPS: u16 = 1 << 8;
+    pub const HAS_BOUNDS_CHECK: u16 = 1 << 9;
+    pub const HAS_AGGREGATES: u16 = 1 << 10;
+    pub const HAS_SWITCH: u16 = 1 << 11;
+
+    #[inline]
+    pub const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub const fn has_any(self, mask: u16) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, bit: u16) {
+        self.0 |= bit;
+    }
 }
 
 impl Function {
@@ -576,7 +637,78 @@ impl Function {
             symbols: Vec::new(),
             data_objects: Vec::new(),
             has_loops: false,
+            deref_args: Vec::new(),
         }
+    }
+
+    /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions and terminators.
+    pub fn compute_flags(&self) -> FuncFlags {
+        let mut flags = FuncFlags::EMPTY;
+        if self.has_loops {
+            flags.set(FuncFlags::HAS_LOOPS);
+        }
+        if !self.slots.is_empty() {
+            flags.set(FuncFlags::HAS_SLOTS);
+        }
+        for &pv in &self.param_values {
+            if matches!(
+                self.types.table.shape(self.ty(pv)),
+                TypeShape::Int { width, .. } if width.bits(64) == 128
+            ) {
+                flags.set(FuncFlags::HAS_I128);
+            }
+        }
+        for block in &self.blocks {
+            if matches!(block.term, Terminator::Switch { .. }) {
+                flags.set(FuncFlags::HAS_SWITCH);
+            }
+            for &pv in &block.params {
+                match self.types.table.shape(self.ty(pv)) {
+                    TypeShape::Int { width, .. } if width.bits(64) == 128 => {
+                        flags.set(FuncFlags::HAS_I128);
+                    }
+                    TypeShape::Float { .. } => flags.set(FuncFlags::HAS_FLOAT),
+                    _ => {}
+                }
+            }
+            for &v in &block.insts {
+                let rec = self.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
+                    Opcode::CopyBytes => {
+                        flags.set(FuncFlags::HAS_MEMOPS);
+                        flags.set(FuncFlags::HAS_COPY_BYTES);
+                    }
+                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
+                    Opcode::FloatIntrinsic => flags.set(FuncFlags::HAS_FLOAT),
+                    Opcode::Simd128 => flags.set(FuncFlags::HAS_SIMD),
+                    Opcode::SimdWide => {
+                        flags.set(FuncFlags::HAS_SIMD);
+                        flags.set(FuncFlags::HAS_MEMOPS);
+                    }
+                    Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
+                    Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
+                    Opcode::MakeAggregate
+                    | Opcode::Field
+                    | Opcode::UpdateField
+                    | Opcode::MakeVariant
+                    | Opcode::Discriminant
+                    | Opcode::VariantPayload => flags.set(FuncFlags::HAS_AGGREGATES),
+                    _ => {}
+                }
+                match self.types.table.shape(self.ty(v)) {
+                    TypeShape::Int { width, .. } if width.bits(64) == 128 => {
+                        flags.set(FuncFlags::HAS_I128);
+                    }
+                    TypeShape::Float { .. } => flags.set(FuncFlags::HAS_FLOAT),
+                    _ => {}
+                }
+            }
+        }
+        flags
     }
 
     #[inline]
@@ -753,6 +885,9 @@ impl Function {
                 f(ValueId(rec.b));
             }
             Opcode::IntIntrinsic
+            | Opcode::FloatIntrinsic
+            | Opcode::Simd128
+            | Opcode::SimdWide
             | Opcode::MakeAggregate
             | Opcode::MakeVariant
             | Opcode::CopyBytes
@@ -938,10 +1073,11 @@ impl Function {
                 let mut eout = ein;
                 for &v in &self.blocks[bb.index()].insts {
                     let rec = self.insts[v.index()];
-                    if !rec.is_dead() && rec.op == Opcode::Escape {
-                        eout.mark_escaped(rec.alias);
+                    if !rec.is_dead() {
+                        self.mark_inst_escapes(v, &mut eout);
                     }
                 }
+                self.mark_term_escapes(bb, &mut eout);
                 let b = &mut self.blocks[bb.index()];
                 if b.escape_in != ein || b.escape_out != eout {
                     b.escape_in = ein;
@@ -972,6 +1108,130 @@ impl Function {
                 self.blocks[bb.index()].is_cold = true;
             }
         }
+    }
+
+    /// Return the pointer-provenance `AliasDomain` carried by SSA value `v`.
+    /// Memory ops (`Load`/`Store`/`CopyBytes`) record the *accessed address's* domain in
+    /// `InstRec::alias`, NOT the provenance of their result value, so reading an integer from
+    /// a `Local`/`Unique` slot never leaks the slot's own address provenance!
+    #[inline]
+    pub fn value_ptr_alias(&self, v: ValueId) -> AliasDomain {
+        let idx = v.index();
+        if idx < self.insts.len() {
+            let r = self.insts[idx];
+            if matches!(r.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes) {
+                AliasDomain::NONE
+            } else {
+                r.alias
+            }
+        } else {
+            AliasDomain::NONE
+        }
+    }
+
+    /// Single source of truth for flow-sensitive escape transitions:
+    /// whenever a `Local(i)` or `Unique(i)` pointer escapes into memory, a call,
+    /// an aggregate/fat-pointer/enum/slice, a non-preserving cast, or a domain-laundering op,
+    /// mark its `AliasDomain` escaped in `esc`.
+    pub fn mark_inst_escapes(&self, v: ValueId, esc: &mut EscapeState) {
+        self.mark_inst_escapes_with_nocapture(v, esc, 0);
+    }
+
+    /// Like `mark_inst_escapes`, but for `Opcode::Call` skips marking argument `i` escaped
+    /// when bit `i` of `nocapture_mask` is set (proven non-capturing by interprocedural `fnattr`).
+    pub fn mark_inst_escapes_with_nocapture(
+        &self,
+        v: ValueId,
+        esc: &mut EscapeState,
+        nocapture_mask: u64,
+    ) {
+        if !v.is_valid() || v.index() >= self.insts.len() {
+            return;
+        }
+        let rec = self.insts[v.index()];
+        if rec.is_dead() {
+            return;
+        }
+        let alias_of = |raw: u32| -> AliasDomain { self.value_ptr_alias(ValueId(raw)) };
+        match rec.op {
+            Opcode::Escape => {
+                esc.mark_escaped(rec.alias);
+                esc.mark_escaped(alias_of(rec.a));
+            }
+            Opcode::Store => {
+                esc.mark_escaped(alias_of(rec.b));
+            }
+            Opcode::Call => {
+                for (ai, &raw) in self.extra_slice(rec.a, rec.b).iter().enumerate() {
+                    if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
+                        esc.mark_escaped(alias_of(raw));
+                    }
+                }
+            }
+            Opcode::CallIndirect | Opcode::MakeAggregate | Opcode::MakeVariant => {
+                for &raw in self.extra_slice(rec.a, rec.b) {
+                    esc.mark_escaped(alias_of(raw));
+                }
+            }
+            Opcode::PackWords | Opcode::MakeSlice | Opcode::UpdateField => {
+                esc.mark_escaped(alias_of(rec.a));
+                esc.mark_escaped(alias_of(rec.b));
+            }
+            Opcode::Cast => {
+                let src_dom = alias_of(rec.a);
+                if rec.alias != src_dom || decode_cast(rec.aux) != CastKind::PtrToPtr {
+                    esc.mark_escaped(src_dom);
+                }
+            }
+            Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                let src_dom = alias_of(rec.a);
+                if rec.alias != src_dom {
+                    esc.mark_escaped(src_dom);
+                }
+            }
+            Opcode::Select => {
+                let t_dom = alias_of(rec.a);
+                let e_dom = alias_of(rec.b);
+                if rec.alias != t_dom {
+                    esc.mark_escaped(t_dom);
+                }
+                if rec.alias != e_dom {
+                    esc.mark_escaped(e_dom);
+                }
+            }
+            Opcode::BinOp => {
+                let a_dom = alias_of(rec.a);
+                let b_dom = alias_of(rec.b);
+                if rec.alias != a_dom {
+                    esc.mark_escaped(a_dom);
+                }
+                if rec.alias != b_dom {
+                    esc.mark_escaped(b_dom);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn mark_term_escapes(&self, bb: BlockId, esc: &mut EscapeState) {
+        let term = &self.blocks[bb.index()].term;
+        term.for_each_target(|t| {
+            let args = self.edge_arg_slice(t.args);
+            let params = &self.blocks[t.block.index()].params;
+            for (&arg, &param) in args.iter().zip(params.iter()) {
+                if arg.is_valid()
+                    && arg.index() < self.insts.len()
+                    && param.is_valid()
+                    && param.index() < self.insts.len()
+                {
+                    let a_dom = self.value_ptr_alias(arg);
+                    let p_dom = self.value_ptr_alias(param);
+                    if a_dom != p_dom {
+                        esc.mark_escaped(a_dom);
+                    }
+                }
+            }
+        });
     }
 
     /// Return the integer bit-width and signedness of a scalar `TyId`, if applicable.
@@ -1194,6 +1454,60 @@ pub fn decode_cast(raw: u32) -> CastKind {
         5 => CastKind::Transmute,
         _ => CastKind::Other,
     }
+}
+
+pub fn encode_float_intrinsic(op: FloatIntrinsic) -> u32 {
+    match op {
+        FloatIntrinsic::Abs => 0,
+        FloatIntrinsic::Sqrt => 1,
+        FloatIntrinsic::Floor => 2,
+        FloatIntrinsic::Ceil => 3,
+        FloatIntrinsic::Trunc => 4,
+        FloatIntrinsic::Round => 5,
+        FloatIntrinsic::RoundTiesEven => 6,
+        FloatIntrinsic::CopySign => 7,
+        FloatIntrinsic::MinNum => 8,
+        FloatIntrinsic::MaxNum => 9,
+        FloatIntrinsic::Minimum => 10,
+        FloatIntrinsic::Maximum => 11,
+        FloatIntrinsic::Fma => 12,
+        FloatIntrinsic::FloatToIntUnchecked => 13,
+    }
+}
+
+pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
+    match raw {
+        0 => FloatIntrinsic::Abs,
+        1 => FloatIntrinsic::Sqrt,
+        2 => FloatIntrinsic::Floor,
+        3 => FloatIntrinsic::Ceil,
+        4 => FloatIntrinsic::Trunc,
+        5 => FloatIntrinsic::Round,
+        6 => FloatIntrinsic::RoundTiesEven,
+        7 => FloatIntrinsic::CopySign,
+        8 => FloatIntrinsic::MinNum,
+        9 => FloatIntrinsic::MaxNum,
+        10 => FloatIntrinsic::Minimum,
+        11 => FloatIntrinsic::Maximum,
+        12 => FloatIntrinsic::Fma,
+        _ => FloatIntrinsic::FloatToIntUnchecked,
+    }
+}
+
+pub fn decode_simd128(raw: u32) -> Simd128Op {
+    Simd128Op::from_payload(raw).unwrap_or(Simd128Op::BitAnd)
+}
+
+#[inline]
+pub fn encode_simd_wide(is_512: bool, op: Simd128Op) -> u32 {
+    (u32::from(is_512) << 16) | (op.to_payload() & 0xFFFF)
+}
+
+#[inline]
+pub fn decode_simd_wide(raw: u32) -> (bool, Simd128Op) {
+    let is_512 = (raw >> 16) != 0;
+    let op = Simd128Op::from_payload(raw & 0xFFFF).unwrap_or(Simd128Op::BitAnd);
+    (is_512, op)
 }
 
 impl fmt::Display for ValueId {

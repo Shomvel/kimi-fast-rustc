@@ -96,7 +96,10 @@ impl<'tcx> Converter<'tcx> {
         let pointee = ty
             .builtin_deref(true)
             .ok_or("virtual receiver is not a built-in pointer")?;
-        if !matches!(pointee.kind(), ty::Dynamic(..)) {
+        let tail = self
+            .tcx
+            .struct_tail_for_codegen(pointee, TypingEnv::fully_monomorphized());
+        if !matches!(tail.kind(), ty::Dynamic(..)) {
             return Err(format!(
                 "virtual receiver `{ty}` does not point to a trait object"
             ));

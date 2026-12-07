@@ -19,40 +19,121 @@
 //!      same path -> reuses `ptr` in place with zero allocator calls!
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, TypeShape};
+use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 
 use crate::alias::{AliasDomain, write_may_clobber_read};
 use crate::ir::{
-    BlockId, ConstData, DomTree, Function, InstRec, Opcode, StackSlotDecl, Terminator, ValueFact,
-    ValueId, decode_binop,
+    BlockId, ConstData, DomTree, FuncFlags, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop,
 };
+use crate::opt::PassEnv;
+use crate::opt::forward::{CalleeProvider, NoCallees};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopOptStats {
     pub bounds_checks_eliminated: u32,
     pub licm_hoisted: u32,
+    pub loops_rotated: u32,
+    pub scalars_promoted: u32,
+    pub loops_runrolled: u32,
+    pub loops_unrolled: u32,
     pub guardless_vectorizable_loops: u32,
     pub heap_elided_to_stack: u32,
     pub perceus_reuses: u32,
 }
 
 /// Run ownership heap elision & Perceus in-place reuse (safe on all functions),
-/// plus hot-loop BCE, alias-domain LICM, and guardless vectorization proof when `func.has_loops`.
+/// plus hot-loop LoopRotate, Semantic BCE, multi-sweep Alias-Domain Body-LICM,
+/// 2x tiny self-loop unrolling, and guardless vectorization proof when `func.has_loops`.
 pub fn optimize_loops_and_heap(func: &mut Function) -> LoopOptStats {
+    optimize_loops_and_heap_with_callees(func, &NoCallees)
+}
+
+/// Callee-aware variant of `optimize_loops_and_heap` using interprocedural `fnattr`
+/// (`no_write` / `nocapture`) and `PassEnv` per-pass disable/verify hooks.
+pub fn optimize_loops_and_heap_with_callees(
+    func: &mut Function,
+    callees: &dyn CalleeProvider,
+) -> LoopOptStats {
+    let env = PassEnv::get();
+    let flags = func.compute_flags();
     let mut stats = LoopOptStats::default();
 
-    // Always run Perceus in-place reuse & non-escaping heap-to-stack promotion (O(N), huge ROI).
-    run_perceus_heap_reuse(func, &mut stats);
-    run_heap_to_stack_elision(func, &mut stats);
+    // Always run Perceus in-place reuse & non-escaping heap-to-stack promotion when heap ops exist.
+    if flags.has(FuncFlags::HAS_HEAP_OPS) {
+        if !env.is_disabled("perceus") {
+            run_perceus_heap_reuse(func, &mut stats);
+            env.post_pass(func, "perceus");
+        }
+        if !env.is_disabled("heap2stack") {
+            run_heap_to_stack_elision(func, &mut stats);
+            env.post_pass(func, "heap2stack");
+        }
+    }
 
     if !func.has_loops {
         return stats;
     }
 
+    if !env.is_disabled("rotate") {
+        let dom0 = DomTree::build(func);
+        run_loop_rotate(func, &dom0, &mut stats);
+        if stats.loops_rotated > 0 {
+            func.analyze_cfg_and_escapes();
+        }
+        env.post_pass(func, "rotate");
+    }
+
     let dom = DomTree::build(func);
-    run_semantic_bce(func, &dom, &mut stats);
-    run_alias_licm(func, &dom, &mut stats);
-    analyze_guardless_vectorizable_loops(func, &dom, &mut stats);
+    if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
+        run_semantic_bce(func, &dom, &mut stats);
+        env.post_pass(func, "bce");
+    }
+    if !env.is_disabled("licm") {
+        run_alias_licm(func, &dom, callees, &mut stats);
+        env.post_pass(func, "licm");
+    }
+    if !env.is_disabled("promote") {
+        run_loop_scalar_promote(func, &dom, callees, &mut stats);
+        if stats.scalars_promoted > 0 {
+            func.analyze_cfg_and_escapes();
+        }
+        env.post_pass(func, "promote");
+    }
+    let mut cfg_changed = stats.scalars_promoted > 0;
+    let mut runrolled_headers: HashSet<BlockId> = HashSet::default();
+    if !env.is_disabled("runroll") {
+        let dom_r = if cfg_changed {
+            DomTree::build(func)
+        } else {
+            dom.clone()
+        };
+        run_runtime_unroll_4x(func, &dom_r, &mut runrolled_headers, &mut stats);
+        if stats.loops_runrolled > 0 {
+            func.analyze_cfg_and_escapes();
+            cfg_changed = true;
+        }
+        env.post_pass(func, "runroll");
+    }
+    if !env.is_disabled("unroll") {
+        let dom_u = if cfg_changed {
+            DomTree::build(func)
+        } else {
+            dom.clone()
+        };
+        run_tiny_self_loop_unroll(func, &dom_u, &runrolled_headers, &mut stats);
+        if stats.loops_unrolled > 0 {
+            func.analyze_cfg_and_escapes();
+            cfg_changed = true;
+        }
+        env.post_pass(func, "unroll");
+    }
+    if cfg_changed {
+        let dom2 = DomTree::build(func);
+        analyze_guardless_vectorizable_loops(func, &dom2, &mut stats);
+    } else {
+        analyze_guardless_vectorizable_loops(func, &dom, &mut stats);
+    }
 
     func.recompute_uses();
     stats
@@ -247,12 +328,14 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
 /// is eliminated immediately!
 fn run_semantic_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
     let mut active_lt_guards: HashSet<(ValueId, ValueId)> = HashSet::default();
-    bce_dfs(func, dom, BlockId(0), &mut active_lt_guards, stats);
+    let preds = func.predecessors();
+    bce_dfs(func, dom, &preds, BlockId(0), &mut active_lt_guards, stats);
 }
 
 fn bce_dfs(
     func: &mut Function,
     dom: &DomTree,
+    preds: &[Vec<BlockId>],
     bb: BlockId,
     guards: &mut HashSet<(ValueId, ValueId)>,
     stats: &mut LoopOptStats,
@@ -274,7 +357,6 @@ fn bce_dfs(
 
     // Check if this block ends in a conditional branch on `idx < len` (unsigned or non-negative)
     // and propagate that proof strictly to the `then` child (when `bb` is the sole predecessor of `then`).
-    let preds = func.predecessors();
     let branch_guard = if let Terminator::Branch {
         cond,
         then_target,
@@ -301,7 +383,7 @@ fn bce_dfs(
         {
             added = Some(pair);
         }
-        bce_dfs(func, dom, child, guards, stats);
+        bce_dfs(func, dom, preds, child, guards, stats);
         if let Some(pair) = added {
             guards.remove(&pair);
         }
@@ -325,7 +407,12 @@ fn proven_lt_via_facts(func: &Function, idx: ValueId, len: ValueId) -> bool {
 /// Alias-Domain LICM:
 /// For each natural loop with a unique dominating preheader, hoists loop-invariant pure
 /// instructions and non-clobbered `Frozen`/`Unique` loads out of the loop body into the preheader.
-fn run_alias_licm(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
+fn run_alias_licm(
+    func: &mut Function,
+    dom: &DomTree,
+    callees: &dyn CalleeProvider,
+    stats: &mut LoopOptStats,
+) {
     let preds = func.predecessors();
     // Map every ValueId -> defining BlockId.
     let mut def_block = vec![BlockId::NONE; func.insts.len()];
@@ -367,11 +454,17 @@ fn run_alias_licm(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) 
             continue;
         }
 
-        // Collect all blocks belonging to this natural loop.
+        // Collect all blocks belonging to this natural loop (verify every predecessor stays
+        // dominated by `header`; skip irreducible loops with secondary entries!).
         let mut loop_blocks: HashSet<BlockId> = HashSet::default();
         loop_blocks.insert(header);
         let mut work = back_preds;
+        let mut is_natural = true;
         while let Some(b) = work.pop() {
+            if !dom.dominates(header, b) {
+                is_natural = false;
+                break;
+            }
             if loop_blocks.insert(b) {
                 for &p in &preds[b.index()] {
                     if !loop_blocks.contains(&p) {
@@ -379,6 +472,9 @@ fn run_alias_licm(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) 
                     }
                 }
             }
+        }
+        if !is_natural {
+            continue;
         }
 
         // Collect all memory domains written inside the loop (and merged escape state).
@@ -393,8 +489,19 @@ fn run_alias_licm(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) 
                     continue;
                 }
                 match rec.op {
-                    Opcode::Store | Opcode::CopyBytes => written_domains.push(rec.alias),
-                    Opcode::Call | Opcode::CallIndirect | Opcode::Fence => {
+                    Opcode::Store | Opcode::CopyBytes | Opcode::SimdWide => {
+                        written_domains.push(rec.alias);
+                    }
+                    Opcode::Call => {
+                        let cdecl = &func.callees[rec.aux as usize];
+                        let is_no_write = cdecl.atomic_kind.is_none()
+                            && callees.get_summary(&cdecl.symbol).is_some_and(|s| s.no_write);
+                        if !is_no_write {
+                            loop_has_call_or_fence = true;
+                            written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                        }
+                    }
+                    Opcode::CallIndirect | Opcode::Fence => {
                         loop_has_call_or_fence = true;
                         written_domains.push(AliasDomain::SHARED_UNKNOWN);
                     }
@@ -403,53 +510,740 @@ fn run_alias_licm(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) 
             }
         }
 
-        // Hoist invariant instructions from header (guaranteed to execute on every loop entry,
-        // so hoisting is 100% safe against speculative faulting — respecting F12/F48!).
+        // Multi-sweep Body-LICM:
+        // - Non-trapping pure instructions (`!Div && !Rem`) can safely hoist from ANY block in
+        //   `loop_blocks` to `preheader` even if the loop executes 0 times.
+        // - `Load` (non-clobbered Frozen/ReadOnlyConst or unescaped Unique/Local) and `Div`/`Rem`
+        //   only hoist from `header` (guaranteed to execute on every entry) when `preheader`
+        //   unconditionally transfers control to `header` (`Goto(header)`).
+        let preheader_is_uncond = matches!(
+            func.blocks[preheader.index()].term,
+            Terminator::Goto(t) if t.block == header
+        );
+        let mut loop_rpo: Vec<BlockId> = dom
+            .rpo
+            .iter()
+            .copied()
+            .filter(|b| loop_blocks.contains(b))
+            .collect();
+        if loop_rpo.is_empty() {
+            loop_rpo.push(header);
+        }
         let mut hoisted_set = HashSet::default();
-        let header_insts = func.blocks[header.index()].insts.clone();
-        let mut remaining = Vec::with_capacity(header_insts.len());
+        for _sweep in 0..3 {
+            let mut sweep_hoisted = 0u32;
+            for &lb in &loop_rpo {
+                let is_header = lb == header;
+                let lb_insts = func.blocks[lb.index()].insts.clone();
+                let mut remaining = Vec::with_capacity(lb_insts.len());
+                let mut lb_changed = false;
 
-        for v in header_insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
-                true
-            } else if rec.op == Opcode::Load {
-                // Only hoist Frozen/ReadOnlyConst or unescaped non-clobbered Unique/Local loads!
-                let clobbered = written_domains
-                    .iter()
-                    .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
-                !clobbered
-                    && (rec.alias.is_frozen_or_const()
-                        || (!loop_has_call_or_fence
-                            && (rec.alias.is_local() || rec.alias.unique_index().is_some())
-                            && !rec.alias.is_escaped(loop_escape)))
-            } else {
-                false
-            };
-
-            if eligible {
-                let mut all_ops_outside = true;
-                func.for_each_operand(v, |op| {
-                    let db = def_block[op.index()];
-                    if loop_blocks.contains(&db) && !hoisted_set.contains(&op) {
-                        all_ops_outside = false;
+                for v in lb_insts {
+                    let rec = func.inst(v);
+                    if rec.is_dead() {
+                        continue;
                     }
-                });
-                if all_ops_outside {
-                    func.blocks[preheader.index()].insts.push(v);
-                    def_block[v.index()] = preheader;
-                    hoisted_set.insert(v);
-                    stats.licm_hoisted += 1;
-                    continue;
+                    let may_trap_pure = rec.op == Opcode::BinOp
+                        && matches!(decode_binop(rec.aux), BinaryOp::Div | BinaryOp::Rem);
+                    let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
+                        !may_trap_pure || (is_header && preheader_is_uncond)
+                    } else if rec.op == Opcode::Load
+                        && ((is_header && preheader_is_uncond)
+                            || load_is_proven_deref_safe(func, v))
+                    {
+                        // Only hoist Frozen/ReadOnlyConst or unescaped non-clobbered Unique/Local loads!
+                        let clobbered = written_domains
+                            .iter()
+                            .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
+                        !clobbered
+                            && (rec.alias.is_frozen_or_const()
+                                || (!loop_has_call_or_fence
+                                    && (rec.alias.is_local() || rec.alias.unique_index().is_some())
+                                    && !rec.alias.is_escaped(loop_escape)))
+                    } else {
+                        false
+                    };
+
+                    if eligible {
+                        let mut all_ops_outside = true;
+                        func.for_each_operand(v, |op| {
+                            let db = def_block[op.index()];
+                            if loop_blocks.contains(&db) && !hoisted_set.contains(&op) {
+                                all_ops_outside = false;
+                            }
+                        });
+                        if all_ops_outside {
+                            func.blocks[preheader.index()].insts.push(v);
+                            def_block[v.index()] = preheader;
+                            hoisted_set.insert(v);
+                            stats.licm_hoisted += 1;
+                            sweep_hoisted += 1;
+                            lb_changed = true;
+                            continue;
+                        }
+                    }
+                    remaining.push(v);
+                }
+                if lb_changed {
+                    func.blocks[lb.index()].insts = remaining;
                 }
             }
-            remaining.push(v);
+            if sweep_hoisted == 0 {
+                break;
+            }
         }
-        func.blocks[header.index()].insts = remaining;
     }
+}
+
+/// Loop Rotation (Pillar 4B):
+/// Converts top-tested `while` loops (`header(cond) -> body -> ... -> latch -> header`) into
+/// bottom-tested `do-while` loops (`guard(cond) -> preheader -> body -> ... -> latch(cond) -> body`).
+/// Eliminates 1 unconditional jump per iteration AND creates an unconditional `preheader`
+/// executing iff iterations >= 1, unlocking Body-LICM on `body`'s loads!
+fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
+    if func.blocks.len() > 160 {
+        return;
+    }
+    let preds = func.predecessors();
+    let mut rotated_any = HashSet::default();
+
+    for &header in &dom.rpo {
+        if header == BlockId(0) || rotated_any.contains(&header) {
+            continue;
+        }
+        let h_pos = dom.rpo_pos[header.index()];
+        let mut outside_preds = Vec::new();
+        let mut back_preds = Vec::new();
+        for &p in &preds[header.index()] {
+            if dom.rpo_pos[p.index()] == u32::MAX {
+                continue;
+            }
+            if dom.rpo_pos[p.index()] >= h_pos {
+                back_preds.push(p);
+            } else {
+                outside_preds.push(p);
+            }
+        }
+        if back_preds.len() != 1 || outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        let latch = back_preds[0];
+        if latch == header
+            || !dom.dominates(preheader, header)
+            || !dom.dominates(header, latch)
+            || rotated_any.contains(&latch)
+        {
+            continue;
+        }
+        // Latch must jump unconditionally back to `header`.
+        let back_edge = match func.blocks[latch.index()].term {
+            Terminator::Goto(t) if t.block == header => t,
+            _ => continue,
+        };
+        // Header must be a Branch with one arm entering `body` and the other exiting the loop.
+        let (cond, then_t, else_t) = match func.blocks[header.index()].term {
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => (cond, then_target, else_target),
+            _ => continue,
+        };
+        if then_t.block == else_t.block {
+            continue;
+        }
+        // Collect natural loop blocks (verify every member is dominated by `header` so
+        // irreducible loops with secondary entries never pull outside blocks into `loop_blocks`!).
+        let mut loop_blocks: HashSet<BlockId> = HashSet::default();
+        loop_blocks.insert(header);
+        let mut work = vec![latch];
+        let mut is_natural = true;
+        while let Some(b) = work.pop() {
+            if !dom.dominates(header, b) {
+                is_natural = false;
+                break;
+            }
+            if loop_blocks.insert(b) {
+                for &p in &preds[b.index()] {
+                    if !loop_blocks.contains(&p) {
+                        work.push(p);
+                    }
+                }
+            }
+        }
+        if !is_natural {
+            continue;
+        }
+        let then_in = loop_blocks.contains(&then_t.block) && then_t.block != header;
+        let else_in = loop_blocks.contains(&else_t.block) && else_t.block != header;
+        if then_in == else_in {
+            continue;
+        }
+        let (body_edge, exit_edge, body_is_then) = if then_in {
+            (then_t, else_t, true)
+        } else {
+            (else_t, then_t, false)
+        };
+        let body = body_edge.block;
+        // Require `body` to have `header` as its unique predecessor, carry no pre-existing
+        // params/edge args, share `header`'s loop depth (not an inner loop header), and be
+        // disjoint from any previously rotated loop in this pass!
+        if preds[body.index()].len() != 1
+            || !body_edge.args.is_empty()
+            || !func.blocks[body.index()].params.is_empty()
+            || func.blocks[body.index()].loop_depth != func.blocks[header.index()].loop_depth
+            || rotated_any.contains(&preheader)
+            || rotated_any.contains(&exit_edge.block)
+            || loop_blocks.iter().any(|b| rotated_any.contains(b))
+        {
+            continue;
+        }
+        // Require `header` to contain only small pure/side-effect-free condition instructions (<= 16).
+        let header_live: Vec<ValueId> = func.blocks[header.index()]
+            .insts
+            .iter()
+            .copied()
+            .filter(|&v| !func.inst(v).is_dead())
+            .collect();
+        if header_live.len() > 16 {
+            continue;
+        }
+        let header_all_clonable = header_live.iter().all(|&v| {
+            let r = func.inst(v);
+            r.op.is_pure_for_gvn() && !r.is_pinned() && r.op != Opcode::SlotAddr
+        });
+        if !header_all_clonable {
+            continue;
+        }
+        let h_params = func.blocks[header.index()].params.clone();
+        let back_args = func.edge_arg_slice(back_edge.args).to_vec();
+        if back_args.len() != h_params.len() {
+            continue;
+        }
+
+        // Verify SSA safety:
+        // 1) No `header_live` instruction is used outside `header` (except in `exit_edge.args`).
+        // 2) No `h_params` value is used in any block OUTSIDE `loop_blocks`.
+        let h_inst_set: HashSet<ValueId> = header_live.iter().copied().collect();
+        let h_param_set: HashSet<ValueId> = h_params.iter().copied().collect();
+        let mut ssa_safe = true;
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            if bb == header {
+                continue;
+            }
+            let in_loop = loop_blocks.contains(&bb);
+            for &iv in &blk.insts {
+                if func.inst(iv).is_dead() {
+                    continue;
+                }
+                func.for_each_operand(iv, |op| {
+                    if h_inst_set.contains(&op) || (!in_loop && h_param_set.contains(&op)) {
+                        ssa_safe = false;
+                    }
+                });
+            }
+            check_term_operands(func, bb, |op| {
+                if h_inst_set.contains(&op) || (!in_loop && h_param_set.contains(&op)) {
+                    ssa_safe = false;
+                }
+            });
+            if !ssa_safe {
+                break;
+            }
+        }
+        if !ssa_safe {
+            continue;
+        }
+
+        // Perform rotation:
+        // 1. Add cloned block parameters to `body` corresponding to `h_params` and rewrite all uses
+        //    of `h_params` inside `loop_blocks \ {header}` to `new_body_params`.
+        let mut param_remap: HashMap<ValueId, ValueId> = HashMap::default();
+        let mut new_body_params = Vec::with_capacity(h_params.len());
+        for &hp in &h_params {
+            let ty = func.ty(hp);
+            let nbp = func.add_block_param(body, ty);
+            func.facts[nbp.index()] = func.fact(hp);
+            func.insts[nbp.index()].alias = func.inst(hp).alias;
+            param_remap.insert(hp, nbp);
+            new_body_params.push(nbp);
+        }
+        for &lb in &loop_blocks {
+            if lb != header {
+                remap_block_operands(func, lb, &param_remap);
+            }
+        }
+
+        // 2. Create dedicated unconditional `rot_preheader` block (`guard -> rot_preheader -> body`)
+        //    so `body` has a clean unconditional preheader executing iff iterations >= 1!
+        let rot_preheader = func.new_block();
+        func.blocks[rot_preheader.index()].loop_depth =
+            func.blocks[preheader.index()].loop_depth;
+        func.blocks[rot_preheader.index()].is_cold = func.blocks[header.index()].is_cold;
+        let entry_body_args = func.push_edge_args(&h_params);
+        func.blocks[rot_preheader.index()].term = Terminator::Goto(JumpTarget {
+            block: body,
+            args: entry_body_args,
+        });
+        let guard_to_pre = JumpTarget {
+            block: rot_preheader,
+            args: RangeU32::EMPTY,
+        };
+        func.blocks[header.index()].term = if body_is_then {
+            Terminator::Branch {
+                cond,
+                then_target: guard_to_pre,
+                else_target: exit_edge,
+            }
+        } else {
+            Terminator::Branch {
+                cond,
+                then_target: exit_edge,
+                else_target: guard_to_pre,
+            }
+        };
+
+        // 3. Clone `header_live` into `latch`, remapping `h_params[i] -> back_args_remapped[i]`.
+        let back_args_remapped: Vec<ValueId> = back_args
+            .iter()
+            .map(|&a| *param_remap.get(&a).unwrap_or(&a))
+            .collect();
+        let mut latch_map: HashMap<ValueId, ValueId> = HashMap::default();
+        for (&hp, &ba) in h_params.iter().zip(&back_args_remapped) {
+            latch_map.insert(hp, ba);
+        }
+        for &hv in &header_live {
+            let cloned = clone_inst_into_block(func, latch, hv, &latch_map);
+            latch_map.insert(hv, cloned);
+        }
+        let latch_cond = *latch_map.get(&cond).unwrap_or(&cond);
+        let latch_body_args = func.push_edge_args(&back_args_remapped);
+        let latch_body_target = JumpTarget {
+            block: body,
+            args: latch_body_args,
+        };
+        let exit_args_orig = func.edge_arg_slice(exit_edge.args).to_vec();
+        let latch_exit_args = if exit_args_orig.is_empty() {
+            RangeU32::EMPTY
+        } else {
+            let mapped: Vec<ValueId> = exit_args_orig
+                .iter()
+                .map(|&a| *latch_map.get(&a).unwrap_or(&a))
+                .collect();
+            func.push_edge_args(&mapped)
+        };
+        let latch_exit_target = JumpTarget {
+            block: exit_edge.block,
+            args: latch_exit_args,
+        };
+        func.blocks[latch.index()].term = if body_is_then {
+            Terminator::Branch {
+                cond: latch_cond,
+                then_target: latch_body_target,
+                else_target: latch_exit_target,
+            }
+        } else {
+            Terminator::Branch {
+                cond: latch_cond,
+                then_target: latch_exit_target,
+                else_target: latch_body_target,
+            }
+        };
+
+        for &lb in &loop_blocks {
+            rotated_any.insert(lb);
+        }
+        rotated_any.insert(preheader);
+        rotated_any.insert(exit_edge.block);
+        stats.loops_rotated += 1;
+    }
+}
+
+/// Lightweight 2x Self-Loop Unrolling (Pillar 4B):
+/// For tiny call-free single-block `do-while` self-loops (`<= 28` live insts), unroll 2x
+/// (`bb -> bb2 -> bb`) preserving exact per-iteration exit checks. Halves back-edge branch
+/// frequency and exposes cross-iteration forwarding & x86-64 ILP!
+fn run_tiny_self_loop_unroll(
+    func: &mut Function,
+    dom: &DomTree,
+    skip_headers: &HashSet<BlockId>,
+    stats: &mut LoopOptStats,
+) {
+    if func.blocks.len() > 80 {
+        return;
+    }
+    let candidates: Vec<BlockId> = dom.rpo.clone();
+    for bb in candidates {
+        if bb == BlockId(0) || func.blocks[bb.index()].is_cold || skip_headers.contains(&bb) {
+            continue;
+        }
+        let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => (cond, then_target, else_target),
+            _ => continue,
+        };
+        let (back_t, exit_t, back_is_then) = if then_t.block == bb && else_t.block != bb {
+            (then_t, else_t, true)
+        } else if else_t.block == bb && then_t.block != bb {
+            (else_t, then_t, false)
+        } else {
+            continue;
+        };
+        let live_insts: Vec<ValueId> = func.blocks[bb.index()]
+            .insts
+            .iter()
+            .copied()
+            .filter(|&v| !func.inst(v).is_dead())
+            .collect();
+        if live_insts.is_empty() || live_insts.len() > 28 {
+            continue;
+        }
+        let all_unrollable = live_insts.iter().all(|&v| {
+            !matches!(
+                func.inst(v).op,
+                Opcode::Call
+                    | Opcode::CallIndirect
+                    | Opcode::HeapAlloc
+                    | Opcode::HeapFree
+                    | Opcode::Fence
+                    | Opcode::SlotAddr
+                    | Opcode::CopyBytes
+                    | Opcode::SimdWide
+            )
+        });
+        if !all_unrollable {
+            continue;
+        }
+        let params = func.blocks[bb.index()].params.clone();
+        let back_args = func.edge_arg_slice(back_t.args).to_vec();
+        if back_args.len() != params.len() {
+            continue;
+        }
+
+        // Verify no value defined in `bb` (param or inst) is referenced directly in any other block.
+        let mut bb_defs: HashSet<ValueId> = HashSet::default();
+        for &p in &params {
+            bb_defs.insert(p);
+        }
+        for &iv in &live_insts {
+            bb_defs.insert(iv);
+        }
+        let mut escapes_dom = false;
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let ob = BlockId(bi as u32);
+            if ob == bb {
+                continue;
+            }
+            for &iv in &blk.insts {
+                if func.inst(iv).is_dead() {
+                    continue;
+                }
+                func.for_each_operand(iv, |op| {
+                    if bb_defs.contains(&op) {
+                        escapes_dom = true;
+                    }
+                });
+            }
+            check_term_operands(func, ob, |op| {
+                if bb_defs.contains(&op) {
+                    escapes_dom = true;
+                }
+            });
+            if escapes_dom {
+                break;
+            }
+        }
+        if escapes_dom {
+            continue;
+        }
+
+        // Clone `bb` into `bb2` with ZERO block parameters on `bb2` (`bb` is `bb2`'s sole
+        // predecessor, so mapping `params[i] -> back_args[i]` directly eliminates ALL
+        // cross-iteration `ParallelCopy` overhead between iter 1 and iter 2!).
+        let bb2 = func.new_block();
+        func.blocks[bb2.index()].loop_depth = func.blocks[bb.index()].loop_depth;
+        func.blocks[bb2.index()].is_cold = false;
+        let mut map2: HashMap<ValueId, ValueId> = HashMap::default();
+        for (&p, &ba) in params.iter().zip(&back_args) {
+            map2.insert(p, ba);
+        }
+        for &iv in &live_insts {
+            let cloned = clone_inst_into_block(func, bb2, iv, &map2);
+            map2.insert(iv, cloned);
+        }
+        let cond2 = *map2.get(&cond).unwrap_or(&cond);
+        let back_args2: Vec<ValueId> = back_args
+            .iter()
+            .map(|&a| *map2.get(&a).unwrap_or(&a))
+            .collect();
+        let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
+        let exit_args2 = if exit_args_orig.is_empty() {
+            RangeU32::EMPTY
+        } else {
+            let mapped: Vec<ValueId> = exit_args_orig
+                .iter()
+                .map(|&a| *map2.get(&a).unwrap_or(&a))
+                .collect();
+            func.push_edge_args(&mapped)
+        };
+        let bb2_back = JumpTarget {
+            block: bb,
+            args: func.push_edge_args(&back_args2),
+        };
+        let bb2_exit = JumpTarget {
+            block: exit_t.block,
+            args: exit_args2,
+        };
+        func.blocks[bb2.index()].term = if back_is_then {
+            Terminator::Branch {
+                cond: cond2,
+                then_target: bb2_back,
+                else_target: bb2_exit,
+            }
+        } else {
+            Terminator::Branch {
+                cond: cond2,
+                then_target: bb2_exit,
+                else_target: bb2_back,
+            }
+        };
+        let bb_to_bb2 = JumpTarget {
+            block: bb2,
+            args: RangeU32::EMPTY,
+        };
+        func.blocks[bb.index()].term = if back_is_then {
+            Terminator::Branch {
+                cond,
+                then_target: bb_to_bb2,
+                else_target: exit_t,
+            }
+        } else {
+            Terminator::Branch {
+                cond,
+                then_target: exit_t,
+                else_target: bb_to_bb2,
+            }
+        };
+        stats.loops_unrolled += 1;
+    }
+}
+
+fn check_term_operands(func: &Function, bb: BlockId, mut f: impl FnMut(ValueId)) {
+    match &func.blocks[bb.index()].term {
+        Terminator::Goto(t) => {
+            for &a in func.edge_arg_slice(t.args) {
+                f(a);
+            }
+        }
+        Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } => {
+            f(*cond);
+            for &a in func.edge_arg_slice(then_target.args) {
+                f(a);
+            }
+            for &a in func.edge_arg_slice(else_target.args) {
+                f(a);
+            }
+        }
+        Terminator::Switch {
+            discriminant,
+            cases,
+            otherwise,
+        } => {
+            f(*discriminant);
+            for &(_, t) in cases {
+                for &a in func.edge_arg_slice(t.args) {
+                    f(a);
+                }
+            }
+            for &a in func.edge_arg_slice(otherwise.args) {
+                f(a);
+            }
+        }
+        Terminator::Return(Some(rv)) => f(*rv),
+        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+    }
+}
+
+fn remap_block_operands(func: &mut Function, bb: BlockId, map: &HashMap<ValueId, ValueId>) {
+    let sub = |raw: u32| -> u32 {
+        map.get(&ValueId(raw)).map_or(raw, |nv| nv.0)
+    };
+    let insts = func.blocks[bb.index()].insts.clone();
+    for v in insts {
+        let rec = func.insts[v.index()];
+        if rec.is_dead() {
+            continue;
+        }
+        if rec.op.uses_extra_slice() {
+            let start = rec.a as usize;
+            let end = start + rec.b as usize;
+            for slot in &mut func.extra[start..end] {
+                *slot = sub(*slot);
+            }
+        } else {
+            let r = &mut func.insts[v.index()];
+            match r.op {
+                Opcode::Select => {
+                    r.aux = sub(r.aux);
+                    r.a = sub(r.a);
+                    r.b = sub(r.b);
+                }
+                Opcode::BinOp
+                | Opcode::CheckedBinOp
+                | Opcode::UpdateField
+                | Opcode::MakeSlice
+                | Opcode::PackWords
+                | Opcode::IndexAddr
+                | Opcode::Store
+                | Opcode::BoundsCheck
+                | Opcode::HeapAlloc
+                | Opcode::HeapFree => {
+                    r.a = sub(r.a);
+                    r.b = sub(r.b);
+                }
+                Opcode::Copy
+                | Opcode::Opaque
+                | Opcode::Cast
+                | Opcode::UnaryOp
+                | Opcode::Field
+                | Opcode::Discriminant
+                | Opcode::VariantPayload
+                | Opcode::SlicePtr
+                | Opcode::SliceLen
+                | Opcode::FieldAddr
+                | Opcode::Load
+                | Opcode::ExtractWord
+                | Opcode::Assume
+                | Opcode::Escape => {
+                    r.a = sub(r.a);
+                }
+                _ => {}
+            }
+        }
+    }
+    let remap_range = |func: &mut Function, range: RangeU32| {
+        let start = range.start as usize;
+        let end = start + range.len as usize;
+        for slot in &mut func.edge_args[start..end] {
+            if let Some(&nv) = map.get(slot) {
+                *slot = nv;
+            }
+        }
+    };
+    let term = func.blocks[bb.index()].term.clone();
+    match term {
+        Terminator::Goto(t) => remap_range(func, t.args),
+        Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } => {
+            if let Some(&nc) = map.get(&cond)
+                && let Terminator::Branch { cond: c_mut, .. } =
+                    &mut func.blocks[bb.index()].term
+            {
+                *c_mut = nc;
+            }
+            remap_range(func, then_target.args);
+            remap_range(func, else_target.args);
+        }
+        Terminator::Switch {
+            discriminant,
+            cases,
+            otherwise,
+        } => {
+            if let Some(&nd) = map.get(&discriminant)
+                && let Terminator::Switch {
+                    discriminant: d_mut,
+                    ..
+                } = &mut func.blocks[bb.index()].term
+            {
+                *d_mut = nd;
+            }
+            for &(_, t) in &cases {
+                remap_range(func, t.args);
+            }
+            remap_range(func, otherwise.args);
+        }
+        Terminator::Return(Some(rv)) => {
+            if let Some(&nrv) = map.get(&rv) {
+                func.blocks[bb.index()].term = Terminator::Return(Some(nrv));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clone_inst_into_block(
+    func: &mut Function,
+    dst_bb: BlockId,
+    src_v: ValueId,
+    map: &HashMap<ValueId, ValueId>,
+) -> ValueId {
+    let sub = |raw: u32| -> u32 {
+        map.get(&ValueId(raw)).map_or(raw, |nv| nv.0)
+    };
+    let mut rec = func.inst(src_v);
+    let ty = func.ty(src_v);
+    let fact = func.fact(src_v);
+    if rec.op.uses_extra_slice() {
+        let mapped: Vec<u32> = func
+            .extra_slice(rec.a, rec.b)
+            .iter()
+            .map(|&raw| sub(raw))
+            .collect();
+        let (s, l) = func.push_extra(&mapped);
+        rec.a = s;
+        rec.b = l;
+    } else {
+        match rec.op {
+            Opcode::Select => {
+                rec.aux = sub(rec.aux);
+                rec.a = sub(rec.a);
+                rec.b = sub(rec.b);
+            }
+            Opcode::BinOp
+            | Opcode::CheckedBinOp
+            | Opcode::UpdateField
+            | Opcode::MakeSlice
+            | Opcode::PackWords
+            | Opcode::IndexAddr
+            | Opcode::Store
+            | Opcode::BoundsCheck
+            | Opcode::HeapAlloc
+            | Opcode::HeapFree => {
+                rec.a = sub(rec.a);
+                rec.b = sub(rec.b);
+            }
+            Opcode::Copy
+            | Opcode::Opaque
+            | Opcode::Cast
+            | Opcode::UnaryOp
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::FieldAddr
+            | Opcode::Load
+            | Opcode::ExtractWord
+            | Opcode::Assume
+            | Opcode::Escape => {
+                rec.a = sub(rec.a);
+            }
+            _ => {}
+        }
+    }
+    func.append_inst(dst_bb, rec, ty, fact)
 }
 
 /// Guardless Auto-Vectorization Eligibility Proof (Issue #24 P1.4):
@@ -530,4 +1324,1167 @@ fn is_sized_scalar(func: &Function, ty: kfrc_body::TyId) -> bool {
         func.types.table.shape(ty),
         TypeShape::Bool | TypeShape::Char | TypeShape::Int { .. } | TypeShape::Float { .. }
     )
+}
+
+/// Returns true if `Load` instruction `v` is provably in-bounds / non-faulting even when
+/// hoisted speculatively to a loop preheader, using `Function::deref_args` (`&T`/`&mut T`/
+/// `sret`/`PassMode::Indirect`) or local `StackSlot` size.
+pub(crate) fn load_is_proven_deref_safe(func: &Function, v: ValueId) -> bool {
+    let rec = func.inst(v);
+    if rec.op != Opcode::Load {
+        return false;
+    }
+    let Some(load_sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size) else {
+        return false;
+    };
+    if load_sz == 0 {
+        return true;
+    }
+    let mut ptr = ValueId(rec.a);
+    let mut total_off = u64::from(rec.aux);
+    for _ in 0..8 {
+        let prec = func.inst(ptr);
+        match prec.op {
+            Opcode::Copy => ptr = ValueId(prec.a),
+            Opcode::Cast if crate::ir::decode_cast(prec.aux) == kfrc_body::CastKind::PtrToPtr => {
+                ptr = ValueId(prec.a);
+            }
+            Opcode::FieldAddr => {
+                total_off = match total_off.checked_add(u64::from(prec.aux)) {
+                    Some(o) => o,
+                    None => return false,
+                };
+                ptr = ValueId(prec.a);
+            }
+            Opcode::SlotAddr => {
+                let slot = &func.slots[prec.aux as usize];
+                return total_off.saturating_add(load_sz) <= u64::from(slot.size);
+            }
+            Opcode::Param => {
+                let pi = prec.aux as usize;
+                let deref = func.deref_args.get(pi).copied().unwrap_or(0);
+                return total_off.saturating_add(load_sz) <= u64::from(deref);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Trace a pointer value `(ptr, extra_off)` through `Copy` / `PtrToPtr` / `FieldAddr`
+/// to a canonical `(root_base, total_offset)`.
+fn canonicalize_ptr_offset(func: &Function, mut ptr: ValueId, extra_off: u32) -> Option<(ValueId, u64)> {
+    let mut total = u64::from(extra_off);
+    for _ in 0..8 {
+        if !ptr.is_valid() || ptr.index() >= func.insts.len() {
+            return None;
+        }
+        let rec = func.inst(ptr);
+        match rec.op {
+            Opcode::Copy => ptr = ValueId(rec.a),
+            Opcode::Cast if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr => {
+                ptr = ValueId(rec.a);
+            }
+            Opcode::FieldAddr => {
+                total = total.checked_add(u64::from(rec.aux))?;
+                ptr = ValueId(rec.a);
+            }
+            _ => break,
+        }
+    }
+    Some((ptr, total))
+}
+
+/// Loop Scalar Promotion + Partial-Escape Loop SROA (inspired by `forge-opt/src/promote.rs`).
+///
+/// For natural loops with an unconditional `preheader -> Goto(header)`:
+/// identifies loop-invariant unescaped `Local` / `Unique` scalar memory locations (e.g.
+/// `&mut self` fields like `fastrand::Rng::seed`, `adler2` `U32X4` accumulators, or
+/// partial-escape stack slots whose address only escapes after the loop) that are stored
+/// (and optionally loaded) in `header` with zero aliasing writes/calls in the loop.
+/// Hoists the initial `Load` into `preheader`, threads the value as a loop-header
+/// `BlockParam` (eliminating ALL in-loop loads & stores!), and sinks a single final `Store`
+/// onto each loop exit edge.
+fn run_loop_scalar_promote(
+    func: &mut Function,
+    _initial_dom: &DomTree,
+    callees: &dyn CalleeProvider,
+    stats: &mut LoopOptStats,
+) {
+    if func.blocks.len() > 160 {
+        return;
+    }
+    let mut promoted_loops: HashSet<BlockId> = HashSet::default();
+    let unit_ty = func.types.intern(
+        TypeShape::Unit,
+        Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
+    );
+
+    // Recompute DomTree/predecessors/def_block after each promoted loop so inserted writeback
+    // blocks never leave stale dominator or predecessor info for outer/subsequent loops!
+    for _pass in 0..4 {
+        let dom = DomTree::build(func);
+        let preds = func.predecessors();
+        let mut def_block = vec![BlockId::NONE; func.insts.len()];
+        for &p in &func.param_values {
+            def_block[p.index()] = BlockId(0);
+        }
+        for (bi, b) in func.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            for &p in &b.params {
+                def_block[p.index()] = bb;
+            }
+            for &v in &b.insts {
+                if !func.inst(v).is_dead() {
+                    def_block[v.index()] = bb;
+                }
+            }
+        }
+        let mut promoted_any = false;
+        // Visit deepest (innermost) loops first so hot inner loops always own the GPR budget!
+        let mut rpo = dom.rpo.clone();
+        rpo.sort_by_key(|&bb| std::cmp::Reverse(func.blocks[bb.index()].loop_depth));
+        for header in rpo {
+        if promoted_loops.contains(&header) || func.blocks[header.index()].is_cold {
+            continue;
+        }
+        let h_pos = dom.rpo_pos[header.index()];
+        let mut outside_preds = Vec::new();
+        let mut back_preds = Vec::new();
+        for &p in &preds[header.index()] {
+            if dom.rpo_pos[p.index()] == u32::MAX {
+                continue;
+            }
+            if dom.rpo_pos[p.index()] >= h_pos {
+                back_preds.push(p);
+            } else {
+                outside_preds.push(p);
+            }
+        }
+        if back_preds.is_empty() || outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        if !dom.dominates(preheader, header) {
+            continue;
+        }
+        if !matches!(
+            func.blocks[preheader.index()].term,
+            Terminator::Goto(t) if t.block == header
+        ) {
+            continue;
+        }
+
+        // Collect natural loop blocks.
+        let mut loop_blocks: HashSet<BlockId> = HashSet::default();
+        loop_blocks.insert(header);
+        let mut work = back_preds.clone();
+        let mut is_natural = true;
+        while let Some(b) = work.pop() {
+            if !dom.dominates(header, b) {
+                is_natural = false;
+                break;
+            }
+            if loop_blocks.insert(b) {
+                for &p in &preds[b.index()] {
+                    if !loop_blocks.contains(&p) {
+                        work.push(p);
+                    }
+                }
+            }
+        }
+        let h_depth = func.blocks[header.index()].loop_depth;
+        if !is_natural
+            || loop_blocks.len() > 16
+            || loop_blocks
+                .iter()
+                .any(|&lb| func.blocks[lb.index()].loop_depth > h_depth)
+        {
+            continue;
+        }
+        // Skip loops with direct `Return` inside the loop body (keeps exit writeback clean).
+        if loop_blocks
+            .iter()
+            .any(|lb| matches!(func.blocks[lb.index()].term, Terminator::Return(_)))
+        {
+            continue;
+        }
+
+        // Gather loop-wide escape state, calls/traps, and all memory accesses per domain.
+        let mut loop_escape = func.blocks[header.index()].escape_in;
+        let mut loop_has_write_call_or_fence = false;
+        let mut loop_has_trap_or_call = false;
+        let mut bad_domains: HashSet<AliasDomain> = HashSet::default();
+
+        #[derive(Clone, Debug)]
+        struct FieldCand {
+            root: ValueId,
+            offset: u64,
+            size: u64,
+            ty: kfrc_body::TyId,
+            domain: AliasDomain,
+            load_bbs: Vec<BlockId>,
+            store_bbs: Vec<BlockId>,
+            has_store: bool,
+        }
+
+        let sole_latch = if back_preds.len() == 1 && back_preds[0] != header && dom.dominates(header, back_preds[0]) {
+            Some(back_preds[0])
+        } else {
+            None
+        };
+        let mut domain_fields: HashMap<AliasDomain, Vec<FieldCand>> = HashMap::default();
+
+        for &lb in &loop_blocks {
+            loop_escape = loop_escape.merge(func.blocks[lb.index()].escape_out);
+            if matches!(func.blocks[lb.index()].term, Terminator::Trap { .. }) {
+                loop_has_trap_or_call = true;
+            }
+            for &v in &func.blocks[lb.index()].insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Call => {
+                        let cdecl = &func.callees[rec.aux as usize];
+                        let is_no_write = cdecl.atomic_kind.is_none()
+                            && callees.get_summary(&cdecl.symbol).is_some_and(|s| s.no_write);
+                        if !is_no_write {
+                            loop_has_write_call_or_fence = true;
+                        }
+                        if cdecl.atomic_kind.is_some()
+                            || !callees.get_summary(&cdecl.symbol).is_some_and(|s| s.nounwind)
+                        {
+                            loop_has_trap_or_call = true;
+                        }
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < func.insts.len() {
+                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                            }
+                        }
+                    }
+                    Opcode::CallIndirect | Opcode::Fence => {
+                        loop_has_write_call_or_fence = true;
+                        loop_has_trap_or_call = true;
+                    }
+                    Opcode::BoundsCheck => {
+                        loop_has_trap_or_call = true;
+                    }
+                    Opcode::CopyBytes | Opcode::SimdWide => {
+                        bad_domains.insert(rec.alias);
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < func.insts.len() {
+                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                            }
+                        }
+                    }
+                    Opcode::Load | Opcode::Store => {
+                        let is_store = rec.op == Opcode::Store;
+                        let dom_tag = rec.alias;
+                        let ptr_v = ValueId(rec.a);
+                        let ptr_dom = func.inst(ptr_v).alias;
+                        // Only promote unescaped `Local` or `Unique` domains.
+                        let valid_dom = !dom_tag.is_none()
+                            && (dom_tag.is_local() || dom_tag.unique_index().is_some())
+                            && (ptr_dom.is_none() || ptr_dom == dom_tag);
+                        if !valid_dom {
+                            if !dom_tag.is_none() {
+                                bad_domains.insert(dom_tag);
+                            }
+                            if !ptr_dom.is_none() {
+                                bad_domains.insert(ptr_dom);
+                            }
+                            continue;
+                        }
+                        let val_ty = if is_store {
+                            func.ty(ValueId(rec.b))
+                        } else {
+                            func.ty(v)
+                        };
+                        let is_scalar = func.scalar_int_info(val_ty).is_some_and(|(b, _)| b <= 64)
+                            || matches!(func.types.table.shape(val_ty), TypeShape::Float { .. });
+                        let sz = func.types.size_align(val_ty).map_or(0, |sa| sa.size);
+                        let Some((root, total_off)) = canonicalize_ptr_offset(func, ptr_v, rec.aux) else {
+                            bad_domains.insert(dom_tag);
+                            continue;
+                        };
+                        if !is_scalar
+                            || !matches!(sz, 1 | 2 | 4 | 8)
+                            || u32::try_from(total_off).is_err()
+                            || root.index() >= def_block.len()
+                            || !def_block[root.index()].is_valid()
+                            || loop_blocks.contains(&def_block[root.index()])
+                            || !dom.dominates(def_block[root.index()], preheader)
+                        {
+                            bad_domains.insert(dom_tag);
+                            continue;
+                        }
+                        let entry = domain_fields.entry(dom_tag).or_default();
+                        if let Some(existing) = entry
+                            .iter_mut()
+                            .find(|c| c.root == root && c.offset == total_off)
+                        {
+                            if existing.ty != val_ty || existing.size != sz {
+                                bad_domains.insert(dom_tag);
+                            } else if is_store {
+                                existing.has_store = true;
+                                if !existing.store_bbs.contains(&lb) {
+                                    existing.store_bbs.push(lb);
+                                }
+                            } else if !existing.load_bbs.contains(&lb) {
+                                existing.load_bbs.push(lb);
+                            }
+                        } else {
+                            // Verify same `root` and non-overlapping byte ranges within `dom_tag`.
+                            let conflict = entry.iter().any(|c| {
+                                c.root != root
+                                    || (total_off < c.offset + c.size
+                                        && c.offset < total_off + sz)
+                            });
+                            if conflict {
+                                bad_domains.insert(dom_tag);
+                            } else {
+                                entry.push(FieldCand {
+                                    root,
+                                    offset: total_off,
+                                    size: sz,
+                                    ty: val_ty,
+                                    domain: dom_tag,
+                                    load_bbs: if is_store { Vec::new() } else { vec![lb] },
+                                    store_bbs: if is_store { vec![lb] } else { Vec::new() },
+                                    has_store: is_store,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if loop_has_write_call_or_fence {
+            continue;
+        }
+
+        // Helper: verify that from a single writer block `w_bb != header` inside `loop_blocks`,
+        // EVERY loop block reachable from `w_bb` without returning to `header` is dominated by
+        // `w_bb`, AND `w_bb` dominates `sole_latch`. This guarantees exact SSA dominance & exact
+        // exit writeback for `header`-read / `w_bb`-write Rust iterators (`ChunksExact`, `slice::Iter`)!
+        let writer_is_clean = |w_bb: BlockId| -> bool {
+            let Some(latch_bb) = sole_latch else {
+                return false;
+            };
+            if !dom.dominates(w_bb, latch_bb) {
+                return false;
+            }
+            let mut visited: HashSet<BlockId> = HashSet::default();
+            let mut stack = vec![w_bb];
+            visited.insert(w_bb);
+            while let Some(cur) = stack.pop() {
+                let mut ok = true;
+                func.blocks[cur.index()].term.for_each_target(|t| {
+                    if t.block != header && loop_blocks.contains(&t.block) {
+                        if !dom.dominates(w_bb, t.block) {
+                            ok = false;
+                        } else if visited.insert(t.block) {
+                            stack.push(t.block);
+                        }
+                    }
+                });
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // Partition valid fields into:
+        // 1) Read-only invariant fields (`!has_store`): hoist single `Load` to `preheader`!
+        // 2) Mutable fields with a single clean `store_bb` (`w_bb`): promote to `BlockParam`!
+        let mut to_hoist_ro: Vec<FieldCand> = Vec::new();
+        let mut to_promote: Vec<(FieldCand, BlockId)> = Vec::new();
+        for (dom_tag, fields) in domain_fields {
+            if bad_domains.contains(&dom_tag) || dom_tag.is_escaped(loop_escape) {
+                continue;
+            }
+            if dom_tag.unique_index().is_some() && loop_has_trap_or_call {
+                continue;
+            }
+            for f in fields {
+                if !f.has_store {
+                    if !f.load_bbs.is_empty() {
+                        to_hoist_ro.push(f);
+                    }
+                    continue;
+                }
+                if f.store_bbs.len() != 1 {
+                    continue;
+                }
+                let w_bb = f.store_bbs[0];
+                let ok = if w_bb == header {
+                    // Stored in `header`: all reads must be in `header` or blocks dominated by `header` (all of `loop_blocks`!).
+                    true
+                } else if writer_is_clean(w_bb) {
+                    // Stored in `w_bb != header` (e.g. `sole_latch` or iterator advance block):
+                    // every read must be either in `header` (reads entry `bp`) OR in `w_bb` / dominated by `w_bb`!
+                    f.load_bbs
+                        .iter()
+                        .all(|&lbb| lbb == header || lbb == w_bb || dom.dominates(w_bb, lbb))
+                } else {
+                    false
+                };
+                if ok {
+                    to_promote.push((f, w_bb));
+                }
+            }
+        }
+        to_hoist_ro.sort_by_key(|c| (c.domain.0, c.offset));
+        let pref_bb = sole_latch.unwrap_or(header);
+        to_promote.sort_by_key(|(c, wb)| (*wb != pref_bb, c.domain.0, c.offset));
+        to_promote.truncate(8);
+        if to_hoist_ro.is_empty() && to_promote.is_empty() {
+            continue;
+        }
+
+        // 0. Hoist read-only loop-invariant fields directly into `preheader` (e.g. `ChunksExact.chunk_size`)!
+        for cand in &to_hoist_ro {
+            let init_v = func.append_inst(
+                preheader,
+                InstRec::new(Opcode::Load, cand.domain, cand.offset as u32, cand.root.0, 0),
+                cand.ty,
+                ValueFact::Unknown,
+            );
+            for &lbb in &cand.load_bbs {
+                let insts = func.blocks[lbb.index()].insts.clone();
+                for v in insts {
+                    let rec = func.inst(v);
+                    if !rec.is_dead()
+                        && rec.op == Opcode::Load
+                        && rec.alias == cand.domain
+                        && canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
+                            == Some((cand.root, cand.offset))
+                    {
+                        if func.ty(v) == cand.ty {
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, init_v.0, 0);
+                        } else {
+                            let mut crec = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(kfrc_body::CastKind::Transmute),
+                                init_v.0,
+                                0,
+                            );
+                            if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
+                                crec.flags |= crate::ir::inst_flags::SIGNED;
+                            }
+                            func.insts[v.index()] = crec;
+                        }
+                    }
+                }
+            }
+            stats.licm_hoisted += 1;
+        }
+
+        if to_promote.is_empty() {
+            for &lb in &loop_blocks {
+                promoted_loops.insert(lb);
+            }
+            promoted_any = true;
+            break;
+        }
+
+        // 1. Emit initial `Load`s in `preheader`, add `BlockParam`s on `header`, append to preheader edge.
+        let mut pre_init_vals: Vec<ValueId> = Vec::with_capacity(to_promote.len());
+        let mut bp_vals: Vec<ValueId> = Vec::with_capacity(to_promote.len());
+        for (cand, _) in &to_promote {
+            let init_v = func.append_inst(
+                preheader,
+                InstRec::new(Opcode::Load, cand.domain, cand.offset as u32, cand.root.0, 0),
+                cand.ty,
+                ValueFact::Unknown,
+            );
+            let bp = func.add_block_param(header, cand.ty);
+            pre_init_vals.push(init_v);
+            bp_vals.push(bp);
+        }
+        if let Terminator::Goto(t) = func.blocks[preheader.index()].term {
+            let mut new_args = func.edge_arg_slice(t.args).to_vec();
+            new_args.extend_from_slice(&pre_init_vals);
+            let nr = func.push_edge_args(&new_args);
+            func.blocks[preheader.index()].term = Terminator::Goto(JumpTarget {
+                block: t.block,
+                args: nr,
+            });
+        }
+
+        // 2. Rewrite matching `Load`s -> `Copy(cur)` and `Store`s -> update `after_writer[ci]` & mark dead!
+        let mut after_writer = bp_vals.clone();
+        // First process `header` (updates `after_writer` for `w_bb == header` fields, forwards `bp` for `w_bb != header` reads).
+        let header_insts = func.blocks[header.index()].insts.clone();
+        for v in header_insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            if matches!(rec.op, Opcode::Load | Opcode::Store)
+                && let Some((root, off)) = canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
+                && let Some(ci) = to_promote
+                    .iter()
+                    .position(|(c, _)| c.domain == rec.alias && c.root == root && c.offset == off)
+            {
+                if rec.op == Opcode::Load {
+                    let cv = if to_promote[ci].1 == header {
+                        after_writer[ci]
+                    } else {
+                        bp_vals[ci]
+                    };
+                    if func.ty(v) == func.ty(cv) {
+                        func.insts[v.index()] =
+                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
+                    } else {
+                        let mut crec = InstRec::new(
+                            Opcode::Cast,
+                            AliasDomain::NONE,
+                            crate::ir::encode_cast(kfrc_body::CastKind::Transmute),
+                            cv.0,
+                            0,
+                        );
+                        if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
+                            crec.flags |= crate::ir::inst_flags::SIGNED;
+                        }
+                        func.insts[v.index()] = crec;
+                    }
+                } else {
+                    let sv = ValueId(rec.b);
+                    let cand_ty = to_promote[ci].0.ty;
+                    if func.ty(sv) == cand_ty {
+                        after_writer[ci] = sv;
+                        func.insts[v.index()].mark_dead();
+                    } else {
+                        let mut crec = InstRec::new(
+                            Opcode::Cast,
+                            AliasDomain::NONE,
+                            crate::ir::encode_cast(kfrc_body::CastKind::Transmute),
+                            sv.0,
+                            0,
+                        );
+                        if func.scalar_int_info(cand_ty).is_some_and(|(_, s)| s) {
+                            crec.flags |= crate::ir::inst_flags::SIGNED;
+                        }
+                        func.insts[v.index()] = crec;
+                        func.tys[v.index()] = cand_ty;
+                        after_writer[ci] = v;
+                    }
+                }
+            }
+        }
+        // Next process each distinct `w_bb != header` (updating `after_writer[ci]` in linear order).
+        let mut writer_bbs: Vec<BlockId> = to_promote
+            .iter()
+            .map(|&(_, wb)| wb)
+            .filter(|&wb| wb != header)
+            .collect();
+        writer_bbs.sort_by_key(|b| b.0);
+        writer_bbs.dedup();
+        for w_bb in &writer_bbs {
+            let insts = func.blocks[w_bb.index()].insts.clone();
+            for v in insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                if matches!(rec.op, Opcode::Load | Opcode::Store)
+                    && let Some((root, off)) =
+                        canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
+                    && let Some(ci) = to_promote.iter().position(|(c, wb)| {
+                        *wb == *w_bb && c.domain == rec.alias && c.root == root && c.offset == off
+                    })
+                {
+                    if rec.op == Opcode::Load {
+                        let cv = after_writer[ci];
+                        if func.ty(v) == func.ty(cv) {
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
+                        } else {
+                            let mut crec = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(kfrc_body::CastKind::Transmute),
+                                cv.0,
+                                0,
+                            );
+                            if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
+                                crec.flags |= crate::ir::inst_flags::SIGNED;
+                            }
+                            func.insts[v.index()] = crec;
+                        }
+                    } else {
+                        let sv = ValueId(rec.b);
+                        let cand_ty = to_promote[ci].0.ty;
+                        if func.ty(sv) == cand_ty {
+                            after_writer[ci] = sv;
+                            func.insts[v.index()].mark_dead();
+                        } else {
+                            let mut crec = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(kfrc_body::CastKind::Transmute),
+                                sv.0,
+                                0,
+                            );
+                            if func.scalar_int_info(cand_ty).is_some_and(|(_, s)| s) {
+                                crec.flags |= crate::ir::inst_flags::SIGNED;
+                            }
+                            func.insts[v.index()] = crec;
+                            func.tys[v.index()] = cand_ty;
+                            after_writer[ci] = v;
+                        }
+                    }
+                }
+            }
+        }
+        // Finally rewrite any remaining `Load`s in other `loop_blocks` dominated by `w_bb`.
+        for &lb in &loop_blocks {
+            if lb == header {
+                continue;
+            }
+            let insts = func.blocks[lb.index()].insts.clone();
+            for v in insts {
+                let rec = func.inst(v);
+                if rec.is_dead() || rec.op != Opcode::Load {
+                    continue;
+                }
+                if let Some((root, off)) = canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
+                    && let Some(ci) = to_promote.iter().position(|(c, wb)| {
+                        *wb != lb
+                            && c.domain == rec.alias
+                            && c.root == root
+                            && c.offset == off
+                            && (*wb == header || dom.dominates(*wb, lb))
+                    })
+                {
+                    let cv = after_writer[ci];
+                    if func.ty(v) == func.ty(cv) {
+                        func.insts[v.index()] =
+                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
+                    } else {
+                        let mut crec = InstRec::new(
+                            Opcode::Cast,
+                            AliasDomain::NONE,
+                            crate::ir::encode_cast(kfrc_body::CastKind::Transmute),
+                            cv.0,
+                            0,
+                        );
+                        if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
+                            crec.flags |= crate::ir::inst_flags::SIGNED;
+                        }
+                        func.insts[v.index()] = crec;
+                    }
+                }
+            }
+        }
+
+        // 3. Patch all back-edges to `header` and insert writeback blocks on all exit edges
+        //    leaving `loop_blocks` (selecting `after_writer[ci]` when `lb` is dominated by
+        //    `w_bb`, otherwise `bp_vals[ci]`!)!
+        let lb_list: Vec<BlockId> = loop_blocks.iter().copied().collect();
+        for lb in lb_list {
+            let edge_vals: Vec<ValueId> = to_promote
+                .iter()
+                .enumerate()
+                .map(|(ci, &(_, w_bb))| {
+                    if w_bb == header || lb == w_bb || dom.dominates(w_bb, lb) {
+                        after_writer[ci]
+                    } else {
+                        bp_vals[ci]
+                    }
+                })
+                .collect();
+            let mut term = func.blocks[lb.index()].term.clone();
+            let mut changed_term = false;
+            let mut patch_target = |t: &mut JumpTarget| {
+                if t.block == header {
+                    let mut args = func.edge_arg_slice(t.args).to_vec();
+                    args.extend_from_slice(&edge_vals);
+                    t.args = func.push_edge_args(&args);
+                    changed_term = true;
+                } else if !loop_blocks.contains(&t.block) {
+                    let orig = *t;
+                    let wb_bb = func.new_block();
+                    func.blocks[wb_bb.index()].is_cold = func.blocks[orig.block.index()].is_cold;
+                    func.blocks[wb_bb.index()].loop_depth =
+                        func.blocks[orig.block.index()].loop_depth;
+                    for ((cand, _), &cv) in to_promote.iter().zip(&edge_vals) {
+                        func.append_inst(
+                            wb_bb,
+                            InstRec::new(
+                                Opcode::Store,
+                                cand.domain,
+                                cand.offset as u32,
+                                cand.root.0,
+                                cv.0,
+                            ),
+                            unit_ty,
+                            ValueFact::Unknown,
+                        );
+                    }
+                    func.blocks[wb_bb.index()].term = Terminator::Goto(orig);
+                    *t = JumpTarget {
+                        block: wb_bb,
+                        args: RangeU32::EMPTY,
+                    };
+                    changed_term = true;
+                }
+            };
+            term.for_each_target_mut(&mut patch_target);
+            if changed_term {
+                func.blocks[lb.index()].term = term;
+            }
+        }
+
+        for &lb in &loop_blocks {
+            promoted_loops.insert(lb);
+        }
+        stats.scalars_promoted += to_promote.len() as u32;
+        promoted_any = true;
+        break;
+        }
+        if !promoted_any {
+            break;
+        }
+    }
+}
+
+/// 4× Guarded Runtime Loop Unrolling (inspired by `forge-opt/src/runroll.rs`).
+///
+/// Matches counted/pointer-range single-block `do-while` self-loops (`iv_next = iv + step`,
+/// `iv_next < limit` unsigned or `iv_next != limit` for `step == 1`) and emits a branchless
+/// 4× fast loop guarded by `iv < limit && (limit - iv) >= 4 * step`, feeding the original
+/// scalar tail loop for the remaining `0..3` iterations. Eliminates 3/4 of loop branches and
+/// exposes `[base + iv + k*step]` addressing-mode displacement folding & 4-wide ILP!
+fn run_runtime_unroll_4x(
+    func: &mut Function,
+    _initial_dom: &DomTree,
+    runrolled_headers: &mut HashSet<BlockId>,
+    stats: &mut LoopOptStats,
+) {
+    if func.blocks.len() > 100 {
+        return;
+    }
+    let u64_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W64,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+    );
+    let bool_ty = func.types.intern(
+        TypeShape::Bool,
+        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+    );
+
+    // Recompute DomTree/predecessors after each unrolled loop so newly inserted `fast_bb`
+    // blocks never cause stale `dom.rpo_pos` indexing on a subsequent loop in the same function!
+    for _pass in 0..4 {
+        let dom = DomTree::build(func);
+        let preds = func.predecessors();
+        let mut unrolled_any = false;
+        let candidates: Vec<BlockId> = dom.rpo.clone();
+        for bb in candidates {
+            if bb == BlockId(0)
+                || runrolled_headers.contains(&bb)
+                || func.blocks[bb.index()].is_cold
+            {
+                continue;
+            }
+        let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => (cond, then_target, else_target),
+            _ => continue,
+        };
+        let (back_t, exit_t, back_is_then) = if then_t.block == bb && else_t.block != bb {
+            (then_t, else_t, true)
+        } else if else_t.block == bb && then_t.block != bb {
+            (else_t, then_t, false)
+        } else {
+            continue;
+        };
+        if !back_is_then {
+            // Only match standard `if iv_next < limit { goto bb }` (true = stay in loop).
+            continue;
+        }
+
+        // Require unique outside preheader with `Goto(bb)` so guard insertion is zero-phi clean.
+        let outside_preds: Vec<BlockId> = preds[bb.index()]
+            .iter()
+            .copied()
+            .filter(|&p| p != bb && dom.rpo_pos[p.index()] != u32::MAX)
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        let pre_init_args = match func.blocks[preheader.index()].term {
+            Terminator::Goto(t) if t.block == bb => func.edge_arg_slice(t.args).to_vec(),
+            _ => continue,
+        };
+
+        let live_insts: Vec<ValueId> = func.blocks[bb.index()]
+            .insts
+            .iter()
+            .copied()
+            .filter(|&v| !func.inst(v).is_dead())
+            .collect();
+        if live_insts.is_empty() || live_insts.len() > 22 {
+            continue;
+        }
+        let all_unrollable = live_insts.iter().all(|&v| {
+            !matches!(
+                func.inst(v).op,
+                Opcode::Call
+                    | Opcode::CallIndirect
+                    | Opcode::HeapAlloc
+                    | Opcode::HeapFree
+                    | Opcode::Fence
+                    | Opcode::SlotAddr
+                    | Opcode::CopyBytes
+                    | Opcode::SimdWide
+                    | Opcode::BoundsCheck
+            )
+        });
+        if !all_unrollable {
+            continue;
+        }
+
+        let params = func.blocks[bb.index()].params.clone();
+        let back_args = func.edge_arg_slice(back_t.args).to_vec();
+        if back_args.len() != params.len() || pre_init_args.len() != params.len() {
+            continue;
+        }
+
+        // Collect all defs inside `bb` and find any live-out `bb_defs` used in blocks outside `bb`.
+        // If `exit_t.block` has `bb` as its sole predecessor and dominates all external uses
+        // (standard LCSSA condition for single-exit loops!), we lift those live-outs into
+        // `BlockParam`s on `exit_t.block` so both `fast_bb` and scalar tail `bb` merge cleanly!
+        let mut bb_defs: HashSet<ValueId> = HashSet::default();
+        for &p in &params {
+            bb_defs.insert(p);
+        }
+        for &iv in &live_insts {
+            bb_defs.insert(iv);
+        }
+        let mut live_out_order: Vec<ValueId> = Vec::new();
+        let mut live_out_seen: HashSet<ValueId> = HashSet::default();
+        let mut escapes_non_exit = false;
+        let exit_sole_pred_is_bb = preds[exit_t.block.index()]
+            .iter()
+            .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+            .all(|&p| p == bb);
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let ob = BlockId(bi as u32);
+            if ob == bb || bi >= dom.rpo_pos.len() || dom.rpo_pos[bi] == u32::MAX {
+                continue;
+            }
+            let ob_dom_by_exit = exit_sole_pred_is_bb && dom.dominates(exit_t.block, ob);
+            let mut record_use = |op: ValueId| {
+                if bb_defs.contains(&op) {
+                    if !ob_dom_by_exit {
+                        escapes_non_exit = true;
+                    } else if live_out_seen.insert(op) {
+                        live_out_order.push(op);
+                    }
+                }
+            };
+            for &iv in &blk.insts {
+                if func.inst(iv).is_dead() {
+                    continue;
+                }
+                func.for_each_operand(iv, &mut record_use);
+            }
+            check_term_operands(func, ob, &mut record_use);
+            if escapes_non_exit {
+                break;
+            }
+        }
+        if escapes_non_exit {
+            continue;
+        }
+
+        // Pattern-match counted/pointer induction: `cond = (iv_next < limit)` unsigned 64-bit,
+        // or `(iv_next != limit)` with `step == 1`.
+        let crec = func.inst(cond);
+        if crec.op != Opcode::BinOp || crec.is_signed() {
+            continue;
+        }
+        let cmp_op = decode_binop(crec.aux);
+        if !matches!(cmp_op, BinaryOp::Lt | BinaryOp::Ne) {
+            continue;
+        }
+        let iv_next = ValueId(crec.a);
+        let limit = ValueId(crec.b);
+        if bb_defs.contains(&limit) {
+            continue;
+        }
+        if func.scalar_int_info(func.ty(iv_next)) != Some((64, false))
+            || func.scalar_int_info(func.ty(limit)) != Some((64, false))
+        {
+            continue;
+        }
+        let Some(iv_idx) = back_args.iter().position(|&a| a == iv_next) else {
+            continue;
+        };
+        let iv_param = params[iv_idx];
+        let irec = func.inst(iv_next);
+        let step = if irec.op == Opcode::BinOp
+            && matches!(decode_binop(irec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
+        {
+            if ValueId(irec.a) == iv_param {
+                const_u64(func, ValueId(irec.b))
+            } else if ValueId(irec.b) == iv_param {
+                const_u64(func, ValueId(irec.a))
+            } else {
+                None
+            }
+        } else if irec.op == Opcode::FieldAddr && ValueId(irec.a) == iv_param {
+            Some(u64::from(irec.aux))
+        } else {
+            None
+        };
+        let Some(step) = step else {
+            continue;
+        };
+        if step == 0 || step > 64 || (cmp_op == BinaryOp::Ne && step != 1) {
+            continue;
+        }
+        let step4 = step * 4;
+
+        // If any live-out `bb_defs` were used outside `bb` (under LCSSA dominance of `exit_t.block`),
+        // lift them into `BlockParam`s on `exit_t.block` now!
+        let mut exit_t = exit_t;
+        if !live_out_order.is_empty() {
+            let mut lcssa_map: HashMap<ValueId, ValueId> = HashMap::default();
+            let mut new_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
+            for &lv in &live_out_order {
+                let ep = func.add_block_param(exit_t.block, func.ty(lv));
+                lcssa_map.insert(lv, ep);
+                new_exit_args.push(lv);
+            }
+            exit_t.args = func.push_edge_args(&new_exit_args);
+            func.blocks[bb.index()].term = Terminator::Branch {
+                cond,
+                then_target: back_t,
+                else_target: exit_t,
+            };
+            for bi in 0..func.blocks.len() {
+                let ob = BlockId(bi as u32);
+                if ob != bb {
+                    remap_block_operands(func, ob, &lcssa_map);
+                }
+            }
+        }
+
+        // Build `fast_bb` (4x branchless unrolled loop) and `check_tail_bb`!
+        let fast_bb = func.new_block();
+        func.blocks[fast_bb.index()].loop_depth = func.blocks[bb.index()].loop_depth;
+        func.blocks[fast_bb.index()].is_cold = false;
+        let mut fast_params = Vec::with_capacity(params.len());
+        for &p in &params {
+            fast_params.push(func.add_block_param(fast_bb, func.ty(p)));
+        }
+
+        // Unroll 4 copies of `live_insts` (skipping the dead intermediate `cond` comparisons!).
+        let mut cur_in: Vec<ValueId> = fast_params.clone();
+        let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
+        for iter in 0..4 {
+            let mut map: HashMap<ValueId, ValueId> = HashMap::default();
+            for (&p, &val) in params.iter().zip(&cur_in) {
+                map.insert(p, val);
+            }
+            for &iv in &live_insts {
+                if iv == cond && iter < 3 {
+                    // Intermediate loop condition is statically proven true by `(limit - iv) >= 4*step`!
+                    continue;
+                }
+                let cloned = clone_inst_into_block(func, fast_bb, iv, &map);
+                map.insert(iv, cloned);
+            }
+            cur_in = back_args
+                .iter()
+                .map(|&a| *map.get(&a).unwrap_or(&a))
+                .collect();
+            last_map = map;
+        }
+
+        // At end of `fast_bb`: check `rem4 = limit - iv4; rem4 >= 4 * step`.
+        let iv4 = cur_in[iv_idx];
+        let c4_id = func.add_const(ConstData::Scalar(u128::from(step4)));
+        let c4_fast = func.append_inst(
+            fast_bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, c4_id.0, 0, 0),
+            u64_ty,
+            ValueFact::Const(step4),
+        );
+        let rem4 = func.append_inst(
+            fast_bb,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Sub),
+                limit.0,
+                iv4.0,
+            ),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        let again4 = func.append_inst(
+            fast_bb,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Ge),
+                rem4.0,
+                c4_fast.0,
+            ),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+
+        // `check_tail_bb` (sole pred = `fast_bb`): `if iv4 < limit { goto bb(cur_in) } else { goto exit(exit_args3) }`.
+        let check_tail_bb = func.new_block();
+        func.blocks[check_tail_bb.index()].loop_depth =
+            func.blocks[bb.index()].loop_depth.saturating_sub(1);
+        func.blocks[check_tail_bb.index()].is_cold = false;
+        let need_tail = func.append_inst(
+            check_tail_bb,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Lt),
+                iv4.0,
+                limit.0,
+            ),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+        let tail_args = func.push_edge_args(&cur_in);
+        let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
+        let exit_args3 = if exit_args_orig.is_empty() {
+            RangeU32::EMPTY
+        } else {
+            let mapped: Vec<ValueId> = exit_args_orig
+                .iter()
+                .map(|&a| *last_map.get(&a).unwrap_or(&a))
+                .collect();
+            func.push_edge_args(&mapped)
+        };
+        func.blocks[check_tail_bb.index()].term = Terminator::Branch {
+            cond: need_tail,
+            then_target: JumpTarget {
+                block: bb,
+                args: tail_args,
+            },
+            else_target: JumpTarget {
+                block: exit_t.block,
+                args: exit_args3,
+            },
+        };
+
+        let fast_back_args = func.push_edge_args(&cur_in);
+        func.blocks[fast_bb.index()].term = Terminator::Branch {
+            cond: again4,
+            then_target: JumpTarget {
+                block: fast_bb,
+                args: fast_back_args,
+            },
+            else_target: JumpTarget {
+                block: check_tail_bb,
+                args: RangeU32::EMPTY,
+            },
+        };
+
+        // Patch `preheader`: `if iv0 < limit && (limit - iv0) >= 4 * step { goto fast_bb(init) } else { goto bb(init) }`.
+        let iv0 = pre_init_args[iv_idx];
+        let c4_pre = func.append_inst(
+            preheader,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, c4_id.0, 0, 0),
+            u64_ty,
+            ValueFact::Const(step4),
+        );
+        let lt0 = func.append_inst(
+            preheader,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Lt),
+                iv0.0,
+                limit.0,
+            ),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+        let rem0 = func.append_inst(
+            preheader,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Sub),
+                limit.0,
+                iv0.0,
+            ),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        let ge4 = func.append_inst(
+            preheader,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Ge),
+                rem0.0,
+                c4_pre.0,
+            ),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+        let enter_fast = func.append_inst(
+            preheader,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::BitAnd),
+                lt0.0,
+                ge4.0,
+            ),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+        let pre_fast_args = func.push_edge_args(&pre_init_args);
+        let pre_tail_args = func.push_edge_args(&pre_init_args);
+        func.blocks[preheader.index()].term = Terminator::Branch {
+            cond: enter_fast,
+            then_target: JumpTarget {
+                block: fast_bb,
+                args: pre_fast_args,
+            },
+            else_target: JumpTarget {
+                block: bb,
+                args: pre_tail_args,
+            },
+        };
+
+        runrolled_headers.insert(bb);
+        runrolled_headers.insert(fast_bb);
+        stats.loops_runrolled += 1;
+        unrolled_any = true;
+        break;
+        }
+        if !unrolled_any {
+            break;
+        }
+    }
 }

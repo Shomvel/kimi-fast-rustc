@@ -79,15 +79,20 @@ pub fn convert_instance<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Re
         }
     }
     converter.builder.set_arg_count(definition.parts.len());
+    let need_names = crate::config::get().dump_body;
     for (local, declaration) in mir.local_decls.iter_enumerated() {
         if converter.local_map.contains_key(&local) {
             continue;
         }
         let ty = converter.ty(converter.monomorphize(declaration.ty));
         let mutability = convert_mutability(declaration.mutability);
-        let name = mir.var_debug_info.iter()
-            .find(|info| matches!(info.value, mir::VarDebugInfoContents::Place(place) if place.local == local && place.projection.is_empty()))
-            .map(|info| info.name.to_string());
+        let name = if need_names {
+            mir.var_debug_info.iter()
+                .find(|info| matches!(info.value, mir::VarDebugInfoContents::Place(place) if place.local == local && place.projection.is_empty()))
+                .map(|info| info.name.to_string())
+        } else {
+            None
+        };
         let new_local = converter.builder.add_local(LocalDecl {
             ty,
             mutability,

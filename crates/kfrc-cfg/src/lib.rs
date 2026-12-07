@@ -272,12 +272,15 @@ pub fn compile_crate(
         s_irs.insert(body.symbol.clone(), f);
     }
 
+    crate::summary::compute_module_fnattrs(&s_irs, &mut summaries);
+
     let provider = MapCalleeProvider {
         bodies: &s_irs,
         summaries: &summaries,
         sole_call_sites: None,
         no_inline: None,
         always_inline: None,
+        hint_inline: None,
     };
 
     let mut report = CrateCompileReport::default();

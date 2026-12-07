@@ -27,6 +27,35 @@ impl<'tcx> Converter<'tcx> {
                 let next = target.ok_or_else(|| "spin-loop hint has no successor".to_owned())?;
                 Ok(Some(Terminator::Goto(next)))
             }
+            "llvm.prefetch" | "llvm.x86.avx.vzeroupper" => {
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
+            "llvm.x86.sse3.ldu.dq" | "llvm.x86.avx.ldu.dq.256" => {
+                if args.len() != 1 {
+                    return Err(format!("{symbol} expects 1 argument"));
+                }
+                let bytes = if symbol == "llvm.x86.sse3.ldu.dq" { 16u128 } else { 32u128 };
+                let dst_ptr = self.intrinsic_temp(
+                    Ty::new_mut_ptr(self.tcx, self.tcx.types.u8),
+                    Rvalue::RawPointer(Mutability::Mut, destination),
+                );
+                let src_ptr = self.intrinsic_cast(args[0], Ty::new_imm_ptr(self.tcx, self.tcx.types.u8));
+                let count = self.intrinsic_constant(self.tcx.types.usize, bytes);
+                self.builder.push_statement(StatementKind::CopyNonOverlapping {
+                    src: src_ptr,
+                    dst: dst_ptr,
+                    count,
+                    element_size: 1,
+                });
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
+            "llvm.x86.avx2.permd" => {
+                self.lower_x86_avx2_permd(symbol, instance, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
             "llvm.x86.pclmulqdq" | "llvm.x86.pclmulqdq.256" | "llvm.x86.pclmulqdq.512" => {
                 let pairs = match symbol {
                     "llvm.x86.pclmulqdq" => 1usize,
@@ -82,6 +111,28 @@ impl<'tcx> Converter<'tcx> {
                 Ok(Some(Terminator::Goto(next)))
             }
             _ => Ok(None),
+        }
+    }
+
+    pub(in super::super) fn is_cfg_backend(&self) -> bool {
+        std::env::var_os("KFRC_BACKEND").as_deref() == Some(std::ffi::OsStr::new("cfg"))
+    }
+
+    pub(in super::super) fn cfg_supports_simd_wide(&self, bits: u16) -> bool {
+        if !self.is_cfg_backend() {
+            return false;
+        }
+        let attrs = self.tcx.codegen_fn_attrs(self.instance.def_id());
+        match bits {
+            256 => attrs
+                .target_features
+                .iter()
+                .any(|tf| matches!(tf.name.as_str(), "avx2" | "avx512f")),
+            512 => attrs
+                .target_features
+                .iter()
+                .any(|tf| tf.name.as_str() == "avx512f"),
+            _ => false,
         }
     }
 
@@ -152,10 +203,24 @@ impl<'tcx> Converter<'tcx> {
             ));
         }
 
-        // Fast path: constant imm8 selector lowers directly to XMM-native
-        // `Simd128Op::Pclmul{00,01,10,11}` with zero GPR moves or stack slots.
+        // Fast path: constant imm8 selector lowers directly to native SIMD instructions:
+        // - 512-bit (`pairs == 4`, AVX-512 VPCLMULQDQ): single `SimdWide(512, Pclmul*)`
+        // - 256-bit (`pairs == 2`, AVX2 VPCLMULQDQ): single `SimdWide(256, Pclmul*)`
+        // - 128-bit (`pairs == 1`, SSE PCLMULQDQ): single `Simd128(Pclmul*)`
         if let Some(imm_bits) = self.resolve_const_scalar(args[2]) {
             let op = kfrc_body::Simd128Op::from_pclmul_imm(imm_bits as u8);
+            if self.is_cfg_backend() && (pairs == 2 || pairs == 4) {
+                let bits = (pairs as u16) * 128;
+                self.builder.push_statement(StatementKind::Assign(
+                    destination,
+                    Rvalue::SimdWide {
+                        bits,
+                        op,
+                        args: vec![args[0], args[1]],
+                    },
+                ));
+                return Ok(Terminator::Goto(continuation));
+            }
             let a_chunks = self.simd_read_chunks_128(args[0], simd, pairs);
             let b_chunks = self.simd_read_chunks_128(args[1], simd, pairs);
             let out: Vec<_> = a_chunks
@@ -347,6 +412,18 @@ impl<'tcx> Converter<'tcx> {
             return Err(format!(
                 "`{symbol}` requires 8-bit x {total_lanes} vector, got `{vec_ty}`"
             ));
+        }
+        // Native 256-bit AVX2 `vpshufb ymm, ymm, ymm` when lowering `llvm.x86.avx2.pshuf.b`.
+        if self.is_cfg_backend() && total_lanes == 32 {
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::SimdWide {
+                    bits: 256,
+                    op: kfrc_body::Simd128Op::Pshufb,
+                    args: vec![args[0], args[1]],
+                },
+            ));
+            return Ok(());
         }
         // Native 128-bit `Pshufb` per 16-byte lane (exact SSSE3/AVX2 semantics).
         let chunks = total_lanes / 16;
@@ -541,5 +618,72 @@ impl<'tcx> Converter<'tcx> {
             })
             .collect();
         self.simd_write_chunks_128(destination, simd, &out)
+    }
+
+    /// Lowers `llvm.x86.avx2.permd(a: i32x8, idx: i32x8) -> i32x8`:
+    /// for each lane `i` in `0..8`, `out[i] = a[idx[i] & 7]`.
+    fn lower_x86_avx2_permd(
+        &mut self,
+        symbol: &str,
+        instance: Instance<'tcx>,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        if args.len() != 2 {
+            return Err(format!("{symbol} expects 2 arguments"));
+        }
+        let sig = self
+            .tcx
+            .fn_sig(instance.def_id())
+            .instantiate(self.tcx, instance.args)
+            .skip_binder();
+        let out_simd = self.simd_type(self.monomorphize(sig.output()))?;
+        if out_simd.lanes != 8 || out_simd.bits != 32 {
+            return Err(format!("{symbol} expects 8x32-bit vector"));
+        }
+        let src_lanes = self.simd_read_lanes(args[0], out_simd);
+        let idx_lanes = self.simd_read_lanes(args[1], out_simd);
+        let arr_ty = self.ty(Ty::new_array(self.tcx, out_simd.element, 8));
+        let arr_local = self.builder.add_local(LocalDecl {
+            ty: arr_ty,
+            mutability: Mutability::Mut,
+            name: None,
+        });
+        let arr_place = Place::local(arr_local);
+        let elem_ty = self.ty(out_simd.element);
+        self.builder.push_statement(StatementKind::Assign(
+            arr_place,
+            Rvalue::Aggregate(kfrc_body::AggregateKind::Array(elem_ty), src_lanes),
+        ));
+        let mask7 = self.intrinsic_constant(self.tcx.types.usize, 7);
+        let mut out_lanes = Vec::with_capacity(8);
+        for idx_op in idx_lanes {
+            let idx_usize = self.intrinsic_cast(idx_op, self.tcx.types.usize);
+            let clamped = self.intrinsic_temp(
+                self.tcx.types.usize,
+                Rvalue::BinaryOp(BinaryOp::BitAnd, idx_usize, mask7),
+            );
+            let idx_local = match clamped {
+                Operand::Copy(p) | Operand::Move(p) if p.is_local() => p.local,
+                other => {
+                    let usize_ty = self.ty(self.tcx.types.usize);
+                    let l = self.builder.add_local(LocalDecl {
+                        ty: usize_ty,
+                        mutability: Mutability::Not,
+                        name: None,
+                    });
+                    self.builder
+                        .push_statement(StatementKind::Assign(Place::local(l), Rvalue::Use(other)));
+                    l
+                }
+            };
+            let proj = self.builder.add_projection(vec![ProjectionElem::Index(idx_local)]);
+            let elem_place = Place {
+                local: arr_local,
+                projection: proj,
+            };
+            out_lanes.push(Operand::Copy(elem_place));
+        }
+        self.simd_write_lanes(destination, out_simd, &out_lanes)
     }
 }

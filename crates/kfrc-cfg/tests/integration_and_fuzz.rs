@@ -1393,3 +1393,1241 @@ fn test_const_join_cmp_folding_and_backedge_coalescing() {
         assert_eq!(r_mach, expected, "loop mismatch for n={n}");
     }
 }
+
+#[test]
+fn test_p1_narrow_u8_wrapping_add_not_mis_folded() {
+    // Regression for Codex Review P1 #1:
+    // `x: u8; (x.wrapping_add(1) == 0) as u64` MUST return 1 when x == 255!
+    let mut types = RecordedTypes::new();
+    let u8_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("u8_wrap_eq_zero", abi, bool_ty, types);
+    let px = f.alloc_inst(
+        InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
+        u8_ty,
+        ValueFact::Unknown,
+    );
+    f.param_values = vec![px];
+    f.param_tys = vec![u8_ty];
+    let bb0 = f.new_block();
+    let c1 = f.add_const(ConstData::Scalar(1));
+    let c0 = f.add_const(ConstData::Scalar(0));
+    let v1 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0), u8_ty, ValueFact::Const(1));
+    let v0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u8_ty, ValueFact::Const(0));
+    let sum = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), px.0, v1.0),
+        u8_ty,
+        ValueFact::Unknown,
+    );
+    let eq = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), sum.0, v0.0),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    f.blocks[bb0.index()].term = Terminator::Return(Some(eq));
+
+    verify_function(&f).unwrap();
+    let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+    verify_function(&opt_f).unwrap();
+    let lowered = lower_to_x86_64(&opt_f);
+
+    let empty = HashMap::default();
+    for x in [0u64, 1, 127, 254, 255] {
+        let expected = u64::from(((x as u8).wrapping_add(1)) == 0);
+        let r_unopt = eval_function(&f, &[EvalValue::Scalar(x)], &empty).unwrap().value.as_u64().unwrap();
+        let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(x)], &empty).unwrap().value.as_u64().unwrap();
+        let (r_mach, _) = eval_machine(&lowered.mfunc, &[x]).unwrap();
+        assert_eq!(r_unopt, expected, "unopt failed for x={x}");
+        assert_eq!(r_opt, expected, "opt failed for x={x}");
+        assert_eq!(r_mach, expected, "machine failed for x={x}");
+    }
+}
+
+#[test]
+fn test_p1_multivariant_niche_enum_codec() {
+    // Regression for Codex Review P1 #2:
+    // `enum Choice { Data(bool), A, B }` (untagged=0, niche_variants=1..=2, niche_start=2).
+    let mut types = RecordedTypes::new();
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let choice_ty = types.intern(
+        TypeShape::Adt { name: "Choice".into() },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    types.enums.insert(
+        choice_ty,
+        EnumLayout {
+            tag: Some(FieldLayout { ty: bool_ty, offset: 0 }),
+            encoding: TagEncoding::Niche {
+                untagged_variant: 0,
+                niche_variants: 1..=2,
+                niche_start: 2,
+            },
+        },
+    );
+    // Variant 1 (`A`) encodes to niche_start = 2; variant 2 (`B`) encodes to niche_start + 1 = 3.
+    let tag_a = kfrc_cfg::abi::encode_niche_tag(&types, choice_ty, 1).unwrap();
+    let tag_b = kfrc_cfg::abi::encode_niche_tag(&types, choice_ty, 2).unwrap();
+    assert_eq!(tag_a, 2);
+    assert_eq!(tag_b, 3);
+    assert_eq!(kfrc_cfg::abi::decode_niche_variant(&types, choice_ty, 0), Some((0, 0))); // Data(false)
+    assert_eq!(kfrc_cfg::abi::decode_niche_variant(&types, choice_ty, 1), Some((0, 0))); // Data(true)
+    assert_eq!(kfrc_cfg::abi::decode_niche_variant(&types, choice_ty, 2), Some((1, 1))); // A
+    assert_eq!(kfrc_cfg::abi::decode_niche_variant(&types, choice_ty, 3), Some((2, 2))); // B
+}
+
+#[test]
+fn test_p1_atomic_identity_and_acquire_load_barrier() {
+    // Regression for Codex Review P1 #4 & #5:
+    // 1. User function whose name contains `__kfrc_atomic_fence_` (atomic_kind: None) MUST remain a real CallDirect!
+    // 2. Two loads of `x` separated by `AtomicCallKind::Load` MUST NOT be merged into one load!
+    let (types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("atomic_probe", abi.clone(), u64_ty, types);
+    let px = f.alloc_inst(
+        InstRec::new(Opcode::Param, AliasDomain::SHARED_UNKNOWN, 0, 0, 0),
+        u64_ty,
+        ValueFact::NonNull,
+    );
+    let pready = f.alloc_inst(
+        InstRec::new(Opcode::Param, AliasDomain::SHARED_UNKNOWN, 1, 0, 0),
+        u64_ty,
+        ValueFact::NonNull,
+    );
+    f.param_values = vec![px, pready];
+    f.param_tys = vec![u64_ty, u64_ty];
+    let bb0 = f.new_block();
+
+    // Ordinary user call whose symbol happens to contain `__kfrc_atomic_fence_`!
+    let user_cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
+        symbol: "user__kfrc_atomic_fence_probe".to_owned(),
+        abi: FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Ignore, c_variadic: false },
+        calling_conv: CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let (cs, cl) = f.push_extra(&[px.0]);
+    f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, user_cid.0, cs, cl), unit_ty, ValueFact::Unknown);
+
+    // Real atomic load (x -> ready_acquire -> x): both loads of x must survive post-RA peepholes!
+    let atomic_cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
+        symbol: "__kfrc_atomic_load_u64".to_owned(),
+        abi: FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false },
+        calling_conv: CallingConv::SysV,
+        atomic_kind: Some(kfrc_cfg::ir::AtomicCallKind::Load { bytes: 8, signed: false }),
+    });
+    let (as1, al1) = f.push_extra(&[px.0]);
+    let x1 = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as1, al1), u64_ty, ValueFact::Unknown);
+    let (as2, al2) = f.push_extra(&[pready.0]);
+    let r = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as2, al2), u64_ty, ValueFact::Unknown);
+    let (as3, al3) = f.push_extra(&[px.0]);
+    let x2 = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as3, al3), u64_ty, ValueFact::Unknown);
+    let s1 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), x1.0, r.0), u64_ty, ValueFact::Unknown);
+    let s2 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), s1.0, x2.0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb0.index()].term = Terminator::Return(Some(s2));
+
+    let lowered = lower_to_x86_64(&f);
+    let mut saw_user_call = false;
+    let mut atomic_loads = 0usize;
+    for blk in &lowered.mfunc.blocks {
+        for inst in &blk.insts {
+            match inst {
+                kfrc_cfg::codegen::isel::MInst::CallDirect { symbol, .. }
+                    if symbol == "user__kfrc_atomic_fence_probe" =>
+                {
+                    saw_user_call = true;
+                }
+                kfrc_cfg::codegen::isel::MInst::AtomicLoad { .. } => {
+                    atomic_loads += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_user_call, "ordinary function name must NOT be replaced with MFence!");
+    assert_eq!(atomic_loads, 3, "all 3 atomic loads (including both x reads around acquire) must survive!");
+}
+
+#[test]
+fn test_p1_shape_key_call_arg_order_and_mem_width_distinct() {
+    // Regression for Codex Review P1 #6 & #7:
+    // 1. `ShapeKey` distinguishes `diff(x, y)` from `diff(y, x)`!
+    // 2. `merge_parameterized_functions` does NOT merge 1-byte vs 4-byte non-int aggregate Load/Store!
+    let (types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let make_call_fn = |name: &str, swap: bool| {
+        let mut f = Function::new(name, abi.clone(), u64_ty, types.clone());
+        let p0 = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+        let p1 = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+        f.param_values = vec![p0, p1];
+        f.param_tys = vec![u64_ty, u64_ty];
+        let bb0 = f.new_block();
+        let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
+            symbol: "ext_diff".to_owned(),
+            abi: abi.clone(),
+            calling_conv: CallingConv::SysV,
+            atomic_kind: None,
+        });
+        let args = if swap { [p1.0, p0.0] } else { [p0.0, p1.0] };
+        let (s, l) = f.push_extra(&args);
+        let res = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s, l), u64_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(Some(res));
+        f
+    };
+    let k_xy = ShapeKey::compute(&make_call_fn("f_xy", false));
+    let k_yx = ShapeKey::compute(&make_call_fn("f_yx", true));
+    assert_ne!(k_xy, k_yx, "ShapeKey must distinguish swapped call arguments!");
+
+    // Non-int 1B vs 4B aggregate copy functions must NOT merge into one parameterized helper!
+    let make_copy_fn = |name: &str, bytes: u64| {
+        let mut t = RecordedTypes::new();
+        let ptr_ty = t.intern(
+            TypeShape::Int { width: IntegerWidth::W64, signed: false },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let agg_ty = t.intern(
+            TypeShape::Adt { name: format!("Bytes{bytes}") },
+            Some(SizeAlign { size: bytes, align: bytes }),
+        );
+        let u_ty = t.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let mut f = Function::new(
+            name,
+            FunctionAbi { args: vec![PassMode::Direct, PassMode::Direct], ret: PassMode::Ignore, c_variadic: false },
+            u_ty,
+            t,
+        );
+        let p_dst = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::SHARED_UNKNOWN, 0, 0, 0), ptr_ty, ValueFact::NonNull);
+        let p_src = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::SHARED_UNKNOWN, 1, 0, 0), ptr_ty, ValueFact::NonNull);
+        f.param_values = vec![p_dst, p_src];
+        f.param_tys = vec![ptr_ty, ptr_ty];
+        let bb0 = f.new_block();
+        let v = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p_src.0, 0), agg_ty, ValueFact::Unknown);
+        f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p_dst.0, v.0), u_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(None);
+        f
+    };
+    let mut map = HashMap::default();
+    map.insert("copy1".to_owned(), make_copy_fn("copy1", 1));
+    map.insert("copy4".to_owned(), make_copy_fn("copy4", 4));
+    let _ = unit_ty;
+    let groups = kfrc_cfg::summary::merge_parameterized_functions(
+        &map,
+        &["copy1".to_owned(), "copy4".to_owned()],
+    );
+    assert!(groups.is_empty(), "1B and 4B aggregate copies MUST NOT be merged!");
+}
+
+#[test]
+fn test_branch_dual_edge_args_and_switch_edge_args_trampolines() {
+    // Regression for missing `skip_lbl` MBlock in `Branch` (when BOTH then & else carry args)
+    // and unconditional edge-copy emission in `Switch` cases carrying args!
+    let (types, u64_ty, bool_ty, _unit_ty) = make_u64_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("dual_branch_and_switch", abi, u64_ty, types);
+    let p_sel = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+    let p_a = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+    let p_b = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 2, 0, 0), u64_ty, ValueFact::Unknown);
+    f.param_values = vec![p_sel, p_a, p_b];
+    f.param_tys = vec![u64_ty, u64_ty, u64_ty];
+
+    let bb0 = f.new_block();
+    let bb_join = f.new_block();
+    let bb_sw = f.new_block();
+    let bb_ret = f.new_block();
+
+    let c10 = f.add_const(ConstData::Scalar(10));
+    let c20 = f.add_const(ConstData::Scalar(20));
+    let c30 = f.add_const(ConstData::Scalar(30));
+    let v10 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c10.0, 0, 0), u64_ty, ValueFact::Const(10));
+    let v20 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c20.0, 0, 0), u64_ty, ValueFact::Const(20));
+    let v30 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c30.0, 0, 0), u64_ty, ValueFact::Const(30));
+    let cond = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), p_sel.0, v10.0),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    // BOTH then_target and else_target carry 2 block arguments!
+    let e_then = f.push_edge_args(&[p_a, v20]);
+    let e_else = f.push_edge_args(&[p_b, v30]);
+    f.blocks[bb0.index()].term = Terminator::Branch {
+        cond,
+        then_target: JumpTarget { block: bb_join, args: e_then },
+        else_target: JumpTarget { block: bb_join, args: e_else },
+    };
+
+    let jp0 = f.add_block_param(bb_join, u64_ty);
+    let jp1 = f.add_block_param(bb_join, u64_ty);
+    let sum = f.append_inst(bb_join, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), jp0.0, jp1.0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb_join.index()].term = Terminator::Goto(JumpTarget { block: bb_sw, args: RangeU32::EMPTY });
+
+    // Switch with edge args on EVERY case + otherwise!
+    let sw_e0 = f.push_edge_args(&[sum]);
+    let sw_e1 = f.push_edge_args(&[jp0]);
+    let sw_eo = f.push_edge_args(&[jp1]);
+    f.blocks[bb_sw.index()].term = Terminator::Switch {
+        discriminant: p_sel,
+        cases: vec![
+            (0, JumpTarget { block: bb_ret, args: sw_e0 }),
+            (15, JumpTarget { block: bb_ret, args: sw_e1 }),
+        ],
+        otherwise: JumpTarget { block: bb_ret, args: sw_eo },
+    };
+    let ret_p = f.add_block_param(bb_ret, u64_ty);
+    f.blocks[bb_ret.index()].term = Terminator::Return(Some(ret_p));
+
+    verify_function(&f).unwrap();
+    // Lower directly WITHOUT optimization so dual-arg Branch & Switch trampolines are guaranteed exercised!
+    let lowered = lower_to_x86_64(&f);
+    assert!(!lowered.encoded.bytes.is_empty());
+
+    let empty = HashMap::default();
+    for (sel, a, b, exp) in [
+        (0u64, 7, 9, 27),   // sel < 10 -> (7, 20), switch 0 -> 7 + 20 = 27
+        (5, 7, 9, 20),      // sel < 10 -> (7, 20), switch otherwise -> 20
+        (15, 7, 9, 9),      // sel >= 10 -> (9, 30), switch 15 -> 9
+        (99, 7, 9, 30),     // sel >= 10 -> (9, 30), switch otherwise -> 30
+    ] {
+        let r_ir = eval_function(&f, &[EvalValue::Scalar(sel), EvalValue::Scalar(a), EvalValue::Scalar(b)], &empty)
+            .unwrap()
+            .value
+            .as_u64()
+            .unwrap();
+        let (r_mach, _) = eval_machine(&lowered.mfunc, &[sel, a, b]).unwrap();
+        assert_eq!(r_ir, exp);
+        assert_eq!(r_mach, exp, "dual-arg Branch/Switch mismatch for sel={sel}");
+    }
+}
+
+#[test]
+fn test_stored_local_pointer_escapes_across_call() {
+    // Regression for `percent-encoding` / `ToString`:
+    // Storing `&mut local_buf` into `local_fmt` and passing `&mut local_fmt` to a `Call`
+    // MUST mark `local_buf` escaped so stale `local_buf = 0` is NOT forwarded across the call!
+    let (types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
+    let abi = FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false };
+    let mut f = Function::new("stored_ptr_escape", abi, u64_ty, types);
+    let s_buf = f.add_slot(StackSlotDecl {
+        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false, name: None,
+    });
+    let s_fmt = f.add_slot(StackSlotDecl {
+        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false, name: None,
+    });
+    let bb0 = f.new_block();
+    let p_buf = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_buf.0, 0, 0), u64_ty, ValueFact::NonNull);
+    let p_fmt = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_fmt.0, 0, 0), u64_ty, ValueFact::NonNull);
+    let c0 = f.add_const(ConstData::Scalar(0));
+    let v0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+    f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, p_buf.0, v0.0), unit_ty, ValueFact::Unknown);
+    // Store pointer to `s_buf` inside `s_fmt` (NO explicit `Opcode::Escape`!)
+    f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(1), 0, p_fmt.0, p_buf.0), unit_ty, ValueFact::Unknown);
+    let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
+        symbol: "mutate_through_fmt".to_owned(),
+        abi: FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Ignore, c_variadic: false },
+        calling_conv: CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let (cs, cl) = f.push_extra(&[p_fmt.0]);
+    f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, cs, cl), unit_ty, ValueFact::Unknown);
+    let loaded = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, p_buf.0, 0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
+
+    f.analyze_cfg_and_escapes();
+    assert!(
+        AliasDomain::local(0).is_escaped(f.blocks[bb0.index()].escape_out),
+        "storing p_buf into p_fmt must mark Local(0) escaped!"
+    );
+    let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
+    verify_function(&opt_f).unwrap();
+    // Ensure the post-call Load from `p_buf` was NOT replaced with constant 0!
+    let has_load = opt_f.blocks.iter().any(|b| {
+        b.insts.iter().any(|&v| !opt_f.inst(v).is_dead() && opt_f.inst(v).op == Opcode::Load)
+    });
+    assert!(has_load, "post-call Load must NOT be forwarded to constant 0 after pointer stored in struct!");
+}
+
+#[test]
+fn test_wave1_granlund_montgomery_const_div_rem_u32_and_u64() {
+    use kfrc_cfg::codegen::isel::MInst;
+    use kfrc_cfg::verify::verify_function_strict;
+
+    let mut types = RecordedTypes::new();
+    let u32_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: false,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let empty = HashMap::default();
+
+    // Test u32 Div & Rem across critical divisors (including Adler32's 65521, 7, 10, u32::MAX).
+    for &d in &[1u32, 2, 3, 5, 7, 10, 100, 65521, 65536, 1_000_000, u32::MAX - 1, u32::MAX] {
+        for &is_rem in &[false, true] {
+            let abi = FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            };
+            let mut f = Function::new("u32_divrem", abi, u32_ty, types.clone());
+            let p0 = f.alloc_inst(
+                InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
+                u32_ty,
+                ValueFact::Unknown,
+            );
+            f.param_values.push(p0);
+            f.param_tys.push(u32_ty);
+            let bb0 = f.new_block();
+            let cid = f.add_const(ConstData::Scalar(u128::from(d)));
+            let dv = f.append_inst(
+                bb0,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                u32_ty,
+                ValueFact::Const(u64::from(d)),
+            );
+            let op = if is_rem { BinaryOp::Rem } else { BinaryOp::Div };
+            let res = f.append_inst(
+                bb0,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), p0.0, dv.0),
+                u32_ty,
+                ValueFact::Unknown,
+            );
+            f.blocks[bb0.index()].term = Terminator::Return(Some(res));
+            let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
+            verify_function_strict(&opt_f).unwrap();
+            let lowered = lower_to_x86_64(&opt_f);
+            let has_hw_div = lowered
+                .mfunc
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(i, MInst::Div { .. })));
+            assert!(!has_hw_div, "u32 const div/rem by {d} should emit zero hardware Div!");
+
+            let mut rng = 0x1234_5678_9abc_def1u64 ^ u64::from(d);
+            let mut test_xs = vec![
+                0u32,
+                1,
+                d.saturating_sub(1),
+                d,
+                d.saturating_add(1),
+                d.saturating_mul(2).saturating_sub(1),
+                65521u32.saturating_mul(65551).saturating_sub(1),
+                65521u32.saturating_mul(65551),
+                0x7fff_ffff,
+                0x8000_0000,
+                u32::MAX - 1,
+                u32::MAX,
+            ];
+            for _ in 0..16 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                test_xs.push((rng >> 32) as u32);
+            }
+            for x in test_xs {
+                let expected = if is_rem { u64::from(x % d) } else { u64::from(x / d) };
+                let (got, _) = eval_machine(&lowered.mfunc, &[u64::from(x)]).unwrap();
+                assert_eq!(
+                    got as u32, expected as u32,
+                    "u32 magic div/rem mismatch: x={x}, d={d}, is_rem={is_rem}"
+                );
+            }
+        }
+    }
+
+    // Test u64 Div & Rem across critical divisors including > 2^63 and add-indicator cases (7).
+    for &d in &[
+        1u64,
+        2,
+        3,
+        5,
+        7,
+        10,
+        100,
+        65521,
+        1_000_000,
+        0xffff_ffff,
+        (1u64 << 63),
+        (1u64 << 63) + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        for &is_rem in &[false, true] {
+            let abi = FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            };
+            let mut f = Function::new("u64_divrem", abi, u64_ty, types.clone());
+            let p0 = f.alloc_inst(
+                InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
+                u64_ty,
+                ValueFact::Unknown,
+            );
+            f.param_values.push(p0);
+            f.param_tys.push(u64_ty);
+            let bb0 = f.new_block();
+            let cid = f.add_const(ConstData::Scalar(u128::from(d)));
+            let dv = f.append_inst(
+                bb0,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                u64_ty,
+                ValueFact::Const(d),
+            );
+            let op = if is_rem { BinaryOp::Rem } else { BinaryOp::Div };
+            let res = f.append_inst(
+                bb0,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), p0.0, dv.0),
+                u64_ty,
+                ValueFact::Unknown,
+            );
+            f.blocks[bb0.index()].term = Terminator::Return(Some(res));
+            let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
+            verify_function_strict(&opt_f).unwrap();
+            let lowered = lower_to_x86_64(&opt_f);
+            let has_hw_div = lowered
+                .mfunc
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(i, MInst::Div { .. })));
+            assert!(!has_hw_div, "u64 const div/rem by {d} should emit zero hardware Div!");
+
+            let mut rng = 0xfeed_face_cafe_beefu64 ^ d;
+            let mut test_xs = vec![
+                0u64,
+                1,
+                d.saturating_sub(1),
+                d,
+                d.saturating_add(1),
+                u64::MAX / 2,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            for _ in 0..16 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                test_xs.push(rng);
+            }
+            for x in test_xs {
+                let expected = if is_rem { x % d } else { x / d };
+                let (got, _) = eval_machine(&lowered.mfunc, &[x]).unwrap();
+                let ir_val = eval_function(&opt_f, &[EvalValue::Scalar(x)], &empty)
+                    .unwrap()
+                    .value
+                    .as_u64()
+                    .unwrap();
+                assert_eq!(ir_val, expected);
+                assert_eq!(got, expected, "u64 magic div/rem mismatch: x={x}, d={d}, is_rem={is_rem}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_wave1_i128_legalize_fastrand_wyrand_and_mulwide() {
+    use kfrc_body::CastKind;
+    use kfrc_cfg::codegen::isel::MInst;
+    use kfrc_cfg::ir::encode_cast;
+    use kfrc_cfg::verify::verify_function_strict;
+
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let u128_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W128,
+            signed: false,
+        },
+        Some(SizeAlign { size: 16, align: 16 }),
+    );
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("wyrand_step", abi, u64_ty, types);
+    let p0 = f.alloc_inst(
+        InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let p1 = f.alloc_inst(
+        InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.param_values.extend([p0, p1]);
+    f.param_tys.extend([u64_ty, u64_ty]);
+    let bb0 = f.new_block();
+    let a128 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), p0.0, 0),
+        u128_ty,
+        ValueFact::Unknown,
+    );
+    let b128 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), p1.0, 0),
+        u128_ty,
+        ValueFact::Unknown,
+    );
+    let prod = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Mul), a128.0, b128.0),
+        u128_ty,
+        ValueFact::Unknown,
+    );
+    let c64_id = f.add_const(ConstData::Scalar(64));
+    let c64 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c64_id.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(64),
+    );
+    let shifted = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Shr), prod.0, c64.0),
+        u128_ty,
+        ValueFact::Unknown,
+    );
+    let lo = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), prod.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let hi = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), shifted.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let xored = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitXor), lo.0, hi.0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.blocks[bb0.index()].term = Terminator::Return(Some(xored));
+
+    let unopt = f.clone();
+    let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+    verify_function_strict(&opt_f).unwrap();
+    assert!(stats.legalize.ops_legalized > 0, "expected i128 legalize to fire on wyrand_step");
+
+    let lowered = lower_to_x86_64(&opt_f);
+    let has_mulwide = lowered
+        .mfunc
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, MInst::MulWide { .. })));
+    assert!(has_mulwide, "expected fused single-instruction MulWide for 64x64->128 multiply");
+
+    let empty = HashMap::default();
+    for &(a, b) in &[
+        (0u64, 0u64),
+        (1, 2),
+        (0xa0761d6478bd642f, 0xe7037ed1a0b428db),
+        (u64::MAX, u64::MAX),
+        (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210),
+    ] {
+        let t = u128::from(a).wrapping_mul(u128::from(b));
+        let expected = (t as u64) ^ ((t >> 64) as u64);
+        let r_unopt = eval_function(&unopt, &[EvalValue::Scalar(a), EvalValue::Scalar(b)], &empty)
+            .unwrap()
+            .value
+            .as_u64()
+            .unwrap();
+        let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(a), EvalValue::Scalar(b)], &empty)
+            .unwrap()
+            .value
+            .as_u64()
+            .unwrap();
+        let (r_mach, _) = eval_machine(&lowered.mfunc, &[a, b]).unwrap();
+        assert_eq!(r_unopt, expected);
+        assert_eq!(r_opt, expected);
+        assert_eq!(r_mach, expected);
+    }
+}
+
+#[test]
+fn test_wave1_memcpyopt_copy_chain_narrow_copy_and_devirt() {
+    use kfrc_cfg::opt::forward::MapCalleeProvider;
+    use kfrc_cfg::summary::{FunctionSummary, compute_module_fnattrs};
+    use kfrc_cfg::verify::verify_function_strict;
+
+    let (mut types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
+    let arr64_ty = types.intern(
+        TypeShape::Array {
+            element: u64_ty,
+            length: 8,
+        },
+        Some(SizeAlign { size: 64, align: 8 }),
+    );
+    let ptr64_ty = types.intern(
+        TypeShape::PlaceAddress { pointee: arr64_ty },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+
+    // 1. Narrow / Build-in-Place Copy: write only tag at tmp+0 (8B), then CopyBytes(dst, tmp, 64).
+    //    `memcpyopt` should eliminate the 64B CopyBytes AND the temporary slot store!
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("narrow_copy_test", abi.clone(), u64_ty, types.clone());
+    let p_tag = f.alloc_inst(
+        InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.param_values.push(p_tag);
+    f.param_tys.push(u64_ty);
+    let s_tmp = f.add_slot(StackSlotDecl {
+        ty: arr64_ty,
+        size: 64,
+        align: 8,
+        alias: AliasDomain::local(0),
+        is_indirect_ret: false,
+        name: None,
+    });
+    let s_dst = f.add_slot(StackSlotDecl {
+        ty: arr64_ty,
+        size: 64,
+        align: 8,
+        alias: AliasDomain::local(1),
+        is_indirect_ret: false,
+        name: None,
+    });
+    let bb0 = f.new_block();
+    let p_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_tmp.0, 0, 0), ptr64_ty, ValueFact::NonNull);
+    let p_dst = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_dst.0, 0, 0), ptr64_ty, ValueFact::NonNull);
+    f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, p_tmp.0, p_tag.0), unit_ty, ValueFact::Unknown);
+    let c64 = f.add_const(ConstData::Scalar(64));
+    let v64 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c64.0, 0, 0), u64_ty, ValueFact::Const(64));
+    let (cs, cl) = f.push_extra(&[p_dst.0, p_tmp.0, v64.0]);
+    f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, cs, cl), unit_ty, ValueFact::Unknown);
+    let loaded = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(1), 0, p_dst.0, 0), u64_ty, ValueFact::Unknown);
+    f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
+
+    let unopt = f.clone();
+    let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+    verify_function_strict(&opt_f).unwrap();
+    assert!(stats.memcpyopt.narrow_or_inplace_copies >= 1, "expected narrow/inplace copy rewrite");
+    let has_copy_bytes = opt_f.blocks.iter().any(|b| {
+        b.insts.iter().any(|&v| !opt_f.inst(v).is_dead() && opt_f.inst(v).op == Opcode::CopyBytes)
+    });
+    assert!(!has_copy_bytes, "64B CopyBytes should be completely eliminated!");
+    let empty = HashMap::default();
+    assert_eq!(
+        eval_function(&unopt, &[EvalValue::Scalar(0xdeadbeef)], &empty).unwrap().value,
+        EvalValue::Scalar(0xdeadbeef)
+    );
+    assert_eq!(
+        eval_function(&opt_f, &[EvalValue::Scalar(0xdeadbeef)], &empty).unwrap().value,
+        EvalValue::Scalar(0xdeadbeef)
+    );
+
+    // 2. Devirt + fnattr: `CallIndirect(SymbolAddr(pure_helper), x)` -> direct Call -> inlined!
+    let mut helper = Function::new("pure_helper", abi.clone(), u64_ty, types.clone());
+    let hp0 = helper.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+    helper.param_values.push(hp0);
+    helper.param_tys.push(u64_ty);
+    let hbb = helper.new_block();
+    let c7 = helper.add_const(ConstData::Scalar(7));
+    let v7 = helper.append_inst(hbb, InstRec::new(Opcode::Const, AliasDomain::NONE, c7.0, 0, 0), u64_ty, ValueFact::Const(7));
+    let hres = helper.append_inst(hbb, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), hp0.0, v7.0), u64_ty, ValueFact::Unknown);
+    helper.blocks[hbb.index()].term = Terminator::Return(Some(hres));
+
+    let mut caller = Function::new("devirt_caller", abi.clone(), u64_ty, types);
+    let cp0 = caller.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+    caller.param_values.push(cp0);
+    caller.param_tys.push(u64_ty);
+    let cbb = caller.new_block();
+    let sym_id = caller.symbols.len() as u32;
+    caller.symbols.push("pure_helper".to_owned());
+    let fn_ptr = caller.append_inst(cbb, InstRec::new(Opcode::SymbolAddr, AliasDomain::NONE, sym_id, 0, 0), u64_ty, ValueFact::NonNull);
+    let abi_idx = caller.indirect_abis.len() as u32;
+    caller.indirect_abis.push(abi);
+    let (is, il) = caller.push_extra(&[fn_ptr.0, cp0.0]);
+    let call_v = caller.append_inst(cbb, InstRec::new(Opcode::CallIndirect, AliasDomain::SHARED_UNKNOWN, abi_idx, is, il), u64_ty, ValueFact::Unknown);
+    caller.blocks[cbb.index()].term = Terminator::Return(Some(call_v));
+
+    let mut irs = HashMap::default();
+    irs.insert("pure_helper".to_owned(), helper);
+    irs.insert("devirt_caller".to_owned(), caller.clone());
+    let mut sums = HashMap::default();
+    for (k, v) in &irs {
+        sums.insert(k.clone(), FunctionSummary::compute(v));
+    }
+    compute_module_fnattrs(&irs, &mut sums);
+    assert!(sums["pure_helper"].no_write);
+    assert!(sums["pure_helper"].nounwind);
+
+    let provider = MapCalleeProvider {
+        bodies: &irs,
+        summaries: &sums,
+        sole_call_sites: None,
+        no_inline: None,
+        always_inline: None,
+        hint_inline: None,
+    };
+    let (opt_caller, cstats) = optimize_function(caller, &provider, OptConfig::default());
+    verify_function_strict(&opt_caller).unwrap();
+    assert!(cstats.forward.calls_inlined >= 1, "devirtualized CallIndirect must inline pure_helper!");
+    let lowered = lower_to_x86_64(&opt_caller);
+    assert_eq!(eval_machine(&lowered.mfunc, &[35]).unwrap().0, 42);
+}
+
+#[test]
+fn test_p0_progen_differential_fuzzer_loops_slots_copies_u128_and_machine() {
+    use kfrc_body::CastKind;
+    use kfrc_cfg::ir::encode_cast;
+    use kfrc_cfg::verify::verify_function_strict;
+
+    // Structured random IR generator (`progen`, inspired by `forge-interp/src/progen.rs`):
+    // Generates 80 UB-free functions combining loops, switches, stack slots, CopyBytes chains,
+    // u8/u32/u64/u128 operations, and checks unopt IR eval == opt IR eval == x86-64 eval_machine!
+    let mut types = RecordedTypes::new();
+    let u8_ty = types.intern(TypeShape::Int { width: IntegerWidth::W8, signed: false }, Some(SizeAlign { size: 1, align: 1 }));
+    let u32_ty = types.intern(TypeShape::Int { width: IntegerWidth::W32, signed: false }, Some(SizeAlign { size: 4, align: 4 }));
+    let u64_ty = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false }, Some(SizeAlign { size: 8, align: 8 }));
+    let u128_ty = types.intern(TypeShape::Int { width: IntegerWidth::W128, signed: false }, Some(SizeAlign { size: 16, align: 16 }));
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let arr16_ty = types.intern(TypeShape::Array { element: u64_ty, length: 2 }, Some(SizeAlign { size: 16, align: 8 }));
+    let ptr16_ty = types.intern(TypeShape::PlaceAddress { pointee: arr16_ty }, Some(SizeAlign { size: 8, align: 8 }));
+
+    let empty = HashMap::default();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_rng = || -> u64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed ^ (seed >> 33)
+    };
+
+    for case_id in 0..80u32 {
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new(format!("progen_{case_id}"), abi, u64_ty, types.clone());
+        let p0 = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+        let p1 = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+        let p2 = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 2, 0, 0), u64_ty, ValueFact::Unknown);
+        f.param_values.extend([p0, p1, p2]);
+        f.param_tys.extend([u64_ty, u64_ty, u64_ty]);
+
+        let s0 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false, name: None });
+        let s1 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false, name: None });
+        let s2 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false, name: None });
+
+        let bb_entry = f.new_block();
+        let bb_loop = f.new_block();
+        let bb_exit = f.new_block();
+        let bb_sw0 = f.new_block();
+        let bb_sw1 = f.new_block();
+        let bb_join = f.new_block();
+
+        // Entry: initialize slots, do a CopyBytes chain s0 -> s1 -> s2, and cap trip count to 0..16.
+        let a0 = f.append_inst(bb_entry, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0), ptr16_ty, ValueFact::NonNull);
+        let a1 = f.append_inst(bb_entry, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s1.0, 0, 0), ptr16_ty, ValueFact::NonNull);
+        let a2 = f.append_inst(bb_entry, InstRec::new(Opcode::SlotAddr, AliasDomain::local(2), s2.0, 0, 0), ptr16_ty, ValueFact::NonNull);
+        f.append_inst(bb_entry, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a0.0, p0.0), unit_ty, ValueFact::Unknown);
+        f.append_inst(bb_entry, InstRec::new(Opcode::Store, AliasDomain::local(0), 8, a0.0, p1.0), unit_ty, ValueFact::Unknown);
+        let c16 = f.add_const(ConstData::Scalar(16));
+        let v16 = f.append_inst(bb_entry, InstRec::new(Opcode::Const, AliasDomain::NONE, c16.0, 0, 0), u64_ty, ValueFact::Const(16));
+        let (x1, l1) = f.push_extra(&[a1.0, a0.0, v16.0]);
+        f.append_inst(bb_entry, InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, x1, l1), unit_ty, ValueFact::Unknown);
+        let (x2, l2) = f.push_extra(&[a2.0, a1.0, v16.0]);
+        f.append_inst(bb_entry, InstRec::new(Opcode::CopyBytes, AliasDomain::local(2), 1, x2, l2), unit_ty, ValueFact::Unknown);
+        let init_lo = f.append_inst(bb_entry, InstRec::new(Opcode::Load, AliasDomain::local(2), 0, a2.0, 0), u64_ty, ValueFact::Unknown);
+        let init_hi = f.append_inst(bb_entry, InstRec::new(Opcode::Load, AliasDomain::local(2), 8, a2.0, 0), u64_ty, ValueFact::Unknown);
+
+        let cmask = f.add_const(ConstData::Scalar(15));
+        let vmask = f.append_inst(bb_entry, InstRec::new(Opcode::Const, AliasDomain::NONE, cmask.0, 0, 0), u64_ty, ValueFact::Const(15));
+        let n_trip = f.append_inst(bb_entry, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitAnd), p2.0, vmask.0), u64_ty, ValueFact::Unknown);
+        let c0 = f.add_const(ConstData::Scalar(0));
+        let v0 = f.append_inst(bb_entry, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+
+        let lp_i = f.add_block_param(bb_loop, u64_ty);
+        let lp_acc = f.add_block_param(bb_loop, u64_ty);
+        let entry_args = f.push_edge_args(&[v0, init_lo]);
+        f.blocks[bb_entry.index()].term = Terminator::Goto(JumpTarget { block: bb_loop, args: entry_args });
+
+        // Loop body: mix u8/u32/u64/u128 ops + const div/rem randomly!
+        let mut cur = lp_acc;
+        let ops_in_loop = 2 + (next_rng() % 4);
+        for _ in 0..ops_in_loop {
+            match next_rng() % 5 {
+                0 => {
+                    // u128 widening mul + constant shift (fastrand/hash flavor)
+                    let w1 = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), cur.0, 0), u128_ty, ValueFact::Unknown);
+                    let w2 = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), init_hi.0, 0), u128_ty, ValueFact::Unknown);
+                    let mp = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Mul), w1.0, w2.0), u128_ty, ValueFact::Unknown);
+                    let sh_amt = [1u64, 17, 64, 73][next_rng() as usize % 4];
+                    let csh = f.add_const(ConstData::Scalar(u128::from(sh_amt)));
+                    let vsh = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, csh.0, 0, 0), u64_ty, ValueFact::Const(sh_amt));
+                    let sh = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Shr), mp.0, vsh.0), u128_ty, ValueFact::Unknown);
+                    let trunc = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), sh.0, 0), u64_ty, ValueFact::Unknown);
+                    cur = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitXor), cur.0, trunc.0), u64_ty, ValueFact::Unknown);
+                }
+                1 => {
+                    // Narrow u8 wrapping arithmetic
+                    let b_val = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), cur.0, 0), u8_ty, ValueFact::Unknown);
+                    let ck = f.add_const(ConstData::Scalar(u128::from((next_rng() & 0xff) | 1)));
+                    let vk = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, ck.0, 0, 0), u8_ty, ValueFact::Unknown);
+                    let sum8 = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), b_val.0, vk.0), u8_ty, ValueFact::Unknown);
+                    let ext = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), sum8.0, 0), u64_ty, ValueFact::Unknown);
+                    cur = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), cur.0, ext.0), u64_ty, ValueFact::Unknown);
+                }
+                2 => {
+                    // u32 constant unsigned rem/div (magic multiplier path!)
+                    let x32 = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), cur.0, 0), u32_ty, ValueFact::Unknown);
+                    let d = [3u64, 7, 10, 65521][next_rng() as usize % 4];
+                    let cd = f.add_const(ConstData::Scalar(u128::from(d)));
+                    let vd = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, cd.0, 0, 0), u32_ty, ValueFact::Const(d));
+                    let op = if next_rng() & 1 == 0 { BinaryOp::Rem } else { BinaryOp::Div };
+                    let q32 = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), x32.0, vd.0), u32_ty, ValueFact::Unknown);
+                    let q64 = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), q32.0, 0), u64_ty, ValueFact::Unknown);
+                    cur = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitXor), cur.0, q64.0), u64_ty, ValueFact::Unknown);
+                }
+                3 => {
+                    // Add/Sub/Xor with loop induction var
+                    let bop = [BinaryOp::Add, BinaryOp::Sub, BinaryOp::BitXor][next_rng() as usize % 3];
+                    cur = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(bop), cur.0, lp_i.0), u64_ty, ValueFact::Unknown);
+                }
+                _ => {
+                    // Constant u64 div/rem
+                    let d = [5u64, 7, 10, 65521][next_rng() as usize % 4];
+                    let cd = f.add_const(ConstData::Scalar(u128::from(d)));
+                    let vd = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, cd.0, 0, 0), u64_ty, ValueFact::Const(d));
+                    let op = if next_rng() & 1 == 0 { BinaryOp::Rem } else { BinaryOp::Div };
+                    let q = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), cur.0, vd.0), u64_ty, ValueFact::Unknown);
+                    cur = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), cur.0, q.0), u64_ty, ValueFact::Unknown);
+                }
+            }
+        }
+        let c1 = f.add_const(ConstData::Scalar(1));
+        let v1 = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0), u64_ty, ValueFact::Const(1));
+        let next_i = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), lp_i.0, v1.0), u64_ty, ValueFact::Unknown);
+        let cond = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), next_i.0, n_trip.0), bool_ty, ValueFact::Unknown);
+        let back_args = f.push_edge_args(&[next_i, cur]);
+        let exit_param = f.add_block_param(bb_exit, u64_ty);
+        let exit_args = f.push_edge_args(&[cur]);
+        f.blocks[bb_loop.index()].term = Terminator::Branch {
+            cond,
+            then_target: JumpTarget { block: bb_loop, args: back_args },
+            else_target: JumpTarget { block: bb_exit, args: exit_args },
+        };
+
+        // Switch on (exit_param & 3) with block arguments into join!
+        let c3 = f.add_const(ConstData::Scalar(3));
+        let v3 = f.append_inst(bb_exit, InstRec::new(Opcode::Const, AliasDomain::NONE, c3.0, 0, 0), u64_ty, ValueFact::Const(3));
+        let tag = f.append_inst(bb_exit, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitAnd), exit_param.0, v3.0), u64_ty, ValueFact::Unknown);
+        let join_p = f.add_block_param(bb_join, u64_ty);
+        let sw0_a = f.push_edge_args(&[exit_param]);
+        f.blocks[bb_exit.index()].term = Terminator::Switch {
+            discriminant: tag,
+            cases: vec![
+                (0, JumpTarget { block: bb_sw0, args: RangeU32::EMPTY }),
+                (1, JumpTarget { block: bb_sw1, args: RangeU32::EMPTY }),
+            ],
+            otherwise: JumpTarget { block: bb_join, args: sw0_a },
+        };
+        let sw0_c = f.add_const(ConstData::Scalar(0x1111));
+        let sw0_v = f.append_inst(bb_sw0, InstRec::new(Opcode::Const, AliasDomain::NONE, sw0_c.0, 0, 0), u64_ty, ValueFact::Const(0x1111));
+        let sw0_r = f.append_inst(bb_sw0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitXor), exit_param.0, sw0_v.0), u64_ty, ValueFact::Unknown);
+        let sw0_j = f.push_edge_args(&[sw0_r]);
+        f.blocks[bb_sw0.index()].term = Terminator::Goto(JumpTarget { block: bb_join, args: sw0_j });
+
+        let sw1_c = f.add_const(ConstData::Scalar(0x2222));
+        let sw1_v = f.append_inst(bb_sw1, InstRec::new(Opcode::Const, AliasDomain::NONE, sw1_c.0, 0, 0), u64_ty, ValueFact::Const(0x2222));
+        let sw1_r = f.append_inst(bb_sw1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), exit_param.0, sw1_v.0), u64_ty, ValueFact::Unknown);
+        let sw1_j = f.push_edge_args(&[sw1_r]);
+        f.blocks[bb_sw1.index()].term = Terminator::Goto(JumpTarget { block: bb_join, args: sw1_j });
+
+        f.blocks[bb_join.index()].term = Terminator::Return(Some(join_p));
+
+        let unopt = f.clone();
+        let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
+        verify_function_strict(&opt_f).unwrap();
+        let lowered = lower_to_x86_64(&opt_f);
+
+        for &(a, b, c) in &[(0u64, 1u64, 0u64), (42, 0x9e37_79b9, 5), (u64::MAX, 1234567, 11)] {
+            let r_unopt = eval_function(&unopt, &[EvalValue::Scalar(a), EvalValue::Scalar(b), EvalValue::Scalar(c)], &empty)
+                .unwrap()
+                .value
+                .as_u64()
+                .unwrap();
+            let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(a), EvalValue::Scalar(b), EvalValue::Scalar(c)], &empty)
+                .unwrap()
+                .value
+                .as_u64()
+                .unwrap();
+            let (r_mach, _) = eval_machine(&lowered.mfunc, &[a, b, c]).unwrap();
+            assert_eq!(r_opt, r_unopt, "progen_{case_id} opt IR mismatch for ({a},{b},{c})");
+            assert_eq!(r_mach, r_unopt, "progen_{case_id} x86-64 machine mismatch for ({a},{b},{c})");
+        }
+    }
+}
+
+#[test]
+fn test_wave2_mem_replace_copy_forwarding_soundness_and_promote_runroll() {
+    use kfrc_cfg::verify::verify_function_strict;
+
+    let (mut types, u64_ty, bool_ty, unit_ty) = make_u64_types();
+    let arr16_ty = types.intern(
+        TypeShape::Array { element: u64_ty, length: 2 },
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    let ptr16_ty = types.intern(
+        TypeShape::PlaceAddress { pointee: arr16_ty },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let empty = HashMap::default();
+
+    // 1. Regression for `flate2` `mem::replace(&mut self.obj, None)`:
+    //    CopyBytes(tmp, obj, 16); Store(obj_raw_ptr, 0x8000...); CopyBytes(ret, tmp, 16);
+    //    MUST NOT forward `tmp -> obj` across the intervening raw-pointer write to `obj`!
+    {
+        let abi = FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false };
+        let mut f = Function::new("mem_replace_regression", abi, u64_ty, types.clone());
+        let p_init = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+        f.param_values.push(p_init);
+        f.param_tys.push(u64_ty);
+        let s_obj = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false, name: None });
+        let s_tmp = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false, name: None });
+        let s_ret = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false, name: None });
+        let bb0 = f.new_block();
+        let a_obj = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_obj.0, 0, 0), ptr16_ty, ValueFact::NonNull);
+        let a_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_tmp.0, 0, 0), ptr16_ty, ValueFact::NonNull);
+        let a_ret = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(2), s_ret.0, 0, 0), ptr16_ty, ValueFact::NonNull);
+        f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a_obj.0, p_init.0), unit_ty, ValueFact::Unknown);
+        let c16 = f.add_const(ConstData::Scalar(16));
+        let v16 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c16.0, 0, 0), u64_ty, ValueFact::Const(16));
+        let (x1, l1) = f.push_extra(&[a_tmp.0, a_obj.0, v16.0]);
+        f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, x1, l1), unit_ty, ValueFact::Unknown);
+        // Overwrite `a_obj` with None sentinel via SharedUnknown alias!
+        let cnone = f.add_const(ConstData::Scalar(0x8000_0000_0000_0000u128));
+        let vnone = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, cnone.0, 0, 0), u64_ty, ValueFact::Const(0x8000_0000_0000_0000));
+        f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, a_obj.0, vnone.0), unit_ty, ValueFact::Unknown);
+        let (x2, l2) = f.push_extra(&[a_ret.0, a_tmp.0, v16.0]);
+        f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(2), 1, x2, l2), unit_ty, ValueFact::Unknown);
+        let loaded = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(2), 0, a_ret.0, 0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
+
+        let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
+        verify_function_strict(&opt_f).unwrap();
+        let res = eval_function(&opt_f, &[EvalValue::Scalar(42)], &empty).unwrap().value.as_u64().unwrap();
+        assert_eq!(res, 42, "mem::replace must return original value 42, NOT overwritten None sentinel!");
+        let lowered = lower_to_x86_64(&opt_f);
+        assert_eq!(eval_machine(&lowered.mfunc, &[42]).unwrap().0, 42);
+    }
+
+    // 2. Loop Scalar Promotion (`promote`) + 4x Runtime Unrolling (`runroll`):
+    //    `fn sum_promoted(n: u64, acc_ptr: &mut u64) -> u64` (exact `&mut self` pattern of
+    //    `fastrand::Rng` & `adler2::Adler32`!) — `promote` lifts `*acc_ptr` into a loop register
+    //    and `runroll` unrolls the inner loop 4x!
+    {
+        let mut_ref_u64 = types.intern(
+            TypeShape::Reference { mutability: Mutability::Mut, pointee: u64_ty },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let abi = FunctionAbi { args: vec![PassMode::Direct, PassMode::Direct], ret: PassMode::Direct, c_variadic: false };
+        let mut f = Function::new("promote_and_runroll", abi, u64_ty, types);
+        let p_n = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+        let p_acc = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::unique(0), 1, 0, 0), mut_ref_u64, ValueFact::NonNull);
+        f.param_values.extend([p_n, p_acc]);
+        f.param_tys.extend([u64_ty, mut_ref_u64]);
+        f.deref_args.extend([0, 8]);
+        let bb0 = f.new_block();
+        let bb_loop = f.new_block();
+        let bb_exit = f.new_block();
+
+        let c0 = f.add_const(ConstData::Scalar(0));
+        let v0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
+        f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::unique(0), 0, p_acc.0, v0.0), unit_ty, ValueFact::Unknown);
+        let iv = f.add_block_param(bb_loop, u64_ty);
+        let init_a = f.push_edge_args(&[v0]);
+        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget { block: bb_loop, args: init_a });
+
+        let cur_acc = f.append_inst(bb_loop, InstRec::new(Opcode::Load, AliasDomain::unique(0), 0, p_acc.0, 0), u64_ty, ValueFact::Unknown);
+        let next_acc = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), cur_acc.0, iv.0), u64_ty, ValueFact::Unknown);
+        f.append_inst(bb_loop, InstRec::new(Opcode::Store, AliasDomain::unique(0), 0, p_acc.0, next_acc.0), unit_ty, ValueFact::Unknown);
+        let c1 = f.add_const(ConstData::Scalar(1));
+        let v1 = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0), u64_ty, ValueFact::Const(1));
+        let iv_next = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), iv.0, v1.0), u64_ty, ValueFact::Unknown);
+        let cond = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), iv_next.0, p_n.0), bool_ty, ValueFact::Unknown);
+        let back_a = f.push_edge_args(&[iv_next]);
+        f.blocks[bb_loop.index()].term = Terminator::Branch {
+            cond,
+            then_target: JumpTarget { block: bb_loop, args: back_a },
+            else_target: JumpTarget { block: bb_exit, args: RangeU32::EMPTY },
+        };
+        let final_v = f.append_inst(bb_exit, InstRec::new(Opcode::Load, AliasDomain::unique(0), 0, p_acc.0, 0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb_exit.index()].term = Terminator::Return(Some(final_v));
+
+        let unopt = f.clone();
+        let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+        verify_function_strict(&opt_f).unwrap();
+        assert!(stats.loops.scalars_promoted >= 1, "expected loop scalar promotion on &mut u64 field!");
+        assert!(stats.loops.loops_runrolled >= 1, "expected 4x runtime loop unrolling!");
+
+        for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 100] {
+            let mut mem1 = Memory::new();
+            let a1 = mem1.alloc(8, 8);
+            let r_unopt = eval_function_with_memory(&unopt, &[EvalValue::Scalar(n), EvalValue::Scalar(a1)], &empty, &mut mem1)
+                .unwrap().value.as_u64().unwrap();
+            let mut mem2 = Memory::new();
+            let a2 = mem2.alloc(8, 8);
+            let r_opt = eval_function_with_memory(&opt_f, &[EvalValue::Scalar(n), EvalValue::Scalar(a2)], &empty, &mut mem2)
+                .unwrap().value.as_u64().unwrap();
+            assert_eq!(r_opt, r_unopt, "promote+runroll IR mismatch at n={n}");
+            assert_eq!(mem2.read_u64(a2).unwrap(), mem1.read_u64(a1).unwrap(), "exit writeback memory mismatch at n={n}");
+        }
+    }
+}
+
+#[test]
+fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
+    let mut types = RecordedTypes::default();
+    let u8_ty = types.intern(TypeShape::Int { width: IntegerWidth::W8, signed: false }, Some(SizeAlign { size: 1, align: 1 }));
+    let u64_ty = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false }, Some(SizeAlign { size: 8, align: 8 }));
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let ptr_u8 = types.intern(TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u8_ty }, Some(SizeAlign { size: 8, align: 8 }));
+    let empty = HashMap::default();
+
+    // 1. 16 uniform 1-byte stores (exact `_mm_set1_epi8` pattern after `_mm_set_epi8` inline)
+    //    must coalesce into 2x 8-byte broadcast-multiply stores and preserve bit-exact semantics!
+    {
+        let arr16 = types.intern(TypeShape::Array { element: u8_ty, length: 16 }, Some(SizeAlign { size: 16, align: 16 }));
+        let abi = FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false };
+        let mut f = Function::new("splat16_coalesce", abi, u64_ty, types.clone());
+        let p_b = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u8_ty, ValueFact::Unknown);
+        f.param_values.push(p_b);
+        f.param_tys.push(u8_ty);
+        let bb0 = f.new_block();
+        let s_tmp = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
+            ty: arr16,
+            size: 16,
+            align: 16,
+            alias: AliasDomain::local(0),
+            is_indirect_ret: false,
+            name: None,
+        });
+        let a_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_tmp.0, 0, 0), ptr_u8, ValueFact::NonNull);
+        for off in 0..16u32 {
+            f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), off, a_tmp.0, p_b.0), unit_ty, ValueFact::Unknown);
+        }
+        let lo = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a_tmp.0, 0), u64_ty, ValueFact::Unknown);
+        let hi = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(0), 8, a_tmp.0, 0), u64_ty, ValueFact::Unknown);
+        let sum = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), lo.0, hi.0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(Some(sum));
+
+        let unopt = f.clone();
+        let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+        kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
+        assert!(stats.memcpyopt.dead_slot_writes_removed >= 16, "expected 16 byte stores coalesced & eliminated");
+        for byte in [0u64, 1, 0x20, 0x7f, 0x80, 0xff] {
+            let r_unopt = eval_function(&unopt, &[EvalValue::Scalar(byte)], &empty).unwrap().value.as_u64().unwrap();
+            let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(byte)], &empty).unwrap().value.as_u64().unwrap();
+            assert_eq!(r_opt, r_unopt, "splat16 mismatch for byte={byte:#x}");
+            let lowered = lower_to_x86_64(&opt_f);
+            assert_eq!(eval_machine(&lowered.mfunc, &[byte]).unwrap().0, r_unopt);
+        }
+    }
+
+    // 2. 512-bit `Opcode::SimdWide` + dead `CopyBytes` chain (exact `crc32fast::reduce512` shape):
+    //    `CopyBytes(mid, src, 64)` -> `SimdWide(tmp, mid, key)` -> `CopyBytes(dst, tmp, 64)`
+    //    must forward `mid -> src`, eliminate dead `CopyBytes(mid, ...)`, build `SimdWide` in-place
+    //    into `dst`, and encode valid EVEX (`0x62 ...`) + `vzeroupper` (`0xc5 0xf8 0x77`)!
+    {
+        let arr64 = types.intern(TypeShape::Array { element: u8_ty, length: 64 }, Some(SizeAlign { size: 64, align: 64 }));
+        let abi = FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Ignore, c_variadic: false };
+        let mut f = Function::new("simd_wide_512_dse", abi, unit_ty, types);
+        let p_dst = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::unique(0), 0, 0, 0), ptr_u8, ValueFact::NonNull);
+        let p_src = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::unique(1), 1, 0, 0), ptr_u8, ValueFact::NonNull);
+        let p_key = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::unique(2), 2, 0, 0), ptr_u8, ValueFact::NonNull);
+        f.param_values.extend([p_dst, p_src, p_key]);
+        f.param_tys.extend([ptr_u8, ptr_u8, ptr_u8]);
+        let bb0 = f.new_block();
+        let s_mid = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
+            ty: arr64,
+            size: 64,
+            align: 64,
+            alias: AliasDomain::local(0),
+            is_indirect_ret: false,
+            name: None,
+        });
+        let s_tmp = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
+            ty: arr64,
+            size: 64,
+            align: 64,
+            alias: AliasDomain::local(1),
+            is_indirect_ret: false,
+            name: None,
+        });
+        let a_mid = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_mid.0, 0, 0), ptr_u8, ValueFact::NonNull);
+        let a_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_tmp.0, 0, 0), ptr_u8, ValueFact::NonNull);
+        let c64_id = f.add_const(ConstData::Scalar(64));
+        let c64 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c64_id.0, 0, 0), u64_ty, ValueFact::Const(64));
+
+        let (e1, l1) = f.push_extra(&[a_mid.0, p_src.0, c64.0]);
+        f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, e1, l1), unit_ty, ValueFact::Unknown);
+        let (e2, l2) = f.push_extra(&[a_tmp.0, a_mid.0, p_key.0]);
+        let sw_aux = kfrc_cfg::ir::encode_simd_wide(true, kfrc_body::Simd128Op::from_pclmul_imm(0));
+        f.append_inst(bb0, InstRec::new(Opcode::SimdWide, AliasDomain::local(1), sw_aux, e2, l2), unit_ty, ValueFact::Unknown);
+        let (e3, l3) = f.push_extra(&[p_dst.0, a_tmp.0, c64.0]);
+        f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, e3, l3), unit_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(None);
+
+        let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+        kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
+        assert!(stats.memcpyopt.copies_forwarded >= 1, "expected SimdWide operand copy-forwarded");
+        assert!(stats.memcpyopt.dead_slot_writes_removed >= 1, "expected dead CopyBytes eliminated");
+        let live_copies = opt_f.blocks.iter().flat_map(|b| b.insts.iter()).filter(|&&v| {
+            let r = opt_f.inst(v);
+            !r.is_dead() && r.op == Opcode::CopyBytes
+        }).count();
+        assert_eq!(live_copies, 0, "all intermediate 64B copies should be eliminated via forwarding + DSE + build-in-place");
+
+        let enc = kfrc_cfg::encode_lowered_function(&opt_f);
+        // Must contain EVEX prefix `0x62` (VPCLMULQDQ / VMOVDQU64) and `vzeroupper` (`c5 f8 77`)!
+        assert!(enc.bytes.contains(&0x62), "expected EVEX 512-bit encoding in machine bytes");
+        assert!(enc.bytes.windows(3).any(|w| w == [0xc5, 0xf8, 0x77]), "expected vzeroupper before ret");
+    }
+}

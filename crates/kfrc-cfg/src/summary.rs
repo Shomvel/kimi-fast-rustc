@@ -52,6 +52,17 @@ pub struct FunctionSummary {
     pub passthrough_param: Option<u32>,
     /// Bitmask of parameters whose alias domain may escape during the call.
     pub escaping_params: u64,
+    /// Interprocedural `fnattr` summary (inspired by `forge-opt/src/fnattr.rs`):
+    /// True if the function writes NO caller-visible memory (local slot writes excluded).
+    pub no_write: bool,
+    /// True if the function reads memory without modifying caller-visible state.
+    pub readonly: bool,
+    /// Bitmask of parameters (`bit i == 1`) proven NOT captured/escaped by this function.
+    pub nocapture_mask: u64,
+    /// True if the function always returns a freshly allocated non-aliasing pointer.
+    pub ret_fresh: bool,
+    /// True if the function cannot trap, panic, or call an unwinding function.
+    pub nounwind: bool,
     /// Deterministic structural hash of this summary for F14 dependency keys.
     pub fingerprint: u64,
 }
@@ -65,13 +76,20 @@ impl FunctionSummary {
         let mut may_trap = false;
         let mut calls_external = false;
         let mut has_general_call = false;
+        let mut has_fence_or_atomic = false;
         let mut escaping_params = 0u64;
         let mut param_derived = vec![false; func.insts.len()];
-        for &p in &func.param_values {
+        let mut param_origin: Vec<u64> = vec![0u64; func.insts.len()];
+        for (pi, &p) in func.param_values.iter().enumerate() {
             if p.index() < param_derived.len() {
                 param_derived[p.index()] = true;
+                if pi < 64 {
+                    param_origin[p.index()] = 1u64 << pi;
+                }
             }
         }
+        let mut captured_params = 0u64;
+        let mut heap_alloc_derived = vec![false; func.insts.len()];
         let mut switches_on_param = false;
 
         for block in &func.blocks {
@@ -99,6 +117,29 @@ impl FunctionSummary {
                     hot_insts += 1;
                 }
                 match rec.op {
+                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                        if (rec.a as usize) < param_origin.len() {
+                            param_origin[v.index()] |= param_origin[rec.a as usize];
+                            heap_alloc_derived[v.index()] |= heap_alloc_derived[rec.a as usize];
+                        }
+                    }
+                    Opcode::Cast => {
+                        if (rec.a as usize) < param_origin.len() {
+                            if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr {
+                                param_origin[v.index()] |= param_origin[rec.a as usize];
+                                heap_alloc_derived[v.index()] |=
+                                    heap_alloc_derived[rec.a as usize];
+                            } else {
+                                captured_params |= param_origin[rec.a as usize];
+                            }
+                        }
+                    }
+                    Opcode::HeapAlloc => {
+                        heap_alloc_derived[v.index()] = true;
+                    }
+                    _ => {}
+                }
+                match rec.op {
                     Opcode::Copy
                     | Opcode::Cast
                     | Opcode::Discriminant
@@ -116,6 +157,12 @@ impl FunctionSummary {
                         if la || rb {
                             param_derived[v.index()] = true;
                         }
+                        if (rec.a as usize) < param_origin.len() {
+                            captured_params |= param_origin[rec.a as usize];
+                        }
+                        if (rec.b as usize) < param_origin.len() {
+                            captured_params |= param_origin[rec.b as usize];
+                        }
                     }
                     _ => {}
                 }
@@ -124,9 +171,27 @@ impl FunctionSummary {
                         if !rec.alias.is_local() {
                             may_write_memory = true;
                         }
+                        if (rec.b as usize) < param_origin.len() {
+                            captured_params |= param_origin[rec.b as usize];
+                        }
                     }
-                    Opcode::CopyBytes | Opcode::HeapAlloc | Opcode::HeapFree => {
+                    Opcode::CopyBytes => {
+                        if !rec.alias.is_local() {
+                            may_write_memory = true;
+                        }
+                    }
+                    Opcode::SimdWide => {
+                        let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
+                        if !sop.is_bitmask() && !rec.alias.is_local() {
+                            may_write_memory = true;
+                        }
+                    }
+                    Opcode::HeapAlloc | Opcode::HeapFree => {
                         may_write_memory = true;
+                    }
+                    Opcode::Fence => {
+                        may_write_memory = true;
+                        has_fence_or_atomic = true;
                     }
                     Opcode::BoundsCheck => may_trap = true,
                     Opcode::Call => {
@@ -135,8 +200,18 @@ impl FunctionSummary {
                         }
                         may_trap = true;
                         calls_external = true;
-                        let sym = &func.callees[rec.aux as usize].symbol;
-                        if !sym.contains("__kfrc_atomic_")
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < param_origin.len() {
+                                captured_params |= param_origin[raw as usize];
+                            }
+                        }
+                        let callee = &func.callees[rec.aux as usize];
+                        if callee.atomic_kind.is_some() {
+                            may_write_memory = true;
+                            has_fence_or_atomic = true;
+                        }
+                        let sym = &callee.symbol;
+                        if callee.atomic_kind.is_none()
                             && !sym.contains("panicking")
                             && !sym.contains("slice_index_fail")
                             && !sym.contains("index_order_fail")
@@ -150,10 +225,33 @@ impl FunctionSummary {
                         may_trap = true;
                         calls_external = true;
                         has_general_call = true;
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < param_origin.len() {
+                                captured_params |= param_origin[raw as usize];
+                            }
+                        }
+                    }
+                    Opcode::MakeAggregate | Opcode::MakeVariant => {
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < param_origin.len() {
+                                captured_params |= param_origin[raw as usize];
+                            }
+                        }
+                    }
+                    Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField | Opcode::Select => {
+                        if (rec.a as usize) < param_origin.len() {
+                            captured_params |= param_origin[rec.a as usize];
+                        }
+                        if (rec.b as usize) < param_origin.len() {
+                            captured_params |= param_origin[rec.b as usize];
+                        }
                     }
                     Opcode::Escape => {
                         if let Some(u) = rec.alias.unique_index() {
                             escaping_params |= 1u64 << u;
+                        }
+                        if (rec.a as usize) < param_origin.len() {
+                            captured_params |= param_origin[rec.a as usize];
                         }
                     }
                     Opcode::BinOp if rec.is_pinned() => {
@@ -170,11 +268,29 @@ impl FunctionSummary {
             }
         }
 
-        // Check return properties (single constant variant or identity param passthrough).
+        // Check return properties (single constant variant, identity param passthrough,
+        // captured returned params, and fresh heap returns).
         let mut ret_variant: Option<Option<u32>> = None;
         let mut ret_param: Option<Option<u32>> = None;
+        let mut has_any_ret_val = false;
+        let mut all_ret_fresh = true;
         for block in &func.blocks {
+            // Conservatively capture any param passed into a block-param edge (could cycle/escape).
+            block.term.for_each_target(|t| {
+                for &arg in func.edge_arg_slice(t.args) {
+                    if arg.index() < param_origin.len() {
+                        captured_params |= param_origin[arg.index()];
+                    }
+                }
+            });
             if let Terminator::Return(Some(rv)) = block.term {
+                has_any_ret_val = true;
+                if rv.index() < param_origin.len() {
+                    captured_params |= param_origin[rv.index()];
+                }
+                if rv.index() >= heap_alloc_derived.len() || !heap_alloc_derived[rv.index()] {
+                    all_ret_fresh = false;
+                }
                 let kv = match func.fact(rv) {
                     ValueFact::KnownVariant(v) => Some(v),
                     _ => None,
@@ -199,6 +315,13 @@ impl FunctionSummary {
         }
 
         let is_pure = !may_write_memory && !may_trap && !calls_external;
+        let no_write = !may_write_memory && !has_fence_or_atomic && !calls_external;
+        let param_bits = if func.param_values.len() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << func.param_values.len()) - 1
+        };
+        let nocapture_mask = param_bits & !captured_params;
         let tier = if func.has_loops {
             FuncTier::HotLoop
         } else {
@@ -220,14 +343,34 @@ impl FunctionSummary {
             atomic_or_leaf_dispatcher: !has_general_call,
             switches_on_param,
             constant_return_variant: ret_variant.flatten(),
-            passthrough_param: ret_param.flatten(),
+            // Only mark a function as an identity `passthrough_param` wrapper if it is genuinely
+            // pure, loop-free, and trivial (`hot_insts <= 8`) — NEVER a side-effecting `sret`
+            // function that writes to `*param_0` and returns `param_0` in `%rax`!
+            passthrough_param: if is_pure && !func.has_loops && hot_insts <= 8 {
+                ret_param.flatten()
+            } else {
+                None
+            },
             escaping_params,
+            no_write,
+            readonly: no_write,
+            nocapture_mask,
+            ret_fresh: has_any_ret_val && all_ret_fresh,
+            nounwind: !may_trap && !calls_external,
             fingerprint: 0,
         };
         let mut h = FxHasher::default();
         summary.hash(&mut h);
         summary.fingerprint = h.finish();
         summary
+    }
+
+    /// Rehash `fingerprint` after interprocedural `fnattr` refinement.
+    pub fn refresh_fingerprint(&mut self) {
+        self.fingerprint = 0;
+        let mut h = FxHasher::default();
+        self.hash(&mut h);
+        self.fingerprint = h.finish();
     }
 
     /// Disciplined profitability check for on-the-fly partial-evaluation inlining.
@@ -268,6 +411,259 @@ impl FunctionSummary {
     }
 }
 
+/// Module-level greatest-fixpoint interprocedural `fnattr` solver (inspired by
+/// `forge-opt/src/fnattr.rs`).
+///
+/// Refines `no_write`, `readonly`, `nocapture_mask`, and `nounwind` across direct call edges
+/// inside the crate so `forward.rs` `mem_cache`, escape tracking, and `loops.rs` LICM/promote
+/// stay alive across calls to non-writing / non-capturing helpers.
+pub fn compute_module_fnattrs(
+    irs: &HashMap<String, Function>,
+    summaries: &mut HashMap<String, FunctionSummary>,
+) {
+    struct LocalFacts {
+        symbol: String,
+        /// Call edges `(callee_idx_or_none, arg_param_origin_masks)`
+        calls: Vec<(Option<usize>, Vec<u64>)>,
+        local_writes: bool,
+        local_traps: bool,
+        local_captured: u64,
+        param_bits: u64,
+    }
+
+    let syms: Vec<String> = irs.keys().cloned().collect();
+    if syms.is_empty() {
+        return;
+    }
+    let mut sym_to_idx: HashMap<&str, usize> = HashMap::default();
+    for (i, s) in syms.iter().enumerate() {
+        sym_to_idx.insert(s.as_str(), i);
+    }
+
+    let mut locals: Vec<LocalFacts> = Vec::with_capacity(syms.len());
+    for sym in &syms {
+        let func = &irs[sym];
+        let mut param_origin = vec![0u64; func.insts.len()];
+        for (pi, &p) in func.param_values.iter().enumerate() {
+            if pi < 64 && p.index() < param_origin.len() {
+                param_origin[p.index()] = 1u64 << pi;
+            }
+        }
+        let mut local_writes = false;
+        let mut local_traps = false;
+        let mut local_captured = 0u64;
+        let mut calls = Vec::new();
+
+        for block in &func.blocks {
+            if matches!(block.term, Terminator::Trap { .. }) {
+                local_traps = true;
+            }
+            block.term.for_each_target(|t| {
+                for &arg in func.edge_arg_slice(t.args) {
+                    if arg.index() < param_origin.len() {
+                        local_captured |= param_origin[arg.index()];
+                    }
+                }
+            });
+            if let Terminator::Return(Some(rv)) = block.term
+                && rv.index() < param_origin.len()
+            {
+                local_captured |= param_origin[rv.index()];
+            }
+            for &v in &block.insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                        if (rec.a as usize) < param_origin.len() {
+                            param_origin[v.index()] |= param_origin[rec.a as usize];
+                        }
+                    }
+                    Opcode::Cast => {
+                        if (rec.a as usize) < param_origin.len() {
+                            if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr {
+                                param_origin[v.index()] |= param_origin[rec.a as usize];
+                            } else {
+                                local_captured |= param_origin[rec.a as usize];
+                            }
+                        }
+                    }
+                    Opcode::Store => {
+                        if !rec.alias.is_local() {
+                            local_writes = true;
+                        }
+                        if (rec.b as usize) < param_origin.len() {
+                            local_captured |= param_origin[rec.b as usize];
+                        }
+                    }
+                    Opcode::CopyBytes => {
+                        if !rec.alias.is_local() {
+                            local_writes = true;
+                        }
+                    }
+                    Opcode::SimdWide => {
+                        let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
+                        if !sop.is_bitmask() && !rec.alias.is_local() {
+                            local_writes = true;
+                        }
+                    }
+                    Opcode::HeapAlloc | Opcode::HeapFree | Opcode::Fence => {
+                        local_writes = true;
+                    }
+                    Opcode::BoundsCheck => local_traps = true,
+                    Opcode::BinOp => {
+                        if rec.is_pinned() {
+                            local_traps = true;
+                        }
+                        if (rec.a as usize) < param_origin.len() {
+                            local_captured |= param_origin[rec.a as usize];
+                        }
+                        if (rec.b as usize) < param_origin.len() {
+                            local_captured |= param_origin[rec.b as usize];
+                        }
+                    }
+                    Opcode::Call => {
+                        let callee = &func.callees[rec.aux as usize];
+                        let arg_masks: Vec<u64> = func
+                            .extra_slice(rec.a, rec.b)
+                            .iter()
+                            .map(|&raw| {
+                                if (raw as usize) < param_origin.len() {
+                                    param_origin[raw as usize]
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect();
+                        if callee.atomic_kind.is_some() {
+                            local_writes = true;
+                            for &m in &arg_masks {
+                                local_captured |= m;
+                            }
+                        } else if let Some(&target_idx) = sym_to_idx.get(callee.symbol.as_str()) {
+                            calls.push((Some(target_idx), arg_masks));
+                        } else {
+                            // Unknown external call: conservative write, trap, capture all args.
+                            local_writes = true;
+                            local_traps = true;
+                            for &m in &arg_masks {
+                                local_captured |= m;
+                            }
+                        }
+                    }
+                    Opcode::CallIndirect => {
+                        local_writes = true;
+                        local_traps = true;
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < param_origin.len() {
+                                local_captured |= param_origin[raw as usize];
+                            }
+                        }
+                    }
+                    Opcode::MakeAggregate | Opcode::MakeVariant => {
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < param_origin.len() {
+                                local_captured |= param_origin[raw as usize];
+                            }
+                        }
+                    }
+                    Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField | Opcode::Select => {
+                        if (rec.a as usize) < param_origin.len() {
+                            local_captured |= param_origin[rec.a as usize];
+                        }
+                        if (rec.b as usize) < param_origin.len() {
+                            local_captured |= param_origin[rec.b as usize];
+                        }
+                    }
+                    Opcode::Escape => {
+                        if (rec.a as usize) < param_origin.len() {
+                            local_captured |= param_origin[rec.a as usize];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let param_bits = if func.param_values.len() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << func.param_values.len()) - 1
+        };
+        locals.push(LocalFacts {
+            symbol: sym.clone(),
+            calls,
+            local_writes,
+            local_traps,
+            local_captured,
+            param_bits,
+        });
+    }
+
+    // Greatest fixpoint: start optimistic from local facts, monotonically clear bits across calls.
+    let n = locals.len();
+    let mut no_write: Vec<bool> = locals.iter().map(|l| !l.local_writes).collect();
+    let mut nounwind: Vec<bool> = locals.iter().map(|l| !l.local_traps).collect();
+    let mut nocapture: Vec<u64> = locals
+        .iter()
+        .map(|l| l.param_bits & !l.local_captured)
+        .collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            for (callee_opt, arg_masks) in &locals[i].calls {
+                if let Some(ci) = *callee_opt {
+                    if no_write[i] && !no_write[ci] {
+                        no_write[i] = false;
+                        changed = true;
+                    }
+                    if nounwind[i] && !nounwind[ci] {
+                        nounwind[i] = false;
+                        changed = true;
+                    }
+                    let c_nc = nocapture[ci];
+                    let mut newly_cap = 0u64;
+                    for (ai, &am) in arg_masks.iter().enumerate() {
+                        if am != 0 && (ai >= 64 || (c_nc & (1u64 << ai)) == 0) {
+                            newly_cap |= am;
+                        }
+                    }
+                    let next_nc = nocapture[i] & !newly_cap;
+                    if next_nc != nocapture[i] {
+                        nocapture[i] = next_nc;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (i, l) in locals.iter().enumerate() {
+        if let Some(sum) = summaries.get_mut(&l.symbol) {
+            let mut updated = false;
+            if sum.no_write != no_write[i] {
+                sum.no_write = no_write[i];
+                sum.readonly = no_write[i];
+                updated = true;
+            }
+            if sum.nounwind != nounwind[i] {
+                sum.nounwind = nounwind[i];
+                updated = true;
+            }
+            if sum.nocapture_mask != nocapture[i] {
+                sum.nocapture_mask = nocapture[i];
+                updated = true;
+            }
+            if updated {
+                sum.refresh_fingerprint();
+            }
+        }
+    }
+}
+
 /// Canonical Layout-Shape key for Shape Polymorphism (Issue #24 P1.2: Swift Witness + Go GC-Shape).
 ///
 /// Two distinct monomorphized functions (e.g., `Vec<*const Foo>::len` and `Vec<*const Bar>::len`,
@@ -282,6 +678,7 @@ pub struct ShapeKey {
     pub ret_size: Option<SizeAlign>,
     pub calling_conv: CallingConv,
     pub normalized_ir_hash: u64,
+    pub normalized_ir_hash_hi: u64,
 }
 
 impl ShapeKey {
@@ -293,93 +690,157 @@ impl ShapeKey {
             .collect();
         let ret_size = func.types.size_align(func.return_ty);
 
-        // Hash the normalized IR structure independent of nominal ADT names or symbol name!
+        // Hash the normalized IR structure independent of nominal ADT names or symbol name,
+        // using two independent seeds (128-bit digest) AND hashing EVERY operand in exact order
+        // (including Call/CallIndirect/extra-slice args and Switch edge arguments).
         let mut h = FxHasher::default();
-        func.blocks.len().hash(&mut h);
-        func.slots.len().hash(&mut h);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        macro_rules! feed {
+            ($x:expr) => {{
+                let v = $x;
+                v.hash(&mut h);
+                v.hash(&mut h2);
+            }};
+        }
+        feed!(func.blocks.len());
+        feed!(func.slots.len());
         for slot in &func.slots {
-            slot.size.hash(&mut h);
-            slot.align.hash(&mut h);
-            slot.alias.0.hash(&mut h);
+            feed!(slot.size);
+            feed!(slot.align);
+            feed!(slot.alias.0);
         }
         for block in &func.blocks {
-            block.params.len().hash(&mut h);
+            feed!(block.params.len());
+            for &pv in &block.params {
+                feed!(pv.0);
+            }
             for &v in &block.insts {
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     continue;
                 }
-                (rec.op as u8).hash(&mut h);
-                rec.flags.hash(&mut h);
-                rec.alias.0.hash(&mut h);
+                feed!(v.0);
+                feed!(rec.op as u8);
+                feed!(rec.flags);
+                feed!(rec.alias.0);
                 match rec.op {
                     Opcode::Const => {
                         func.consts[rec.aux as usize].hash(&mut h);
+                        func.consts[rec.aux as usize].hash(&mut h2);
                     }
                     Opcode::Call => {
                         let callee = &func.callees[rec.aux as usize];
                         callee.symbol.hash(&mut h);
-                        callee.calling_conv.hash(&mut h);
-                        rec.b.hash(&mut h);
+                        callee.symbol.hash(&mut h2);
+                        feed!(callee.calling_conv);
+                        feed!(callee.atomic_kind);
+                        let args = func.extra_slice(rec.a, rec.b);
+                        feed!(args.len());
+                        for &arg in args {
+                            feed!(arg);
+                        }
+                    }
+                    Opcode::CallIndirect => {
+                        if let Some(abi) = func.indirect_abis.get(rec.aux as usize) {
+                            abi.hash(&mut h);
+                            abi.hash(&mut h2);
+                        } else {
+                            feed!(rec.aux);
+                        }
+                        let args = func.extra_slice(rec.a, rec.b);
+                        feed!(args.len());
+                        for &arg in args {
+                            feed!(arg);
+                        }
                     }
                     Opcode::SymbolAddr | Opcode::TlsAddr => {
                         func.symbols[rec.aux as usize].hash(&mut h);
+                        func.symbols[rec.aux as usize].hash(&mut h2);
+                    }
+                    op if op.uses_extra_slice() => {
+                        feed!(rec.aux);
+                        let args = func.extra_slice(rec.a, rec.b);
+                        feed!(args.len());
+                        for &arg in args {
+                            feed!(arg);
+                        }
                     }
                     _ => {
-                        rec.aux.hash(&mut h);
-                        rec.a.hash(&mut h);
-                        rec.b.hash(&mut h);
+                        feed!(rec.aux);
+                        feed!(rec.a);
+                        feed!(rec.b);
                     }
                 }
                 if let Some(sa) = func.types.size_align(func.ty(v)) {
-                    sa.hash(&mut h);
+                    feed!(sa);
                 }
                 if let Some((bits, signed)) = func.scalar_int_info(func.ty(v)) {
-                    bits.hash(&mut h);
-                    signed.hash(&mut h);
+                    feed!(1u8);
+                    feed!(bits);
+                    feed!(signed);
+                } else if let TypeShape::Float { bits } = func.types.shape(func.ty(v)) {
+                    feed!(2u8);
+                    feed!(*bits);
+                } else {
+                    feed!(0u8);
                 }
             }
             match &block.term {
                 Terminator::Goto(t) => {
-                    0u8.hash(&mut h);
-                    t.block.0.hash(&mut h);
-                    func.edge_arg_slice(t.args).hash(&mut h);
+                    feed!(0u8);
+                    feed!(t.block.0);
+                    let ea = func.edge_arg_slice(t.args);
+                    ea.hash(&mut h);
+                    ea.hash(&mut h2);
                 }
                 Terminator::Branch {
                     cond,
                     then_target,
                     else_target,
                 } => {
-                    1u8.hash(&mut h);
-                    cond.0.hash(&mut h);
-                    then_target.block.0.hash(&mut h);
-                    func.edge_arg_slice(then_target.args).hash(&mut h);
-                    else_target.block.0.hash(&mut h);
-                    func.edge_arg_slice(else_target.args).hash(&mut h);
+                    feed!(1u8);
+                    feed!(cond.0);
+                    feed!(then_target.block.0);
+                    let ta = func.edge_arg_slice(then_target.args);
+                    ta.hash(&mut h);
+                    ta.hash(&mut h2);
+                    feed!(else_target.block.0);
+                    let ea = func.edge_arg_slice(else_target.args);
+                    ea.hash(&mut h);
+                    ea.hash(&mut h2);
                 }
                 Terminator::Switch {
                     discriminant,
                     cases,
                     otherwise,
                 } => {
-                    2u8.hash(&mut h);
-                    discriminant.0.hash(&mut h);
+                    feed!(2u8);
+                    feed!(discriminant.0);
+                    feed!(cases.len());
                     for &(val, t) in cases {
-                        val.hash(&mut h);
-                        t.block.0.hash(&mut h);
+                        feed!(val);
+                        feed!(t.block.0);
+                        let ca = func.edge_arg_slice(t.args);
+                        ca.hash(&mut h);
+                        ca.hash(&mut h2);
                     }
-                    otherwise.block.0.hash(&mut h);
+                    feed!(otherwise.block.0);
+                    let oa = func.edge_arg_slice(otherwise.args);
+                    oa.hash(&mut h);
+                    oa.hash(&mut h2);
                 }
                 Terminator::Return(rv) => {
-                    3u8.hash(&mut h);
+                    feed!(3u8);
                     rv.hash(&mut h);
+                    rv.hash(&mut h2);
                 }
                 Terminator::Trap { reason } => {
-                    4u8.hash(&mut h);
+                    feed!(4u8);
                     reason.hash(&mut h);
+                    reason.hash(&mut h2);
                 }
                 Terminator::Unreachable => {
-                    5u8.hash(&mut h);
+                    feed!(5u8);
                 }
             }
         }
@@ -391,6 +852,7 @@ impl ShapeKey {
             ret_size,
             calling_conv: func.calling_conv,
             normalized_ir_hash: h.finish(),
+            normalized_ir_hash_hi: h2.finish(),
         }
     }
 }
@@ -544,6 +1006,21 @@ impl CodeCache {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// Exact byte width that `isel.rs` loads or stores for `ty` (shared single source of truth
+/// for both ISel and parameterized function merging).
+pub(crate) fn mem_access_bytes(func: &Function, ty: TyId) -> u32 {
+    let sa = func.types.size_align(ty).map_or(8, |s| s.size);
+    if sa == 0 {
+        0
+    } else if sa > 8 && sa <= 16 {
+        sa as u32
+    } else if let Some((bits, _)) = func.scalar_int_info(ty) {
+        (bits.div_ceil(8)).clamp(1, 8) as u32
+    } else {
+        sa.min(8) as u32
     }
 }
 
@@ -725,24 +1202,14 @@ impl<'a> CanonView<'a> {
         };
         match rec.op {
             Opcode::Load => {
-                let sa = f.types.size_align(ty).map_or(8, |s| s.size);
-                let w = if sa > 8 && sa <= 16 {
-                    sa as u32
-                } else {
-                    f.scalar_int_info(ty)
-                        .map_or(8, |(bits, _)| (bits.div_ceil(8)).clamp(1, 8) as u32)
-                };
-                (wc, w, 0)
+                let w = mem_access_bytes(f, ty);
+                let sext_flag =
+                    u32::from(f.scalar_int_info(ty).is_some_and(|(b, s)| s && b < 64));
+                (wc, w, sext_flag)
             }
             Opcode::Store => {
                 let vty = f.ty(crate::ir::ValueId(rec.b));
-                let sa = f.types.size_align(vty).map_or(8, |s| s.size);
-                let w = if sa > 8 && sa <= 16 {
-                    sa as u32
-                } else {
-                    f.scalar_int_info(vty)
-                        .map_or(8, |(bits, _)| (bits.div_ceil(8)).clamp(1, 8) as u32)
-                };
+                let w = mem_access_bytes(f, vty);
                 (wc, w, 0)
             }
             Opcode::BinOp => {
@@ -758,24 +1225,47 @@ impl<'a> CanonView<'a> {
                         | kfrc_body::BinaryOp::Cmp
                 );
                 let lhs_ty = f.ty(crate::ir::ValueId(rec.a));
-                let flag = if is_cmp {
-                    match f.scalar_int_info(lhs_ty) {
+                let (flag, width_tag) = if is_cmp {
+                    let f32_or_narrow = match f.scalar_int_info(lhs_ty) {
                         Some((32, _)) => 1,
                         Some((bits, false)) if bits <= 32 && !rec.is_signed() => 1,
                         _ => 0,
-                    }
+                    };
+                    let wt = match f.types.shape(lhs_ty) {
+                        TypeShape::Float { bits } => 1000 + u32::from(*bits),
+                        _ => f
+                            .scalar_int_info(lhs_ty)
+                            .map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
+                    };
+                    (f32_or_narrow, wt)
                 } else {
-                    match f.scalar_int_info(ty) {
+                    let f32_flag = match f.scalar_int_info(ty) {
                         Some((32, _)) => 1,
                         Some((bits, false)) if bits <= 32 => {
                             u32::from(op != kfrc_body::BinaryOp::Shr || !rec.is_signed())
                         }
                         _ => 0,
-                    }
+                    };
+                    let wt = match f.types.shape(ty) {
+                        TypeShape::Float { bits } => 1000 + u32::from(*bits),
+                        _ => f
+                            .scalar_int_info(ty)
+                            .map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
+                    };
+                    (f32_flag, wt)
                 };
-                (wc, flag, 0)
+                (wc, flag, width_tag)
             }
-            Opcode::UnaryOp => (wc, is_32_val(ty), 0),
+            Opcode::UnaryOp => {
+                let wt = match f.types.shape(ty) {
+                    TypeShape::Bool => 1,
+                    TypeShape::Float { bits } => 1000 + u32::from(*bits),
+                    _ => f
+                        .scalar_int_info(ty)
+                        .map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
+                };
+                (wc, is_32_val(ty), wt)
+            }
             Opcode::Select => {
                 let c_ty = f.ty(crate::ir::ValueId(rec.aux));
                 let c32 = match f.scalar_int_info(c_ty) {
@@ -1039,7 +1529,10 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 Opcode::Call => {
                     let ca = &fa.callees[ra.aux as usize];
                     let cb = &fb.callees[rb.aux as usize];
-                    if ca.symbol != cb.symbol || ca.calling_conv != cb.calling_conv {
+                    if ca.symbol != cb.symbol
+                        || ca.calling_conv != cb.calling_conv
+                        || ca.atomic_kind != cb.atomic_kind
+                    {
                         return None;
                     }
                     let ea = fa.extra_slice(ra.a, ra.b);
@@ -1569,6 +2062,7 @@ pub fn merge_parameterized_functions(
                 symbol: helper_sym.clone(),
                 abi: helper.abi.clone(),
                 calling_conv: CallingConv::SysV,
+                atomic_kind: None,
             });
             let (args_start, args_len) = w.push_extra(&call_args);
             let call_v = w.append_inst(

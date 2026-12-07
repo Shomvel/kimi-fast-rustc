@@ -12,7 +12,7 @@ impl<'tcx> Converter<'tcx> {
         self.monomorphize(signature.output())
     }
 
-    pub(super) fn intrinsic_temp(&mut self, ty: Ty<'tcx>, value: Rvalue) -> Operand {
+    pub(in super::super) fn intrinsic_temp(&mut self, ty: Ty<'tcx>, value: Rvalue) -> Operand {
         let ty = self.ty(ty);
         let local = self.builder.add_local(LocalDecl {
             ty,
