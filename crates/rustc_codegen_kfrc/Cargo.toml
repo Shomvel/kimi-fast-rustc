@@ -8,6 +8,11 @@ license = "MIT OR Apache-2.0"
 [lib]
 crate-type = ["dylib"]
 
+[features]
+default = []
+# Enable zero-copy Co-Design consumption of `tcx.kfrc_dod` when compiled against `Shomvel/rustc`.
+kfrc-dod-fork = []
+
 [dependencies]
 kfrc-body = { path = "../kfrc-body" }
 kfrc-cfg = { path = "../kfrc-cfg" }

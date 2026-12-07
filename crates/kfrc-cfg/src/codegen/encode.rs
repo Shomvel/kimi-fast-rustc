@@ -222,6 +222,9 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     | MInst::AluRI { .. }
                     | MInst::AluRM { .. }
                     | MInst::AddCarry { .. }
+                    | MInst::AluOverflow { .. }
+                    | MInst::RotateImm { .. }
+                    | MInst::RotateCl { .. }
                     | MInst::ShrdImm { .. }
                     | MInst::UnaryNeg { .. }
                     | MInst::Div { .. }
@@ -1014,6 +1017,178 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     nonzero,
                 } => {
                     emit_bit_op(&mut bytes, *kind, *bits, phys(*dst), phys(*src), *nonzero);
+                }
+                MInst::RotateImm {
+                    dst,
+                    src,
+                    imm,
+                    left,
+                    bits,
+                } => {
+                    let d = phys(*dst);
+                    let s = phys(*src);
+                    let sub = if *left { 0u8 } else { 1u8 };
+                    if d != s {
+                        emit_mov_rr_w(&mut bytes, *bits == 64, d, s);
+                    }
+                    match *bits {
+                        64 => {
+                            emit_rex(&mut bytes, true, 0, 0, d as u8);
+                            bytes.extend_from_slice(&[0xC1, modrm(3, sub, d as u8), *imm]);
+                        }
+                        32 => {
+                            emit_rex(&mut bytes, false, 0, 0, d as u8);
+                            bytes.extend_from_slice(&[0xC1, modrm(3, sub, d as u8), *imm]);
+                        }
+                        16 => {
+                            bytes.push(0x66);
+                            emit_rex(&mut bytes, false, 0, 0, d as u8);
+                            bytes.extend_from_slice(&[0xC1, modrm(3, sub, d as u8), *imm]);
+                            emit_rex(&mut bytes, false, d as u8, 0, d as u8);
+                            bytes.extend_from_slice(&[0x0F, 0xB7, modrm(3, d as u8, d as u8)]);
+                        }
+                        _ => {
+                            if (d as u8) >= 4 {
+                                bytes.push(0x40 | (((d as u8) >> 3) & 1));
+                            }
+                            bytes.extend_from_slice(&[0xC0, modrm(3, sub, d as u8), *imm]);
+                            if (d as u8) >= 4 {
+                                let rex = 0x40
+                                    | (if (d as u8) >= 8 { 4 } else { 0 })
+                                    | (if (d as u8) >= 8 { 1 } else { 0 });
+                                bytes.push(rex);
+                            }
+                            bytes.extend_from_slice(&[0x0F, 0xB6, modrm(3, d as u8, d as u8)]);
+                        }
+                    }
+                }
+                MInst::RotateCl {
+                    dst,
+                    src,
+                    cnt,
+                    left,
+                    bits,
+                } => {
+                    let d = phys(*dst);
+                    let l = phys(*src);
+                    let r = phys(*cnt);
+                    let rex_w = *bits == 64;
+                    let sub = if *left { 0u8 } else { 1u8 };
+                    let shift_dst = if l == PReg::Rcx {
+                        if r == PReg::R11 {
+                            bytes.extend_from_slice(&[0x49, 0x87, 0xCB]); // xchg rcx, r11
+                            PReg::R11
+                        } else if d != PReg::Rcx && d != r {
+                            emit_mov_rr_w(&mut bytes, rex_w, d, PReg::Rcx);
+                            if r != PReg::Rcx {
+                                emit_mov_rr_w(&mut bytes, false, PReg::Rcx, r);
+                            }
+                            d
+                        } else {
+                            emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, PReg::Rcx);
+                            if r != PReg::Rcx {
+                                emit_mov_rr_w(&mut bytes, false, PReg::Rcx, r);
+                            }
+                            PReg::R11
+                        }
+                    } else {
+                        if r != PReg::Rcx {
+                            emit_mov_rr_w(&mut bytes, false, PReg::Rcx, r);
+                        }
+                        let sd = if d == PReg::Rcx { PReg::R11 } else { d };
+                        if sd != l {
+                            emit_mov_rr_w(&mut bytes, rex_w, sd, l);
+                        }
+                        sd
+                    };
+                    match *bits {
+                        64 => {
+                            emit_rex(&mut bytes, true, 0, 0, shift_dst as u8);
+                            bytes.extend_from_slice(&[0xD3, modrm(3, sub, shift_dst as u8)]);
+                        }
+                        32 => {
+                            emit_rex(&mut bytes, false, 0, 0, shift_dst as u8);
+                            bytes.extend_from_slice(&[0xD3, modrm(3, sub, shift_dst as u8)]);
+                        }
+                        16 => {
+                            bytes.push(0x66);
+                            emit_rex(&mut bytes, false, 0, 0, shift_dst as u8);
+                            bytes.extend_from_slice(&[0xD3, modrm(3, sub, shift_dst as u8)]);
+                            emit_rex(&mut bytes, false, shift_dst as u8, 0, shift_dst as u8);
+                            bytes.extend_from_slice(&[
+                                0x0F,
+                                0xB7,
+                                modrm(3, shift_dst as u8, shift_dst as u8),
+                            ]);
+                        }
+                        _ => {
+                            if (shift_dst as u8) >= 4 {
+                                bytes.push(0x40 | (((shift_dst as u8) >> 3) & 1));
+                            }
+                            bytes.extend_from_slice(&[0xD2, modrm(3, sub, shift_dst as u8)]);
+                            if (shift_dst as u8) >= 4 {
+                                let rex = 0x40
+                                    | (if (shift_dst as u8) >= 8 { 4 } else { 0 })
+                                    | (if (shift_dst as u8) >= 8 { 1 } else { 0 });
+                                bytes.push(rex);
+                            }
+                            bytes.extend_from_slice(&[
+                                0x0F,
+                                0xB6,
+                                modrm(3, shift_dst as u8, shift_dst as u8),
+                            ]);
+                        }
+                    }
+                    if shift_dst != d {
+                        emit_mov_rr_w(&mut bytes, rex_w, d, shift_dst);
+                    }
+                }
+                MInst::AluOverflow {
+                    is_sub,
+                    signed,
+                    is_32,
+                    dst,
+                    ovf,
+                    lhs,
+                    rhs,
+                } => {
+                    let d = phys(*dst);
+                    let o = phys(*ovf);
+                    let l = phys(*lhs);
+                    let r = phys(*rhs);
+                    let rex_w = !*is_32;
+                    let op_byte = if *is_sub { 0x29u8 } else { 0x01u8 };
+                    if !*is_sub {
+                        if d == l {
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
+                        } else if d == r {
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, l);
+                        } else {
+                            emit_mov_rr_w(&mut bytes, rex_w, d, l);
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
+                        }
+                    } else if d == l {
+                        emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
+                    } else if d == r {
+                        emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, r);
+                        emit_mov_rr_w(&mut bytes, rex_w, d, l);
+                        emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, PReg::R11);
+                    } else {
+                        emit_mov_rr_w(&mut bytes, rex_w, d, l);
+                        emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
+                    }
+                    let set_op = if *signed { 0x90u8 } else { 0x92u8 };
+                    if (o as u8) >= 4 {
+                        bytes.push(0x40 | (((o as u8) >> 3) & 1));
+                    }
+                    bytes.extend_from_slice(&[0x0F, set_op, modrm(3, 0, o as u8)]);
+                    if (o as u8) >= 4 {
+                        let rex = 0x40
+                            | (if (o as u8) >= 8 { 4 } else { 0 })
+                            | (if (o as u8) >= 8 { 1 } else { 0 });
+                        bytes.push(rex);
+                    }
+                    bytes.extend_from_slice(&[0x0F, 0xB6, modrm(3, o as u8, o as u8)]);
                 }
                 MInst::ShrdImm { dst, lo, hi, imm } => {
                     let d = phys(*dst);
@@ -2534,6 +2709,90 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     regs[phys(*dst_lo) as usize] = lo;
                     regs[phys(*dst_hi) as usize] = hi;
+                }
+                MInst::RotateImm {
+                    dst,
+                    src,
+                    imm,
+                    left,
+                    bits,
+                } => {
+                    let s = regs[phys(*src) as usize];
+                    let amt = u32::from(*imm);
+                    let res = match (*bits, *left) {
+                        (64, true) => s.rotate_left(amt),
+                        (64, false) => s.rotate_right(amt),
+                        (32, true) => u64::from((s as u32).rotate_left(amt)),
+                        (32, false) => u64::from((s as u32).rotate_right(amt)),
+                        (16, true) => u64::from((s as u16).rotate_left(amt)),
+                        (16, false) => u64::from((s as u16).rotate_right(amt)),
+                        (_, true) => u64::from((s as u8).rotate_left(amt)),
+                        (_, false) => u64::from((s as u8).rotate_right(amt)),
+                    };
+                    regs[phys(*dst) as usize] = res;
+                }
+                MInst::RotateCl {
+                    dst,
+                    src,
+                    cnt,
+                    left,
+                    bits,
+                } => {
+                    let s = regs[phys(*src) as usize];
+                    let amt = (regs[phys(*cnt) as usize] as u32) & (u32::from(*bits) - 1);
+                    let res = match (*bits, *left) {
+                        (64, true) => s.rotate_left(amt),
+                        (64, false) => s.rotate_right(amt),
+                        (32, true) => u64::from((s as u32).rotate_left(amt)),
+                        (32, false) => u64::from((s as u32).rotate_right(amt)),
+                        (16, true) => u64::from((s as u16).rotate_left(amt)),
+                        (16, false) => u64::from((s as u16).rotate_right(amt)),
+                        (_, true) => u64::from((s as u8).rotate_left(amt)),
+                        (_, false) => u64::from((s as u8).rotate_right(amt)),
+                    };
+                    regs[phys(*dst) as usize] = res;
+                }
+                MInst::AluOverflow {
+                    is_sub,
+                    signed,
+                    is_32,
+                    dst,
+                    ovf,
+                    lhs,
+                    rhs,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let (res, of) = match (*is_32, *is_sub, *signed) {
+                        (false, false, false) => l.overflowing_add(r),
+                        (false, true, false) => l.overflowing_sub(r),
+                        (false, false, true) => {
+                            let (v, o) = (l as i64).overflowing_add(r as i64);
+                            (v as u64, o)
+                        }
+                        (false, true, true) => {
+                            let (v, o) = (l as i64).overflowing_sub(r as i64);
+                            (v as u64, o)
+                        }
+                        (true, false, false) => {
+                            let (v, o) = (l as u32).overflowing_add(r as u32);
+                            (u64::from(v), o)
+                        }
+                        (true, true, false) => {
+                            let (v, o) = (l as u32).overflowing_sub(r as u32);
+                            (u64::from(v), o)
+                        }
+                        (true, false, true) => {
+                            let (v, o) = (l as i32).overflowing_add(r as i32);
+                            (u64::from(v as u32), o)
+                        }
+                        (true, true, true) => {
+                            let (v, o) = (l as i32).overflowing_sub(r as i32);
+                            (u64::from(v as u32), o)
+                        }
+                    };
+                    regs[phys(*dst) as usize] = res;
+                    regs[phys(*ovf) as usize] = u64::from(of);
                 }
                 MInst::ShrdImm { dst, lo, hi, imm } => {
                     let l = regs[phys(*lo) as usize];

@@ -75,9 +75,10 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let pre_opt = cfg.optimize;
     let mut build_stream = pool.start_stream({
         let atomic_syms = shared_atomic_symbols.clone();
-        move |body: kfrc_body::Body| {
+        move |(body, dod_hints): (kfrc_body::Body, crate::dod_bridge::DodFunctionHints)| {
             let sym = body.symbol.clone();
             let mut func = build_function(&body).map_err(|e| format!("{sym}: {e}"))?;
+            crate::dod_bridge::apply_dod_hints(&mut func, &dod_hints);
             for callee in &mut func.callees {
                 if let Some(&kind) = atomic_syms.get(&callee.symbol) {
                     callee.atomic_kind = Some(kind);
@@ -224,7 +225,15 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                     data_objects.push(obj.clone());
                                 }
                             }
-                            build_stream.push(body);
+                            let dod_hints = crate::dod_bridge::extract_dod_hints(
+                                tcx,
+                                instance.def_id(),
+                                &symbol,
+                            );
+                            if dod_hints.is_cold_preserve_most {
+                                no_inline_symbols.insert(symbol.clone());
+                            }
+                            build_stream.push((body, dod_hints));
                         }
                     }
                 }

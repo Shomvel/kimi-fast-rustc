@@ -151,6 +151,17 @@ pub fn optimize_loops_and_heap_with_callees(
             dom_dirty = true;
         }
         env.post_pass(func, "full_unroll");
+        if dom_dirty {
+            dom = DomTree::build(func);
+            dom_dirty = false;
+        }
+        let prev_b = stats.loops_unrolled;
+        run_bounded_div_loop_unroll(func, &dom, &mut stats);
+        if stats.loops_unrolled > prev_b {
+            func.analyze_cfg_and_escapes();
+            dom_dirty = true;
+        }
+        env.post_pass(func, "bounded_unroll");
     }
     if !env.is_disabled("runroll") {
         if dom_dirty {
@@ -3457,10 +3468,322 @@ fn match_iv_step(func: &Function, iv_next: ValueId, iv_param: ValueId) -> Option
     }
 }
 
-/// Constant-Trip Full Loop Unrolling (Phase D):
-/// Fully unrolls small single-block `do-while` self-loops whose exact trip count `2 <= N <= 16`
-/// is statically known from either constant integer bounds (`0..16`) OR pointer-range bounds
-/// (`end == ptr0 + 16`, e.g. `slice::chunks_exact(16)` in `adler2`!) in-place with ZERO branches!
+/// Helper: match a signed constant-step induction update `iv_next = iv_param +/- step`
+/// via `Add`/`AddUnchecked`/`Sub`/`SubUnchecked`/`FieldAddr`/`IndexAddr`.
+fn match_iv_step_signed(func: &Function, iv_next: ValueId, iv_param: ValueId) -> Option<i64> {
+    if let Some(pos) = match_iv_step(func, iv_next, iv_param) {
+        return i64::try_from(pos).ok().filter(|&s| s > 0);
+    }
+    let base_next = peel_ptr_copy(func, iv_next);
+    let irec = func.inst(base_next);
+    if irec.op == Opcode::BinOp
+        && matches!(
+            decode_binop(irec.aux),
+            BinaryOp::Sub | BinaryOp::SubUnchecked
+        )
+        && peel_ptr_copy(func, ValueId(irec.a)) == iv_param
+        && let Some(step) = const_u64(func, ValueId(irec.b))
+        && step > 0
+    {
+        return i64::try_from(step).ok().and_then(|s| s.checked_neg());
+    }
+    None
+}
+
+/// Evaluate an unsigned comparison `lhs <op> rhs` (optionally flipped when `!back_is_then`).
+fn eval_unsigned_loop_cond(
+    lhs: u64,
+    rhs: u64,
+    cmp_op: BinaryOp,
+    back_is_then: bool,
+) -> bool {
+    let raw = match cmp_op {
+        BinaryOp::Lt => lhs < rhs,
+        BinaryOp::Le => lhs <= rhs,
+        BinaryOp::Gt => lhs > rhs,
+        BinaryOp::Ge => lhs >= rhs,
+        BinaryOp::Eq => lhs == rhs,
+        BinaryOp::Ne => lhs != rhs,
+        _ => return false,
+    };
+    if back_is_then { raw } else { !raw }
+}
+
+/// Simulate up to `max_trips` iterations of an unsigned constant-step loop to compute
+/// the exact static trip count without any off-by-one ambiguity across `< / <= / > / >= / == / !=`.
+fn simulate_const_trip_count(
+    init: u64,
+    step: i64,
+    limit: u64,
+    cmp_op: BinaryOp,
+    back_is_then: bool,
+    iv_on_lhs: bool,
+    top_tested: bool,
+    max_trips: u64,
+) -> Option<u64> {
+    if step == 0 {
+        return None;
+    }
+    let step_val = |cur: u64| -> Option<u64> {
+        if step > 0 {
+            cur.checked_add(step as u64)
+        } else {
+            cur.checked_sub(step.unsigned_abs())
+        }
+    };
+    let cond_cont = |val: u64| -> bool {
+        let (l, r) = if iv_on_lhs { (val, limit) } else { (limit, val) };
+        eval_unsigned_loop_cond(l, r, cmp_op, back_is_then)
+    };
+    let mut cur = init;
+    if top_tested {
+        let mut trips = 0u64;
+        while cond_cont(cur) {
+            cur = step_val(cur)?;
+            trips += 1;
+            if trips > max_trips {
+                return None;
+            }
+        }
+        if trips >= 2 { Some(trips) } else { None }
+    } else {
+        for trips in 1..=max_trips {
+            cur = step_val(cur)?;
+            if !cond_cont(cur) {
+                return if trips >= 2 { Some(trips) } else { None };
+            }
+        }
+        None
+    }
+}
+
+/// Linear cold-trap spine representation: a single-entry linear chain of blocks
+/// `spine[0] -> spine[1] -> ... -> spine[k]` where every intermediate `spine[i]` (`i < k`)
+/// branches between `spine[i+1]` and a diverging cold trap block `cold_bb` (e.g. bounds checks!).
+struct ColdTrapSpine {
+    /// Ordered hot blocks from first body block to latch.
+    spine: Vec<BlockId>,
+    /// For each `i < spine.len() - 1`: `(cond_val, cold_bb, next_is_then)`.
+    side_exits: Vec<(ValueId, BlockId, bool)>,
+    /// Live instructions for each spine block.
+    spine_insts: Vec<Vec<ValueId>>,
+    /// Live instructions for each side cold block.
+    cold_insts: Vec<Vec<ValueId>>,
+    /// Total live instruction count across `spine`.
+    total_spine_insts: usize,
+    /// True if any spine block has a cold-trap branch or explicit `BoundsCheck`.
+    has_bounds_guard: bool,
+}
+
+fn is_diverging_cold_trap_block(func: &Function, preds: &[Vec<BlockId>], bb: BlockId, parent: BlockId) -> bool {
+    let blk = &func.blocks[bb.index()];
+    if !blk.is_cold || !blk.params.is_empty() || preds[bb.index()].len() != 1 || preds[bb.index()][0] != parent {
+        return false;
+    }
+    if !matches!(blk.term, Terminator::Trap { .. } | Terminator::Unreachable) {
+        return false;
+    }
+    let live_cnt = blk.insts.iter().filter(|&&v| !func.inst(v).is_dead()).count();
+    live_cnt <= 8
+}
+
+/// Walk a linear cold-trap spine starting at `first_bb` until reaching the latch block whose
+/// terminator jumps back to `header`. Returns `None` if the loop has non-trivial internal control flow.
+fn collect_cold_trap_spine(
+    func: &Function,
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+    first_bb: BlockId,
+    header: BlockId,
+    max_spine_blocks: usize,
+) -> Option<ColdTrapSpine> {
+    let mut spine = Vec::new();
+    let mut side_exits = Vec::new();
+    let mut spine_insts = Vec::new();
+    let mut cold_insts = Vec::new();
+    let mut seen: HashSet<BlockId> = HashSet::default();
+    let mut total_spine_insts = 0usize;
+    let mut has_bounds_guard = false;
+    let mut cur = first_bb;
+
+    loop {
+        if spine.len() >= max_spine_blocks
+            || !seen.insert(cur)
+            || func.blocks[cur.index()].is_cold
+            || !dom.dominates(header, cur)
+        {
+            return None;
+        }
+        if cur != first_bb {
+            let rpreds: Vec<BlockId> = preds[cur.index()]
+                .iter()
+                .copied()
+                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+                .collect();
+            if rpreds.len() != 1 || !func.blocks[cur.index()].params.is_empty() {
+                return None;
+            }
+        }
+        let live: Vec<ValueId> = func.blocks[cur.index()]
+            .insts
+            .iter()
+            .copied()
+            .filter(|&v| !func.inst(v).is_dead())
+            .collect();
+        for &v in &live {
+            let op = func.inst(v).op;
+            if op == Opcode::BoundsCheck {
+                has_bounds_guard = true;
+            }
+            if matches!(
+                op,
+                Opcode::Call
+                    | Opcode::CallIndirect
+                    | Opcode::HeapAlloc
+                    | Opcode::HeapFree
+                    | Opcode::Fence
+                    | Opcode::SlotAddr
+                    | Opcode::CopyBytes
+                    | Opcode::SimdWide
+            ) {
+                return None;
+            }
+        }
+        total_spine_insts += live.len();
+        spine.push(cur);
+        spine_insts.push(live);
+
+        match func.blocks[cur.index()].term {
+            Terminator::Goto(t) if t.block == header => {
+                // Reached latch of a top-tested loop!
+                break;
+            }
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                if then_target.block == header || else_target.block == header {
+                    // Reached latch of a bottom-tested `do-while` loop!
+                    break;
+                }
+                if then_target.args.is_empty()
+                    && else_target.args.is_empty()
+                    && is_diverging_cold_trap_block(func, preds, else_target.block, cur)
+                {
+                    let clive: Vec<ValueId> = func.blocks[else_target.block.index()]
+                        .insts
+                        .iter()
+                        .copied()
+                        .filter(|&v| !func.inst(v).is_dead())
+                        .collect();
+                    side_exits.push((cond, else_target.block, true));
+                    cold_insts.push(clive);
+                    has_bounds_guard = true;
+                    cur = then_target.block;
+                } else if then_target.args.is_empty()
+                    && else_target.args.is_empty()
+                    && is_diverging_cold_trap_block(func, preds, then_target.block, cur)
+                {
+                    let clive: Vec<ValueId> = func.blocks[then_target.block.index()]
+                        .insts
+                        .iter()
+                        .copied()
+                        .filter(|&v| !func.inst(v).is_dead())
+                        .collect();
+                    side_exits.push((cond, then_target.block, false));
+                    cold_insts.push(clive);
+                    has_bounds_guard = true;
+                    cur = else_target.block;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    Some(ColdTrapSpine {
+        spine,
+        side_exits,
+        spine_insts,
+        cold_insts,
+        total_spine_insts,
+        has_bounds_guard,
+    })
+}
+
+/// Clone one iteration of a `ColdTrapSpine` starting in `entry_bb`, chaining through fresh
+/// blocks + cloned diverging cold-trap side-exits, returning the final latch `BlockId` and
+/// the value map after this iteration.
+fn clone_spine_iteration(
+    func: &mut Function,
+    cs: &ColdTrapSpine,
+    entry_bb: BlockId,
+    skip_latch_inst: Option<ValueId>,
+    mut map: HashMap<ValueId, ValueId>,
+) -> (BlockId, HashMap<ValueId, ValueId>) {
+    let mut cur_bb = entry_bb;
+    let last_idx = cs.spine.len() - 1;
+    for si in 0..cs.spine.len() {
+        let orig_bb = cs.spine[si];
+        let depth = func.blocks[orig_bb.index()].loop_depth.saturating_sub(1);
+        for &iv in &cs.spine_insts[si] {
+            if si == last_idx && skip_latch_inst == Some(iv) {
+                continue;
+            }
+            let cloned = clone_inst_into_block(func, cur_bb, iv, &map);
+            map.insert(iv, cloned);
+        }
+        if si < last_idx {
+            let (side_cond, orig_cold_bb, next_is_then) = cs.side_exits[si];
+            let next_bb = func.new_block();
+            func.blocks[next_bb.index()].loop_depth = depth;
+            func.blocks[next_bb.index()].is_cold = false;
+            let new_cold = func.new_block();
+            func.blocks[new_cold.index()].loop_depth = 0;
+            func.blocks[new_cold.index()].is_cold = true;
+            let mut cold_map = map.clone();
+            for &civ in &cs.cold_insts[si] {
+                let cloned = clone_inst_into_block(func, new_cold, civ, &cold_map);
+                cold_map.insert(civ, cloned);
+            }
+            func.blocks[new_cold.index()].term = func.blocks[orig_cold_bb.index()].term.clone();
+            let mapped_cond = *map.get(&side_cond).unwrap_or(&side_cond);
+            let next_t = JumpTarget {
+                block: next_bb,
+                args: RangeU32::EMPTY,
+            };
+            let cold_t = JumpTarget {
+                block: new_cold,
+                args: RangeU32::EMPTY,
+            };
+            func.blocks[cur_bb.index()].term = if next_is_then {
+                Terminator::Branch {
+                    cond: mapped_cond,
+                    then_target: next_t,
+                    else_target: cold_t,
+                }
+            } else {
+                Terminator::Branch {
+                    cond: mapped_cond,
+                    then_target: cold_t,
+                    else_target: next_t,
+                }
+            };
+            cur_bb = next_bb;
+        }
+    }
+    (cur_bb, map)
+}
+
+/// Constant-Trip Full Loop Unrolling (Phase D + Wave F1):
+/// Fully unrolls small single-block OR linear cold-trap spine loops (both incrementing and
+/// decrementing, both top-tested and bottom-tested) whose exact trip count `2 <= N <= 16`
+/// is statically known from constant integer bounds (`0..16`, `(1..4).rev()`) OR pointer-range
+/// bounds (`end == ptr0 + 16`, e.g. `slice::chunks_exact(16)` in `adler2`!) with ZERO loop branches!
+/// Allows bounds-check cold traps inside small `trip_count <= 8` loops so constant-folded indices
+/// eliminate all bounds checks in `post_loops_cleanup` and unlock `run_store_merge`!
 fn run_const_trip_full_unroll(
     func: &mut Function,
     _initial_dom: &DomTree,
@@ -3469,7 +3792,7 @@ fn run_const_trip_full_unroll(
     if func.blocks.len() > 140 {
         return;
     }
-    for _pass in 0..4 {
+    for _pass in 0..6 {
         let dom = DomTree::build(func);
         let preds = func.predecessors();
         let mut unrolled_any = false;
@@ -3516,201 +3839,774 @@ fn run_const_trip_full_unroll(
             peel_ptr_copy(func, v)
         };
 
-        for bb in dom.rpo.clone() {
-            if bb == BlockId(0) || func.blocks[bb.index()].is_cold {
+        for header in dom.rpo.clone() {
+            if header == BlockId(0) || func.blocks[header.index()].is_cold {
                 continue;
             }
-            let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => (cond, then_target, else_target),
-                _ => continue,
-            };
-            let (back_t, exit_t, back_is_then) = if then_t.block == bb && else_t.block != bb {
-                (then_t, else_t, true)
-            } else if else_t.block == bb && then_t.block != bb {
-                (else_t, then_t, false)
-            } else {
-                continue;
-            };
-            let outside_preds: Vec<BlockId> = preds[bb.index()]
-                .iter()
-                .copied()
-                .filter(|&p| p != bb && dom.rpo_pos[p.index()] != u32::MAX)
-                .collect();
-            if outside_preds.len() != 1 {
+            let h_pos = dom.rpo_pos[header.index()];
+            let mut outside_preds = Vec::new();
+            let mut back_preds = Vec::new();
+            for &p in &preds[header.index()] {
+                if dom.rpo_pos[p.index()] == u32::MAX {
+                    continue;
+                }
+                if dom.rpo_pos[p.index()] >= h_pos {
+                    back_preds.push(p);
+                } else {
+                    outside_preds.push(p);
+                }
+            }
+            if back_preds.len() != 1 || outside_preds.len() != 1 {
                 continue;
             }
             let preheader = outside_preds[0];
             let pre_init_args = match func.blocks[preheader.index()].term {
-                Terminator::Goto(t) if t.block == bb => func.edge_arg_slice(t.args).to_vec(),
+                Terminator::Goto(t) if t.block == header => func.edge_arg_slice(t.args).to_vec(),
                 Terminator::Branch {
                     then_target,
                     else_target,
                     ..
-                } if then_target.block == bb && else_target.block != bb => {
+                } if then_target.block == header && else_target.block != header => {
                     func.edge_arg_slice(then_target.args).to_vec()
                 }
                 Terminator::Branch {
                     then_target,
                     else_target,
                     ..
-                } if else_target.block == bb && then_target.block != bb => {
+                } if else_target.block == header && then_target.block != header => {
                     func.edge_arg_slice(else_target.args).to_vec()
                 }
                 _ => continue,
             };
-            let live_insts: Vec<ValueId> = func.blocks[bb.index()]
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
-            if live_insts.is_empty() || live_insts.len() > 24 {
+            let params = func.blocks[header.index()].params.clone();
+            if pre_init_args.len() != params.len() || params.is_empty() {
                 continue;
-            }
-            let all_unrollable = live_insts.iter().all(|&v| {
-                !matches!(
-                    func.inst(v).op,
-                    Opcode::Call
-                        | Opcode::CallIndirect
-                        | Opcode::HeapAlloc
-                        | Opcode::HeapFree
-                        | Opcode::Fence
-                        | Opcode::SlotAddr
-                        | Opcode::CopyBytes
-                        | Opcode::SimdWide
-                        | Opcode::BoundsCheck
-                )
-            });
-            if !all_unrollable {
-                continue;
-            }
-            let params = func.blocks[bb.index()].params.clone();
-            let back_args = func.edge_arg_slice(back_t.args).to_vec();
-            if back_args.len() != params.len() || pre_init_args.len() != params.len() {
-                continue;
-            }
-            let mut bb_defs: HashSet<ValueId> = HashSet::default();
-            for &p in &params {
-                bb_defs.insert(p);
-            }
-            for &iv in &live_insts {
-                bb_defs.insert(iv);
             }
 
-            // Match loop-back condition:
-            // - `back_is_then`: `(iv_next < limit)` unsigned OR `(iv_next != limit)`
-            // - `!back_is_then`: `(iv_next == limit)` (continue when `iv_next != limit`)
+            // Detect either:
+            // (A) Bottom-tested `do-while` spine starting at `header` -> ... -> `latch(Branch -> header | exit)`
+            // (B) Top-tested `while` spine: `header(Branch -> body0 | exit)` -> ... -> `latch(Goto -> header)`
+            let mut top_tested = false;
+            let (cond, back_t, exit_t, back_is_then, cs, header_live) =
+                if let Some(cs) = collect_cold_trap_spine(func, &dom, &preds, header, header, 8)
+                    && let Some(&latch) = cs.spine.last()
+                    && let Terminator::Branch {
+                        cond,
+                        then_target,
+                        else_target,
+                    } = func.blocks[latch.index()].term
+                    && (then_target.block == header || else_target.block == header)
+                    && then_target.block != else_target.block
+                {
+                    let (bt, et, bit) = if then_target.block == header {
+                        (then_target, else_target, true)
+                    } else {
+                        (else_target, then_target, false)
+                    };
+                    (cond, bt, et, bit, cs, Vec::new())
+                } else if let Terminator::Branch {
+                    cond,
+                    then_target,
+                    else_target,
+                } = func.blocks[header.index()].term
+                    && then_target.block != else_target.block
+                {
+                    let h_live: Vec<ValueId> = func.blocks[header.index()]
+                        .insts
+                        .iter()
+                        .copied()
+                        .filter(|&v| !func.inst(v).is_dead())
+                        .collect();
+                    if h_live.len() > 6
+                        || !h_live.iter().all(|&v| {
+                            let r = func.inst(v);
+                            (r.op.is_pure_for_gvn() || r.op == Opcode::Copy) && !r.is_pinned()
+                        })
+                    {
+                        continue;
+                    }
+                    let try_arm = |body_t: JumpTarget, exit_t: JumpTarget, bit: bool| {
+                        if !body_t.args.is_empty() || !func.blocks[body_t.block.index()].params.is_empty() {
+                            return None;
+                        }
+                        let rpreds: Vec<BlockId> = preds[body_t.block.index()]
+                            .iter()
+                            .copied()
+                            .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+                            .collect();
+                        if rpreds.len() != 1 || rpreds[0] != header {
+                            return None;
+                        }
+                        let cs = collect_cold_trap_spine(func, &dom, &preds, body_t.block, header, 8)?;
+                        let &latch = cs.spine.last()?;
+                        let Terminator::Goto(bt) = func.blocks[latch.index()].term else {
+                            return None;
+                        };
+                        if bt.block != header {
+                            return None;
+                        }
+                        Some((cond, bt, exit_t, bit, cs, h_live.clone()))
+                    };
+                    if let Some(res) = try_arm(then_target, else_target, true)
+                        .or_else(|| try_arm(else_target, then_target, false))
+                    {
+                        top_tested = true;
+                        res
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+
+            let real_spine_insts: usize = cs
+                .spine_insts
+                .iter()
+                .flatten()
+                .filter(|&&v| {
+                    let r = func.inst(v);
+                    !matches!(r.op, Opcode::Copy | Opcode::Assume | Opcode::Escape)
+                        && !(r.op == Opcode::Cast
+                            && matches!(
+                                crate::ir::decode_cast(r.aux),
+                                kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
+                            ))
+                })
+                .count();
+            let max_insts_per_iter = if cs.spine.len() == 1 { 24 } else { 64 };
+            if cs.total_spine_insts == 0 || real_spine_insts > max_insts_per_iter {
+                continue;
+            }
+            let back_args = func.edge_arg_slice(back_t.args).to_vec();
+            if back_args.len() != params.len() {
+                continue;
+            }
+
+            let mut loop_blocks: HashSet<BlockId> = HashSet::default();
+            loop_blocks.insert(header);
+            for &sb in &cs.spine {
+                loop_blocks.insert(sb);
+            }
+            for &(_, cb, _) in &cs.side_exits {
+                loop_blocks.insert(cb);
+            }
+            let mut loop_defs: HashSet<ValueId> = HashSet::default();
+            for &p in &params {
+                loop_defs.insert(p);
+            }
+            for &hv in &header_live {
+                loop_defs.insert(hv);
+            }
+            for list in &cs.spine_insts {
+                for &iv in list {
+                    loop_defs.insert(iv);
+                }
+            }
+
+            // Match loop-back condition (unsigned `<, <=, >, >=, ==, !=` in either operand order!).
             let crec = func.inst(cond);
             if crec.op != Opcode::BinOp || crec.is_signed() {
                 continue;
             }
             let cmp_op = decode_binop(crec.aux);
-            let valid_cmp = (back_is_then && matches!(cmp_op, BinaryOp::Lt | BinaryOp::Ne))
-                || (!back_is_then && cmp_op == BinaryOp::Eq);
-            if !valid_cmp {
+            if !matches!(
+                cmp_op,
+                BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+            ) {
                 continue;
             }
-            // Allow either operand order for symmetric `Eq` / `Ne`!
             let lhs_v = ValueId(crec.a);
             let rhs_v = ValueId(crec.b);
-            let try_pair = |cand_next: ValueId, cand_lim: ValueId| -> Option<(usize, ValueId, u64)> {
-                if bb_defs.contains(&cand_lim) {
-                    return None;
-                }
-                let p_next = peel_ptr_copy(func, cand_next);
-                let iv_idx = back_args
-                    .iter()
-                    .position(|&a| peel_ptr_copy(func, a) == p_next)?;
-                let step = match_iv_step(func, cand_next, params[iv_idx])?;
-                if step == 0 || step > 64 {
-                    return None;
-                }
-                Some((iv_idx, cand_lim, step))
+            let try_pair =
+                |cand_iv: ValueId, cand_lim: ValueId, iv_on_lhs: bool| -> Option<(usize, ValueId, i64, bool)> {
+                    if loop_defs.contains(&cand_lim) {
+                        return None;
+                    }
+                    let p_iv = peel_ptr_copy(func, cand_iv);
+                    let iv_idx = if top_tested {
+                        params.iter().position(|&p| p == p_iv)?
+                    } else {
+                        back_args
+                            .iter()
+                            .position(|&a| peel_ptr_copy(func, a) == p_iv)?
+                    };
+                    let step = match_iv_step_signed(func, back_args[iv_idx], params[iv_idx])?;
+                    if step == 0 || step.unsigned_abs() > 64 {
+                        return None;
+                    }
+                    Some((iv_idx, cand_lim, step, iv_on_lhs))
+                };
+            let matched = try_pair(lhs_v, rhs_v, true)
+                .or_else(|| try_pair(rhs_v, lhs_v, false));
+            let Some((iv_idx, limit, step, iv_on_lhs)) = matched else {
+                continue;
             };
-            let matched = try_pair(lhs_v, rhs_v).or_else(|| {
-                if matches!(cmp_op, BinaryOp::Eq | BinaryOp::Ne) {
-                    try_pair(rhs_v, lhs_v)
+
+            // Determine exact constant trip count `N`!
+            let init_root = resolve_single_pred_val(func, pre_init_args[iv_idx]);
+            let lim_root = resolve_single_pred_val(func, limit);
+            let max_trips: u64 = if cs.has_bounds_guard || cs.spine.len() > 1 {
+                8
+            } else {
+                16
+            };
+            let trip_count = if let (Some(c0), Some(c1)) =
+                (const_u64(func, init_root), const_u64(func, lim_root))
+            {
+                simulate_const_trip_count(
+                    c0,
+                    step,
+                    c1,
+                    cmp_op,
+                    back_is_then,
+                    iv_on_lhs,
+                    top_tested,
+                    max_trips,
+                )
+            } else if step > 0 && !top_tested && iv_on_lhs {
+                // Pointer-range `chunks_exact(N)`: `lim_root == init_root + delta`!
+                let valid_ptr_cmp = (back_is_then && matches!(cmp_op, BinaryOp::Lt | BinaryOp::Ne))
+                    || (!back_is_then && cmp_op == BinaryOp::Eq);
+                if valid_ptr_cmp
+                    && let Some(delta) = match_iv_step(func, lim_root, init_root)
+                    && delta > 0
+                    && delta % (step as u64) == 0
+                {
+                    let t = delta / (step as u64);
+                    if (2..=max_trips).contains(&t) {
+                        Some(t)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            });
-            let Some((iv_idx, limit, step)) = matched else {
-                continue;
-            };
-
-            // Determine exact constant trip count `N` (`2 <= N <= 16`)!
-            let init_root = resolve_single_pred_val(func, pre_init_args[iv_idx]);
-            let lim_root = resolve_single_pred_val(func, limit);
-            let delta = if let (Some(c0), Some(c1)) = (const_u64(func, init_root), const_u64(func, lim_root)) {
-                c1.checked_sub(c0)
             } else {
-                // Pointer-range `chunks_exact(N)`: `lim_root == init_root + delta`!
-                match_iv_step(func, lim_root, init_root)
+                None
             };
-            let Some(delta) = delta else {
+            let Some(trip_count) = trip_count else {
                 continue;
             };
-            if delta == 0 || delta % step != 0 {
-                continue;
-            }
-            let trip_count = delta / step;
-            if !(2..=16).contains(&trip_count) || live_insts.len() * (trip_count as usize) > 160 {
+            let budget = if cs.has_bounds_guard { 260 } else { 160 };
+            if real_spine_insts * (trip_count as usize) > budget {
                 continue;
             }
 
-            // Full in-place unroll inside `bb`!
-            // Clear `bb.insts` (marking old insts dead? No: clone `trip_count` fresh copies into `bb`,
-            // remap all external uses of `bb_defs` to the final iteration's `last_map`, and
-            // replace `bb.term` with `Terminator::Goto(exit_t)`!).
-            let old_insts = std::mem::take(&mut func.blocks[bb.index()].insts);
+            // Full unroll starting directly in `header`!
+            let old_header_insts = std::mem::take(&mut func.blocks[header.index()].insts);
             let mut cur_in: Vec<ValueId> = params.clone();
+            let mut cur_entry_bb = header;
             let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
-            for _iter in 0..trip_count {
+            let skip_latch_cond = if top_tested { None } else { Some(cond) };
+
+            for iter in 0..trip_count {
                 let mut map: HashMap<ValueId, ValueId> = HashMap::default();
                 for (&p, &val) in params.iter().zip(&cur_in) {
                     map.insert(p, val);
                 }
-                for &iv in &live_insts {
-                    if iv == cond {
-                        continue;
-                    }
-                    let cloned = clone_inst_into_block(func, bb, iv, &map);
-                    map.insert(iv, cloned);
-                }
+                let (latch_bb, iter_map) =
+                    clone_spine_iteration(func, &cs, cur_entry_bb, skip_latch_cond, map);
                 cur_in = back_args
                     .iter()
-                    .map(|&a| *map.get(&a).unwrap_or(&a))
+                    .map(|&a| *iter_map.get(&a).unwrap_or(&a))
                     .collect();
-                last_map = map;
+                last_map = iter_map;
+                if iter + 1 < trip_count {
+                    if cs.spine.len() == 1 {
+                        // Single-block spine: keep appending directly into `header`!
+                        cur_entry_bb = latch_bb;
+                    } else {
+                        let next_iter_bb = func.new_block();
+                        func.blocks[next_iter_bb.index()].loop_depth =
+                            func.blocks[header.index()].loop_depth.saturating_sub(1);
+                        func.blocks[next_iter_bb.index()].is_cold = false;
+                        func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget {
+                            block: next_iter_bb,
+                            args: RangeU32::EMPTY,
+                        });
+                        cur_entry_bb = next_iter_bb;
+                    }
+                } else {
+                    cur_entry_bb = latch_bb;
+                }
             }
-            for ov in old_insts {
+
+            // Mark original header & old spine instructions dead (old spine blocks become unreachable).
+            for ov in old_header_insts {
                 func.insts[ov.index()].mark_dead();
             }
-            // Remap `exit_t.args` and any external block uses of `bb_defs` through `last_map`!
+            for &sb in &cs.spine {
+                if sb != header {
+                    for &ov in &func.blocks[sb.index()].insts {
+                        func.insts[ov.index()].mark_dead();
+                    }
+                    func.blocks[sb.index()].insts.clear();
+                    func.blocks[sb.index()].term = Terminator::Unreachable;
+                }
+            }
+            for &(_, cb, _) in &cs.side_exits {
+                for &ov in &func.blocks[cb.index()].insts {
+                    func.insts[ov.index()].mark_dead();
+                }
+                func.blocks[cb.index()].insts.clear();
+                func.blocks[cb.index()].term = Terminator::Unreachable;
+            }
+
+            // Build exit remap:
+            // - For top-tested loops, external uses of `header.params[i]` receive `cur_in[i]`!
+            // - For bottom-tested loops, external uses of body defs receive `last_map[v]`!
+            let mut exit_remap = last_map;
+            if top_tested {
+                for (&p, &final_v) in params.iter().zip(&cur_in) {
+                    exit_remap.insert(p, final_v);
+                }
+            }
             let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
             let new_exit_args = if exit_args_orig.is_empty() {
                 RangeU32::EMPTY
             } else {
                 let mapped: Vec<ValueId> = exit_args_orig
                     .iter()
-                    .map(|&a| *last_map.get(&a).unwrap_or(&a))
+                    .map(|&a| *exit_remap.get(&a).unwrap_or(&a))
                     .collect();
                 func.push_edge_args(&mapped)
             };
-            func.blocks[bb.index()].term = Terminator::Goto(JumpTarget {
+            func.blocks[cur_entry_bb.index()].term = Terminator::Goto(JumpTarget {
                 block: exit_t.block,
                 args: new_exit_args,
             });
             for bi in 0..func.blocks.len() {
                 let ob = BlockId(bi as u32);
-                if ob != bb {
-                    remap_block_operands(func, ob, &last_map);
+                if !loop_blocks.contains(&ob) && ob != cur_entry_bb {
+                    remap_block_operands(func, ob, &exit_remap);
                 }
             }
+            stats.loops_unrolled += 1;
+            unrolled_any = true;
+            break;
+        }
+        if !unrolled_any {
+            break;
+        }
+    }
+}
+
+/// Wave F3: Logarithmic Bounded-Trip Loop Unrolling/Peeling for unsigned `Div(r, Const(D))`
+/// or `Shr(r, Const(S))` loops (e.g. `itoa::u64::fmt` `while remain > 999 { offset -= 4; remain /= 10000; }`).
+///
+/// Only triggers when:
+/// 1. Simulating `cur_max = cur_max / D` (starting from the unsigned type's max or `ValueFact::UnsignedRange`)
+///    proves a tight upper bound `2 <= max_iters <= 5`;
+/// 2. The loop contains bounds-check cold traps (`cs.has_bounds_guard`) AND has a constant-initialized
+///    auxiliary `BlockParam` (like `offset = 20`) whose peeling folds all bounds checks to constants!
+///
+/// Emits `max_iters` peeled copies preserving early-exit checks (`br cond_t ? body_t : exit`),
+/// and replaces the final iteration's back-edge with an unconditional `Goto(exit)`, eliminating
+/// the loop, all bounds checks, and unlocking 16-bit/32-bit `run_store_merge`!
+fn run_bounded_div_loop_unroll(
+    func: &mut Function,
+    _initial_dom: &DomTree,
+    stats: &mut LoopOptStats,
+) {
+    if func.blocks.len() > 140 {
+        return;
+    }
+    for _pass in 0..4 {
+        let dom = DomTree::build(func);
+        let preds = func.predecessors();
+        let mut unrolled_any = false;
+
+        for header in dom.rpo.clone() {
+            if header == BlockId(0) || func.blocks[header.index()].is_cold {
+                continue;
+            }
+            let h_pos = dom.rpo_pos[header.index()];
+            let mut outside_preds = Vec::new();
+            let mut back_preds = Vec::new();
+            for &p in &preds[header.index()] {
+                if dom.rpo_pos[p.index()] == u32::MAX {
+                    continue;
+                }
+                if dom.rpo_pos[p.index()] >= h_pos {
+                    back_preds.push(p);
+                } else {
+                    outside_preds.push(p);
+                }
+            }
+            if back_preds.len() != 1 || outside_preds.len() != 1 {
+                continue;
+            }
+            let preheader = outside_preds[0];
+            let pre_init_args = match func.blocks[preheader.index()].term {
+                Terminator::Goto(t) if t.block == header => func.edge_arg_slice(t.args).to_vec(),
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } if then_target.block == header && else_target.block != header => {
+                    func.edge_arg_slice(then_target.args).to_vec()
+                }
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } if else_target.block == header && then_target.block != header => {
+                    func.edge_arg_slice(else_target.args).to_vec()
+                }
+                _ => continue,
+            };
+            let params = func.blocks[header.index()].params.clone();
+            if pre_init_args.len() != params.len() || params.len() < 2 {
+                continue;
+            }
+            // Match top-tested `header(cond) -> body_0 -> ... -> latch(Goto(header))`.
+            let Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } = func.blocks[header.index()].term
+            else {
+                continue;
+            };
+            if then_target.block == else_target.block {
+                continue;
+            }
+            let h_live: Vec<ValueId> = func.blocks[header.index()]
+                .insts
+                .iter()
+                .copied()
+                .filter(|&v| !func.inst(v).is_dead())
+                .collect();
+            if h_live.len() > 6
+                || !h_live.iter().all(|&v| {
+                    let r = func.inst(v);
+                    (r.op.is_pure_for_gvn() || r.op == Opcode::Copy) && !r.is_pinned()
+                })
+            {
+                continue;
+            }
+            let try_arm = |body_t: JumpTarget, exit_t: JumpTarget, bit: bool| {
+                if !body_t.args.is_empty() || !func.blocks[body_t.block.index()].params.is_empty() {
+                    return None;
+                }
+                let rpreds: Vec<BlockId> = preds[body_t.block.index()]
+                    .iter()
+                    .copied()
+                    .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+                    .collect();
+                if rpreds.len() != 1 || rpreds[0] != header {
+                    return None;
+                }
+                let cs = collect_cold_trap_spine(func, &dom, &preds, body_t.block, header, 8)?;
+                let &latch = cs.spine.last()?;
+                let Terminator::Goto(bt) = func.blocks[latch.index()].term else {
+                    return None;
+                };
+                if bt.block != header {
+                    return None;
+                }
+                Some((bt, exit_t, bit, cs))
+            };
+            let Some((back_t, mut exit_t, back_is_then, cs)) =
+                try_arm(then_target, else_target, true)
+                    .or_else(|| try_arm(else_target, then_target, false))
+            else {
+                continue;
+            };
+            if !cs.has_bounds_guard || cs.total_spine_insts == 0 || cs.total_spine_insts > 48 {
+                continue;
+            }
+            let back_args = func.edge_arg_slice(back_t.args).to_vec();
+            if back_args.len() != params.len() {
+                continue;
+            }
+
+            // Match unsigned `cond` comparing `params[div_idx]` against a constant `limit`,
+            // where `back_args[div_idx] = Div(params[div_idx], Const(D))` or `Shr(..., Const(S))`!
+            let crec = func.inst(cond);
+            if crec.op != Opcode::BinOp || crec.is_signed() {
+                continue;
+            }
+            let cmp_op = decode_binop(crec.aux);
+            if !matches!(
+                cmp_op,
+                BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Ne | BinaryOp::Eq
+            ) {
+                continue;
+            }
+            let find_div_iv = |cand_iv: ValueId, cand_lim: ValueId, iv_on_lhs: bool| {
+                let p_iv = peel_ptr_copy(func, cand_iv);
+                let div_idx = params.iter().position(|&p| p == p_iv)?;
+                let lim_c = const_u64(func, cand_lim)?;
+                let (bits, signed) = func.scalar_int_info(func.ty(params[div_idx]))?;
+                if signed || bits == 0 || bits > 64 {
+                    return None;
+                }
+                let next_rec = func.inst(peel_ptr_copy(func, back_args[div_idx]));
+                if next_rec.op != Opcode::BinOp || next_rec.is_signed() {
+                    return None;
+                }
+                if peel_ptr_copy(func, ValueId(next_rec.a)) != params[div_idx] {
+                    return None;
+                }
+                let step_c = const_u64(func, ValueId(next_rec.b))?;
+                let is_shr = match decode_binop(next_rec.aux) {
+                    BinaryOp::Div if step_c >= 2 => false,
+                    BinaryOp::Shr if step_c >= 1 && step_c < u64::from(bits) => true,
+                    _ => return None,
+                };
+                let max_init = match func.fact(pre_init_args[div_idx]) {
+                    ValueFact::Const(c) => c,
+                    ValueFact::UnsignedRange { max, .. } => max,
+                    _ => {
+                        if bits == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << bits) - 1
+                        }
+                    }
+                };
+                // Simulate worst-case maximum iterations!
+                let mut cur_max = max_init;
+                let mut max_iters = 0u64;
+                loop {
+                    let (l, r) = if iv_on_lhs { (cur_max, lim_c) } else { (lim_c, cur_max) };
+                    if !eval_unsigned_loop_cond(l, r, cmp_op, back_is_then) {
+                        break;
+                    }
+                    cur_max = if is_shr { cur_max >> step_c } else { cur_max / step_c };
+                    max_iters += 1;
+                    if max_iters > 5 {
+                        return None;
+                    }
+                }
+                // Verify monotonicity: `eval(0, lim)` must be false so smaller values can't loop longer!
+                let (l0, r0) = if iv_on_lhs { (0, lim_c) } else { (lim_c, 0) };
+                if eval_unsigned_loop_cond(l0, r0, cmp_op, back_is_then) {
+                    return None;
+                }
+                if (2..=5).contains(&max_iters) {
+                    Some((div_idx, max_iters))
+                } else {
+                    None
+                }
+            };
+            let Some((div_idx, max_iters)) =
+                find_div_iv(ValueId(crec.a), ValueId(crec.b), true)
+                    .or_else(|| find_div_iv(ValueId(crec.b), ValueId(crec.a), false))
+            else {
+                continue;
+            };
+            if cs.total_spine_insts * (max_iters as usize) > 240 {
+                continue;
+            }
+            // Require at least one other `BlockParam` (e.g. `offset = 20`) to have a constant
+            // initial value so peeling actually folds bounds checks to constants!
+            let has_const_aux = params.iter().enumerate().any(|(pi, _)| {
+                pi != div_idx && const_u64(func, pre_init_args[pi]).is_some()
+            });
+            if !has_const_aux {
+                continue;
+            }
+
+            // Collect loop blocks and verify SSA / LCSSA safety for `exit_t.block`!
+            let mut loop_blocks: HashSet<BlockId> = HashSet::default();
+            loop_blocks.insert(header);
+            for &sb in &cs.spine {
+                loop_blocks.insert(sb);
+            }
+            for &(_, cb, _) in &cs.side_exits {
+                loop_blocks.insert(cb);
+            }
+            let h_param_set: HashSet<ValueId> = params.iter().copied().collect();
+            let mut body_and_h_insts: HashSet<ValueId> = HashSet::default();
+            for &hv in &h_live {
+                body_and_h_insts.insert(hv);
+            }
+            for list in &cs.spine_insts {
+                for &iv in list {
+                    body_and_h_insts.insert(iv);
+                }
+            }
+            let exit_sole_pred_is_header = preds[exit_t.block.index()]
+                .iter()
+                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+                .all(|&p| p == header);
+            let mut ssa_safe = true;
+            let mut lcssa_hps: Vec<ValueId> = Vec::new();
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                let ob = BlockId(bi as u32);
+                if loop_blocks.contains(&ob)
+                    || (bi < dom.rpo_pos.len() && dom.rpo_pos[bi] == u32::MAX)
+                {
+                    continue;
+                }
+                let dom_by_exit = exit_sole_pred_is_header
+                    && bi < dom.rpo_pos.len()
+                    && dom.dominates(exit_t.block, ob);
+                let mut check_op = |op: ValueId| {
+                    if body_and_h_insts.contains(&op) {
+                        ssa_safe = false;
+                    } else if h_param_set.contains(&op) {
+                        if dom_by_exit {
+                            if !lcssa_hps.contains(&op) {
+                                lcssa_hps.push(op);
+                            }
+                        } else {
+                            ssa_safe = false;
+                        }
+                    }
+                };
+                for &iv in &blk.insts {
+                    if !func.inst(iv).is_dead() {
+                        func.for_each_operand(iv, &mut check_op);
+                    }
+                }
+                check_term_operands(func, ob, &mut check_op);
+                if !ssa_safe {
+                    break;
+                }
+            }
+            if !ssa_safe {
+                continue;
+            }
+            // Lift any externally-used `header.params` into `exit_t.block` BlockParams (LCSSA)!
+            if !lcssa_hps.is_empty() {
+                let mut lcssa_map: HashMap<ValueId, ValueId> = HashMap::default();
+                let mut new_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
+                for &hp in &lcssa_hps {
+                    let ep = func.add_block_param(exit_t.block, func.ty(hp));
+                    func.facts[ep.index()] = func.fact(hp);
+                    lcssa_map.insert(hp, ep);
+                    new_exit_args.push(hp);
+                }
+                exit_t.args = func.push_edge_args(&new_exit_args);
+                for bi in 0..func.blocks.len() {
+                    let ob = BlockId(bi as u32);
+                    if !loop_blocks.contains(&ob) {
+                        remap_block_operands(func, ob, &lcssa_map);
+                    }
+                }
+            }
+
+            // Unroll `max_iters` peeled copies:
+            //   hdr_0 (== header): br cond_0 ? body_0 : exit(args_0)
+            //   body_0 -> ... -> latch_0 -> hdr_1
+            //   ...
+            //   hdr_{k-1}: br cond_{k-1} ? body_{k-1} : exit(args_{k-1})
+            //   body_{k-1} -> ... -> latch_{k-1} -> Goto(exit(args_k))
+            let orig_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
+            let old_header_insts = std::mem::take(&mut func.blocks[header.index()].insts);
+            let outer_depth = func.blocks[header.index()].loop_depth.saturating_sub(1);
+            let mut cur_in: Vec<ValueId> = params.clone();
+            let mut cur_hdr_bb = header;
+
+            for iter in 0..max_iters {
+                let mut hdr_map: HashMap<ValueId, ValueId> = HashMap::default();
+                for (&p, &val) in params.iter().zip(&cur_in) {
+                    hdr_map.insert(p, val);
+                }
+                for &hv in &h_live {
+                    let cloned = clone_inst_into_block(func, cur_hdr_bb, hv, &hdr_map);
+                    hdr_map.insert(hv, cloned);
+                }
+                let iter_cond = *hdr_map.get(&cond).unwrap_or(&cond);
+                let body_entry = func.new_block();
+                func.blocks[body_entry.index()].loop_depth = outer_depth;
+                func.blocks[body_entry.index()].is_cold = false;
+                let iter_exit_args = if orig_exit_args.is_empty() {
+                    RangeU32::EMPTY
+                } else {
+                    let mapped: Vec<ValueId> = orig_exit_args
+                        .iter()
+                        .map(|&a| *hdr_map.get(&a).unwrap_or(&a))
+                        .collect();
+                    func.push_edge_args(&mapped)
+                };
+                let body_t = JumpTarget {
+                    block: body_entry,
+                    args: RangeU32::EMPTY,
+                };
+                let iter_exit_t = JumpTarget {
+                    block: exit_t.block,
+                    args: iter_exit_args,
+                };
+                func.blocks[cur_hdr_bb.index()].term = if back_is_then {
+                    Terminator::Branch {
+                        cond: iter_cond,
+                        then_target: body_t,
+                        else_target: iter_exit_t,
+                    }
+                } else {
+                    Terminator::Branch {
+                        cond: iter_cond,
+                        then_target: iter_exit_t,
+                        else_target: body_t,
+                    }
+                };
+
+                let (latch_bb, body_map) =
+                    clone_spine_iteration(func, &cs, body_entry, None, hdr_map);
+                cur_in = back_args
+                    .iter()
+                    .map(|&a| *body_map.get(&a).unwrap_or(&a))
+                    .collect();
+
+                if iter + 1 < max_iters {
+                    let next_hdr = func.new_block();
+                    func.blocks[next_hdr.index()].loop_depth = outer_depth;
+                    func.blocks[next_hdr.index()].is_cold = false;
+                    func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget {
+                        block: next_hdr,
+                        args: RangeU32::EMPTY,
+                    });
+                    cur_hdr_bb = next_hdr;
+                } else {
+                    // Final iteration: `cur_max` proved loop condition CANNOT hold again -> exit unconditionally!
+                    let mut final_map: HashMap<ValueId, ValueId> = HashMap::default();
+                    for (&p, &val) in params.iter().zip(&cur_in) {
+                        final_map.insert(p, val);
+                    }
+                    let final_exit_args = if orig_exit_args.is_empty() {
+                        RangeU32::EMPTY
+                    } else {
+                        let mapped: Vec<ValueId> = orig_exit_args
+                            .iter()
+                            .map(|&a| *final_map.get(&a).unwrap_or(&a))
+                            .collect();
+                        func.push_edge_args(&mapped)
+                    };
+                    func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget {
+                        block: exit_t.block,
+                        args: final_exit_args,
+                    });
+                }
+            }
+
+            // Clean up original loop blocks (all now unreachable).
+            for ov in old_header_insts {
+                func.insts[ov.index()].mark_dead();
+            }
+            for &sb in &cs.spine {
+                for &ov in &func.blocks[sb.index()].insts {
+                    func.insts[ov.index()].mark_dead();
+                }
+                func.blocks[sb.index()].insts.clear();
+                func.blocks[sb.index()].term = Terminator::Unreachable;
+            }
+            for &(_, cb, _) in &cs.side_exits {
+                for &ov in &func.blocks[cb.index()].insts {
+                    func.insts[ov.index()].mark_dead();
+                }
+                func.blocks[cb.index()].insts.clear();
+                func.blocks[cb.index()].term = Terminator::Unreachable;
+            }
+
             stats.loops_unrolled += 1;
             unrolled_any = true;
             break;
@@ -3814,16 +4710,36 @@ fn run_runtime_unroll_4x(
             .copied()
             .filter(|&v| !func.inst(v).is_dead())
             .collect();
-        if live_insts.is_empty() || live_insts.len() > 22 {
+        let is_zero_cost_noop = |v: ValueId| -> bool {
+            let r = func.inst(v);
+            r.op == Opcode::Copy
+                || (r.op == Opcode::Cast
+                    && matches!(
+                        crate::ir::decode_cast(r.aux),
+                        kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
+                    ))
+        };
+        let has_simd128 = live_insts
+            .iter()
+            .any(|&v| func.inst(v).op == Opcode::Simd128);
+        let non_noop_len = live_insts
+            .iter()
+            .filter(|&&v| !is_zero_cost_noop(v))
+            .count();
+        let unroll_factor: u64 = if has_simd128 { 2 } else { 4 };
+        if live_insts.is_empty()
+            || (has_simd128 && (non_noop_len > 18 || live_insts.len() > 48))
+            || (!has_simd128 && live_insts.len() > 22)
+        {
             continue;
         }
-        // Only 4x-unroll loops that access memory, had memory accesses promoted to scalars,
+        // Only unroll loops that access memory, had memory accesses promoted to scalars,
         // or have non-trivial bodies (`>= 8` insts) — tiny pure-arithmetic loops like `sum(0..n)`
         // are dependency-chain bound and would only bloat `.text` with a 3-block guard+tail!
         let has_mem_op = live_insts
             .iter()
             .any(|&v| matches!(func.inst(v).op, Opcode::Load | Opcode::Store));
-        if !has_mem_op && stats.scalars_promoted == 0 && live_insts.len() < 8 {
+        if !has_mem_op && !has_simd128 && stats.scalars_promoted == 0 && live_insts.len() < 8 {
             continue;
         }
         let all_unrollable = live_insts.iter().all(|&v| {
@@ -3945,7 +4861,7 @@ fn run_runtime_unroll_4x(
         let Some((iv_idx, limit, step)) = matched else {
             continue;
         };
-        let step4 = step * 4;
+        let step_k = step * unroll_factor;
 
         // If any live-out `bb_defs` were used outside `bb` (under LCSSA dominance of `exit_t.block`),
         // lift them into `BlockParam`s on `exit_t.block` now!
@@ -3980,39 +4896,7 @@ fn run_runtime_unroll_4x(
             }
         }
 
-        // Build `fast_bb` (4x branchless unrolled loop) and `check_tail_bb`!
-        let fast_bb = func.new_block();
-        func.blocks[fast_bb.index()].loop_depth = func.blocks[bb.index()].loop_depth;
-        func.blocks[fast_bb.index()].is_cold = false;
-        let mut fast_params = Vec::with_capacity(params.len());
-        for &p in &params {
-            fast_params.push(func.add_block_param(fast_bb, func.ty(p)));
-        }
-
-        // Unroll 4 copies of `live_insts` (skipping the dead intermediate `cond` comparisons!).
-        let mut cur_in: Vec<ValueId> = fast_params.clone();
-        let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
-        for iter in 0..4 {
-            let mut map: HashMap<ValueId, ValueId> = HashMap::default();
-            for (&p, &val) in params.iter().zip(&cur_in) {
-                map.insert(p, val);
-            }
-            for &iv in &live_insts {
-                if iv == cond && iter < 3 {
-                    // Intermediate loop condition is statically proven true by `(limit - iv) >= 4*step`!
-                    continue;
-                }
-                let cloned = clone_inst_into_block(func, fast_bb, iv, &map);
-                map.insert(iv, cloned);
-            }
-            cur_in = back_args
-                .iter()
-                .map(|&a| *map.get(&a).unwrap_or(&a))
-                .collect();
-            last_map = map;
-        }
-
-        // At end of `fast_bb`: check `rem4 = (u64)limit - (u64)iv4; rem4 >= 4 * step`.
+        // Helper: transmute 8-byte pointer/u64 to `u64` inside `dst_bb`.
         let as_u64 = |func: &mut Function, dst_bb: BlockId, v: ValueId| -> ValueId {
             if func.scalar_int_info(func.ty(v)) == Some((64, false)) {
                 v
@@ -4031,98 +4915,9 @@ fn run_runtime_unroll_4x(
                 )
             }
         };
-        let iv4 = cur_in[iv_idx];
-        let lim_u64_fast = as_u64(func, fast_bb, limit);
-        let iv4_u64_fast = as_u64(func, fast_bb, iv4);
-        let c4_id = func.add_const(ConstData::Scalar(u128::from(step4)));
-        let c4_fast = func.append_inst(
-            fast_bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c4_id.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(step4),
-        );
-        let rem4 = func.append_inst(
-            fast_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                crate::ir::encode_binop(BinaryOp::Sub),
-                lim_u64_fast.0,
-                iv4_u64_fast.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
-        let again4 = func.append_inst(
-            fast_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                crate::ir::encode_binop(BinaryOp::Ge),
-                rem4.0,
-                c4_fast.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
 
-        // `check_tail_bb` (sole pred = `fast_bb`): `if (u64)iv4 < (u64)limit { goto bb(cur_in) } else { goto exit(exit_args3) }`.
-        let check_tail_bb = func.new_block();
-        func.blocks[check_tail_bb.index()].loop_depth =
-            func.blocks[bb.index()].loop_depth.saturating_sub(1);
-        func.blocks[check_tail_bb.index()].is_cold = false;
-        let iv4_u64_tail = as_u64(func, check_tail_bb, iv4);
-        let lim_u64_tail = as_u64(func, check_tail_bb, limit);
-        let need_tail = func.append_inst(
-            check_tail_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                crate::ir::encode_binop(BinaryOp::Lt),
-                iv4_u64_tail.0,
-                lim_u64_tail.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        let tail_args = func.push_edge_args(&cur_in);
-        let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
-        let exit_args3 = if exit_args_orig.is_empty() {
-            RangeU32::EMPTY
-        } else {
-            let mapped: Vec<ValueId> = exit_args_orig
-                .iter()
-                .map(|&a| *last_map.get(&a).unwrap_or(&a))
-                .collect();
-            func.push_edge_args(&mapped)
-        };
-        func.blocks[check_tail_bb.index()].term = Terminator::Branch {
-            cond: need_tail,
-            then_target: JumpTarget {
-                block: bb,
-                args: tail_args,
-            },
-            else_target: JumpTarget {
-                block: exit_t.block,
-                args: exit_args3,
-            },
-        };
-
-        let fast_back_args = func.push_edge_args(&cur_in);
-        func.blocks[fast_bb.index()].term = Terminator::Branch {
-            cond: again4,
-            then_target: JumpTarget {
-                block: fast_bb,
-                args: fast_back_args,
-            },
-            else_target: JumpTarget {
-                block: check_tail_bb,
-                args: RangeU32::EMPTY,
-            },
-        };
-
-        // Patch `preheader` (or a fresh `guard_bb` when `preheader` is a rotated `Branch` guard):
-        // `if (u64)iv0 < (u64)limit && ((u64)limit - (u64)iv0) >= 4 * step { goto fast_bb(init) } else { goto bb(init) }`.
+        // Patch `preheader` (or a fresh `guard_bb` when `preheader` is a rotated `Branch` guard)
+        // FIRST so `limit_fast = (u64)limit - step_k` dominates `fast_bb` with zero per-iter `sub`!
         let guard_bb = match func.blocks[preheader.index()].term {
             Terminator::Goto(_) => preheader,
             Terminator::Branch {
@@ -4157,11 +4952,12 @@ fn run_runtime_unroll_4x(
         let iv0 = pre_init_args[iv_idx];
         let iv0_u64 = as_u64(func, guard_bb, iv0);
         let lim_u64_pre = as_u64(func, guard_bb, limit);
-        let c4_pre = func.append_inst(
+        let ck_id = func.add_const(ConstData::Scalar(u128::from(step_k)));
+        let ck_pre = func.append_inst(
             guard_bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c4_id.0, 0, 0),
+            InstRec::new(Opcode::Const, AliasDomain::NONE, ck_id.0, 0, 0),
             u64_ty,
-            ValueFact::Const(step4),
+            ValueFact::Const(step_k),
         );
         let lt0 = func.append_inst(
             guard_bb,
@@ -4187,14 +4983,14 @@ fn run_runtime_unroll_4x(
             u64_ty,
             ValueFact::Unknown,
         );
-        let ge4 = func.append_inst(
+        let ge_k = func.append_inst(
             guard_bb,
             InstRec::new(
                 Opcode::BinOp,
                 AliasDomain::NONE,
                 crate::ir::encode_binop(BinaryOp::Ge),
                 rem0.0,
-                c4_pre.0,
+                ck_pre.0,
             ),
             bool_ty,
             ValueFact::Unknown,
@@ -4206,18 +5002,249 @@ fn run_runtime_unroll_4x(
                 AliasDomain::NONE,
                 crate::ir::encode_binop(BinaryOp::BitAnd),
                 lt0.0,
-                ge4.0,
+                ge_k.0,
             ),
             bool_ty,
             ValueFact::Unknown,
         );
+
+        // Dedicated `fast_pre_bb` (`Goto(fast_bb)`) when `has_simd128` so `LoopXmmPlan` pins XMMs,
+        // AND hosts `limit_fast = lim_u64_pre - step_k` (proven non-underflowing on the fast path!).
+        let fast_pre_bb = func.new_block();
+        func.blocks[fast_pre_bb.index()].loop_depth = func.blocks[guard_bb.index()].loop_depth;
+        func.blocks[fast_pre_bb.index()].is_cold = false;
+        let limit_fast = func.append_inst(
+            fast_pre_bb,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Sub),
+                lim_u64_pre.0,
+                ck_pre.0,
+            ),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+
+        // Build `fast_bb` (`unroll_factor`x branchless unrolled loop) and `check_tail_bb`!
+        let fast_bb = func.new_block();
+        func.blocks[fast_bb.index()].loop_depth = func.blocks[bb.index()].loop_depth;
+        func.blocks[fast_bb.index()].is_cold = false;
+        let mut fast_params = Vec::with_capacity(params.len());
+        for &p in &params {
+            fast_params.push(func.add_block_param(fast_bb, func.ty(p)));
+        }
+
+        // Unroll `unroll_factor` copies of `live_insts` (skipping the dead intermediate `cond` comparisons!).
+        let mut cur_in: Vec<ValueId> = fast_params.clone();
+        let mut iter_cur_in: Vec<Vec<ValueId>> = Vec::with_capacity(unroll_factor as usize + 1);
+        iter_cur_in.push(cur_in.clone());
+        let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
+        for _iter in 0..unroll_factor {
+            let mut map: HashMap<ValueId, ValueId> = HashMap::default();
+            for (&p, &val) in params.iter().zip(&cur_in) {
+                map.insert(p, val);
+            }
+            for &iv in &live_insts {
+                if iv == cond {
+                    continue;
+                }
+                let cloned = clone_inst_into_block(func, fast_bb, iv, &map);
+                map.insert(iv, cloned);
+            }
+            cur_in = back_args
+                .iter()
+                .map(|&a| *map.get(&a).unwrap_or(&a))
+                .collect();
+            iter_cur_in.push(cur_in.clone());
+            last_map = map;
+        }
+
+        // Wave F3: Reassociate 4-way wrapping `Add` reduction chains (`(((acc + x0) + x1) + x2) + x3`
+        // -> `acc + ((x0 + x1) + (x2 + x3))`) to cut the loop-carried latency chain from 4 cycles to 1!
+        if unroll_factor == 4 {
+            for (pi, &acc_bp) in fast_params.iter().enumerate() {
+                if pi == iv_idx {
+                    continue;
+                }
+                let a1 = iter_cur_in[1][pi];
+                let a2 = iter_cur_in[2][pi];
+                let a3 = iter_cur_in[3][pi];
+                let a4 = iter_cur_in[4][pi];
+                let extract_add_rhs = |f: &Function, v: ValueId, prev: ValueId| -> Option<ValueId> {
+                    let r = f.inst(v);
+                    if r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Add {
+                        if ValueId(r.a) == prev {
+                            Some(ValueId(r.b))
+                        } else if ValueId(r.b) == prev {
+                            Some(ValueId(r.a))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let (Some(x0), Some(x1), Some(x2), Some(x3)) = (
+                    extract_add_rhs(func, a1, acc_bp),
+                    extract_add_rhs(func, a2, a1),
+                    extract_add_rhs(func, a3, a2),
+                    extract_add_rhs(func, a4, a3),
+                ) && ![x0, x1, x2, x3].contains(&a1)
+                    && ![x0, x1, x2, x3].contains(&a2)
+                    && ![x0, x1, x2, x3].contains(&a3)
+                    && func.scalar_int_info(func.ty(acc_bp)).is_some()
+                {
+                    // Ensure `a1, a2, a3` are ONLY used by the chain `a1 -> a2 -> a3 -> a4`.
+                    let mut chain_only = true;
+                    for &fv in &func.blocks[fast_bb.index()].insts {
+                        if fv == a2 || fv == a3 || fv == a4 || func.inst(fv).is_dead() {
+                            continue;
+                        }
+                        func.for_each_operand(fv, |op| {
+                            if op == a1 || op == a2 || op == a3 {
+                                chain_only = false;
+                            }
+                        });
+                    }
+                    if chain_only {
+                        let acc_ty = func.ty(acc_bp);
+                        let add_aux = crate::ir::encode_binop(BinaryOp::Add);
+                        let s01 = func.append_inst(
+                            fast_bb,
+                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x0.0, x1.0),
+                            acc_ty,
+                            ValueFact::Unknown,
+                        );
+                        let s23 = func.append_inst(
+                            fast_bb,
+                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x2.0, x3.0),
+                            acc_ty,
+                            ValueFact::Unknown,
+                        );
+                        let s0123 = func.append_inst(
+                            fast_bb,
+                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, s01.0, s23.0),
+                            acc_ty,
+                            ValueFact::Unknown,
+                        );
+                        let a4_new = func.append_inst(
+                            fast_bb,
+                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, acc_bp.0, s0123.0),
+                            acc_ty,
+                            ValueFact::Unknown,
+                        );
+                        func.insts[a1.index()].mark_dead();
+                        func.insts[a2.index()].mark_dead();
+                        func.insts[a3.index()].mark_dead();
+                        func.insts[a4.index()].mark_dead();
+                        cur_in[pi] = a4_new;
+                        for v_mut in last_map.values_mut() {
+                            if *v_mut == a4 {
+                                *v_mut = a4_new;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // At end of `fast_bb`: check `(u64)iv_k <= limit_fast` (single `cmp + jbe`, zero `sub`!).
+        let iv4 = cur_in[iv_idx];
+        let iv4_u64_fast = as_u64(func, fast_bb, iv4);
+        let again4 = func.append_inst(
+            fast_bb,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Le),
+                iv4_u64_fast.0,
+                limit_fast.0,
+            ),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+
+        // `check_tail_bb` (sole pred = `fast_bb`): pass `cur_in` via `BlockParam`s on `check_tail_bb`
+        // so `fast_bb`'s exit edge carries all 16B SIMD accumulators as explicit exit-edge args,
+        // enabling `LoopXmmPlan` to sink cross-domain `movq`/`movhlps` unpacks completely out of `fast_bb`!
+        let check_tail_bb = func.new_block();
+        func.blocks[check_tail_bb.index()].loop_depth =
+            func.blocks[bb.index()].loop_depth.saturating_sub(1);
+        func.blocks[check_tail_bb.index()].is_cold = false;
+        let mut check_tail_params = Vec::with_capacity(cur_in.len());
+        let mut tail_val_map: HashMap<ValueId, ValueId> = HashMap::default();
+        for &cv in &cur_in {
+            let tp = func.add_block_param(check_tail_bb, func.ty(cv));
+            check_tail_params.push(tp);
+            tail_val_map.insert(cv, tp);
+        }
+        let iv4_tail_param = check_tail_params[iv_idx];
+        let iv4_u64_tail = as_u64(func, check_tail_bb, iv4_tail_param);
+        let lim_u64_tail = as_u64(func, check_tail_bb, limit);
+        let need_tail = func.append_inst(
+            check_tail_bb,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                crate::ir::encode_binop(BinaryOp::Lt),
+                iv4_u64_tail.0,
+                lim_u64_tail.0,
+            ),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+        let tail_args = func.push_edge_args(&check_tail_params);
+        let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
+        let exit_args3 = if exit_args_orig.is_empty() {
+            RangeU32::EMPTY
+        } else {
+            let mapped: Vec<ValueId> = exit_args_orig
+                .iter()
+                .map(|&a| {
+                    let from_fast = *last_map.get(&a).unwrap_or(&a);
+                    *tail_val_map.get(&from_fast).unwrap_or(&from_fast)
+                })
+                .collect();
+            func.push_edge_args(&mapped)
+        };
+        func.blocks[check_tail_bb.index()].term = Terminator::Branch {
+            cond: need_tail,
+            then_target: JumpTarget {
+                block: bb,
+                args: tail_args,
+            },
+            else_target: JumpTarget {
+                block: exit_t.block,
+                args: exit_args3,
+            },
+        };
+
+        let fast_back_args = func.push_edge_args(&cur_in);
+        let fast_exit_args = func.push_edge_args(&cur_in);
+        func.blocks[fast_bb.index()].term = Terminator::Branch {
+            cond: again4,
+            then_target: JumpTarget {
+                block: fast_bb,
+                args: fast_back_args,
+            },
+            else_target: JumpTarget {
+                block: check_tail_bb,
+                args: fast_exit_args,
+            },
+        };
+
         let pre_fast_args = func.push_edge_args(&pre_init_args);
         let pre_tail_args = func.push_edge_args(&pre_init_args);
+        func.blocks[fast_pre_bb.index()].term = Terminator::Goto(JumpTarget {
+            block: fast_bb,
+            args: pre_fast_args,
+        });
         func.blocks[guard_bb.index()].term = Terminator::Branch {
             cond: enter_fast,
             then_target: JumpTarget {
-                block: fast_bb,
-                args: pre_fast_args,
+                block: fast_pre_bb,
+                args: RangeU32::EMPTY,
             },
             else_target: JumpTarget {
                 block: bb,

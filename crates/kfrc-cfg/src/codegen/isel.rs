@@ -195,6 +195,20 @@ pub enum MInst {
     AdcRR { dst: Reg, lhs: Reg, rhs: Reg },
     /// 64-bit add-with-carry immediate (`adcq $imm, dst`), consuming `CF` from preceding `AddCarry`.
     AdcRI { dst: Reg, lhs: Reg, imm: i32 },
+    /// Hardware bit-rotation immediate (`rol`/`ror $imm, dst`) for `8/16/32/64`-bit integers.
+    RotateImm { dst: Reg, src: Reg, imm: u8, left: bool, bits: u8 },
+    /// Hardware bit-rotation by `%cl` (`rol`/`ror %cl, dst`) for `8/16/32/64`-bit integers.
+    RotateCl { dst: Reg, src: Reg, cnt: Reg, left: bool, bits: u8 },
+    /// Hardware add/sub capturing `CF` (unsigned) or `OF` (signed) atomically (`add`/`sub` + `setc`/`seto`).
+    AluOverflow {
+        is_sub: bool,
+        signed: bool,
+        is_32: bool,
+        dst: Reg,
+        ovf: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
     /// Hardware byte-swap (`rol16` / `bswap32` / `bswap64`).
     Bswap { bits: u8, dst: Reg, src: Reg },
     CmpRR { lhs: Reg, rhs: Reg, is_32: bool },
@@ -385,6 +399,9 @@ pub fn select_instructions(func: &Function) -> MFunc {
         block_to_xmm_plan: HashMap::default(),
         preheader_to_xmm_plan: HashMap::default(),
         cur_loop_xmm_plan: None,
+        sole_pred_exit: HashMap::default(),
+        cur_defer_exit_vals: None,
+        deferred_exit_unpacks: HashMap::default(),
         loop_xmm_wb_tramps: HashMap::default(),
         loop_wb_tramps: HashMap::default(),
         const_div_cache: HashMap::default(),
@@ -452,6 +469,31 @@ pub fn select_instructions(func: &Function) -> MFunc {
         isel.loop_xmm_plans = xplans;
         isel.block_to_xmm_plan = xb2p;
         isel.preheader_to_xmm_plan = xpre2p;
+        if !isel.block_to_xmm_plan.is_empty() {
+            let preds = func.predecessors();
+            let rpo_set: HashSet<BlockId> = rpo.iter().copied().collect();
+            for (&bb, &pi) in &isel.block_to_xmm_plan {
+                let mut exit_succs: Vec<BlockId> = Vec::new();
+                func.blocks[bb.index()].term.for_each_target(|t| {
+                    if !isel.loop_xmm_plans[pi].hot_blocks.contains(&t.block)
+                        && !exit_succs.contains(&t.block)
+                    {
+                        exit_succs.push(t.block);
+                    }
+                });
+                if exit_succs.len() == 1 {
+                    let exit_bb = exit_succs[0];
+                    let rpreds: Vec<BlockId> = preds[exit_bb.index()]
+                        .iter()
+                        .copied()
+                        .filter(|p| rpo_set.contains(p))
+                        .collect();
+                    if rpreds.len() == 1 && rpreds[0] == bb {
+                        isel.sole_pred_exit.insert(bb, exit_bb);
+                    }
+                }
+            }
+        }
     }
 
     // Pre-allocate VRegs for all entry parameters and block params so cross-block uses resolve.
@@ -2015,6 +2057,8 @@ fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::UnaryNot { dst, .. }
         | MInst::BitOp { dst, .. }
         | MInst::Bswap { dst, .. }
+        | MInst::RotateImm { dst, .. }
+        | MInst::RotateCl { dst, .. }
         | MInst::ShrdImm { dst, .. }
         | MInst::SetCc { dst, .. }
         | MInst::CMov { dst, .. }
@@ -2043,12 +2087,18 @@ fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
         MInst::Mov { src, .. }
         | MInst::Mov32 { src, .. }
         | MInst::UnaryNeg { src, .. }
-        | MInst::UnaryNot { src, .. } => mark(*src),
+        | MInst::UnaryNot { src, .. }
+        | MInst::RotateImm { src, .. } => mark(*src),
+        MInst::RotateCl { src, cnt, .. } => {
+            mark(*src);
+            mark(*cnt);
+        }
         MInst::AluRR { lhs, rhs, .. }
         | MInst::Div { lhs, rhs, .. }
         | MInst::MulHi { lhs, rhs, .. }
         | MInst::MulWide { lhs, rhs, .. }
         | MInst::AddCarry { lhs, rhs, .. }
+        | MInst::AluOverflow { lhs, rhs, .. }
         | MInst::AdcRR { lhs, rhs, .. }
         | MInst::CmpRR { lhs, rhs, .. } => {
             mark(*lhs);
@@ -2189,6 +2239,12 @@ struct IselCtx<'a> {
     block_to_xmm_plan: HashMap<BlockId, usize>,
     preheader_to_xmm_plan: HashMap<BlockId, usize>,
     cur_loop_xmm_plan: Option<usize>,
+    /// Maps a hot `LoopXmmPlan` block `bb` to its unique non-hot exit successor `exit_bb`
+    /// when `bb` is `exit_bb`'s sole reachable predecessor (so `xmm_only` 16B unpacks sink
+    /// completely out of the hot loop onto the entry of `exit_bb`!).
+    sole_pred_exit: HashMap<BlockId, BlockId>,
+    cur_defer_exit_vals: Option<(BlockId, Vec<ValueId>)>,
+    deferred_exit_unpacks: HashMap<BlockId, Vec<(ValueId, u8)>>,
     loop_xmm_wb_tramps: HashMap<(usize, u32), u32>,
     loop_wb_tramps: HashMap<(usize, u32), u32>,
     /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits) -> q_vreg` so adjacent `x % d`
@@ -2338,8 +2394,23 @@ impl<'a> IselCtx<'a> {
     }
 
     fn can_reuse_xmm_in_place(&self, _v: ValueId, rx: u8, other_rx: u8) -> bool {
-        if rx < 3 || rx >= 16 || rx == other_rx || (self.pinned_xmm_mask & (1u16 << rx)) != 0 {
+        if rx < 3 || rx >= 16 || rx == other_rx {
             return false;
+        }
+        if (self.pinned_xmm_mask & (1u16 << rx)) != 0 {
+            // Wave F2: Allow in-place overwrite of a loop-pinned `BlockParam` register
+            // (never a loop-invariant `inv_vals` register!) inside a single-block `LoopXmmPlan`
+            // when the `bp` is never read outside the loop AND every alias currently in `rx`
+            // has its last use at or before `self.xmm_cur_pos`!
+            let Some(pi) = self.cur_loop_xmm_plan else {
+                return false;
+            };
+            let plan = &self.loop_xmm_plans[pi];
+            if plan.hot_blocks.len() != 1
+                || !plan.bp_vals.iter().any(|b| b.reg == rx && !b.used_outside)
+            {
+                return false;
+            }
         }
         // Safe to overwrite `rx` in-place whenever EVERY value currently mapped to `rx`
         // (including `Copy`/`Transmute` aliases!) has its last use at or before `cur_pos`.
@@ -2419,6 +2490,7 @@ impl<'a> IselCtx<'a> {
         self.invalidate_xmm_cache();
         self.xmm_last_use.clear();
         self.xmm_only_vals.clear();
+        self.cur_defer_exit_vals = None;
         self.xmm_cur_pos = 0;
         self.xmm_rr_cursor = 3;
         self.pinned_xmm_mask = 0;
@@ -2588,6 +2660,51 @@ impl<'a> IselCtx<'a> {
                 }
             }
         }
+        // Wave F2: If `bb` has a sole-predecessor non-hot exit block `exit_bb` (e.g.
+        // `check_tail_bb` after 2x SIMD runtime unrolling), count 16-byte uses in `exit_bb`
+        // as XMM uses and defer `MovFromXmm`/`MovHiFromXmm` to the entry of `exit_bb`!
+        let mut defer_cands: Option<(BlockId, Vec<ValueId>)> = None;
+        if let Some(&exit_bb) = self.sole_pred_exit.get(&bb) {
+            let mut exit_use_counts: HashMap<ValueId, u32> = HashMap::default();
+            let mut record_exit_use = |op: ValueId| {
+                if def_pos.contains_key(&op)
+                    && self
+                        .func
+                        .types
+                        .size_align(self.func.ty(op))
+                        .is_some_and(|sa| sa.size == 16)
+                {
+                    *exit_use_counts.entry(op).or_insert(0) += 1;
+                }
+            };
+            let exit_blk = &self.func.blocks[exit_bb.index()];
+            for &ev in &exit_blk.insts {
+                if !self.func.inst(ev).is_dead() {
+                    self.func.for_each_operand(ev, &mut record_exit_use);
+                }
+            }
+            match &exit_blk.term {
+                Terminator::Branch { cond, .. } => record_exit_use(*cond),
+                Terminator::Switch { discriminant, .. } => record_exit_use(*discriminant),
+                Terminator::Return(Some(rv)) => record_exit_use(*rv),
+                _ => {}
+            }
+            exit_blk.term.for_each_target(|t| {
+                for &a in self.func.edge_arg_slice(t.args) {
+                    record_exit_use(a);
+                }
+            });
+            if !exit_use_counts.is_empty() {
+                let mut cands = Vec::with_capacity(exit_use_counts.len());
+                for (v, cnt) in exit_use_counts {
+                    *xmm_use_count.entry(v).or_insert(0) += cnt;
+                    self.xmm_last_use.insert(v, term_pos);
+                    term_xmm_use_vals.insert(v);
+                    cands.push(v);
+                }
+                defer_cands = Some((exit_bb, cands));
+            }
+        }
         // In a preheader, loop-invariant pinned values preloaded before the terminator also
         // consume their XMM register directly!
         if let Some(&pi) = self.preheader_to_xmm_plan.get(&bb) {
@@ -2669,6 +2786,15 @@ impl<'a> IselCtx<'a> {
                 }
                 let prev_lu = self.xmm_last_use.get(&src).copied().unwrap_or(0);
                 self.xmm_last_use.insert(src, prev_lu.max(lu));
+            }
+        }
+        if let Some((exit_bb, cands)) = defer_cands {
+            let kept: Vec<ValueId> = cands
+                .into_iter()
+                .filter(|v| self.xmm_only_vals.contains(v))
+                .collect();
+            if !kept.is_empty() {
+                self.cur_defer_exit_vals = Some((exit_bb, kept));
             }
         }
     }
@@ -3502,6 +3628,28 @@ impl<'a> IselCtx<'a> {
         self.cur_loop_xmm_plan = self.block_to_xmm_plan.get(&bb).copied();
         self.vec_slots.clear();
         self.prepare_block_xmm(bb);
+        // Wave F2: Emit any 16B XMM->GPR unpacks deferred from our sole hot-loop predecessor!
+        if let Some(unpacks) = self.deferred_exit_unpacks.remove(&bb) {
+            for (v, rx) in unpacks {
+                let lo = self.vreg_of(v);
+                out.push(MInst::MovFromXmm {
+                    dst: Reg::Virt(lo),
+                    xmm: rx,
+                    is_f32: false,
+                });
+                let hi = if let Some(existing) = self.val_to_vreg_hi[v.index()] {
+                    existing
+                } else {
+                    let h = self.alloc_vreg();
+                    self.val_to_vreg_hi[v.index()] = Some(h);
+                    h
+                };
+                out.push(MInst::MovHiFromXmm {
+                    dst: Reg::Virt(hi),
+                    xmm: rx,
+                });
+            }
+        }
         for (pos, &v) in block.insts.iter().enumerate() {
             self.xmm_cur_pos = pos;
             let rec = self.func.inst(v);
@@ -3576,6 +3724,19 @@ impl<'a> IselCtx<'a> {
                     mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
                     is_512: s.is_512,
                 });
+            }
+        }
+        // Wave F2: Record any `xmm_only` values deferred to our sole-predecessor exit block.
+        if let Some((exit_bb, vals)) = self.cur_defer_exit_vals.take() {
+            for v in vals {
+                if let Some(&rx) = self.val_to_xmm.get(&v)
+                    && rx >= 3
+                {
+                    self.deferred_exit_unpacks
+                        .entry(exit_bb)
+                        .or_default()
+                        .push((v, rx));
+                }
             }
         }
         // If `bb` is the preheader of a loop-resident 128-bit `XMM` plan, preload all pinned
@@ -6059,23 +6220,48 @@ impl<'a> IselCtx<'a> {
                             bitmask_dst: Some(Reg::Virt(dst_lo)),
                         });
                     } else {
-                        let dst_x = if self.can_reuse_xmm_in_place(a_id, a_x, b_x) {
-                            a_x
-                        } else if let Some(rx) = self.alloc_xmm_reg(a_x, b_x) {
+                        let is_comm = matches!(
+                            sop,
+                            Simd128Op::BitAnd
+                                | Simd128Op::BitOr
+                                | Simd128Op::BitXor
+                                | Simd128Op::Add8
+                                | Simd128Op::Add16
+                                | Simd128Op::Add32
+                                | Simd128Op::Add64
+                                | Simd128Op::CmpEq8
+                                | Simd128Op::CmpEq16
+                                | Simd128Op::CmpEq32
+                                | Simd128Op::CmpEq64
+                                | Simd128Op::MinU8
+                                | Simd128Op::MaxU8
+                                | Simd128Op::MinS8
+                                | Simd128Op::MaxS8
+                        );
+                        let (mut lhs_x, mut rhs_x) = (a_x, b_x);
+                        let dst_x = if self.can_reuse_xmm_in_place(a_id, lhs_x, rhs_x) {
+                            lhs_x
+                        } else if is_comm
+                            && let Some(b_id) = b_id_opt
+                            && self.can_reuse_xmm_in_place(b_id, rhs_x, lhs_x)
+                        {
+                            std::mem::swap(&mut lhs_x, &mut rhs_x);
+                            lhs_x
+                        } else if let Some(rx) = self.alloc_xmm_reg(lhs_x, rhs_x) {
                             rx
                         } else {
                             0
                         };
-                        if dst_x != a_x {
+                        if dst_x != lhs_x {
                             out.push(MInst::MovXmm {
                                 dst: dst_x,
-                                src: a_x,
+                                src: lhs_x,
                             });
                         }
                         out.push(MInst::Simd128Xmm {
                             op: sop,
                             dst: dst_x,
-                            rhs: b_x,
+                            rhs: rhs_x,
                             bitmask_dst: None,
                         });
                         if dst_x >= 3 {
@@ -7378,157 +7564,163 @@ impl<'a> IselCtx<'a> {
         };
         match op {
             BinaryOp::AddWithOverflow | BinaryOp::Add => {
-                let raw = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Add,
-                    dst: Reg::Virt(raw),
-                    lhs: Reg::Virt(a),
-                    rhs: Reg::Virt(b),
-                    is_32: false,
-                });
-                if !signed {
-                    let res = self.emit_mask_bits(raw, bits, out);
+                // Idiom #12: Hardware `CF`/`OF` flag fusion (`add + setc/seto`) for 32/64-bit!
+                if !signed && matches!(bits, 32 | 64) {
+                    out.push(MInst::AluOverflow {
+                        is_sub: false,
+                        signed: false,
+                        is_32: bits == 32,
+                        dst: Reg::Virt(dst),
+                        ovf: Reg::Virt(ovf),
+                        lhs: Reg::Virt(a),
+                        rhs: Reg::Virt(b),
+                    });
+                } else if signed && bits == 64 {
+                    out.push(MInst::AluOverflow {
+                        is_sub: false,
+                        signed: true,
+                        is_32: false,
+                        dst: Reg::Virt(dst),
+                        ovf: Reg::Virt(ovf),
+                        lhs: Reg::Virt(a),
+                        rhs: Reg::Virt(b),
+                    });
+                } else if signed && bits == 32 {
+                    let raw = self.alloc_vreg();
+                    out.push(MInst::AluOverflow {
+                        is_sub: false,
+                        signed: true,
+                        is_32: true,
+                        dst: Reg::Virt(raw),
+                        ovf: Reg::Virt(ovf),
+                        lhs: Reg::Virt(a),
+                        rhs: Reg::Virt(b),
+                    });
+                    let res = self.emit_sext_from_bits(raw, 32, out);
                     out.push(MInst::Mov {
                         dst: Reg::Virt(dst),
                         src: Reg::Virt(res),
-                    });
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(res),
-                        rhs: Reg::Virt(a),
-                        is_32: false,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(ovf),
-                        cc: CondCode::B,
-                    });
-                } else if bits < 64 {
-                    let res = self.emit_sext_from_bits(raw, bits, out);
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(res),
-                    });
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(res),
-                        rhs: Reg::Virt(raw),
-                        is_32: false,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(ovf),
-                        cc: CondCode::Ne,
                     });
                 } else {
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(raw),
-                    });
-                    let xa = self.alloc_vreg();
-                    let xb = self.alloc_vreg();
-                    let both = self.alloc_vreg();
+                    let raw = self.alloc_vreg();
                     out.push(MInst::AluRR {
-                        op: AluOp::Xor,
-                        dst: Reg::Virt(xa),
+                        op: AluOp::Add,
+                        dst: Reg::Virt(raw),
                         lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(raw),
+                        rhs: Reg::Virt(b),
                         is_32: false,
                     });
-                    out.push(MInst::AluRR {
-                        op: AluOp::Xor,
-                        dst: Reg::Virt(xb),
-                        lhs: Reg::Virt(b),
-                        rhs: Reg::Virt(raw),
-                        is_32: false,
-                    });
-                    out.push(MInst::AluRR {
-                        op: AluOp::And,
-                        dst: Reg::Virt(both),
-                        lhs: Reg::Virt(xa),
-                        rhs: Reg::Virt(xb),
-                        is_32: false,
-                    });
-                    out.push(MInst::AluRI {
-                        op: AluOp::Shr,
-                        dst: Reg::Virt(ovf),
-                        lhs: Reg::Virt(both),
-                        imm: 63,
-                        is_32: false,
-                    });
+                    if !signed {
+                        let res = self.emit_mask_bits(raw, bits, out);
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(res),
+                        });
+                        out.push(MInst::CmpRR {
+                            lhs: Reg::Virt(res),
+                            rhs: Reg::Virt(a),
+                            is_32: false,
+                        });
+                        out.push(MInst::SetCc {
+                            dst: Reg::Virt(ovf),
+                            cc: CondCode::B,
+                        });
+                    } else {
+                        let res = self.emit_sext_from_bits(raw, bits, out);
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(res),
+                        });
+                        out.push(MInst::CmpRR {
+                            lhs: Reg::Virt(res),
+                            rhs: Reg::Virt(raw),
+                            is_32: false,
+                        });
+                        out.push(MInst::SetCc {
+                            dst: Reg::Virt(ovf),
+                            cc: CondCode::Ne,
+                        });
+                    }
                 }
             }
             BinaryOp::SubWithOverflow | BinaryOp::Sub => {
-                let raw = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Reg::Virt(raw),
-                    lhs: Reg::Virt(a),
-                    rhs: Reg::Virt(b),
-                    is_32: false,
-                });
-                if !signed {
-                    let res = self.emit_mask_bits(raw, bits, out);
-                    out.push(MInst::Mov {
+                // Idiom #12: Hardware `CF`/`OF` flag fusion (`sub + setc/seto`) for 32/64-bit!
+                if !signed && matches!(bits, 32 | 64) {
+                    out.push(MInst::AluOverflow {
+                        is_sub: true,
+                        signed: false,
+                        is_32: bits == 32,
                         dst: Reg::Virt(dst),
-                        src: Reg::Virt(res),
-                    });
-                    out.push(MInst::CmpRR {
+                        ovf: Reg::Virt(ovf),
                         lhs: Reg::Virt(a),
                         rhs: Reg::Virt(b),
+                    });
+                } else if signed && bits == 64 {
+                    out.push(MInst::AluOverflow {
+                        is_sub: true,
+                        signed: true,
                         is_32: false,
+                        dst: Reg::Virt(dst),
+                        ovf: Reg::Virt(ovf),
+                        lhs: Reg::Virt(a),
+                        rhs: Reg::Virt(b),
                     });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(ovf),
-                        cc: CondCode::B,
+                } else if signed && bits == 32 {
+                    let raw = self.alloc_vreg();
+                    out.push(MInst::AluOverflow {
+                        is_sub: true,
+                        signed: true,
+                        is_32: true,
+                        dst: Reg::Virt(raw),
+                        ovf: Reg::Virt(ovf),
+                        lhs: Reg::Virt(a),
+                        rhs: Reg::Virt(b),
                     });
-                } else if bits < 64 {
-                    let res = self.emit_sext_from_bits(raw, bits, out);
+                    let res = self.emit_sext_from_bits(raw, 32, out);
                     out.push(MInst::Mov {
                         dst: Reg::Virt(dst),
                         src: Reg::Virt(res),
-                    });
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(res),
-                        rhs: Reg::Virt(raw),
-                        is_32: false,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(ovf),
-                        cc: CondCode::Ne,
                     });
                 } else {
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(raw),
-                    });
-                    let xab = self.alloc_vreg();
-                    let xar = self.alloc_vreg();
-                    let both = self.alloc_vreg();
+                    let raw = self.alloc_vreg();
                     out.push(MInst::AluRR {
-                        op: AluOp::Xor,
-                        dst: Reg::Virt(xab),
+                        op: AluOp::Sub,
+                        dst: Reg::Virt(raw),
                         lhs: Reg::Virt(a),
                         rhs: Reg::Virt(b),
                         is_32: false,
                     });
-                    out.push(MInst::AluRR {
-                        op: AluOp::Xor,
-                        dst: Reg::Virt(xar),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(raw),
-                        is_32: false,
-                    });
-                    out.push(MInst::AluRR {
-                        op: AluOp::And,
-                        dst: Reg::Virt(both),
-                        lhs: Reg::Virt(xab),
-                        rhs: Reg::Virt(xar),
-                        is_32: false,
-                    });
-                    out.push(MInst::AluRI {
-                        op: AluOp::Shr,
-                        dst: Reg::Virt(ovf),
-                        lhs: Reg::Virt(both),
-                        imm: 63,
-                        is_32: false,
-                    });
+                    if !signed {
+                        let res = self.emit_mask_bits(raw, bits, out);
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(res),
+                        });
+                        out.push(MInst::CmpRR {
+                            lhs: Reg::Virt(a),
+                            rhs: Reg::Virt(b),
+                            is_32: false,
+                        });
+                        out.push(MInst::SetCc {
+                            dst: Reg::Virt(ovf),
+                            cc: CondCode::B,
+                        });
+                    } else {
+                        let res = self.emit_sext_from_bits(raw, bits, out);
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(res),
+                        });
+                        out.push(MInst::CmpRR {
+                            lhs: Reg::Virt(res),
+                            rhs: Reg::Virt(raw),
+                            is_32: false,
+                        });
+                        out.push(MInst::SetCc {
+                            dst: Reg::Virt(ovf),
+                            cc: CondCode::Ne,
+                        });
+                    }
                 }
             }
             _ => {
@@ -7867,9 +8059,43 @@ impl<'a> IselCtx<'a> {
                 }
             }
             IntegerIntrinsic::FunnelShift { direction, .. } => {
-                // FunnelShift(hi_a, lo_b, amt): Left => (a << s) | (b >> (w - s)); Right => (b >> s) | (a << (w - s))
+                // Idiom #17: Single-instruction hardware `rol`/`ror` for 8/16/32/64-bit rotations
+                // (`FunnelShift(x, x, amt)` — 10x smaller & faster than 11-inst fallback!).
+                let op1 = ValueId(ops[1]);
                 let a_raw = self.vreg_of(op0);
-                let b_raw = self.vreg_of(ValueId(ops[1]));
+                let b_raw = self.vreg_of(op1);
+                if op0 == op1 && matches!(bits, 8 | 16 | 32 | 64) {
+                    let left = matches!(direction, FunnelDirection::Left);
+                    if let Some(amt_c) = self.const_i32(ValueId(ops[2])) {
+                        let s = ((amt_c as u32) & (u32::from(bits) - 1)) as u8;
+                        if s == 0 {
+                            let res = self.emit_mask_bits(a_raw, bits, out);
+                            out.push(MInst::Mov {
+                                dst: Reg::Virt(dst),
+                                src: Reg::Virt(res),
+                            });
+                        } else {
+                            out.push(MInst::RotateImm {
+                                dst: Reg::Virt(dst),
+                                src: Reg::Virt(a_raw),
+                                imm: s,
+                                left,
+                                bits,
+                            });
+                        }
+                    } else {
+                        let cnt = self.vreg_of(ValueId(ops[2]));
+                        out.push(MInst::RotateCl {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(a_raw),
+                            cnt: Reg::Virt(cnt),
+                            left,
+                            bits,
+                        });
+                    }
+                    return;
+                }
+                // FunnelShift(hi_a, lo_b, amt): Left => (a << s) | (b >> (w - s)); Right => (b >> s) | (a << (w - s))
                 if bits == 64
                     && let Some(amt_c) = self.const_i32(ValueId(ops[2]))
                 {
@@ -8266,13 +8492,21 @@ impl<'a> IselCtx<'a> {
         }
     }
 
-    /// Addressing-mode folding: recursively fuses `SlotAddr`, `FieldAddr`, `Copy`, and
-    /// `IndexAddr` directly into native x86-64 `[base + idx*scale + disp]` memory operands!
+    /// Addressing-mode folding: recursively fuses `SlotAddr`, `FieldAddr`, `Copy`, `PtrToPtr`/`Transmute`,
+    /// and `IndexAddr` directly into native x86-64 `[base + idx*scale + disp]` memory operands!
     fn select_mem_op(&mut self, mut addr: ValueId, mut extra_disp: i32) -> MemOp {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let arec = self.func.inst(addr);
             match arec.op {
                 Opcode::Copy => {
+                    addr = ValueId(arec.a);
+                }
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(arec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
                     addr = ValueId(arec.a);
                 }
                 Opcode::FieldAddr => {

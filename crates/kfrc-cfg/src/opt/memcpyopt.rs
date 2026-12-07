@@ -20,7 +20,7 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeSha
 use crate::alias::{AliasDomain, write_may_clobber_read};
 use crate::ir::{
     BlockId, ConstData, FuncFlags, Function, InstRec, Opcode, SlotId, Terminator, ValueFact,
-    ValueId, decode_cast, encode_binop, encode_cast,
+    ValueId, decode_binop, decode_cast, encode_binop, encode_cast,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,6 +56,162 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
         func.recompute_uses();
     }
     stats
+}
+
+/// Canonical base pointer for contiguous store/copy-pair merging: either a direct
+/// pointer (`Direct(base)`) or a dynamically indexed base (`Indexed(base, idx, stride)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PtrBase {
+    Direct(ValueId),
+    Indexed(ValueId, ValueId, u32),
+}
+
+impl PtrBase {
+    #[inline]
+    fn root_val(self) -> ValueId {
+        match self {
+            PtrBase::Direct(v) | PtrBase::Indexed(v, _, _) => v,
+        }
+    }
+}
+
+/// Trace a pointer value back to `(PtrBase, constant_byte_offset)` through `Copy`,
+/// `PtrToPtr`/`Transmute`, `FieldAddr`, and `IndexAddr` (including proven non-wrapping
+/// `idx + Const(k)` and `(x << s) | k` with `k < (1 << s)`).
+fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64)> {
+    let mut off = 0i64;
+    for _ in 0..8 {
+        if !v.is_valid() || v.index() >= func.insts.len() {
+            break;
+        }
+        let rec = func.inst(v);
+        match rec.op {
+            Opcode::Copy => v = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                v = ValueId(rec.a);
+            }
+            Opcode::FieldAddr => {
+                off = off.checked_add(i64::from(rec.aux))?;
+                v = ValueId(rec.a);
+            }
+            Opcode::IndexAddr => {
+                let stride = i64::from(rec.aux);
+                let idx_v = ValueId(rec.b);
+                if let ValueFact::Const(k) = func.fact(idx_v) {
+                    let delta = i64::try_from(k).ok()?.checked_mul(stride)?;
+                    off = off.checked_add(delta)?;
+                    v = ValueId(rec.a);
+                    continue;
+                }
+                let irec = func.inst(idx_v);
+                if irec.op == Opcode::Const
+                    && let ConstData::Scalar(c) = func.consts[irec.aux as usize]
+                {
+                    let delta = i64::try_from(c).ok()?.checked_mul(stride)?;
+                    off = off.checked_add(delta)?;
+                    v = ValueId(rec.a);
+                    continue;
+                }
+                // Peel `idx_base + Const(k)` or `(x << s) | Const(k)` when proven non-wrapping!
+                let mut dyn_idx = idx_v;
+                if irec.op == Opcode::BinOp {
+                    let bop = decode_binop(irec.aux);
+                    let lhs = ValueId(irec.a);
+                    let rhs = ValueId(irec.b);
+                    let rhs_c = match func.fact(rhs) {
+                        ValueFact::Const(c) => Some(c),
+                        _ => {
+                            let rrec = func.inst(rhs);
+                            if rrec.op == Opcode::Const
+                                && let ConstData::Scalar(c) = func.consts[rrec.aux as usize]
+                            {
+                                Some(c as u64)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(k) = rhs_c
+                        && k <= 64
+                    {
+                        let non_wrapping = match bop {
+                            BinaryOp::AddUnchecked => true,
+                            BinaryOp::Add => {
+                                matches!(func.fact(idx_v), ValueFact::UnsignedRange { min, .. } if min >= k)
+                                    || matches!(func.fact(lhs), ValueFact::UnsignedRange { max, .. } if max.checked_add(k).is_some())
+                            }
+                            BinaryOp::BitOr => {
+                                let lrec = func.inst(lhs);
+                                lrec.op == Opcode::BinOp
+                                    && matches!(
+                                        decode_binop(lrec.aux),
+                                        BinaryOp::Shl | BinaryOp::ShlUnchecked
+                                    )
+                                    && matches!(
+                                        func.fact(ValueId(lrec.b)),
+                                        ValueFact::Const(s) if s >= 1 && s < 64 && k < (1u64 << s)
+                                    )
+                            }
+                            _ => false,
+                        };
+                        if non_wrapping {
+                            let delta = (k as i64).checked_mul(stride)?;
+                            off = off.checked_add(delta)?;
+                            dyn_idx = lhs;
+                        }
+                    }
+                }
+                let (base_root, base_off) = trace_base_offset(func, ValueId(rec.a));
+                let total_off = off.checked_add(i64::try_from(base_off).ok()?)?;
+                return Some((PtrBase::Indexed(base_root, dyn_idx, rec.aux), total_off));
+            }
+            _ => break,
+        }
+    }
+    Some((PtrBase::Direct(v), off))
+}
+
+/// Returns true if `root` is a read-only non-TLS `.rodata` global symbol (either in
+/// `func.data_objects` with `!writable && !thread_local`, or an immutable `&T` static
+/// tagged `AliasDomain::READONLY_CONST` such as crate-level lookup tables).
+fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
+    if !root.is_valid() || root.index() >= func.insts.len() {
+        return false;
+    }
+    let rec = func.inst(root);
+    let sym_id = match rec.op {
+        Opcode::SymbolAddr => Some(rec.aux as usize),
+        Opcode::Const => match func.consts.get(rec.aux as usize) {
+            Some(ConstData::SymbolAddress { symbol, .. }) => Some(symbol.0 as usize),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(sid) = sym_id else {
+        return false;
+    };
+    if rec.alias == AliasDomain::READONLY_CONST
+        && matches!(
+            func.types.shape(func.ty(root)),
+            TypeShape::Reference {
+                mutability: kfrc_body::Mutability::Not,
+                ..
+            }
+        )
+    {
+        return true;
+    }
+    let Some(sym) = func.symbols.get(sid) else {
+        return false;
+    };
+    func.data_objects
+        .iter()
+        .any(|o| !o.writable && !o.thread_local && o.symbol == *sym)
 }
 
 /// Trace a pointer value back to `(root_base_ptr, constant_byte_offset)` through
@@ -582,40 +738,44 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                 load_v: ValueId,
                 store_v: ValueId,
                 store_pos: usize,
-                src_off: u64,
-                dst_off: u64,
+                src_ptr_v: ValueId,
+                src_aux: u32,
+                dst_ptr_v: ValueId,
+                dst_aux: u32,
+                src_off: i64,
+                dst_off: i64,
                 bytes: u8,
             }
             struct CopyMergePlan {
                 last_pos: usize,
-                src_base: ValueId,
-                dst_base: ValueId,
+                src_ptr_v: ValueId,
+                dst_ptr_v: ValueId,
                 src_alias: AliasDomain,
                 dst_alias: AliasDomain,
-                src_off: u32,
-                dst_off: u32,
+                src_aux: u32,
+                dst_aux: u32,
                 bytes: u8,
                 dead: Vec<ValueId>,
             }
             let block_escape = func.blocks[bi].escape_out;
             let old_insts = func.blocks[bi].insts.clone();
-            let mut pending_loads: HashMap<ValueId, (ValueId, u64, u8, AliasDomain)> =
+            let mut pending_loads: HashMap<ValueId, (PtrBase, i64, ValueId, u32, u8, AliasDomain)> =
                 HashMap::default();
-            let mut active_key: Option<(ValueId, ValueId, AliasDomain, AliasDomain, u64)> = None;
+            let mut active_key: Option<(PtrBase, PtrBase, AliasDomain, AliasDomain, i64)> = None;
             let mut run: Vec<CopyPair> = Vec::new();
             let mut plans: Vec<CopyMergePlan> = Vec::new();
 
-            let flush_copy = |active_key: &mut Option<(ValueId, ValueId, AliasDomain, AliasDomain, u64)>,
+            let flush_copy = |active_key: &mut Option<(PtrBase, PtrBase, AliasDomain, AliasDomain, i64)>,
                               run: &mut Vec<CopyPair>,
                               plans: &mut Vec<CopyMergePlan>| {
-                if let Some((src_base, dst_base, src_alias, dst_alias, _delta)) = *active_key
+                if let Some((_src_base, _dst_base, src_alias, dst_alias, _delta)) = *active_key
                     && run.len() >= 2
                 {
                     run.sort_by_key(|p| (p.dst_off, p.store_pos));
                     let mut clean: Vec<&CopyPair> = Vec::with_capacity(run.len());
                     for p in run.iter() {
                         if let Some(prev) = clean.last()
-                            && p.dst_off < prev.dst_off + u64::from(prev.bytes)
+                            && p.dst_off < prev.dst_off + i64::from(prev.bytes)
                         {
                             clean.clear();
                             break;
@@ -635,15 +795,11 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                             && clean[j].src_off == s_end
                             && d_end - d_start < 8
                         {
-                            d_end += u64::from(clean[j].bytes);
-                            s_end += u64::from(clean[j].bytes);
+                            d_end += i64::from(clean[j].bytes);
+                            s_end += i64::from(clean[j].bytes);
                             j += 1;
                             let span = d_end - d_start;
-                            if j - i >= 2
-                                && matches!(span, 2 | 4 | 8)
-                                && s_start <= u64::from(u32::MAX)
-                                && d_start <= u64::from(u32::MAX)
-                            {
+                            if j - i >= 2 && matches!(span, 2 | 4 | 8) {
                                 best = Some((j, span as u8));
                             }
                         }
@@ -657,12 +813,12 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                             }
                             plans.push(CopyMergePlan {
                                 last_pos,
-                                src_base,
-                                dst_base,
+                                src_ptr_v: clean[i].src_ptr_v,
+                                dst_ptr_v: clean[i].dst_ptr_v,
                                 src_alias,
                                 dst_alias,
-                                src_off: s_start as u32,
-                                dst_off: d_start as u32,
+                                src_aux: clean[i].src_aux,
+                                dst_aux: clean[i].dst_aux,
                                 bytes: span,
                                 dead,
                             });
@@ -684,50 +840,72 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                 match rec.op {
                     Opcode::Load => {
                         let bytes = crate::summary::mem_access_bytes(func, func.ty(v));
-                        if rec.uses == 1 && matches!(bytes, 1 | 2 | 4) {
-                            let (src_base, base_off) = trace_base_offset(func, ValueId(rec.a));
-                            if let Some(src_off) = base_off.checked_add(u64::from(rec.aux)) {
-                                pending_loads.insert(v, (src_base, src_off, bytes as u8, rec.alias));
-                            }
+                        if rec.uses == 1
+                            && matches!(bytes, 1 | 2 | 4)
+                            && let Some((src_base, base_off)) =
+                                trace_indexed_offset(func, ValueId(rec.a))
+                            && let Some(src_off) = base_off.checked_add(i64::from(rec.aux))
+                        {
+                            let eff_alias = if !rec.alias.is_frozen_or_const()
+                                && is_readonly_rodata_ptr(func, src_base.root_val())
+                            {
+                                AliasDomain::READONLY_CONST
+                            } else {
+                                rec.alias
+                            };
+                            pending_loads.insert(
+                                v,
+                                (
+                                    src_base,
+                                    src_off,
+                                    ValueId(rec.a),
+                                    rec.aux,
+                                    bytes as u8,
+                                    eff_alias,
+                                ),
+                            );
                         }
                     }
                     Opcode::Store => {
                         let val_id = ValueId(rec.b);
                         let st_bytes = crate::summary::mem_access_bytes(func, func.ty(val_id));
-                        if let Some((src_base, src_off, ld_bytes, src_alias)) =
+                        if let Some((src_base, src_off, src_ptr_v, src_aux, ld_bytes, src_alias)) =
                             pending_loads.remove(&val_id)
                             && u32::from(ld_bytes) == st_bytes
                             && !write_may_clobber_read(rec.alias, src_alias, block_escape)
+                            && let Some((dst_base, base_off)) =
+                                trace_indexed_offset(func, ValueId(rec.a))
+                            && src_base.root_val() != dst_base.root_val()
+                            && let Some(dst_off) = base_off.checked_add(i64::from(rec.aux))
                         {
-                            let (dst_base, base_off) = trace_base_offset(func, ValueId(rec.a));
-                            if src_base != dst_base
-                                && let Some(dst_off) = base_off.checked_add(u64::from(rec.aux))
-                            {
-                                let key = (
-                                    src_base,
-                                    dst_base,
-                                    src_alias,
-                                    rec.alias,
-                                    dst_off.wrapping_sub(src_off),
-                                );
-                                if active_key != Some(key) {
-                                    flush_copy(&mut active_key, &mut run, &mut plans);
-                                    active_key = Some(key);
-                                }
-                                run.push(CopyPair {
-                                    load_v: val_id,
-                                    store_v: v,
-                                    store_pos: pos,
-                                    src_off,
-                                    dst_off,
-                                    bytes: ld_bytes,
-                                });
-                                // Invalidate any pending load that this store could clobber.
-                                pending_loads.retain(|_, &mut (_, _, _, sa)| {
-                                    !write_may_clobber_read(rec.alias, sa, block_escape)
-                                });
-                                continue;
+                            let key = (
+                                src_base,
+                                dst_base,
+                                src_alias,
+                                rec.alias,
+                                dst_off.wrapping_sub(src_off),
+                            );
+                            if active_key != Some(key) {
+                                flush_copy(&mut active_key, &mut run, &mut plans);
+                                active_key = Some(key);
                             }
+                            run.push(CopyPair {
+                                load_v: val_id,
+                                store_v: v,
+                                store_pos: pos,
+                                src_ptr_v,
+                                src_aux,
+                                dst_ptr_v: ValueId(rec.a),
+                                dst_aux: rec.aux,
+                                src_off,
+                                dst_off,
+                                bytes: ld_bytes,
+                            });
+                            // Invalidate any pending load that this store could clobber.
+                            pending_loads.retain(|_, &mut (_, _, _, _, _, sa)| {
+                                !write_may_clobber_read(rec.alias, sa, block_escape)
+                            });
+                            continue;
                         }
                         flush_copy(&mut active_key, &mut run, &mut plans);
                         pending_loads.clear();
@@ -741,7 +919,9 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                     | Opcode::Cast
                     | Opcode::BinOp
                     | Opcode::UnaryOp
-                    | Opcode::Select => {}
+                    | Opcode::Select
+                    | Opcode::Assume
+                    | Opcode::Escape => {}
                     _ => {
                         flush_copy(&mut active_key, &mut run, &mut plans);
                         pending_loads.clear();
@@ -759,12 +939,12 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                     }
                     let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
                     let ld = func.alloc_inst(
-                        InstRec::new(Opcode::Load, p.src_alias, p.src_off, p.src_base.0, 0),
+                        InstRec::new(Opcode::Load, p.src_alias, p.src_aux, p.src_ptr_v.0, 0),
                         int_ty,
                         ValueFact::Unknown,
                     );
                     let st = func.alloc_inst(
-                        InstRec::new(Opcode::Store, p.dst_alias, p.dst_off, p.dst_base.0, ld.0),
+                        InstRec::new(Opcode::Store, p.dst_alias, p.dst_aux, p.dst_ptr_v.0, ld.0),
                         unit_ty,
                         ValueFact::Unknown,
                     );

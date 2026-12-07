@@ -78,6 +78,9 @@ pub struct FunctionSummary {
     pub switches_on_param: bool,
     /// If the function always returns a single known enum variant, records its index.
     pub constant_return_variant: Option<u32>,
+    /// Joined interprocedural `ValueFact` across all return values (e.g., `Const`, `UnsignedRange`,
+    /// `NonNull`, `KnownVariant`) propagated upward to callers at zero compile cost.
+    pub return_fact: ValueFact,
     /// If the function simply returns parameter `i` unchanged (identity wrapper).
     pub passthrough_param: Option<u32>,
     /// Bitmask of parameters whose alias domain may escape during the call.
@@ -510,6 +513,7 @@ impl FunctionSummary {
         // captured returned params, and fresh heap returns).
         let mut ret_variant: Option<Option<u32>> = None;
         let mut ret_param: Option<Option<u32>> = None;
+        let mut ret_fact: Option<ValueFact> = None;
         let mut has_any_ret_val = false;
         let mut all_ret_fresh = true;
         for block in &func.blocks {
@@ -529,7 +533,12 @@ impl FunctionSummary {
                 if rv.index() >= heap_alloc_derived.len() || !heap_alloc_derived[rv.index()] {
                     all_ret_fresh = false;
                 }
-                let kv = match func.fact(rv) {
+                let rf = func.fact(rv);
+                ret_fact = Some(match ret_fact {
+                    None => rf,
+                    Some(prev) => join_return_facts(prev, rf),
+                });
+                let kv = match rf {
                     ValueFact::KnownVariant(v) => Some(v),
                     _ => None,
                 };
@@ -612,6 +621,7 @@ impl FunctionSummary {
             atomic_or_leaf_dispatcher: !has_general_call,
             switches_on_param,
             constant_return_variant: ret_variant.flatten(),
+            return_fact: ret_fact.unwrap_or(ValueFact::Unknown),
             // Only mark a function as an identity `passthrough_param` wrapper if it is genuinely
             // pure, loop-free, and trivial (`hot_insts <= 8`) — NEVER a side-effecting `sret`
             // function that writes to `*param_0` and returns `param_0` in `%rax`!
@@ -641,6 +651,45 @@ impl FunctionSummary {
         self.hash(&mut h);
         self.fingerprint = h.finish();
     }
+}
+
+fn join_return_facts(a: ValueFact, b: ValueFact) -> ValueFact {
+    if a == b {
+        return a;
+    }
+    match (a, b) {
+        (ValueFact::Const(x), ValueFact::Const(y)) => ValueFact::UnsignedRange {
+            min: x.min(y),
+            max: x.max(y),
+        },
+        (ValueFact::Const(x), ValueFact::UnsignedRange { min, max })
+        | (ValueFact::UnsignedRange { min, max }, ValueFact::Const(x)) => ValueFact::UnsignedRange {
+            min: min.min(x),
+            max: max.max(x),
+        },
+        (
+            ValueFact::UnsignedRange { min: a0, max: a1 },
+            ValueFact::UnsignedRange { min: b0, max: b1 },
+        ) => ValueFact::UnsignedRange {
+            min: a0.min(b0),
+            max: a1.max(b1),
+        },
+        (ValueFact::NonNull, ValueFact::Const(c)) | (ValueFact::Const(c), ValueFact::NonNull)
+            if c != 0 =>
+        {
+            ValueFact::NonNull
+        }
+        (ValueFact::NonNull, ValueFact::UnsignedRange { min, .. })
+        | (ValueFact::UnsignedRange { min, .. }, ValueFact::NonNull)
+            if min >= 1 =>
+        {
+            ValueFact::NonNull
+        }
+        _ => ValueFact::Unknown,
+    }
+}
+
+impl FunctionSummary {
 
     /// Compute `(net_growth, savings_plus_discount)` in residual machine work units for a callsite.
     ///

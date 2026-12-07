@@ -141,7 +141,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 MInst::AluRR {
                     op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
                     ..
-                }
+                } | MInst::RotateCl { .. }
             ) {
                 shift_positions.push(pos);
             }
@@ -288,6 +288,62 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                         }
                     }
                 }
+                MInst::RotateImm {
+                    dst: Reg::Virt(d),
+                    src: Reg::Virt(s),
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*s);
+                        coalesce_handover_ok[d.0 as usize] = true;
+                    }
+                }
+                MInst::RotateCl {
+                    dst: Reg::Virt(d),
+                    src: Reg::Virt(s),
+                    cnt,
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs {
+                        if coalesce_partner[d.0 as usize].is_none() {
+                            coalesce_partner[d.0 as usize] = Some(*s);
+                            coalesce_handover_ok[d.0 as usize] = true;
+                        }
+                        avoid_rcx[d.0 as usize] = true;
+                    }
+                    if (s.0 as usize) < n_vregs {
+                        avoid_rcx[s.0 as usize] = true;
+                    }
+                    if let Reg::Virt(cv) = *cnt
+                        && (cv.0 as usize) < n_vregs
+                    {
+                        if (d.0 as usize) < n_vregs && avoid_partner[d.0 as usize].is_none() {
+                            avoid_partner[d.0 as usize] = Some(cv);
+                        }
+                        if inferred_hint[cv.0 as usize].is_none() {
+                            inferred_hint[cv.0 as usize] = Some(PReg::Rcx);
+                        }
+                    }
+                }
+                MInst::AluOverflow {
+                    is_sub,
+                    dst: Reg::Virt(d),
+                    lhs: Reg::Virt(l),
+                    rhs,
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*l);
+                        coalesce_handover_ok[d.0 as usize] = true;
+                    }
+                    if *is_sub
+                        && let Reg::Virt(rv) = *rhs
+                        && (d.0 as usize) < n_vregs
+                        && avoid_partner[d.0 as usize].is_none()
+                    {
+                        avoid_partner[d.0 as usize] = Some(rv);
+                    }
+                }
                 MInst::ShrdImm {
                     dst: Reg::Virt(d),
                     lo: Reg::Virt(l),
@@ -332,6 +388,19 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 } => {
                     if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
                         coalesce_partner[d.0 as usize] = Some(*l);
+                        coalesce_handover_ok[d.0 as usize] = true;
+                    }
+                }
+                MInst::Lea {
+                    dst: Reg::Virt(d),
+                    mem,
+                } => {
+                    if let Reg::Virt(base_v) = mem.base
+                        && mem.index.is_none()
+                        && (d.0 as usize) < n_vregs
+                        && coalesce_partner[d.0 as usize].is_none()
+                    {
+                        coalesce_partner[d.0 as usize] = Some(base_v);
                         coalesce_handover_ok[d.0 as usize] = true;
                     }
                 }
@@ -799,9 +868,9 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             pre_remat_count += 1;
             continue;
         }
-        // Pre-rematerialize single-use `LeaSymbol` (e.g. cold panic `&'static Location` strings
-        // or static table addresses) so they NEVER occupy a register or spill to `[rbp - off]`!
-        if let Some(sidx) = remat_sym && read_count[i] <= 1 {
+        // Pre-rematerialize single-use `LeaSymbol` outside loops (e.g. cold panic `&'static Location`
+        // strings), while keeping loop-resident table addresses (`weight > 32`) in a hoisted register!
+        if let Some(sidx) = remat_sym && read_count[i] <= 1 && weight[i] <= 32 {
             locations[i] = Location::RematSym(sidx);
             pre_remat_count += 1;
             continue;
@@ -1656,7 +1725,10 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
             | MInst::BitOp { .. }
             | MInst::Bswap { .. }
             | MInst::ShrdImm { .. }
+            | MInst::RotateImm { .. }
+            | MInst::RotateCl { .. }
             | MInst::AddCarry { .. }
+            | MInst::AluOverflow { .. }
             | MInst::AdcRR { .. }
             | MInst::AdcRI { .. }
             | MInst::CmpRR { .. }
@@ -2781,6 +2853,25 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                 }
                 cached_out.push(inst);
             }
+            MInst::AluOverflow {
+                dst: Reg::Phys(d),
+                ovf: Reg::Phys(o),
+                ..
+            } => {
+                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(o, &mut mem_cache, &mut reg_imm);
+                inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
+                cached_out.push(inst);
+            }
+            MInst::RotateCl {
+                dst: Reg::Phys(d),
+                ..
+            } => {
+                inval_reg(PReg::Rcx, &mut mem_cache, &mut reg_imm);
+                inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                cached_out.push(inst);
+            }
             MInst::AluRR {
                 op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
                 dst: Reg::Phys(d),
@@ -2812,6 +2903,7 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                     | MInst::MulHi { dst, .. }
                     | MInst::BitOp { dst, .. }
                     | MInst::Bswap { dst, .. }
+                    | MInst::RotateImm { dst, .. }
                     | MInst::ShrdImm { dst, .. }
                     | MInst::AdcRR { dst, .. }
                     | MInst::AdcRI { dst, .. }
@@ -3085,6 +3177,24 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                 set_z(&mut zext32, *dst, *bits <= 32);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
             }
+            MInst::RotateImm { dst, bits, .. } => {
+                set_z(&mut zext32, *dst, *bits <= 32);
+            }
+            MInst::RotateCl { dst, bits, .. } => {
+                set_z(&mut zext32, *dst, *bits <= 32);
+                set_z(&mut zext32, Reg::Phys(PReg::Rcx), false);
+                set_z(&mut zext32, Reg::Phys(PReg::R11), false);
+            }
+            MInst::AluOverflow {
+                dst,
+                ovf,
+                is_32,
+                ..
+            } => {
+                set_z(&mut zext32, *dst, *is_32);
+                set_z(&mut zext32, *ovf, true);
+                set_z(&mut zext32, Reg::Phys(PReg::R11), false);
+            }
             MInst::ShrdImm { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
@@ -3299,6 +3409,22 @@ fn needs_r10_scratch(mfunc: &MFunc, locs: &[Location]) -> bool {
                 }
                 MInst::ShrdImm { lo, hi, .. } => {
                     if needs_sc(lo) && needs_sc(hi) {
+                        return true;
+                    }
+                }
+                MInst::RotateCl { src, cnt, .. } => {
+                    if needs_sc(src) && needs_sc(cnt) {
+                        return true;
+                    }
+                }
+                MInst::AluOverflow {
+                    dst,
+                    ovf,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if (needs_sc(lhs) && needs_sc(rhs)) || (needs_sc(dst) && needs_sc(ovf)) {
                         return true;
                     }
                 }
@@ -4242,6 +4368,86 @@ fn rewrite_inst(
                 finish_write(d, spill, out);
             }
         }
+        MInst::RotateImm {
+            dst,
+            src,
+            imm,
+            left,
+            bits,
+        } => {
+            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
+            if skip {
+                return;
+            }
+            let s = resolve_read(src, locs, remat_syms, PReg::R11, out);
+            out.push(MInst::RotateImm {
+                dst: Reg::Phys(d),
+                src: Reg::Phys(s),
+                imm,
+                left,
+                bits,
+            });
+            finish_write(d, spill, out);
+        }
+        MInst::RotateCl {
+            dst,
+            src,
+            cnt,
+            left,
+            bits,
+        } => {
+            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
+            if skip {
+                return;
+            }
+            let s = resolve_read(src, locs, remat_syms, PReg::R11, out);
+            let c_scratch = if s == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let c = resolve_read(cnt, locs, remat_syms, c_scratch, out);
+            out.push(MInst::RotateCl {
+                dst: Reg::Phys(d),
+                src: Reg::Phys(s),
+                cnt: Reg::Phys(c),
+                left,
+                bits,
+            });
+            finish_write(d, spill, out);
+        }
+        MInst::AluOverflow {
+            is_sub,
+            signed,
+            is_32,
+            dst,
+            ovf,
+            lhs,
+            rhs,
+        } => {
+            let (d, spill_d, skip_d) = dst_reg_and_store(dst, locs, PReg::R11);
+            let out_d = if skip_d { PReg::R11 } else { d };
+            let o_scratch = if out_d == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let (o, spill_o, skip_o) = dst_reg_and_store(ovf, locs, o_scratch);
+            if skip_d && skip_o {
+                return;
+            }
+            let out_o = if skip_o { o_scratch } else { o };
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+            let r_scratch = if l == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let r = resolve_read(rhs, locs, remat_syms, r_scratch, out);
+            out.push(MInst::AluOverflow {
+                is_sub,
+                signed,
+                is_32,
+                dst: Reg::Phys(out_d),
+                ovf: Reg::Phys(out_o),
+                lhs: Reg::Phys(l),
+                rhs: Reg::Phys(r),
+            });
+            if !skip_d {
+                finish_write(d, spill_d, out);
+            }
+            if !skip_o {
+                finish_write(o, spill_o, out);
+            }
+        }
         MInst::ShrdImm { dst, lo, hi, imm } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
             if skip {
@@ -4974,14 +5180,20 @@ fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::MovHiToXmm { src, .. }
         | MInst::FloatCastXmm { src, .. }
         | MInst::BitOp { src, .. }
-        | MInst::Bswap { src, .. } => {
+        | MInst::Bswap { src, .. }
+        | MInst::RotateImm { src, .. } => {
             visit(*src);
+        }
+        MInst::RotateCl { src, cnt, .. } => {
+            visit(*src);
+            visit(*cnt);
         }
         MInst::AluRR { lhs, rhs, .. }
         | MInst::Div { lhs, rhs, .. }
         | MInst::MulHi { lhs, rhs, .. }
         | MInst::MulWide { lhs, rhs, .. }
         | MInst::AddCarry { lhs, rhs, .. }
+        | MInst::AluOverflow { lhs, rhs, .. }
         | MInst::AdcRR { lhs, rhs, .. } => {
             visit(*lhs);
             visit(*rhs);
@@ -5085,6 +5297,8 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::MulHi { dst, .. }
         | MInst::BitOp { dst, .. }
         | MInst::Bswap { dst, .. }
+        | MInst::RotateImm { dst, .. }
+        | MInst::RotateCl { dst, .. }
         | MInst::ShrdImm { dst, .. }
         | MInst::AdcRR { dst, .. }
         | MInst::AdcRI { dst, .. }
@@ -5107,6 +5321,10 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
             if let Some(c) = carry {
                 visit(*c);
             }
+        }
+        MInst::AluOverflow { dst, ovf, .. } => {
+            visit(*dst);
+            visit(*ovf);
         }
         MInst::Simd128Xmm { bitmask_dst, .. }
         | MInst::SimdWideXmm { bitmask_dst, .. } => {

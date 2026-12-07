@@ -7,7 +7,9 @@
 //! - Phase 2: Hot-Loop-Only Beyond-O3 Quartet (Semantic BCE, Alias-Domain LICM, Guardless
 //!   Vectorization Proof, Ownership Heap-to-Stack Elision + Perceus In-Place Heap Reuse).
 
+pub mod algebra;
 pub mod forward;
+pub mod idioms;
 pub mod lattice;
 pub mod legalize;
 pub mod loops;
@@ -19,6 +21,7 @@ use kfrc_body::fx_hash::HashSet;
 
 use crate::ir::{FuncFlags, Function};
 use crate::opt::forward::{CalleeProvider, ForwardStats, fused_forward_reduce};
+use crate::opt::idioms::{IdiomStats, run_endian_combine};
 use crate::opt::lattice::solve_combined_lattice;
 use crate::opt::legalize::{LegalizeStats, legalize_i128};
 use crate::opt::loops::{LoopOptStats, optimize_loops_and_heap_with_callees};
@@ -96,9 +99,32 @@ pub struct OptStats {
     pub flags: FuncFlags,
     pub lattice_rounds: u32,
     pub forward: ForwardStats,
+    pub idioms: IdiomStats,
     pub memcpyopt: MemcpyOptStats,
     pub loops: LoopOptStats,
     pub legalize: LegalizeStats,
+}
+
+/// Static 3-Tier compilation budget (Tier 0 Cold/Glue, Tier 1 Standard, Tier 2 Hot Compute).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptTier {
+    ColdGlue,
+    Standard,
+    HotCompute,
+}
+
+fn classify_opt_tier(func: &Function, flags: FuncFlags) -> OptTier {
+    if func.has_loops
+        || flags.has_any(FuncFlags::HAS_I128 | FuncFlags::HAS_SIMD)
+    {
+        OptTier::HotCompute
+    } else if func.blocks.first().is_some_and(|b| b.is_cold)
+        || (func.blocks.len() <= 2 && func.insts.len() <= 24)
+    {
+        OptTier::ColdGlue
+    } else {
+        OptTier::Standard
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +212,12 @@ pub fn optimize_function(
     // Phase 1a: Unified Combined Optimistic Lattice (SCCP + Range + KnownBits + Enum Mask).
     // Fast skip for tiny single-block straight-line leaf functions with no `Switch`/`Discriminant`
     // (already fully covered by `fused_forward_reduce` without allocating a lattice worklist).
+    let opt_tier = classify_opt_tier(&func, stats.flags);
+    let max_rounds = match opt_tier {
+        OptTier::ColdGlue => cfg.max_forward_rounds.min(1),
+        OptTier::Standard => cfg.max_forward_rounds.min(3),
+        OptTier::HotCompute => cfg.max_forward_rounds,
+    };
     let skip_trivial_lattice = func.blocks.len() == 1
         && func.insts.len() <= 24
         && !matches!(func.blocks[0].term, crate::ir::Terminator::Switch { .. })
@@ -242,7 +274,7 @@ pub fn optimize_function(
         || stats.memcpyopt.dead_slot_writes_removed > 0;
     let mut prev_inlined = cfg.inline && stats.forward.calls_inlined > 0;
     if !env.is_disabled("forward") {
-        for _round in 0..cfg.max_forward_rounds {
+        for _round in 0..max_rounds {
             let too_big = reduced.live_inst_count() > 3600;
             if !prev_progress || (too_big && !prev_inlined) {
                 break;
@@ -316,8 +348,14 @@ pub fn optimize_function(
         stats.loops = lstats;
     }
 
-    // Phase 2.2: Adjacent Narrow Constant Store-Merging & Copy-Pair Merging (Wave E4.2).
+    // Phase 2.2: Adjacent Narrow Constant Store-Merging, Copy-Pair Merging, and Endian Combine.
     if cfg.run_loops && !env.is_disabled("memcpyopt") {
+        let id = run_endian_combine(&mut reduced);
+        if id.endian_loads_combined > 0 || id.endian_stores_combined > 0 {
+            stats.idioms.endian_loads_combined += id.endian_loads_combined;
+            stats.idioms.endian_stores_combined += id.endian_stores_combined;
+            env.post_pass(&reduced, "endian_combine");
+        }
         let merged = crate::opt::memcpyopt::run_store_merge(&mut reduced);
         if merged > 0 {
             stats.memcpyopt.narrow_or_inplace_copies += merged;
@@ -346,6 +384,8 @@ pub fn optimize_function(
             || stats.loops.loops_unrolled > 0
             || stats.loops.loops_vectorized > 0
             || stats.loops.licm_hoisted > 0
+            || stats.idioms.endian_loads_combined > 0
+            || stats.idioms.endian_stores_combined > 0
             || stats.legalize.ops_legalized > 0)
     {
         if env.verify && let Err(e) = crate::verify::verify_function(&reduced) {
@@ -370,6 +410,15 @@ pub fn optimize_function(
         stats.forward.cold_tails_merged += f2.cold_tails_merged;
         stats.forward.dead_insts_removed += f2.dead_insts_removed;
         reduced = cleaned;
+        // Wave F1: Re-run `run_store_merge` after `post_loops_cleanup` so newly unrolled,
+        // BCE-eliminated, GVN-deduplicated straight-line blocks merge contiguous LUT/copy pairs!
+        if cfg.run_loops && !env.is_disabled("memcpyopt") {
+            let merged2 = crate::opt::memcpyopt::run_store_merge(&mut reduced);
+            if merged2 > 0 {
+                stats.memcpyopt.narrow_or_inplace_copies += merged2;
+                env.post_pass(&reduced, "store_merge_post");
+            }
+        }
     }
 
     stats.flags = reduced.compute_flags();

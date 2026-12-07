@@ -773,6 +773,16 @@ impl Function {
     }
 
     #[inline]
+    pub fn add_intrinsic(&mut self, intr: kfrc_body::IntegerIntrinsic) -> u32 {
+        if let Some(pos) = self.intrinsics.iter().position(|i| *i == intr) {
+            return pos as u32;
+        }
+        let id = self.intrinsics.len() as u32;
+        self.intrinsics.push(intr);
+        id
+    }
+
+    #[inline]
     pub fn add_slot(&mut self, decl: StackSlotDecl) -> SlotId {
         let id = SlotId(self.slots.len() as u32);
         self.slots.push(decl);
