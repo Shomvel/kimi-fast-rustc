@@ -2,9 +2,9 @@
 
 use super::Converter;
 use kfrc_body::{
-    BinaryOp, BitCountKind, BlockId, Callee, CastKind, Constant, ConstantKind, FunctionAbi,
-    FunnelDirection, IntegerIntrinsic, LocalDecl, Mutability, Operand, PassMode, Place,
-    ProjectionElem, Rvalue, StatementKind, SwitchTargets, Terminator, UnaryOp, UnwindAction,
+    BinaryOp, BitCountKind, BlockId, Callee, CastKind, Constant, ConstantKind, FloatIntrinsic,
+    FunctionAbi, FunnelDirection, IntegerIntrinsic, LocalDecl, Mutability, Operand, PassMode,
+    Place, ProjectionElem, Rvalue, StatementKind, SwitchTargets, Terminator, UnaryOp, UnwindAction,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::layout::ValidityRequirement;
@@ -15,8 +15,10 @@ mod helpers;
 mod integer;
 mod saturating;
 mod select;
+mod simd;
 mod swap;
 mod volatile;
+mod x86;
 
 /// Shared by monomorphic Body and definition R producers after rustc has
 /// authenticated the callee as a compiler intrinsic (not a user-named call).
@@ -57,7 +59,7 @@ impl<'tcx> Converter<'tcx> {
         &mut self,
         instance: Instance<'tcx>,
         args: Vec<Operand>,
-        _mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
+        mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
         destination: Place,
         target: Option<BlockId>,
         unwind: UnwindAction,
@@ -71,14 +73,15 @@ impl<'tcx> Converter<'tcx> {
         if volatile::volatile_operation_of_name(name).is_some() {
             return self.intrinsic_volatile(instance, name, args, destination, target, unwind);
         }
-        if name.starts_with("simd_") {
-            return Err(format!("unsupported SIMD intrinsic `{name}`"));
-        }
         let continuation = |target: Option<BlockId>| {
             target
                 .map(Terminator::Goto)
                 .ok_or_else(|| format!("returning intrinsic `{name}` has no successor"))
         };
+        if name.starts_with("simd_") {
+            self.intrinsic_simd(instance, name, &args, mir_args, destination)?;
+            return continuation(target);
+        }
         let assign = |this: &mut Self, value| {
             this.builder
                 .push_statement(StatementKind::Assign(destination, value));
@@ -174,24 +177,131 @@ impl<'tcx> Converter<'tcx> {
                         u128::from(if name == "size_of_val" { size } else { align }),
                     )
                 } else {
-                    let (element_size, align) = match ty.kind() {
-                        ty::Slice(element) => self.intrinsic_layout(*element)?,
-                        ty::Str => (1, 1),
+                    let env = TypingEnv::fully_monomorphized();
+                    let head_layout = self
+                        .tcx
+                        .layout_of(env.as_query_input(ty))
+                        .map_err(|error| format!("layout of `{ty}`: {error:?}"))?;
+                    let head_size = head_layout.size.bytes();
+                    let head_align = head_layout.align.abi.bytes();
+                    let tail = self.tcx.struct_tail_for_codegen(ty, env);
+                    match tail.kind() {
+                        ty::Slice(_) | ty::Str => {
+                            let (element_size, tail_align) = match tail.kind() {
+                                ty::Slice(element) => self.intrinsic_layout(*element)?,
+                                ty::Str => (1, 1),
+                                _ => unreachable!(),
+                            };
+                            let align = head_align.max(tail_align);
+                            if name != "size_of_val" {
+                                self.intrinsic_constant(self.tcx.types.usize, u128::from(align))
+                            } else {
+                                let meta = self.intrinsic_temp(
+                                    self.tcx.types.usize,
+                                    Rvalue::UnaryOp(UnaryOp::PtrMetadata, args[0]),
+                                );
+                                let scale = self.intrinsic_constant(
+                                    self.tcx.types.usize,
+                                    u128::from(element_size),
+                                );
+                                let tail_size = self.intrinsic_temp(
+                                    self.tcx.types.usize,
+                                    Rvalue::BinaryOp(BinaryOp::Mul, meta, scale),
+                                );
+                                let mut size = if head_size == 0 {
+                                    tail_size
+                                } else {
+                                    let head = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(head_size),
+                                    );
+                                    self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, head, tail_size),
+                                    )
+                                };
+                                if align > 1 && (head_size != 0 || align > tail_align) {
+                                    let align_minus_1 = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(align - 1),
+                                    );
+                                    let mask = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(!(align - 1)),
+                                    );
+                                    let bumped = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, size, align_minus_1),
+                                    );
+                                    size = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::BitAnd, bumped, mask),
+                                    );
+                                }
+                                size
+                            }
+                        }
+                        ty::Dynamic(..) => {
+                            let ptr_ty = Ty::new_imm_ptr(self.tcx, ty);
+                            let cx = rustc_middle::ty::layout::LayoutCx::new(self.tcx, env);
+                            let ptr_layout = self
+                                .tcx
+                                .layout_of(env.as_query_input(ptr_ty))
+                                .map_err(|error| format!("wide pointer layout `{ptr_ty}`: {error:?}"))?;
+                            let vtable_ty = ptr_layout.field(&cx, 1).ty;
+                            let vtable = self.object_field(args[0], ptr_ty, 1, vtable_ty)?;
+                            let dyn_align =
+                                self.vtable_slot(vtable, ty::COMMON_VTABLE_ENTRIES_ALIGN)?;
+                            let align = if head_align <= 1 {
+                                dyn_align
+                            } else {
+                                let head_c = self.intrinsic_constant(
+                                    self.tcx.types.usize,
+                                    u128::from(head_align),
+                                );
+                                let head_gt = self.intrinsic_temp(
+                                    self.tcx.types.bool,
+                                    Rvalue::BinaryOp(BinaryOp::Gt, head_c, dyn_align),
+                                );
+                                self.simd_choose(head_gt, self.tcx.types.usize, head_c, dyn_align)
+                            };
+                            if name != "size_of_val" {
+                                align
+                            } else {
+                                let dyn_size =
+                                    self.vtable_slot(vtable, ty::COMMON_VTABLE_ENTRIES_SIZE)?;
+                                if head_size == 0 && head_align <= 1 {
+                                    dyn_size
+                                } else {
+                                    let head = self.intrinsic_constant(
+                                        self.tcx.types.usize,
+                                        u128::from(head_size),
+                                    );
+                                    let unaligned = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, head, dyn_size),
+                                    );
+                                    let one = self.intrinsic_constant(self.tcx.types.usize, 1);
+                                    let align_minus_1 = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Sub, align, one),
+                                    );
+                                    let bumped = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::Add, unaligned, align_minus_1),
+                                    );
+                                    let mask = self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::UnaryOp(UnaryOp::Not, align_minus_1),
+                                    );
+                                    self.intrinsic_temp(
+                                        self.tcx.types.usize,
+                                        Rvalue::BinaryOp(BinaryOp::BitAnd, bumped, mask),
+                                    )
+                                }
+                            }
+                        }
                         _ => return Err(format!("intrinsic `{name}` on unsized `{ty}`")),
-                    };
-                    if name != "size_of_val" {
-                        self.intrinsic_constant(self.tcx.types.usize, u128::from(align))
-                    } else {
-                        let meta = self.intrinsic_temp(
-                            self.tcx.types.usize,
-                            Rvalue::UnaryOp(UnaryOp::PtrMetadata, args[0]),
-                        );
-                        let scale =
-                            self.intrinsic_constant(self.tcx.types.usize, u128::from(element_size));
-                        self.intrinsic_temp(
-                            self.tcx.types.usize,
-                            Rvalue::BinaryOp(BinaryOp::Mul, meta, scale),
-                        )
                     }
                 };
                 assign(self, Rvalue::Use(value));
@@ -488,6 +598,107 @@ impl<'tcx> Converter<'tcx> {
                 intrinsic_arity(name, &args, 1)?;
                 let target_ty = self.ty(instance.args.type_at(1));
                 assign(self, Rvalue::Cast(CastKind::Transmute, args[0], target_ty));
+            }
+            "fabsf32" | "fabsf64" | "fabs" | "sqrtf32" | "sqrtf64" | "floorf32" | "floorf64"
+            | "ceilf32" | "ceilf64" | "truncf32" | "truncf64" | "roundf32" | "roundf64"
+            | "round_ties_even_f32" | "round_ties_even_f64" | "float_to_int_unchecked" => {
+                intrinsic_arity(name, &args, 1)?;
+                let op = match name {
+                    "fabsf32" | "fabsf64" | "fabs" => FloatIntrinsic::Abs,
+                    "sqrtf32" | "sqrtf64" => FloatIntrinsic::Sqrt,
+                    "floorf32" | "floorf64" => FloatIntrinsic::Floor,
+                    "ceilf32" | "ceilf64" => FloatIntrinsic::Ceil,
+                    "truncf32" | "truncf64" => FloatIntrinsic::Trunc,
+                    "roundf32" | "roundf64" => FloatIntrinsic::Round,
+                    "round_ties_even_f32" | "round_ties_even_f64" => FloatIntrinsic::RoundTiesEven,
+                    _ => FloatIntrinsic::FloatToIntUnchecked,
+                };
+                assign(self, Rvalue::FloatIntrinsic(op, args));
+            }
+            "copysignf32" | "copysignf64" | "copysign" | "minnumf32" | "minnumf64"
+            | "maxnumf32" | "maxnumf64" | "minimumf32" | "minimumf64" | "maximumf32"
+            | "maximumf64" => {
+                intrinsic_arity(name, &args, 2)?;
+                let op = match name {
+                    "copysignf32" | "copysignf64" | "copysign" => FloatIntrinsic::CopySign,
+                    "minnumf32" | "minnumf64" => FloatIntrinsic::MinNum,
+                    "maxnumf32" | "maxnumf64" => FloatIntrinsic::MaxNum,
+                    "minimumf32" | "minimumf64" => FloatIntrinsic::Minimum,
+                    _ => FloatIntrinsic::Maximum,
+                };
+                assign(self, Rvalue::FloatIntrinsic(op, args));
+            }
+            "fmaf32" | "fmaf64" | "fmuladdf32" | "fmuladdf64" => {
+                intrinsic_arity(name, &args, 3)?;
+                assign(self, Rvalue::FloatIntrinsic(FloatIntrinsic::Fma, args));
+            }
+            "fadd_fast" | "fadd_algebraic" | "fsub_fast" | "fsub_algebraic" | "fmul_fast"
+            | "fmul_algebraic" | "fdiv_fast" | "fdiv_algebraic" | "frem_fast"
+            | "frem_algebraic" => {
+                intrinsic_arity(name, &args, 2)?;
+                let op = match name {
+                    "fadd_fast" | "fadd_algebraic" => BinaryOp::Add,
+                    "fsub_fast" | "fsub_algebraic" => BinaryOp::Sub,
+                    "fmul_fast" | "fmul_algebraic" => BinaryOp::Mul,
+                    "fdiv_fast" | "fdiv_algebraic" => BinaryOp::Div,
+                    _ => BinaryOp::Rem,
+                };
+                assign(self, Rvalue::BinaryOp(op, args[0], args[1]));
+            }
+            "sinf32" | "sinf64" | "cosf32" | "cosf64" | "expf32" | "expf64" | "exp2f32"
+            | "exp2f64" | "logf32" | "logf64" | "log2f32" | "log2f64" | "log10f32"
+            | "log10f64" | "powf32" | "powf64" | "powif32" | "powif64" => {
+                let (symbol, arity, is_f32) = match name {
+                    "sinf32" => ("sinf", 1, true),
+                    "sinf64" => ("sin", 1, false),
+                    "cosf32" => ("cosf", 1, true),
+                    "cosf64" => ("cos", 1, false),
+                    "expf32" => ("expf", 1, true),
+                    "expf64" => ("exp", 1, false),
+                    "exp2f32" => ("exp2f", 1, true),
+                    "exp2f64" => ("exp2", 1, false),
+                    "logf32" => ("logf", 1, true),
+                    "logf64" => ("log", 1, false),
+                    "log2f32" => ("log2f", 1, true),
+                    "log2f64" => ("log2", 1, false),
+                    "log10f32" => ("log10f", 1, true),
+                    "log10f64" => ("log10", 1, false),
+                    "powf32" => ("powf", 2, true),
+                    "powf64" => ("pow", 2, false),
+                    "powif32" => ("__powisf2", 2, true),
+                    _ => ("__powidf2", 2, false),
+                };
+                intrinsic_arity(name, &args, arity)?;
+                let f_bits = if is_f32 { 32 } else { 64 };
+                let f_mode = PassMode::DirectScalar(kfrc_body::ScalarAbi {
+                    bits: f_bits,
+                    extension: kfrc_body::CastExtension::None,
+                    is_float: true,
+                });
+                let arg_modes = if matches!(name, "powif32" | "powif64") {
+                    vec![f_mode, PassMode::Direct]
+                } else {
+                    vec![f_mode; arity]
+                };
+                let unit_ty = self.ty(self.tcx.types.unit);
+                let callee = self.builder.add_constant(Constant {
+                    ty: unit_ty,
+                    kind: ConstantKind::Function(Callee::Function {
+                        symbol: symbol.to_owned(),
+                        abi: FunctionAbi {
+                            args: arg_modes,
+                            ret: f_mode,
+                            c_variadic: false,
+                        },
+                    }),
+                });
+                return Ok(Terminator::Call {
+                    callee: Operand::Constant(callee),
+                    args,
+                    destination,
+                    target,
+                    unwind,
+                });
             }
             _ => return Err(format!("intrinsic `{name}` is not implemented")),
         }

@@ -3,23 +3,26 @@ use super::*;
 use crate::ComparePredicate;
 
 impl LayoutLowering<'_> {
-    pub(super) fn value_field(&self, value: &Value, index: u32) -> Result<Value, LayoutError> {
+    pub(super) fn value_field(&mut self, value: &Value, index: u32) -> Result<Value, LayoutError> {
         match &value.parts {
-            Parts::Fields(fields) => fields.get(index as usize).cloned(),
+            Parts::Fields(fields) => fields
+                .get(index as usize)
+                .cloned()
+                .ok_or_else(|| LayoutError::Malformed("field index out of bounds".into())),
             Parts::Repeat {
                 element,
                 count,
                 overrides,
             } if u64::from(index) < *count => {
-                Some(overrides.get(&index).unwrap_or(element).clone())
+                Ok(overrides.get(&index).unwrap_or(element).clone())
             }
-            _ => None,
+            Parts::VectorChunks(chunks) => self.extract_vector_field(value.ty, chunks, index),
+            _ => Err(LayoutError::Malformed("field index out of bounds".into())),
         }
-        .ok_or_else(|| LayoutError::Malformed("field index out of bounds".into()))
     }
 
     pub(super) fn insert_value_field(
-        &self,
+        &mut self,
         mut base: Value,
         index: u32,
         replacement: Value,
@@ -35,25 +38,39 @@ impl LayoutLowering<'_> {
                 })?;
             base.parts = Parts::Fields(fields.into_iter().map(|ty| self.omitted(ty)).collect());
         }
-        match &mut base.parts {
-            Parts::Fields(fields) => {
+        match base.parts {
+            Parts::Fields(mut fields) => {
                 let field = fields.get_mut(index as usize).ok_or_else(|| {
                     LayoutError::Malformed("InsertField index out of bounds".into())
                 })?;
                 *field = replacement;
+                Ok(Value {
+                    ty: base.ty,
+                    parts: Parts::Fields(fields),
+                })
             }
             Parts::Repeat {
-                count, overrides, ..
-            } if u64::from(index) < *count => {
+                element,
+                count,
+                mut overrides,
+            } if u64::from(index) < count => {
                 overrides.insert(index, replacement);
+                Ok(Value {
+                    ty: base.ty,
+                    parts: Parts::Repeat {
+                        element,
+                        count,
+                        overrides,
+                    },
+                })
             }
-            _ => {
-                return Err(LayoutError::Malformed(
-                    "InsertField index out of bounds".into(),
-                ));
+            Parts::VectorChunks(chunks) => {
+                self.insert_vector_field(base.ty, chunks, index, replacement)
             }
+            _ => Err(LayoutError::Malformed(
+                "InsertField index out of bounds".into(),
+            )),
         }
-        Ok(base)
     }
 
     pub(super) fn repeat_phi_tree(

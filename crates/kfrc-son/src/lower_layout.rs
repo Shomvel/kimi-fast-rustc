@@ -31,6 +31,7 @@ mod variant_lanes;
 mod variant_scalar;
 mod variant_switch;
 mod variants;
+mod vector_chunks;
 mod whole_pack;
 
 use demand::{Demand, Key as DemandKey};
@@ -39,6 +40,7 @@ use std::collections::BTreeMap;
 
 use kfrc_body::{IntegerWidth, SizeAlign, TyId, TypeOracle, TypeShape};
 
+use crate::transforms::control::switches::{self, Membership};
 use crate::{FunctionGraph, GraphLevel, GraphState, NodeId, Opcode, ValueType};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +107,9 @@ pub struct LayoutStats {
     pub integer_switches_created: usize,
     pub integer_switch_cases_merged: usize,
     pub integer_switch_nodes_visited: usize,
+    pub integer_range_memberships: usize,
+    pub integer_bit_memberships: usize,
+    pub integer_unguarded_bit_memberships: usize,
     pub byte_ladders_grouped: usize,
     pub byte_ladder_cells_grouped: usize,
     pub byte_ladder_length_buckets: usize,
@@ -174,6 +179,10 @@ fn lower_validated(
     mut candidate: FunctionGraph,
     options: LayoutOptions,
 ) -> Result<(FunctionGraph, LayoutStats), LayoutError> {
+    static LAYOUT_TIMINGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace_timings = *LAYOUT_TIMINGS
+        .get_or_init(|| std::env::var("KFRC_LAYOUT_TIMINGS").as_deref() == Ok("1"));
+    let t0 = trace_timings.then(std::time::Instant::now);
     observation::erase_requirements(&mut candidate);
     ignored_abi::erase_ignored_transport(&mut candidate)?;
     let mut projections = projections::ProjectionIndex::new(&candidate);
@@ -182,10 +191,21 @@ fn lower_validated(
     let encoded_values = encoded::encoded_demands(&candidate);
     let demands = demand::analyze(&candidate);
     let owned_transport = owned_transport::select(&candidate, &demands);
+    let inspect_demands = demand::analyze_inspected(&candidate, &owned_transport);
     let array_transport = array_transport::select(&candidate, &owned_transport);
     let boundary_transport =
         boundary_transport::select(&candidate, &demands, &owned_transport, &encoded_values);
-    let whole_transport = transport::select(&candidate);
+    let whole_transport = transport::select(&candidate, &owned_transport);
+    let hybrid_owned = transport::select_hybrid_owned(
+        &candidate,
+        &demands,
+        &inspect_demands,
+        &whole_transport,
+        &owned_transport,
+        &encoded_values,
+    );
+    let membership = switches::membership_policy();
+    let t_pre = trace_timings.then(std::time::Instant::now);
     let mut lowering = LayoutLowering {
         graph: &mut candidate,
         projections,
@@ -195,6 +215,8 @@ fn lower_validated(
         array_transport,
         boundary_transport,
         whole_transport,
+        hybrid_owned,
+        track_enum_tag_ranges: membership == Membership::Typed,
         owned_phis: Vec::new(),
         stats: LayoutStats::default(),
         retired: Vec::new(),
@@ -206,17 +228,22 @@ fn lower_validated(
         unreachable_switch_edges,
         opaque_phis: Vec::new(),
         opaque_phi_regions: HashMap::default(),
+        region_effect_phis: None,
         lane_plans: HashMap::default(),
     };
     lowering.run()?;
+    let t_run = trace_timings.then(std::time::Instant::now);
     lowering.projections.write_stats(&mut lowering.stats);
     let mut stats = lowering.stats;
     candidate.level = GraphLevel::Layout;
     stats.private_lane_allocations = lane_promotion::run(&mut candidate);
+    let t_lane = trace_timings.then(std::time::Instant::now);
     let cleaned = cleanup::run(&mut candidate)?;
+    let t_clean1 = trace_timings.then(std::time::Instant::now);
     stats.range_tests_folded += cleaned.range_tests;
     stats.bitmasks_folded += cleaned.bitmasks;
     let packs = whole_pack::run(&mut candidate, options.max_unrolled_memory_bytes);
+    let t_pack = trace_timings.then(std::time::Instant::now);
     stats.whole_packs_combined = packs.groups;
     stats.whole_pack_byte_loads_removed = packs.byte_loads_removed;
     stats.whole_pack_payload_phis_removed = packs.payload_phis_removed;
@@ -226,6 +253,7 @@ fn lower_validated(
     // have retained their original guarded reads across the same joins.
     let threaded = crate::transforms::control::thread_variants::run(&mut candidate)
         .map_err(|error| LayoutError::Malformed(error.to_string()))?;
+    let t_thread = trace_timings.then(std::time::Instant::now);
     stats.layout_regions_threaded = threaded.regions_threaded;
     stats.layout_control_spines_collapsed = threaded.control_spines_collapsed;
     stats.layout_values_cloned = threaded.values_cloned;
@@ -237,8 +265,11 @@ fn lower_validated(
         stats.range_tests_folded += cleaned.range_tests;
         stats.bitmasks_folded += cleaned.bitmasks;
     }
+    let t_clean2 = trace_timings.then(std::time::Instant::now);
     static LOOP_PEEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LOOP_PEEL.get_or_init(|| std::env::var("KFRC_LOOP_PEEL").as_deref() != Ok("0")) {
+    if !candidate.is_cold
+        && *LOOP_PEEL.get_or_init(|| std::env::var("KFRC_LOOP_PEEL").as_deref() != Ok("0"))
+    {
         let peeled = peel::run(&mut candidate);
         stats.loops_peeled = peeled.loops;
         stats.loop_peel_nodes_added = peeled.nodes_added;
@@ -248,7 +279,12 @@ fn lower_validated(
             stats.bitmasks_folded += cleaned.bitmasks;
         }
     }
+    let t_peel = trace_timings.then(std::time::Instant::now);
+    // Branches into Unreachable have served as facts for threading and peeling;
+    // fold them away before switch formation and machine emission.
+    cleanup::run_final_unreachable(&mut candidate)?;
     let ladders = crate::transforms::control::byte_ladders::run(&mut candidate);
+    let t_ladder = trace_timings.then(std::time::Instant::now);
     stats.byte_ladders_grouped = ladders.ladders_grouped;
     stats.byte_ladder_cells_grouped = ladders.cells_grouped;
     stats.byte_ladder_length_buckets = ladders.length_buckets;
@@ -257,13 +293,19 @@ fn lower_validated(
     stats.byte_ladder_node_visits = ladders.node_visits;
     stats.byte_ladder_budget_exhausted = ladders.budget_exhausted;
     // Form machine dispatch only after the final proof-driven If rewrites.
-    let switches = crate::transforms::control::switches::run(&mut candidate);
+    let switches = switches::run(&mut candidate, membership);
+    let t_switch = trace_timings.then(std::time::Instant::now);
+    candidate.enum_tag_load_ranges = None;
     stats.integer_switches_created = switches.switches_created;
     stats.integer_switch_cases_merged = switches.cases_merged;
     stats.integer_switch_nodes_visited = switches.nodes_visited;
+    stats.integer_range_memberships = switches.range_memberships;
+    stats.integer_bit_memberships = switches.bit_memberships;
+    stats.integer_unguarded_bit_memberships = switches.unguarded_bit_memberships;
     // Permissions belong to S parameters and source calls (RS5.1 erasure
     // point). L parameters follow physical passing modes instead.
     candidate.arg_permissions.clear();
+    candidate.arg_field_permissions.clear();
     candidate.callee_permissions.clear();
     candidate.callee_attrs.clear();
     // Generated calls and address materialization change escape/provenance
@@ -271,6 +313,46 @@ fn lower_validated(
     // cannot license Local accesses after an address has reached a call.
     let facts = crate::analysis::memory::MemoryFacts::new(&candidate);
     crate::transforms::memory::partition::run(&mut candidate, &facts);
+    if let (
+        Some(t0),
+        Some(t_pre),
+        Some(t_run),
+        Some(t_lane),
+        Some(t_clean1),
+        Some(t_pack),
+        Some(t_thread),
+        Some(t_clean2),
+        Some(t_peel),
+        Some(t_ladder),
+        Some(t_switch),
+    ) = (
+        t0, t_pre, t_run, t_lane, t_clean1, t_pack, t_thread, t_clean2, t_peel, t_ladder, t_switch,
+    ) {
+        let total = t0.elapsed().as_secs_f64() * 1000.0;
+        if total >= 10.0 {
+            let ms = |a: std::time::Instant, b: std::time::Instant| {
+                b.saturating_duration_since(a).as_secs_f64() * 1000.0
+            };
+            let t_end = std::time::Instant::now();
+            eprintln!(
+                "KFRC_LAYOUT_TIMING {:.1}ms nodes={} pre={:.1} run={:.1} lane={:.1} clean1={:.1} pack={:.1} thread={:.1} clean2={:.1} peel={:.1} ladder={:.1} switch={:.1} part={:.1} fn={}",
+                total,
+                candidate.len(),
+                ms(t0, t_pre),
+                ms(t_pre, t_run),
+                ms(t_run, t_lane),
+                ms(t_lane, t_clean1),
+                ms(t_clean1, t_pack),
+                ms(t_pack, t_thread),
+                ms(t_thread, t_clean2),
+                ms(t_clean2, t_peel),
+                ms(t_peel, t_ladder),
+                ms(t_ladder, t_switch),
+                ms(t_switch, t_end),
+                candidate.symbol
+            );
+        }
+    }
     candidate.state = GraphState::Sealed;
     Ok((candidate, stats))
 }
@@ -317,6 +399,10 @@ enum Parts {
     Variant {
         variant: VariantScalar,
         variants: Vec<Vec<Value>>,
+        /// Optional private immutable snapshot backing the entire enum's bytes.
+        /// When present, whole-value materialization copies bytes directly
+        /// instead of branching over every variant and re-encoding leaves.
+        storage: Option<NodeId>,
     },
     /// A constructor owns only its active payload. Inactive fields become
     /// poison on demand; they never allocate a recursively expanded tree.
@@ -328,9 +414,11 @@ enum Parts {
     // Only created for loads whose original users all demand the tag. Keeping
     // this distinct prevents an incomplete enum from being materialized.
     VariantTag(VariantScalar),
-    // A captured physical tag, used only by semantic tag queries and proven
-    // refinements of payload fields represented by those same bytes.
+    /// A captured physical tag, used only by semantic tag queries and proven
+    /// refinements of payload fields represented by those same bytes.
     EncodedVariant(NodeId),
+    /// 1, 2, or 4 `u128` SSA chunks backing a 16-, 32-, or 64-byte integer SIMD vector.
+    VectorChunks(Vec<NodeId>),
 }
 
 struct LayoutLowering<'a> {
@@ -342,6 +430,8 @@ struct LayoutLowering<'a> {
     array_transport: HashSet<TyId>,
     boundary_transport: boundary_transport::Certificates,
     whole_transport: HashSet<NodeId>,
+    hybrid_owned: HashMap<NodeId, Demand>,
+    track_enum_tag_ranges: bool,
     owned_phis: Vec<owned_transport::OwnedPhiInit>,
     stats: LayoutStats,
     retired: Vec<NodeId>,
@@ -354,6 +444,8 @@ struct LayoutLowering<'a> {
     unreachable_switch_edges: HashMap<NodeId, NodeId>,
     opaque_phis: Vec<maybe_uninit::OpaquePhiCopy>,
     opaque_phi_regions: HashMap<NodeId, NodeId>,
+    /// Lazily seeded map of `Region -> existing Effect Phi` to avoid O(N) scans.
+    region_effect_phis: Option<HashMap<NodeId, NodeId>>,
     lane_plans: HashMap<TyId, Option<std::rc::Rc<variant_lanes::LanePlan>>>,
 }
 
@@ -556,11 +648,7 @@ impl LayoutLowering<'_> {
     }
 
     fn composite(&self, ty: TyId) -> bool {
-        self.graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
+        self.graph.oracle.semantic().is_opaque_union(ty)
             || self.graph.oracle.semantic().is_enum(ty)
             || self.graph.oracle.semantic().is_product(ty)
                 && !matches!(self.graph.oracle.shape(ty), TypeShape::Unit)

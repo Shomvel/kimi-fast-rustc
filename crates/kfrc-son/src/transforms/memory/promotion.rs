@@ -101,6 +101,9 @@ pub fn run(graph: &mut FunctionGraph, candidates: Option<&HashSet<u32>>) -> Prom
     {
         return stats;
     }
+    if !graph.ids().any(|node| graph.op(node) == Opcode::LocalSlot) {
+        return stats;
+    }
     graph.resolve_edges();
     let facts = MemoryFacts::new(graph);
     stats.node_visits += facts.node_visits;

@@ -201,11 +201,14 @@ impl Summary {
     }
 
     pub fn record(&mut self, row: Row) {
+        if row.outcome == "published" {
+            self.published += 1;
+        }
         if !self.detailed {
             return;
         }
         match row.outcome {
-            "published" => self.published += 1,
+            "published" => {}
             "recursive" => self.recursive += 1,
             "private_reference" => self.private_reference += 1,
             "profitability_growth" => self.profitability_growth += 1,

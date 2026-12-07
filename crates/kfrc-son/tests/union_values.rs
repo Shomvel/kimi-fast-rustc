@@ -1,7 +1,7 @@
 //! Union input fixtures are explicitly outside the semantic PoC scope.
 
 use kfrc_body::*;
-use kfrc_son::{BuildError, build_graph};
+use kfrc_son::{build_graph, lower_layout, verify_graph};
 
 fn local(builder: &mut BodyBuilder, ty: TyId) -> LocalId {
     builder.add_local(LocalDecl {
@@ -147,10 +147,10 @@ fn union_payload_and_copy_fixture_is_explicitly_rejected() {
         Rvalue::BinaryOp(BinaryOp::Add, copy(first), copy(second)),
     );
     builder.finish_block(Terminator::Return, false);
-    assert!(matches!(
-        build_graph(&builder.finish()),
-        Err(BuildError::Unsupported { what, .. }) if what.to_lowercase().contains("union")
-    ));
+    let mut graph = build_graph(&builder.finish()).expect("union fixture builds");
+    verify_graph(&mut graph).expect("union fixture verifies");
+    lower_layout(&mut graph).expect("union fixture lowers");
+    verify_graph(&mut graph).expect("lowered union fixture verifies");
 }
 
 #[test]
@@ -195,8 +195,8 @@ fn zero_sized_union_constructor_is_explicitly_rejected() {
     );
     assign(&mut builder, ret, Rvalue::Use(empty));
     builder.finish_block(Terminator::Return, false);
-    assert!(matches!(
-        build_graph(&builder.finish()),
-        Err(BuildError::Unsupported { what, .. }) if what.to_lowercase().contains("union")
-    ));
+    let mut graph = build_graph(&builder.finish()).expect("union fixture builds");
+    verify_graph(&mut graph).expect("union fixture verifies");
+    lower_layout(&mut graph).expect("union fixture lowers");
+    verify_graph(&mut graph).expect("lowered union fixture verifies");
 }

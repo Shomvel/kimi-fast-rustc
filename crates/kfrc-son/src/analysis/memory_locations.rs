@@ -167,16 +167,98 @@ impl MemoryLocations {
     /// Lifetime operations target the allocation root and affect every field.
     /// Different SSA roots alone do not prove different allocations: duplicate
     /// LocalSlot nodes with the same source-local identity alias each other.
+    ///
+    /// RSU-2.1 / RSU-2.2: proves disjointness for:
+    /// - distinct LocalSlots;
+    /// - an unescaped LocalSlot vs any parameter, static, or call result;
+    /// - distinct static `SymbolAddress` objects (when not both mergeable unnamed consts);
+    /// - an `ArgPermission::Unique` (`&mut T`, `T: Unpin`) parameter vs any other
+    ///   parameter, static `SymbolAddress`, or frame `LocalSlot`.
     pub fn separate_allocations(&self, graph: &FunctionGraph, a: NodeId, b: NodeId) -> bool {
-        let roots = (
-            self.facts.root(graph.resolve(a)),
-            self.facts.root(graph.resolve(b)),
-        );
-        let (Some(a), Some(b)) = roots else {
+        let a_res = graph.resolve(a);
+        let b_res = graph.resolve(b);
+        let root_a = self.facts.root(a_res);
+        let root_b = self.facts.root(b_res);
+        let local_a = root_a.and_then(|r| self.facts.local_identity(r));
+        let local_b = root_b.and_then(|r| self.facts.local_identity(r));
+        if let (Some(la), Some(lb)) = (local_a, local_b) {
+            return la != lb;
+        }
+        // Distinct non-mergeable SymbolAddresses (RSU-2.1).
+        if let (Some(ra), Some(rb)) = (root_a, root_b)
+            && graph.op(ra) == Opcode::SymbolAddress
+            && graph.op(rb) == Opcode::SymbolAddress
+        {
+            if let (Some((sa, _)), Some((sb, _))) = (
+                graph.symbols.get(graph.payload(ra) as usize),
+                graph.symbols.get(graph.payload(rb) as usize),
+            ) && sa != sb
+            {
+                let oa = graph.data_object(sa);
+                let ob = graph.data_object(sb);
+                if oa.is_some_and(|o| o.writable || !o.unnamed_address)
+                    || ob.is_some_and(|o| o.writable || !o.unnamed_address)
+                {
+                    return true;
+                }
+            }
+        }
+        // Unescaped LocalSlot vs any non-local pointer (RSU-2.1). Because
+        // `MemoryFacts` traces every safe address projection from each
+        // `LocalSlot` and marks the local escaped on any other use, no node
+        // outside `{ n | local_identity(root(n)) == Some(la) }` can alias `la`.
+        if let Some(la) = local_a
+            && self.facts.is_unescaped_local(la)
+            && local_b != Some(la)
+        {
+            return true;
+        }
+        if let Some(lb) = local_b
+            && self.facts.is_unescaped_local(lb)
+            && local_a != Some(lb)
+        {
+            return true;
+        }
+        let param_a = super::parameter_source(graph, a_res);
+        let param_b = super::parameter_source(graph, b_res);
+        // ArgPermission::Unique (`&mut T` / `Box<T, Global>` where `T: Unpin`,
+        // or direct Unique field of a value-passed aggregate) noalias (RSU-2.2 / RSU-4).
+        let is_unique = |p: super::ParameterSource| {
+            matches!(
+                super::parameter_permission(graph, p),
+                ArgPermission::Unique { .. }
+            )
+        };
+        if let Some(pa) = param_a
+            && is_unique(pa)
+        {
+            if param_b.is_some_and(|pb| pb != pa)
+                || local_b.is_some()
+                || root_b.is_some_and(|r| graph.op(r) == Opcode::SymbolAddress)
+            {
+                return true;
+            }
+        }
+        if let Some(pb) = param_b
+            && is_unique(pb)
+        {
+            if param_a.is_some_and(|pa| pa != pb)
+                || local_a.is_some()
+                || root_a.is_some_and(|r| graph.op(r) == Opcode::SymbolAddress)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_non_write_escaped_local_addr(&self, graph: &FunctionGraph, addr: NodeId) -> bool {
+        let Some(root) = self.facts.root(graph.resolve(addr)) else {
             return false;
         };
-        matches!((self.facts.local_identity(a), self.facts.local_identity(b)),
-            (Some(a), Some(b)) if a != b)
+        self.facts
+            .local_identity(root)
+            .is_some_and(|local| self.facts.is_non_write_escaped_local(local))
     }
 
     /// The byte version alone is not enough for typed snapshot forwarding:
@@ -225,13 +307,91 @@ impl MemoryLocations {
                     ArgPermission::Unique { dereferenceable: Some(bytes) } if end <= bytes
                 )
             }
-            _ => false,
+            _ => {
+                // RSU-4: `Box<T, Global>` or direct `Unique` field of an aggregate parameter.
+                super::parameter_source(graph, place.root).is_some_and(|src| {
+                    matches!(
+                        super::parameter_permission(graph, src),
+                        ArgPermission::Unique { dereferenceable: Some(bytes) } if end <= bytes
+                    )
+                })
+            }
+        }
+    }
+
+    /// Static dereferenceability for speculative read hoisting (RSU-5.1 Load LICM).
+    /// Returns true only when reading `[offset, offset + size)` from `address` is
+    /// guaranteed not to fault at function entry / loop preheader:
+    /// - an unescaped `LocalSlot` whose allocation covers `[offset, offset + size)` (and live at `at`);
+    /// - an immutable non-TLS static `SymbolAddress` whose DataObject covers `[offset, offset + size)`;
+    /// - a `Frozen`/`Unique` parameter (or `Box`/field) with `dereferenceable >= offset + size`.
+    pub fn dereferenceable_read(
+        &mut self,
+        graph: &FunctionGraph,
+        address: NodeId,
+        at: NodeId,
+    ) -> bool {
+        let Some(place) = self.location(graph, address) else {
+            return false;
+        };
+        let Some(end) = place.offset.checked_add(place.size) else {
+            return false;
+        };
+        match graph.op(place.root) {
+            Opcode::LocalSlot => {
+                let Some(root_ty) = graph.rust_type(place.root) else {
+                    return false;
+                };
+                let Some(pointee) = graph.oracle.semantic().thin_pointee(root_ty) else {
+                    return false;
+                };
+                let Some(layout) = graph.oracle.size_align(pointee) else {
+                    return false;
+                };
+                let Some(local) = self.facts.local_identity(place.root) else {
+                    return false;
+                };
+                end <= layout.size
+                    && self.facts.is_non_write_escaped_local(local)
+                    && self.live_local(graph, place.root, at)
+            }
+            Opcode::SymbolAddress => graph
+                .symbols
+                .get(graph.payload(place.root) as usize)
+                .and_then(|(sym, sym_off)| {
+                    let obj = graph.data_object(sym)?;
+                    if obj.writable || obj.thread_local || *sym_off < 0 {
+                        return None;
+                    }
+                    let total = (*sym_off as u64).checked_add(end)?;
+                    Some(total <= obj.bytes.len() as u64)
+                })
+                .unwrap_or(false),
+            _ => {
+                // Only when `place.root` itself is the direct parameter/field root
+                // (not a pointer loaded from memory or a Phi over unrelated bases).
+                if matches!(graph.op(place.root), Opcode::Phi) {
+                    return false;
+                }
+                super::parameter_source(graph, place.root).is_some_and(|src| match super::parameter_permission(graph, src) {
+                    ArgPermission::Frozen {
+                        dereferenceable: Some(bytes),
+                    }
+                    | ArgPermission::Unique {
+                        dereferenceable: Some(bytes),
+                    } => end <= bytes,
+                    _ => false,
+                })
+            }
         }
     }
 
     fn live_local(&mut self, graph: &FunctionGraph, root: NodeId, at: NodeId) -> bool {
         let mut control = graph.resolve(graph.control(at));
         for _ in 0..64 {
+            if control.is_none() {
+                return false;
+            }
             self.node_visits += 1;
             if control == graph.start {
                 return true; // Invocation-local storage starts live.

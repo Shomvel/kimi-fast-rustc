@@ -171,7 +171,9 @@ fn rewrite_demanded(graph: &mut FunctionGraph, node: NodeId) -> Option<(NodeId, 
 
 fn rewrite_exact(graph: &mut FunctionGraph, node: NodeId) -> Option<(NodeId, bool)> {
     let ty = graph.rust_type(node)?;
-    let result = integer(graph, ty)?;
+    let Some(result) = integer(graph, ty) else {
+        return rewrite_u128(graph, node, ty);
+    };
     if let Some(bits) = fold(graph, node) {
         Some((
             graph.add_constant(u128::from(result.normalize(bits)), ty),
@@ -332,6 +334,129 @@ pub(crate) fn constant(graph: &FunctionGraph, node: NodeId) -> Option<u64> {
     }
     let scalar = integer(graph, graph.rust_type(node)?)?;
     Some(scalar.normalize(graph.constant_value(node) as u64))
+}
+
+fn const_any_int(graph: &FunctionGraph, node: NodeId) -> Option<(u128, u8, bool)> {
+    let node = graph.resolve(node);
+    if graph.op(node) != Opcode::Const {
+        return None;
+    }
+    let ty = graph.rust_type(node)?;
+    let (bits, signed) = match graph.oracle.shape(ty) {
+        TypeShape::Bool => (1, false),
+        TypeShape::Char => (32, false),
+        TypeShape::Int { width, signed } => (width.bits(64), *signed),
+        _ => return None,
+    };
+    let mask = if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    Some((graph.constant_value(node) & mask, bits, signed))
+}
+
+fn sign_extend_u128(value: u128, bits: u8) -> u128 {
+    if bits >= 128 {
+        value
+    } else {
+        let shift = 128 - u32::from(bits);
+        (((value << shift) as i128) >> shift) as u128
+    }
+}
+
+/// Constant folding and poison-preserving identities for 128-bit integers
+/// (including lowered 128-bit SIMD vector packs such as `_mm_set_epi64x`).
+fn rewrite_u128(graph: &mut FunctionGraph, node: NodeId, ty: TyId) -> Option<(NodeId, bool)> {
+    let TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W128,
+        ..
+    } = graph.oracle.shape(ty)
+    else {
+        return None;
+    };
+    if !graph.control(node).is_none() {
+        return None;
+    }
+    use Opcode::*;
+    let op = graph.op(node);
+    let payload = graph.payload(node);
+    let inputs = graph.inputs(node);
+    match op {
+        IntCast if payload == 0 && inputs.len() == 1 => {
+            let (val, src_bits, src_signed) = const_any_int(graph, inputs[0])?;
+            let folded = if src_signed {
+                sign_extend_u128(val, src_bits)
+            } else {
+                val
+            };
+            Some((graph.add_constant(folded, ty), true))
+        }
+        BitNot if payload == 0 && inputs.len() == 1 => {
+            let (a, _, _) = const_any_int(graph, inputs[0])?;
+            Some((graph.add_constant(!a, ty), true))
+        }
+        Negate if payload == 0 && inputs.len() == 1 => {
+            let (a, _, _) = const_any_int(graph, inputs[0])?;
+            Some((graph.add_constant(a.wrapping_neg(), ty), true))
+        }
+        BitOr | BitAnd | BitXor | Add | Sub | Mul | ShiftLeft | ShiftRightLogical
+        | ShiftRightArithmetic
+            if inputs.len() == 2 =>
+        {
+            let left = graph.resolve(inputs[0]);
+            let right = graph.resolve(inputs[1]);
+            let a = const_any_int(graph, left).map(|(v, _, _)| v);
+            let b = const_any_int(graph, right).map(|(v, _, _)| v);
+            let disjoint = crate::ArithmeticFlags::DISJOINT;
+            let in_range = crate::ArithmeticFlags::AMOUNT_IN_RANGE;
+            if let (Some(av), Some(bv)) = (a, b) {
+                let folded = match op {
+                    BitOr if payload == 0 || (payload == disjoint && (av & bv) == 0) => {
+                        Some(av | bv)
+                    }
+                    BitAnd if payload == 0 => Some(av & bv),
+                    BitXor if payload == 0 => Some(av ^ bv),
+                    Add if payload == 0 => Some(av.wrapping_add(bv)),
+                    Sub if payload == 0 => Some(av.wrapping_sub(bv)),
+                    Mul if payload == 0 => Some(av.wrapping_mul(bv)),
+                    ShiftLeft if payload == 0 || (payload == in_range && bv < 128) => {
+                        Some(av.wrapping_shl((bv & 127) as u32))
+                    }
+                    ShiftRightLogical if payload == 0 || (payload == in_range && bv < 128) => {
+                        Some(av.wrapping_shr((bv & 127) as u32))
+                    }
+                    ShiftRightArithmetic if payload == 0 || (payload == in_range && bv < 128) => {
+                        Some(((av as i128).wrapping_shr((bv & 127) as u32)) as u128)
+                    }
+                    _ => None,
+                };
+                if let Some(val) = folded {
+                    return Some((graph.add_constant(val, ty), true));
+                }
+            }
+            // Poison-preserving identities: keep the non-constant operand intact.
+            let replacement = match op {
+                BitOr if (payload == 0 || payload == disjoint) && b == Some(0) => left,
+                BitOr if (payload == 0 || payload == disjoint) && a == Some(0) => right,
+                Add | BitXor if payload == 0 && b == Some(0) => left,
+                Add | BitXor if payload == 0 && a == Some(0) => right,
+                Sub if payload == 0 && b == Some(0) => left,
+                ShiftLeft | ShiftRightLogical | ShiftRightArithmetic
+                    if (payload == 0 || payload == in_range) && b == Some(0) =>
+                {
+                    left
+                }
+                Mul if payload == 0 && b == Some(1) => left,
+                Mul if payload == 0 && a == Some(1) => right,
+                BitAnd if payload == 0 && b == Some(u128::MAX) => left,
+                BitAnd if payload == 0 && a == Some(u128::MAX) => right,
+                _ => return None,
+            };
+            (graph.rust_type(replacement) == Some(ty)).then_some((replacement, false))
+        }
+        _ => None,
+    }
 }
 
 fn fold(graph: &FunctionGraph, node: NodeId) -> Option<u64> {
@@ -519,3 +644,146 @@ fn identity(graph: &FunctionGraph, node: NodeId, ty: TyId, scalar: Integer) -> O
 #[cfg(test)]
 #[path = "instcombine/overflow_tests.rs"]
 mod overflow_tests;
+
+#[cfg(test)]
+mod u128_tests {
+    use super::run;
+    use crate::ArithmeticFlags;
+    use crate::graph::{FunctionGraph, GraphLevel, NodeId, Opcode, ValueType};
+    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
+
+    #[test]
+    fn u128_constant_folding_and_identities_preserve_poison() {
+        let mut types = RecordedTypes::new();
+        let u64_ty = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let u128_ty = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W128,
+                signed: false,
+            },
+            Some(SizeAlign {
+                size: 16,
+                align: 16,
+            }),
+        );
+        let mut graph = FunctionGraph::new(
+            "u128_pack",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            types,
+        );
+        graph.level = GraphLevel::Layout;
+        graph.start = graph.add_node(
+            Opcode::Start,
+            NodeId::NONE,
+            &[],
+            0,
+            ValueType::Tuple(vec![
+                ValueType::Control,
+                ValueType::Effect,
+                ValueType::Rust(u128_ty),
+            ]),
+        );
+        let ctrl = graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[graph.start],
+            0,
+            ValueType::Control,
+        );
+        let mem = graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[graph.start],
+            1,
+            ValueType::Effect,
+        );
+        let arg = graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[graph.start],
+            2,
+            ValueType::Rust(u128_ty),
+        );
+        // Simulate `_mm_set_epi64x(0x01c6e41596, 0x0154442bd4)` + `| 0` identity.
+        let hi64 = graph.add_constant(0x01c6_e415_96, u64_ty);
+        let lo64 = graph.add_constant(0x0154_442b_d4, u64_ty);
+        let hi128 = graph.add_node(
+            Opcode::IntCast,
+            NodeId::NONE,
+            &[hi64],
+            0,
+            ValueType::Rust(u128_ty),
+        );
+        let lo128 = graph.add_node(
+            Opcode::IntCast,
+            NodeId::NONE,
+            &[lo64],
+            0,
+            ValueType::Rust(u128_ty),
+        );
+        let sh64 = graph.add_constant(64, u128_ty);
+        let shifted = graph.add_node(
+            Opcode::ShiftLeft,
+            NodeId::NONE,
+            &[hi128, sh64],
+            ArithmeticFlags::AMOUNT_IN_RANGE,
+            ValueType::Rust(u128_ty),
+        );
+        let packed = graph.add_node(
+            Opcode::BitOr,
+            NodeId::NONE,
+            &[shifted, lo128],
+            ArithmeticFlags::DISJOINT,
+            ValueType::Rust(u128_ty),
+        );
+        let zero = graph.add_constant(0, u128_ty);
+        let arg_or_zero = graph.add_node(
+            Opcode::BitOr,
+            NodeId::NONE,
+            &[arg, zero],
+            ArithmeticFlags::DISJOINT,
+            ValueType::Rust(u128_ty),
+        );
+        // Poisonous disjoint OR (overlapping bits) must NOT fold.
+        let bad_disjoint = graph.add_node(
+            Opcode::BitOr,
+            NodeId::NONE,
+            &[lo128, lo128],
+            ArithmeticFlags::DISJOINT,
+            ValueType::Rust(u128_ty),
+        );
+        let xored = graph.add_node(
+            Opcode::BitXor,
+            NodeId::NONE,
+            &[packed, arg_or_zero],
+            0,
+            ValueType::Rust(u128_ty),
+        );
+        let _ret = graph.add_node(
+            Opcode::Return,
+            ctrl,
+            &[mem, xored],
+            0,
+            ValueType::Control,
+        );
+
+        let stats = run(&mut graph);
+        assert!(stats.constants_folded >= 4);
+        let expected = (0x01c6_e415_96u128 << 64) | 0x0154_442b_d4u128;
+        let resolved_packed = graph.resolve(packed);
+        assert_eq!(graph.op(resolved_packed), Opcode::Const);
+        assert_eq!(graph.constant_value(resolved_packed), expected);
+        assert_eq!(graph.resolve(arg_or_zero), arg);
+        assert_eq!(graph.op(graph.resolve(bad_disjoint)), Opcode::BitOr);
+    }
+}

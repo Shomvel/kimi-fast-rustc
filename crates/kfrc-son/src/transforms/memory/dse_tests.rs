@@ -551,12 +551,18 @@ fn range_queries_distinguish_overlap_unknown_indices_unions_and_storage_lifetime
     );
     let union = f.local(0, union);
     let union_field = f.field(union, 0);
+    let union_field_other = f.field(union, 1);
     let mut locations = MemoryLocations::new(&f.graph);
     assert!(locations.disjoint(&f.graph, left, right));
     assert!(!locations.disjoint(&f.graph, left, overlap));
     assert!(!locations.disjoint(&f.graph, left, dynamic));
     assert!(!locations.disjoint(&f.graph, left, unknown_pointer));
-    assert!(!locations.disjoint(&f.graph, left, union_field));
+    // Union fields on the same allocation never prove disjointness or a
+    // single byte-range location, while an unescaped local allocation is
+    // disjoint from a function parameter (RSU-2.1).
+    assert!(locations.location(&f.graph, union_field).is_none());
+    assert!(!locations.disjoint(&f.graph, union_field, union_field_other));
+    assert!(locations.disjoint(&f.graph, left, union_field));
     assert!(!locations.separate_allocations(&f.graph, left, right));
 }
 
@@ -809,13 +815,9 @@ fn unsupported_index_width_is_rejected_by_s_and_by_the_standalone_range_query() 
         0,
         ValueType::Control,
     );
-    // This checks analysis conservatism outside the supported S subset. It
-    // must never be presented as a verified semantic execution fixture.
-    let error = verify_graph(&mut f.graph).unwrap_err();
-    assert!(
-        matches!(error, crate::VerifyError::TypeMismatch { node, detail }
-        if node == index && detail == "type is outside the specialized value graph subset")
-    );
+    // W128 indices are valid in S, while MemoryLocations remains conservative
+    // above 64-bit offsets.
+    verify_graph(&mut f.graph).expect("u128 index is valid in S");
     let mut locations = MemoryLocations::new(&f.graph);
     assert_eq!(locations.location(&f.graph, address), None);
     assert!(!locations.disjoint(&f.graph, address, base));

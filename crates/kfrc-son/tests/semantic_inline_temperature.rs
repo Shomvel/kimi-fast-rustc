@@ -479,3 +479,26 @@ fn sole_and_strong_inline_exceptions_do_not_spend_hot_credit() {
         equivalent_loop(&before, &f.graph, &sources);
     }
 }
+
+#[test]
+fn cold_callees_in_hot_loops_do_not_receive_hot_growth_budget() {
+    let mut cold = Function::new("cold_helper", 2);
+    cold.graph.is_cold = true;
+    let mut value = cold.args[0];
+    for _ in 0..24 {
+        value = cold.node(Opcode::BitXor, &[value, cold.args[1]], 0, cold.word);
+        value = cold.node(Opcode::Mul, &[value, cold.args[1]], 0, cold.word);
+    }
+    cold.ret(value);
+    cold.verify();
+
+    let mut f = loop_caller(&cold.graph);
+    let before = f.graph.clone();
+    let sources = HashMap::from_iter([(cold.graph.symbol.clone(), cold.graph)]);
+    let stats = optimize(&mut f, &sources, POLICY, InlineBudget::default());
+    assert_eq!(stats.calls_inlined, 0, "{stats:?}");
+    assert_eq!(stats.decisions[0].temperature, InlineTemperature::Ordinary);
+    assert_eq!(stats.decisions[0].rejection, Some(InlineSkip::Cost));
+    f.verify();
+    equivalent_loop(&before, &f.graph, &sources);
+}

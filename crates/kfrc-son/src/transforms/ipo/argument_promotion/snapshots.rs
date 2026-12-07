@@ -82,7 +82,7 @@ pub(super) fn valid_accesses<'a>(
 /// new parameter. Wide shared str/slice references use their existing two-lane
 /// value representation; aggregate, vtable and cast transports stay excluded.
 pub(super) fn transport(graph: &FunctionGraph, ty: TyId) -> Option<PassMode> {
-    if !enabled() || graph.oracle.semantic().maybe_uninit_inner(ty).is_some() {
+    if !enabled() || graph.oracle.semantic().is_opaque_union(ty) {
         return None;
     }
     match *graph.oracle.semantic().shape(ty) {

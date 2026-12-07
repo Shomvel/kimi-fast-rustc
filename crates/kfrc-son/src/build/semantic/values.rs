@@ -29,18 +29,13 @@ impl Builder<'_> {
                 } = kind
                 {
                     if *union_ty != ty
-                        || self
-                            .graph
-                            .oracle
-                            .semantic()
-                            .maybe_uninit_inner(ty)
-                            .is_none()
+                        || !self.graph.oracle.semantic().is_opaque_union(ty)
                     {
-                        return self.unsupported("union construction is outside the semantic path");
+                        return self.unsupported("union construction requires a union type");
                     }
                     if operands.len() != 1 {
                         return self
-                            .unsupported("MaybeUninit constructor requires one selected field");
+                            .unsupported("union constructor requires one selected field");
                     }
                     let field_ty = self
                         .graph
@@ -49,13 +44,13 @@ impl Builder<'_> {
                         .field_type(ty, None, field.0)
                         .ok_or_else(|| BuildError::Unsupported {
                             block: self.current_block,
-                            what: "MaybeUninit constructor has invalid field".into(),
+                            what: "union constructor has invalid field".into(),
                         })?;
                     if field_ty != self.operand_type(&operands[0]) {
-                        return self.unsupported("MaybeUninit constructor field type mismatch");
+                        return self.unsupported("union constructor field type mismatch");
                     }
                     let value = self.operand(&operands[0], block, control)?;
-                    return self.maybe_uninit_pack(value, ty, field_ty, block, control);
+                    return self.union_pack(value, ty, field_ty, block, control);
                 }
                 let variant = match kind {
                     AggregateKind::Adt { variant, .. }
@@ -225,7 +220,26 @@ impl Builder<'_> {
                     Ok(self.pointer_cast(address.address, ty))
                 }
             }
-            Rvalue::ThreadLocalRef { .. } => self.unsupported("TLS is outside the semantic path"),
+            Rvalue::ThreadLocalRef { symbol } => {
+                let effect = self.read_variable(self.effect, block);
+                let payload = self.graph.symbols.len() as u32;
+                self.graph.symbols.push((symbol.clone(), 0));
+                let node = self.graph.add_node(
+                    Opcode::ThreadLocalAddress,
+                    *control,
+                    &[effect],
+                    payload,
+                    ValueType::Tuple(vec![
+                        ValueType::Control,
+                        ValueType::Effect,
+                        ValueType::Rust(ty),
+                    ]),
+                );
+                *control = self.projection(node, 0, ValueType::Control);
+                let effect = self.projection(node, 1, ValueType::Effect);
+                self.write_variable(self.effect, block, effect);
+                Ok(self.projection(node, 2, ValueType::Rust(ty)))
+            }
             Rvalue::BinaryOp(BinaryOp::Offset, lhs, rhs) => {
                 let pointer = self.operand(lhs, block, control)?;
                 let index = self.operand(rhs, block, control)?;

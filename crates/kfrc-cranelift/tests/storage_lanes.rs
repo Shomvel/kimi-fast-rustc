@@ -728,3 +728,248 @@ fn storage_with_an_observed_address_stays_in_memory() {
     assert_eq!(instructions(&text, "load"), 1, "{text}");
     assert_eq!(instructions(&text, "store"), 1, "{text}");
 }
+
+/// A 16-byte stack slot initialized via `memcpy` from read-only zero data,
+/// overwritten via `memcpy` from a runtime pointer, and loaded into a
+/// `Simd128` op promotes to a native `i8x16` SSA lane with zero frame storage
+/// and zero stores.
+#[test]
+fn simd128_stack_slot_promotes_to_xmm_lane_without_stack_traffic() {
+    use kfrc_body::{DataBinding, DataObject, Mutability, Simd128Op};
+
+    let mut table = RecordedTypes::new();
+    let u8_ty = table.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let u64_ty = table.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let u128_ty = table.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W128,
+            signed: false,
+        },
+        Some(SizeAlign {
+            size: 16,
+            align: 16,
+        }),
+    );
+    let ptr_u8 = table.intern(
+        TypeShape::RawPointer {
+            pointee: u8_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let slot_place = table.intern(
+        TypeShape::PlaceAddress { pointee: u128_ty },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+
+    let mut graph = FunctionGraph::new(
+        "simd_slot_promote",
+        FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        table,
+    );
+    graph.level = GraphLevel::Layout;
+    graph.start = graph.add_node(
+        Opcode::Start,
+        NodeId::NONE,
+        &[],
+        0,
+        ValueType::Tuple(vec![
+            ValueType::Control,
+            ValueType::Effect,
+            ValueType::Rust(ptr_u8),
+        ]),
+    );
+    graph.data_objects.push(DataObject {
+        symbol: "zeros16".into(),
+        binding: DataBinding::Local,
+        bytes: vec![0u8; 16],
+        align: 16,
+        writable: false,
+        thread_local: false,
+        unnamed_address: true,
+        relocations: vec![],
+    });
+    let ctrl = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[graph.start],
+        0,
+        ValueType::Control,
+    );
+    let mem0 = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[graph.start],
+        1,
+        ValueType::Effect,
+    );
+    let src_ptr = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[graph.start],
+        2,
+        ValueType::Rust(ptr_u8),
+    );
+    let slot_idx = graph.stack_slots.len() as u32;
+    graph.stack_slots.push(SizeAlign {
+        size: 16,
+        align: 16,
+    });
+    let slot = graph.add_node(
+        Opcode::StackSlot,
+        NodeId::NONE,
+        &[],
+        slot_idx,
+        ValueType::Rust(slot_place),
+    );
+    let sym_zero = graph.symbols.len() as u32;
+    graph.symbols.push(("zeros16".into(), 0));
+    let ro_zero = graph.add_node(
+        Opcode::SymbolAddress,
+        NodeId::NONE,
+        &[],
+        sym_zero,
+        ValueType::Rust(ptr_u8),
+    );
+    let memcpy_id = graph.callees.len() as u32;
+    graph.callees.push(CallTarget {
+        symbol: "memcpy".into(),
+        abi: FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+    });
+    let sixteen = graph.add_constant(16, u64_ty);
+    // 1. Copy [0u8; 16] from rodata into slot (dead once overwritten).
+    let copy0 = graph.add_node(
+        Opcode::Call,
+        ctrl,
+        &[mem0, slot, ro_zero, sixteen],
+        memcpy_id,
+        ValueType::Tuple(vec![
+            ValueType::Control,
+            ValueType::Effect,
+            ValueType::Rust(ptr_u8),
+        ]),
+    );
+    let ctrl1 = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[copy0],
+        0,
+        ValueType::Control,
+    );
+    let mem1 = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[copy0],
+        1,
+        ValueType::Effect,
+    );
+    // 2. Copy 16 bytes from runtime `src_ptr` into slot.
+    let copy1 = graph.add_node(
+        Opcode::Call,
+        ctrl1,
+        &[mem1, slot, src_ptr, sixteen],
+        memcpy_id,
+        ValueType::Tuple(vec![
+            ValueType::Control,
+            ValueType::Effect,
+            ValueType::Rust(ptr_u8),
+        ]),
+    );
+    let ctrl2 = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[copy1],
+        0,
+        ValueType::Control,
+    );
+    let mem2 = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[copy1],
+        1,
+        ValueType::Effect,
+    );
+    // 3. Load 16 bytes from slot and feed into a Simd128 op.
+    let ld = graph.add_node(
+        Opcode::Load,
+        ctrl2,
+        &[mem2, slot],
+        0,
+        ValueType::Tuple(vec![
+            ValueType::Control,
+            ValueType::Effect,
+            ValueType::Rust(u128_ty),
+        ]),
+    );
+    let ctrl3 = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[ld],
+        0,
+        ValueType::Control,
+    );
+    let mem3 = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[ld],
+        1,
+        ValueType::Effect,
+    );
+    let loaded = graph.add_node(
+        Opcode::Projection,
+        NodeId::NONE,
+        &[ld],
+        2,
+        ValueType::Rust(u128_ty),
+    );
+    let k = graph.add_constant(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128, u128_ty);
+    let xored = graph.add_node(
+        Opcode::Simd128,
+        NodeId::NONE,
+        &[loaded, k],
+        Simd128Op::BitXor.to_payload(),
+        ValueType::Rust(u128_ty),
+    );
+    let low = graph.add_node(
+        Opcode::IntCast,
+        NodeId::NONE,
+        &[xored],
+        0,
+        ValueType::Rust(u64_ty),
+    );
+    graph.add_node(Opcode::Return, ctrl3, &[mem3, low], 0, ValueType::Control);
+    verify_graph(&mut graph).unwrap();
+
+    let text = clif(&graph, true);
+    assert_eq!(count(&text, "ss0"), 0, "expected zero stack slots:\n{text}");
+    assert_eq!(instructions(&text, "store"), 0, "expected zero stores:\n{text}");
+    assert_eq!(
+        instructions(&text, "load"),
+        1,
+        "expected only the single runtime 16-byte load:\n{text}"
+    );
+    assert!(
+        text.contains("load.i8x16"),
+        "expected native 16-byte SIMD load:\n{text}"
+    );
+}

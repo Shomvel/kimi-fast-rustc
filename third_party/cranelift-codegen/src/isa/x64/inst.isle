@@ -94,6 +94,14 @@
                      (rhs Xmm)
                      (dst WritableXmm))
 
+       ;; kfrc: inline 2-address 128-bit XMM binary op (dst reuses lhs).
+       ;; op: 0..=3 = pclmulqdq imm={0x00,0x01,0x10,0x11}, 4 = pshufb,
+       ;;     5 = pmaddubsw, 6 = pmaddwd, 7 = psadbw.
+       (KfrcSimd128Bin (op u8)
+                       (lhs Xmm)
+                       (rhs Xmm)
+                       (dst WritableXmm))
+
        ;; =========================================
        ;; Control flow instructions.
 
@@ -3896,6 +3904,13 @@
 ;; manually used.
 (rule 1 (is_nonzero_band (ty_32_or_64 ty) a (ishl _ (u64_from_iconst 1) b))
   (CondResult.CC (x64_bt ty (put_in_gpr a) b) (CC.B)))
+
+;; The optimizer puts a constant bitmap on the right of `band`. Prefer
+;; materializing that constant and testing it with BT to materializing 1,
+;; shifting by CL, and testing the result with an immediate.
+(rule 3 (is_nonzero_band (ty_32_or_64 ty) (ishl _ (u64_from_iconst 1) index)
+                        bitmap @ (u64_from_iconst _))
+  (CondResult.CC (x64_bt ty (put_in_gpr bitmap) index) (CC.B)))
 
 ;; If a value is and'd one shifted by a variable value that matches `bt` as
 ;; well.

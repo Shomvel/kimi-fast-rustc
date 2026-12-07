@@ -29,6 +29,10 @@ pub(crate) fn copy_symbol(tcx: TyCtxt<'_>) -> String {
     mangle_internal_symbol(tcx, "__kfrc_volatile_copy")
 }
 
+pub(crate) fn clmul_symbol(tcx: TyCtxt<'_>) -> String {
+    mangle_internal_symbol(tcx, "__kfrc_clmul_u64")
+}
+
 pub(crate) fn register(
     tcx: TyCtxt<'_>,
     graphs: &codegen::CrateGraphs,
@@ -71,6 +75,14 @@ pub(crate) fn register(
             .pending_functions
             .insert(copy.clone(), kfrc_object::SymbolBinding::Local);
         adapters.insert(copy, (function, Vec::new()));
+    }
+    let clmul = clmul_symbol(tcx);
+    if references.contains(clmul.as_str()) {
+        let function = kfrc_cranelift::lower_clmul_u64(&clmul);
+        jobs[0]
+            .pending_functions
+            .insert(clmul.clone(), kfrc_object::SymbolBinding::Local);
+        adapters.insert(clmul, (function, Vec::new()));
     }
     Ok(())
 }

@@ -52,6 +52,9 @@ pub fn convert_instance<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Re
             RecordedTypes::new(),
         ),
     };
+    converter
+        .builder
+        .set_cold(crate::abi::instance_is_cold(tcx, instance));
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
     let ret = converter.builder.add_local(LocalDecl {
         ty: ret_ty,

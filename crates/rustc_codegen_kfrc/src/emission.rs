@@ -57,10 +57,15 @@ fn function_owners(jobs: &[CguJob]) -> BTreeMap<String, (usize, SymbolBinding)> 
             let entry = owners.entry(symbol.clone()).or_insert((cgu, binding));
             // The first CGU owns the sole definition. Preserve any public
             // declaration even if rustc also placed an internal copy elsewhere.
-            match (entry.1, binding) {
-                (_, SymbolBinding::Global { hidden: false }) => entry.1 = binding,
-                (SymbolBinding::Local, SymbolBinding::Global { .. }) => entry.1 = binding,
-                _ => {}
+            let rank = |b: SymbolBinding| match b {
+                SymbolBinding::Local => 0u8,
+                SymbolBinding::Weak { hidden: true } => 1,
+                SymbolBinding::Weak { hidden: false } => 2,
+                SymbolBinding::Global { hidden: true } => 3,
+                SymbolBinding::Global { hidden: false } => 4,
+            };
+            if rank(binding) > rank(entry.1) {
+                entry.1 = binding;
             }
         }
     }
@@ -378,7 +383,7 @@ fn assemble(
         }
         let (owner, mut binding) = owners[&symbol];
         if binding == SymbolBinding::Local && functions_promoted.contains(&symbol) {
-            binding = SymbolBinding::Global { hidden: true };
+            binding = SymbolBinding::Weak { hidden: true };
         }
         result[owner]
             .functions
@@ -389,7 +394,7 @@ fn assemble(
         for symbol in symbols {
             let mut object = data.objects[&symbol].clone();
             if object.binding == DataBinding::Local && data_promoted.contains(&symbol) {
-                object.binding = DataBinding::Global { hidden: true };
+                object.binding = DataBinding::Weak { hidden: true };
             }
             result[cgu].data_objects.push(object);
         }
@@ -537,10 +542,10 @@ mod tests {
             .iter()
             .find(|f| f.function.symbol == "private")
             .unwrap();
-        assert_eq!(private.binding, SymbolBinding::Global { hidden: true });
+        assert_eq!(private.binding, SymbolBinding::Weak { hidden: true });
         assert_eq!(
             result[0].data_objects[0].binding,
-            DataBinding::Global { hidden: true }
+            DataBinding::Weak { hidden: true }
         );
         assert!(result[1].data_objects.is_empty());
     }

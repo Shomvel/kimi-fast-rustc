@@ -265,6 +265,30 @@ impl Checker<'_> {
                     .iter()
                     .try_for_each(|operand| self.operand(operand))
             }
+            Rvalue::FloatIntrinsic(op, operands) => {
+                if operands.len() != op.arity() {
+                    return Err(BodyError::IntrinsicArity {
+                        block: self.block,
+                        expected: op.arity(),
+                        actual: operands.len(),
+                    });
+                }
+                operands
+                    .iter()
+                    .try_for_each(|operand| self.operand(operand))
+            }
+            Rvalue::Simd128(op, operands) => {
+                if operands.len() != op.arity() {
+                    return Err(BodyError::IntrinsicArity {
+                        block: self.block,
+                        expected: op.arity(),
+                        actual: operands.len(),
+                    });
+                }
+                operands
+                    .iter()
+                    .try_for_each(|operand| self.operand(operand))
+            }
             Rvalue::Aggregate(_, operands) => operands
                 .iter()
                 .try_for_each(|operand| self.operand(operand)),

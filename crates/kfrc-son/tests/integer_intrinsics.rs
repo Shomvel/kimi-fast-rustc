@@ -289,7 +289,7 @@ fn verifier_rejects_bad_intrinsic_payload_width_and_types() {
     ] {
         assert!(verify_graph(&mut graph(op, payload, IntegerWidth::W8, false)).is_err());
     }
-    assert!(verify_graph(&mut graph(Opcode::BitReverse, 0, IntegerWidth::W128, false)).is_err());
+    assert!(verify_graph(&mut graph(Opcode::BitReverse, 0, IntegerWidth::W128, false)).is_ok());
     let mut g = graph(Opcode::BitCount, 0, IntegerWidth::W8, false);
     let n = intrinsic_node(&g);
     g.set_value_type(n, g.value_type(g.input(n, 0)).clone());
@@ -371,6 +371,7 @@ fn count_range_requires_defined_input_and_nonzero_proof() {
                 bits: 32,
                 min: 0,
                 max: 8,
+                excluded: None,
             }),
         ),
         (P::LEADING_ZEROS | P::ZERO_POISON, None, None),
@@ -381,6 +382,7 @@ fn count_range_requires_defined_input_and_nonzero_proof() {
                 bits: 32,
                 min: 0,
                 max: 7,
+                excluded: None,
             }),
         ),
         (P::LEADING_ZEROS | P::ZERO_POISON, Some(0), None),

@@ -17,6 +17,8 @@ use kfrc_body::{CodeRelocationKind, DataBinding, DataObject, EncodedFunction};
 pub enum SymbolBinding {
     /// Visible to other objects (`STB_GLOBAL`).
     Global { hidden: bool },
+    /// Weakly bound across objects (`STB_WEAK`), deduplicated by the linker.
+    Weak { hidden: bool },
     /// Only within this object (`STB_LOCAL`).
     Local,
 }
@@ -66,6 +68,52 @@ pub fn write_object(functions: &[ObjectFunction]) -> Result<Vec<u8>, ObjectError
     write_object_with_data(functions, &[])
 }
 
+/// Whether object-level Identical Code Folding (ICF) is enabled (default true;
+/// set `KFRC_ICF=0` to disable for A/B comparison).
+fn icf_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("KFRC_ICF").as_deref() != Ok("0"))
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum IcfRelocTarget<'a> {
+    SelfSymbol,
+    Named(&'a str),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct IcfKey<'a> {
+    bytes: &'a [u8],
+    relocations: Vec<(u64, CodeRelocationKind, IcfRelocTarget<'a>, i64)>,
+}
+
+fn icf_key<'a>(code: &'a ObjectFunction) -> Option<IcfKey<'a>> {
+    if code.function.bytes.is_empty() {
+        return None;
+    }
+    let non_preemptible = matches!(
+        code.binding,
+        SymbolBinding::Local | SymbolBinding::Global { hidden: true }
+    );
+    let relocations = code
+        .function
+        .relocations
+        .iter()
+        .map(|reloc| {
+            let target = if non_preemptible && reloc.target == code.function.symbol {
+                IcfRelocTarget::SelfSymbol
+            } else {
+                IcfRelocTarget::Named(reloc.target.as_str())
+            };
+            (reloc.offset, reloc.kind, target, reloc.addend)
+        })
+        .collect();
+    Some(IcfKey {
+        bytes: code.function.bytes.as_slice(),
+        relocations,
+    })
+}
+
 pub fn write_object_with_data(
     functions: &[ObjectFunction],
     data: &[DataObject],
@@ -94,20 +142,67 @@ pub fn write_object_with_data(
         }
         require_storage_kind(&mut storage_kinds, &function.function.symbol, false)?;
     }
-    for code in functions {
+    let do_icf = icf_enabled();
+    // First pass: group identical functions deterministically (first occurrence
+    // owns the `.text` section with the max alignment of all folded aliases).
+    let mut icf_canonical: HashMap<IcfKey<'_>, (usize, u64)> = HashMap::default();
+    let mut folded_into: Vec<Option<usize>> = vec![None; functions.len()];
+    if do_icf {
+        for (idx, code) in functions.iter().enumerate() {
+            if let Some(key) = icf_key(code) {
+                let align = code.function.align.max(1);
+                if let Some(&mut (canon, ref mut max_align)) = icf_canonical.get_mut(&key) {
+                    if align > *max_align {
+                        *max_align = align;
+                    }
+                    folded_into[idx] = Some(canon);
+                } else {
+                    icf_canonical.insert(key, (idx, align));
+                }
+            }
+        }
+    }
+    let mut canonical_align: Vec<u64> = functions
+        .iter()
+        .map(|code| code.function.align.max(1))
+        .collect();
+    for &(canon, max_align) in icf_canonical.values() {
+        canonical_align[canon] = max_align;
+    }
+    let mut emitted_sections: Vec<Option<(object::write::SectionId, u64)>> =
+        vec![None; functions.len()];
+    for (idx, code) in functions.iter().enumerate() {
         let symbol_name = code.function.symbol.clone();
+        let bytes = &code.function.bytes;
+        let (scope, weak) = match code.binding {
+            SymbolBinding::Global { hidden: false } => (SymbolScope::Dynamic, false),
+            SymbolBinding::Global { hidden: true } => (SymbolScope::Linkage, false),
+            SymbolBinding::Weak { hidden: false } => (SymbolScope::Dynamic, true),
+            SymbolBinding::Weak { hidden: true } => (SymbolScope::Linkage, true),
+            SymbolBinding::Local => (SymbolScope::Compilation, false),
+        };
+        if let Some(canon) = folded_into[idx]
+            && let Some((text, offset)) = emitted_sections[canon]
+        {
+            object.add_symbol(Symbol {
+                name: symbol_name.into_bytes(),
+                value: offset,
+                size: bytes.len() as u64,
+                kind: SymbolKind::Text,
+                scope,
+                weak,
+                section: SymbolSection::Section(text),
+                flags: SymbolFlags::None,
+            });
+            continue;
+        }
         let text = object.add_section(
             Vec::new(),
             format!(".text.{symbol_name}").into_bytes(),
             StandardSection::Text.kind(),
         );
-        let bytes = &code.function.bytes;
-        let offset = object.append_section_data(text, bytes, code.function.align.max(1));
-        let (scope, weak) = match code.binding {
-            SymbolBinding::Global { hidden: false } => (SymbolScope::Dynamic, false),
-            SymbolBinding::Global { hidden: true } => (SymbolScope::Linkage, false),
-            SymbolBinding::Local => (SymbolScope::Compilation, false),
-        };
+        let offset = object.append_section_data(text, bytes, canonical_align[idx]);
+        emitted_sections[idx] = Some((text, offset));
         object.add_symbol(Symbol {
             name: symbol_name.into_bytes(),
             value: offset,
@@ -130,7 +225,60 @@ pub fn write_object_with_data(
             ));
         }
     }
-    for datum in data {
+    // Fold identical immutable unnamed `.rodata` blobs without relocations.
+    let mut rodata_canonical: HashMap<&[u8], (usize, u64)> = HashMap::default();
+    let mut rodata_folded: Vec<Option<usize>> = vec![None; data.len()];
+    if do_icf {
+        for (idx, datum) in data.iter().enumerate() {
+            if datum.unnamed_address
+                && !datum.writable
+                && !datum.thread_local
+                && datum.relocations.is_empty()
+                && !datum.bytes.is_empty()
+            {
+                let align = datum.align.max(1);
+                if let Some(&mut (canon, ref mut max_align)) =
+                    rodata_canonical.get_mut(datum.bytes.as_slice())
+                {
+                    if align > *max_align {
+                        *max_align = align;
+                    }
+                    rodata_folded[idx] = Some(canon);
+                } else {
+                    rodata_canonical.insert(datum.bytes.as_slice(), (idx, align));
+                }
+            }
+        }
+    }
+    let mut rodata_align: Vec<u64> = data.iter().map(|d| d.align.max(1)).collect();
+    for &(canon, max_align) in rodata_canonical.values() {
+        rodata_align[canon] = max_align;
+    }
+    let mut emitted_data_sections: Vec<Option<(object::write::SectionId, u64)>> =
+        vec![None; data.len()];
+    for (idx, datum) in data.iter().enumerate() {
+        let (scope, weak) = match datum.binding {
+            DataBinding::Local => (SymbolScope::Compilation, false),
+            DataBinding::Global { hidden: true } => (SymbolScope::Linkage, false),
+            DataBinding::Global { hidden: false } => (SymbolScope::Dynamic, false),
+            DataBinding::Weak { hidden: true } => (SymbolScope::Linkage, true),
+            DataBinding::Weak { hidden: false } => (SymbolScope::Dynamic, true),
+        };
+        if let Some(canon) = rodata_folded[idx]
+            && let Some((section, offset)) = emitted_data_sections[canon]
+        {
+            object.add_symbol(Symbol {
+                name: datum.symbol.as_bytes().to_vec(),
+                value: offset,
+                size: datum.bytes.len() as u64,
+                kind: SymbolKind::Data,
+                scope,
+                weak,
+                section: SymbolSection::Section(section),
+                flags: SymbolFlags::None,
+            });
+            continue;
+        }
         let all_zero =
             datum.relocations.is_empty() && datum.bytes.iter().all(|byte| *byte == 0);
         let zero_tls = datum.thread_local && all_zero;
@@ -154,10 +302,11 @@ pub fn write_object_with_data(
             kind.kind(),
         );
         let offset = if zero_tls || zero_bss {
-            object.append_section_bss(section, datum.bytes.len() as u64, datum.align.max(1))
+            object.append_section_bss(section, datum.bytes.len() as u64, rodata_align[idx])
         } else {
-            object.append_section_data(section, &datum.bytes, datum.align.max(1))
+            object.append_section_data(section, &datum.bytes, rodata_align[idx])
         };
+        emitted_data_sections[idx] = Some((section, offset));
         object.add_symbol(Symbol {
             name: datum.symbol.as_bytes().to_vec(),
             value: offset,
@@ -167,12 +316,8 @@ pub fn write_object_with_data(
             } else {
                 SymbolKind::Data
             },
-            scope: match datum.binding {
-                DataBinding::Local => SymbolScope::Compilation,
-                DataBinding::Global { hidden: true } => SymbolScope::Linkage,
-                DataBinding::Global { hidden: false } => SymbolScope::Dynamic,
-            },
-            weak: false,
+            scope,
+            weak,
             section: SymbolSection::Section(section),
             flags: SymbolFlags::None,
         });
@@ -337,5 +482,88 @@ mod bss_tests {
             .section_by_name(".rodata.zero_ro")
             .expect(".rodata section");
         assert_eq!(ro_sec.kind(), SectionKind::ReadOnlyData);
+    }
+
+    #[test]
+    fn icf_folds_identical_functions_and_unnamed_rodata() {
+        use kfrc_body::CodeRelocation;
+        use object::ObjectSymbol as _;
+
+        let f1 = ObjectFunction {
+            function: EncodedFunction {
+                symbol: "fn_a".into(),
+                bytes: vec![0x48, 0x89, 0xf8, 0xc3], // mov rax, rdi; ret
+                align: 8,
+                relocations: vec![],
+            },
+            binding: SymbolBinding::Local,
+        };
+        let f2 = ObjectFunction {
+            function: EncodedFunction {
+                symbol: "fn_b".into(),
+                bytes: vec![0x48, 0x89, 0xf8, 0xc3],
+                align: 16,
+                relocations: vec![],
+            },
+            binding: SymbolBinding::Global { hidden: true },
+        };
+        let f3 = ObjectFunction {
+            function: EncodedFunction {
+                symbol: "fn_c".into(),
+                bytes: vec![0x48, 0x89, 0xf8, 0xc3],
+                align: 8,
+                relocations: vec![CodeRelocation {
+                    offset: 0,
+                    target: "ext".into(),
+                    kind: CodeRelocationKind::Call,
+                    addend: -4,
+                }],
+            },
+            binding: SymbolBinding::Local,
+        };
+        let d1 = DataObject {
+            symbol: "ro_unnamed_1".into(),
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            align: 4,
+            writable: false,
+            unnamed_address: true,
+            ..Default::default()
+        };
+        let d2 = DataObject {
+            symbol: "ro_unnamed_2".into(),
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            align: 8,
+            writable: false,
+            unnamed_address: true,
+            ..Default::default()
+        };
+        let d3 = DataObject {
+            symbol: "ro_named".into(),
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            align: 8,
+            writable: false,
+            unnamed_address: false,
+            ..Default::default()
+        };
+        let elf = write_object_with_data(&[f1, f2, f3], &[d1, d2, d3]).unwrap();
+        let parsed = object::File::parse(&*elf).unwrap();
+
+        // fn_a and fn_b share one .text section with max alignment 16; fn_c stays separate.
+        let sym_a = parsed.symbols().find(|s| s.name() == Ok("fn_a")).unwrap();
+        let sym_b = parsed.symbols().find(|s| s.name() == Ok("fn_b")).unwrap();
+        let sym_c = parsed.symbols().find(|s| s.name() == Ok("fn_c")).unwrap();
+        assert_eq!(sym_a.section_index(), sym_b.section_index());
+        assert_ne!(sym_a.section_index(), sym_c.section_index());
+        let text_sec = parsed.section_by_index(sym_a.section_index().unwrap()).unwrap();
+        assert_eq!(text_sec.align(), 16);
+
+        // ro_unnamed_1 and ro_unnamed_2 share one .rodata section; ro_named stays separate.
+        let r1 = parsed.symbols().find(|s| s.name() == Ok("ro_unnamed_1")).unwrap();
+        let r2 = parsed.symbols().find(|s| s.name() == Ok("ro_unnamed_2")).unwrap();
+        let r3 = parsed.symbols().find(|s| s.name() == Ok("ro_named")).unwrap();
+        assert_eq!(r1.section_index(), r2.section_index());
+        assert_ne!(r1.section_index(), r3.section_index());
+        let ro_sec = parsed.section_by_index(r1.section_index().unwrap()).unwrap();
+        assert_eq!(ro_sec.align(), 8);
     }
 }

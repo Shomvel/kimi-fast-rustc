@@ -101,6 +101,7 @@ struct Builder<'a> {
     current_block: Option<BlockId>,
     memory_locals: Vec<bool>,
     local_slots: Vec<NodeId>,
+    next_temp_slot: u32,
     /// Field extractions and their source execution anchors, before proving
     /// any branch-local variant fact against the completed SSA control graph.
     variant_witness_candidates: Vec<(NodeId, NodeId)>,
@@ -120,6 +121,8 @@ impl<'a> Builder<'a> {
         let mut graph =
             FunctionGraph::new(body.symbol.clone(), body.abi.clone(), body.types.clone());
         graph.data_objects = body.data_objects.clone();
+        graph.callee_hints = body.callee_hints.clone();
+        graph.is_cold = body.is_cold;
         graph.level = GraphLevel::Specialized;
         Ok(Self {
             body,
@@ -138,6 +141,7 @@ impl<'a> Builder<'a> {
             current_block: None,
             memory_locals: memory_locals(body),
             local_slots: vec![NodeId::NONE; body.locals.len()],
+            next_temp_slot: body.locals.len() as u32,
             variant_witness_candidates: Vec::new(),
         })
     }
@@ -173,14 +177,6 @@ impl<'a> Builder<'a> {
     }
 
     fn run(&mut self) -> Result<(), BuildError> {
-        if self.body.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                StatementKind::Assign(_, Rvalue::ThreadLocalRef { .. })
-            )
-        }) {
-            return self.unsupported("TLS is outside the semantic path");
-        }
         self.check_semantic_types()?;
         self.check_abi(&self.body.abi)?;
         // Start: (Control, Effect, arguments…).
@@ -625,7 +621,7 @@ fn memory_locals(body: &Body) -> Vec<bool> {
                 break;
             }
             if let ProjectionElem::Field(_, field_ty) = element {
-                if body.types.semantic().maybe_uninit_inner(ty).is_some()
+                if body.types.semantic().is_opaque_union(ty)
                     && position + 1 < elements.len()
                 {
                     // A partial union-field update must preserve untouched
@@ -675,7 +671,10 @@ fn memory_locals(body: &Body) -> Vec<bool> {
                         operand(left, &mut memory);
                         operand(right, &mut memory);
                     }
-                    Rvalue::Aggregate(_, values) | Rvalue::IntegerIntrinsic(_, values) => {
+                    Rvalue::Aggregate(_, values)
+                    | Rvalue::IntegerIntrinsic(_, values)
+                    | Rvalue::FloatIntrinsic(_, values)
+                    | Rvalue::Simd128(_, values) => {
                         for value in values {
                             operand(value, &mut memory);
                         }

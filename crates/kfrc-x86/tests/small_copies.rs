@@ -214,6 +214,7 @@ fn edited_runtime_comparison_target_loses_expansion_authority() {
                     kfrc_body::ScalarAbi {
                         bits: 32,
                         extension: kfrc_body::CastExtension::Sign,
+                        is_float: false,
                     },
                 );
             }

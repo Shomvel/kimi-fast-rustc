@@ -207,9 +207,11 @@ fn recursive_components_and_self_calls_stay_on_the_existing_path() {
     }
     // Same-SCC sources must be hidden even from the identity-summary query.
     let ready = BTreeSet::new();
+    let sole = BTreeSet::new();
     let provider = PreparedGraphs {
         graphs: &graphs,
         ready: &ready,
+        sole_call_sites: &sole,
     };
     assert!(provider.graph("first").is_none());
     assert!(provider.preparation_graph("second").is_none());
@@ -229,9 +231,11 @@ fn noinline_missing_and_unready_sources_have_distinct_emission_fallbacks() {
     assert_eq!(calls(&graphs.bodies["parent"]), ["blocked"]);
     assert!(graphs.inlining_complete.contains("parent"));
     let ready = BTreeSet::from(["blocked".into()]);
+    let sole = BTreeSet::new();
     let provider = PreparedGraphs {
         graphs: &graphs,
         ready: &ready,
+        sole_call_sites: &sole,
     };
     assert!(provider.always_inline("blocked"));
     assert!(provider.graph("blocked").is_none());
@@ -249,7 +253,8 @@ fn noinline_missing_and_unready_sources_have_distinct_emission_fallbacks() {
         &caller,
         &PreparedGraphs {
             graphs: &unavailable,
-            ready: &ready
+            ready: &ready,
+            sole_call_sites: &sole,
         },
         &InlineStats::default(),
     ));
@@ -562,9 +567,34 @@ fn shared_scratch_size_rejection_retains_the_cgu_sole_call_opportunity() {
     ]);
     graphs.internal.insert("helper".into());
     optimize(&mut graphs, &["parent"], MAX_WORK);
-    assert_eq!(calls(&graphs.bodies["parent"]), ["helper"]);
-    assert!(!graphs.inlining_complete.contains("parent"));
-    assert!(CrateProvider { all: &graphs }.sole_call_site("helper"));
+    assert!(calls(&graphs.bodies["parent"]).iter().all(|c| c != "helper"));
+    assert!(graphs.inlining_complete.contains("parent"));
+}
+
+#[test]
+fn cgscc_sole_call_site_inlines_into_owner_without_duplicating_into_outer_wrapper() {
+    let mut helper = Function::new("helper", 1);
+    let abi = helper.graph.abi.clone();
+    let mut value = helper.args[0];
+    for _ in 0..18 {
+        value = helper.call_named("touch", &abi, &[value]);
+    }
+    helper.ret(value);
+    helper.verify();
+    let parent = wrapper("parent", &helper.graph);
+    let outer = wrapper("outer", &parent);
+    let mut graphs = CrateGraphs::default();
+    graphs.bodies.extend([
+        (helper.graph.symbol.clone(), helper.graph),
+        (parent.symbol.clone(), parent),
+        (outer.symbol.clone(), outer),
+    ]);
+    graphs.internal.insert("helper".into());
+    optimize(&mut graphs, &["parent", "outer"], MAX_WORK);
+    // `parent` absorbs its sole-call-site `helper` directly in CGSCC, so `outer`
+    // sees `parent`'s true post-inline size and does not duplicate `helper`.
+    assert!(calls(&graphs.bodies["parent"]).iter().all(|c| c != "helper"));
+    assert_eq!(calls(&graphs.bodies["outer"]), ["parent"]);
 }
 
 #[test]
@@ -617,6 +647,7 @@ fn dag_parallel_cgscc_matches_serial_bit_for_bit() {
     let pool_parallel = crate::parallel::WorkPool::with_client(4, client);
     let s1 = super::run_with_reachable(
         &mut serial,
+        &root_set,
         &reachable_serial,
         MAX_WORK,
         kfrc_son::InlineCostPolicy::Legacy,
@@ -626,6 +657,7 @@ fn dag_parallel_cgscc_matches_serial_bit_for_bit() {
     .unwrap();
     let s4 = super::run_with_reachable(
         &mut parallel,
+        &root_set,
         &reachable_parallel,
         MAX_WORK,
         kfrc_son::InlineCostPolicy::Legacy,

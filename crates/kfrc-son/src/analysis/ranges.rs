@@ -11,6 +11,10 @@ pub struct ValueRange {
     pub bits: u8,
     pub min: u64,
     pub max: u64,
+    /// Optional single closed unsigned interval `[lo, hi]` excluded from valid
+    /// values (e.g., `char` UTF-16 surrogates `0xd800..=0xdfff` or wrapping
+    /// `ScalarValidRange` niches where `start > end`, RSU-3.4).
+    pub excluded: Option<(u64, u64)>,
 }
 impl ValueRange {
     fn full(bits: u8) -> Self {
@@ -18,6 +22,7 @@ impl ValueRange {
             bits,
             min: 0,
             max: u64::MAX >> (64 - bits),
+            excluded: None,
         }
     }
     fn validity(range: ScalarValidRange) -> Option<Self> {
@@ -25,33 +30,74 @@ impl ValueRange {
         if bits > 64 {
             return None;
         }
+        let mask = u64::MAX >> (64 - bits);
         Some(if range.start() <= range.end() {
             Self {
                 bits,
                 min: range.start() as u64,
                 max: range.end() as u64,
+                excluded: None,
             }
         } else {
-            Self::full(bits)
+            let ex_lo = (range.end() as u64).checked_add(1);
+            let ex_hi = (range.start() as u64).checked_sub(1);
+            let excluded = ex_lo.zip(ex_hi).filter(|(lo, hi)| lo <= hi);
+            Self {
+                bits,
+                min: 0,
+                max: mask,
+                excluded,
+            }
         })
     }
     fn union(self, other: Self) -> Option<Self> {
-        (self.bits == other.bits).then_some(Self {
+        if self.bits != other.bits {
+            return None;
+        }
+        let excluded = match (self.excluded, other.excluded) {
+            (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => {
+                let lo = a_lo.max(b_lo);
+                let hi = a_hi.min(b_hi);
+                (lo <= hi).then_some((lo, hi))
+            }
+            _ => None,
+        };
+        Some(Self {
             bits: self.bits,
             min: self.min.min(other.min),
             max: self.max.max(other.max),
+            excluded,
         })
     }
     fn intersect(self, other: Self) -> Option<Self> {
         if self.bits != other.bits {
             return None;
         }
-        let min = self.min.max(other.min);
-        let max = self.max.min(other.max);
-        (min <= max).then_some(Self {
+        let mut min = self.min.max(other.min);
+        let mut max = self.max.min(other.max);
+        let mut excluded = self.excluded.or(other.excluded);
+        for ex in [self.excluded, other.excluded].into_iter().flatten() {
+            let (ex_lo, ex_hi) = ex;
+            if min >= ex_lo && min <= ex_hi {
+                min = ex_hi.checked_add(1)?;
+            }
+            if max >= ex_lo && max <= ex_hi {
+                max = ex_lo.checked_sub(1)?;
+            }
+        }
+        if min > max {
+            return None;
+        }
+        if let Some((ex_lo, ex_hi)) = excluded
+            && (ex_hi < min || ex_lo > max)
+        {
+            excluded = None;
+        }
+        Some(Self {
             bits: self.bits,
             min,
             max,
+            excluded,
         })
     }
     fn signed_bounds(self) -> (i128, i128) {
@@ -111,13 +157,19 @@ impl<'a> RangeFacts<'a> {
         range
     }
     fn type_range(&self, ty: TyId) -> Option<ValueRange> {
-        if self.graph.oracle.semantic().is_union(ty) {
+        if self.graph.oracle.semantic().is_union(ty)
+            || self.graph.oracle.semantic().maybe_uninit_inner(ty).is_some()
+        {
             return None;
         }
         if let Some(range) = self.graph.oracle.scalar_valid_range(ty) {
             let mut range = ValueRange::validity(range)?;
-            if matches!(self.graph.oracle.shape(ty), TypeShape::Bool) {
-                range.bits = 1;
+            match self.graph.oracle.shape(ty) {
+                TypeShape::Bool => range.bits = 1,
+                TypeShape::Char if range.excluded.is_none() => {
+                    range.excluded = Some((0xd800, 0xdfff));
+                }
+                _ => {}
             }
             return Some(range);
         }
@@ -127,17 +179,30 @@ impl<'a> RangeFacts<'a> {
                 bits,
                 min: 0,
                 max: 1,
+                excluded: None,
             },
             TypeShape::Char => ValueRange {
                 bits,
                 min: 0,
                 max: 0x10ffff,
+                excluded: Some((0xd800, 0xdfff)),
             },
+            TypeShape::Reference { .. } if !self.graph.oracle.semantic().is_product(ty) => {
+                ValueRange {
+                    bits,
+                    min: 1,
+                    max: u64::MAX >> (64 - bits),
+                    excluded: None,
+                }
+            }
             _ => ValueRange::full(bits),
         })
     }
     /// Full type validity is established by these boundary operations on every
     /// execution, independently of whether the static NodeId is in a loop.
+    /// `LoadValue` is excluded here because `RangeFacts` also proves non-poison
+    /// definedness (an uninitialized `LoadValue` produces deferred poison in S);
+    /// typed loads instead feed `KnownBits` and the S->L load-range bridge.
     fn typed(&mut self, node: NodeId, budget: &mut usize) -> bool {
         let node = self.graph.resolve(node);
         if let Some(known) = self.validated.get(&node) {
@@ -149,14 +214,19 @@ impl<'a> RangeFacts<'a> {
         *budget -= 1;
         self.node_visits += 1;
         let g = self.graph;
-        let known = match g.op(node) {
-            Opcode::Projection if g.payload(node) >= 2 => matches!(
-                g.op(g.input(node, 0)),
-                Opcode::Start | Opcode::Call | Opcode::CallIndirect | Opcode::TransmuteValue
-            ),
-            Opcode::Field => self.typed(g.input(node, 0), budget),
-            _ => false,
-        };
+        let ty_ok = g.rust_type(node).is_some_and(|ty| {
+            !g.oracle.semantic().is_union(ty)
+                && g.oracle.semantic().maybe_uninit_inner(ty).is_none()
+        });
+        let known = ty_ok
+            && match g.op(node) {
+                Opcode::Projection if g.payload(node) >= 2 => matches!(
+                    g.op(g.input(node, 0)),
+                    Opcode::Start | Opcode::Call | Opcode::CallIndirect | Opcode::TransmuteValue
+                ),
+                Opcode::Field => self.typed(g.input(node, 0), budget),
+                _ => false,
+            };
         self.validated.insert(node, known);
         known
     }
@@ -174,6 +244,7 @@ impl<'a> RangeFacts<'a> {
                     bits: 32,
                     min: 0,
                     max: u64::from(source.bits) - u64::from(nonzero),
+                    excluded: None,
                 })
             }
             Opcode::Const => {
@@ -191,6 +262,7 @@ impl<'a> RangeFacts<'a> {
                     bits,
                     min: value as u64,
                     max: value as u64,
+                    excluded: None,
                 })
             }
             Opcode::Projection if self.typed(node, budget) => {
@@ -217,6 +289,13 @@ impl<'a> RangeFacts<'a> {
                 }
                 let mut own = self.type_range(ty)?;
                 let source_ty = g.rust_type(source)?;
+                // Wide reference data pointer (field 0) is always non-null.
+                if index == 0
+                    && matches!(g.oracle.shape(source_ty), TypeShape::Reference { .. })
+                    && own.min == 0
+                {
+                    own.min = 1;
+                }
                 // A typed slice reference spans at most isize::MAX bytes.
                 // Raw slice pointers need not describe an allocation, and ZST
                 // slices may have any usize length. Apply this only to the
@@ -276,6 +355,7 @@ impl<'a> RangeFacts<'a> {
                     bits: left.bits,
                     min: 0,
                     max: left.max.min(right.max),
+                    excluded: None,
                 })
             }
             Opcode::ShiftRightLogical if g.payload(node) == 0 => {
@@ -289,6 +369,7 @@ impl<'a> RangeFacts<'a> {
                     bits: value.bits,
                     min: value.min >> amount,
                     max: value.max >> amount,
+                    excluded: None,
                 })
             }
             Opcode::VariantOf if self.typed(g.input(node, 0), budget) => {
@@ -302,6 +383,7 @@ impl<'a> RangeFacts<'a> {
                     bits,
                     min: 0,
                     max: count as u64 - 1,
+                    excluded: None,
                 })
             }
             Opcode::Phi => {
@@ -339,7 +421,18 @@ impl<'a> RangeFacts<'a> {
         };
         let ((a, b), (c, d)) = bounds;
         match predicate {
-            Equal | NotEqual if b < c || d < a => Some(predicate == NotEqual),
+            Equal | NotEqual
+                if b < c
+                    || d < a
+                    || left
+                        .excluded
+                        .is_some_and(|(lo, hi)| right.min >= lo && right.max <= hi)
+                    || right
+                        .excluded
+                        .is_some_and(|(lo, hi)| left.min >= lo && left.max <= hi) =>
+            {
+                Some(predicate == NotEqual)
+            }
             Equal | NotEqual if a == b && c == d && a == c => Some(predicate == Equal),
             SignedLess | UnsignedLess if b < c => Some(true),
             SignedLess | UnsignedLess if a >= d => Some(false),
@@ -379,6 +472,7 @@ fn cast(range: ValueRange, bits: u8, signed: bool) -> ValueRange {
                 bits,
                 min: range.min & full.max,
                 max: range.max & full.max,
+                excluded: None,
             };
         }
         return full;
@@ -388,10 +482,12 @@ fn cast(range: ValueRange, bits: u8, signed: bool) -> ValueRange {
     }
     if range.min >= (1u64 << (range.bits - 1)) {
         let extension = full.max ^ ValueRange::full(range.bits).max;
+        let excluded = range.excluded.map(|(lo, hi)| (lo | extension, hi | extension));
         return ValueRange {
             bits,
             min: range.min | extension,
             max: range.max | extension,
+            excluded,
         };
     }
     full
@@ -406,7 +502,12 @@ mod tests {
         // Includes intervals crossing signed zero and truncation boundaries.
         for min in (0..=255).step_by(7) {
             for max in (min..=255).step_by(11) {
-                let input = ValueRange { bits: 8, min, max };
+                let input = ValueRange {
+                    bits: 8,
+                    min,
+                    max,
+                    excluded: None,
+                };
                 for bits in [4, 8, 16, 64] {
                     for signed in [false, true] {
                         let range = cast(input, bits, signed);

@@ -9,14 +9,20 @@ impl LayoutLowering<'_> {
         bits: u128,
         offset: u64,
     ) -> Result<Value, LayoutError> {
-        if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        if self.graph.oracle.semantic().is_opaque_union(ty) {
             return self.opaque_constant(ty, bits, offset);
+        }
+        if let Some(chunks) = self.vector_chunk_count(ty) {
+            if chunks != 1 || offset != 0 {
+                return Err(LayoutError::Unsupported(
+                    "vector representation constant exceeds 128 bits".into(),
+                ));
+            }
+            let u128_ty = self.u128_type();
+            return Ok(Value {
+                ty,
+                parts: Parts::VectorChunks(vec![self.graph.add_constant(bits, u128_ty)]),
+            });
         }
         if self.graph.oracle.semantic().is_enum(ty) {
             let layout =
@@ -178,7 +184,9 @@ impl LayoutLowering<'_> {
         }
         let mut control = self.graph.resolve(self.graph.control(node));
         let mut effect = self.graph.resolve(self.graph.input(node, 0));
-        let value = if let Some(value) = self.pack_array_transmute(&source, target_ty) {
+        let value = if let Some(value) = self.transmute_vector_chunks(&source, target_ty)? {
+            value
+        } else if let Some(value) = self.pack_array_transmute(&source, target_ty) {
             // Every source byte is an immutable SSA snapshot. The complete
             // pack propagates poison from every byte without moving its fixed
             // read or creating a new pointer/provenance or alignment claim.

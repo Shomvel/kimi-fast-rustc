@@ -45,12 +45,20 @@ impl LayoutLowering<'_> {
             Opcode::Aggregate if matches!(self.graph.oracle.shape(ty), TypeShape::Unit) => {
                 Parts::Scalar(self.graph.add_constant(0, ty))
             }
-            Opcode::Aggregate | Opcode::WidePtr => Parts::Fields(
-                inputs
+            Opcode::Aggregate | Opcode::WidePtr => {
+                let values: Vec<_> = inputs
                     .into_iter()
                     .map(|input| self.expand(input))
-                    .collect::<Result<_, _>>()?,
-            ),
+                    .collect::<Result<_, _>>()?;
+                if op == Opcode::Aggregate
+                    && let Some(chunks) = self.vector_chunk_count(ty)
+                    && values.iter().all(Self::can_pack_vector_value)
+                {
+                    self.pack_vector_aggregate(ty, chunks, &values)?.parts
+                } else {
+                    Parts::Fields(values)
+                }
+            }
             Opcode::Repeat => {
                 let TypeShape::Array { length, .. } = self.graph.oracle.shape(ty) else {
                     return Err(LayoutError::Malformed(
@@ -177,7 +185,12 @@ impl LayoutLowering<'_> {
                     self.values.insert(node, value.clone());
                     for (slot, &incoming) in inputs.iter().enumerate().skip(1) {
                         let source = self.expand(incoming)?;
-                        let source_address = if let Parts::OwnedStorage(address) = source.parts {
+                        let source_address = if let Parts::OwnedStorage(address)
+                        | Parts::Variant {
+                            storage: Some(address),
+                            ..
+                        } = source.parts
+                        {
                             address
                         } else {
                             let destination = self.opaque_slot(ty)?;
@@ -252,14 +265,23 @@ impl LayoutLowering<'_> {
         if demand.is_none() {
             return Ok(self.omitted(ty));
         }
-        let parts = if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        let parts = if self.graph.oracle.semantic().is_opaque_union(ty) {
             Parts::OpaqueStorage(self.opaque_slot(ty)?)
+        } else if let Some(chunks) = self.vector_chunk_count(ty) {
+            let u128_ty = self.u128_type();
+            Parts::VectorChunks(
+                (0..chunks)
+                    .map(|_| {
+                        self.graph.add_node(
+                            Opcode::Undefined,
+                            NodeId::NONE,
+                            &[],
+                            0,
+                            ValueType::Rust(u128_ty),
+                        )
+                    })
+                    .collect(),
+            )
         } else if let Some(plan) = self
             .graph
             .oracle
@@ -286,7 +308,11 @@ impl LayoutLowering<'_> {
                 ValueType::Rust(scalar_ty),
             );
             let variant = self.variant_scalar(ty, scalar);
-            Parts::Variant { variant, variants }
+            Parts::Variant {
+                variant,
+                variants,
+                storage: None,
+            }
         } else if self.graph.oracle.semantic().is_enum(ty) {
             let count = self.graph.oracle.semantic().variant_count(ty).unwrap_or(0);
             let mut variants = Vec::new();
@@ -322,7 +348,11 @@ impl LayoutLowering<'_> {
                 ValueType::Rust(scalar_ty),
             );
             let variant = self.variant_scalar(ty, scalar);
-            Parts::Variant { variant, variants }
+            Parts::Variant {
+                variant,
+                variants,
+                storage: None,
+            }
         } else if let TypeShape::Array { element, length } = self.graph.oracle.shape(ty) {
             let (element, count) = (*element, *length);
             if count == 0 {
@@ -382,16 +412,27 @@ impl LayoutLowering<'_> {
         if demand.is_none() {
             return Ok(self.omitted(ty));
         }
-        let parts = if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        let parts = if self.graph.oracle.semantic().is_opaque_union(ty) {
             let address = self.opaque_slot(ty)?;
             self.opaque_phi_regions.insert(address, region);
             Parts::OpaqueStorage(address)
+        } else if let Some(chunks) = self.vector_chunk_count(ty) {
+            let u128_ty = self.u128_type();
+            let phis = (0..chunks)
+                .map(|_| {
+                    let phi = self.graph.add_growable_node(
+                        Opcode::Phi,
+                        NodeId::NONE,
+                        arity,
+                        0,
+                        ValueType::Rust(u128_ty),
+                    );
+                    self.graph.set_input(phi, 0, region);
+                    self.stats.scalar_phis += 1;
+                    phi
+                })
+                .collect();
+            Parts::VectorChunks(phis)
         } else if self.graph.oracle.semantic().is_enum(ty) {
             let scalar_ty = self.variant_scalar_type(ty)?;
             let scalar = self.phi_tree(scalar_ty, region, arity)?;
@@ -411,7 +452,11 @@ impl LayoutLowering<'_> {
                 )?;
                 return Ok(Value {
                     ty,
-                    parts: Parts::Variant { variant, variants },
+                    parts: Parts::Variant {
+                        variant,
+                        variants,
+                        storage: None,
+                    },
                 });
             }
             let count = self.graph.oracle.semantic().variant_count(ty).unwrap_or(0);
@@ -441,7 +486,11 @@ impl LayoutLowering<'_> {
                         .collect::<Result<_, _>>()?,
                 );
             }
-            Parts::Variant { variant, variants }
+            Parts::Variant {
+                variant,
+                variants,
+                storage: None,
+            }
         } else if self.composite(ty) {
             let fields = self
                 .graph
@@ -507,6 +556,13 @@ impl LayoutLowering<'_> {
                 });
             }
             (Parts::Scalar(phi), Parts::Scalar(value)) => self.graph.set_input(*phi, slot, *value),
+            (Parts::VectorChunks(targets), Parts::VectorChunks(sources))
+                if targets.len() == sources.len() =>
+            {
+                for (&phi, &value) in targets.iter().zip(sources) {
+                    self.graph.set_input(phi, slot, value);
+                }
+            }
             (Parts::Fields(target), Parts::Fields(source)) if target.len() == source.len() => {
                 for (target, source) in target.iter().zip(source) {
                     self.fill_phi(target, source, slot)?;
@@ -546,6 +602,7 @@ impl LayoutLowering<'_> {
                 Parts::Variant {
                     variant: target_index,
                     variants: targets,
+                    ..
                 },
                 Parts::KnownVariant {
                     variant,
@@ -576,10 +633,12 @@ impl LayoutLowering<'_> {
                 Parts::Variant {
                     variant: target_index,
                     variants: targets,
+                    ..
                 },
                 Parts::Variant {
                     variant: source_index,
                     variants: sources,
+                    ..
                 },
             ) if targets.len() == sources.len() => {
                 self.graph
@@ -623,6 +682,19 @@ impl LayoutLowering<'_> {
                 );
                 self.graph.set_input(*phi, slot, poison);
             }
+            Parts::VectorChunks(phis) => {
+                let u128_ty = self.u128_type();
+                for &phi in phis {
+                    let poison = self.graph.add_node(
+                        Opcode::Undefined,
+                        NodeId::NONE,
+                        &[],
+                        0,
+                        ValueType::Rust(u128_ty),
+                    );
+                    self.graph.set_input(phi, slot, poison);
+                }
+            }
             Parts::Fields(fields) => {
                 for field in fields {
                     self.fill_phi_poison(field, slot)?;
@@ -636,7 +708,9 @@ impl LayoutLowering<'_> {
                     self.fill_phi_poison(field, slot)?;
                 }
             }
-            Parts::Variant { variant, variants } => {
+            Parts::Variant {
+                variant, variants, ..
+            } => {
                 let ty = self
                     .graph
                     .rust_type(variant.node())

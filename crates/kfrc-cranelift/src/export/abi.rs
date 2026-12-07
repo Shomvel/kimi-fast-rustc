@@ -47,7 +47,7 @@ fn cast_lanes(cast: CastAbi) -> Result<Vec<CastLane>, LowerError> {
 /// the separate argument/result policies below.
 fn scalar_lane(scalar: Scalar) -> Option<AbiParam> {
     let lane = AbiParam::new(scalar.ty()?);
-    Some(if scalar.bits >= 32 {
+    Some(if scalar.float || scalar.bits >= 32 {
         lane
     } else if scalar.signed {
         lane.sext()
@@ -71,6 +71,10 @@ fn physical_scalar(scalar: ScalarAbi, boundary: Boundary) -> Result<ir::Type, Lo
         return Err(LowerError::Malformed(format!(
             "unsupported scalar ABI {scalar:?}"
         )));
+    }
+    if scalar.is_float {
+        return super::float::float_type(scalar.bits)
+            .ok_or_else(|| LowerError::Malformed("unsupported floating-point scalar width".into()));
     }
     let bits = if matches!(boundary, Boundary::Argument) && scalar.extension != CastExtension::None
     {
@@ -130,7 +134,7 @@ impl Exporter<'_, '_> {
                 .is_some_and(|&value| self.storage_source(value) == result)
     }
 
-    /// The raw-integer lane of a directly passed aggregate of 1, 2, 4 or 8
+    /// The raw-integer lane of a directly passed aggregate of 1, 2, 4, 8 or 16
     /// bytes.
     fn direct_aggregate_scalar(&self, ty: TyId) -> Result<Scalar, LowerError> {
         if matches!(self.graph.oracle.shape(ty), TypeShape::Float { .. }) {
@@ -140,9 +144,10 @@ impl Exporter<'_, '_> {
         }
         let layout = self.layout_of(ty)?;
         match layout.size {
-            1 | 2 | 4 | 8 => Ok(Scalar {
+            1 | 2 | 4 | 8 | 16 => Ok(Scalar {
                 bits: (layout.size * 8) as u8,
                 signed: false,
+                float: false,
             }),
             size => Err(LowerError::Unsupported(format!(
                 "direct aggregate of {size} bytes"
@@ -224,8 +229,15 @@ impl Exporter<'_, '_> {
                 if cast.pad_i32 {
                     lanes.push(AbiParam::new(types::I64));
                 }
-                for _ in cast_lanes(*cast)? {
-                    lanes.push(AbiParam::new(types::I64));
+                for lane in cast_lanes(*cast)? {
+                    if lane.is_float {
+                        let ty = super::float::float_type(lane.bytes * 8).ok_or_else(|| {
+                            LowerError::Malformed("unsupported float Cast lane width".into())
+                        })?;
+                        lanes.push(AbiParam::new(ty));
+                    } else {
+                        lanes.push(AbiParam::new(types::I64));
+                    }
                 }
             }
             PassMode::Vector { bytes: 16 } => lanes.push(AbiParam::new(VECTOR_LANE)),
@@ -368,15 +380,29 @@ impl Exporter<'_, '_> {
         }
         let address = match self.scalar_of_type(ty) {
             Ok(scalar) => {
-                let value = self.operand(node, 64)?;
                 let address = self.new_stack_storage_of(ty)?;
-                self.store_raw_bytes(address, 0, scalar.bits / 8, value);
+                if scalar.float {
+                    let value = self.value(node)?;
+                    self.store_at(value, address, 0);
+                } else if scalar.bits == 128 {
+                    let value = self.operand(node, 128)?;
+                    self.store_at(value, address, 0);
+                } else {
+                    let value = self.operand(node, 64)?;
+                    self.store_raw_bytes(address, 0, scalar.bits / 8, value);
+                }
                 address
             }
             Err(_) => self.address(node)?,
         };
         let mut lanes = Vec::new();
         for lane in cast_lanes(cast)? {
+            if lane.is_float {
+                let fty = super::float::float_type(lane.bytes * 8)
+                    .ok_or_else(|| LowerError::Malformed("unsupported float Cast lane".into()))?;
+                lanes.push(self.load_at(fty, address, lane.offset));
+                continue;
+            }
             let count = u64::from(lane.bytes).min(cast.size.saturating_sub(lane.offset)) as u8;
             let value = self.load_raw_bytes(address, lane.offset, count);
             lanes.push(match cast.extension {
@@ -434,8 +460,12 @@ impl Exporter<'_, '_> {
         }
         let address = self.new_stack_storage_of(ty)?;
         for (lane, value) in lanes.into_iter().zip(values) {
-            let count = u64::from(lane.bytes).min(cast.size.saturating_sub(lane.offset)) as u8;
-            self.store_raw_bytes(address, lane.offset, count, *value);
+            if lane.is_float {
+                self.store_at(*value, address, lane.offset);
+            } else {
+                let count = u64::from(lane.bytes).min(cast.size.saturating_sub(lane.offset)) as u8;
+                self.store_raw_bytes(address, lane.offset, count, *value);
+            }
         }
         let value = match self.scalar_of_type(ty) {
             Ok(scalar) => match scalar.ty() {
@@ -594,11 +624,18 @@ impl Exporter<'_, '_> {
         match mode {
             PassMode::Ignore => {}
             PassMode::DirectScalar(scalar) => {
-                let lane = super::integer_type(scalar.storage_bits()).ok_or_else(|| {
-                    LowerError::Malformed("invalid scalar storage width".to_owned())
-                })?;
-                let value = if self.scalar_of_type(ty).is_ok() {
-                    self.operand(node, scalar.storage_bits())?
+                let lane = physical_scalar(*scalar, Boundary::Result)?;
+                let value = if let Ok(node_scalar) = self.scalar_of_type(ty) {
+                    if scalar.is_float {
+                        if node_scalar.float {
+                            self.value(node)?
+                        } else {
+                            let int_val = self.operand(node, scalar.storage_bits())?;
+                            self.builder.ins().bitcast(lane, memory_flags(), int_val)
+                        }
+                    } else {
+                        self.operand(node, scalar.storage_bits())?
+                    }
                 } else {
                     self.read_place(node, 0, lane)?
                 };
@@ -606,9 +643,7 @@ impl Exporter<'_, '_> {
             }
             PassMode::ScalarPair(scalars) => {
                 for (field, scalar) in self.pair_fields(ty)?.into_iter().zip(scalars) {
-                    let lane = super::integer_type(scalar.storage_bits()).ok_or_else(|| {
-                        LowerError::Malformed("invalid pair scalar storage width".to_owned())
-                    })?;
+                    let lane = physical_scalar(*scalar, Boundary::Result)?;
                     let value = self.read_place(node, field.offset, lane)?;
                     lanes.push(self.pass_scalar(value, *scalar, boundary)?);
                 }
@@ -616,7 +651,11 @@ impl Exporter<'_, '_> {
             PassMode::Direct => match self.scalar_of_type(ty) {
                 Ok(scalar) => {
                     if scalar.bits != 0 {
-                        lanes.push(self.operand(node, scalar.bits)?);
+                        if scalar.float {
+                            lanes.push(self.value(node)?);
+                        } else {
+                            lanes.push(self.operand(node, scalar.bits)?);
+                        }
                     }
                 }
                 Err(_) => {
@@ -663,6 +702,9 @@ impl Exporter<'_, '_> {
         // Validate the source width without treating unspecified high bits as
         // Rust value bits. This also gives aggregate fields exact byte stores.
         physical_scalar(scalar, Boundary::Result)?;
+        if scalar.is_float {
+            return Ok(value);
+        }
         Ok(self.coerce(value, Scalar::ADDRESS, scalar.storage_bits()))
     }
 
@@ -673,9 +715,13 @@ impl Exporter<'_, '_> {
         boundary: Boundary,
     ) -> Result<Value, LowerError> {
         let target = physical_scalar(scalar, boundary)?;
+        if scalar.is_float {
+            return Ok(value);
+        }
         let from = Scalar {
             bits: scalar.storage_bits(),
             signed: scalar.extension == CastExtension::Sign,
+            float: false,
         };
         Ok(self.coerce(value, from, target.bits() as u8))
     }

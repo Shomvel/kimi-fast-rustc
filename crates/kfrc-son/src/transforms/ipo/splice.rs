@@ -91,6 +91,11 @@ pub(super) fn splice(
                 .entry(target.symbol.clone())
                 .or_insert_with(|| permissions.clone());
         }
+        if let Some(&hints) = source.callee_hints.get(&target.symbol) {
+            let entry = graph.callee_hints.entry(target.symbol.clone()).or_default();
+            entry.noreturn |= hints.noreturn;
+            entry.cold |= hints.cold;
+        }
     }
     let call_abis: Vec<_> = source
         .call_abis
@@ -151,7 +156,9 @@ pub(super) fn splice(
             }
             Opcode::Call => callees[source.payload(id) as usize],
             Opcode::CallIndirect => call_abis[source.payload(id) as usize],
-            Opcode::SymbolAddress => symbols[source.payload(id) as usize],
+            Opcode::SymbolAddress | Opcode::ThreadLocalAddress => {
+                symbols[source.payload(id) as usize]
+            }
             Opcode::VariantSwitch => {
                 let index = graph.variant_switches.len() as u32;
                 graph

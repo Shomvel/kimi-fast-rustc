@@ -11,13 +11,40 @@ use rustc_middle::ty::{self, Ty, TypingEnv};
 
 impl<'tcx> Converter<'tcx> {
     pub(super) fn place(&mut self, place: mir::Place<'tcx>) -> Result<Place, String> {
+        let mut current_local = self.local_id(place.local);
         let mut elements = Vec::new();
         let body = self.tcx.instance_mir(self.instance.def);
         let mut place_ty =
             mir::PlaceTy::from_ty(self.monomorphize(body.local_decls[place.local].ty));
+        let typing_env = TypingEnv::fully_monomorphized();
         for element in place.projection {
             let element = self.monomorphize(element);
-            place_ty = place_ty.projection_ty(self.tcx, element);
+            let prev_ty = place_ty.ty;
+            let next_place_ty = place_ty.projection_ty(self.tcx, element);
+            if let mir::ProjectionElem::Field(field, field_ty) = element {
+                let field_ty = self.monomorphize(field_ty);
+                if !field_ty.is_sized(self.tcx, typing_env)
+                    && matches!(
+                        super::types::structural_tail(self.tcx, field_ty).kind(),
+                        ty::Dynamic(..)
+                    )
+                {
+                    let prefix_place = Place {
+                        local: current_local,
+                        projection: self.builder.add_projection(std::mem::take(&mut elements)),
+                    };
+                    current_local = self.project_dyn_tail_field(
+                        prefix_place,
+                        prev_ty,
+                        field.as_usize(),
+                        field_ty,
+                    )?;
+                    elements.push(ProjectionElem::Deref);
+                    place_ty = next_place_ty;
+                    continue;
+                }
+            }
+            place_ty = next_place_ty;
             elements.push(match element {
                 mir::ProjectionElem::Field(field, ty) => {
                     let ty = self.ty(self.monomorphize(ty));
@@ -47,7 +74,7 @@ impl<'tcx> Converter<'tcx> {
             });
         }
         Ok(Place {
-            local: self.local_id(place.local),
+            local: current_local,
             projection: self.builder.add_projection(elements),
         })
     }

@@ -83,6 +83,13 @@ impl CostModel for ResidualCostModel {
             }
             MulOverflow | FunnelShift | SaturatingAdd | SaturatingSub => 3,
             BitReverse => 12,
+            FloatAdd | FloatSub | FloatMul | FloatNeg | FloatCompare | FloatCast => {
+                if kind == CostKind::CodeSize { 1 } else { 3 }
+            }
+            FloatDiv | FloatRem | FloatIntrinsic => {
+                if kind == CostKind::CodeSize { 2 } else { 12 }
+            }
+            Simd128 => 1,
         };
         InstructionCost::Known(units)
     }

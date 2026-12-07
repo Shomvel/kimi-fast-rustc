@@ -43,6 +43,7 @@ fn cast(
         lanes[index] = Some(CastLane {
             offset,
             bytes: *bytes,
+            is_float: false,
         });
         offset += u64::from(*bytes);
     }

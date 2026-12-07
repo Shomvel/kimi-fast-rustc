@@ -332,7 +332,7 @@ fn has_static_slice_tail<'tcx>(tcx: ty::TyCtxt<'tcx>, tail: Ty<'tcx>) -> bool {
     matches!(structural_tail(tcx, tail).kind(), ty::Slice(_) | ty::Str)
 }
 
-fn structural_tail<'tcx>(tcx: ty::TyCtxt<'tcx>, mut tail: Ty<'tcx>) -> Ty<'tcx> {
+pub(super) fn structural_tail<'tcx>(tcx: ty::TyCtxt<'tcx>, mut tail: Ty<'tcx>) -> Ty<'tcx> {
     loop {
         match tail.kind() {
             ty::Adt(def, args) if def.is_struct() => {
@@ -343,6 +343,12 @@ fn structural_tail<'tcx>(tcx: ty::TyCtxt<'tcx>, mut tail: Ty<'tcx>) -> Ty<'tcx> 
                     TypingEnv::fully_monomorphized(),
                     field.ty(tcx, args),
                 );
+            }
+            ty::Tuple(fields) => {
+                let Some(last) = fields.last() else {
+                    return tail;
+                };
+                tail = tcx.normalize_erasing_regions(TypingEnv::fully_monomorphized(), *last);
             }
             _ => return tail,
         }

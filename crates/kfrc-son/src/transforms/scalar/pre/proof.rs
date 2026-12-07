@@ -161,9 +161,7 @@ impl<'a> Proof<'a> {
                         sites.push(self.graph.control(user));
                     } else if is_control_flow(self.graph, user) {
                         sites.push(user);
-                    } else if expression::scalar_op(self.graph.op(user))
-                        && expression::scalar(self.graph, user)
-                    {
+                    } else if expression::eligible(self.graph, user) {
                         pending.push(user);
                     }
                 }

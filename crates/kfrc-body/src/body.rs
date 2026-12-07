@@ -130,6 +130,8 @@ pub enum DataBinding {
     Local,
     /// A named static with the visibility selected by its producer.
     Global { hidden: bool },
+    /// Weakly bound across objects (`STB_WEAK`), deduplicated by the linker.
+    Weak { hidden: bool },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,6 +153,14 @@ pub struct DataObject {
 }
 
 /// What a call resolves to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CalleeHints {
+    /// Call target returns an uninhabited type (`!`) and never returns normally.
+    pub noreturn: bool,
+    /// Call target carries `#[cold]` in Rust source / std metadata.
+    pub cold: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Callee {
     /// A concrete function instance, by its linker symbol.
@@ -311,6 +321,225 @@ pub enum FunnelDirection {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatIntrinsic {
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    RoundTiesEven,
+    CopySign,
+    MinNum,
+    MaxNum,
+    Minimum,
+    Maximum,
+    Fma,
+    FloatToIntUnchecked,
+}
+
+impl FloatIntrinsic {
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Abs
+            | Self::Sqrt
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Round
+            | Self::RoundTiesEven
+            | Self::FloatToIntUnchecked => 1,
+            Self::CopySign | Self::MinNum | Self::MaxNum | Self::Minimum | Self::Maximum => 2,
+            Self::Fma => 3,
+        }
+    }
+}
+
+/// 128-bit integer SIMD operations operating on `u128` bit representations
+/// (lowered directly to native SSE2/XMM instructions in the backend).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Simd128Op {
+    BitAnd,
+    BitOr,
+    BitXor,
+    Add8,
+    Add16,
+    Add32,
+    Add64,
+    Sub8,
+    Sub16,
+    Sub32,
+    Sub64,
+    CmpEq8,
+    CmpEq16,
+    CmpEq32,
+    CmpEq64,
+    CmpGtS8,
+    CmpGtS16,
+    CmpGtS32,
+    CmpLtS8,
+    CmpLtS16,
+    CmpLtS32,
+    CmpGtU8,
+    CmpGtU16,
+    CmpGtU32,
+    CmpLtU8,
+    CmpLtU16,
+    CmpLtU32,
+    MinU8,
+    MaxU8,
+    MinS8,
+    MaxS8,
+    Bitmask8,
+    Bitmask16,
+    Bitmask32,
+    Bitmask64,
+    Pshufb,
+    Pclmul00,
+    Pclmul01,
+    Pclmul10,
+    Pclmul11,
+    PsadBw,
+    PmaddUbSw,
+    PmaddWd,
+    Shl32,
+    Splat8,
+    Splat16,
+    Splat32,
+    Splat64,
+}
+
+impl Simd128Op {
+    pub const ALL: [Self; 48] = [
+        Self::BitAnd,
+        Self::BitOr,
+        Self::BitXor,
+        Self::Add8,
+        Self::Add16,
+        Self::Add32,
+        Self::Add64,
+        Self::Sub8,
+        Self::Sub16,
+        Self::Sub32,
+        Self::Sub64,
+        Self::CmpEq8,
+        Self::CmpEq16,
+        Self::CmpEq32,
+        Self::CmpEq64,
+        Self::CmpGtS8,
+        Self::CmpGtS16,
+        Self::CmpGtS32,
+        Self::CmpLtS8,
+        Self::CmpLtS16,
+        Self::CmpLtS32,
+        Self::CmpGtU8,
+        Self::CmpGtU16,
+        Self::CmpGtU32,
+        Self::CmpLtU8,
+        Self::CmpLtU16,
+        Self::CmpLtU32,
+        Self::MinU8,
+        Self::MaxU8,
+        Self::MinS8,
+        Self::MaxS8,
+        Self::Bitmask8,
+        Self::Bitmask16,
+        Self::Bitmask32,
+        Self::Bitmask64,
+        Self::Pshufb,
+        Self::Pclmul00,
+        Self::Pclmul01,
+        Self::Pclmul10,
+        Self::Pclmul11,
+        Self::PsadBw,
+        Self::PmaddUbSw,
+        Self::PmaddWd,
+        Self::Shl32,
+        Self::Splat8,
+        Self::Splat16,
+        Self::Splat32,
+        Self::Splat64,
+    ];
+
+    pub fn to_payload(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_payload(payload: u32) -> Option<Self> {
+        Self::ALL.get(payload as usize).copied()
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Bitmask8
+            | Self::Bitmask16
+            | Self::Bitmask32
+            | Self::Bitmask64
+            | Self::Splat8
+            | Self::Splat16
+            | Self::Splat32
+            | Self::Splat64 => 1,
+            _ => 2,
+        }
+    }
+
+    pub fn is_bitmask(self) -> bool {
+        matches!(
+            self,
+            Self::Bitmask8 | Self::Bitmask16 | Self::Bitmask32 | Self::Bitmask64
+        )
+    }
+
+    pub fn splat_bits(self) -> Option<u8> {
+        match self {
+            Self::Splat8 => Some(8),
+            Self::Splat16 => Some(16),
+            Self::Splat32 => Some(32),
+            Self::Splat64 => Some(64),
+            _ => None,
+        }
+    }
+
+    pub fn from_pclmul_imm(imm: u8) -> Self {
+        match imm & 0x11 {
+            0x00 => Self::Pclmul00,
+            0x01 => Self::Pclmul01,
+            0x10 => Self::Pclmul10,
+            0x11 => Self::Pclmul11,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn pclmul_imm(self) -> Option<u8> {
+        match self {
+            Self::Pclmul00 => Some(0x00),
+            Self::Pclmul01 => Some(0x01),
+            Self::Pclmul10 => Some(0x10),
+            Self::Pclmul11 => Some(0x11),
+            _ => None,
+        }
+    }
+
+    pub fn is_shift_i32(self) -> bool {
+        matches!(self, Self::Shl32)
+    }
+
+    pub fn helper_symbol(self) -> Option<&'static str> {
+        match self {
+            Self::Pshufb => Some("__kfrc_pshufb_128"),
+            Self::Pclmul00 => Some("__kfrc_pclmul_00"),
+            Self::Pclmul01 => Some("__kfrc_pclmul_01"),
+            Self::Pclmul10 => Some("__kfrc_pclmul_10"),
+            Self::Pclmul11 => Some("__kfrc_pclmul_11"),
+            Self::PsadBw => Some("__kfrc_psadbw_128"),
+            Self::PmaddUbSw => Some("__kfrc_pmaddubsw_128"),
+            Self::PmaddWd => Some("__kfrc_pmaddwd_128"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rvalue {
     Use(Operand),
@@ -326,6 +555,10 @@ pub enum Rvalue {
     UnaryOp(UnaryOp, Operand),
     /// Integer operations retained until target instruction selection.
     IntegerIntrinsic(IntegerIntrinsic, Vec<Operand>),
+    /// Floating-point operations retained until target instruction selection.
+    FloatIntrinsic(FloatIntrinsic, Vec<Operand>),
+    /// 128-bit integer SIMD operations on `u128` bit patterns.
+    Simd128(Simd128Op, Vec<Operand>),
     Cast(CastKind, Operand, TyId),
     Aggregate(AggregateKind, Vec<Operand>),
     Repeat(Operand, u64),
@@ -470,6 +703,8 @@ pub struct Body {
     pub data_objects: Vec<DataObject>,
     pub abi: FunctionAbi,
     pub types: RecordedTypes,
+    pub callee_hints: std::collections::BTreeMap<String, CalleeHints>,
+    pub is_cold: bool,
 }
 
 impl Body {
@@ -531,6 +766,8 @@ impl BodyBuilder {
                 data_objects: Vec::new(),
                 abi,
                 types,
+                callee_hints: std::collections::BTreeMap::new(),
+                is_cold: false,
             },
             open_statements: Vec::new(),
         }
@@ -547,6 +784,18 @@ impl BodyBuilder {
 
     pub fn set_arg_count(&mut self, count: usize) {
         self.body.arg_count = count;
+    }
+
+    pub fn set_cold(&mut self, cold: bool) {
+        self.body.is_cold = cold;
+    }
+
+    pub fn record_callee_hints(&mut self, symbol: String, hints: CalleeHints) {
+        if hints.noreturn || hints.cold {
+            let entry = self.body.callee_hints.entry(symbol).or_default();
+            entry.noreturn |= hints.noreturn;
+            entry.cold |= hints.cold;
+        }
     }
 
     pub fn add_data_object(&mut self, object: DataObject) {
@@ -599,6 +848,10 @@ impl BodyBuilder {
 
     pub fn push_statement(&mut self, statement: StatementKind) {
         self.open_statements.push(statement);
+    }
+
+    pub fn open_statements(&self) -> &[StatementKind] {
+        &self.open_statements
     }
 
     /// Closes the open block. Blocks must be finished in `BlockId` order.
@@ -730,6 +983,20 @@ impl Body {
                             .map(|operand| self.operand_text(operand))
                             .collect();
                         format!("{op:?}({})", operands.join(", "))
+                    }
+                    Rvalue::FloatIntrinsic(op, operands) => {
+                        let operands: Vec<_> = operands
+                            .iter()
+                            .map(|operand| self.operand_text(operand))
+                            .collect();
+                        format!("{op:?}({})", operands.join(", "))
+                    }
+                    Rvalue::Simd128(op, operands) => {
+                        let operands: Vec<_> = operands
+                            .iter()
+                            .map(|operand| self.operand_text(operand))
+                            .collect();
+                        format!("simd128.{op:?}({})", operands.join(", "))
                     }
                     Rvalue::Cast(kind, operand, ty) => {
                         format!(

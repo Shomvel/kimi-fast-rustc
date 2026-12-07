@@ -134,13 +134,31 @@ pub(super) fn run(
                 continue;
             }
         }
-        let policy = pricing.policy(costs.policy, call);
-        let temperature = pricing.temperature(call);
         let target = &caller.callees[caller.payload(call) as usize];
         let always = provider.always_inline(&target.symbol);
-        let original_size = provider
-            .preparation_graph(&target.symbol)
-            .map_or(0, FunctionGraph::live_count);
+        let source_opt = provider.preparation_graph(&target.symbol);
+        let callee_cold = caller
+            .callee_hints
+            .get(&target.symbol)
+            .is_some_and(|hints| hints.cold)
+            || source_opt.is_some_and(|source| source.is_cold);
+        let callee_cold_in_warm = callee_cold && !caller.is_cold;
+        let base_temp = pricing.temperature(call);
+        let temperature = if callee_cold_in_warm && base_temp == super::InlineTemperature::Hot {
+            super::InlineTemperature::Ordinary
+        } else {
+            base_temp
+        };
+        let policy = match (costs.policy, pricing.policy(costs.policy, call)) {
+            (
+                InlineCostPolicy::CallSiteResidual { max_growth, .. },
+                InlineCostPolicy::Residual { .. },
+            ) if callee_cold_in_warm && base_temp == super::InlineTemperature::Hot => {
+                InlineCostPolicy::Residual { max_growth }
+            }
+            (_, other) => other,
+        };
+        let original_size = source_opt.map_or(0, FunctionGraph::live_count);
         let mut size = original_size;
         let mut estimate = costs.estimate(&target.symbol, provider);
         let call_units = costs.call_units(caller, call);
@@ -229,7 +247,10 @@ pub(super) fn run(
             && Arguments::supports_source(source)
             && (frame.is_preparation()
                 || (original_size > budget.max_callee_nodes && !sole)
-                || matches!(policy, InlineCostPolicy::Residual { .. })
+                || matches!(
+                    policy,
+                    InlineCostPolicy::Residual { .. } | InlineCostPolicy::CallSiteResidual { .. }
+                )
                 || provider.graph(&target.symbol).is_none()
                 || has_local_data);
         if !could_prepare {
@@ -241,7 +262,12 @@ pub(super) fn run(
                 continue;
             }
             if (!policy.uses_size()
-                || (frame.is_preparation() && !matches!(policy, InlineCostPolicy::Residual { .. })))
+                || (frame.is_preparation()
+                    && !matches!(
+                        policy,
+                        InlineCostPolicy::Residual { .. }
+                            | InlineCostPolicy::CallSiteResidual { .. }
+                    )))
                 && size > budget.max_callee_nodes
                 && !sole
                 && !always
@@ -316,7 +342,11 @@ pub(super) fn run(
         }
         // Observe follows Legacy, including call-site preparation.
         if (!policy.uses_size()
-            || (frame.is_preparation() && !matches!(policy, InlineCostPolicy::Residual { .. })))
+            || (frame.is_preparation()
+                && !matches!(
+                    policy,
+                    InlineCostPolicy::Residual { .. } | InlineCostPolicy::CallSiteResidual { .. }
+                )))
             && size > budget.max_callee_nodes
             && !sole
             && !always
@@ -644,7 +674,18 @@ fn eligible(source: &FunctionGraph) -> bool {
                 | Opcode::FunnelShift
                 | Opcode::SaturatingAdd
                 | Opcode::SaturatingSub
+                | Opcode::FloatAdd
+                | Opcode::FloatSub
+                | Opcode::FloatMul
+                | Opcode::FloatDiv
+                | Opcode::FloatRem
+                | Opcode::FloatNeg
+                | Opcode::FloatCompare
+                | Opcode::FloatCast
+                | Opcode::FloatIntrinsic
+                | Opcode::Simd128
                 | Opcode::SymbolAddress
+                | Opcode::ThreadLocalAddress
                 | Opcode::PointerCast
                 | Opcode::LocalSlot
                 | Opcode::FieldAddr

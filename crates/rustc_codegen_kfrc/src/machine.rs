@@ -101,11 +101,35 @@ pub(crate) fn volatile_copy_runtime(symbol: &str) -> Result<EncodedFunction, Str
     kfrc_cranelift::lower_volatile_copy(symbol, cranelift()?).map_err(|error| error.to_string())
 }
 
+fn cranelift_cold() -> Result<&'static kfrc_cranelift::Machine, String> {
+    static COLD_MACHINE: OnceLock<Result<kfrc_cranelift::Machine, String>> = OnceLock::new();
+    COLD_MACHINE
+        .get_or_init(|| {
+            let verify = std::env::var("KFRC_CRANELIFT_VERIFY").as_deref() == Ok("1");
+            let enabled = |name: &str| std::env::var(name).as_deref() != Ok("0");
+            kfrc_cranelift::Machine::new(kfrc_cranelift::MachineOptions {
+                optimization: kfrc_cranelift::Optimization::None,
+                verify,
+                promote_storage: enabled("KFRC_CRANELIFT_PROMOTE"),
+                split_after_calls: enabled("KFRC_CRANELIFT_SPLIT_CALLS"),
+                report_storage: std::env::var("KFRC_CRANELIFT_STORAGE_REPORT").as_deref()
+                    == Ok("1"),
+            })
+            .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// Lowers one verified Layout graph with the selected machine layer.
 pub(crate) fn lower(graph: &kfrc_son::FunctionGraph) -> Result<EncodedFunction, String> {
     match layer()? {
         MachineLayer::Cranelift => {
-            let machine = cranelift()?;
+            let machine = if graph.is_cold && std::env::var_os("KFRC_CRANELIFT_OPT").is_none() {
+                cranelift_cold()?
+            } else {
+                cranelift()?
+            };
             profile::measure("cranelift", &graph.symbol, || {
                 kfrc_cranelift::lower_function(graph, machine)
             })

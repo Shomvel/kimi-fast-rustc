@@ -112,7 +112,7 @@ fn marked_union_constructors_preserve_initialized_and_uninitialized_bytes() {
 }
 
 #[test]
-fn ordinary_union_with_maybe_uninit_name_is_still_rejected() {
+fn ordinary_union_with_maybe_uninit_name_builds_as_opaque_union() {
     let (types, _, _, wrapper) = types(false);
     let mut b = builder(types, 1);
     let ret = local(&mut b, wrapper);
@@ -120,12 +120,8 @@ fn ordinary_union_with_maybe_uninit_name_is_still_rejected() {
     b.set_arg_count(1);
     assign(&mut b, Place::local(ret), Rvalue::Use(copy(arg)));
     b.finish_block(Terminator::Return, false);
-    assert!(
-        build_graph(&b.finish())
-            .unwrap_err()
-            .to_string()
-            .contains("union")
-    );
+    let mut graph = build_graph(&b.finish()).expect("ordinary union builds as opaque container");
+    verify_graph(&mut graph).expect("ordinary union verifies");
 }
 
 #[test]

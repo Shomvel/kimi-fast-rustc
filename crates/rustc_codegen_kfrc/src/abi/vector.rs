@@ -5,10 +5,13 @@ use rustc_abi::{RegKind, Size};
 use rustc_target::callconv::{ArgAttribute, ArgExtension, CastTarget};
 
 pub(super) fn direct(bytes: u64) -> Result<PassMode, String> {
-    if bytes != 16 {
-        return Err(format!("direct SIMD ABI has {bytes} bytes (supported: 16)"));
+    match bytes {
+        16 => Ok(PassMode::Vector { bytes: 16 }),
+        32 | 64 => Ok(PassMode::Indirect),
+        _ => Err(format!(
+            "direct SIMD ABI has {bytes} bytes (supported: 16, 32, 64)"
+        )),
     }
-    Ok(PassMode::Vector { bytes: 16 })
 }
 
 pub(super) fn cast(
@@ -26,8 +29,9 @@ pub(super) fn cast(
         return Ok(None);
     }
     // SysV can classify a one-field wrapper as SSE/SSEUP and select one
-    // vector register through Cast instead of Direct. Preserve that register;
-    // two integer eightbytes would have a different calling convention.
+    // vector register through Cast instead of Direct. Preserve that register
+    // for 16-byte XMM vectors, and transport wider 32/64-byte internal vectors
+    // indirectly.
     let mut registers = cast.prefix.iter().flatten().copied().collect::<Vec<_>>();
     if cast.rest.total != Size::ZERO {
         if cast.rest.total != cast.rest.unit.size {
@@ -39,12 +43,17 @@ pub(super) fn cast(
         || cast.rest_offset.is_some()
         || cast.attrs.contains(ArgAttribute::InReg)
         || cast.attrs.arg_ext != ArgExtension::None
-        || size != 16
         || registers.len() != 1
         || registers[0].kind != RegKind::Vector
-        || registers[0].size.bytes() != 16
     {
-        return Err("SIMD Cast ABI requires one unextended 16-byte vector register".to_owned());
+        return Err("SIMD Cast ABI requires one unextended vector register".to_owned());
     }
-    Ok(Some(PassMode::Vector { bytes: 16 }))
+    match (size, registers[0].size.bytes()) {
+        (16, 16) => Ok(Some(PassMode::Vector { bytes: 16 })),
+        (32, 32) | (64, 64) => Ok(Some(PassMode::Indirect)),
+        _ => Err(format!(
+            "SIMD Cast ABI has unsupported size {size} / register width {}",
+            registers[0].size.bytes()
+        )),
+    }
 }

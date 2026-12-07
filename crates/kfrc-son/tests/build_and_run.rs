@@ -1502,6 +1502,7 @@ fn cast_abi_preserves_partial_lanes_padding_and_sign_extension() {
                 Some(CastLane {
                     offset: 0,
                     bytes: 3,
+                    is_float: false,
                 }),
                 None,
             ],
@@ -1516,6 +1517,7 @@ fn cast_abi_preserves_partial_lanes_padding_and_sign_extension() {
                 Some(CastLane {
                     offset: 0,
                     bytes: 8,
+                    is_float: false,
                 }),
                 None,
             ],
@@ -1530,10 +1532,12 @@ fn cast_abi_preserves_partial_lanes_padding_and_sign_extension() {
                 Some(CastLane {
                     offset: 0,
                     bytes: 8,
+                    is_float: false,
                 }),
                 Some(CastLane {
                     offset: 8,
                     bytes: 8,
+                    is_float: false,
                 }),
             ],
             false,

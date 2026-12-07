@@ -27,24 +27,34 @@ pub(super) fn record_cast(
     let mut lanes = [None; 2];
     let mut count = 0;
     let mut push = |offset: Size, register: Reg| -> Result<(), String> {
-        if register.kind != RegKind::Integer {
-            return Err(format!(
-                "Cast ABI {:?} register is not supported (integer GPR lanes only)",
-                register.kind
-            ));
-        }
+        let is_float = match register.kind {
+            RegKind::Integer => false,
+            RegKind::Float => true,
+            other => {
+                return Err(format!(
+                    "Cast ABI {other:?} register is not supported (integer/float lanes only)"
+                ));
+            }
+        };
         let bytes = register.size.bytes();
-        if !(1..=8).contains(&bytes) {
+        if is_float {
+            if !matches!(bytes, 4 | 8) {
+                return Err(format!(
+                    "Cast ABI float lane has {bytes} bytes (supported: 4 or 8)"
+                ));
+            }
+        } else if !(1..=8).contains(&bytes) {
             return Err(format!(
                 "Cast ABI integer lane has {bytes} bytes (supported: 1..=8)"
             ));
         }
         let Some(lane) = lanes.get_mut(count) else {
-            return Err("Cast ABI has more than two integer lanes".to_owned());
+            return Err("Cast ABI has more than two lanes".to_owned());
         };
         *lane = Some(CastLane {
             offset: offset.bytes(),
             bytes: bytes as u8,
+            is_float,
         });
         count += 1;
         Ok(())
@@ -61,7 +71,7 @@ pub(super) fn record_cast(
     } else {
         let mut offset = Size::ZERO;
         for register in cast.prefix.iter().flatten().copied() {
-            integer_register(register)?;
+            scalar_register(register)?;
             // LLVM integer types such as i24 have a three-byte store size but
             // a four-byte allocation stride. Respect that padding even if the
             // next prefix register has weaker alignment.
@@ -74,13 +84,13 @@ pub(super) fn record_cast(
             if cast.rest.unit.size == Size::ZERO {
                 return Err("Cast ABI has nonempty rest with a zero-sized unit".to_owned());
             }
-            if cast.rest.unit.kind != RegKind::Integer {
+            if !matches!(cast.rest.unit.kind, RegKind::Integer | RegKind::Float) {
                 return Err(format!(
                     "Cast ABI {:?} rest is not supported",
                     cast.rest.unit.kind
                 ));
             }
-            integer_register(cast.rest.unit)?;
+            scalar_register(cast.rest.unit)?;
             let align = cast.rest.unit.align(&tcx);
             offset = offset.align_to(align);
             let unit_size = cast.rest.unit.size.bytes();
@@ -109,11 +119,12 @@ pub(super) fn record_cast(
     })
 }
 
-fn integer_register(register: Reg) -> Result<(), String> {
-    if register.kind != RegKind::Integer || !(1..=8).contains(&register.size.bytes()) {
-        return Err(format!(
-            "Cast ABI register `{register:?}` requires an integer of at most eight bytes"
-        ));
+fn scalar_register(register: Reg) -> Result<(), String> {
+    match register.kind {
+        RegKind::Integer if (1..=8).contains(&register.size.bytes()) => Ok(()),
+        RegKind::Float if matches!(register.size.bytes(), 4 | 8) => Ok(()),
+        _ => Err(format!(
+            "Cast ABI register `{register:?}` requires an integer (<=8B) or float (4/8B)"
+        )),
     }
-    Ok(())
 }

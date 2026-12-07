@@ -193,6 +193,22 @@ pub enum Opcode {
     FunnelShift,
     SaturatingAdd,
     SaturatingSub,
+    /// IEEE-754 floating-point binary operations (`f32`/`f64`).
+    FloatAdd,
+    FloatSub,
+    FloatMul,
+    FloatDiv,
+    FloatRem,
+    /// IEEE-754 sign-bit negation (`f32`/`f64`).
+    FloatNeg,
+    /// IEEE-754 floating-point comparison; payload is a `FloatPredicate`.
+    FloatCompare,
+    /// Float/int or float/float conversion (IntToFloat, saturating FloatToInt, FloatToFloat).
+    FloatCast,
+    /// Target-lowered floating-point intrinsic; payload is a `FloatIntrinsicOp`.
+    FloatIntrinsic,
+    /// Native 128-bit integer SIMD operation on `u128` bit patterns; payload is `Simd128Op`.
+    Simd128,
 }
 
 impl Opcode {
@@ -359,6 +375,129 @@ impl Opcode {
             Self::FunnelShift => "FunnelShift",
             Self::SaturatingAdd => "SaturatingAdd",
             Self::SaturatingSub => "SaturatingSub",
+            Self::FloatAdd => "FloatAdd",
+            Self::FloatSub => "FloatSub",
+            Self::FloatMul => "FloatMul",
+            Self::FloatDiv => "FloatDiv",
+            Self::FloatRem => "FloatRem",
+            Self::FloatNeg => "FloatNeg",
+            Self::FloatCompare => "FloatCompare",
+            Self::FloatCast => "FloatCast",
+            Self::FloatIntrinsic => "FloatIntrinsic",
+            Self::Simd128 => "Simd128",
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatPredicate {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+impl FloatPredicate {
+    pub const ALL: [Self; 6] = [
+        Self::Equal,
+        Self::NotEqual,
+        Self::Less,
+        Self::LessEqual,
+        Self::Greater,
+        Self::GreaterEqual,
+    ];
+
+    pub fn from_payload(payload: u32) -> Self {
+        Self::ALL[payload as usize]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Equal => "feq",
+            Self::NotEqual => "fne",
+            Self::Less => "flt",
+            Self::LessEqual => "fle",
+            Self::Greater => "fgt",
+            Self::GreaterEqual => "fge",
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatIntrinsicOp {
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    RoundTiesEven,
+    CopySign,
+    MinNum,
+    MaxNum,
+    Minimum,
+    Maximum,
+    Fma,
+    FloatToIntUnchecked,
+}
+
+impl FloatIntrinsicOp {
+    pub const ALL: [Self; 14] = [
+        Self::Abs,
+        Self::Sqrt,
+        Self::Floor,
+        Self::Ceil,
+        Self::Trunc,
+        Self::Round,
+        Self::RoundTiesEven,
+        Self::CopySign,
+        Self::MinNum,
+        Self::MaxNum,
+        Self::Minimum,
+        Self::Maximum,
+        Self::Fma,
+        Self::FloatToIntUnchecked,
+    ];
+
+    pub fn from_body(op: kfrc_body::FloatIntrinsic) -> Self {
+        match op {
+            kfrc_body::FloatIntrinsic::Abs => Self::Abs,
+            kfrc_body::FloatIntrinsic::Sqrt => Self::Sqrt,
+            kfrc_body::FloatIntrinsic::Floor => Self::Floor,
+            kfrc_body::FloatIntrinsic::Ceil => Self::Ceil,
+            kfrc_body::FloatIntrinsic::Trunc => Self::Trunc,
+            kfrc_body::FloatIntrinsic::Round => Self::Round,
+            kfrc_body::FloatIntrinsic::RoundTiesEven => Self::RoundTiesEven,
+            kfrc_body::FloatIntrinsic::CopySign => Self::CopySign,
+            kfrc_body::FloatIntrinsic::MinNum => Self::MinNum,
+            kfrc_body::FloatIntrinsic::MaxNum => Self::MaxNum,
+            kfrc_body::FloatIntrinsic::Minimum => Self::Minimum,
+            kfrc_body::FloatIntrinsic::Maximum => Self::Maximum,
+            kfrc_body::FloatIntrinsic::Fma => Self::Fma,
+            kfrc_body::FloatIntrinsic::FloatToIntUnchecked => Self::FloatToIntUnchecked,
+        }
+    }
+
+    pub fn from_payload(payload: u32) -> Option<Self> {
+        Self::ALL.get(payload as usize).copied()
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Abs
+            | Self::Sqrt
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Round
+            | Self::RoundTiesEven
+            | Self::FloatToIntUnchecked => 1,
+            Self::CopySign | Self::MinNum | Self::MaxNum | Self::Minimum | Self::Maximum => 2,
+            Self::Fma => 3,
         }
     }
 }
@@ -589,6 +728,10 @@ pub struct FunctionGraph {
     /// R graphs and Layout graphs keep it empty. Kept apart from `abi` so
     /// function-pointer ABI equality is unchanged.
     pub arg_permissions: Vec<ArgPermission>,
+    /// RSU-4.2: Permissions of direct reference/`Box` fields inside shallow
+    /// value-passed struct or tuple S parameters, keyed by `(parameter, field)`.
+    /// Empty in R and Layout graphs.
+    pub arg_field_permissions: std::collections::BTreeMap<(usize, u32), ArgPermission>,
     /// Parameter permissions of direct call targets, by callee symbol and call
     /// argument index. A symbol names one instance, so this table survives
     /// callee interning, splicing and lowering-added callees unchanged.
@@ -597,11 +740,20 @@ pub struct FunctionGraph {
     /// consumers must use `callee_attrs` to reject stale signature metadata.
     pub callee_attrs:
         std::collections::BTreeMap<String, crate::analysis::function_attrs::FunctionAttrs>,
+    /// Rustc-certified cross-crate callee hints (`noreturn`, `#[cold]`).
+    pub callee_hints: std::collections::BTreeMap<String, kfrc_body::CalleeHints>,
+    /// Whether this function itself carries `#[cold]` in Rust source.
+    pub is_cold: bool,
     pub call_abis: Vec<kfrc_body::FunctionAbi>,
     pub stack_slots: Vec<kfrc_body::SizeAlign>,
     /// L-level physical slot index -> source LocalSlot identity. ABI temporary
     /// slots are absent; lowering preserves this evidence for Local partitions.
     pub stack_slot_locals: kfrc_body::fx_hash::HashMap<u32, u32>,
+    /// Temporary Layout proofs for individual physical loads made by typed
+    /// enum decoding. Keyed by the original load, never transferred by SSA
+    /// forwarding, and discarded before publishing the finished graph.
+    pub(crate) enum_tag_load_ranges:
+        Option<Box<kfrc_body::fx_hash::HashMap<NodeId, kfrc_body::ScalarValidRange>>>,
     pub symbols: Vec<(String, i64)>,
     pub data_objects: Vec<kfrc_body::DataObject>,
     /// Crate-owned definitions shared by all bodies. `data_objects` contains
@@ -660,11 +812,15 @@ impl FunctionGraph {
             callees: Vec::new(),
             runtime_comparisons: std::collections::BTreeMap::new(),
             arg_permissions: Vec::new(),
+            arg_field_permissions: std::collections::BTreeMap::new(),
             callee_permissions: std::collections::BTreeMap::new(),
             callee_attrs: std::collections::BTreeMap::new(),
+            callee_hints: std::collections::BTreeMap::new(),
+            is_cold: false,
             call_abis: Vec::new(),
             stack_slots: Vec::new(),
             stack_slot_locals: kfrc_body::fx_hash::HashMap::default(),
+            enum_tag_load_ranges: None,
             symbols: Vec::new(),
             data_objects: Vec::new(),
             program_data: std::sync::Arc::default(),
@@ -756,6 +912,12 @@ impl FunctionGraph {
         self.cached_uses
             .get_or_init(|| crate::analysis::uses::Uses::build(self))
             .clone()
+    }
+
+    /// If false, live operand and control ids already denote their targets.
+    /// The forwarding table can still contain aliases for retired ids.
+    pub(crate) fn may_have_forwarded_edges(&self) -> bool {
+        self.unresolved_edges
     }
 
     pub(crate) fn control_flow(&self) -> crate::analysis::cfg::ControlFlow {
@@ -1064,6 +1226,15 @@ impl FunctionGraph {
             .unwrap_or_default()
     }
 
+    /// Permission of direct field `field` inside shallow aggregate S parameter
+    /// `parameter` (0-based, `Start` projection 2+).
+    pub fn arg_field_permission(&self, parameter: usize, field: u32) -> ArgPermission {
+        self.arg_field_permissions
+            .get(&(parameter, field))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Permission of argument `argument` (0-based, after the effect input) of
     /// a direct call through callee table entry `callee`.
     pub fn callee_permission(&self, callee: u32, argument: usize) -> ArgPermission {
@@ -1324,6 +1495,15 @@ impl FunctionGraph {
             types.push(self.types[index]);
         }
         self.start = remap(self.start);
+        if let Some(ranges) = &mut self.enum_tag_load_ranges {
+            **ranges = ranges
+                .iter()
+                .filter_map(|(&load, &range)| {
+                    let load = remap(load);
+                    (!load.is_none()).then_some((load, range))
+                })
+                .collect();
+        }
         self.forward = vec![NodeId::NONE; records.len()];
         self.unresolved_edges = false;
         self.dead_nodes = 0;
@@ -1372,13 +1552,19 @@ impl FunctionGraph {
             .arg_permissions
             .iter()
             .any(|permission| *permission != ArgPermission::None)
+            || !self.arg_field_permissions.is_empty()
         {
-            let permissions: Vec<String> = self
+            let mut permissions: Vec<String> = self
                 .arg_permissions
                 .iter()
                 .enumerate()
                 .map(|(parameter, permission)| format!("p{parameter}:{}", permission.text()))
                 .collect();
+            for (&(parameter, field), permission) in &self.arg_field_permissions {
+                if *permission != ArgPermission::None {
+                    permissions.push(format!("p{parameter}.{field}:{}", permission.text()));
+                }
+            }
             let _ = writeln!(out, "  permissions {}", permissions.join(" "));
         }
         for node in self.ids() {

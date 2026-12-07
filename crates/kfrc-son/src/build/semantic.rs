@@ -15,6 +15,7 @@ impl Builder<'_> {
             TypeShape::Bool
             | TypeShape::Char
             | TypeShape::Int { .. }
+            | TypeShape::Float { bits: 32 | 64 }
             | TypeShape::Unit
             | TypeShape::Never
             | TypeShape::FunctionItem { .. } => true,
@@ -31,16 +32,13 @@ impl Builder<'_> {
             if !seen.insert(ty) {
                 continue;
             }
-            if let Some(inner) = types.maybe_uninit_inner(ty) {
-                pending.push(inner);
+            if types.is_opaque_union(ty) {
+                if let Some(fields) = types.field_types(ty, None) {
+                    pending.extend(fields);
+                } else if let Some(inner) = types.maybe_uninit_inner(ty) {
+                    pending.push(inner);
+                }
                 continue;
-            }
-            if types.is_union(ty) || types.is_vector(ty) {
-                return self.unsupported(format!(
-                    "{} value is outside the semantic path: {}",
-                    if types.is_union(ty) { "union" } else { "SIMD" },
-                    self.body.types.describe(ty)
-                ));
             }
             match types.shape(ty) {
                 TypeShape::Bool
@@ -48,7 +46,7 @@ impl Builder<'_> {
                 | TypeShape::Unit
                 | TypeShape::Never
                 | TypeShape::FunctionItem { .. } => {}
-                TypeShape::Int { width, .. } if *width != IntegerWidth::W128 => {}
+                TypeShape::Int { .. } | TypeShape::Float { bits: 32 | 64 } => {}
                 TypeShape::Reference { .. } | TypeShape::RawPointer { .. } => {
                     if let Some(fields) = types.field_types(ty, None) {
                         pending.extend(fields);

@@ -5,7 +5,7 @@ use kfrc_body::{TyId, TypeOracle, TypeShape};
 /// Construct a value using semantic fields and inhabitedness, never layout bytes.
 /// Ambiguous or uninhabited enums cannot be guessed from an ignored ABI result.
 pub fn empty_value(graph: &mut FunctionGraph, ty: TyId) -> Result<NodeId, String> {
-    if graph.oracle.semantic().maybe_uninit_inner(ty).is_some() {
+    if graph.oracle.semantic().is_opaque_union(ty) {
         return Ok(graph.add_node(Opcode::Undefined, NodeId::NONE, &[], 0, ValueType::Rust(ty)));
     }
     match graph.oracle.shape(ty) {

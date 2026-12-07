@@ -12,12 +12,12 @@ pub(super) struct OwnedPhiInit {
     pub destination: NodeId,
 }
 
-fn scalar_leaves(graph: &FunctionGraph, ty: TyId) -> Option<u64> {
+pub(super) fn scalar_leaves(graph: &FunctionGraph, ty: TyId) -> Option<u64> {
     let layout = graph.oracle.size_align(ty)?;
     if layout.size == 0 {
         return Some(0);
     }
-    if graph.oracle.semantic().maybe_uninit_inner(ty).is_some() {
+    if graph.oracle.semantic().is_opaque_union(ty) {
         return Some(layout.size.div_ceil(8));
     }
     if graph.oracle.semantic().is_enum(ty) {
@@ -71,7 +71,10 @@ fn cyclic_region(graph: &FunctionGraph, region: NodeId) -> bool {
 fn sink(graph: &FunctionGraph, user: NodeId, kind: UseKind) -> bool {
     matches!(
         (graph.op(user), kind),
-        (Opcode::Return, UseKind::Operand(1)) | (Opcode::StoreValue, UseKind::Operand(2))
+        (Opcode::Return, UseKind::Operand(1))
+            | (Opcode::StoreValue, UseKind::Operand(2))
+            | (Opcode::Call, UseKind::Operand(1..))
+            | (Opcode::CallIndirect, UseKind::Operand(2..))
     )
 }
 
@@ -86,17 +89,25 @@ pub(super) fn select(graph: &FunctionGraph, demands: &HashMap<NodeId, Demand>) -
             let Some(ty) = graph.rust_type(node) else {
                 return false;
             };
-            if !graph.oracle.semantic().is_enum(ty) {
+            let is_enum = graph.oracle.semantic().is_enum(ty);
+            let is_large_product = graph.oracle.semantic().is_product(ty)
+                && !matches!(graph.oracle.shape(ty), TypeShape::Array { .. })
+                && graph
+                    .oracle
+                    .size_align(ty)
+                    .is_some_and(|l| l.size >= 32)
+                && scalar_leaves(graph, ty).is_some_and(|leaves| leaves > 6);
+            if !is_enum && !is_large_product {
                 return false;
             }
             let Some(layout) = graph.oracle.size_align(ty) else {
                 return false;
             };
-            // Enum alternatives overlap physically. Retain storage only when the
-            // full logical leaf representation is larger than that physical word
-            // representation. This is an explicit representation-cost hypothesis,
-            // not a claim that a memcpy is cheaper than every register move.
-            scalar_leaves(graph, ty).is_some_and(|leaves| leaves > layout.size.div_ceil(8))
+            // Enum alternatives overlap physically. Retain storage when the
+            // full logical leaf representation exceeds the physical word count
+            // (or for large products with >6 leaves).
+            (is_large_product
+                || scalar_leaves(graph, ty).is_some_and(|leaves| leaves > layout.size.div_ceil(8)))
                 && !cyclic_region(graph, graph.input(node, 0))
         })
         .collect();
@@ -110,10 +121,6 @@ pub(super) fn select(graph: &FunctionGraph, demands: &HashMap<NodeId, Demand>) -
                         !sink(graph, use_.user, use_.kind())
                             && !(matches!(use_.kind(), UseKind::Operand(index) if index > 0)
                                 && candidates.contains(&use_.user))
-                    })
-                    || graph.inputs(node)[1..].iter().any(|&input| {
-                        let input = graph.resolve(input);
-                        graph.op(input) != Opcode::MakeVariant && !candidates.contains(&input)
                     })
             })
             .collect();

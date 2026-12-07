@@ -200,6 +200,12 @@ impl CodegenBackend for KfrcCodegenBackend {
                         }
                         let binding = match data.linkage {
                             rustc_hir::attrs::Linkage::Internal => SymbolBinding::Local,
+                            rustc_hir::attrs::Linkage::LinkOnceODR
+                            | rustc_hir::attrs::Linkage::WeakODR
+                            | rustc_hir::attrs::Linkage::LinkOnceAny
+                            | rustc_hir::attrs::Linkage::WeakAny => SymbolBinding::Weak {
+                                hidden: data.visibility == Visibility::Hidden,
+                            },
                             _ => SymbolBinding::Global {
                                 hidden: data.visibility == Visibility::Hidden,
                             },
@@ -223,6 +229,15 @@ impl CodegenBackend for KfrcCodegenBackend {
                             (rustc_hir::attrs::Linkage::Internal, _) => {
                                 kfrc_body::DataBinding::Local
                             }
+                            (
+                                rustc_hir::attrs::Linkage::LinkOnceODR
+                                | rustc_hir::attrs::Linkage::WeakODR
+                                | rustc_hir::attrs::Linkage::LinkOnceAny
+                                | rustc_hir::attrs::Linkage::WeakAny,
+                                vis,
+                            ) => kfrc_body::DataBinding::Weak {
+                                hidden: vis == Visibility::Hidden,
+                            },
                             (rustc_hir::attrs::Linkage::External, Visibility::Hidden) => {
                                 kfrc_body::DataBinding::Global { hidden: true }
                             }
@@ -303,6 +318,15 @@ impl CodegenBackend for KfrcCodegenBackend {
                 .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
         });
         let t_cgscc = cfg.phase_timings.then(std::time::Instant::now);
+        if codegen::scalar_clones::enabled() {
+            profile::measure("specialize_literal_calls_s", "crate", || {
+                graphs.specialize_literal_calls(&mut jobs)
+            })
+            .unwrap_or_else(|error| {
+                tcx.dcx()
+                    .fatal(format!("kfrc: {}: {}", error.symbol, error.message))
+            });
+        }
         profile::measure("conditional_return_summaries_s", "crate", || {
             graphs.infer_conditional_returns()
         });
@@ -529,14 +553,17 @@ fn try_prepare_instance_input<'tcx>(
     // before its first optimization, from the instance's own rustc types.
     let permissions =
         if permissions::enabled().map_err(|error| fail("argument permissions", error))? {
-            let (arguments, calls) = profile::measure("permissions_s", &symbol, || {
+            let (def_perms, calls) = profile::measure("permissions_s", &symbol, || {
                 (
                     permissions::definition_permissions(tcx, instance, permission_totals),
                     permissions::callee_permissions(tcx, instance),
                 )
             });
+            let (arguments, field_arguments) =
+                def_perms.map_err(|error| fail("argument permissions", error))?;
             Some(codegen::Permissions {
-                arguments: arguments.map_err(|error| fail("argument permissions", error))?,
+                arguments,
+                field_arguments,
                 calls: calls.map_err(|error| fail("call permissions", error))?,
             })
         } else {

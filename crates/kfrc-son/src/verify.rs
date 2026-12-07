@@ -9,7 +9,7 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
-use kfrc_body::{Mutability, PassMode, TypeOracle, TypeShape};
+use kfrc_body::{Mutability, PassMode, TyId, TypeOracle, TypeShape};
 
 use crate::analysis::{
     cfg::{ControlFlow, is_anchored_value, is_control_flow},
@@ -145,8 +145,12 @@ fn permissions(graph: &FunctionGraph) -> Result<(), VerifyError> {
         .arg_permissions
         .iter()
         .any(|permission| *permission != ArgPermission::None);
+    let any_field = graph
+        .arg_field_permissions
+        .values()
+        .any(|permission| *permission != ArgPermission::None);
     if graph.level != GraphLevel::Specialized {
-        if any_argument || !graph.callee_permissions.is_empty() {
+        if any_argument || any_field || !graph.callee_permissions.is_empty() {
             return Err(mismatch(
                 graph.start,
                 "only Specialized graphs carry argument permissions",
@@ -167,24 +171,71 @@ fn permissions(graph: &FunctionGraph) -> Result<(), VerifyError> {
             ),
         ));
     }
-    for (parameter, permission) in graph.arg_permissions.iter().enumerate() {
+    let check_perm_ty = |ty: TyId, permission: ArgPermission| -> bool {
         let required = match permission {
-            ArgPermission::None => continue,
+            ArgPermission::None => return true,
             ArgPermission::Frozen { .. } => Mutability::Not,
             ArgPermission::Unique { .. } => Mutability::Mut,
         };
-        let reference = match &start[parameter + 2] {
-            ValueType::Rust(ty) => match graph.oracle.semantic().shape(*ty) {
-                TypeShape::Reference { mutability, .. } => Some(*mutability),
-                _ => None,
-            },
-            _ => None,
+        match graph.oracle.semantic().shape(ty) {
+            TypeShape::Reference { mutability, .. } => *mutability == required,
+            TypeShape::Adt { .. }
+                if !graph.oracle.semantic().is_enum(ty) && !graph.oracle.semantic().is_union(ty) =>
+            {
+                // RSU-4.1: `Box<T, Global>` is a single-pointer transparent struct chain
+                // (`Box -> Unique -> NonNull -> *const T`) carrying `Unique` ownership.
+                matches!(permission, ArgPermission::Unique { .. })
+                    && is_single_pointer_wrapper_ty(graph, ty)
+            }
+            _ => false,
+        }
+    };
+    for (parameter, &permission) in graph.arg_permissions.iter().enumerate() {
+        if permission == ArgPermission::None {
+            continue;
+        }
+        let ok = match &start[parameter + 2] {
+            ValueType::Rust(ty) => check_perm_ty(*ty, permission),
+            _ => false,
         };
-        if reference != Some(required) {
+        if !ok {
+            return Err(mismatch(
+                graph.start,
+                format!("parameter {parameter} permission {permission:?} disagrees with its type"),
+            ));
+        }
+    }
+    for (&(parameter, field), &permission) in &graph.arg_field_permissions {
+        if permission == ArgPermission::None {
+            continue;
+        }
+        if parameter >= parameters {
+            return Err(mismatch(
+                graph.start,
+                format!("field permission for out-of-range parameter {parameter}"),
+            ));
+        }
+        let ok = match &start[parameter + 2] {
+            ValueType::Rust(ty)
+                if matches!(
+                    graph.oracle.semantic().shape(*ty),
+                    TypeShape::Adt { .. } | TypeShape::Tuple(_)
+                ) && !graph.oracle.semantic().is_enum(*ty)
+                    && !graph.oracle.semantic().is_union(*ty) =>
+            {
+                graph
+                    .oracle
+                    .semantic()
+                    .field_type(*ty, None, field)
+                    .is_some_and(|field_ty| check_perm_ty(field_ty, permission))
+            }
+            _ => false,
+        };
+        if !ok {
             return Err(mismatch(
                 graph.start,
                 format!(
-                    "parameter {parameter} permission {permission:?} needs a {required:?} reference"
+                    "parameter {parameter}.{field} permission {permission:?} disagrees with its field type"
                 ),
             ));
         }
@@ -205,6 +256,40 @@ fn permissions(graph: &FunctionGraph) -> Result<(), VerifyError> {
         }
     }
     Ok(())
+}
+
+fn is_single_pointer_wrapper_ty(graph: &FunctionGraph, mut ty: TyId) -> bool {
+    for _ in 0..8 {
+        match graph.oracle.semantic().shape(ty) {
+            TypeShape::RawPointer { .. } | TypeShape::Reference { .. } => return true,
+            TypeShape::Adt { .. }
+                if !graph.oracle.semantic().is_enum(ty) && !graph.oracle.semantic().is_union(ty) =>
+            {
+                let Some(fields) = graph.oracle.semantic().field_types(ty, None) else {
+                    return false;
+                };
+                let mut non_zst = None;
+                for field_ty in fields {
+                    let is_zst = graph
+                        .oracle
+                        .size_align(field_ty)
+                        .is_some_and(|layout| layout.size == 0);
+                    if !is_zst {
+                        if non_zst.is_some() {
+                            return false;
+                        }
+                        non_zst = Some(field_ty);
+                    }
+                }
+                let Some(inner) = non_zst else {
+                    return false;
+                };
+                ty = inner;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn arity(node: NodeId, expected: &str, actual: usize, ok: bool) -> Result<(), VerifyError> {
@@ -461,6 +546,8 @@ fn structural(graph: &FunctionGraph) -> Result<(), VerifyError> {
             | Opcode::Negate
             | Opcode::BitNot
             | Opcode::IntCast
+            | Opcode::FloatNeg
+            | Opcode::FloatCast
             | Opcode::ThreadLocalAddress => arity(node, "1", n, n == 1)?,
             Opcode::Return => {
                 let expected =
@@ -487,10 +574,36 @@ fn structural(graph: &FunctionGraph) -> Result<(), VerifyError> {
                 arity(node, &expected.to_string(), n, n == expected)?;
             }
             Opcode::Compare
+            | Opcode::FloatAdd
+            | Opcode::FloatSub
+            | Opcode::FloatMul
+            | Opcode::FloatDiv
+            | Opcode::FloatRem
+            | Opcode::FloatCompare
             | Opcode::PtrOffset
             | Opcode::MulOverflow
             | Opcode::Load
             | Opcode::Opaque => arity(node, "2", n, n == 2)?,
+            Opcode::FloatIntrinsic => {
+                let op = crate::FloatIntrinsicOp::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid float intrinsic payload".into(),
+                    },
+                )?;
+                let expected = op.arity();
+                arity(node, &expected.to_string(), n, n == expected)?;
+            }
+            Opcode::Simd128 => {
+                let op = kfrc_body::Simd128Op::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid simd128 payload".into(),
+                    },
+                )?;
+                let expected = op.arity();
+                arity(node, &expected.to_string(), n, n == expected)?;
+            }
             Opcode::Store => arity(node, "3", n, n == 3)?,
             op if op.integer_intrinsic_arity().is_some() => {
                 let expected = op.integer_intrinsic_arity().unwrap();
@@ -515,14 +628,20 @@ fn verify_integer_intrinsic(graph: &FunctionGraph, node: NodeId) -> Result<(), V
         }
         let ty = graph.rust_type(value)?;
         match graph.oracle.shape(ty) {
-            TypeShape::Int { width, signed } if matches!(width.bits(64), 8 | 16 | 32 | 64) => {
+            TypeShape::Int { width, signed }
+                if matches!(width.bits(64), 8 | 16 | 32 | 64 | 128) =>
+            {
                 Some((ty, width.bits(64), *signed))
             }
             _ => None,
         }
     };
-    let source = integer(inputs[0])
-        .ok_or_else(|| mismatch(node, "integer intrinsic requires an 8/16/32/64-bit integer"))?;
+    let source = integer(inputs[0]).ok_or_else(|| {
+        mismatch(
+            node,
+            "integer intrinsic requires an 8/16/32/64/128-bit integer",
+        )
+    })?;
     let result = integer(node)
         .ok_or_else(|| mismatch(node, "integer intrinsic requires an integer result"))?;
     let valid = match graph.op(node) {
@@ -772,11 +891,22 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
             _ => false,
         })
     };
+    let is_float = |node: NodeId| {
+        matches!(graph.value_type(node), ValueType::Rust(_))
+            && rust_type(graph, node)
+                .is_some_and(|ty| matches!(graph.oracle.shape(ty), TypeShape::Float { bits: 32 | 64 }))
+    };
     let scalar_layout = |ty: kfrc_body::TyId| {
-        graph
-            .oracle
-            .size_align(ty)
-            .is_some_and(|layout| layout.size <= 8)
+        graph.oracle.size_align(ty).is_some_and(|layout| {
+            layout.size <= 8
+                || matches!(
+                    graph.oracle.shape(ty),
+                    TypeShape::Int {
+                        width: kfrc_body::IntegerWidth::W128,
+                        ..
+                    }
+                )
+        })
     };
     for node in graph.ids() {
         let inputs = graph.inputs(node);
@@ -1132,6 +1262,158 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
                     return Err(mismatch(node, "IntToInt casts integers"));
                 }
             }
+            Opcode::FloatAdd
+            | Opcode::FloatSub
+            | Opcode::FloatMul
+            | Opcode::FloatDiv
+            | Opcode::FloatRem => {
+                let result = rust_type(graph, node);
+                if !is_float(node)
+                    || rust_type(graph, inputs[0]) != result
+                    || rust_type(graph, inputs[1]) != result
+                {
+                    return Err(mismatch(
+                        node,
+                        "floating-point binary op requires matching f32/f64 operands and result",
+                    ));
+                }
+            }
+            Opcode::FloatNeg => {
+                if !is_float(node) || rust_type(graph, inputs[0]) != rust_type(graph, node) {
+                    return Err(mismatch(
+                        node,
+                        "FloatNeg requires matching f32/f64 operand and result",
+                    ));
+                }
+            }
+            Opcode::FloatCompare => {
+                if !is_float(inputs[0])
+                    || rust_type(graph, inputs[0]) != rust_type(graph, inputs[1])
+                {
+                    return Err(mismatch(
+                        node,
+                        "FloatCompare requires matching f32/f64 operands",
+                    ));
+                }
+                if (graph.payload(node) as usize) >= crate::FloatPredicate::ALL.len() {
+                    return Err(VerifyError::BadPayload {
+                        node,
+                        detail: "invalid FloatPredicate payload".into(),
+                    });
+                }
+                if !rust_type(graph, node)
+                    .is_some_and(|ty| matches!(graph.oracle.shape(ty), TypeShape::Bool))
+                {
+                    return Err(mismatch(node, "FloatCompare result must be bool"));
+                }
+            }
+            Opcode::FloatCast => {
+                let valid = (is_float(inputs[0]) && is_float(node))
+                    || (is_integer_like(inputs[0]) && is_float(node))
+                    || (is_float(inputs[0]) && is_integer_like(node));
+                if !valid {
+                    return Err(mismatch(
+                        node,
+                        "FloatCast requires float-to-float, int-to-float, or float-to-int types",
+                    ));
+                }
+            }
+            Opcode::FloatIntrinsic => {
+                let op = crate::FloatIntrinsicOp::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid float intrinsic payload".into(),
+                    },
+                )?;
+                if op == crate::FloatIntrinsicOp::FloatToIntUnchecked {
+                    if !is_float(inputs[0]) || !is_integer_like(node) {
+                        return Err(mismatch(
+                            node,
+                            "FloatToIntUnchecked requires float input and integer result",
+                        ));
+                    }
+                } else {
+                    let result = rust_type(graph, node);
+                    if !is_float(node)
+                        || inputs.iter().any(|&input| rust_type(graph, input) != result)
+                    {
+                        return Err(mismatch(
+                            node,
+                            "float intrinsic requires matching f32/f64 operands and result",
+                        ));
+                    }
+                }
+            }
+            Opcode::Simd128 => {
+                let op = kfrc_body::Simd128Op::from_payload(graph.payload(node)).ok_or_else(
+                    || VerifyError::BadPayload {
+                        node,
+                        detail: "invalid simd128 payload".into(),
+                    },
+                )?;
+                let is_i128 = |id: NodeId| {
+                    rust_type(graph, id).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W128,
+                                ..
+                            }
+                        )
+                    })
+                };
+                if op.is_bitmask() {
+                    let is_i32 = rust_type(graph, node).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W32,
+                                ..
+                            }
+                        )
+                    });
+                    if !is_i128(inputs[0]) || !is_i32 {
+                        return Err(mismatch(
+                            node,
+                            "Simd128 bitmask requires 128-bit integer input and 32-bit integer result",
+                        ));
+                    }
+                } else if let Some(bits) = op.splat_bits() {
+                    let ok_in = rust_type(graph, inputs[0]).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int { width, .. } if width.bits(64) == bits
+                        )
+                    });
+                    if !ok_in || !is_i128(node) {
+                        return Err(mismatch(
+                            node,
+                            "Simd128 splat requires matching scalar integer input and 128-bit result",
+                        ));
+                    }
+                } else if op.is_shift_i32() {
+                    let is_i32_shift = rust_type(graph, inputs[1]).is_some_and(|ty| {
+                        matches!(
+                            graph.oracle.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W32,
+                                ..
+                            }
+                        )
+                    });
+                    if !is_i128(node) || !is_i128(inputs[0]) || !is_i32_shift {
+                        return Err(mismatch(
+                            node,
+                            "Simd128 lane shift requires 128-bit vector, 32-bit count, and 128-bit result",
+                        ));
+                    }
+                } else if !is_i128(node) || inputs.iter().any(|&input| !is_i128(input)) {
+                    return Err(mismatch(
+                        node,
+                        "Simd128 binary operation requires 128-bit integer operands and result",
+                    ));
+                }
+            }
             Opcode::Compare => {
                 if matches!(graph.level, GraphLevel::Rust | GraphLevel::Specialized)
                     && (!is_integer_like(inputs[0]) || !is_integer_like(inputs[1]))
@@ -1157,10 +1439,12 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
                         TypeShape::Int { width, .. } => Some(width.bits(64)),
                         _ => None,
                     })
-                    .filter(|width| matches!(*width, 8 | 16 | 32 | 64))
-                    .ok_or_else(|| mismatch(node, "Switch needs an 8/16/32/64-bit integer"))?;
+                    .filter(|width| matches!(*width, 8 | 16 | 32 | 64 | 128))
+                    .ok_or_else(|| {
+                        mismatch(node, "Switch needs an 8/16/32/64/128-bit integer")
+                    })?;
                 let cases = &graph.integer_switches[graph.payload(node) as usize];
-                let limit = (1u128 << width) - 1;
+                let limit = u128::MAX >> (128 - u32::from(width));
                 let mut seen = HashSet::default();
                 if cases.iter().any(|case| *case > limit || !seen.insert(*case)) {
                     return Err(mismatch(node, "Switch cases must be distinct input-width bits"));
@@ -1242,7 +1526,7 @@ fn typed(graph: &FunctionGraph) -> Result<(), VerifyError> {
                     }
                     if matches!(abi.ret, PassMode::Vector { .. })
                         && !matches!(graph.value_type(node), ValueType::Tuple(elements)
-                            if matches!(elements.get(2), Some(ValueType::Rust(ty))
+                            if matches!(elements.get(2), Some(ValueType::Rust(ty) | ValueType::LayoutValue(ty))
                                 if graph.oracle.size_align(*ty).is_some_and(|layout| layout.size == 16)))
                     {
                         return Err(mismatch(
@@ -1270,6 +1554,7 @@ fn semantic_scalar(graph: &FunctionGraph, ty: kfrc_body::TyId) -> bool {
             TypeShape::Bool
                 | TypeShape::Char
                 | TypeShape::Int { .. }
+                | TypeShape::Float { bits: 32 | 64 }
                 | TypeShape::Reference { .. }
                 | TypeShape::RawPointer { .. }
                 | TypeShape::PlaceAddress { .. }
@@ -1387,7 +1672,7 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
                 }
                 if graph.level == GraphLevel::Layout
                     && (semantic.is_enum(*ty)
-                        || semantic.maybe_uninit_inner(*ty).is_some()
+                        || semantic.is_opaque_union(*ty)
                         || (semantic.is_product(*ty)
                             && !matches!(semantic.shape(*ty), TypeShape::Unit)))
                 {
@@ -1397,18 +1682,14 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
                     ));
                 }
                 if matches!(graph.level, GraphLevel::Rust | GraphLevel::Specialized) {
-                    if (semantic.is_union(*ty)
-                        && (graph.level == GraphLevel::Rust
-                            || semantic.maybe_uninit_inner(*ty).is_none()))
-                        || semantic.is_vector(*ty)
+                    if (semantic.is_union(*ty) && graph.level == GraphLevel::Rust)
                         || matches!(
                             semantic.shape(*ty),
-                            TypeShape::Float { .. }
-                                | TypeShape::Int {
-                                    width: kfrc_body::IntegerWidth::W128,
-                                    ..
-                                }
-                                | TypeShape::Other { .. }
+                            TypeShape::Float { bits } if !matches!(bits, 32 | 64)
+                        )
+                        || matches!(
+                            semantic.shape(*ty),
+                            TypeShape::Other { .. }
                                 | TypeShape::Slice { .. }
                                 | TypeShape::Str
                         )
@@ -1473,10 +1754,7 @@ fn stage(graph: &FunctionGraph) -> Result<(), VerifyError> {
             ));
         }
         if matches!(graph.level, GraphLevel::Rust | GraphLevel::Specialized)
-            && matches!(
-                op,
-                Opcode::StackSlot | Opcode::Load | Opcode::Store | Opcode::ThreadLocalAddress
-            )
+            && matches!(op, Opcode::StackSlot | Opcode::Load | Opcode::Store)
         {
             return Err(mismatch(
                 node,
@@ -1757,7 +2035,6 @@ fn semantic_node(graph: &FunctionGraph, node: NodeId) -> Result<(), VerifyError>
         Opcode::Aggregate => {
             if semantic.is_enum(ty)
                 || semantic.is_union(ty)
-                || semantic.is_vector(ty)
                 || matches!(
                     semantic.shape(ty),
                     TypeShape::Reference { .. }
@@ -1824,7 +2101,7 @@ fn semantic_node(graph: &FunctionGraph, node: NodeId) -> Result<(), VerifyError>
             let source = graph
                 .rust_type(inputs[0])
                 .ok_or_else(|| mismatch(node, "field source has no Rust type"))?;
-            if semantic.is_enum(source) || semantic.is_union(source) || semantic.is_vector(source) {
+            if semantic.is_enum(source) || semantic.is_union(source) {
                 return Err(mismatch(
                     node,
                     "Field/InsertField require an ordinary aggregate or wide pointer",

@@ -198,7 +198,7 @@ pub(crate) fn complete_scalar_layout(graph: &FunctionGraph, ty: TyId) -> bool {
     let semantic = graph.oracle.semantic();
     if semantic.is_enum(ty)
         || semantic.is_product(ty) && !matches!(semantic.shape(ty), TypeShape::Unit)
-        || semantic.maybe_uninit_inner(ty).is_some()
+        || semantic.is_opaque_union(ty)
     {
         return false;
     }

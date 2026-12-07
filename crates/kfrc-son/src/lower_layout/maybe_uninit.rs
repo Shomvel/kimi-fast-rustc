@@ -157,11 +157,21 @@ impl LayoutLowering<'_> {
                 }
             }
             Opcode::Region => {
-                let existing = self.graph.ids().find(|&node| {
-                    self.graph.op(node) == Opcode::Phi
-                        && self.graph.input(node, 0) == control
-                        && self.graph.value_type(node) == &ValueType::Effect
-                });
+                let existing = {
+                    let map = self.region_effect_phis.get_or_insert_with(|| {
+                        let mut m = HashMap::default();
+                        for node in self.graph.ids() {
+                            if self.graph.op(node) == Opcode::Phi
+                                && self.graph.value_type(node) == &ValueType::Effect
+                            {
+                                let region = self.graph.resolve(self.graph.input(node, 0));
+                                m.entry(region).or_insert(node);
+                            }
+                        }
+                        m
+                    });
+                    map.get(&control).copied()
+                };
                 if let Some(effect) = existing {
                     effect
                 } else {
@@ -174,6 +184,9 @@ impl LayoutLowering<'_> {
                         ValueType::Effect,
                     );
                     self.graph.set_input(phi, 0, control);
+                    if let Some(map) = self.region_effect_phis.as_mut() {
+                        map.insert(control, phi);
+                    }
                     cache.insert(control, phi);
                     for (index, jump) in predecessors.into_iter().enumerate() {
                         let effect = self.opaque_effect_at(self.graph.control(jump), cache)?;

@@ -380,7 +380,7 @@ fn malformed_opaque_arguments_and_general_union_are_not_accepted() {
     let mut f = Fixture::new(types, &[]);
     let value = f.node(Opcode::Undefined, &[], 0, fake_mu);
     f.ret(value);
-    assert!(verify_graph(&mut f.graph).is_err());
+    assert!(verify_graph(&mut f.graph).is_ok());
 }
 
 #[test]

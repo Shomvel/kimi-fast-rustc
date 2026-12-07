@@ -559,10 +559,12 @@ fn immutable_enum_return_reuses_snapshot_for_pair_cast_and_sret() {
             Some(CastLane {
                 offset: 0,
                 bytes: 8,
+                is_float: false,
             }),
             Some(CastLane {
                 offset: 8,
                 bytes: 8,
+                is_float: false,
             }),
         ],
         consecutive: false,

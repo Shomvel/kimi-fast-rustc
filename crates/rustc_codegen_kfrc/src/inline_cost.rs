@@ -16,15 +16,16 @@ pub(crate) const DEFAULT_PREPARATION_WORK: usize = 1_000_000;
 /// keeps the account linear in crate size instead.
 pub(crate) const DEFAULT_PREPARATION_WORK_PER_NODE: usize = 128;
 /// Positive residual growth accepted at ordinary production call sites.
-/// Kept compact (32, matching the validated uniform-residual baseline) so
-/// compile time and `.text` stay tight while hot cyclic sites receive a
-/// higher budget below. Override with `KFRC_INLINE_ORDINARY_GROWTH`.
-const DEFAULT_ORDINARY_GROWTH: u64 = 32;
+/// Calibrated across parity and ecosystem crates to unlock small Result/Option
+/// combinators and parser helpers while keeping compile time and `.text` tight;
+/// hot cyclic sites receive a higher budget below. Override with
+/// `KFRC_INLINE_ORDINARY_GROWTH`.
+const DEFAULT_ORDINARY_GROWTH: u64 = 56;
 /// Preserve the explicit uniform-residual calibration contract.
 const UNIFORM_RESIDUAL_GROWTH: u64 = 32;
-const HOT_RESIDUAL_GROWTH: u64 = 96;
+const HOT_RESIDUAL_GROWTH: u64 = 160;
 /// Extra estimated growth shared by hot splices in one emission invocation.
-const TOTAL_HOT_RESIDUAL_GROWTH: u64 = 256;
+const TOTAL_HOT_RESIDUAL_GROWTH: u64 = 512;
 
 /// The inline limits of this process: the accepted defaults, each replaceable
 /// through the environment for calibration runs.
@@ -53,7 +54,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             budget: InlineBudget {
-                max_depth: 1,
+                max_depth: 3,
+                max_calls: 64,
+                max_callee_nodes: 384,
                 ..InlineBudget::default()
             },
             invocation_nodes: DEFAULT_INVOCATION_NODES,

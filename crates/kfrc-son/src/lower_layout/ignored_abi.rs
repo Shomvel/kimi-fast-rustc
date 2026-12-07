@@ -90,7 +90,7 @@ fn zst_value(graph: &mut FunctionGraph, ty: TyId) -> Result<NodeId, LayoutError>
             "cannot reconstruct an inhabited value of Never".into(),
         ));
     }
-    if graph.oracle.semantic().maybe_uninit_inner(ty).is_some() {
+    if graph.oracle.semantic().is_opaque_union(ty) {
         // The empty raw initialization mask is valid even for MaybeUninit<!>.
         return Ok(graph.add_node(Opcode::Undefined, NodeId::NONE, &[], 0, ValueType::Rust(ty)));
     }

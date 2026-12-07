@@ -76,7 +76,52 @@ impl LayoutLowering<'_> {
         *control = self.projection(load, 0, ValueType::Control);
         *effect = self.projection(load, 1, ValueType::Effect);
         self.stats.field_loads += 1;
+        // RSU-6.2: bridge S-level typed scalar validity (`char`, `bool`,
+        // `NonZero*`, constrained scalars) to L-level cleanup and switches.
+        if !self.graph.oracle.semantic().is_union(ty)
+            && self.graph.oracle.semantic().maybe_uninit_inner(ty).is_none()
+        {
+            let range = self.graph.oracle.scalar_valid_range(ty).or_else(|| {
+                matches!(self.graph.oracle.shape(ty), TypeShape::Char)
+                    .then(|| kfrc_body::ScalarValidRange::new(32, 0, 0x10ffff).unwrap())
+            });
+            if let Some(range) = range {
+                self.graph
+                    .enum_tag_load_ranges
+                    .get_or_insert_with(Default::default)
+                    .insert(load, range);
+            }
+        }
         self.projection(load, 2, ValueType::Rust(ty))
+    }
+
+    /// Read the tag of a typed (not representation-only) enum value. The
+    /// enclosing nominal type supplies the validity, not the tag's primitive
+    /// integer type. This also handles a niche tag sharing a payload lane.
+    pub(super) fn load_enum_tag(
+        &mut self,
+        address: NodeId,
+        enum_ty: TyId,
+        tag: FieldLayout,
+        control: &mut NodeId,
+        effect: &mut NodeId,
+    ) -> NodeId {
+        let pointer = self.field_address(address, tag.offset, tag.ty);
+        let value = self.load(pointer, tag.ty, control, effect);
+        if self.track_enum_tag_ranges
+            && let TypeShape::Int { width, .. } = self.graph.oracle.shape(tag.ty)
+            && let Some(validity) = self.graph.oracle.scalar_validity(enum_ty)
+            && let Some((_, range)) = validity
+                .lanes()
+                .find(|&(offset, range)| offset == tag.offset && range.bits() == width.bits(64))
+        {
+            let load = self.graph.input(value, 0);
+            self.graph
+                .enum_tag_load_ranges
+                .get_or_insert_with(Default::default)
+                .insert(load, range);
+        }
+        value
     }
 
     pub(super) fn store(
@@ -120,14 +165,11 @@ impl LayoutLowering<'_> {
         if demand.is_none() {
             return Ok(self.omitted(ty));
         }
-        if self
-            .graph
-            .oracle
-            .semantic()
-            .maybe_uninit_inner(ty)
-            .is_some()
-        {
+        if self.graph.oracle.semantic().is_opaque_union(ty) {
             return self.decode_opaque(address, ty, control, effect);
+        }
+        if let Some(chunks) = self.vector_chunk_count(ty) {
+            return self.decode_vector_chunks(address, ty, chunks, control, effect);
         }
         if self.graph.oracle.semantic().is_enum(ty) {
             return self.decode_variant_demand(address, ty, control, effect, &demand);
@@ -176,17 +218,52 @@ impl LayoutLowering<'_> {
             ));
         }
         self.graph.set_value_type(node, ValueType::LayoutValue(ty));
-        let before: Vec<_> = self.graph.ids().collect();
         let old_control = self.projection(source, 0, ValueType::Control);
         let old_effect = self.projection(source, 1, ValueType::Effect);
         // Earlier parameter snapshots may already follow the start projection.
-        // Insert this snapshot immediately after the source, before those reads.
-        let mut control = old_control;
-        let mut effect = old_effect;
+        // Allocate fresh projections right after `source`, emit this snapshot
+        // from them, and forward the prior projections to the snapshot's exit
+        // in O(1) instead of scanning the entire graph.
+        let fresh_control = self.graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[source],
+            0,
+            ValueType::Control,
+        );
+        let fresh_effect = self.graph.add_node(
+            Opcode::Projection,
+            NodeId::NONE,
+            &[source],
+            1,
+            ValueType::Effect,
+        );
+        let mut control = fresh_control;
+        let mut effect = fresh_effect;
         let value = if self.whole_transport.contains(&node) {
             self.transport_boundary(node, ty, &mut control, &mut effect)?
         } else if self.encoded_values.contains(&node) {
             self.decode_encoded(node, ty, &mut control, &mut effect)?
+        } else if let Some(inspect_demand) = self.hybrid_owned.get(&node).cloned() {
+            let storage = if self.graph.op(source) == Opcode::Start {
+                self.snapshot_owned(node, ty, &mut control, &mut effect)?
+            } else {
+                node
+            };
+            let transport_fields = self
+                .boundary_transport
+                .get(&node)
+                .cloned()
+                .unwrap_or_default();
+            self.decode_variant_owned(
+                storage,
+                ty,
+                &mut control,
+                &mut effect,
+                &self.demand(node),
+                &inspect_demand,
+                &transport_fields,
+            )?
         } else if let Some(fields) = self.boundary_transport.get(&node).cloned() {
             self.decode_variant_with_transport(
                 node,
@@ -199,19 +276,10 @@ impl LayoutLowering<'_> {
         } else {
             self.decode_fields_demand(node, ty, &mut control, &mut effect, &self.demand(node))?
         };
-        for user in before {
-            // Earlier lowering may have forwarded a dead typed read's
-            // continuation without resolving its consumers' edges yet.
-            if self.graph.resolve(self.graph.control(user)) == old_control {
-                self.graph.set_control(user, control);
-            }
-            let inputs = self.graph.inputs(user).to_vec();
-            for (index, input) in inputs.into_iter().enumerate() {
-                if self.graph.resolve(input) == old_effect {
-                    self.graph.set_input(user, index, effect);
-                }
-            }
-        }
+        self.graph.replace(old_control, control);
+        self.graph.replace(old_effect, effect);
+        self.projections.register(self.graph, fresh_control);
+        self.projections.register(self.graph, fresh_effect);
         self.values.insert(node, value.clone());
         Ok(value)
     }
@@ -229,7 +297,12 @@ impl LayoutLowering<'_> {
                     "omitted value reached physical materialization".into(),
                 ));
             }
-            Parts::OpaqueStorage(source) | Parts::OwnedStorage(source) => {
+            Parts::OpaqueStorage(source)
+            | Parts::OwnedStorage(source)
+            | Parts::Variant {
+                storage: Some(source),
+                ..
+            } => {
                 let size = self
                     .graph
                     .oracle
@@ -247,6 +320,9 @@ impl LayoutLowering<'_> {
                 if layout.size != 0 {
                     self.store(address, *node, control, effect);
                 }
+            }
+            Parts::VectorChunks(chunks) => {
+                self.encode_vector_chunks(chunks, address, control, effect);
             }
             Parts::Fields(values) => {
                 let fields = self.fields(value.ty, None)?;
@@ -296,7 +372,11 @@ impl LayoutLowering<'_> {
         // reads this source (and copies to sret for indirect returns); it does
         // not expose it as mutable by-value argument storage to another call.
         let address = if self.graph.op(consumer) == Opcode::Return
-            && let Parts::OwnedStorage(address) = value.parts
+            && let Parts::OwnedStorage(address)
+            | Parts::Variant {
+                storage: Some(address),
+                ..
+            } = value.parts
         {
             address
         } else {

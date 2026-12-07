@@ -23,7 +23,9 @@
 
 use crate::analysis::cfg::ControlFlow;
 use crate::analysis::dominators::Dominators;
-use crate::analysis::memory::{MemoryLocations, is_frozen_parameter_address};
+use crate::analysis::memory::{
+    MemoryLocations, is_frozen_parameter_address, is_immutable_static_address,
+};
 use crate::analysis::uses::{UseKind, Uses};
 use crate::{ArgPermission, FunctionGraph, GraphLevel, NodeId, Opcode, ValueType};
 use kfrc_body::{Mutability, TyId, TypeOracle, TypeShape};
@@ -200,7 +202,8 @@ fn available_snapshot(
         control,
         address,
         loaded,
-        frozen: is_frozen_parameter_address(graph, address),
+        frozen: is_frozen_parameter_address(graph, address)
+            || is_immutable_static_address(graph, address),
         dominance,
         locations,
         steps: 0,
@@ -287,7 +290,8 @@ fn phi_snapshot(
         control,
         address,
         loaded,
-        frozen: is_frozen_parameter_address(graph, address),
+        frozen: is_frozen_parameter_address(graph, address)
+            || is_immutable_static_address(graph, address),
         dominance,
         locations,
         steps: 0,
@@ -603,6 +607,16 @@ impl Walk<'_> {
                 crossed.disjoint_writes += 1;
                 true
             }
+            Opcode::CopyNonOverlapping
+                if graph.inputs(node).len() >= 3
+                    && self
+                        .locations
+                        .get_or_insert_with(|| MemoryLocations::new(graph))
+                        .separate_allocations(graph, self.address, graph.input(node, 2)) =>
+            {
+                crossed.disjoint_writes += 1;
+                true
+            }
             Opcode::SlotLive | Opcode::SlotDead
                 if self
                     .locations
@@ -628,6 +642,15 @@ impl Walk<'_> {
             Opcode::Call if self.call_reads_place(node) => {
                 crossed.calls += 1;
                 crossed.call_permissions += 1;
+                true
+            }
+            Opcode::Call | Opcode::CallIndirect
+                if self
+                    .locations
+                    .get_or_insert_with(|| MemoryLocations::new(graph))
+                    .is_non_write_escaped_local_addr(graph, self.address) =>
+            {
+                crossed.calls += 1;
                 true
             }
             Opcode::CallIndirect

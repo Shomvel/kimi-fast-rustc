@@ -92,6 +92,8 @@ fn typed_snapshot_captures_old_raw_bytes_before_same_edge_overwrite() {
         array_transport: HashSet::default(),
         boundary_transport: HashMap::default(),
         whole_transport: HashSet::default(),
+        hybrid_owned: HashMap::default(),
+        track_enum_tag_ranges: false,
         owned_phis: Vec::new(),
         stats: LayoutStats::default(),
         retired: Vec::new(),
@@ -103,6 +105,7 @@ fn typed_snapshot_captures_old_raw_bytes_before_same_edge_overwrite() {
         unreachable_switch_edges: HashMap::default(),
         opaque_phis: Vec::new(),
         opaque_phi_regions: HashMap::default(),
+        region_effect_phis: None,
         lane_plans: HashMap::default(),
     };
     // Only the first word is initialized. Whole representation copies must not

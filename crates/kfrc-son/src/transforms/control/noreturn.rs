@@ -8,10 +8,21 @@ pub(crate) fn run(graph: &mut FunctionGraph) -> usize {
     let calls: Vec<_> = graph
         .ids()
         .filter(|&node| {
-            graph.op(node) == Opcode::Call
-                && graph
-                    .callee_attrs(graph.payload(node))
-                    .is_some_and(|attrs| attrs.noreturn)
+            if graph.op(node) != Opcode::Call {
+                return false;
+            }
+            let payload = graph.payload(node);
+            if graph
+                .callee_attrs(payload)
+                .is_some_and(|attrs| attrs.noreturn)
+            {
+                return true;
+            }
+            graph
+                .callees
+                .get(payload as usize)
+                .and_then(|callee| graph.callee_hints.get(&callee.symbol))
+                .is_some_and(|hints| hints.noreturn)
         })
         .collect();
     if calls.is_empty() {

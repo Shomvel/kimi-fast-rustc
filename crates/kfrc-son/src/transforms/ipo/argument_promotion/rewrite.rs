@@ -202,8 +202,40 @@ pub(super) fn definition(graph: &mut FunctionGraph, plan: &Plan) {
     if !graph.arg_permissions.is_empty() {
         graph.arg_permissions = remap_permissions(&graph.arg_permissions, plan);
     }
+    if !graph.arg_field_permissions.is_empty() {
+        graph.arg_field_permissions =
+            remap_field_permissions(&graph.arg_field_permissions, graph.abi.args.len(), plan);
+    }
     graph.abi = plan.abi.clone();
     graph.set_value_type(graph.start, ValueType::Tuple(plan.start.clone()));
+}
+
+fn remap_field_permissions(
+    old: &std::collections::BTreeMap<(usize, u32), ArgPermission>,
+    old_parameters: usize,
+    plan: &Plan,
+) -> std::collections::BTreeMap<(usize, u32), ArgPermission> {
+    let mut new_index = vec![None; old_parameters];
+    let mut next = 0usize;
+    for (index, slot) in new_index.iter_mut().enumerate() {
+        if let Some(argument) = plan
+            .arguments
+            .iter()
+            .find(|argument| argument.index == index)
+        {
+            next += argument.parts.len();
+        } else {
+            *slot = Some(next);
+            next += 1;
+        }
+    }
+    let mut result = std::collections::BTreeMap::new();
+    for (&(parameter, field), &permission) in old {
+        if let Some(Some(mapped)) = new_index.get(parameter) {
+            result.insert((*mapped, field), permission);
+        }
+    }
+    result
 }
 
 fn remap_permissions(old: &[ArgPermission], plan: &Plan) -> Vec<ArgPermission> {

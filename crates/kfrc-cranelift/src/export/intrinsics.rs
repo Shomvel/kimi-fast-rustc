@@ -35,6 +35,7 @@ impl Exporter<'_, '_> {
                 let unsigned = Scalar {
                     bits: input.bits,
                     signed: false,
+                    float: false,
                 };
                 return Ok(self.coerce(count, unsigned, output.bits));
             }
@@ -70,20 +71,19 @@ impl Exporter<'_, '_> {
                     // shift is split in two so that s = 0 contributes zero.
                     let amount_scalar = self.scalar_of_node(graph.input(node, 2))?;
                     let amount = self.coerce(amount, amount_scalar, input.bits);
-                    let mask = self
-                        .builder
-                        .ins()
-                        .band_imm_u(amount, i64::from(input.bits) - 1);
-                    let last = self.integer_constant(ty, u64::from(input.bits) - 1);
+                    let mask_const = self.integer_constant_u128(ty, u128::from(input.bits) - 1);
+                    let mask = self.builder.ins().band(amount, mask_const);
+                    let last = self.integer_constant_u128(ty, u128::from(input.bits) - 1);
                     let complement = self.builder.ins().isub(last, mask);
+                    let one = self.builder.ins().iconst(cranelift_codegen::ir::types::I32, 1);
                     if right {
                         let primary = self.builder.ins().ushr(low, mask);
-                        let partial = self.builder.ins().ishl_imm_u(high, 1);
+                        let partial = self.builder.ins().ishl(high, one);
                         let secondary = self.builder.ins().ishl(partial, complement);
                         self.builder.ins().bor(primary, secondary)
                     } else {
                         let primary = self.builder.ins().ishl(high, mask);
-                        let partial = self.builder.ins().ushr_imm_u(low, 1);
+                        let partial = self.builder.ins().ushr(low, one);
                         let secondary = self.builder.ins().ushr(partial, complement);
                         self.builder.ins().bor(primary, secondary)
                     }
@@ -101,12 +101,13 @@ impl Exporter<'_, '_> {
                     };
                     // On overflow the result has the sign opposite to the
                     // mathematical value: saturate towards the sign of `lhs`.
-                    let sign = self
+                    let sign_shift = self
                         .builder
                         .ins()
-                        .sshr_imm_u(lhs, i64::from(input.bits) - 1);
-                    let maximum = (1u64 << (input.bits - 1)) - 1;
-                    let maximum = self.integer_constant(ty, maximum);
+                        .iconst(cranelift_codegen::ir::types::I32, i64::from(input.bits) - 1);
+                    let sign = self.builder.ins().sshr(lhs, sign_shift);
+                    let maximum = (1u128 << (input.bits - 1)) - 1;
+                    let maximum = self.integer_constant_u128(ty, maximum);
                     let limit = self.builder.ins().bxor(sign, maximum);
                     self.builder.ins().select(overflow, limit, result)
                 } else if subtract {
@@ -115,12 +116,12 @@ impl Exporter<'_, '_> {
                         .builder
                         .ins()
                         .icmp(IntCC::UnsignedLessThan, lhs, rhs);
-                    let zero = self.builder.ins().iconst(ty, 0);
+                    let zero = self.integer_constant_u128(ty, 0);
                     self.builder.ins().select(overflow, zero, difference)
                 } else {
                     let sum = self.builder.ins().iadd(lhs, rhs);
                     let overflow = self.builder.ins().icmp(IntCC::UnsignedLessThan, sum, lhs);
-                    let maximum = self.integer_constant(ty, u64::MAX);
+                    let maximum = self.integer_constant_u128(ty, u128::MAX);
                     self.builder.ins().select(overflow, maximum, sum)
                 }
             }

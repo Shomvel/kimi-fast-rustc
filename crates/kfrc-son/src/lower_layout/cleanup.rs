@@ -219,3 +219,21 @@ pub(super) fn run_after_control(graph: &mut FunctionGraph) -> Result<CleanupStat
     }
     Ok(cleanup_stats)
 }
+
+/// Final pass after control threading and loop peeling: fold remaining
+/// `If -> Unreachable` branches and Region entries that commit to UB, then
+/// clean up any exposed scalar simplifications and dead addresses.
+pub(super) fn run_final_unreachable(graph: &mut FunctionGraph) -> Result<(), LayoutError> {
+    let stats = simplify::run_final(graph).map_err(|e| LayoutError::Malformed(e.to_string()))?;
+    if stats.branches_folded != 0
+        || stats.predecessor_edges_removed != 0
+        || stats.nodes_removed != 0
+        || stats.phis_folded != 0
+    {
+        instcombine::run(graph);
+        graph.resolve_edges();
+        address_cse::run(graph);
+        graph.compact();
+    }
+    Ok(())
+}

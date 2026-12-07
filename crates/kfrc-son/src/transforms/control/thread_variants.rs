@@ -6,7 +6,6 @@
 //! reject the edit.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use std::collections::VecDeque;
 
 use kfrc_body::{TypeOracle, TypeShape};
 
@@ -58,67 +57,143 @@ fn run_with_edge_facts(
 ) -> Result<VariantThreadStats, CfgEditError> {
     let mut stats = VariantThreadStats::default();
     graph.resolve_edges();
-    let mut pending: VecDeque<_> = graph
+    let mut wave: Vec<(NodeId, u8)> = graph
         .ids()
         .filter(|n| graph.op(*n) == Opcode::Region)
         .map(|n| (n, 0))
         .collect();
-    let mut analysis = None;
     let mut deferred_cleanup = false;
-    // Only newly split regions can expose the next test in a SwitchInt chain.
-    while let Some((region, depth)) = pending.pop_front() {
-        if graph.is_dead(region) || depth >= 8 {
+    let simplify_each = !simplify_once();
+    // Wave-batch mutually-disjoint MergeCheck, TransparentSpine, and Plan edits
+    // per Uses/CFG/Dominators snapshot so large functions pay O(waves * N)
+    // instead of O(edits * N) index rebuilds and resolve_edges scans.
+    while !wave.is_empty() {
+        let mut candidates = Vec::new();
+        for (region, depth) in wave {
+            if graph.is_dead(region) || depth >= 8 {
+                continue;
+            }
+            stats.node_visits += 1;
+            if (2..=64).contains(&graph.inputs(region).len()) {
+                candidates.push((region, depth));
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let mut analysis = Analysis::new(graph, eager, &mut stats.nodes_indexed);
+        let mut touched: HashSet<NodeId> = HashSet::default();
+        let mut next_wave: Vec<(NodeId, u8)> = Vec::new();
+        let mut deferred: Vec<(NodeId, u8)> = Vec::new();
+
+        // Phase 1: batch MergeCheck and TransparentSpine edits using only Uses
+        // (avoiding Dominators construction until the spine/check frontier settles).
+        enum PreEdit {
+            Check(NodeId, u8, MergeCheck),
+            Spine(NodeId, u8, TransparentSpine),
+        }
+        let mut pre_edits = Vec::new();
+        let mut remaining = Vec::new();
+        for (region, depth) in candidates {
+            if let Some(check) = MergeCheck::new(graph, region, &analysis.uses) {
+                let fp = check.footprint(graph, region, &analysis.uses);
+                if (simplify_each && !pre_edits.is_empty())
+                    || fp.iter().any(|n| touched.contains(n))
+                {
+                    deferred.push((region, depth));
+                } else {
+                    touched.extend(fp);
+                    pre_edits.push(PreEdit::Check(region, depth, check));
+                }
+            } else if let Some(spine) = TransparentSpine::new(graph, region, &analysis.uses) {
+                let fp = spine.footprint(graph, region, &analysis.uses);
+                if (simplify_each && !pre_edits.is_empty())
+                    || fp.iter().any(|n| touched.contains(n))
+                {
+                    deferred.push((region, depth));
+                } else {
+                    touched.extend(fp);
+                    pre_edits.push(PreEdit::Spine(region, depth, spine));
+                }
+            } else {
+                remaining.push((region, depth));
+            }
+        }
+
+        if !pre_edits.is_empty() {
+            for edit in pre_edits {
+                match edit {
+                    PreEdit::Check(region, depth, check) => {
+                        stats.dirty_nodes.push(check.check());
+                        check.apply(graph, region);
+                        stats.checks_hoisted += 1;
+                        next_wave.push((region, depth));
+                    }
+                    PreEdit::Spine(region, depth, spine) => {
+                        stats.dirty_nodes.extend(
+                            spine.phis.iter().flat_map(|phi| {
+                                analysis.uses.of(*phi).iter().map(|usage| usage.user)
+                            }),
+                        );
+                        spine.apply(graph, region);
+                        stats.control_spines_collapsed += 1;
+                        next_wave.push((region, depth));
+                    }
+                }
+            }
+            drop(analysis);
+            graph.resolve_edges();
+            next_wave.extend(deferred);
+            next_wave.extend(remaining);
+            wave = next_wave;
             continue;
         }
-        stats.node_visits += 1;
-        if !(2..=64).contains(&graph.inputs(region).len()) {
-            continue;
+
+        // Phase 2: plan and batch mutually-disjoint threading Plans against one
+        // immutable Uses + CFG/Dominators snapshot.
+        let mut plans: Vec<(u8, Plan)> = Vec::new();
+        for (region, depth) in remaining {
+            let Some(plan) = Plan::new(graph, region, &mut analysis, &mut stats, edge_facts) else {
+                continue;
+            };
+            let fp = plan.footprint(graph, &analysis.uses);
+            if (simplify_each && !plans.is_empty()) || fp.iter().any(|n| touched.contains(n)) {
+                deferred.push((region, depth));
+            } else {
+                touched.extend(fp);
+                plans.push((depth, plan));
+            }
         }
-        if analysis.is_none() {
-            analysis = Some(Analysis::new(graph, eager, &mut stats.nodes_indexed));
+        drop(analysis);
+
+        if plans.is_empty() {
+            break;
         }
-        let index = analysis.as_mut().unwrap();
-        if let Some(check) = MergeCheck::new(graph, region, &index.uses) {
-            stats.dirty_nodes.push(check.check());
-            check.apply(graph, region);
-            stats.checks_hoisted += 1;
-            analysis = None;
-            pending.push_front((region, depth));
-            continue;
+
+        for (depth, plan) in plans {
+            stats.predecessors_threaded += plan.slots.iter().map(Vec::len).sum::<usize>();
+            stats.branches_removed += usize::from(plan.residual.is_empty());
+            let old_len = graph.len();
+            let (cloned, regions, consumers) = plan.apply(graph);
+            stats.values_cloned += cloned;
+            stats.regions_threaded += 1;
+            stats
+                .dirty_nodes
+                .extend((old_len..graph.len()).map(|i| NodeId(i as u32)));
+            stats.dirty_nodes.extend(consumers);
+            if simplify_each {
+                graph.resolve_edges();
+                super::simplify::run(graph)?;
+            } else {
+                deferred_cleanup = true;
+            }
+            next_wave.extend(regions.into_iter().map(|n| (n, depth + 1)));
         }
-        if let Some(spine) = TransparentSpine::new(graph, region, &index.uses) {
-            stats.dirty_nodes.extend(
-                spine
-                    .phis
-                    .iter()
-                    .flat_map(|phi| index.uses.of(*phi).iter().map(|usage| usage.user)),
-            );
-            spine.apply(graph, region);
-            stats.control_spines_collapsed += 1;
-            analysis = None;
-            pending.push_front((region, depth));
-            continue;
+        if !simplify_each {
+            graph.resolve_edges();
         }
-        let Some(plan) = Plan::new(graph, region, index, &mut stats, edge_facts) else {
-            continue;
-        };
-        stats.predecessors_threaded += plan.slots.iter().map(Vec::len).sum::<usize>();
-        stats.branches_removed += usize::from(plan.residual.is_empty());
-        let old_len = graph.len();
-        let (cloned, regions, consumers) = plan.apply(graph);
-        stats.values_cloned += cloned;
-        stats.regions_threaded += 1;
-        stats
-            .dirty_nodes
-            .extend((old_len..graph.len()).map(|i| NodeId(i as u32)));
-        stats.dirty_nodes.extend(consumers);
-        if simplify_once() {
-            deferred_cleanup = true;
-        } else {
-            super::simplify::run(graph)?;
-        }
-        analysis = None;
-        pending.extend(regions.into_iter().map(|n| (n, depth + 1)));
+        next_wave.extend(deferred);
+        wave = next_wave;
     }
     if deferred_cleanup {
         super::simplify::run(graph)?;
@@ -302,6 +377,38 @@ impl MergeCheck {
         self.chain[0]
     }
 
+    fn footprint(&self, graph: &FunctionGraph, region: NodeId, uses: &Uses) -> Vec<NodeId> {
+        let mut nodes = Vec::new();
+        nodes.push(region);
+        nodes.extend_from_slice(graph.inputs(region));
+        for u in uses.of(region) {
+            nodes.push(u.user);
+            if graph.op(u.user) == Opcode::Phi {
+                nodes.extend_from_slice(graph.inputs(u.user));
+            }
+        }
+        for &link in &self.chain {
+            nodes.push(link);
+            nodes.extend_from_slice(graph.inputs(link));
+            for u in uses.of(link) {
+                nodes.push(u.user);
+            }
+        }
+        if let Some(c) = self.last_continuation {
+            nodes.push(c);
+            for u in uses.of(c) {
+                nodes.push(u.user);
+            }
+        }
+        if let Some(e) = self.last_effect {
+            nodes.push(e);
+            for u in uses.of(e) {
+                nodes.push(u.user);
+            }
+        }
+        nodes
+    }
+
     fn apply(self, graph: &mut FunctionGraph, region: NodeId) {
         let incoming = |graph: &FunctionGraph, node: NodeId, slot: usize| {
             let node = graph.resolve(node);
@@ -365,7 +472,6 @@ impl MergeCheck {
         for link in self.chain {
             graph.remove_node(link);
         }
-        graph.resolve_edges();
     }
 }
 
@@ -419,6 +525,29 @@ impl TransparentSpine {
         None
     }
 
+    fn footprint(&self, graph: &FunctionGraph, root: NodeId, uses: &Uses) -> Vec<NodeId> {
+        let mut nodes = Vec::new();
+        nodes.push(root);
+        for u in uses.of(root) {
+            nodes.push(u.user);
+        }
+        for &c in &self.controls {
+            nodes.push(c);
+            for u in uses.of(c) {
+                nodes.push(u.user);
+            }
+        }
+        for &phi in &self.phis {
+            nodes.push(phi);
+            nodes.extend_from_slice(graph.inputs(phi));
+            for u in uses.of(phi) {
+                nodes.push(u.user);
+            }
+        }
+        nodes.push(self.branch);
+        nodes
+    }
+
     fn apply(self, graph: &mut FunctionGraph, root: NodeId) {
         for phi in self.phis {
             graph.replace(phi, graph.input(phi, 1));
@@ -427,7 +556,6 @@ impl TransparentSpine {
         for control in self.controls {
             graph.remove_node(control);
         }
-        graph.resolve_edges();
     }
 }
 
@@ -859,8 +987,59 @@ impl Plan {
         for witness in self.witnesses {
             graph.remove_node(witness);
         }
-        graph.resolve_edges();
         (cloned, regions, consumers)
+    }
+
+    fn footprint(&self, graph: &FunctionGraph, uses: &Uses) -> Vec<NodeId> {
+        let mut nodes = Vec::new();
+        nodes.push(self.region);
+        nodes.extend_from_slice(graph.inputs(self.region));
+        for u in uses.of(self.region) {
+            nodes.push(u.user);
+        }
+        nodes.push(self.branch);
+        nodes.extend_from_slice(graph.inputs(self.branch));
+        for &leaf in &self.leaves {
+            nodes.push(leaf);
+            for u in uses.of(leaf) {
+                nodes.push(u.user);
+            }
+        }
+        for &phi in &self.phis {
+            nodes.push(phi);
+            nodes.extend_from_slice(graph.inputs(phi));
+            for u in uses.of(phi) {
+                nodes.push(u.user);
+            }
+        }
+        for &node in &self.dependent {
+            nodes.push(node);
+            nodes.extend_from_slice(graph.inputs(node));
+            for u in uses.of(node) {
+                nodes.push(u.user);
+            }
+        }
+        for &w in &self.witnesses {
+            nodes.push(w);
+            for u in uses.of(w) {
+                nodes.push(u.user);
+            }
+        }
+        for r in &self.rewrites {
+            nodes.push(r.user);
+            nodes.push(r.value);
+        }
+        for m in &self.merges {
+            nodes.push(m.region);
+            nodes.push(m.value);
+        }
+        for e in &self.expressions {
+            nodes.push(e.value);
+            for &(inp, _) in &e.inputs {
+                nodes.push(inp);
+            }
+        }
+        nodes
     }
 }
 
