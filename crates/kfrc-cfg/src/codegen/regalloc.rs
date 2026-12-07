@@ -43,6 +43,8 @@ struct Interval {
     vreg: VReg,
     start: u32,
     end: u32,
+    /// Total covered instruction positions across exact live-range segments (for spill-weight density).
+    live_len: u32,
     crosses_call: bool,
     crosses_div: bool,
     crosses_shift: bool,
@@ -284,6 +286,43 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                         {
                             inferred_hint[rv.0 as usize] = Some(PReg::Rcx);
                         }
+                    }
+                }
+                MInst::ShrdImm {
+                    dst: Reg::Virt(d),
+                    lo: Reg::Virt(l),
+                    hi,
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*l);
+                        coalesce_handover_ok[d.0 as usize] = true;
+                    }
+                    if let Reg::Virt(hv) = *hi
+                        && (d.0 as usize) < n_vregs
+                        && avoid_partner[d.0 as usize].is_none()
+                    {
+                        avoid_partner[d.0 as usize] = Some(hv);
+                    }
+                }
+                MInst::AddCarry {
+                    dst_lo: Reg::Virt(d),
+                    lhs: Reg::Virt(l),
+                    ..
+                }
+                | MInst::AdcRR {
+                    dst: Reg::Virt(d),
+                    lhs: Reg::Virt(l),
+                    ..
+                }
+                | MInst::AdcRI {
+                    dst: Reg::Virt(d),
+                    lhs: Reg::Virt(l),
+                    ..
+                } => {
+                    if (d.0 as usize) < n_vregs && coalesce_partner[d.0 as usize].is_none() {
+                        coalesce_partner[d.0 as usize] = Some(*l);
+                        coalesce_handover_ok[d.0 as usize] = true;
                     }
                 }
                 MInst::AluRI {
@@ -773,10 +812,15 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         let crosses_call = ranges_cross_any(segs, &call_positions);
         let crosses_div = ranges_cross_any(segs, &div_positions);
         let crosses_shift = ranges_cross_any(segs, &shift_positions);
+        let live_len = segs
+            .iter()
+            .fold(0u32, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s).saturating_add(1)))
+            .max(1);
         intervals.push(Interval {
             vreg: vr,
             start: start[i],
             end: end[i],
+            live_len,
             crosses_call,
             crosses_div,
             crosses_shift,
@@ -792,7 +836,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     //    with spill-slot reuse (free list), dynamic `R10` reclaim, and frameless `Rbp` reclaim
     //    (up to 14 allocatable GPRs when 0 frame/spills occur!).
     let base_locations = locations;
-    let spill_first = mfunc.local_frame_bytes > 96;
+    let spill_first = mfunc.local_frame_bytes > 48;
     let base_uses_rbp = mfunc.local_frame_bytes > 0
         || base_locations
             .iter()
@@ -824,8 +868,11 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 _ => false,
             })
         });
+    // Wave E3: When `!has_indirect_call`, allow `(allow_r10=true, allow_rbp=false)` EVEN WITH
+    // spills whenever `needs_r10_scratch` is false — unlocking 13 GPRs (instead of 12) for
+    // high-pressure functions like `ryu::format64`, `base64`, and `itoa`!
     let attempts: &[(bool, bool)] = match (has_indirect_call, base_uses_rbp) {
-        (false, false) => &[(true, true), (false, true), (false, false)],
+        (false, false) => &[(true, true), (false, true), (true, false), (false, false)],
         (true, false) => &[(false, true), (false, false)],
         (false, true) => &[(true, false), (false, false)],
         (true, true) => &[(false, false)],
@@ -836,8 +883,10 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     let mut stats = RegAllocStats::default();
     let mut r10_is_scratch = true;
 
+    // Wave E3: Spill-weight density (`base_weight * 32 / live_len`) so short high-frequency
+    // live ranges inside tight loops beat long, sparsely-used cross-function values!
     let eff_weight = |a: &Interval| -> u64 {
-        if let Some(c) = a.remat_const {
+        let base_w = if let Some(c) = a.remat_const {
             if i32::try_from(c).is_ok() {
                 a.spill_weight / 8
             } else {
@@ -849,7 +898,9 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             a.spill_weight / 2
         } else {
             a.spill_weight
-        }
+        };
+        let density = base_w.saturating_mul(32) / u64::from(a.live_len.max(2));
+        if base_w > 0 { density.max(1) } else { 0 }
     };
     let is_cheap_remat = |a: &Interval| -> bool {
         a.remat_const.is_some_and(|c| i32::try_from(c).is_ok()) && a.spill_weight < 16
@@ -925,7 +976,15 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                            free_spills: &mut Vec<(u32, i32)>,
                            active_spills: &mut Vec<(u32, i32)>|
          -> i32 {
-            let off = if let Some(pos) = free_spills.iter().position(|&(ended, _)| ended < iv_start) {
+            // Stage S4: Prefer reusing the spill slot closest to `-8` (`>= -128` `disp8`!)
+            // so reloads/stores stay 4-5B instead of 7-8B `disp32`.
+            let best_pos = free_spills
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(ended, _))| ended < iv_start)
+                .max_by_key(|&(_, &(_, off))| off)
+                .map(|(i, _)| i);
+            let off = if let Some(pos) = best_pos {
                 free_spills.swap_remove(pos).1
             } else {
                 *cursor = align_up(*cursor, 8) + 8;
@@ -936,11 +995,21 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         };
 
         let pop_avoiding = |pool: &mut Vec<PReg>, avoid: Option<PReg>| -> Option<PReg> {
-            if let Some(av) = avoid
-                && pool.len() > 1
-                && let Some(pos) = pool.iter().rposition(|&r| r != av)
-            {
-                return Some(pool.remove(pos));
+            // Stage S1: Always prefer low-8 GPRs (`rax..rdi`, 0 REX byte!) before `r8..r15`.
+            for want_low in [true, false] {
+                if let Some(av) = avoid
+                    && pool.len() > 1
+                    && let Some(pos) = pool
+                        .iter()
+                        .rposition(|&r| ((r as u8) < 8) == want_low && r != av)
+                {
+                    return Some(pool.remove(pos));
+                }
+            }
+            for want_low in [true, false] {
+                if let Some(pos) = pool.iter().rposition(|&r| ((r as u8) < 8) == want_low) {
+                    return Some(pool.remove(pos));
+                }
             }
             pool.pop()
         };
@@ -1034,13 +1103,24 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             };
 
             let pop_filtered = |pool: &mut Vec<PReg>| -> Option<PReg> {
-                if let Some(av) = avoid_pr
-                    && let Some(pos) = pool.iter().rposition(|&r| r != av && is_reg_allowed(r))
-                {
-                    return Some(pool.remove(pos));
+                // Stage S1: Continuous low-8 GPR (`rax..rdi`) priority avoids +1B REX prefixes
+                // even after `r8..r15` intervals expire back into `free_caller`/`free_callee`!
+                for want_low in [true, false] {
+                    if let Some(av) = avoid_pr
+                        && let Some(pos) = pool.iter().rposition(|&r| {
+                            ((r as u8) < 8) == want_low && r != av && is_reg_allowed(r)
+                        })
+                    {
+                        return Some(pool.remove(pos));
+                    }
                 }
-                if let Some(pos) = pool.iter().rposition(|&r| is_reg_allowed(r)) {
-                    return Some(pool.remove(pos));
+                for want_low in [true, false] {
+                    if let Some(pos) = pool
+                        .iter()
+                        .rposition(|&r| ((r as u8) < 8) == want_low && is_reg_allowed(r))
+                    {
+                        return Some(pool.remove(pos));
+                    }
                 }
                 None
             };
@@ -1186,11 +1266,15 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     cur_stats.vregs_spilled += 1;
                 }
             }
+            // Early-exit frameless `Rbp` attempts immediately on the first spill!
+            // Note: `(allow_r10=true, allow_rbp=false)` allows spills if `!needs_r10_scratch`.
+            if allow_rbp && cur_stats.vregs_spilled > 0 {
+                break;
+            }
         }
 
-        let r10_ok = !allow_r10
-            || (cur_stats.vregs_spilled == 0 && cur_stats.vregs_rematerialized == pre_remat_count);
         let rbp_ok = !allow_rbp || cur_stats.vregs_spilled == 0;
+        let r10_ok = !allow_r10 || (rbp_ok && !needs_r10_scratch(mfunc, &locations));
         if r10_ok && rbp_ok {
             final_locations = locations;
             used_callee = cur_used_callee;
@@ -1238,8 +1322,139 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             }
         }
         let mut out = Vec::with_capacity(blk.insts.len());
-        for inst in blk.insts {
-            rewrite_inst(inst, &locations, &remat_syms, &read_count, &mut out);
+        let loc_of = |r: Reg| -> Location {
+            match r {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locations[v.0 as usize],
+            }
+        };
+        let needs_sc = |r: Reg| -> bool { !matches!(loc_of(r), Location::Reg(_)) };
+        let mut bi_idx = 0usize;
+        while bi_idx < blk.insts.len() {
+            // Wave E3: Fuse `AddCarry(lo, carry)` + high-word `Add(..., carry)` into hardware
+            // `addq` (`AddCarry(carry: None)`) + `adcq $0` (`AdcRI`) / `adcq` (`AdcRR`)!
+            if let MInst::AddCarry {
+                dst_lo,
+                carry: Some(Reg::Virt(c_vr)),
+                lhs,
+                rhs,
+            } = blk.insts[bi_idx]
+                && read_count[c_vr.0 as usize] == 1
+            {
+                let dlo_loc = loc_of(dst_lo);
+                // Pattern 1 (`u128 + u64`): `AddCarry(lo, c)` + `AluRR Add(dst_hi, hi, c)`
+                if bi_idx + 1 < blk.insts.len()
+                    && let MInst::AluRR {
+                        op: crate::codegen::isel::AluOp::Add,
+                        dst: dst_hi,
+                        lhs: h_lhs,
+                        rhs: h_rhs,
+                        is_32: false,
+                    } = blk.insts[bi_idx + 1]
+                {
+                    let other_hi = if h_lhs == Reg::Virt(c_vr) && h_rhs != Reg::Virt(c_vr) {
+                        Some(h_rhs)
+                    } else if h_rhs == Reg::Virt(c_vr) && h_lhs != Reg::Virt(c_vr) {
+                        Some(h_lhs)
+                    } else {
+                        None
+                    };
+                    if let Some(oh) = other_hi
+                        && loc_of(oh) != dlo_loc
+                    {
+                        rewrite_inst(
+                            MInst::AddCarry {
+                                dst_lo,
+                                carry: None,
+                                lhs,
+                                rhs,
+                            },
+                            &locations,
+                            &remat_syms,
+                            &read_count,
+                            r10_is_scratch,
+                            &mut out,
+                        );
+                        rewrite_inst(
+                            MInst::AdcRI {
+                                dst: dst_hi,
+                                lhs: oh,
+                                imm: 0,
+                            },
+                            &locations,
+                            &remat_syms,
+                            &read_count,
+                            r10_is_scratch,
+                            &mut out,
+                        );
+                        bi_idx += 2;
+                        continue;
+                    }
+                }
+                // Pattern 2 (`u128 + u128`): `AddCarry(lo, c)` + `AluRR Add(sum_hi, a_hi, b_hi)` + `AluRR Add(dst_hi, sum_hi, c)`
+                if bi_idx + 2 < blk.insts.len()
+                    && let MInst::AluRR {
+                        op: crate::codegen::isel::AluOp::Add,
+                        dst: Reg::Virt(sum_hi_vr),
+                        lhs: a_hi,
+                        rhs: b_hi,
+                        is_32: false,
+                    } = blk.insts[bi_idx + 1]
+                    && read_count[sum_hi_vr.0 as usize] == 1
+                    && a_hi != Reg::Virt(c_vr)
+                    && b_hi != Reg::Virt(c_vr)
+                    && loc_of(a_hi) != dlo_loc
+                    && loc_of(b_hi) != dlo_loc
+                    && !(needs_sc(a_hi) && needs_sc(b_hi))
+                    && let MInst::AluRR {
+                        op: crate::codegen::isel::AluOp::Add,
+                        dst: dst_hi,
+                        lhs: h2_l,
+                        rhs: h2_r,
+                        is_32: false,
+                    } = blk.insts[bi_idx + 2]
+                    && ((h2_l == Reg::Virt(sum_hi_vr) && h2_r == Reg::Virt(c_vr))
+                        || (h2_r == Reg::Virt(sum_hi_vr) && h2_l == Reg::Virt(c_vr)))
+                {
+                    rewrite_inst(
+                        MInst::AddCarry {
+                            dst_lo,
+                            carry: None,
+                            lhs,
+                            rhs,
+                        },
+                        &locations,
+                        &remat_syms,
+                        &read_count,
+                        r10_is_scratch,
+                        &mut out,
+                    );
+                    rewrite_inst(
+                        MInst::AdcRR {
+                            dst: dst_hi,
+                            lhs: a_hi,
+                            rhs: b_hi,
+                        },
+                        &locations,
+                        &remat_syms,
+                        &read_count,
+                        r10_is_scratch,
+                        &mut out,
+                    );
+                    bi_idx += 3;
+                    continue;
+                }
+            }
+            let inst = std::mem::replace(&mut blk.insts[bi_idx], MInst::Nop);
+            rewrite_inst(
+                inst,
+                &locations,
+                &remat_syms,
+                &read_count,
+                r10_is_scratch,
+                &mut out,
+            );
+            bi_idx += 1;
         }
         peephole_phys_block(&mut out, r10_is_scratch, rbp_is_frame);
         new_blocks.push(MBlock {
@@ -1440,6 +1655,10 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
             | MInst::MulWide { .. }
             | MInst::BitOp { .. }
             | MInst::Bswap { .. }
+            | MInst::ShrdImm { .. }
+            | MInst::AddCarry { .. }
+            | MInst::AdcRR { .. }
+            | MInst::AdcRI { .. }
             | MInst::CmpRR { .. }
             | MInst::CmpRI { .. }
             | MInst::TestRI { .. }
@@ -1862,7 +2081,7 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
             0
         };
 
-    for _round in 0..24 {
+    for _round in 0..48 {
         let eligible: Vec<usize> = mfunc
             .blocks
             .iter()
@@ -1883,7 +2102,7 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
             })
             .map(|(i, _)| i)
             .collect();
-        if eligible.len() < 2 || eligible.len() > 384 {
+        if eligible.len() < 2 || eligible.len() > 1024 {
             break;
         }
 
@@ -1894,6 +2113,7 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
             let bi = eligible[idx_a];
             let a_insts = &mfunc.blocks[bi].insts;
             let a_last = a_insts.last().unwrap();
+            let a_is_cold_or_div = mfunc.blocks[bi].is_cold || mfunc.blocks[bi].is_diverging;
             // Quick scan for other blocks ending in the exact same last instruction.
             let mut max_k = 0usize;
             for &bj in &eligible[idx_a + 1..] {
@@ -1919,13 +2139,19 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
             if max_k == 0 {
                 continue;
             }
-            // Test both `max_k` (longest match) and shorter `k` (in case more blocks share a shorter suffix).
+            // Test longest match, 2-inst panic/return tail, and 1-inst `ret`/tailcall/diverging call.
             let tried_ks = [max_k, max_k.min(2), 1];
             for k in tried_ks {
                 if k == 0 || k > a_insts.len() {
                     continue;
                 }
-                if k == 1 && !matches!(a_last, MInst::Ret { .. } | MInst::TailCallDirect { .. }) {
+                if k == 1
+                    && !matches!(
+                        a_last,
+                        MInst::Ret { .. } | MInst::TailCallDirect { .. }
+                    )
+                    && !(a_is_cold_or_div && matches!(a_last, MInst::CallDirect { .. }))
+                {
                     continue;
                 }
                 let suffix = &a_insts[a_insts.len() - k..];
@@ -1933,8 +2159,8 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
                     .iter()
                     .map(|inst| est_phys_inst_bytes(inst, epilogue_bytes))
                     .sum();
-                // Require at least 6 bytes in the shared suffix so a short `Jmp` wins!
-                if suffix_bytes < 6 {
+                let min_bytes = if a_is_cold_or_div { 5 } else { 6 };
+                if suffix_bytes < min_bytes {
                     continue;
                 }
                 let mut group = Vec::new();
@@ -1947,7 +2173,7 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
                         group.push(bj);
                     }
                 }
-                if group.is_empty() {
+                if group.is_empty() || (suffix_bytes == 5 && group.len() < 2) {
                     continue;
                 }
                 let savings = group.len() * suffix_bytes.saturating_sub(3);
@@ -2544,6 +2770,17 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                 inval_reg(dh, &mut mem_cache, &mut reg_imm);
                 cached_out.push(inst);
             }
+            MInst::AddCarry {
+                dst_lo: Reg::Phys(dl),
+                carry,
+                ..
+            } => {
+                inval_reg(dl, &mut mem_cache, &mut reg_imm);
+                if let Some(Reg::Phys(c)) = carry {
+                    inval_reg(c, &mut mem_cache, &mut reg_imm);
+                }
+                cached_out.push(inst);
+            }
             MInst::AluRR {
                 op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
                 dst: Reg::Phys(d),
@@ -2575,6 +2812,9 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                     | MInst::MulHi { dst, .. }
                     | MInst::BitOp { dst, .. }
                     | MInst::Bswap { dst, .. }
+                    | MInst::ShrdImm { dst, .. }
+                    | MInst::AdcRR { dst, .. }
+                    | MInst::AdcRI { dst, .. }
                     | MInst::MovFromXmm { dst, .. }
                     | MInst::MovHiFromXmm { dst, .. }
                     | MInst::FloatCmpXmm { dst, .. }
@@ -2601,6 +2841,7 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                         | MInst::Simd128Xmm { .. }
                         | MInst::BitOp { .. }
                         | MInst::Bswap { .. }
+                        | MInst::ShrdImm { .. }
                         | MInst::JumpTable { .. }
                 ) {
                     inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
@@ -2727,7 +2968,10 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                 }
                 set_z(&mut zext32, *dst, false);
             }
-            MInst::Mov32 { dst, .. } => {
+            MInst::Mov32 { dst, src } => {
+                if dst == src && is_z(zext32, *src) {
+                    continue;
+                }
                 set_z(&mut zext32, *dst, true);
             }
             MInst::MovImm { dst, imm } => {
@@ -2841,6 +3085,19 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                 set_z(&mut zext32, *dst, *bits <= 32);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
             }
+            MInst::ShrdImm { dst, .. } => {
+                set_z(&mut zext32, *dst, false);
+                set_z(&mut zext32, Reg::Phys(PReg::R11), false);
+            }
+            MInst::AddCarry { dst_lo, carry, .. } => {
+                set_z(&mut zext32, *dst_lo, false);
+                if let Some(c) = carry {
+                    set_z(&mut zext32, *c, true);
+                }
+            }
+            MInst::AdcRR { dst, .. } | MInst::AdcRI { dst, .. } => {
+                set_z(&mut zext32, *dst, false);
+            }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
                 zext32 &= !caller_saved_mask;
             }
@@ -2938,6 +3195,200 @@ fn finish_write(pr: PReg, spill: Option<i32>, out: &mut Vec<MInst>) {
     }
 }
 
+/// Exact static check for whether rewriting `mfunc` under `locs` requires `PReg::R10` as a
+/// secondary scratch register. When this returns `false`, `PReg::R10` is safe to allocate as
+/// a 13th general-purpose register EVEN when the function has stack spills!
+fn needs_r10_scratch(mfunc: &MFunc, locs: &[Location]) -> bool {
+    let loc_of = |r: Reg| -> Location {
+        match r {
+            Reg::Phys(p) => Location::Reg(p),
+            Reg::Virt(v) => locs[v.0 as usize],
+        }
+    };
+    let needs_sc = |r: Reg| -> bool { !matches!(loc_of(r), Location::Reg(_)) };
+    let mem_base_needs_sc = |mem: MemOp| -> bool {
+        if let Reg::Virt(v) = mem.base
+            && let Location::RematSlot(slot_off) = locs[v.0 as usize]
+            && mem.disp.checked_add(slot_off).is_some()
+        {
+            return false;
+        }
+        needs_sc(mem.base)
+    };
+    let mem_idx_needs_sc = |mem: MemOp| -> bool { mem.index.is_some_and(|(ir, _)| needs_sc(ir)) };
+    let mem_needs_r10 = |mem: MemOp| -> bool { mem_base_needs_sc(mem) && mem_idx_needs_sc(mem) };
+    let mem_uses_r11 = |mem: MemOp| -> bool { mem_base_needs_sc(mem) || mem_idx_needs_sc(mem) };
+
+    for blk in &mfunc.blocks {
+        for inst in &blk.insts {
+            match *inst {
+                MInst::CallIndirect { .. } => return true,
+                MInst::JumpTable { idx, tmp, .. } => {
+                    if needs_sc(idx) || needs_sc(tmp) {
+                        return true;
+                    }
+                }
+                MInst::Load { mem, .. }
+                | MInst::AtomicLoad { mem, .. }
+                | MInst::LoadXmm128 { mem, .. }
+                | MInst::StoreXmm128 { mem, .. }
+                | MInst::LoadVecWide { mem, .. }
+                | MInst::StoreVecWide { mem, .. }
+                | MInst::StoreImm { mem, .. }
+                | MInst::Lea { mem, .. }
+                | MInst::CmpMI { mem, .. }
+                | MInst::AluRM { mem, .. } => {
+                    if mem_needs_r10(mem) {
+                        return true;
+                    }
+                }
+                MInst::SimdWideXmm {
+                    rhs_mem: Some(mem), ..
+                } => {
+                    if mem_needs_r10(mem) {
+                        return true;
+                    }
+                }
+                MInst::Store { mem, src, .. } => {
+                    if mem_needs_r10(mem) || (mem_uses_r11(mem) && needs_sc(src)) {
+                        return true;
+                    }
+                }
+                MInst::CmpRM { reg, mem, .. } => {
+                    if mem_needs_r10(mem) || (mem_uses_r11(mem) && needs_sc(reg)) {
+                        return true;
+                    }
+                }
+                MInst::AluRR { op, lhs, rhs, .. } => {
+                    let is_mem_op = matches!(
+                        op,
+                        crate::codegen::isel::AluOp::Add
+                            | crate::codegen::isel::AluOp::Sub
+                            | crate::codegen::isel::AluOp::And
+                            | crate::codegen::isel::AluOp::Or
+                            | crate::codegen::isel::AluOp::Xor
+                    );
+                    let folded_spill = is_mem_op
+                        && matches!(
+                            (loc_of(lhs), loc_of(rhs)),
+                            (Location::Spill(_), Location::Spill(_))
+                                | (Location::Reg(_), Location::Spill(_))
+                                | (Location::Spill(_), Location::Reg(_))
+                        );
+                    if !folded_spill && needs_sc(lhs) && needs_sc(rhs) {
+                        return true;
+                    }
+                }
+                MInst::CmpRR { lhs, rhs, .. } => {
+                    let folded = matches!(
+                        (loc_of(lhs), loc_of(rhs)),
+                        (Location::Spill(_), Location::Spill(_))
+                            | (Location::Reg(_), Location::Spill(_))
+                            | (Location::Spill(_), Location::Reg(_))
+                    );
+                    if !folded && needs_sc(lhs) && needs_sc(rhs) {
+                        return true;
+                    }
+                }
+                MInst::Div { lhs, rhs, .. }
+                | MInst::MulHi { lhs, rhs, .. }
+                | MInst::AdcRR { lhs, rhs, .. } => {
+                    if needs_sc(lhs) && needs_sc(rhs) {
+                        return true;
+                    }
+                }
+                MInst::ShrdImm { lo, hi, .. } => {
+                    if needs_sc(lo) && needs_sc(hi) {
+                        return true;
+                    }
+                }
+                MInst::CMov { src, fallback, .. } => {
+                    if needs_sc(src) && needs_sc(fallback) {
+                        return true;
+                    }
+                }
+                MInst::MulWide {
+                    dst_lo,
+                    dst_hi,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if (needs_sc(lhs) && needs_sc(rhs))
+                        || (loc_of(dst_lo) == Location::Reg(PReg::Rdx) && needs_sc(dst_hi))
+                    {
+                        return true;
+                    }
+                }
+                MInst::AddCarry {
+                    dst_lo,
+                    carry,
+                    lhs,
+                    rhs,
+                } => {
+                    if (needs_sc(lhs) && needs_sc(rhs))
+                        || (carry.is_some_and(needs_sc) && needs_sc(dst_lo))
+                    {
+                        return true;
+                    }
+                }
+                MInst::ParallelCopy(ref pairs) => {
+                    let mut moves: Vec<(Location, Location)> = pairs
+                        .iter()
+                        .map(|&(d, s)| (loc_of(d), loc_of(s)))
+                        .filter(|&(d, s)| {
+                            d != s
+                                && !matches!(
+                                    d,
+                                    Location::Remat(_)
+                                        | Location::RematSym(_)
+                                        | Location::RematSlot(_)
+                                )
+                        })
+                        .collect();
+                    // Simulate `emit_parallel_loc_moves`: R10 is ONLY needed if a
+                    // `Spill <- Spill/Remat64/RematSym/RematSlot` move occurs while `R11`
+                    // is live as a cycle breaker.
+                    while !moves.is_empty() {
+                        if let Some(pos) = moves
+                            .iter()
+                            .position(|&(d, _)| !moves.iter().any(|&(_, s)| s == d))
+                        {
+                            let (d, s) = moves.swap_remove(pos);
+                            let r11_busy = moves
+                                .iter()
+                                .any(|&(_, src)| src == Location::Reg(PReg::R11));
+                            if r11_busy && single_move_needs_tmp(d, s) {
+                                return true;
+                            }
+                        } else {
+                            let (_, s) = moves[0];
+                            for (_, src) in moves.iter_mut() {
+                                if *src == s {
+                                    *src = Location::Reg(PReg::R11);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn single_move_needs_tmp(d: Location, s: Location) -> bool {
+    match (d, s) {
+        (Location::Spill(doff), Location::Spill(soff)) => doff != soff,
+        (Location::Spill(_), Location::Remat(imm)) => i32::try_from(imm).is_err(),
+        (Location::Spill(_), Location::RematSym(_))
+        | (Location::Spill(_), Location::RematSlot(_)) => true,
+        _ => false,
+    }
+}
+
 fn resolve_mem(mem: MemOp, locs: &[Location], remat_syms: &[SymRemat], out: &mut Vec<MInst>) -> MemOp {
     let (base, disp) = if let Reg::Virt(v) = mem.base
         && let Location::RematSlot(slot_off) = locs[v.0 as usize]
@@ -2947,8 +3398,13 @@ fn resolve_mem(mem: MemOp, locs: &[Location], remat_syms: &[SymRemat], out: &mut
     } else {
         (resolve_read(mem.base, locs, remat_syms, PReg::R11, out), mem.disp)
     };
+    let idx_scratch = if base == PReg::R11 {
+        PReg::R10
+    } else {
+        PReg::R11
+    };
     let index = mem.index.map(|(ir, scale)| {
-        let idx_p = resolve_read(ir, locs, remat_syms, PReg::R10, out);
+        let idx_p = resolve_read(ir, locs, remat_syms, idx_scratch, out);
         (Reg::Phys(idx_p), scale)
     });
     MemOp {
@@ -2963,6 +3419,7 @@ fn rewrite_inst(
     locs: &[Location],
     remat_syms: &[SymRemat],
     read_count: &[u32],
+    r10_is_scratch: bool,
     out: &mut Vec<MInst>,
 ) {
     match inst {
@@ -3018,7 +3475,7 @@ fn rewrite_inst(
             if dloc == sloc {
                 return;
             }
-            emit_single_loc_move(dloc, sloc, remat_syms, out);
+            emit_single_loc_move(dloc, sloc, PReg::R11, remat_syms, out);
         }
         MInst::Mov32 { dst, src } => {
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
@@ -3059,15 +3516,15 @@ fn rewrite_inst(
                     | crate::codegen::isel::AluOp::Or
                     | crate::codegen::isel::AluOp::Xor
             );
+            let l_loc = match lhs {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locs[v.0 as usize],
+            };
+            let r_loc = match rhs {
+                Reg::Phys(p) => Location::Reg(p),
+                Reg::Virt(v) => locs[v.0 as usize],
+            };
             if is_mem_alu && spill.is_none() {
-                let l_loc = match lhs {
-                    Reg::Phys(p) => Location::Reg(p),
-                    Reg::Virt(v) => locs[v.0 as usize],
-                };
-                let r_loc = match rhs {
-                    Reg::Phys(p) => Location::Reg(p),
-                    Reg::Virt(v) => locs[v.0 as usize],
-                };
                 if let (Location::Reg(lp), Location::Spill(off)) = (l_loc, r_loc) {
                     if d != lp {
                         out.push(MInst::Mov {
@@ -3099,8 +3556,30 @@ fn rewrite_inst(
                     return;
                 }
             }
+            // Wave E3: Fold 2-spilled `AluRR` (`Add|Sub|And|Or|Xor`) via `Load R11; AluRM(R11, [rbp+roff])`
+            // — 1 fewer instruction AND zero `PReg::R10` scratch clobber!
+            if is_mem_alu
+                && let (Location::Spill(loff), Location::Spill(roff)) = (l_loc, r_loc)
+            {
+                let tmp = if spill.is_none() { d } else { PReg::R11 };
+                out.push(MInst::Load {
+                    dst: Reg::Phys(tmp),
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), loff),
+                    bytes: 8,
+                });
+                out.push(MInst::AluRM {
+                    op,
+                    dst: Reg::Phys(tmp),
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), roff),
+                    is_32,
+                });
+                finish_write(tmp, spill, out);
+                return;
+            }
             let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
-            let r = resolve_read(rhs, locs, remat_syms, PReg::R10, out);
+            let r_scratch = if l == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            debug_assert!(r10_is_scratch || r_scratch != PReg::R10 || matches!(r_loc, Location::Reg(_)));
+            let r = resolve_read(rhs, locs, remat_syms, r_scratch, out);
             out.push(MInst::AluRR {
                 op,
                 dst: Reg::Phys(d),
@@ -3169,7 +3648,8 @@ fn rewrite_inst(
                 return;
             }
             let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
-            let r = resolve_read(rhs, locs, remat_syms, PReg::R10, out);
+            let r_scratch = if l == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let r = resolve_read(rhs, locs, remat_syms, r_scratch, out);
             out.push(MInst::Div {
                 dst: Reg::Phys(d),
                 lhs: Reg::Phys(l),
@@ -3222,7 +3702,8 @@ fn rewrite_inst(
                 }
                 _ => {
                     let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
-                    let r = resolve_read(rhs, locs, remat_syms, PReg::R10, out);
+                    let r_scratch = if l == PReg::R11 { PReg::R10 } else { PReg::R11 };
+                    let r = resolve_read(rhs, locs, remat_syms, r_scratch, out);
                     out.push(MInst::CmpRR {
                         lhs: Reg::Phys(l),
                         rhs: Reg::Phys(r),
@@ -3264,7 +3745,9 @@ fn rewrite_inst(
             is_32,
         } => {
             let m = resolve_mem(mem, locs, remat_syms, out);
-            let r_scratch = if m.base == Reg::Phys(PReg::R11) {
+            let r_scratch = if m.base == Reg::Phys(PReg::R11)
+                || m.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::R11))
+            {
                 PReg::R10
             } else {
                 PReg::R11
@@ -3326,8 +3809,9 @@ fn rewrite_inst(
             if skip {
                 return;
             }
-            let s = resolve_read(src, locs, remat_syms, PReg::R10, out);
             let fb = resolve_read(fallback, locs, remat_syms, PReg::R11, out);
+            let s_scratch = if fb == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let s = resolve_read(src, locs, remat_syms, s_scratch, out);
             out.push(MInst::CMov {
                 dst: Reg::Phys(d),
                 cc,
@@ -3377,7 +3861,9 @@ fn rewrite_inst(
                 });
                 m = MemOp::base_disp(Reg::Phys(PReg::R11), 0);
             }
-            let src_scratch = if m.base == Reg::Phys(PReg::R11) {
+            let src_scratch = if m.base == Reg::Phys(PReg::R11)
+                || m.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::R11))
+            {
                 PReg::R10
             } else {
                 PReg::R11
@@ -3470,7 +3956,7 @@ fn rewrite_inst(
                             | Location::RematSym(_)
                             | Location::RematSlot(_)
                             | Location::Spill(_)) => {
-                                emit_single_loc_move(Location::Reg(PReg::R11), other, remat_syms, out);
+                                emit_single_loc_move(Location::Reg(PReg::R11), other, PReg::R11, remat_syms, out);
                                 PReg::R11
                             }
                         },
@@ -3500,7 +3986,7 @@ fn rewrite_inst(
             }
             emit_parallel_reg_moves(&mut reg_moves, out);
             for (target, loc) in late_loads {
-                emit_single_loc_move(Location::Reg(target), loc, remat_syms, out);
+                emit_single_loc_move(Location::Reg(target), loc, PReg::R11, remat_syms, out);
             }
             let ret_live = ret.is_some_and(|r| match r {
                 Reg::Phys(_) => true,
@@ -3551,7 +4037,7 @@ fn rewrite_inst(
             }
             emit_parallel_reg_moves(&mut reg_moves, out);
             for (target, loc) in late_loads {
-                emit_single_loc_move(Location::Reg(target), loc, remat_syms, out);
+                emit_single_loc_move(Location::Reg(target), loc, PReg::R11, remat_syms, out);
             }
             out.push(MInst::TailCallDirect {
                 symbol,
@@ -3586,7 +4072,7 @@ fn rewrite_inst(
                             | Location::RematSym(_)
                             | Location::RematSlot(_)
                             | Location::Spill(_)) => {
-                                emit_single_loc_move(Location::Reg(PReg::R11), other, remat_syms, out);
+                                emit_single_loc_move(Location::Reg(PReg::R11), other, PReg::R11, remat_syms, out);
                                 PReg::R11
                             }
                         },
@@ -3630,7 +4116,7 @@ fn rewrite_inst(
             }
             emit_parallel_reg_moves(&mut reg_moves, out);
             for (dst_r, loc) in late_loads {
-                emit_single_loc_move(Location::Reg(dst_r), loc, remat_syms, out);
+                emit_single_loc_move(Location::Reg(dst_r), loc, PReg::R11, remat_syms, out);
             }
             let ret_live = ret.is_some_and(|r| match r {
                 Reg::Phys(_) => true,
@@ -3741,6 +4227,7 @@ fn rewrite_inst(
             bits,
             dst,
             src,
+            nonzero,
         } => {
             let s = resolve_read(src, locs, remat_syms, PReg::R11, out);
             let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
@@ -3750,9 +4237,101 @@ fn rewrite_inst(
                     bits,
                     dst: Reg::Phys(d),
                     src: Reg::Phys(s),
+                    nonzero,
                 });
                 finish_write(d, spill, out);
             }
+        }
+        MInst::ShrdImm { dst, lo, hi, imm } => {
+            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
+            if skip {
+                return;
+            }
+            let l = resolve_read(lo, locs, remat_syms, PReg::R11, out);
+            let h_scratch = if l == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let h = resolve_read(hi, locs, remat_syms, h_scratch, out);
+            out.push(MInst::ShrdImm {
+                dst: Reg::Phys(d),
+                lo: Reg::Phys(l),
+                hi: Reg::Phys(h),
+                imm,
+            });
+            finish_write(d, spill, out);
+        }
+        MInst::AddCarry {
+            dst_lo,
+            carry,
+            lhs,
+            rhs,
+        } => {
+            let (dlo, spill_lo, skip_lo) = dst_reg_and_store(dst_lo, locs, PReg::R11);
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+            let r_scratch = if l == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let r = resolve_read(rhs, locs, remat_syms, r_scratch, out);
+            let out_lo = if skip_lo { PReg::R11 } else { dlo };
+            if let Some(c_reg) = carry {
+                let c_scratch = if out_lo == PReg::R11 {
+                    PReg::R10
+                } else {
+                    PReg::R11
+                };
+                let (dc, spill_c, skip_c) = dst_reg_and_store(c_reg, locs, c_scratch);
+                if skip_lo && skip_c {
+                    return;
+                }
+                out.push(MInst::AddCarry {
+                    dst_lo: Reg::Phys(out_lo),
+                    carry: if skip_c { None } else { Some(Reg::Phys(dc)) },
+                    lhs: Reg::Phys(l),
+                    rhs: Reg::Phys(r),
+                });
+                if !skip_lo {
+                    finish_write(dlo, spill_lo, out);
+                }
+                if !skip_c {
+                    finish_write(dc, spill_c, out);
+                }
+            } else {
+                // `carry == None` means flags (`CF`) are consumed by an immediately following `Adc*`!
+                // Always emit `addq` even if `dst_lo` is dead so `CF` is set.
+                out.push(MInst::AddCarry {
+                    dst_lo: Reg::Phys(out_lo),
+                    carry: None,
+                    lhs: Reg::Phys(l),
+                    rhs: Reg::Phys(r),
+                });
+                if !skip_lo {
+                    finish_write(dlo, spill_lo, out);
+                }
+            }
+        }
+        MInst::AdcRR { dst, lhs, rhs } => {
+            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
+            if skip {
+                return;
+            }
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+            let r_scratch = if l == PReg::R11 { PReg::R10 } else { PReg::R11 };
+            let r = resolve_read(rhs, locs, remat_syms, r_scratch, out);
+            out.push(MInst::AdcRR {
+                dst: Reg::Phys(d),
+                lhs: Reg::Phys(l),
+                rhs: Reg::Phys(r),
+            });
+            finish_write(d, spill, out);
+        }
+        MInst::AdcRI { dst, lhs, imm } => {
+            let (d, spill, skip) = dst_reg_and_store(dst, locs, PReg::R11);
+            if skip {
+                return;
+            }
+            let l = resolve_read(lhs, locs, remat_syms, PReg::R11, out);
+            out.push(MInst::AdcRI {
+                dst: Reg::Phys(d),
+                lhs: Reg::Phys(l),
+                imm,
+            });
+            finish_write(d, spill, out);
         }
         MInst::Bswap { bits, dst, src } => {
             let s = resolve_read(src, locs, remat_syms, PReg::R11, out);
@@ -4022,11 +4601,15 @@ fn emit_parallel_loc_moves(
             .position(|&(d, _)| !moves.iter().any(|&(_, s)| s == d))
         {
             let (d, s) = moves.swap_remove(pos);
-            emit_single_loc_move(d, s, remat_syms, out);
+            let r11_busy = moves
+                .iter()
+                .any(|&(_, src)| src == Location::Reg(PReg::R11));
+            let tmp = if r11_busy { PReg::R10 } else { PReg::R11 };
+            emit_single_loc_move(d, s, tmp, remat_syms, out);
         } else {
             // Break cycle by saving the first move's source into `R11`.
             let (_, s) = moves[0];
-            emit_single_loc_move(Location::Reg(PReg::R11), s, remat_syms, out);
+            emit_single_loc_move(Location::Reg(PReg::R11), s, PReg::R11, remat_syms, out);
             for (_, src) in moves.iter_mut() {
                 if *src == s {
                     *src = Location::Reg(PReg::R11);
@@ -4039,6 +4622,7 @@ fn emit_parallel_loc_moves(
 fn emit_single_loc_move(
     d: Location,
     s: Location,
+    tmp: PReg,
     remat_syms: &[SymRemat],
     out: &mut Vec<MInst>,
 ) {
@@ -4093,12 +4677,12 @@ fn emit_single_loc_move(
                 });
             } else {
                 out.push(MInst::MovImm {
-                    dst: Reg::Phys(PReg::R10),
+                    dst: Reg::Phys(tmp),
                     imm,
                 });
                 out.push(MInst::Store {
                     mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
-                    src: Reg::Phys(PReg::R10),
+                    src: Reg::Phys(tmp),
                     bytes: 8,
                 });
             }
@@ -4106,37 +4690,37 @@ fn emit_single_loc_move(
         (Location::Spill(doff), Location::RematSym(sidx)) => {
             let sym = &remat_syms[sidx as usize];
             out.push(MInst::LeaSymbol {
-                dst: Reg::Phys(PReg::R10),
+                dst: Reg::Phys(tmp),
                 symbol: sym.symbol.clone(),
                 addend: sym.addend,
                 is_tls: sym.is_tls,
             });
             out.push(MInst::Store {
                 mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
-                src: Reg::Phys(PReg::R10),
+                src: Reg::Phys(tmp),
                 bytes: 8,
             });
         }
         (Location::Spill(doff), Location::RematSlot(soff)) => {
             out.push(MInst::Lea {
-                dst: Reg::Phys(PReg::R10),
+                dst: Reg::Phys(tmp),
                 mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), soff),
             });
             out.push(MInst::Store {
                 mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
-                src: Reg::Phys(PReg::R10),
+                src: Reg::Phys(tmp),
                 bytes: 8,
             });
         }
         (Location::Spill(doff), Location::Spill(soff)) if doff != soff => {
             out.push(MInst::Load {
-                dst: Reg::Phys(PReg::R10),
+                dst: Reg::Phys(tmp),
                 mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), soff),
                 bytes: 8,
             });
             out.push(MInst::Store {
                 mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), doff),
-                src: Reg::Phys(PReg::R10),
+                src: Reg::Phys(tmp),
                 bytes: 8,
             });
         }
@@ -4396,11 +4980,17 @@ fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         MInst::AluRR { lhs, rhs, .. }
         | MInst::Div { lhs, rhs, .. }
         | MInst::MulHi { lhs, rhs, .. }
-        | MInst::MulWide { lhs, rhs, .. } => {
+        | MInst::MulWide { lhs, rhs, .. }
+        | MInst::AddCarry { lhs, rhs, .. }
+        | MInst::AdcRR { lhs, rhs, .. } => {
             visit(*lhs);
             visit(*rhs);
         }
-        MInst::AluRI { lhs, .. } => visit(*lhs),
+        MInst::ShrdImm { lo, hi, .. } => {
+            visit(*lo);
+            visit(*hi);
+        }
+        MInst::AluRI { lhs, .. } | MInst::AdcRI { lhs, .. } => visit(*lhs),
         MInst::JumpTable { idx, .. } => visit(*idx),
         MInst::CmpRR { lhs, rhs, .. } => {
             visit(*lhs);
@@ -4495,6 +5085,9 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::MulHi { dst, .. }
         | MInst::BitOp { dst, .. }
         | MInst::Bswap { dst, .. }
+        | MInst::ShrdImm { dst, .. }
+        | MInst::AdcRR { dst, .. }
+        | MInst::AdcRI { dst, .. }
         | MInst::AluRI { dst, .. }
         | MInst::CMov { dst, .. }
         | MInst::Load { dst, .. }
@@ -4508,6 +5101,12 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         MInst::MulWide { dst_lo, dst_hi, .. } => {
             visit(*dst_lo);
             visit(*dst_hi);
+        }
+        MInst::AddCarry { dst_lo, carry, .. } => {
+            visit(*dst_lo);
+            if let Some(c) = carry {
+                visit(*c);
+            }
         }
         MInst::Simd128Xmm { bitmask_dst, .. }
         | MInst::SimdWideXmm { bitmask_dst, .. } => {

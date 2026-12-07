@@ -28,7 +28,37 @@ use crate::ir::{
     TrapKind, ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
 };
 use crate::opt::lattice::LatticeResult;
-use crate::summary::FunctionSummary;
+use crate::summary::{FunctionSummary, LoopProfile};
+
+#[derive(Clone, Copy, Debug)]
+struct InlineBudgetConfig {
+    base_ord: u32,
+    base_hot: u32,
+    hot_total: u32,
+    ord_total: u32,
+    stats_enabled: bool,
+}
+
+impl InlineBudgetConfig {
+    fn get() -> &'static Self {
+        static CFG: std::sync::OnceLock<InlineBudgetConfig> = std::sync::OnceLock::new();
+        CFG.get_or_init(|| {
+            let env_u32 = |name: &str, default: u32| -> u32 {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(default)
+            };
+            Self {
+                base_ord: env_u32("KFRC_INLINE_ORDINARY", 8),
+                base_hot: env_u32("KFRC_INLINE_HOT", 68),
+                hot_total: env_u32("KFRC_INLINE_HOT_TOTAL", 360),
+                ord_total: env_u32("KFRC_INLINE_ORD_TOTAL", 64),
+                stats_enabled: std::env::var("KFRC_INLINE_STATS").as_deref() == Ok("1"),
+            }
+        })
+    }
+}
 
 /// Program-level callee provider for on-the-fly partial-evaluation inlining.
 pub trait CalleeProvider {
@@ -49,6 +79,19 @@ pub trait CalleeProvider {
     /// True if the callee is marked `#[inline]` (`InlineAttr::Hint`) in Rust source.
     fn is_hint_inline(&self, _symbol: &str) -> bool {
         false
+    }
+    /// True if `callee`'s required `#[target_feature]` set is a subset of `caller`'s features
+    /// (LLVM `TTI::areInlineCompatible` safety boundary).
+    fn are_target_features_compatible(&self, _caller: &str, _callee: &str) -> bool {
+        true
+    }
+    /// Number of reachable call sites targeting `symbol` in the crate (1 if unknown).
+    fn caller_count(&self, _symbol: &str) -> usize {
+        1
+    }
+    /// Fast pre-check: true if `symbol` has a body available and is not forbidden from inlining.
+    fn may_inline(&self, symbol: &str) -> bool {
+        !self.is_no_inline(symbol) && self.get_body(symbol).is_some()
     }
 }
 
@@ -71,6 +114,8 @@ pub struct MapCalleeProvider<'a> {
     pub no_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub always_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub hint_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
+    pub target_features: Option<&'a HashMap<String, u32>>,
+    pub caller_counts: Option<&'a HashMap<String, usize>>,
 }
 
 impl CalleeProvider for MapCalleeProvider<'_> {
@@ -92,6 +137,19 @@ impl CalleeProvider for MapCalleeProvider<'_> {
     }
     fn is_hint_inline(&self, symbol: &str) -> bool {
         self.hint_inline.is_some_and(|set| set.contains(symbol))
+    }
+    fn are_target_features_compatible(&self, caller: &str, callee: &str) -> bool {
+        let Some(map) = self.target_features else {
+            return true;
+        };
+        let caller_f = map.get(caller).copied().unwrap_or(0);
+        let callee_f = map.get(callee).copied().unwrap_or(0);
+        (callee_f & !caller_f) == 0
+    }
+    fn caller_count(&self, symbol: &str) -> usize {
+        self.caller_counts
+            .and_then(|m| m.get(symbol).copied())
+            .unwrap_or(1)
     }
 }
 
@@ -133,29 +191,37 @@ struct CachedMemVal {
     domain: AliasDomain,
 }
 
-/// Run one double-buffered Turboshaft-style fused forward pass.
+/// Run one double-buffered Turboshaft-style fused forward pass (consuming `input` by value
+/// so `TypeTable`, `slots`, `symbols`, and `data_objects` are moved into `out` with zero cloning!).
 pub fn fused_forward_reduce(
-    input: &Function,
+    mut input: Function,
     lattice: Option<&LatticeResult>,
     callees: &dyn CalleeProvider,
     enable_inline: bool,
 ) -> (Function, ForwardStats) {
     let mut stats = ForwardStats::default();
-    let dom = DomTree::build(input);
+    let dom = DomTree::build(&input);
+    let input_preds = input.predecessors();
+    let abi_empty = kfrc_body::FunctionAbi {
+        args: Vec::new(),
+        ret: kfrc_body::PassMode::Ignore,
+        c_variadic: false,
+    };
     let mut out = Function::new(
-        input.symbol.clone(),
-        input.abi.clone(),
+        std::mem::take(&mut input.symbol),
+        std::mem::replace(&mut input.abi, abi_empty),
         input.return_ty,
-        input.types.clone(),
+        std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
     out.stage = input.stage;
     out.calling_conv = input.calling_conv;
-    out.slots = input.slots.clone();
-    out.symbols = input.symbols.clone();
-    out.indirect_abis = input.indirect_abis.clone();
-    out.intrinsics = input.intrinsics.clone();
-    out.data_objects = input.data_objects.clone();
-    out.deref_args = input.deref_args.clone();
+    out.slots = std::mem::take(&mut input.slots);
+    out.symbols = std::mem::take(&mut input.symbols);
+    out.indirect_abis = std::mem::take(&mut input.indirect_abis);
+    out.intrinsics = std::mem::take(&mut input.intrinsics);
+    out.data_objects = std::mem::take(&mut input.data_objects);
+    out.deref_args = std::mem::take(&mut input.deref_args);
+    let input = &input;
 
     // Map old ValueId -> new ValueId in `out`.
     let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.insts.len()];
@@ -194,7 +260,6 @@ pub fn fused_forward_reduce(
         vec![HashMap::default(); out.blocks.len()];
     let mut escape_by_block: Vec<EscapeState> = vec![EscapeState::EMPTY; out.blocks.len()];
     let mut path_by_block: Vec<PathFacts> = vec![PathFacts::default(); out.blocks.len()];
-    let input_preds = input.predecessors();
     // Track canonical shared cold trap blocks for Cold TailMerge (Issue #24 P1.5).
     let mut cold_trap_blocks: HashMap<TrapKind, BlockId> = HashMap::default();
     // Deferred terminators (wired after all block params and inlined continuations exist).
@@ -204,6 +269,98 @@ pub fn fused_forward_reduce(
     // Tracks old blocks aborted by statically-false `Assume(0)` so dominated successors
     // never read unmapped `ValueId`s from an aborted block!
     let mut aborted_old_block = vec![false; input.blocks.len()];
+    let inline_cfg = InlineBudgetConfig::get();
+    // Intra-function callsite priority pre-pass: when a caller has multiple non-free direct
+    // calls, reserve shared hot/ordinary growth budgets in strict `Priority` order so hot-loop
+    // and high-SROA/const-discount calls never starve behind earlier ordinary calls!
+    let priority_budget_allowed: Option<kfrc_body::fx_hash::HashSet<u32>> = if enable_inline {
+        let mut cands: Vec<(u64, u32, u32, bool)> = Vec::new(); // (priority, old_v, net_growth, in_loop)
+        for &old_bb in &dom.rpo {
+            let blk = &input.blocks[old_bb.index()];
+            if blk.is_cold {
+                continue;
+            }
+            let in_loop = blk.loop_depth > 0;
+            for &old_v in &blk.insts {
+                let rec = input.inst(old_v);
+                if rec.is_dead() || rec.op != Opcode::Call {
+                    continue;
+                }
+                let sym = &input.callees[rec.aux as usize].symbol;
+                if sym == &out.symbol
+                    || callees.is_no_inline(sym)
+                    || !callees.are_target_features_compatible(&out.symbol, sym)
+                {
+                    continue;
+                }
+                let Some(sum) = callees.get_summary(sym) else {
+                    continue;
+                };
+                if callees.is_sole_call_site(sym) {
+                    continue;
+                }
+                let raw_args = input.extra_slice(rec.a, rec.b);
+                let mut cmask = 0u8;
+                let mut smask = 0u8;
+                let mut fmask = 0u8;
+                for (ai, &raw) in raw_args.iter().take(8).enumerate() {
+                    let av = ValueId(raw);
+                    if matches!(input.fact(av), ValueFact::Const(_) | ValueFact::KnownVariant(_)) {
+                        cmask |= 1u8 << ai;
+                    }
+                    let arec = input.inst(av);
+                    if arec.op == Opcode::SlotAddr || arec.alias.is_local() {
+                        smask |= 1u8 << ai;
+                    }
+                    if arec.op == Opcode::SymbolAddr {
+                        fmask |= 1u8 << ai;
+                    }
+                }
+                let (ng, sav) = sum.call_site_net_growth(cmask, smask, fmask, in_loop);
+                if ng == 0 {
+                    continue;
+                }
+                let temp_w: u64 = if in_loop {
+                    8u64 << blk.loop_depth.min(3)
+                } else {
+                    1
+                };
+                let attr_boost: u64 = if callees.is_always_inline(sym) {
+                    4
+                } else if callees.is_hint_inline(sym) {
+                    2
+                } else {
+                    1
+                };
+                let prio = (temp_w * attr_boost * u64::from(sav + 1) * 16) / u64::from(ng + 4);
+                cands.push((prio, old_v.0, ng, in_loop));
+            }
+        }
+        if cands.len() >= 2 {
+            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let mut hot_used = 0u32;
+            let mut ord_used = 0u32;
+            let mut approved = kfrc_body::fx_hash::HashSet::default();
+            for &(_, raw_v, ng, in_loop) in &cands {
+                if in_loop {
+                    if hot_used + ng <= inline_cfg.hot_total {
+                        hot_used += ng;
+                        approved.insert(raw_v);
+                    }
+                } else if ord_used + ng <= inline_cfg.ord_total {
+                    ord_used += ng;
+                    approved.insert(raw_v);
+                }
+            }
+            Some(approved)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut hot_growth_used = 0u32;
+    let mut ord_growth_used = 0u32;
 
     for &old_bb in &dom.rpo {
         let Some(start_bb) = block_map[old_bb.index()] else {
@@ -287,7 +444,7 @@ pub fn fused_forward_reduce(
                 && !matches!(rec.op, Opcode::Const | Opcode::Param | Opcode::BlockParam)
                 && let Some(lat) = lattice
                 && let Some(c) = lat.values[old_v.index()].as_const()
-                && input.scalar_int_info(ty).is_some()
+                && out.scalar_int_info(ty).is_some()
             {
                 let new_v = emit_const_scalar(&mut out, cur_bb, c, ty, &mut gvn);
                 val_map[old_v.index()] = new_v;
@@ -326,15 +483,32 @@ pub fn fused_forward_reduce(
                 None
             };
             if let Some((callee_sym, args)) = direct_callee_sym {
-                if callee_sym != input.symbol
+                if callee_sym != out.symbol
+                    && !callees.is_no_inline(&callee_sym)
+                    && callees.are_target_features_compatible(&out.symbol, &callee_sym)
                     && let Some(callee_fn) = callees.get_body(&callee_sym)
                 {
-                    let has_const_or_variant = args.iter().any(|&a| {
-                        matches!(
+                    let mut arg_const_mask = 0u8;
+                    let mut arg_slot_mask = 0u8;
+                    let mut arg_fn_mask = 0u8;
+                    for (ai, &a) in args.iter().take(8).enumerate() {
+                        let bit = 1u8 << ai;
+                        if matches!(
                             out.fact(a),
                             ValueFact::Const(_) | ValueFact::KnownVariant(_)
-                        )
-                    });
+                        ) {
+                            arg_const_mask |= bit;
+                        }
+                        if out.inst(a).op == Opcode::SlotAddr
+                            || out.value_ptr_alias(a).is_local()
+                        {
+                            arg_slot_mask |= bit;
+                        }
+                        if resolve_static_callee_symbol(&out, a).is_some() {
+                            arg_fn_mask |= bit;
+                        }
+                    }
+                    let has_const_or_variant = arg_const_mask != 0;
                     let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
                     let in_cold = input.blocks[old_bb.index()].is_cold;
                     let summary = callees
@@ -342,90 +516,167 @@ pub fn fused_forward_reduce(
                         .cloned()
                         .unwrap_or_else(|| FunctionSummary::compute(callee_fn));
 
-                    let is_no_inline = callees.is_no_inline(&callee_sym);
                     let is_always_inline = callees.is_always_inline(&callee_sym);
                     let is_hint_inline = callees.is_hint_inline(&callee_sym);
                     let is_sole = callees.is_sole_call_site(&callee_sym);
-                    let caller_not_huge = out.insts.len() <= 400;
-                    let const_switch_collapse = has_const_or_variant
-                        && summary.switches_on_param
-                        && !summary.has_loops
-                        && (summary.live_insts <= 56
-                            || (summary.atomic_or_leaf_dispatcher && summary.live_insts <= 130));
-                    let pure_combinator = summary.is_pure
-                        && !summary.has_loops
-                        && summary.hot_insts <= 26
-                        && summary.block_count <= 7;
-                    let loop_leaf_helper = in_loop
-                        && summary.atomic_or_leaf_dispatcher
-                        && !summary.has_loops
-                        && summary.hot_insts <= 30
-                        && summary.block_count <= 10
-                        && out.insts.len() <= 1600;
-                    let loop_hint_leaf = in_loop
+                    let call_sites_total = callees.caller_count(&callee_sym);
+                    let (mut net_growth, _savings) = summary.call_site_net_growth(
+                        arg_const_mask,
+                        arg_slot_mask,
+                        arg_fn_mask,
+                        in_loop,
+                    );
+
+                    // Stage S2: Cold/slow-path barrier — forbid absorbing cold-heavy slow paths
+                    // (e.g. `RawVec::grow_one`, panic/error formatters) across hot->cold boundaries!
+                    let slowpath_blocked = summary.is_cold_heavy_slowpath
+                        && !is_sole
                         && !in_cold
-                        && is_hint_inline
-                        && !summary.has_loops
-                        && ((summary.atomic_or_leaf_dispatcher
-                            && summary.hot_insts <= 96
-                            && summary.block_count <= 10)
-                            || (summary.hot_insts <= 64 && summary.block_count <= 8))
-                        && out.insts.len() <= 4000;
-                    // Small single/two-block leaf helpers (e.g. `slice::split_at_unchecked`,
-                    // `Rng::gen_u64`, `ChunksExact::next`) shrink caller after SROA.
-                    let tiny_leaf_helper = !in_cold
-                        && !summary.has_loops
-                        && summary.block_count <= 2
-                        && summary.hot_insts <= 26
-                        && out.insts.len() <= 2400;
-                    // Small constant-arg helper in a hot loop (e.g. `Rng::gen_mod_u64(1_000_000)`)
-                    // unlocks compile-time division/modulo folding even with a cold retry loop!
-                    let loop_const_helper = in_loop
-                        && !in_cold
+                        && !is_always_inline;
+                    // Stage S2: Multi-caller generic parser throttle (e.g. `bitflags` 10x `from_str_radix`,
+                    // `mime::parse`) — require heavy const-pruning when called at >= 3 sites!
+                    let multi_caller_heavy = !is_sole
+                        && call_sites_total >= 3
+                        && (summary.has_loops || summary.residual_hot_cost > 28);
+
+                    // Four-tier temperature & loop-profile `NetBenefitInliner` policy!
+                    let loop_allowed = !slowpath_blocked
+                        && match summary.loop_profile {
+                            LoopProfile::None => true,
+                            LoopProfile::SingleSmallLoop { body_insts, is_simd } => {
+                                if in_cold {
+                                    false
+                                } else if is_sole {
+                                    true
+                                } else if in_loop {
+                                    is_simd || body_insts <= 32
+                                } else {
+                                    (is_always_inline && (is_simd || body_insts <= 24))
+                                        || net_growth == 0
+                                }
+                            }
+                            LoopProfile::MultiOrLargeLoop => is_sole && !in_cold,
+                        };
+
+                    let mut site_threshold: u32 = if in_cold {
+                        6
+                    } else if is_sole {
+                        450
+                    } else if in_loop {
+                        inline_cfg.base_hot
+                            + if is_always_inline {
+                                80
+                            } else if is_hint_inline {
+                                32
+                            } else {
+                                0
+                            }
+                    } else {
+                        inline_cfg.base_ord
+                            + if is_always_inline {
+                                20
+                            } else if is_hint_inline {
+                                6
+                            } else {
+                                0
+                            }
+                    };
+                    if multi_caller_heavy {
+                        if in_loop {
+                            if !is_always_inline && summary.has_loops {
+                                site_threshold = site_threshold.min(28);
+                            }
+                        } else {
+                            // Non-loop multi-caller heavy callee: only inline if const-pruning
+                            // collapses it down to near-zero growth!
+                            site_threshold = site_threshold.min(if is_always_inline { 12 } else { 4 });
+                        }
+                    }
+
+                    // Lightweight zero-allocation Dry-Run preview in the grey zone
+                    // (`threshold < net_growth <= 2 * threshold`, or multi-caller const-specialized)!
+                    if loop_allowed
+                        && !is_sole
                         && has_const_or_variant
-                        && is_hint_inline
-                        && summary.hot_insts <= 48
-                        && summary.block_count <= 10
-                        && out.insts.len() <= 1600;
-                    let always_inline_ok = is_always_inline
-                        && !summary.has_loops
-                        && (summary.live_insts <= 36
-                            || (!in_cold
-                                && summary.live_insts <= 90
-                                && (out.insts.len() <= 800
-                                    || (in_loop && out.insts.len() <= 4000)))
-                            || (!in_cold
-                                && summary.atomic_or_leaf_dispatcher
-                                && summary.live_insts <= 160
-                                && (out.insts.len() <= 1200
-                                    || (in_loop && out.insts.len() <= 4000))));
-                    let profitable = if is_no_inline {
-                        // Respect Rust `#[inline(never)]` and `#[cold]` slow-path boundaries
-                        // (`grow_amortized`, `alloc_layout_slow`, `reserve_internal_or_panic`, etc.)!
-                        false
-                    } else if always_inline_ok {
-                        true
-                    } else if loop_hint_leaf || tiny_leaf_helper || loop_const_helper {
+                        && net_growth > site_threshold
+                        && (net_growth <= site_threshold.saturating_mul(2)
+                            || (multi_caller_heavy && net_growth <= 64))
+                        && let Some(pruned_res) =
+                            preview_const_pruned_residual_cost(callee_fn, &out, &args)
+                    {
+                        let pruned_growth = pruned_res.saturating_sub(_savings);
+                        if pruned_growth < net_growth {
+                            net_growth = pruned_growth;
+                        }
+                    }
+
+                    let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
+                        || (summary.passthrough_param.is_some() && summary.live_insts <= 6);
+                    let caller_hard_cap = if is_sole || is_free_site {
+                        2800
+                    } else if in_loop {
+                        3200
+                    } else {
+                        1000
+                    };
+
+                    let budget_ok = if is_free_site || is_sole {
                         true
                     } else if in_cold {
-                        // In cold blocks, inline trivial/pure wrappers, small sole-call-site helpers,
-                        // or constant-arg atomic/leaf dispatchers (e.g. `atomic::fence(Ordering)`).
-                        summary.passthrough_param.is_some()
-                            || summary.hot_insts <= 8
-                            || pure_combinator
-                            || (is_sole && summary.live_insts <= 50 && summary.block_count <= 10)
-                            || (const_switch_collapse && summary.block_count <= 28)
-                    } else if is_sole {
-                        // Zero-duplication sole-call-site inlining: standalone copy is completely pruned!
-                        summary.live_insts <= 700 && summary.block_count <= 110
+                        true
+                    } else if let Some(ref approved) = priority_budget_allowed {
+                        // Prefer priority-reserved sites, while also allowing newly exposed or
+                        // grey-zone-discounted sites if shared budget remains!
+                        approved.contains(&old_v.0)
+                            || (if in_loop {
+                                hot_growth_used + net_growth <= inline_cfg.hot_total
+                            } else {
+                                ord_growth_used + net_growth <= inline_cfg.ord_total
+                            })
+                    } else if in_loop {
+                        hot_growth_used + net_growth <= inline_cfg.hot_total
                     } else {
-                        (caller_not_huge
-                            || summary.hot_insts <= 10
-                            || pure_combinator
-                            || loop_leaf_helper
-                            || const_switch_collapse)
-                            && summary.should_inline_at(in_loop, has_const_or_variant)
+                        ord_growth_used + net_growth <= inline_cfg.ord_total
                     };
+
+                    let profitable = loop_allowed
+                        && out.insts.len() <= caller_hard_cap
+                        && if is_free_site {
+                            true
+                        } else if in_cold {
+                            (is_sole && summary.live_insts <= 50 && summary.block_count <= 10)
+                                || (has_const_or_variant
+                                    && summary.switches_on_param
+                                    && !summary.has_loops
+                                    && summary.block_count <= 28
+                                    && net_growth <= 48)
+                                || (summary.is_pure
+                                    && !summary.has_loops
+                                    && summary.hot_insts <= 26
+                                    && summary.block_count <= 7)
+                                || net_growth <= site_threshold
+                        } else if is_sole {
+                            summary.live_insts <= 450
+                                && summary.block_count <= 90
+                                && (in_loop
+                                    || out.insts.len() <= 140
+                                    || summary.live_insts <= 140)
+                        } else {
+                            net_growth <= site_threshold && budget_ok
+                        };
+                    if inline_cfg.stats_enabled {
+                        eprintln!(
+                            "inline_eval caller={} callee={} in_loop={} in_cold={} sole={} ng={} thresh={} ok={}",
+                            out.symbol,
+                            callee_sym,
+                            in_loop,
+                            in_cold,
+                            is_sole,
+                            net_growth,
+                            site_threshold,
+                            profitable
+                        );
+                    }
                     if profitable
                         && let Some((cont_bb, ret_val)) = inline_callee_partial_eval(
                             &mut out,
@@ -438,6 +689,13 @@ pub fn fused_forward_reduce(
                             &mut stats,
                         )
                     {
+                        if !is_free_site && !is_sole && !in_cold {
+                            if in_loop {
+                                hot_growth_used = hot_growth_used.saturating_add(net_growth);
+                            } else {
+                                ord_growth_used = ord_growth_used.saturating_add(net_growth);
+                            }
+                        }
                         cur_bb = cont_bb;
                         // Resize gvn_by_block if inlining added new blocks.
                         if gvn_by_block.len() < out.blocks.len() {
@@ -3431,11 +3689,29 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
     }
 
     let mut ineligible = vec![false; n_slots];
+    // Wave E2 Field-Level Partial SROA: tracks escaped typed sub-field `(off, size)` intervals
+    // (from `&s.field` / `&mut s.field` at `off > 0`) so unescaped disjoint sibling fields
+    // still promote to SSA registers!
+    let mut escaped_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_slots];
+    // Wave E2 Cold-Branch Materialization (Lightweight PEA): tracks cold-only escape blocks
+    // where a slot escapes ONLY on cold error/panic branches so hot paths stay register-resident!
+    let mut cold_escape_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_slots];
     for (si, s) in func.slots.iter().enumerate() {
         if s.is_indirect_ret || s.size == 0 {
             ineligible[si] = true;
         }
     }
+    let typed_ref_pointee_size = |func: &Function, ty: TyId| -> Option<u32> {
+        if let TypeShape::Reference { pointee, .. } = func.types.shape(ty)
+            && let Some(sa) = func.types.size_align(*pointee)
+            && sa.size > 0
+            && sa.size <= u32::MAX as u64
+        {
+            Some(sa.size as u32)
+        } else {
+            None
+        }
+    };
     // `(bb, inst, val, pos, byte_off, byte_size)`
     let mut stores_of_slot: Vec<Vec<(BlockId, ValueId, ValueId, usize, u32, u32)>> =
         vec![Vec::new(); n_slots];
@@ -3522,12 +3798,32 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
                     }
                 }
                 _ => {
+                    let is_cold_blk = block.is_cold;
+                    let is_call = rec.op == Opcode::Call;
                     func.for_each_operand(v, |op| {
                         if op.is_valid()
                             && op.index() < any_slot_ptr.len()
                             && let Some(si) = any_slot_ptr[op.index()]
                         {
-                            ineligible[si] = true;
+                            if is_call
+                                && let Some((esi, off)) = exact_slot_off[op.index()]
+                                && esi == si
+                                && off > 0
+                                && let Some(psz) = typed_ref_pointee_size(func, func.ty(op))
+                                && off.saturating_add(psz) <= func.slots[si].size
+                            {
+                                // Rust `&s.field` / `&mut s.field` provenance covers only `[off, off+psz)`:
+                                // keep sibling fields eligible for Field-Level Partial SROA!
+                                if !escaped_ranges[si].contains(&(off, psz)) {
+                                    escaped_ranges[si].push((off, psz));
+                                }
+                            } else if is_cold_blk {
+                                if !cold_escape_blocks[si].contains(&bb) {
+                                    cold_escape_blocks[si].push(bb);
+                                }
+                            } else {
+                                ineligible[si] = true;
+                            }
                         }
                     });
                 }
@@ -3539,8 +3835,10 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
         if ineligible[si] {
             continue;
         }
+        let has_field_escapes = !escaped_ranges[si].is_empty();
+        let has_cold_escapes = !cold_escape_blocks[si].is_empty();
         // Case 0: Unescaped dead slot (0 loads across all offsets!) -> kill all stores & zero slot!
-        if loads_of_slot[si].is_empty() {
+        if loads_of_slot[si].is_empty() && !has_field_escapes && !has_cold_escapes {
             for &(_, s_inst, _, _, _, _) in &stores_of_slot[si] {
                 func.insts[s_inst.index()].mark_dead();
                 stats.dead_insts_removed += 1;
@@ -3583,9 +3881,51 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
             continue;
         }
 
+        // For Cold-Branch Materialization (Lightweight PEA): verify every cold block touching
+        // or escaping `si` is a direct cold-entry block (all reachable preds are non-cold) and
+        // no store to `si` occurs inside any cold block!
+        let cold_pea_entries: Option<Vec<BlockId>> = if has_cold_escapes {
+            let mut cold_blks = cold_escape_blocks[si].clone();
+            let mut cold_store = false;
+            for &(s_bb, _, _, _, _, _) in &stores_of_slot[si] {
+                if func.blocks[s_bb.index()].is_cold {
+                    cold_store = true;
+                    break;
+                }
+            }
+            for &(l_bb, _, _, _, _) in &loads_of_slot[si] {
+                if func.blocks[l_bb.index()].is_cold && !cold_blks.contains(&l_bb) {
+                    cold_blks.push(l_bb);
+                }
+            }
+            let all_direct_entries = !cold_store
+                && cold_blks.iter().all(|&cb| {
+                    let rpreds: Vec<BlockId> = preds[cb.index()]
+                        .iter()
+                        .copied()
+                        .filter(|p| in_rpo[p.index()])
+                        .collect();
+                    !rpreds.is_empty() && rpreds.iter().all(|p| !func.blocks[p.index()].is_cold)
+                });
+            if all_direct_entries {
+                Some(cold_blks)
+            } else {
+                continue;
+            }
+        } else {
+            None
+        };
+
         // Promote each disjoint `(off, sz)` field independently!
-        let mut all_fields_promoted = true;
+        let mut all_fields_promoted = !has_field_escapes && !has_cold_escapes;
         for &(foff, fsz) in &fields {
+            if escaped_ranges[si]
+                .iter()
+                .any(|&(eo, es)| foff < eo.saturating_add(es) && eo < foff.saturating_add(fsz))
+            {
+                all_fields_promoted = false;
+                continue;
+            }
             let fstores: Vec<(BlockId, ValueId, ValueId, usize)> = stores_of_slot[si]
                 .iter()
                 .filter(|x| x.4 == foff && x.5 == fsz)
@@ -3596,6 +3936,82 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
                 .filter(|x| x.3 == foff && x.4 == fsz)
                 .map(|&(b, inst, pos, _, _)| (b, inst, pos))
                 .collect();
+
+            if let Some(ref c_entries) = cold_pea_entries {
+                // Lightweight Cold-Branch PEA: sink single dominating hot store into each
+                // direct cold-entry block and forward all hot loads directly to `stored_val`!
+                if fstores.len() == 1 {
+                    let (s_bb, s_inst, stored_val, s_pos) = fstores[0];
+                    let slot_ty = func.ty(stored_val);
+                    let slot_layout = single_reg_layout(func, slot_ty);
+                    let is_fat_ptr_16 = |ty: TyId| -> bool {
+                        matches!(
+                            func.types.shape(ty),
+                            TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+                        ) && func.types.size_align(ty).is_some_and(|sa| sa.size == 16)
+                    };
+                    let hot_loads: Vec<(BlockId, ValueId, usize)> = floads
+                        .iter()
+                        .copied()
+                        .filter(|&(lb, _, _)| !func.blocks[lb.index()].is_cold)
+                        .collect();
+                    let compat = hot_loads.iter().all(|&(_, li, _)| {
+                        let ty = func.ty(li);
+                        ty == slot_ty
+                            || (is_fat_ptr_16(slot_ty) && is_fat_ptr_16(ty))
+                            || matches!(
+                                (slot_layout, single_reg_layout(func, ty)),
+                                (Some(l1), Some(l2)) if l1.0 <= 8 && l1 == l2
+                            )
+                    });
+                    let dom_all = compat
+                        && hot_loads.iter().all(|&(l_bb, _, l_pos)| {
+                            (l_bb == s_bb && s_pos < l_pos)
+                                || (l_bb != s_bb && dom.dominates(s_bb, l_bb))
+                        })
+                        && c_entries.iter().all(|&cb| cb != s_bb && dom.dominates(s_bb, cb));
+                    if dom_all {
+                        let slot_ty_ptr = func.types.intern(
+                            TypeShape::PlaceAddress {
+                                pointee: func.slots[si].ty,
+                            },
+                            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+                        );
+                        let unit_ty = func.types.intern(
+                            TypeShape::Unit,
+                            Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
+                        );
+                        let s_alias = func.slots[si].alias;
+                        for &(_, l_inst, _) in &hot_loads {
+                            let alias = func.inst(stored_val).alias;
+                            func.insts[l_inst.index()] =
+                                InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
+                            func.facts[l_inst.index()] = func.fact(stored_val);
+                            stats.loads_forwarded += 1;
+                        }
+                        for &cb in c_entries {
+                            let sa_v = func.alloc_inst(
+                                InstRec::new(Opcode::SlotAddr, s_alias, si as u32, 0, 0),
+                                slot_ty_ptr,
+                                ValueFact::NonNull,
+                            );
+                            let st_v = func.alloc_inst(
+                                InstRec::new(Opcode::Store, s_alias, foff, sa_v.0, stored_val.0),
+                                unit_ty,
+                                ValueFact::Unknown,
+                            );
+                            let mut new_insts = Vec::with_capacity(func.blocks[cb.index()].insts.len() + 2);
+                            new_insts.push(sa_v);
+                            new_insts.push(st_v);
+                            new_insts.extend_from_slice(&func.blocks[cb.index()].insts);
+                            func.blocks[cb.index()].insts = new_insts;
+                        }
+                        func.insts[s_inst.index()].mark_dead();
+                        promoted_any = true;
+                    }
+                }
+                continue;
+            }
 
             if floads.is_empty() {
                 for &(_, s_inst, _, _) in &fstores {
@@ -5379,7 +5795,7 @@ fn reduce_single_inst(
                         && let Some(sym_name) = resolve_static_callee_symbol(out, ValueId(fn_ptr_raw))
                     {
                         let call_args: Vec<u32> = mapped[1..].to_vec();
-                        let abi = input.indirect_abis[rec.aux as usize].clone();
+                        let abi = out.indirect_abis[rec.aux as usize].clone();
                         let cid = out.add_callee(crate::ir::CalleeDecl {
                             symbol: sym_name.clone(),
                             abi,
@@ -5607,6 +6023,164 @@ fn reduce_single_inst(
             }
         }
     }
+}
+
+/// Lightweight zero-clone Dry-Run Callsite Preview (LLVM `CallAnalyzer` inspired):
+/// walks only blocks of `callee` reachable under the caller's known `Const`/`KnownVariant`
+/// actual arguments, returning the pruned residual cost (hot + 0.25 * cold) in < 2 us!
+fn preview_const_pruned_residual_cost(
+    callee: &Function,
+    caller: &Function,
+    args: &[ValueId],
+) -> Option<u32> {
+    if callee.blocks.is_empty() || callee.blocks.len() > 64 || callee.insts.len() > 512 {
+        return None;
+    }
+    let mut const_vals: Vec<Option<u64>> = vec![None; callee.insts.len()];
+    let mut var_vals: Vec<Option<u32>> = vec![None; callee.insts.len()];
+    for (pi, &pv) in callee.param_values.iter().enumerate() {
+        if let Some(&actual) = args.get(pi) {
+            match caller.fact(actual) {
+                ValueFact::Const(c) => const_vals[pv.index()] = Some(c),
+                ValueFact::KnownVariant(vi) => var_vals[pv.index()] = Some(vi),
+                _ => {}
+            }
+        }
+    }
+    let mut visited = vec![false; callee.blocks.len()];
+    let mut queue = Vec::with_capacity(callee.blocks.len().min(16));
+    visited[0] = true;
+    queue.push(BlockId(0));
+    let mut hot_cost = 0u32;
+    let mut cold_cost = 0u32;
+    let mut qi = 0usize;
+    while qi < queue.len() {
+        let bb = queue[qi];
+        qi += 1;
+        let blk = &callee.blocks[bb.index()];
+        for &v in &blk.insts {
+            let r = callee.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            // Propagate constants/variants cheaply across straight-line ops in the reachable block.
+            match r.op {
+                Opcode::Const => {
+                    if let ConstData::Scalar(c) = callee.consts[r.aux as usize]
+                        && let Ok(u) = u64::try_from(c)
+                    {
+                        const_vals[v.index()] = Some(u);
+                    }
+                    continue;
+                }
+                Opcode::Copy => {
+                    const_vals[v.index()] = const_vals[r.a as usize];
+                    var_vals[v.index()] = var_vals[r.a as usize];
+                    continue;
+                }
+                Opcode::Cast => {
+                    if let Some(c) = const_vals[r.a as usize] {
+                        const_vals[v.index()] = Some(c);
+                        continue;
+                    }
+                }
+                Opcode::Discriminant => {
+                    if let Some(vi) = var_vals[r.a as usize] {
+                        const_vals[v.index()] = Some(u64::from(vi));
+                        continue;
+                    }
+                }
+                Opcode::BinOp => {
+                    if let (Some(a), Some(b)) = (const_vals[r.a as usize], const_vals[r.b as usize])
+                    {
+                        let folded = match decode_binop(r.aux) {
+                            BinaryOp::Eq => Some(u64::from(a == b)),
+                            BinaryOp::Ne => Some(u64::from(a != b)),
+                            BinaryOp::Lt if !r.is_signed() => Some(u64::from(a < b)),
+                            BinaryOp::Le if !r.is_signed() => Some(u64::from(a <= b)),
+                            BinaryOp::Gt if !r.is_signed() => Some(u64::from(a > b)),
+                            BinaryOp::Ge if !r.is_signed() => Some(u64::from(a >= b)),
+                            BinaryOp::BitAnd => Some(a & b),
+                            BinaryOp::BitOr => Some(a | b),
+                            BinaryOp::BitXor => Some(a ^ b),
+                            BinaryOp::Add => Some(a.wrapping_add(b)),
+                            BinaryOp::Sub => Some(a.wrapping_sub(b)),
+                            _ => None,
+                        };
+                        if let Some(fc) = folded {
+                            const_vals[v.index()] = Some(fc);
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let c: u32 = match r.op {
+                Opcode::Assume
+                | Opcode::Escape
+                | Opcode::PackWords
+                | Opcode::ExtractWord
+                | Opcode::MakeSlice
+                | Opcode::SlicePtr
+                | Opcode::SliceLen
+                | Opcode::SlotAddr => 0,
+                Opcode::Call => 4 + r.b.min(6),
+                Opcode::CallIndirect => 6 + r.b.min(6),
+                Opcode::CopyBytes => 4,
+                _ => 1,
+            };
+            if blk.is_cold {
+                cold_cost = cold_cost.saturating_add(c);
+            } else {
+                hot_cost = hot_cost.saturating_add(c);
+            }
+        }
+        let mut push_t = |tb: BlockId| {
+            if !visited[tb.index()] {
+                visited[tb.index()] = true;
+                queue.push(tb);
+            }
+        };
+        match &blk.term {
+            Terminator::Goto(t) => push_t(t.block),
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                if let Some(c) = const_vals[cond.index()] {
+                    push_t(if c != 0 {
+                        then_target.block
+                    } else {
+                        else_target.block
+                    });
+                } else {
+                    push_t(then_target.block);
+                    push_t(else_target.block);
+                }
+            }
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                if let Some(d) = const_vals[discriminant.index()] {
+                    if let Some((_, t)) = cases.iter().find(|&&(val, _)| val == d) {
+                        push_t(t.block);
+                    } else {
+                        push_t(otherwise.block);
+                    }
+                } else {
+                    for &(_, t) in cases {
+                        push_t(t.block);
+                    }
+                    push_t(otherwise.block);
+                }
+            }
+            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+    }
+    Some(hot_cost + cold_cost / 4)
 }
 
 /// On-the-fly Partial-Evaluation Inlining (Issue #24 P0.3).

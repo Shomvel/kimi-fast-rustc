@@ -21,6 +21,9 @@ impl<'a, 'tcx> Oracle<'a, 'tcx> {
             abi: abi.clone(),
             converter: super::super::Converter {
                 tcx,
+                cache: std::rc::Rc::new(std::cell::RefCell::new(
+                    super::super::ExtractCache::default(),
+                )),
                 instance,
                 types: HashMap::default(),
                 constants: crate::constants::ConstantCx::new(

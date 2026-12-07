@@ -1494,6 +1494,11 @@ pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
     }
 }
 
+#[inline]
+pub fn encode_simd128(op: Simd128Op) -> u32 {
+    op.to_payload()
+}
+
 pub fn decode_simd128(raw: u32) -> Simd128Op {
     Simd128Op::from_payload(raw).unwrap_or(Simd128Op::BitAnd)
 }

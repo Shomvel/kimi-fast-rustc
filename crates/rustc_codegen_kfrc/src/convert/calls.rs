@@ -37,6 +37,18 @@ impl<'tcx> Converter<'tcx> {
         instance: Instance<'tcx>,
         extra_args: Option<&'tcx ty::List<ty::Ty<'tcx>>>,
     ) -> Result<Callee, String> {
+        if extra_args.is_none() {
+            let (symbol, abi, hints) = {
+                let mut cache = self.cache.borrow_mut();
+                let meta = cache.instance_meta(self.tcx, instance)?;
+                (meta.symbol.clone(), meta.abi.clone(), meta.hints.clone())
+            };
+            if symbol.starts_with("llvm.") {
+                return Err(format!("LLVM intrinsic `{symbol}`"));
+            }
+            self.builder.record_callee_hints(symbol.clone(), hints);
+            return Ok(Callee::Function { symbol, abi });
+        }
         let symbol = self.tcx.symbol_name(instance).name.to_string();
         if symbol.starts_with("llvm.") {
             return Err(format!("LLVM intrinsic `{symbol}`"));

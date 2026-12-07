@@ -118,11 +118,15 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
     };
 
-    // Identify hot loop headers (blocks with `loop_depth > 0 && !is_cold` targeted by a
-    // backward jump from a later block) for 16-byte Zen4/Intel Op-Cache alignment!
+    // Stage S1: Align only compact hot loop headers (`<= 48` insts and innermost or tiny <=4-block
+    // loop) to 16B — avoids spraying 0..15B NOP padding onto huge outer parser loops!
     let mut lbl_to_pos: HashMap<u32, usize> = HashMap::default();
+    let mut max_loop_depth = 0u16;
     for (bi, b) in mfunc.blocks.iter().enumerate() {
         lbl_to_pos.insert(b.label, bi);
+        if !b.is_cold {
+            max_loop_depth = max_loop_depth.max(b.loop_depth);
+        }
     }
     let mut align_loop_header = vec![false; mfunc.blocks.len()];
     if mfunc.blocks.len() <= 200 {
@@ -138,6 +142,8 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     && mfunc.blocks[tbi].loop_depth > 0
                     && !mfunc.blocks[tbi].is_cold
                     && tbi > 0
+                    && mfunc.blocks[tbi].insts.len() <= 48
+                    && (mfunc.blocks[tbi].loop_depth == max_loop_depth || bi - tbi <= 4)
                 {
                     align_loop_header[tbi] = true;
                 }
@@ -185,7 +191,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             if align_loop_header[bi] {
                 let rem = bytes.len() & 15;
                 if rem != 0 {
-                    emit_nop_padding(&mut bytes, 16 - rem);
+                    let pad = 16 - rem;
+                    if pad <= 8 || block.loop_depth == max_loop_depth {
+                        emit_nop_padding(&mut bytes, pad);
+                    }
                 }
             }
             label_offsets.insert(block.label, bytes.len());
@@ -197,7 +206,11 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             for i in (0..n_insts).rev() {
                 flags_live[i] = live_f;
                 match block.insts[i] {
-                    MInst::CMov { .. } | MInst::SetCc { .. } | MInst::Jcc { .. } => {
+                    MInst::CMov { .. }
+                    | MInst::SetCc { .. }
+                    | MInst::Jcc { .. }
+                    | MInst::AdcRR { .. }
+                    | MInst::AdcRI { .. } => {
                         live_f = true;
                     }
                     MInst::CmpRR { .. }
@@ -208,6 +221,8 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     | MInst::AluRR { .. }
                     | MInst::AluRI { .. }
                     | MInst::AluRM { .. }
+                    | MInst::AddCarry { .. }
+                    | MInst::ShrdImm { .. }
                     | MInst::UnaryNeg { .. }
                     | MInst::Div { .. }
                     | MInst::MulHi { .. }
@@ -232,6 +247,15 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     } else if *imm == -1 && !preserve_flags {
                         // `or r64, -1` (4 bytes vs 7 bytes `mov r64, -1`)!
                         emit_alu_ri_w(&mut bytes, true, 1, d, -1);
+                    } else if block.is_cold
+                        && let Ok(i8v) = i8::try_from(*imm)
+                        && i8v != 0
+                    {
+                        // Stage S1: Cold small signed constant via `push imm8; pop reg` (3-4B vs 5-7B)!
+                        // Preserves EFLAGS and sign-extends `imm8` to 64 bits.
+                        bytes.push(0x6A);
+                        bytes.push(i8v as u8);
+                        emit_pop(&mut bytes, d);
                     } else if *imm >= 0 && *imm <= u32::MAX as i64 {
                         // `mov r32, imm32` (5-6 bytes, zero-extends to 64 bits, preserves EFLAGS!)
                         emit_mov_r32_imm32(&mut bytes, d, *imm as u32);
@@ -987,8 +1011,80 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     bits,
                     dst,
                     src,
+                    nonzero,
                 } => {
-                    emit_bit_op(&mut bytes, *kind, *bits, phys(*dst), phys(*src));
+                    emit_bit_op(&mut bytes, *kind, *bits, phys(*dst), phys(*src), *nonzero);
+                }
+                MInst::ShrdImm { dst, lo, hi, imm } => {
+                    let d = phys(*dst);
+                    let l = phys(*lo);
+                    let h = phys(*hi);
+                    let h_reg = if d == h && d != l {
+                        emit_mov_rr(&mut bytes, PReg::R11, h);
+                        emit_mov_rr(&mut bytes, d, l);
+                        PReg::R11
+                    } else {
+                        if d != l {
+                            emit_mov_rr(&mut bytes, d, l);
+                        }
+                        h
+                    };
+                    // `shrdq $imm, h_reg, d` (`REX.W 0F AC /r imm8`)
+                    emit_rex(&mut bytes, true, h_reg as u8, 0, d as u8);
+                    bytes.extend_from_slice(&[0x0F, 0xAC, modrm(3, h_reg as u8, d as u8), *imm]);
+                }
+                MInst::AddCarry {
+                    dst_lo,
+                    carry,
+                    lhs,
+                    rhs,
+                } => {
+                    let d = phys(*dst_lo);
+                    let l = phys(*lhs);
+                    let r = phys(*rhs);
+                    if d == l {
+                        emit_alu_rr_w(&mut bytes, true, 0x01, d, r);
+                    } else if d == r {
+                        emit_alu_rr_w(&mut bytes, true, 0x01, d, l);
+                    } else {
+                        emit_mov_rr(&mut bytes, d, l);
+                        emit_alu_rr_w(&mut bytes, true, 0x01, d, r);
+                    }
+                    if let Some(c_reg) = carry {
+                        let c = phys(*c_reg);
+                        if (c as u8) >= 4 {
+                            bytes.push(0x40 | (((c as u8) >> 3) & 1));
+                        }
+                        bytes.extend_from_slice(&[0x0F, 0x90 + cc_code(CondCode::B), modrm(3, 0, c as u8)]);
+                        if (c as u8) >= 4 {
+                            let rex = 0x40
+                                | (if (c as u8) >= 8 { 4 } else { 0 })
+                                | (if (c as u8) >= 8 { 1 } else { 0 });
+                            bytes.push(rex);
+                        }
+                        bytes.extend_from_slice(&[0x0F, 0xB6, modrm(3, c as u8, c as u8)]);
+                    }
+                }
+                MInst::AdcRR { dst, lhs, rhs } => {
+                    let d = phys(*dst);
+                    let l = phys(*lhs);
+                    let r = phys(*rhs);
+                    if d == l {
+                        emit_alu_rr_w(&mut bytes, true, 0x11, d, r);
+                    } else if d == r {
+                        emit_alu_rr_w(&mut bytes, true, 0x11, d, l);
+                    } else {
+                        emit_mov_rr(&mut bytes, d, l);
+                        emit_alu_rr_w(&mut bytes, true, 0x11, d, r);
+                    }
+                }
+                MInst::AdcRI { dst, lhs, imm } => {
+                    let d = phys(*dst);
+                    let l = phys(*lhs);
+                    if d != l {
+                        emit_mov_rr(&mut bytes, d, l);
+                    }
+                    emit_alu_ri_w(&mut bytes, true, 2, d, *imm);
                 }
                 MInst::Bswap { bits, dst, src } => {
                     emit_bswap(&mut bytes, *bits, phys(*dst), phys(*src));
@@ -1193,53 +1289,74 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     }
 }
 
-fn emit_bit_op(bytes: &mut Vec<u8>, kind: BitCountKind, bits: u8, dst: PReg, src: PReg) {
-    // Move and mask `src` into `R11`.
-    if src != PReg::R11 {
-        emit_mov_rr(bytes, PReg::R11, src);
-    }
-    if bits < 64 {
-        if bits == 32 {
-            emit_mov_rr_w(bytes, false, PReg::R11, PReg::R11);
-        } else {
-            let mask = ((1u64 << bits) - 1) as i32;
-            emit_alu_ri_w(bytes, false, 4, PReg::R11, mask);
+fn emit_bit_op(
+    bytes: &mut Vec<u8>,
+    kind: BitCountKind,
+    bits: u8,
+    dst: PReg,
+    src: PReg,
+    nonzero: bool,
+) {
+    // Fast direct 32/64-bit path without staging through `R11`!
+    // x86-64 32-bit `popcnt`/`bsf`/`bsr` read only low 32 bits of `src` and zero-extend `dst`.
+    let (in_reg, rex_w) = if bits == 64 {
+        (src, true)
+    } else if bits == 32 {
+        (src, false)
+    } else {
+        if src != PReg::R11 {
+            emit_mov_rr(bytes, PReg::R11, src);
         }
-    }
+        let mask = ((1u64 << bits) - 1) as i32;
+        emit_alu_ri_w(bytes, false, 4, PReg::R11, mask);
+        (PReg::R11, false)
+    };
     match kind {
         BitCountKind::Ones => {
-            // popcnt dst64, r11
+            // popcnt dst{64|32}, in_reg
             bytes.push(0xF3);
-            emit_rex(bytes, true, dst as u8, 0, PReg::R11 as u8);
-            bytes.extend_from_slice(&[0x0F, 0xB8, modrm(3, dst as u8, PReg::R11 as u8)]);
+            emit_rex(bytes, rex_w, dst as u8, 0, in_reg as u8);
+            bytes.extend_from_slice(&[0x0F, 0xB8, modrm(3, dst as u8, in_reg as u8)]);
         }
         BitCountKind::TrailingZeros => {
-            // bsf dst64, r11; jnz done; mov dst32, bits
-            emit_rex(bytes, true, dst as u8, 0, PReg::R11 as u8);
-            bytes.extend_from_slice(&[0x0F, 0xBC, modrm(3, dst as u8, PReg::R11 as u8)]);
-            bytes.extend_from_slice(&[0x75, 0x00]); // jnz done
-            let jnz_off = bytes.len() - 1;
-            emit_mov_r32_imm32(bytes, dst, u32::from(bits));
-            let end = bytes.len();
-            bytes[jnz_off] = (end - (jnz_off + 1)) as u8;
+            // bsf dst{64|32}, in_reg
+            emit_rex(bytes, rex_w, dst as u8, 0, in_reg as u8);
+            bytes.extend_from_slice(&[0x0F, 0xBC, modrm(3, dst as u8, in_reg as u8)]);
+            if !nonzero {
+                bytes.extend_from_slice(&[0x75, 0x00]); // jnz done
+                let jnz_off = bytes.len() - 1;
+                emit_mov_r32_imm32(bytes, dst, u32::from(bits));
+                let end = bytes.len();
+                bytes[jnz_off] = (end - (jnz_off + 1)) as u8;
+            }
         }
         BitCountKind::LeadingZeros => {
-            // bsr dst64, r11; jz zero_case; xor dst32, 63; sub dst32, (64-bits); jmp done; zero_case: mov dst32, bits
-            emit_rex(bytes, true, dst as u8, 0, PReg::R11 as u8);
-            bytes.extend_from_slice(&[0x0F, 0xBD, modrm(3, dst as u8, PReg::R11 as u8)]);
-            bytes.extend_from_slice(&[0x74, 0x00]); // jz zero_case
-            let jz_off = bytes.len() - 1;
-            emit_alu_ri_w(bytes, false, 6, dst, 63); // xor dst32, 63
-            if bits < 64 {
-                emit_alu_ri_w(bytes, false, 5, dst, i32::from(64 - bits)); // sub dst32, (64-bits)
+            let xor_base = if rex_w { 63 } else { 31 };
+            // bsr dst{64|32}, in_reg
+            emit_rex(bytes, rex_w, dst as u8, 0, in_reg as u8);
+            bytes.extend_from_slice(&[0x0F, 0xBD, modrm(3, dst as u8, in_reg as u8)]);
+            if nonzero {
+                if bits == 64 || bits == 32 {
+                    emit_alu_ri_w(bytes, false, 6, dst, xor_base);
+                } else {
+                    // For `bits` in {8, 16}, `bsr` returns index `0..bits`; `(bits - 1) - idx == idx ^ (bits - 1)`.
+                    emit_alu_ri_w(bytes, false, 6, dst, i32::from(bits - 1));
+                }
+            } else {
+                bytes.extend_from_slice(&[0x74, 0x00]); // jz zero_case
+                let jz_off = bytes.len() - 1;
+                emit_alu_ri_w(bytes, false, 6, dst, xor_base);
+                if bits < 32 {
+                    emit_alu_ri_w(bytes, false, 5, dst, i32::from(32 - bits));
+                }
+                bytes.extend_from_slice(&[0xEB, 0x00]); // jmp done
+                let jmp_off = bytes.len() - 1;
+                let z_lbl = bytes.len();
+                bytes[jz_off] = (z_lbl - (jz_off + 1)) as u8;
+                emit_mov_r32_imm32(bytes, dst, u32::from(bits));
+                let end = bytes.len();
+                bytes[jmp_off] = (end - (jmp_off + 1)) as u8;
             }
-            bytes.extend_from_slice(&[0xEB, 0x00]); // jmp done
-            let jmp_off = bytes.len() - 1;
-            let z_lbl = bytes.len();
-            bytes[jz_off] = (z_lbl - (jz_off + 1)) as u8;
-            emit_mov_r32_imm32(bytes, dst, u32::from(bits));
-            let end = bytes.len();
-            bytes[jmp_off] = (end - (jmp_off + 1)) as u8;
         }
     }
 }
@@ -2177,6 +2294,7 @@ fn cc_code(cc: CondCode) -> u8 {
 /// spills, and calls, returning `(rax, executed_inst_count)`.
 pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
     let mut regs = [0u64; 16];
+    let mut xmms = [0u128; 16];
     let mut stack = vec![0u8; 65536];
     let rbp_base = 32768u64;
     regs[PReg::Rbp as usize] = rbp_base;
@@ -2195,6 +2313,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
 
     let mut cur_bi = 0usize;
     let mut last_cmp: (u64, u64) = (0, 0);
+    let mut last_cf = false;
     let mut executed = 0u64;
 
     let read_mem = |stack: &[u8], addr: u64, w: u8| -> Result<u64, String> {
@@ -2415,6 +2534,186 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     regs[phys(*dst_lo) as usize] = lo;
                     regs[phys(*dst_hi) as usize] = hi;
+                }
+                MInst::ShrdImm { dst, lo, hi, imm } => {
+                    let l = regs[phys(*lo) as usize];
+                    let h = regs[phys(*hi) as usize];
+                    regs[phys(*dst) as usize] = (l >> *imm) | (h << (64 - *imm));
+                }
+                MInst::AddCarry {
+                    dst_lo,
+                    carry,
+                    lhs,
+                    rhs,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let (sum, cf) = l.overflowing_add(r);
+                    last_cf = cf;
+                    regs[phys(*dst_lo) as usize] = sum;
+                    if let Some(c) = carry {
+                        regs[phys(*c) as usize] = u64::from(cf);
+                    }
+                }
+                MInst::AdcRR { dst, lhs, rhs } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let (s1, c1) = l.overflowing_add(r);
+                    let (s2, c2) = s1.overflowing_add(u64::from(last_cf));
+                    last_cf = c1 || c2;
+                    regs[phys(*dst) as usize] = s2;
+                }
+                MInst::AdcRI { dst, lhs, imm } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = *imm as i64 as u64;
+                    let (s1, c1) = l.overflowing_add(r);
+                    let (s2, c2) = s1.overflowing_add(u64::from(last_cf));
+                    last_cf = c1 || c2;
+                    regs[phys(*dst) as usize] = s2;
+                }
+                MInst::BitOp {
+                    kind,
+                    bits,
+                    dst,
+                    src,
+                    ..
+                } => {
+                    let raw = regs[phys(*src) as usize];
+                    let masked = if *bits >= 64 {
+                        raw
+                    } else {
+                        raw & ((1u64 << *bits) - 1)
+                    };
+                    regs[phys(*dst) as usize] = match kind {
+                        BitCountKind::Ones => u64::from(masked.count_ones()),
+                        BitCountKind::TrailingZeros => {
+                            if masked == 0 {
+                                u64::from(*bits)
+                            } else {
+                                u64::from(masked.trailing_zeros())
+                            }
+                        }
+                        BitCountKind::LeadingZeros => {
+                            if masked == 0 {
+                                u64::from(*bits)
+                            } else {
+                                u64::from(masked.leading_zeros() - (64 - u32::from(*bits)))
+                            }
+                        }
+                    };
+                }
+                MInst::MovToXmm { xmm, src, is_f32 } => {
+                    let v = regs[phys(*src) as usize];
+                    xmms[*xmm as usize] = if *is_f32 {
+                        u128::from(v as u32)
+                    } else {
+                        u128::from(v)
+                    };
+                }
+                MInst::MovHiToXmm { xmm, src } => {
+                    let hi = regs[phys(*src) as usize];
+                    xmms[*xmm as usize] = (xmms[*xmm as usize] & u128::from(u64::MAX))
+                        | (u128::from(hi) << 64);
+                }
+                MInst::MovFromXmm { dst, xmm, is_f32 } => {
+                    let v = xmms[*xmm as usize] as u64;
+                    regs[phys(*dst) as usize] = if *is_f32 { u64::from(v as u32) } else { v };
+                }
+                MInst::MovHiFromXmm { dst, xmm } => {
+                    regs[phys(*dst) as usize] = (xmms[*xmm as usize] >> 64) as u64;
+                }
+                MInst::MovXmm { dst, src } => {
+                    xmms[*dst as usize] = xmms[*src as usize];
+                }
+                MInst::LoadXmm128 { xmm, mem } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let lo = read_mem(&stack, addr, 8)?;
+                    let hi = read_mem(&stack, addr.wrapping_add(8), 8)?;
+                    xmms[*xmm as usize] = u128::from(lo) | (u128::from(hi) << 64);
+                }
+                MInst::StoreXmm128 { mem, xmm } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let v = xmms[*xmm as usize];
+                    write_mem(&mut stack, addr, v as u64, 8)?;
+                    write_mem(&mut stack, addr.wrapping_add(8), (v >> 64) as u64, 8)?;
+                }
+                MInst::Simd128Xmm {
+                    op,
+                    dst,
+                    rhs,
+                    bitmask_dst,
+                } => {
+                    let a128 = xmms[*dst as usize];
+                    let b128 = xmms[*rhs as usize];
+                    let lane_op = |w: usize, f: fn(u64, u64) -> u64| -> u128 {
+                        let ab = a128.to_le_bytes();
+                        let bb = b128.to_le_bytes();
+                        let mut out = [0u8; 16];
+                        for off in (0..16).step_by(w) {
+                            let mut la = [0u8; 8];
+                            let mut lb = [0u8; 8];
+                            la[..w].copy_from_slice(&ab[off..off + w]);
+                            lb[..w].copy_from_slice(&bb[off..off + w]);
+                            let r = f(u64::from_le_bytes(la), u64::from_le_bytes(lb)).to_le_bytes();
+                            out[off..off + w].copy_from_slice(&r[..w]);
+                        }
+                        u128::from_le_bytes(out)
+                    };
+                    match op {
+                        kfrc_body::Simd128Op::BitAnd => xmms[*dst as usize] = a128 & b128,
+                        kfrc_body::Simd128Op::BitOr => xmms[*dst as usize] = a128 | b128,
+                        kfrc_body::Simd128Op::BitXor => xmms[*dst as usize] = a128 ^ b128,
+                        kfrc_body::Simd128Op::Add8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Add16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Add32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Add64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Sub8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::Sub16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::Sub32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::Sub64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::CmpEq8 => {
+                            xmms[*dst as usize] = lane_op(1, |x, y| if x == y { 0xff } else { 0 });
+                        }
+                        kfrc_body::Simd128Op::Bitmask8 => {
+                            if let Some(bd) = bitmask_dst {
+                                let ab = a128.to_le_bytes();
+                                let mut mask = 0u64;
+                                for (i, &byte) in ab.iter().enumerate() {
+                                    if (byte & 0x80) != 0 {
+                                        mask |= 1u64 << i;
+                                    }
+                                }
+                                regs[phys(*bd) as usize] = mask;
+                            }
+                        }
+                        kfrc_body::Simd128Op::PsadBw => {
+                            let ab = a128.to_le_bytes();
+                            let bb = b128.to_le_bytes();
+                            let lo: u64 = (0..8).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
+                            let hi: u64 = (8..16).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
+                            xmms[*dst as usize] = u128::from(lo) | (u128::from(hi) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat8 => {
+                            let byte = (a128 as u8) as u64;
+                            let w = byte * 0x0101_0101_0101_0101u64;
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat16 => {
+                            let h = (a128 as u16) as u64;
+                            let w = h | (h << 16) | (h << 32) | (h << 48);
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat32 => {
+                            let d = (a128 as u32) as u64;
+                            let w = d | (d << 32);
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat64 => {
+                            let w = a128 as u64;
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        _ => {}
+                    }
                 }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
                     let l = regs[phys(*lhs) as usize];

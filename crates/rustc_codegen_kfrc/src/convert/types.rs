@@ -5,7 +5,204 @@ use kfrc_body::{
     AggregateLayout, FieldLayout, IntegerWidth, Mutability, SizeAlign, TyId, TypeShape,
 };
 use rustc_middle::ty::layout::PrimitiveExt;
-use rustc_middle::ty::{self, Ty, TypingEnv};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
+
+/// Pre-computed crate-wide layout & semantic metadata for one `Ty<'tcx>`.
+/// Avoids repeating `tcx.layout_of`, `inhabited_predicate`, `LayoutCx`, and `enum_description`
+/// for common types (`&[u8]`, `Option<usize>`, `Result`, `Formatter`, `NonNull`) across functions.
+#[derive(Clone)]
+pub(super) struct CachedTyRecord<'tcx> {
+    pub(super) layout: Option<SizeAlign>,
+    pub(super) scalar_validity: Option<kfrc_body::ScalarValidity>,
+    pub(super) is_ordering: bool,
+    pub(super) maybe_uninit_inner: Option<Ty<'tcx>>,
+    pub(super) semantic_inhabited_variants: Option<Vec<u32>>,
+    pub(super) is_unsized: bool,
+    pub(super) is_thin_unsized: bool,
+    pub(super) static_slice_tail: Option<u32>,
+    pub(super) vector: Option<(Ty<'tcx>, u32)>,
+    pub(super) union_fields: Option<Vec<(Ty<'tcx>, u64)>>,
+    pub(super) agg_fields: Vec<(Ty<'tcx>, u64)>,
+    pub(super) agg_variants: Vec<Vec<(Ty<'tcx>, u64)>>,
+    pub(super) record_agg: bool,
+    pub(super) abi_pair: Option<[(Ty<'tcx>, u64); 2]>,
+    pub(super) semantic_enum_discs: Option<Vec<u128>>,
+    pub(super) enum_tag: Option<(Ty<'tcx>, u64)>,
+    pub(super) enum_encoding: Option<kfrc_body::TagEncoding>,
+}
+
+fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'tcx> {
+    let rust_layout = tcx
+        .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
+        .ok();
+    let layout = rust_layout.filter(|l| l.is_sized()).map(|l| SizeAlign {
+        size: l.size.bytes(),
+        align: l.align.abi.bytes(),
+    });
+    let scalar_validity = if scalar_validity_identity_preserved(ty)
+        && !matches!(ty.kind(), ty::Adt(def, _) if def.is_union())
+    {
+        rust_layout.and_then(|l| scalar_validity(tcx, l.backend_repr))
+    } else {
+        None
+    };
+    let is_ordering = matches!(
+        ty.kind(),
+        ty::Adt(def, _) if tcx.lang_items().ordering_enum() == Some(def.did())
+    );
+    let maybe_uninit_inner = match ty.kind() {
+        ty::Adt(def, args) if tcx.lang_items().maybe_uninit() == Some(def.did()) => {
+            Some(args.type_at(0))
+        }
+        _ => None,
+    };
+    let semantic_inhabited_variants = match ty.kind() {
+        ty::Adt(def, args) if def.is_enum() => Some(
+            def.variants()
+                .iter_enumerated()
+                .filter_map(|(index, variant)| {
+                    variant
+                        .inhabited_predicate(tcx, *def)
+                        .instantiate(tcx, args)
+                        .apply_ignore_module(tcx, TypingEnv::fully_monomorphized())
+                        .then_some(index.as_u32())
+                })
+                .collect(),
+        ),
+        _ => None,
+    };
+
+    let mut is_unsized = false;
+    let mut is_thin_unsized = false;
+    let mut static_slice_tail = None;
+    let mut vector = None;
+    let mut union_fields = None;
+    let mut agg_fields = Vec::new();
+    let mut agg_variants = Vec::new();
+    let mut record_agg = false;
+    let mut abi_pair = None;
+    let mut semantic_enum_discs = None;
+    let mut enum_tag = None;
+    let mut enum_encoding = None;
+
+    if let Some(rl) = rust_layout {
+        if !rl.is_sized() {
+            is_unsized = true;
+            if matches!(structural_tail(tcx, ty).kind(), ty::Foreign(_)) {
+                is_thin_unsized = true;
+            }
+            if let ty::Adt(def, _) = ty.kind()
+                && def.is_struct()
+                && has_static_slice_tail(tcx, ty)
+            {
+                static_slice_tail = Some((def.non_enum_variant().fields.len() - 1) as u32);
+            }
+        }
+        if let rustc_abi::BackendRepr::SimdVector { element, count } = rl.backend_repr {
+            let elem_ty = element.primitive().to_ty(tcx);
+            let lanes = u32::try_from(count)
+                .unwrap_or_else(|_| tcx.dcx().fatal("kfrc: SIMD lane count exceeds u32"));
+            vector = Some((elem_ty, lanes));
+        }
+        let cx = rustc_middle::ty::layout::LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
+        match ty.kind() {
+            ty::Tuple(..) | ty::Closure(..) => {
+                for index in 0..rl.fields.count() {
+                    let field = rl.field(&cx, index);
+                    agg_fields.push((field.ty, rl.fields.offset(index).bytes()));
+                }
+            }
+            ty::Adt(def, _) if def.is_union() => {
+                let mut fields = Vec::with_capacity(rl.fields.count());
+                for index in 0..rl.fields.count() {
+                    let field = rl.field(&cx, index);
+                    fields.push((field.ty, rl.fields.offset(index).bytes()));
+                }
+                union_fields = Some(fields);
+            }
+            ty::Adt(def, _) => {
+                for (variant, _) in def.variants().iter_enumerated() {
+                    let variant_layout = rl.for_variant(&cx, variant);
+                    let mut fields = Vec::with_capacity(variant_layout.fields.count());
+                    for index in 0..variant_layout.fields.count() {
+                        let field = variant_layout.field(&cx, index);
+                        fields.push((field.ty, variant_layout.fields.offset(index).bytes()));
+                    }
+                    agg_variants.push(fields);
+                }
+                if def.is_struct() {
+                    agg_fields = agg_variants[0].clone();
+                }
+            }
+            ty::Ref(..) | ty::RawPtr(..) if rl.size.bytes() == 16 => {
+                let ptr_ty = Ty::new_imm_ptr(tcx, tcx.types.unit);
+                let meta_ty = rl.field(&cx, 1).ty;
+                agg_fields.push((ptr_ty, rl.fields.offset(0).bytes()));
+                agg_fields.push((meta_ty, rl.fields.offset(1).bytes()));
+            }
+            _ => {}
+        }
+        record_agg = !matches!(ty.kind(), ty::Adt(def, _) if def.is_union())
+            && (!agg_fields.is_empty()
+                || !agg_variants.is_empty()
+                || matches!(ty.kind(), ty::Tuple(..) | ty::Closure(..) | ty::Adt(..)));
+        if let rustc_abi::BackendRepr::ScalarPair(first, second) = rl.backend_repr {
+            abi_pair = Some([
+                (first.primitive().to_ty(tcx), 0),
+                (
+                    second.primitive().to_ty(tcx),
+                    first.size(&tcx).align_to(second.align(&tcx).abi).bytes(),
+                ),
+            ]);
+        }
+        if let Some(description) = crate::enum_layout::enum_description(tcx, ty)
+            .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc enum layout: {error}")))
+        {
+            use crate::enum_layout::EnumEncoding;
+            semantic_enum_discs = Some(description.discriminants.clone());
+            enum_tag = description.tag.map(|tag| (tag.ty, tag.offset));
+            enum_encoding = Some(match description.encoding {
+                EnumEncoding::Empty => kfrc_body::TagEncoding::Empty,
+                EnumEncoding::Single { variant } => kfrc_body::TagEncoding::Single {
+                    variant,
+                    discriminant: description.discriminants[variant as usize],
+                },
+                EnumEncoding::Direct => kfrc_body::TagEncoding::Direct {
+                    discriminants: description.discriminants,
+                },
+                EnumEncoding::Niche {
+                    untagged_variant,
+                    niche_variants,
+                    niche_start,
+                } => kfrc_body::TagEncoding::Niche {
+                    untagged_variant,
+                    niche_variants,
+                    niche_start,
+                },
+            });
+        }
+    }
+
+    CachedTyRecord {
+        layout,
+        scalar_validity,
+        is_ordering,
+        maybe_uninit_inner,
+        semantic_inhabited_variants,
+        is_unsized,
+        is_thin_unsized,
+        static_slice_tail,
+        vector,
+        union_fields,
+        agg_fields,
+        agg_variants,
+        record_agg,
+        abi_pair,
+        semantic_enum_discs,
+        enum_tag,
+        enum_encoding,
+    }
+}
 
 impl<'tcx> Converter<'tcx> {
     pub(super) fn ty(&mut self, ty: Ty<'tcx>) -> TyId {
@@ -65,209 +262,110 @@ impl<'tcx> Converter<'tcx> {
                 name: crate::type_identity::name(self.tcx, ty),
             },
         };
-        let rust_layout = self
-            .tcx
-            .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
-            .ok();
-        let layout = rust_layout
-            .filter(|layout| layout.is_sized())
-            .map(|layout| SizeAlign {
-                size: layout.size.bytes(),
-                align: layout.align.abi.bytes(),
-            });
-        let id = self.builder.types().intern(shape, layout);
+        let rec = {
+            let mut cache = self.cache.borrow_mut();
+            if let Some(existing) = cache.ty_records.get(&ty) {
+                existing.clone()
+            } else {
+                let computed = compute_ty_record(self.tcx, ty);
+                cache.ty_records.insert(ty, computed.clone());
+                computed
+            }
+        };
+        let id = self.builder.types().intern(shape, rec.layout);
         // Intern before traversing fields: recursive ADTs can point back to
         // this type through a reference or a Box.
         self.types.insert(ty, id);
-        if scalar_validity_identity_preserved(ty)
-            && !matches!(ty.kind(), ty::Adt(def, _) if def.is_union())
-            && let Some(validity) = rust_layout.and_then(|layout| scalar_validity(self.tcx, layout.backend_repr))
-        {
+        if let Some(validity) = rec.scalar_validity {
             self.builder.types().record_scalar_validity(id, validity);
         }
-        if let ty::Adt(def, _) = ty.kind()
-            && self.tcx.lang_items().ordering_enum() == Some(def.did())
-        {
+        if rec.is_ordering {
             self.builder.types().record_ordering(id);
         }
-        if let ty::Adt(def, args) = ty.kind()
-            && self.tcx.lang_items().maybe_uninit() == Some(def.did())
-        {
-            let inner = self.ty(args.type_at(0));
+        if let Some(inner_ty) = rec.maybe_uninit_inner {
+            let inner = self.ty(inner_ty);
             self.builder.types().record_maybe_uninit(id, inner);
         }
-        if let ty::Adt(def, args) = ty.kind()
-            && def.is_enum()
-        {
-            // Inhabitation is a type fact, not a consequence of the selected
-            // tag encoding. In particular Option<Infallible> has two declared
-            // variants but only None can be constructed, even when no ABI
-            // value is passed for its zero-sized representation.
-            let variants = def
-                .variants()
-                .iter_enumerated()
-                .filter_map(|(index, variant)| {
-                    variant
-                        .inhabited_predicate(self.tcx, *def)
-                        .instantiate(self.tcx, args)
-                        .apply_ignore_module(self.tcx, TypingEnv::fully_monomorphized())
-                        .then_some(index.as_u32())
-                })
-                .collect();
+        if let Some(variants) = rec.semantic_inhabited_variants {
             self.builder
                 .types()
                 .record_semantic_inhabited_variants(id, variants);
         }
-        if let Some(layout) = rust_layout {
-            if !layout.is_sized() {
-                self.builder.types().record_unsized(id);
-                if matches!(structural_tail(self.tcx, ty).kind(), ty::Foreign(_)) {
-                    // Extern types (and structs ending in one) are unsized
-                    // but carry unit metadata, so their Rust pointers are thin.
-                    self.builder.types().record_thin_unsized(id);
-                }
-                if let ty::Adt(def, _) = ty.kind()
-                    && def.is_struct()
-                    && has_static_slice_tail(self.tcx, ty)
-                {
-                    let tail = def.non_enum_variant().fields.len() - 1;
-                    self.builder
-                        .types()
-                        .record_static_slice_tail(id, tail as u32);
-                }
+        if rec.is_unsized {
+            self.builder.types().record_unsized(id);
+            if rec.is_thin_unsized {
+                self.builder.types().record_thin_unsized(id);
             }
-            if let rustc_abi::BackendRepr::SimdVector { element, count } = layout.backend_repr {
-                let element = self.ty(element.primitive().to_ty(self.tcx));
-                let lanes = u32::try_from(count)
-                    .unwrap_or_else(|_| self.tcx.dcx().fatal("kfrc: SIMD lane count exceeds u32"));
-                self.builder
-                    .types()
-                    .record_vector(id, kfrc_body::VectorLayout { element, lanes });
+            if let Some(tail) = rec.static_slice_tail {
+                self.builder.types().record_static_slice_tail(id, tail);
             }
-            let cx =
-                rustc_middle::ty::layout::LayoutCx::new(self.tcx, TypingEnv::fully_monomorphized());
-            let mut recorded = AggregateLayout {
-                fields: Vec::new(),
-                variants: Vec::new(),
-            };
-            match ty.kind() {
-                ty::Tuple(..) | ty::Closure(..) => {
-                    for index in 0..layout.fields.count() {
-                        let field = layout.field(&cx, index);
-                        recorded.fields.push(FieldLayout {
-                            ty: self.ty(field.ty),
-                            offset: layout.fields.offset(index).bytes(),
-                        });
-                    }
-                }
-                ty::Adt(def, _) if def.is_union() => {
-                    let mut fields = Vec::new();
-                    for index in 0..layout.fields.count() {
-                        let field = layout.field(&cx, index);
-                        fields.push(FieldLayout {
-                            ty: self.ty(field.ty),
-                            offset: layout.fields.offset(index).bytes(),
-                        });
-                    }
-                    self.builder.types().record_union(id, fields);
-                }
-                ty::Adt(def, _) => {
-                    for (variant, _) in def.variants().iter_enumerated() {
-                        let variant_layout = layout.for_variant(&cx, variant);
-                        let mut fields = Vec::new();
-                        for index in 0..variant_layout.fields.count() {
-                            let field = variant_layout.field(&cx, index);
-                            fields.push(FieldLayout {
-                                ty: self.ty(field.ty),
-                                offset: variant_layout.fields.offset(index).bytes(),
-                            });
-                        }
-                        recorded.variants.push(fields);
-                    }
-                    if def.is_struct() {
-                        recorded.fields = recorded.variants[0].clone();
-                    }
-                }
-                ty::Ref(..) | ty::RawPtr(..) if layout.size.bytes() == 16 => {
-                    // rustc's field(0) returns a thin layout while retaining
-                    // the original wide pointer Ty (`ty/layout.rs`). Our
-                    // oracle keys layouts by TyId, so use a canonical thin
-                    // pointer type and retain rustc's actual field offset.
-                    let ptr_ty = self.ty(Ty::new_imm_ptr(self.tcx, self.tcx.types.unit));
-                    // rustc gives slices a usize and dyn objects a vtable
-                    // pointer. Preserve that distinction for metadata loads.
-                    let meta_ty = self.ty(layout.field(&cx, 1).ty);
-                    recorded.fields.push(FieldLayout {
-                        ty: ptr_ty,
-                        offset: layout.fields.offset(0).bytes(),
-                    });
-                    recorded.fields.push(FieldLayout {
-                        ty: meta_ty,
-                        offset: layout.fields.offset(1).bytes(),
-                    });
-                }
-                _ => {}
-            }
-            if !matches!(ty.kind(), ty::Adt(def, _) if def.is_union())
-                && (!recorded.fields.is_empty()
-                    || !recorded.variants.is_empty()
-                    || matches!(ty.kind(), ty::Tuple(..) | ty::Closure(..) | ty::Adt(..)))
-            {
-                self.builder.types().record_aggregate(id, recorded);
-            }
-            if let rustc_abi::BackendRepr::ScalarPair(first, second) = layout.backend_repr {
-                let fields = [
-                    FieldLayout {
-                        ty: self.ty(first.primitive().to_ty(self.tcx)),
-                        offset: 0,
-                    },
-                    FieldLayout {
-                        ty: self.ty(second.primitive().to_ty(self.tcx)),
-                        offset: first
-                            .size(&self.tcx)
-                            .align_to(second.align(&self.tcx).abi)
-                            .bytes(),
-                    },
-                ];
-                self.builder.types().record_abi_pair(id, fields);
-            }
-            if let Some(description) = crate::enum_layout::enum_description(self.tcx, ty)
-                .unwrap_or_else(|error| self.tcx.dcx().fatal(format!("kfrc enum layout: {error}")))
-            {
-                use crate::enum_layout::EnumEncoding;
-                // Source-level discriminants are independent of the physical
-                // tag/niche encoding. The semantic graph reads this table.
-                self.builder
-                    .types()
-                    .record_semantic_enum(id, description.discriminants.clone());
-                let tag = description.tag.map(|tag| FieldLayout {
-                    ty: self.ty(tag.ty),
-                    offset: tag.offset,
-                });
-                let encoding = match description.encoding {
-                    EnumEncoding::Empty => kfrc_body::TagEncoding::Empty,
-                    EnumEncoding::Single { variant } => kfrc_body::TagEncoding::Single {
-                        variant,
-                        discriminant: description.discriminants[variant as usize],
-                    },
-                    EnumEncoding::Direct => kfrc_body::TagEncoding::Direct {
-                        discriminants: description.discriminants,
-                    },
-                    EnumEncoding::Niche {
-                        untagged_variant,
-                        niche_variants,
-                        niche_start,
-                    } => kfrc_body::TagEncoding::Niche {
-                        untagged_variant,
-                        niche_variants,
-                        niche_start,
-                    },
-                };
-                self.builder
-                    .types()
-                    .enums
-                    .insert(id, kfrc_body::EnumLayout { tag, encoding });
-            }
+        }
+        if let Some((elem_ty, lanes)) = rec.vector {
+            let element = self.ty(elem_ty);
+            self.builder
+                .types()
+                .record_vector(id, kfrc_body::VectorLayout { element, lanes });
+        }
+        if let Some(ufields) = rec.union_fields {
+            let fields = ufields
+                .into_iter()
+                .map(|(fty, offset)| FieldLayout {
+                    ty: self.ty(fty),
+                    offset,
+                })
+                .collect();
+            self.builder.types().record_union(id, fields);
+        }
+        if rec.record_agg {
+            let fields = rec
+                .agg_fields
+                .into_iter()
+                .map(|(fty, offset)| FieldLayout {
+                    ty: self.ty(fty),
+                    offset,
+                })
+                .collect();
+            let variants = rec
+                .agg_variants
+                .into_iter()
+                .map(|vf| {
+                    vf.into_iter()
+                        .map(|(fty, offset)| FieldLayout {
+                            ty: self.ty(fty),
+                            offset,
+                        })
+                        .collect()
+                })
+                .collect();
+            self.builder
+                .types()
+                .record_aggregate(id, AggregateLayout { fields, variants });
+        }
+        if let Some([(t0, o0), (t1, o1)]) = rec.abi_pair {
+            let fields = [
+                FieldLayout {
+                    ty: self.ty(t0),
+                    offset: o0,
+                },
+                FieldLayout {
+                    ty: self.ty(t1),
+                    offset: o1,
+                },
+            ];
+            self.builder.types().record_abi_pair(id, fields);
+        }
+        if let Some(discs) = rec.semantic_enum_discs {
+            self.builder.types().record_semantic_enum(id, discs);
+        }
+        if let Some(encoding) = rec.enum_encoding {
+            let tag = rec.enum_tag.map(|(tty, offset)| FieldLayout {
+                ty: self.ty(tty),
+                offset,
+            });
+            self.builder
+                .types()
+                .enums
+                .insert(id, kfrc_body::EnumLayout { tag, encoding });
         }
         id
     }

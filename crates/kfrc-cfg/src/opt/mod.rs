@@ -105,6 +105,11 @@ pub struct OptStats {
 pub struct OptConfig {
     pub optimize: bool,
     pub inline: bool,
+    /// Run Phase 2 hot-loop passes (`rotate`/`bce`/`licm`/`promote`/`unroll`).
+    /// Disabled during lightweight `pre_opt_fast` callee preparation so callees stay compact.
+    pub run_loops: bool,
+    /// Maximum follow-up fused forward rounds after round 0 (default 4; `pre_opt_fast` uses 2).
+    pub max_forward_rounds: u8,
 }
 
 impl Default for OptConfig {
@@ -112,6 +117,32 @@ impl Default for OptConfig {
         Self {
             optimize: true,
             inline: true,
+            run_loops: true,
+            max_forward_rounds: 4,
+        }
+    }
+}
+
+impl OptConfig {
+    /// Lightweight callee preparation config: runs constant folding, SROA, Mem2Reg, and DCE
+    /// to expose true compact helper sizes without prematurely unrolling loops.
+    pub const fn pre_opt_fast() -> Self {
+        Self {
+            optimize: true,
+            inline: false,
+            run_loops: false,
+            max_forward_rounds: 2,
+        }
+    }
+
+    /// Pre-inlining CGSCC config: collapses helper call chains while keeping loops un-unrolled
+    /// until final Phase 2a lowering.
+    pub const fn pre_inline_fast() -> Self {
+        Self {
+            optimize: true,
+            inline: true,
+            run_loops: false,
+            max_forward_rounds: 3,
         }
     }
 }
@@ -153,7 +184,16 @@ pub fn optimize_function(
     }
 
     // Phase 1a: Unified Combined Optimistic Lattice (SCCP + Range + KnownBits + Enum Mask).
-    let lat = if env.is_disabled("lattice") {
+    // Fast skip for tiny single-block straight-line leaf functions with no `Switch`/`Discriminant`
+    // (already fully covered by `fused_forward_reduce` without allocating a lattice worklist).
+    let skip_trivial_lattice = func.blocks.len() == 1
+        && func.insts.len() <= 24
+        && !matches!(func.blocks[0].term, crate::ir::Terminator::Switch { .. })
+        && !func.blocks[0].insts.iter().any(|&v| {
+            let r = func.inst(v);
+            !r.is_dead() && matches!(r.op, crate::ir::Opcode::Discriminant)
+        });
+    let lat = if env.is_disabled("lattice") || skip_trivial_lattice {
         None
     } else {
         let l = solve_combined_lattice(&mut func);
@@ -166,7 +206,7 @@ pub fn optimize_function(
     let mut reduced = if env.is_disabled("forward") {
         func
     } else {
-        let (r, fstats) = fused_forward_reduce(&func, lat.as_ref(), callees, cfg.inline);
+        let (r, fstats) = fused_forward_reduce(func, lat.as_ref(), callees, cfg.inline);
         if env.verify && let Err(e) = crate::verify::verify_function(&r) {
             panic!("verify post-round0 `{}` failed: {e}", r.symbol);
         }
@@ -177,7 +217,8 @@ pub fn optimize_function(
 
     // Phase 1c: Rust `memcpyopt` (Splat Store Coalescing + Copy Forwarding + Build-in-Place + Narrow Copies).
     if !env.is_disabled("memcpyopt")
-        && (reduced.compute_flags().has(FuncFlags::HAS_COPY_BYTES) || !reduced.slots.is_empty())
+        && (reduced.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
+            || reduced.slots.iter().any(|s| s.size >= 16))
     {
         let mc = run_memcpyopt(&mut reduced);
         let mc_progress = mc.copies_forwarded > 0
@@ -201,19 +242,22 @@ pub fn optimize_function(
         || stats.memcpyopt.dead_slot_writes_removed > 0;
     let mut prev_inlined = cfg.inline && stats.forward.calls_inlined > 0;
     if !env.is_disabled("forward") {
-        for _round in 0..4 {
+        for _round in 0..cfg.max_forward_rounds {
             let too_big = reduced.live_inst_count() > 3600;
             if !prev_progress || (too_big && !prev_inlined) {
                 break;
             }
             let allow_inline = cfg.inline && !too_big;
-            let lat_mid = if env.is_disabled("lattice") {
+            let skip_mid_lat = reduced.blocks.len() == 1
+                && reduced.insts.len() <= 24
+                && !matches!(reduced.blocks[0].term, crate::ir::Terminator::Switch { .. });
+            let lat_mid = if env.is_disabled("lattice") || skip_mid_lat {
                 None
             } else {
                 Some(solve_combined_lattice(&mut reduced))
             };
             let (mut reduced2, f2) =
-                fused_forward_reduce(&reduced, lat_mid.as_ref(), callees, allow_inline);
+                fused_forward_reduce(reduced, lat_mid.as_ref(), callees, allow_inline);
             if env.verify && let Err(e) = crate::verify::verify_function(&reduced2) {
                 panic!(
                     "verify post-round{} `{}` failed: {e}",
@@ -225,7 +269,7 @@ pub fn optimize_function(
             let mut mc_changed = false;
             if !env.is_disabled("memcpyopt")
                 && (reduced2.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
-                    || !reduced2.slots.is_empty())
+                    || reduced2.slots.iter().any(|s| s.size >= 16))
             {
                 let mc2 = run_memcpyopt(&mut reduced2);
                 mc_changed = mc2.copies_forwarded > 0
@@ -266,14 +310,24 @@ pub fn optimize_function(
     let flags = reduced.compute_flags();
     stats.flags = flags;
 
-    // Phase 2: Perceus/Heap Elision + Hot-Loop Passes (gated by `FuncFlags`).
-    if flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS) {
+    // Phase 2: Perceus/Heap Elision + Hot-Loop Passes (gated by `cfg.run_loops` & `FuncFlags`).
+    if cfg.run_loops && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS) {
         let lstats = optimize_loops_and_heap_with_callees(&mut reduced, callees);
         stats.loops = lstats;
     }
 
-    // Phase 2.5: Standalone 128-bit Integer Legalization (gated by `FuncFlags::HAS_I128`).
-    if flags.has(FuncFlags::HAS_I128) && !env.is_disabled("legalize") {
+    // Phase 2.2: Adjacent Narrow Constant Store-Merging & Copy-Pair Merging (Wave E4.2).
+    if cfg.run_loops && !env.is_disabled("memcpyopt") {
+        let merged = crate::opt::memcpyopt::run_store_merge(&mut reduced);
+        if merged > 0 {
+            stats.memcpyopt.narrow_or_inplace_copies += merged;
+            env.post_pass(&reduced, "store_merge");
+        }
+    }
+
+    // Phase 2.5: Standalone 128-bit Integer Legalization (gated by `cfg.run_loops` & `FuncFlags::HAS_I128`).
+    // Keep 128-bit ops un-legalized during `pre_opt_fast` so callees remain compact before inlining!
+    if cfg.run_loops && flags.has(FuncFlags::HAS_I128) && !env.is_disabled("legalize") {
         let leg = legalize_i128(&mut reduced);
         stats.legalize = leg;
         if stats.legalize.ops_legalized > 0 {
@@ -290,6 +344,7 @@ pub fn optimize_function(
             || stats.loops.scalars_promoted > 0
             || stats.loops.loops_runrolled > 0
             || stats.loops.loops_unrolled > 0
+            || stats.loops.loops_vectorized > 0
             || stats.loops.licm_hoisted > 0
             || stats.legalize.ops_legalized > 0)
     {
@@ -301,7 +356,7 @@ pub fn optimize_function(
         } else {
             Some(solve_combined_lattice(&mut reduced))
         };
-        let (cleaned, f2) = fused_forward_reduce(&reduced, lat2.as_ref(), callees, false);
+        let (cleaned, f2) = fused_forward_reduce(reduced, lat2.as_ref(), callees, false);
         if env.verify && let Err(e) = crate::verify::verify_function(&cleaned) {
             panic!("verify post-loops-cleanup `{}` failed: {e}", cleaned.symbol);
         }

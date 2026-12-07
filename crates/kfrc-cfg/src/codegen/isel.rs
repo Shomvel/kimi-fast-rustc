@@ -184,7 +184,17 @@ pub enum MInst {
     /// Full 64×64→128 multiplication in ONE hardware `mul`/`imul` (`rax` -> `dst_lo`, `rdx` -> `dst_hi`).
     MulWide { dst_lo: Reg, dst_hi: Reg, lhs: Reg, rhs: Reg, signed: bool },
     /// Hardware bit-count (`popcnt` / `bsr` / `bsf`) for `u8/u16/u32/u64`.
-    BitOp { kind: BitCountKind, bits: u8, dst: Reg, src: Reg },
+    BitOp { kind: BitCountKind, bits: u8, dst: Reg, src: Reg, nonzero: bool },
+    /// Double-precision right shift immediate (`shrdq $imm, hi, dst`):
+    /// computes `(lo >> imm) | (hi << (64 - imm))` for `1 <= imm <= 63`.
+    ShrdImm { dst: Reg, lo: Reg, hi: Reg, imm: u8 },
+    /// 64-bit add capturing unsigned carry (`addq`, never `leaq`):
+    /// `dst_lo = lhs + rhs`; if `carry` is `Some(c)`, `c = CF (0/1)`; always sets `CF`.
+    AddCarry { dst_lo: Reg, carry: Option<Reg>, lhs: Reg, rhs: Reg },
+    /// 64-bit add-with-carry register (`adcq rhs, dst`), consuming `CF` from preceding `AddCarry`.
+    AdcRR { dst: Reg, lhs: Reg, rhs: Reg },
+    /// 64-bit add-with-carry immediate (`adcq $imm, dst`), consuming `CF` from preceding `AddCarry`.
+    AdcRI { dst: Reg, lhs: Reg, imm: i32 },
     /// Hardware byte-swap (`rol16` / `bswap32` / `bswap64`).
     Bswap { bits: u8, dst: Reg, src: Reg },
     CmpRR { lhs: Reg, rhs: Reg, is_32: bool },
@@ -377,6 +387,7 @@ pub fn select_instructions(func: &Function) -> MFunc {
         cur_loop_xmm_plan: None,
         loop_xmm_wb_tramps: HashMap::default(),
         loop_wb_tramps: HashMap::default(),
+        const_div_cache: HashMap::default(),
         tail_blocks: Vec::new(),
     };
     let mut has_simd128 = false;
@@ -2002,6 +2013,9 @@ fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::AluRI { dst, .. }
         | MInst::UnaryNeg { dst, .. }
         | MInst::UnaryNot { dst, .. }
+        | MInst::BitOp { dst, .. }
+        | MInst::Bswap { dst, .. }
+        | MInst::ShrdImm { dst, .. }
         | MInst::SetCc { dst, .. }
         | MInst::CMov { dst, .. }
         | MInst::Lea { dst, .. }
@@ -2034,11 +2048,20 @@ fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
         | MInst::Div { lhs, rhs, .. }
         | MInst::MulHi { lhs, rhs, .. }
         | MInst::MulWide { lhs, rhs, .. }
+        | MInst::AddCarry { lhs, rhs, .. }
+        | MInst::AdcRR { lhs, rhs, .. }
         | MInst::CmpRR { lhs, rhs, .. } => {
             mark(*lhs);
             mark(*rhs);
         }
-        MInst::AluRI { lhs, .. } | MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
+        MInst::ShrdImm { lo, hi, .. } => {
+            mark(*lo);
+            mark(*hi);
+        }
+        MInst::AluRI { lhs, .. }
+        | MInst::AdcRI { lhs, .. }
+        | MInst::CmpRI { lhs, .. }
+        | MInst::TestRI { lhs, .. } => {
             mark(*lhs)
         }
         MInst::JumpTable { idx, .. } => mark(*idx),
@@ -2168,6 +2191,9 @@ struct IselCtx<'a> {
     cur_loop_xmm_plan: Option<usize>,
     loop_xmm_wb_tramps: HashMap<(usize, u32), u32>,
     loop_wb_tramps: HashMap<(usize, u32), u32>,
+    /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits) -> q_vreg` so adjacent `x % d`
+    /// and `x / d` (e.g. `itoa`/`ryu` `10000` & `100` loops) share ONE magic multiply!
+    const_div_cache: HashMap<(VReg, u64, u8), VReg>,
     tail_blocks: Vec<MBlock>,
 }
 
@@ -2532,13 +2558,31 @@ impl<'a> IselCtx<'a> {
             let dst_params = &self.func.blocks[t.block.index()].params;
             for (&dst_p, &a) in dst_params.iter().zip(args.iter()) {
                 self.xmm_last_use.insert(a, term_pos);
-                if let Some(pi) = active_plan
-                    && self.loop_xmm_plans[pi].header == t.block
-                    && self.loop_xmm_plans[pi]
-                        .bp_vals
-                        .iter()
-                        .any(|b| b.bp == dst_p)
-                {
+                let is_pinned_header_edge = active_plan.is_some_and(|pi| {
+                    self.loop_xmm_plans[pi].header == t.block
+                        && self.loop_xmm_plans[pi]
+                            .bp_vals
+                            .iter()
+                            .any(|b| b.bp == dst_p)
+                });
+                // Wave E4: Also count 16-byte loop-exit edge args defined in `bb` as XMM uses!
+                // `emit_edge_copies` unpacks `xmm_only` values directly on the cold exit edge,
+                // eliminating dead `movq`/`movhlps` cross-domain unpacks inside hot SIMD loops!
+                let is_loop_exit_xmm_edge = self.cur_loop_xmm_plan.is_some_and(|pi| {
+                    !self.loop_xmm_plans[pi].hot_blocks.contains(&t.block)
+                        && def_pos.contains_key(&a)
+                        && self
+                            .func
+                            .types
+                            .size_align(self.func.ty(a))
+                            .is_some_and(|sa| sa.size == 16)
+                        && self
+                            .func
+                            .types
+                            .size_align(self.func.ty(dst_p))
+                            .is_some_and(|sa| sa.size == 16)
+                });
+                if is_pinned_header_edge || is_loop_exit_xmm_edge {
                     *xmm_use_count.entry(a).or_insert(0) += 1;
                     term_xmm_use_vals.insert(a);
                 }
@@ -2655,6 +2699,39 @@ impl<'a> IselCtx<'a> {
             TypeShape::Int { width, signed } if width.bits(64) == 128 => Some(*signed),
             _ => None,
         }
+    }
+
+    /// Match 64-bit `(lo >> k) | (hi << (64 - k))` (either operand order) for `1 <= k <= 63`,
+    /// returning `(lo, hi, k)` for single-instruction `shrdq $k, hi, dst`.
+    fn match_shrd64_or(&self, a: ValueId, b: ValueId) -> Option<(ValueId, ValueId, u8)> {
+        let try_pair = |shr_v: ValueId, shl_v: ValueId| -> Option<(ValueId, ValueId, u8)> {
+            let sr = self.func.inst(shr_v);
+            let sl = self.func.inst(shl_v);
+            if sr.op != Opcode::BinOp || sl.op != Opcode::BinOp {
+                return None;
+            }
+            let sr_op = decode_binop(sr.aux);
+            let sl_op = decode_binop(sl.aux);
+            if !matches!(sr_op, BinaryOp::Shr | BinaryOp::ShrUnchecked)
+                || sr.is_signed()
+                || !matches!(self.func.scalar_int_info(self.func.ty(shr_v)), Some((64, false)))
+            {
+                return None;
+            }
+            if !matches!(sl_op, BinaryOp::Shl | BinaryOp::ShlUnchecked)
+                || !matches!(self.func.scalar_int_info(self.func.ty(shl_v)), Some((64, _)))
+            {
+                return None;
+            }
+            let k_r = self.const_i32(ValueId(sr.b))?;
+            let k_l = self.const_i32(ValueId(sl.b))?;
+            if (1..=63).contains(&k_r) && k_l == 64 - k_r {
+                Some((ValueId(sr.a), ValueId(sl.a), k_r as u8))
+            } else {
+                None
+            }
+        };
+        try_pair(a, b).or_else(|| try_pair(b, a))
     }
 
     fn vreg_hi_or_zero(&mut self, v: ValueId, out: &mut Vec<MInst>) -> VReg {
@@ -2933,6 +3010,7 @@ impl<'a> IselCtx<'a> {
         is_entry: bool,
         fallthrough: Option<BlockId>,
     ) -> MBlock {
+        self.const_div_cache.clear();
         let block = &self.func.blocks[bb.index()];
         let mut out = Vec::with_capacity(block.insts.len() + 4);
 
@@ -4410,6 +4488,7 @@ impl<'a> IselCtx<'a> {
         let mut copies = Vec::with_capacity(arg_vals.len());
         let mut xmm_reg_moves: Vec<(u8, u8)> = Vec::new();
         let mut xmm_gpr_loads: Vec<(u8, ValueId)> = Vec::new();
+        let mut xmm_exit_unpacks: Vec<(VReg, Option<VReg>, u8)> = Vec::new();
 
         for (&dst_p, &src_v) in dst_params.iter().zip(arg_vals.iter()) {
             // If `dst_p` is a loop-pinned 128-bit XMM BlockParam on `target.block`, transfer it
@@ -4452,6 +4531,15 @@ impl<'a> IselCtx<'a> {
                     });
                 }
             }
+            // Wave E4: Unpack `xmm_only` 16-byte loop-produced values directly on exit edges!
+            if self.xmm_only_vals.contains(&src_v)
+                && let Some(&src_rx) = self.val_to_xmm.get(&src_v)
+            {
+                let d = self.vreg_of(dst_p);
+                let d_hi = self.val_to_vreg_hi[dst_p.index()];
+                xmm_exit_unpacks.push((d, d_hi, src_rx));
+                continue;
+            }
             let d = self.vreg_of(dst_p);
             let s = self.vreg_of(src_v);
             if d != s {
@@ -4471,6 +4559,22 @@ impl<'a> IselCtx<'a> {
                     });
                     copies.push((Reg::Virt(d_hi), Reg::Virt(zero_vr)));
                 }
+            }
+        }
+        if !copies.is_empty() {
+            out.push(MInst::ParallelCopy(copies));
+        }
+        for (d, d_hi, src_rx) in xmm_exit_unpacks {
+            out.push(MInst::MovFromXmm {
+                dst: Reg::Virt(d),
+                xmm: src_rx,
+                is_f32: false,
+            });
+            if let Some(hi) = d_hi {
+                out.push(MInst::MovHiFromXmm {
+                    dst: Reg::Virt(hi),
+                    xmm: src_rx,
+                });
             }
         }
         // Emit cycle-safe XMM parallel copies using `xmm0` scratch before any GPR->XMM loads.
@@ -4505,9 +4609,6 @@ impl<'a> IselCtx<'a> {
                 xmm: dst_rx,
                 src: Reg::Virt(hi),
             });
-        }
-        if !copies.is_empty() {
-            out.push(MInst::ParallelCopy(copies));
         }
     }
 
@@ -5057,6 +5158,22 @@ impl<'a> IselCtx<'a> {
                     }
                 } else if let Some(alu) = binop_to_alu(op, rec.is_signed()) {
                     let dst_ty = self.func.ty(v);
+                    // Wave E3: Fuse 64-bit `(lo >> k) | (hi << (64 - k))` (including `legalize_i128`
+                    // constant 128-bit shifts!) into a single hardware `shrdq $k, hi, dst`.
+                    if alu == AluOp::Or
+                        && matches!(self.func.scalar_int_info(dst_ty), Some((64, _)))
+                        && let Some((lo_id, hi_id, imm)) = self.match_shrd64_or(lhs_id, rhs_id)
+                    {
+                        let lo = self.vreg_of(lo_id);
+                        let hi = self.vreg_of(hi_id);
+                        out.push(MInst::ShrdImm {
+                            dst: Reg::Virt(dst),
+                            lo: Reg::Virt(lo),
+                            hi: Reg::Virt(hi),
+                            imm,
+                        });
+                        return;
+                    }
                     let narrow_info = self
                         .func
                         .scalar_int_info(dst_ty)
@@ -6699,39 +6816,57 @@ impl<'a> IselCtx<'a> {
                 });
             }
             BinaryOp::Add | BinaryOp::AddUnchecked => {
-                let b_hi = self.vreg_hi_or_zero(rhs_id, out);
-                out.push(MInst::AluRR {
-                    op: AluOp::Add,
-                    dst: Reg::Virt(dst),
+                let a_hi_zero = self.remat_consts.get(&a_hi) == Some(&0);
+                let b_hi_opt = self.val_to_vreg_hi[rhs_id.index()];
+                let b_hi_zero = b_hi_opt.is_none()
+                    || b_hi_opt.is_some_and(|h| self.remat_consts.get(&h) == Some(&0));
+                let carry = self.alloc_vreg();
+                out.push(MInst::AddCarry {
+                    dst_lo: Reg::Virt(dst),
+                    carry: Some(Reg::Virt(carry)),
                     lhs: Reg::Virt(a_lo),
                     rhs: Reg::Virt(b_lo),
-                    is_32: false,
                 });
-                let carry = self.alloc_vreg();
-                out.push(MInst::CmpRR {
-                    lhs: Reg::Virt(dst),
-                    rhs: Reg::Virt(a_lo),
-                    is_32: false,
-                });
-                out.push(MInst::SetCc {
-                    dst: Reg::Virt(carry),
-                    cc: CondCode::B,
-                });
-                let sum_hi = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Add,
-                    dst: Reg::Virt(sum_hi),
-                    lhs: Reg::Virt(a_hi),
-                    rhs: Reg::Virt(b_hi),
-                    is_32: false,
-                });
-                out.push(MInst::AluRR {
-                    op: AluOp::Add,
-                    dst: Reg::Virt(dst_hi),
-                    lhs: Reg::Virt(sum_hi),
-                    rhs: Reg::Virt(carry),
-                    is_32: false,
-                });
+                if a_hi_zero && b_hi_zero {
+                    out.push(MInst::Mov {
+                        dst: Reg::Virt(dst_hi),
+                        src: Reg::Virt(carry),
+                    });
+                } else if b_hi_zero {
+                    out.push(MInst::AluRR {
+                        op: AluOp::Add,
+                        dst: Reg::Virt(dst_hi),
+                        lhs: Reg::Virt(a_hi),
+                        rhs: Reg::Virt(carry),
+                        is_32: false,
+                    });
+                } else if a_hi_zero {
+                    let b_hi = b_hi_opt.unwrap();
+                    out.push(MInst::AluRR {
+                        op: AluOp::Add,
+                        dst: Reg::Virt(dst_hi),
+                        lhs: Reg::Virt(b_hi),
+                        rhs: Reg::Virt(carry),
+                        is_32: false,
+                    });
+                } else {
+                    let b_hi = b_hi_opt.unwrap();
+                    let sum_hi = self.alloc_vreg();
+                    out.push(MInst::AluRR {
+                        op: AluOp::Add,
+                        dst: Reg::Virt(sum_hi),
+                        lhs: Reg::Virt(a_hi),
+                        rhs: Reg::Virt(b_hi),
+                        is_32: false,
+                    });
+                    out.push(MInst::AluRR {
+                        op: AluOp::Add,
+                        dst: Reg::Virt(dst_hi),
+                        lhs: Reg::Virt(sum_hi),
+                        rhs: Reg::Virt(carry),
+                        is_32: false,
+                    });
+                }
             }
             BinaryOp::Sub | BinaryOp::SubUnchecked => {
                 let b_hi = self.vreg_hi_or_zero(rhs_id, out);
@@ -6894,28 +7029,12 @@ impl<'a> IselCtx<'a> {
                             imm: k,
                             is_32: false,
                         });
-                        let hi_part = self.alloc_vreg();
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(hi_part),
-                            lhs: Reg::Virt(a_hi),
-                            imm: k,
-                            is_32: false,
-                        });
-                        let carry = self.alloc_vreg();
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(carry),
-                            lhs: Reg::Virt(a_lo),
-                            imm: 64 - k,
-                            is_32: false,
-                        });
-                        out.push(MInst::AluRR {
-                            op: AluOp::Or,
+                        // `(a_hi << k) | (a_lo >> (64 - k))` in ONE `shrdq $(64-k), a_hi, a_lo`!
+                        out.push(MInst::ShrdImm {
                             dst: Reg::Virt(dst_hi),
-                            lhs: Reg::Virt(hi_part),
-                            rhs: Reg::Virt(carry),
-                            is_32: false,
+                            lo: Reg::Virt(a_lo),
+                            hi: Reg::Virt(a_hi),
+                            imm: (64 - k) as u8,
                         });
                     }
                     return;
@@ -7086,28 +7205,12 @@ impl<'a> IselCtx<'a> {
                             });
                         }
                     } else {
-                        let lo_part = self.alloc_vreg();
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(lo_part),
-                            lhs: Reg::Virt(a_lo),
-                            imm: k,
-                            is_32: false,
-                        });
-                        let carry = self.alloc_vreg();
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(carry),
-                            lhs: Reg::Virt(a_hi),
-                            imm: 64 - k,
-                            is_32: false,
-                        });
-                        out.push(MInst::AluRR {
-                            op: AluOp::Or,
+                        // `(a_lo >> k) | (a_hi << (64 - k))` in ONE `shrdq $k, a_hi, a_lo`!
+                        out.push(MInst::ShrdImm {
                             dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(lo_part),
-                            rhs: Reg::Virt(carry),
-                            is_32: false,
+                            lo: Reg::Virt(a_lo),
+                            hi: Reg::Virt(a_hi),
+                            imm: k as u8,
                         });
                         out.push(MInst::AluRI {
                             op: r_op,
@@ -7517,7 +7620,7 @@ impl<'a> IselCtx<'a> {
             .unwrap_or((if is_128 { 128 } else { 64 }, false));
 
         match intr {
-            IntegerIntrinsic::BitCount { kind, .. } => {
+            IntegerIntrinsic::BitCount { kind, zero_poison } => {
                 if is_128 {
                     let lo = self.vreg_of(op0);
                     let hi = self.vreg_hi_or_zero(op0, out);
@@ -7530,12 +7633,14 @@ impl<'a> IselCtx<'a> {
                                 bits: 64,
                                 dst: Reg::Virt(c0),
                                 src: Reg::Virt(lo),
+                                nonzero: false,
                             });
                             out.push(MInst::BitOp {
                                 kind: BitCountKind::Ones,
                                 bits: 64,
                                 dst: Reg::Virt(c1),
                                 src: Reg::Virt(hi),
+                                nonzero: false,
                             });
                             out.push(MInst::AluRR {
                                 op: AluOp::Add,
@@ -7554,12 +7659,14 @@ impl<'a> IselCtx<'a> {
                                 bits: 64,
                                 dst: Reg::Virt(lz_hi),
                                 src: Reg::Virt(hi),
+                                nonzero: false,
                             });
                             out.push(MInst::BitOp {
                                 kind: BitCountKind::LeadingZeros,
                                 bits: 64,
                                 dst: Reg::Virt(lz_lo),
                                 src: Reg::Virt(lo),
+                                nonzero: false,
                             });
                             out.push(MInst::AluRI {
                                 op: AluOp::Add,
@@ -7590,12 +7697,14 @@ impl<'a> IselCtx<'a> {
                                 bits: 64,
                                 dst: Reg::Virt(tz_lo),
                                 src: Reg::Virt(lo),
+                                nonzero: false,
                             });
                             out.push(MInst::BitOp {
                                 kind: BitCountKind::TrailingZeros,
                                 bits: 64,
                                 dst: Reg::Virt(tz_hi),
                                 src: Reg::Virt(hi),
+                                nonzero: false,
                             });
                             out.push(MInst::AluRI {
                                 op: AluOp::Add,
@@ -7620,11 +7729,20 @@ impl<'a> IselCtx<'a> {
                     }
                 } else {
                     let s = self.vreg_of(op0);
+                    let is_nz = zero_poison
+                        || match self.func.fact(op0) {
+                            ValueFact::NonNull => true,
+                            ValueFact::Const(c) => c != 0,
+                            ValueFact::UnsignedRange { min, .. } => min >= 1,
+                            ValueFact::SignedRange { min, max } => min >= 1 || max <= -1,
+                            _ => false,
+                        };
                     out.push(MInst::BitOp {
                         kind,
                         bits,
                         dst: Reg::Virt(dst),
                         src: Reg::Virt(s),
+                        nonzero: is_nz,
                     });
                 }
             }
@@ -7752,6 +7870,33 @@ impl<'a> IselCtx<'a> {
                 // FunnelShift(hi_a, lo_b, amt): Left => (a << s) | (b >> (w - s)); Right => (b >> s) | (a << (w - s))
                 let a_raw = self.vreg_of(op0);
                 let b_raw = self.vreg_of(ValueId(ops[1]));
+                if bits == 64
+                    && let Some(amt_c) = self.const_i32(ValueId(ops[2]))
+                {
+                    let s = (amt_c & 63) as u8;
+                    if s == 0 {
+                        let src = match direction {
+                            FunnelDirection::Left => a_raw,
+                            FunnelDirection::Right => b_raw,
+                        };
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(src),
+                        });
+                    } else {
+                        let imm = match direction {
+                            FunnelDirection::Right => s,
+                            FunnelDirection::Left => 64 - s,
+                        };
+                        out.push(MInst::ShrdImm {
+                            dst: Reg::Virt(dst),
+                            lo: Reg::Virt(b_raw),
+                            hi: Reg::Virt(a_raw),
+                            imm,
+                        });
+                    }
+                    return;
+                }
                 let a = self.emit_mask_bits(a_raw, bits, out);
                 let b = self.emit_mask_bits(b_raw, bits, out);
                 let raw_amt = self.vreg_of(ValueId(ops[2]));
@@ -8743,6 +8888,50 @@ impl<'a> IselCtx<'a> {
             }
             return true;
         }
+        // Wave E4: Reuse cached quotient `q = x / d` within the same basic block so adjacent
+        // `x % d` and `x / d` (e.g. `itoa`/`ryu`) execute ONE magic multiply instead of two!
+        if !d.is_power_of_two()
+            && let Some(&cached_q) = self.const_div_cache.get(&(lhs, d, bits))
+        {
+            if is_rem {
+                let prod = self.alloc_vreg();
+                if let Ok(d32) = i32::try_from(d) {
+                    out.push(MInst::AluRI {
+                        op: AluOp::Imul,
+                        dst: Reg::Virt(prod),
+                        lhs: Reg::Virt(cached_q),
+                        imm: d32,
+                        is_32: bits <= 32,
+                    });
+                } else {
+                    let dv = self.alloc_vreg();
+                    out.push(MInst::MovImm {
+                        dst: Reg::Virt(dv),
+                        imm: d as i64,
+                    });
+                    out.push(MInst::AluRR {
+                        op: AluOp::Imul,
+                        dst: Reg::Virt(prod),
+                        lhs: Reg::Virt(cached_q),
+                        rhs: Reg::Virt(dv),
+                        is_32: false,
+                    });
+                }
+                out.push(MInst::AluRR {
+                    op: AluOp::Sub,
+                    dst: Reg::Virt(dst),
+                    lhs: Reg::Virt(x),
+                    rhs: Reg::Virt(prod),
+                    is_32: bits <= 32,
+                });
+            } else {
+                out.push(MInst::Mov {
+                    dst: Reg::Virt(dst),
+                    src: Reg::Virt(cached_q),
+                });
+            }
+            return true;
+        }
         if d.is_power_of_two() {
             if is_rem {
                 let mask = d - 1;
@@ -8906,6 +9095,7 @@ impl<'a> IselCtx<'a> {
                     is_32: false,
                 });
             }
+            self.const_div_cache.insert((lhs, d, bits), q_reg);
             if is_rem {
                 emit_rem_from_q(self, q_reg, x, d, true, out);
             }
@@ -9033,6 +9223,7 @@ impl<'a> IselCtx<'a> {
                 });
             }
         }
+        self.const_div_cache.insert((lhs, d, bits), q_reg);
         if is_rem {
             emit_rem_from_q(self, q_reg, x, d, false, out);
         }

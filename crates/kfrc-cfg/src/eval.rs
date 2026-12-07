@@ -571,6 +571,82 @@ fn eval_with_memory(
                         EvalValue::Aggregate(vec![a, b])
                     }
                 }
+                Opcode::Simd128 => {
+                    let sop = crate::ir::decode_simd128(rec.aux);
+                    let ops = func.extra_slice(rec.a, rec.b);
+                    let a = get(ValueId(ops[0]), &vals)?;
+                    let b = ops.get(1).map(|&id| get(ValueId(id), &vals)).transpose()?;
+                    let a128 = a.as_u128().unwrap_or_else(|_| u128::from(a.as_u64().unwrap_or(0)));
+                    let b128 = b
+                        .as_ref()
+                        .map(|v| v.as_u128().unwrap_or_else(|_| u128::from(v.as_u64().unwrap_or(0))))
+                        .unwrap_or(0);
+                    let lane_op = |w: usize, f: fn(u64, u64) -> u64| -> u128 {
+                        let ab = a128.to_le_bytes();
+                        let bb = b128.to_le_bytes();
+                        let mut out = [0u8; 16];
+                        for off in (0..16).step_by(w) {
+                            let mut la = [0u8; 8];
+                            let mut lb = [0u8; 8];
+                            la[..w].copy_from_slice(&ab[off..off + w]);
+                            lb[..w].copy_from_slice(&bb[off..off + w]);
+                            let r = f(u64::from_le_bytes(la), u64::from_le_bytes(lb)).to_le_bytes();
+                            out[off..off + w].copy_from_slice(&r[..w]);
+                        }
+                        u128::from_le_bytes(out)
+                    };
+                    match sop {
+                        kfrc_body::Simd128Op::BitAnd => EvalValue::Scalar128(a128 & b128),
+                        kfrc_body::Simd128Op::BitOr => EvalValue::Scalar128(a128 | b128),
+                        kfrc_body::Simd128Op::BitXor => EvalValue::Scalar128(a128 ^ b128),
+                        kfrc_body::Simd128Op::Add8 => EvalValue::Scalar128(lane_op(1, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Add16 => EvalValue::Scalar128(lane_op(2, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Add32 => EvalValue::Scalar128(lane_op(4, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Add64 => EvalValue::Scalar128(lane_op(8, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Sub8 => EvalValue::Scalar128(lane_op(1, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::Sub16 => EvalValue::Scalar128(lane_op(2, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::Sub32 => EvalValue::Scalar128(lane_op(4, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::Sub64 => EvalValue::Scalar128(lane_op(8, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::CmpEq8 => EvalValue::Scalar128(lane_op(1, |x, y| if x == y { 0xff } else { 0 })),
+                        kfrc_body::Simd128Op::Bitmask8 => {
+                            let ab = a128.to_le_bytes();
+                            let mut mask = 0u64;
+                            for (i, &byte) in ab.iter().enumerate() {
+                                if (byte & 0x80) != 0 {
+                                    mask |= 1u64 << i;
+                                }
+                            }
+                            EvalValue::Scalar(mask)
+                        }
+                        kfrc_body::Simd128Op::PsadBw => {
+                            let ab = a128.to_le_bytes();
+                            let bb = b128.to_le_bytes();
+                            let lo: u64 = (0..8).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
+                            let hi: u64 = (8..16).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
+                            EvalValue::Scalar128(u128::from(lo) | (u128::from(hi) << 64))
+                        }
+                        kfrc_body::Simd128Op::Splat8 => {
+                            let byte = (a128 as u8) as u64;
+                            let w = byte * 0x0101_0101_0101_0101u64;
+                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
+                        }
+                        kfrc_body::Simd128Op::Splat16 => {
+                            let h = (a128 as u16) as u64;
+                            let w = h | (h << 16) | (h << 32) | (h << 48);
+                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
+                        }
+                        kfrc_body::Simd128Op::Splat32 => {
+                            let d = (a128 as u32) as u64;
+                            let w = d | (d << 32);
+                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
+                        }
+                        kfrc_body::Simd128Op::Splat64 => {
+                            let w = a128 as u64;
+                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
+                        }
+                        _ => EvalValue::Unit,
+                    }
+                }
                 _ => EvalValue::Unit,
             };
             vals[v.index()] = Some(result);

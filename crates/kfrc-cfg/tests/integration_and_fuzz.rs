@@ -2211,6 +2211,8 @@ fn test_wave1_memcpyopt_copy_chain_narrow_copy_and_devirt() {
         no_inline: None,
         always_inline: None,
         hint_inline: None,
+        target_features: None,
+        caller_counts: None,
     };
     let (opt_caller, cstats) = optimize_function(caller, &provider, OptConfig::default());
     verify_function_strict(&opt_caller).unwrap();
@@ -2876,6 +2878,214 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
             let got_mc = eval_machine(&lowered.mfunc, &[base]).unwrap().0;
             assert_eq!(got_ir, want);
             assert_eq!(got_mc, want);
+        }
+    }
+}
+
+#[test]
+fn test_wave_e_shrd_adc_nonzero_bitop_store_merge_and_guardless_autovec() {
+    use kfrc_body::CastKind;
+    use kfrc_cfg::ir::encode_cast;
+    let empty: HashMap<String, &Function> = HashMap::default();
+
+    // 1. Wave E3: `(lo >> 13) | (hi << 51)` -> single `ShrdImm { imm: 13 }` + exact 3-way eval.
+    {
+        let (types, u64_ty, _bool_ty, _unit_ty) = make_u64_types();
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("wave_e3_shrd", abi, u64_ty, types);
+        let p_lo = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
+        let p_hi = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+        f.param_values.extend([p_lo, p_hi]);
+        f.param_tys.extend([u64_ty, u64_ty]);
+        let bb0 = f.new_block();
+        let c13_id = f.add_const(ConstData::Scalar(13));
+        let c51_id = f.add_const(ConstData::Scalar(51));
+        let c13 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c13_id.0, 0, 0), u64_ty, ValueFact::Const(13));
+        let c51 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c51_id.0, 0, 0), u64_ty, ValueFact::Const(51));
+        let lo_s = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Shr), p_lo.0, c13.0), u64_ty, ValueFact::Unknown);
+        let hi_s = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Shl), p_hi.0, c51.0), u64_ty, ValueFact::Unknown);
+        let comb = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitOr), lo_s.0, hi_s.0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(Some(comb));
+
+        let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+        let lowered = lower_to_x86_64(&opt_f);
+        let has_shrd = lowered.mfunc.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(i, kfrc_cfg::codegen::isel::MInst::ShrdImm { imm: 13, .. }))
+        });
+        assert!(has_shrd, "64-bit `(lo >> 13) | (hi << 51)` must lower to MInst::ShrdImm");
+        for (lo, hi) in [(0x1234_5678_9abc_def0u64, 0xfedc_ba98_7654_3210u64), (u64::MAX, 1)] {
+            let want = (lo >> 13) | (hi << 51);
+            let got_mc = eval_machine(&lowered.mfunc, &[lo, hi]).unwrap().0;
+            assert_eq!(got_mc, want);
+        }
+    }
+
+    // 2. Wave E3: `u128 + u128` -> `AddCarry(None) + AdcRR` (2 hardware instructions) + carry correctness.
+    {
+        let (mut types, u64_ty, _bool_ty, _unit_ty) = make_u64_types();
+        let u128_ty = types.intern(
+            TypeShape::Int { width: IntegerWidth::W128, signed: false },
+            Some(SizeAlign { size: 16, align: 16 }),
+        );
+        let abi = FunctionAbi {
+            args: vec![PassMode::Pair, PassMode::Pair],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("wave_e3_add128_adc", abi, u64_ty, types);
+        let p_a = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u128_ty, ValueFact::Unknown);
+        let p_b = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u128_ty, ValueFact::Unknown);
+        f.param_values.extend([p_a, p_b]);
+        f.param_tys.extend([u128_ty, u128_ty]);
+        let bb0 = f.new_block();
+        let sum = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p_a.0, p_b.0), u128_ty, ValueFact::Unknown);
+        let hi = f.append_inst(bb0, InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, sum.0, 0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(Some(hi));
+
+        let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
+        let lowered = lower_to_x86_64(&opt_f);
+        let has_adc = lowered.mfunc.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(i, kfrc_cfg::codegen::isel::MInst::AdcRR { .. }))
+        });
+        assert!(has_adc, "u128 + u128 must fuse into AddCarry + AdcRR");
+        // Carry case: (u64::MAX, 10) + (1, 20) => hi = 31
+        assert_eq!(eval_machine(&lowered.mfunc, &[u64::MAX, 10, 1, 20]).unwrap().0, 31);
+        // No-carry case: (5, 10) + (6, 20) => hi = 30
+        assert_eq!(eval_machine(&lowered.mfunc, &[5, 10, 6, 20]).unwrap().0, 30);
+    }
+
+    // 3. Wave E4.2: Adjacent constant byte Store-Merging (`4 × 1B -> 1 × 4B`).
+    {
+        let (mut types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
+        let u8_ty = types.intern(TypeShape::Int { width: IntegerWidth::W8, signed: false }, Some(SizeAlign { size: 1, align: 1 }));
+        let u32_ty = types.intern(TypeShape::Int { width: IntegerWidth::W32, signed: false }, Some(SizeAlign { size: 4, align: 4 }));
+        let ptr_ty = types.intern(TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u8_ty }, Some(SizeAlign { size: 8, align: 8 }));
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("wave_e4_const_store_merge", abi, u64_ty, types);
+        let p_dst = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), ptr_ty, ValueFact::NonNull);
+        f.param_values.push(p_dst);
+        f.param_tys.push(ptr_ty);
+        let bb0 = f.new_block();
+        let dom = AliasDomain::unique(0);
+        for (off, byte) in [(0u32, 0x11u128), (1, 0x22), (2, 0x33), (3, 0x44)] {
+            let cid = f.add_const(ConstData::Scalar(byte));
+            let cv = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u8_ty, ValueFact::Const(byte as u64));
+            f.append_inst(bb0, InstRec::new(Opcode::Store, dom, off, p_dst.0, cv.0), unit_ty, ValueFact::Unknown);
+        }
+        let ld = f.append_inst(bb0, InstRec::new(Opcode::Load, dom, 0, p_dst.0, 0), u32_ty, ValueFact::Unknown);
+        let res = f.append_inst(bb0, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), ld.0, 0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Return(Some(res));
+
+        let merged = kfrc_cfg::opt::memcpyopt::run_store_merge(&mut f);
+        kfrc_cfg::verify::verify_function_strict(&f).unwrap();
+        assert_eq!(merged, 1, "4 adjacent 1-byte constant stores must merge into 1 4-byte store");
+        let live_stores = f.blocks[bb0.index()].insts.iter().filter(|&&v| !f.inst(v).is_dead() && f.inst(v).op == Opcode::Store).count();
+        assert_eq!(live_stores, 1);
+    }
+
+    // 4. Wave E4.1: Guardless SIMD Auto-Vectorization (`u8` byte-sum loop -> `psadbw` + `paddq`) + 3-way eval!
+    {
+        let (mut types, u64_ty, bool_ty, unit_ty) = make_u64_types();
+        let u8_ty = types.intern(TypeShape::Int { width: IntegerWidth::W8, signed: false }, Some(SizeAlign { size: 1, align: 1 }));
+        let ptr_ty = types.intern(TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u8_ty }, Some(SizeAlign { size: 8, align: 8 }));
+        let arr_ty = types.intern(TypeShape::Array { element: u8_ty, length: 40 }, Some(SizeAlign { size: 40, align: 1 }));
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("wave_e4_autovec_bytesum", abi, u64_ty, types);
+        let p_n = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::UnsignedRange { min: 0, max: 40 });
+        f.param_values.push(p_n);
+        f.param_tys.push(u64_ty);
+        let slot = f.add_slot(StackSlotDecl { ty: arr_ty, size: 40, align: 1, alias: AliasDomain::local(0), is_indirect_ret: false, name: Some("buf".into()) });
+        let bb0 = f.new_block();
+        let bb_fill = f.new_block();
+        let bb_sum_guard = f.new_block();
+        let bb_sum = f.new_block();
+        let bb_exit = f.new_block();
+        let saddr = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0), ptr_ty, ValueFact::NonNull);
+        let c0_id = f.add_const(ConstData::Scalar(0));
+        let c1_id = f.add_const(ConstData::Scalar(1));
+        let c40_id = f.add_const(ConstData::Scalar(40));
+        let c0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0), u64_ty, ValueFact::Const(0));
+        let c1 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c1_id.0, 0, 0), u64_ty, ValueFact::Const(1));
+        let c40 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c40_id.0, 0, 0), u64_ty, ValueFact::Const(40));
+        let f_init = f.push_edge_args(&[c0]);
+        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget { block: bb_fill, args: f_init });
+
+        // Fill `buf[i] = (i + 3) as u8` for `i in 0..40`
+        let fi = f.add_block_param(bb_fill, u64_ty);
+        let c3_id = f.add_const(ConstData::Scalar(3));
+        let c3 = f.append_inst(bb_fill, InstRec::new(Opcode::Const, AliasDomain::NONE, c3_id.0, 0, 0), u64_ty, ValueFact::Const(3));
+        let fval64 = f.append_inst(bb_fill, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), fi.0, c3.0), u64_ty, ValueFact::Unknown);
+        let fval8 = f.append_inst(bb_fill, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), fval64.0, 0), u8_ty, ValueFact::Unknown);
+        let fptr = f.append_inst(bb_fill, InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, saddr.0, fi.0), ptr_ty, ValueFact::NonNull);
+        f.append_inst(bb_fill, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, fptr.0, fval8.0), unit_ty, ValueFact::Unknown);
+        let fi_next = f.append_inst(bb_fill, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), fi.0, c1.0), u64_ty, ValueFact::Unknown);
+        let fcond = f.append_inst(bb_fill, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), fi_next.0, c40.0), bool_ty, ValueFact::Unknown);
+        let fback = f.push_edge_args(&[fi_next]);
+        f.blocks[bb_fill.index()].term = Terminator::Branch {
+            cond: fcond,
+            then_target: JumpTarget { block: bb_fill, args: fback },
+            else_target: JumpTarget { block: bb_sum_guard, args: RangeU32::EMPTY },
+        };
+
+        // Guard `n > 0` -> `bb_sum(0, 0)` else `bb_exit(0)`
+        let nz = f.append_inst(bb_sum_guard, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Gt), p_n.0, c0.0), bool_ty, ValueFact::Unknown);
+        let s_init = f.push_edge_args(&[c0, c0]);
+        let s_zero = f.push_edge_args(&[c0]);
+        f.blocks[bb_sum_guard.index()].term = Terminator::Branch {
+            cond: nz,
+            then_target: JumpTarget { block: bb_sum, args: s_init },
+            else_target: JumpTarget { block: bb_exit, args: s_zero },
+        };
+
+        // Counted byte-sum loop `for i in 0..n { acc += buf[i] as u64 }`
+        let si = f.add_block_param(bb_sum, u64_ty);
+        let sacc = f.add_block_param(bb_sum, u64_ty);
+        let sptr = f.append_inst(bb_sum, InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, saddr.0, si.0), ptr_ty, ValueFact::NonNull);
+        let sb = f.append_inst(bb_sum, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sptr.0, 0), u8_ty, ValueFact::Unknown);
+        let sb64 = f.append_inst(bb_sum, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), sb.0, 0), u64_ty, ValueFact::Unknown);
+        let sacc_next = f.append_inst(bb_sum, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), sacc.0, sb64.0), u64_ty, ValueFact::Unknown);
+        let si_next = f.append_inst(bb_sum, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), si.0, c1.0), u64_ty, ValueFact::Unknown);
+        let scond = f.append_inst(bb_sum, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), si_next.0, p_n.0), bool_ty, ValueFact::Unknown);
+        let sback = f.push_edge_args(&[si_next, sacc_next]);
+        let sexit = f.push_edge_args(&[sacc_next]);
+        f.blocks[bb_sum.index()].term = Terminator::Branch {
+            cond: scond,
+            then_target: JumpTarget { block: bb_sum, args: sback },
+            else_target: JumpTarget { block: bb_exit, args: sexit },
+        };
+
+        let out_acc = f.add_block_param(bb_exit, u64_ty);
+        f.blocks[bb_exit.index()].term = Terminator::Return(Some(out_acc));
+
+        let (opt_f, stats) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+        kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
+        assert!(stats.loops.loops_vectorized >= 1, "u8 byte-sum loop must auto-vectorize to SSE2 psadbw");
+        let has_psadbw = opt_f.blocks.iter().flat_map(|b| b.insts.iter()).any(|&v| {
+            let r = opt_f.inst(v);
+            !r.is_dead()
+                && r.op == Opcode::Simd128
+                && kfrc_cfg::ir::decode_simd128(r.aux) == kfrc_body::Simd128Op::PsadBw
+        });
+        assert!(has_psadbw, "auto-vectorized byte-sum must emit Simd128Op::PsadBw");
+        let lowered = lower_to_x86_64(&opt_f);
+        for n in [0u64, 1, 7, 15, 16, 17, 31, 32, 35, 40] {
+            let want: u64 = (0..n).map(|i| (i + 3) & 0xff).sum();
+            let got_ir = eval_function(&opt_f, &[EvalValue::Scalar(n)], &empty).unwrap().value.as_u64().unwrap();
+            let got_mc = eval_machine(&lowered.mfunc, &[n]).unwrap().0;
+            assert_eq!(got_ir, want, "IR mismatch at n={n}");
+            assert_eq!(got_mc, want, "machine mismatch at n={n}");
         }
     }
 }

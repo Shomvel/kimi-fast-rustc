@@ -25,6 +25,17 @@ pub enum FuncTier {
     HotLoop,
 }
 
+/// Loop structure profile of a function for disciplined loop-containing callee inlining.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoopProfile {
+    /// Loop-free function.
+    None,
+    /// Compact single/small loop (e.g. `memchr` SSE2 kernel, `udivmod` tiny loop).
+    SingleSmallLoop { body_insts: u16, is_simd: bool },
+    /// Multiple loops or large loop body.
+    MultiOrLargeLoop,
+}
+
 /// Lightweight summary computed in one linear pass over S-IR (used for on-the-fly
 /// partial-evaluation inlining, call-effect reasoning, and F14 cache keys).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +45,25 @@ pub struct FunctionSummary {
     pub live_insts: u32,
     pub hot_insts: u32,
     pub cold_insts: u32,
+    /// Machine-weighted residual work units for hot (non-cold) blocks (`NetBenefitInliner`).
+    pub residual_hot_cost: u32,
+    /// Machine-weighted residual work units for cold blocks (weighted by alpha=0.25 at callsites).
+    pub residual_cold_cost: u32,
+    /// Size in bytes of indirect `sret` return buffer (param 0) when `PassMode::Indirect`.
+    pub sret_bytes: u16,
+    /// Number of ABI argument registers consumed by direct/pair parameters.
+    pub abi_param_regs: u8,
+    /// GHC-style constant/variant argument discount per parameter index (`0..8`).
+    pub param_const_discount: [u16; 8],
+    /// LLVM/Graal-style SROA & escape-elimination discount when caller passes a local slot (`0..8`).
+    pub param_sroa_discount: [u16; 8],
+    /// Devirtualization discount when parameter `i` feeds `CallIndirect` (`0..8`).
+    pub param_devirt_discount: [u16; 8],
+    /// Classified loop shape (replaces coarse all-or-nothing `has_loops` gating).
+    pub loop_profile: LoopProfile,
+    /// True if the callee is cold or dominated by cold slow-path code (e.g. `RawVec::grow_one`,
+    /// error formatting/panic handlers) and should not be absorbed across hot->cold boundaries.
+    pub is_cold_heavy_slowpath: bool,
     pub block_count: u32,
     pub has_loops: bool,
     pub is_pure: bool,
@@ -72,6 +102,14 @@ impl FunctionSummary {
         let mut live_insts = 0u32;
         let mut hot_insts = 0u32;
         let mut cold_insts = 0u32;
+        let mut residual_hot_cost = 0u32;
+        let mut residual_cold_cost = 0u32;
+        let mut param_const_discount = [0u16; 8];
+        let mut param_sroa_discount = [0u16; 8];
+        let mut param_devirt_discount = [0u16; 8];
+        let mut loop_block_count = 0u32;
+        let mut loop_body_insts = 0u32;
+        let mut loop_has_simd = false;
         let mut may_write_memory = false;
         let mut may_trap = false;
         let mut calls_external = false;
@@ -79,14 +117,47 @@ impl FunctionSummary {
         let mut has_fence_or_atomic = false;
         let mut escaping_params = 0u64;
         let mut param_derived = vec![false; func.insts.len()];
+        let mut param_derived_mask: Vec<u8> = vec![0u8; func.insts.len()];
         let mut param_origin: Vec<u64> = vec![0u64; func.insts.len()];
         for (pi, &p) in func.param_values.iter().enumerate() {
             if p.index() < param_derived.len() {
                 param_derived[p.index()] = true;
+                if pi < 8 {
+                    param_derived_mask[p.index()] = 1u8 << pi;
+                }
                 if pi < 64 {
                     param_origin[p.index()] = 1u64 << pi;
                 }
             }
+        }
+        let mut sret_bytes = 0u16;
+        let mut abi_param_regs = 0u8;
+        for mode in &func.abi.args {
+            match *mode {
+                PassMode::Ignore => {}
+                PassMode::Pair | PassMode::ScalarPair(_) => {
+                    abi_param_regs = abi_param_regs.saturating_add(2);
+                }
+                _ => {
+                    abi_param_regs = abi_param_regs.saturating_add(1);
+                }
+            }
+        }
+        if func.abi.ret == PassMode::Indirect
+            || func.slots.iter().any(|s| s.is_indirect_ret)
+        {
+            sret_bytes = func
+                .deref_args
+                .first()
+                .copied()
+                .filter(|&b| b > 0)
+                .or_else(|| {
+                    func.types
+                        .size_align(func.return_ty)
+                        .map(|sa| sa.size as u32)
+                })
+                .unwrap_or(16)
+                .min(u16::MAX as u32) as u16;
         }
         let mut captured_params = 0u64;
         let mut heap_alloc_derived = vec![false; func.insts.len()];
@@ -95,6 +166,9 @@ impl FunctionSummary {
         for block in &func.blocks {
             if matches!(block.term, Terminator::Trap { .. }) {
                 may_trap = true;
+            }
+            if block.loop_depth > 0 && !block.is_cold {
+                loop_block_count += 1;
             }
             for &v in &block.insts {
                 let rec = func.inst(v);
@@ -109,12 +183,144 @@ impl FunctionSummary {
                             crate::ir::decode_cast(rec.aux),
                             kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                         ));
+                let res_cost: u32 = match rec.op {
+                    Opcode::Copy
+                    | Opcode::Assume
+                    | Opcode::Escape
+                    | Opcode::PackWords
+                    | Opcode::ExtractWord
+                    | Opcode::MakeSlice
+                    | Opcode::SlicePtr
+                    | Opcode::SliceLen
+                    | Opcode::Const
+                    | Opcode::Param
+                    | Opcode::BlockParam
+                    | Opcode::SlotAddr => 0,
+                    Opcode::Cast
+                        if matches!(
+                            crate::ir::decode_cast(rec.aux),
+                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
+                        ) =>
+                    {
+                        0
+                    }
+                    Opcode::Load => {
+                        let sz = mem_access_bytes(func, func.ty(v));
+                        sz.div_ceil(8).clamp(1, 4)
+                    }
+                    Opcode::Store => {
+                        let sz = mem_access_bytes(func, func.ty(crate::ir::ValueId(rec.b)));
+                        sz.div_ceil(8).clamp(1, 4)
+                    }
+                    Opcode::CopyBytes => 4,
+                    Opcode::Call => {
+                        let callee = &func.callees[rec.aux as usize];
+                        if callee.atomic_kind.is_some() {
+                            2
+                        } else {
+                            4 + rec.b.min(6)
+                        }
+                    }
+                    Opcode::CallIndirect => 6 + rec.b.min(6),
+                    Opcode::BinOp => match crate::ir::decode_binop(rec.aux) {
+                        kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem => 3,
+                        _ => 1,
+                    },
+                    Opcode::Simd128 | Opcode::SimdWide => 1,
+                    _ => 1,
+                };
                 if block.is_cold {
                     if !is_free {
                         cold_insts += 1;
                     }
-                } else if !is_free {
-                    hot_insts += 1;
+                    residual_cold_cost = residual_cold_cost.saturating_add(res_cost);
+                } else {
+                    if !is_free {
+                        hot_insts += 1;
+                    }
+                    residual_hot_cost = residual_hot_cost.saturating_add(res_cost);
+                    if block.loop_depth > 0 {
+                        if !is_free {
+                            loop_body_insts += 1;
+                        }
+                        if matches!(rec.op, Opcode::Simd128 | Opcode::SimdWide) {
+                            loop_has_simd = true;
+                        }
+                    }
+                }
+                // Accumulate per-parameter SROA & devirt & const-divisor discounts!
+                if !block.is_cold {
+                    match rec.op {
+                        Opcode::Load => {
+                            let orig = if (rec.a as usize) < param_origin.len() {
+                                param_origin[rec.a as usize]
+                            } else {
+                                0
+                            };
+                            if orig != 0 && (orig & (orig - 1)) == 0 {
+                                let pi = orig.trailing_zeros() as usize;
+                                if pi < 8 {
+                                    let w = mem_access_bytes(func, func.ty(v)).div_ceil(8).clamp(1, 4) as u16;
+                                    param_sroa_discount[pi] =
+                                        param_sroa_discount[pi].saturating_add(w * 2).min(24);
+                                }
+                            }
+                        }
+                        Opcode::Store => {
+                            let orig = if (rec.a as usize) < param_origin.len() {
+                                param_origin[rec.a as usize]
+                            } else {
+                                0
+                            };
+                            if orig != 0 && (orig & (orig - 1)) == 0 {
+                                let pi = orig.trailing_zeros() as usize;
+                                if pi < 8 {
+                                    let w = mem_access_bytes(func, func.ty(crate::ir::ValueId(rec.b)))
+                                        .div_ceil(8)
+                                        .clamp(1, 4) as u16;
+                                    param_sroa_discount[pi] =
+                                        param_sroa_discount[pi].saturating_add(w * 2).min(24);
+                                }
+                            }
+                        }
+                        Opcode::CallIndirect => {
+                            if let Some(&fn_raw) = func.extra_slice(rec.a, rec.b).first()
+                                && (fn_raw as usize) < param_origin.len()
+                            {
+                                let orig = param_origin[fn_raw as usize];
+                                if orig != 0 && (orig & (orig - 1)) == 0 {
+                                    let pi = orig.trailing_zeros() as usize;
+                                    if pi < 8 {
+                                        param_devirt_discount[pi] =
+                                            param_devirt_discount[pi].saturating_add(40).min(80);
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::BinOp
+                            if matches!(
+                                crate::ir::decode_binop(rec.aux),
+                                kfrc_body::BinaryOp::Div
+                                    | kfrc_body::BinaryOp::Rem
+                                    | kfrc_body::BinaryOp::Shl
+                                    | kfrc_body::BinaryOp::Shr
+                            ) =>
+                        {
+                            if (rec.b as usize) < param_derived_mask.len() {
+                                let m = param_derived_mask[rec.b as usize];
+                                if m != 0 && (m & (m - 1)) == 0 {
+                                    let pi = m.trailing_zeros() as usize;
+                                    let bonus = match crate::ir::decode_binop(rec.aux) {
+                                        kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem => 10,
+                                        _ => 3,
+                                    };
+                                    param_const_discount[pi] =
+                                        param_const_discount[pi].saturating_add(bonus).min(48);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 match rec.op {
                     Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
@@ -147,6 +353,7 @@ impl FunctionSummary {
                     | Opcode::UnaryOp => {
                         if (rec.a as usize) < param_derived.len() && param_derived[rec.a as usize] {
                             param_derived[v.index()] = true;
+                            param_derived_mask[v.index()] |= param_derived_mask[rec.a as usize];
                         }
                     }
                     Opcode::BinOp => {
@@ -156,6 +363,12 @@ impl FunctionSummary {
                             && param_derived[rec.b as usize];
                         if la || rb {
                             param_derived[v.index()] = true;
+                            if la {
+                                param_derived_mask[v.index()] |= param_derived_mask[rec.a as usize];
+                            }
+                            if rb {
+                                param_derived_mask[v.index()] |= param_derived_mask[rec.b as usize];
+                            }
                         }
                         if (rec.a as usize) < param_origin.len() {
                             captured_params |= param_origin[rec.a as usize];
@@ -260,11 +473,36 @@ impl FunctionSummary {
                     _ => {}
                 }
             }
-            if let Terminator::Switch { discriminant, .. } = &block.term
-                && discriminant.index() < param_derived.len()
-                && param_derived[discriminant.index()]
-            {
-                switches_on_param = true;
+            match &block.term {
+                Terminator::Switch {
+                    discriminant,
+                    cases,
+                    ..
+                } if discriminant.index() < param_derived.len()
+                    && param_derived[discriminant.index()] =>
+                {
+                    switches_on_param = true;
+                    let m = param_derived_mask[discriminant.index()];
+                    if m != 0 && (m & (m - 1)) == 0 {
+                        let pi = m.trailing_zeros() as usize;
+                        // Switching on a constant parameter eliminates `(N-1)/N` of the switch arms!
+                        let arms = cases.len().max(2) as u16;
+                        let est = (arms * 6).min(64);
+                        param_const_discount[pi] =
+                            param_const_discount[pi].saturating_add(est).min(96);
+                    }
+                }
+                Terminator::Branch { cond, .. }
+                    if !block.is_cold && cond.index() < param_derived_mask.len() =>
+                {
+                    let m = param_derived_mask[cond.index()];
+                    if m != 0 && (m & (m - 1)) == 0 {
+                        let pi = m.trailing_zeros() as usize;
+                        param_const_discount[pi] =
+                            param_const_discount[pi].saturating_add(8).min(64);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -328,12 +566,43 @@ impl FunctionSummary {
             FuncTier::FastScalar
         };
 
+        let loop_profile = if !func.has_loops {
+            LoopProfile::None
+        } else if loop_block_count <= 6 && loop_body_insts <= 48 {
+            LoopProfile::SingleSmallLoop {
+                body_insts: loop_body_insts as u16,
+                is_simd: loop_has_simd,
+            }
+        } else {
+            LoopProfile::MultiOrLargeLoop
+        };
+        // Only grant `param_sroa_discount` for parameters that are NOT captured/escaped
+        // (except param 0 when it is an indirect `sret` return buffer)!
+        for pi in 0..8 {
+            let is_sret0 = pi == 0 && sret_bytes > 0;
+            if !is_sret0 && (nocapture_mask & (1u64 << pi)) == 0 {
+                param_sroa_discount[pi] /= 2;
+            }
+        }
+
+        let is_cold_heavy_slowpath = (cold_insts > 0 && hot_insts == 0)
+            || (residual_cold_cost >= 24 && residual_cold_cost > residual_hot_cost.saturating_mul(2))
+            || (residual_cold_cost >= 48 && live_insts > 40);
         let mut summary = Self {
             symbol: func.symbol.clone(),
             tier,
             live_insts,
             hot_insts,
             cold_insts,
+            residual_hot_cost,
+            residual_cold_cost,
+            sret_bytes,
+            abi_param_regs,
+            param_const_discount,
+            param_sroa_discount,
+            param_devirt_discount,
+            loop_profile,
+            is_cold_heavy_slowpath,
             block_count: func.blocks.len() as u32,
             has_loops: func.has_loops,
             is_pure,
@@ -373,6 +642,41 @@ impl FunctionSummary {
         self.fingerprint = h.finish();
     }
 
+    /// Compute `(net_growth, savings_plus_discount)` in residual machine work units for a callsite.
+    ///
+    /// - `arg_const_mask`: bit `i` set if argument `i` (`0..8`) is `Const` or `KnownVariant`.
+    /// - `arg_slot_mask`: bit `i` set if argument `i` (`0..8`) is an unescaped local `SlotAddr` / `sret`.
+    /// - `arg_fn_mask`: bit `i` set if argument `i` (`0..8`) is a statically known function symbol.
+    pub fn call_site_net_growth(
+        &self,
+        arg_const_mask: u8,
+        arg_slot_mask: u8,
+        arg_fn_mask: u8,
+        callsite_in_loop: bool,
+    ) -> (u32, u32) {
+        let sret_words = u32::from(self.sret_bytes).div_ceil(8);
+        let call_boundary_savings = 4
+            + u32::from(self.abi_param_regs) / 2
+            + sret_words
+            + if callsite_in_loop { 3 } else { 0 };
+        let mut discount = 0u32;
+        for i in 0..8 {
+            let bit = 1u8 << i;
+            if (arg_const_mask & bit) != 0 {
+                discount += u32::from(self.param_const_discount[i]);
+            }
+            if (arg_slot_mask & bit) != 0 {
+                discount += u32::from(self.param_sroa_discount[i]);
+            }
+            if (arg_fn_mask & bit) != 0 {
+                discount += u32::from(self.param_devirt_discount[i]);
+            }
+        }
+        let raw_cost = self.residual_hot_cost + self.residual_cold_cost / 4;
+        let total_savings = call_boundary_savings + discount;
+        (raw_cost.saturating_sub(total_savings), total_savings)
+    }
+
     /// Disciplined profitability check for on-the-fly partial-evaluation inlining.
     /// Keeps `.text` tight by reserving larger budgets for loops, constant/variant folding,
     /// and zero-duplication sole-call-site callees.
@@ -380,9 +684,11 @@ impl FunctionSummary {
         if self.passthrough_param.is_some() || self.hot_insts <= 8 {
             return true;
         }
-        // Pure loop-free enum/combinator wrappers (e.g. `<Result as Try>::branch`,
-        // `FromResidual::from_residual`, `Option::ok_or`, `Result::map_err`): zero external calls,
-        // zero caller-visible stores, zero traps, zero loops — enum folding collapses them away!
+        let const_mask = if has_const_or_variant_arg { 0xff } else { 0 };
+        let (net_growth, _) = self.call_site_net_growth(const_mask, 0, 0, callsite_in_loop);
+        if net_growth == 0 && !matches!(self.loop_profile, LoopProfile::MultiOrLargeLoop) {
+            return true;
+        }
         if self.is_pure && !self.has_loops && self.hot_insts <= 26 && self.block_count <= 7 {
             return true;
         }
@@ -394,19 +700,16 @@ impl FunctionSummary {
                 return true;
             }
         }
+        if matches!(self.loop_profile, LoopProfile::MultiOrLargeLoop) {
+            return false;
+        }
         if self.has_loops && !callsite_in_loop {
             return false;
         }
         if callsite_in_loop {
-            (self.hot_insts <= 22 && self.block_count <= 5)
-                || (self.atomic_or_leaf_dispatcher
-                    && !self.has_loops
-                    && self.hot_insts <= 24
-                    && self.block_count <= 9)
-        } else if has_const_or_variant_arg {
-            self.hot_insts <= 20 && self.block_count <= 5
+            net_growth <= 64
         } else {
-            self.hot_insts <= 13 && self.block_count <= 3
+            net_growth <= 24
         }
     }
 }

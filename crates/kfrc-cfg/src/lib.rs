@@ -197,19 +197,27 @@ pub fn optimize_and_lower_prepared_function(
     func.calling_conv = cc;
 
     let has_inlineable_call = cfg.inline
-        && func.callees.iter().any(|c| {
-            c.symbol != func.symbol && callees.get_body(&c.symbol).is_some()
-        });
+        && func
+            .callees
+            .iter()
+            .any(|c| c.symbol != func.symbol && callees.may_inline(&c.symbol));
+    let needs_deferred_passes = cfg.run_loops
+        && func.compute_flags().has_any(
+            crate::ir::FuncFlags::HAS_LOOPS
+                | crate::ir::FuncFlags::HAS_HEAP_OPS
+                | crate::ir::FuncFlags::HAS_I128,
+        );
 
-    let (mut opt_func, calls_inlined) = if pre_optimized && !has_inlineable_call {
-        (func, 0u32)
-    } else {
-        let (f, stats) = optimize_function(func, callees, cfg);
-        if verify {
-            verify_function(&f)?;
-        }
-        (f, stats.forward.calls_inlined)
-    };
+    let (mut opt_func, calls_inlined) =
+        if pre_optimized && !has_inlineable_call && !needs_deferred_passes {
+            (func, 0u32)
+        } else {
+            let (f, stats) = optimize_function(func, callees, cfg);
+            if verify {
+                verify_function(&f)?;
+            }
+            (f, stats.forward.calls_inlined)
+        };
 
     let _deps = lower_layout(&mut opt_func, summaries);
     if verify {
@@ -281,6 +289,8 @@ pub fn compile_crate(
         no_inline: None,
         always_inline: None,
         hint_inline: None,
+        target_features: None,
+        caller_counts: None,
     };
 
     let mut report = CrateCompileReport::default();

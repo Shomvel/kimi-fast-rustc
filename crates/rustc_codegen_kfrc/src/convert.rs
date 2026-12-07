@@ -14,11 +14,11 @@ use kfrc_body::fx_hash::HashMap;
 
 use crate::constants::ConstantCx;
 use kfrc_body::{
-    AggregateKind, Body, BodyBuilder, LocalDecl, LocalId, Mutability, Operand, Place,
-    RecordedTypes, Rvalue, StatementKind, Terminator, TyId,
+    AggregateKind, Body, BodyBuilder, CalleeHints, FunctionAbi, LocalDecl, LocalId, Mutability,
+    Operand, Place, RecordedTypes, Rvalue, StatementKind, Terminator, TyId,
 };
 use rustc_middle::mir;
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
 
 mod calls;
 mod casts;
@@ -33,28 +33,100 @@ mod types;
 mod unsize;
 mod unsize_adt;
 
+/// Crate-lifetime cache shared across all `convert_instance_with_cache` calls in a CGU/crate.
+/// Eliminates redundant `tcx.layout_of`, `enum_description`, `inhabited_predicate`,
+/// `tcx.symbol_name`, `fn_abi_of_instance`, and `codegen_fn_attrs` queries across functions.
+pub struct ExtractCache<'tcx> {
+    pub(in crate::convert) ty_records: HashMap<Ty<'tcx>, types::CachedTyRecord<'tcx>>,
+    pub(in crate::convert) instances: HashMap<Instance<'tcx>, CachedInstanceMeta>,
+}
+
+impl<'tcx> Default for ExtractCache<'tcx> {
+    fn default() -> Self {
+        Self {
+            ty_records: HashMap::default(),
+            instances: HashMap::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CachedInstanceMeta {
+    pub(super) symbol: String,
+    pub(super) abi: FunctionAbi,
+    pub(super) hints: CalleeHints,
+}
+
+impl<'tcx> ExtractCache<'tcx> {
+    pub(super) fn instance_meta(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        instance: Instance<'tcx>,
+    ) -> Result<&CachedInstanceMeta, String> {
+        if !self.instances.contains_key(&instance) {
+            let symbol = tcx.symbol_name(instance).name.to_string();
+            let abi = crate::abi::instance_abi(tcx, instance)?;
+            let hints = crate::abi::instance_callee_hints(tcx, instance, None);
+            self.instances.insert(
+                instance,
+                CachedInstanceMeta {
+                    symbol,
+                    abi,
+                    hints,
+                },
+            );
+        }
+        Ok(&self.instances[&instance])
+    }
+}
+
 pub fn convert_instance<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Body, String> {
+    let cache = std::rc::Rc::new(std::cell::RefCell::new(ExtractCache::default()));
+    let symbol = tcx.symbol_name(instance).name.to_string();
+    let is_cold = crate::abi::instance_is_cold(tcx, instance);
+    convert_instance_with_cache(tcx, &cache, instance, symbol, is_cold)
+}
+
+pub fn convert_instance_with_cache<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cache: &std::rc::Rc<std::cell::RefCell<ExtractCache<'tcx>>>,
+    instance: Instance<'tcx>,
+    symbol: String,
+    is_cold: bool,
+) -> Result<Body, String> {
     let mir = tcx.instance_mir(instance.def);
-    let abi = crate::abi::instance_abi(tcx, instance)?;
+    let abi = {
+        let mut c = cache.borrow_mut();
+        if let Some(cached) = c.instances.get(&instance) {
+            cached.abi.clone()
+        } else {
+            let abi = crate::abi::instance_abi(tcx, instance)?;
+            let hints = crate::abi::instance_callee_hints(tcx, instance, None);
+            c.instances.insert(
+                instance,
+                CachedInstanceMeta {
+                    symbol: symbol.clone(),
+                    abi: abi.clone(),
+                    hints,
+                },
+            );
+            abi
+        }
+    };
     let definition = crate::abi::definition_args(tcx, instance, mir)?;
     let mut converter = Converter {
         tcx,
+        cache: std::rc::Rc::clone(cache),
         instance,
         types: HashMap::default(),
-        constants: ConstantCx::new(tcx, tcx.symbol_name(instance).name.to_string()),
+        constants: ConstantCx::new(tcx, symbol.clone()),
         caller_location: None,
         local_map: HashMap::default(),
         pending_blocks: Vec::new(),
         original_blocks: mir.basic_blocks.len(),
-        builder: BodyBuilder::new(
-            tcx.symbol_name(instance).name.to_string(),
-            abi,
-            RecordedTypes::new(),
-        ),
+        builder: BodyBuilder::new(symbol, abi, RecordedTypes::new()),
     };
-    converter
-        .builder
-        .set_cold(crate::abi::instance_is_cold(tcx, instance));
+    converter.builder.set_cold(is_cold);
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
     let ret = converter.builder.add_local(LocalDecl {
         ty: ret_ty,
@@ -111,12 +183,44 @@ pub fn convert_instance<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Re
             Rvalue::Aggregate(AggregateKind::Tuple, operands),
         ));
     }
-    // Use exactly the collector's instance-aware reachability. Emitting a
-    // relocation from a disabled UB/contract/const branch would reference a
-    // mono item rustc deliberately did not collect, even if it never executes.
-    let reachable = mir::traversal::mono_reachable_as_bitset(mir, tcx, instance);
+    // Lazy instance-aware reachability: skip expensive `mono_reachable_as_bitset` on
+    // single-block functions or CFGs with no `SwitchInt` (where simple DFS is 100% identical).
+    let n_blocks = mir.basic_blocks.len();
+    let has_switch_int = n_blocks > 1
+        && mir
+            .basic_blocks
+            .iter()
+            .any(|b| matches!(b.terminator().kind, mir::TerminatorKind::SwitchInt { .. }));
+    let mono_reach = if has_switch_int {
+        Some(mir::traversal::mono_reachable_as_bitset(mir, tcx, instance))
+    } else {
+        None
+    };
+    let simple_reach = if !has_switch_int && n_blocks > 1 {
+        let mut vis = vec![false; n_blocks];
+        let mut stack = vec![mir::START_BLOCK];
+        vis[mir::START_BLOCK.as_usize()] = true;
+        while let Some(bb) = stack.pop() {
+            for succ in mir.basic_blocks[bb].terminator().successors() {
+                if !vis[succ.as_usize()] {
+                    vis[succ.as_usize()] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+        Some(vis)
+    } else {
+        None
+    };
     for (index, block) in mir.basic_blocks.iter_enumerated() {
-        if !reachable.contains(index) {
+        let is_reachable = if let Some(ref mr) = mono_reach {
+            mr.contains(index)
+        } else if let Some(ref sr) = simple_reach {
+            sr[index.as_usize()]
+        } else {
+            true
+        };
+        if !is_reachable {
             converter
                 .builder
                 .finish_block(Terminator::Unreachable, block.is_cleanup);
@@ -152,6 +256,7 @@ pub fn convert_instance<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Re
 
 struct Converter<'tcx> {
     tcx: TyCtxt<'tcx>,
+    cache: std::rc::Rc<std::cell::RefCell<ExtractCache<'tcx>>>,
     instance: Instance<'tcx>,
     types: HashMap<Ty<'tcx>, TyId>,
     constants: ConstantCx<'tcx>,
@@ -171,6 +276,9 @@ impl<'tcx> Converter<'tcx> {
     where
         T: ty::TypeFoldable<TyCtxt<'tcx>>,
     {
+        if self.instance.args.is_empty() && !value.has_aliases() {
+            return self.tcx.erase_and_anonymize_regions(value);
+        }
         self.instance.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             TypingEnv::fully_monomorphized(),
