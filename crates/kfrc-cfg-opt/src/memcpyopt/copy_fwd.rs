@@ -429,7 +429,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         });
                     }
                 }
-                Opcode::Call | Opcode::CallIndirect => {
+                Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
                     active.retain(|&(mid_slot, _), ac| {
                         let mid_clobbered = write_clobbers_slot(
                             mid_slot,

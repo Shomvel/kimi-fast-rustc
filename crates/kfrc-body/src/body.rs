@@ -428,10 +428,34 @@ pub enum Simd128Op {
     ShrU32Imm(u8),
     /// Logical right shift of 64-bit lanes by immediate (`vpsrlq`/`psrlq`).
     ShrU64Imm(u8),
+    /// SHA-NI: `sha1nexte`, `sha1msg1`, `sha1msg2`, `sha1rnds4(imm8)`
+    Sha1NextE,
+    Sha1Msg1,
+    Sha1Msg2,
+    Sha1Rnds4(u8),
+    /// SHA-NI: `sha256rnds2(cdgh, abef, wk)`, `sha256msg1`, `sha256msg2`
+    Sha256Rnds2,
+    Sha256Msg1,
+    Sha256Msg2,
+    /// AES-NI: `aesimc`, `aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aeskeygenassist(imm8)`
+    AesImc,
+    AesEnc,
+    AesEncLast,
+    AesDec,
+    AesDecLast,
+    AesKeygenAssist(u8),
+    /// F16C: `vcvtph2ps xmm, xmm`, `vcvtps2ph xmm, xmm, imm8`
+    VcvtPh2Ps,
+    VcvtPs2Ph(u8),
+    /// SSE2/AVX2 saturated packing ops (`packssdw`, `packsswb`, `packuswb`, `packusdw`).
+    PackSsDw,
+    PackSsWb,
+    PackUsWb,
+    PackUsDw,
 }
 
 impl Simd128Op {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 64] = [
         Self::BitAnd,
         Self::BitOr,
         Self::BitXor,
@@ -480,6 +504,22 @@ impl Simd128Op {
         Self::Splat16,
         Self::Splat32,
         Self::Splat64,
+        Self::Sha1NextE,
+        Self::Sha1Msg1,
+        Self::Sha1Msg2,
+        Self::Sha256Rnds2,
+        Self::Sha256Msg1,
+        Self::Sha256Msg2,
+        Self::AesImc,
+        Self::AesEnc,
+        Self::AesEncLast,
+        Self::AesDec,
+        Self::AesDecLast,
+        Self::VcvtPh2Ps,
+        Self::PackSsDw,
+        Self::PackSsWb,
+        Self::PackUsWb,
+        Self::PackUsDw,
     ];
 
     pub fn to_payload(self) -> u32 {
@@ -532,12 +572,31 @@ impl Simd128Op {
             Self::Splat16 => 45,
             Self::Splat32 => 46,
             Self::Splat64 => 47,
+            Self::Sha1NextE => 48,
+            Self::Sha1Msg1 => 49,
+            Self::Sha1Msg2 => 50,
+            Self::Sha256Rnds2 => 51,
+            Self::Sha256Msg1 => 52,
+            Self::Sha256Msg2 => 53,
+            Self::AesImc => 54,
+            Self::AesEnc => 55,
+            Self::AesEncLast => 56,
+            Self::AesDec => 57,
+            Self::AesDecLast => 58,
+            Self::VcvtPh2Ps => 59,
+            Self::PackSsDw => 60,
+            Self::PackSsWb => 61,
+            Self::PackUsWb => 62,
+            Self::PackUsDw => 63,
             Self::Palignr(imm) => 0x0100 | u32::from(imm),
             Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
             Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),
             Self::Shl16Imm(imm) => 0x0400 | u32::from(imm),
             Self::ShrU32Imm(imm) => 0x0500 | u32::from(imm),
             Self::ShrU64Imm(imm) => 0x0600 | u32::from(imm),
+            Self::Sha1Rnds4(imm) => 0x0700 | u32::from(imm),
+            Self::AesKeygenAssist(imm) => 0x0800 | u32::from(imm),
+            Self::VcvtPs2Ph(imm) => 0x0900 | u32::from(imm),
         }
     }
 
@@ -550,6 +609,9 @@ impl Simd128Op {
             4 => Some(Self::Shl16Imm((payload & 0xFF) as u8)),
             5 => Some(Self::ShrU32Imm((payload & 0xFF) as u8)),
             6 => Some(Self::ShrU64Imm((payload & 0xFF) as u8)),
+            7 => Some(Self::Sha1Rnds4((payload & 0xFF) as u8)),
+            8 => Some(Self::AesKeygenAssist((payload & 0xFF) as u8)),
+            9 => Some(Self::VcvtPs2Ph((payload & 0xFF) as u8)),
             _ => None,
         }
     }
@@ -573,7 +635,12 @@ impl Simd128Op {
             | Self::Splat8
             | Self::Splat16
             | Self::Splat32
-            | Self::Splat64 => 1,
+            | Self::Splat64
+            | Self::AesImc
+            | Self::AesKeygenAssist(_)
+            | Self::VcvtPh2Ps
+            | Self::VcvtPs2Ph(_) => 1,
+            Self::Sha256Rnds2 => 3,
             _ => 2,
         }
     }
@@ -697,6 +764,106 @@ pub struct SwitchTargets {
     pub otherwise: BlockId,
 }
 
+/// Register class for x86-64 inline assembly operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AsmRegClass {
+    /// Any general-purpose register (`reg`).
+    Reg,
+    /// `rax`, `rbx`, `rcx`, `rdx` (`reg_abcd`).
+    RegAbcd,
+    /// Any GPR usable as an 8-bit register (`reg_byte`).
+    RegByte,
+    /// Any 128-bit XMM register (`xmm_reg`).
+    XmmReg,
+    /// Any 256-bit YMM register (`ymm_reg`).
+    YmmReg,
+    /// Any 512-bit ZMM register (`zmm_reg`).
+    ZmmReg,
+}
+
+/// Explicit x86-64 register for inline assembly operands or clobbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AsmReg {
+    /// Hardware GPR encoding (`0..=15`: Rax..R15).
+    Gpr(u8),
+    /// 128-bit XMM register (`0..=31`).
+    Xmm(u8),
+    /// 256-bit YMM register (`0..=31`).
+    Ymm(u8),
+    /// 512-bit ZMM register (`0..=31`).
+    Zmm(u8),
+    /// Non-GPR/non-vector architectural register clobbered via `out(...) _` or `clobber_abi`
+    /// (e.g. x87 `st0..7`, MMX `mm0..7`, mask `k0..7`, AMX `tmm0..7`).
+    OtherClobber,
+}
+
+/// Register constraint for an inline assembly operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AsmRegSpec {
+    Explicit(AsmReg),
+    Class(AsmRegClass),
+}
+
+/// Piece of a Rust `asm!` template string.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AsmTemplatePiece {
+    Str(String),
+    Placeholder {
+        operand_idx: u16,
+        modifier: Option<char>,
+    },
+}
+
+/// Operand of a `Terminator::InlineAsm`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AsmOperand {
+    In {
+        reg: AsmRegSpec,
+        val: Operand,
+        ty: TyId,
+    },
+    Out {
+        reg: AsmRegSpec,
+        late: bool,
+        place: Option<Place>,
+        ty: Option<TyId>,
+    },
+    InOut {
+        reg: AsmRegSpec,
+        late: bool,
+        in_val: Operand,
+        out_place: Option<Place>,
+        in_ty: TyId,
+        out_ty: Option<TyId>,
+    },
+    Const(String),
+    SymFn(String),
+    SymStatic(String),
+}
+
+/// Options controlling x86-64 inline assembly semantics and syntax.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AsmOptions {
+    pub att_syntax: bool,
+    pub preserves_flags: bool,
+    pub pure: bool,
+    pub nomem: bool,
+    pub readonly: bool,
+    pub noreturn: bool,
+    pub nostack: bool,
+    pub clobber_abi_c: bool,
+}
+
+/// Structured x86-64 `asm!` terminator payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineAsmStmt {
+    pub template: Vec<AsmTemplatePiece>,
+    pub operands: Vec<AsmOperand>,
+    pub options: AsmOptions,
+    pub target: Option<BlockId>,
+    pub unwind: UnwindAction,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Terminator {
     Goto(BlockId),
@@ -735,6 +902,7 @@ pub enum Terminator {
         target: BlockId,
         unwind: UnwindAction,
     },
+    InlineAsm(Box<InlineAsmStmt>),
 }
 
 impl Terminator {
@@ -755,6 +923,7 @@ impl Terminator {
                 target.iter().copied().collect()
             }
             Self::Assert { target, .. } | Self::Drop { target, .. } => vec![*target],
+            Self::InlineAsm(asm) => asm.target.iter().copied().collect(),
         }
     }
 
@@ -764,6 +933,7 @@ impl Terminator {
             | Self::CallIndirect { unwind, .. }
             | Self::Assert { unwind, .. }
             | Self::Drop { unwind, .. } => Some(*unwind),
+            Self::InlineAsm(asm) => Some(asm.unwind),
             _ => None,
         }
     }
@@ -1217,6 +1387,17 @@ impl Body {
                     "drop({}) -> [return: bb{}, unwind: {unwind:?}]",
                     self.place_text(*place),
                     target.0
+                )
+            }
+            Terminator::InlineAsm(asm) => {
+                let target = asm
+                    .target
+                    .map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
+                format!(
+                    "asm!(ops={}, att={}) -> [return: {target}, unwind: {:?}]",
+                    asm.operands.len(),
+                    asm.options.att_syntax,
+                    asm.unwind
                 )
             }
         }

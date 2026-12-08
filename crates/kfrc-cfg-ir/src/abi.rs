@@ -101,6 +101,44 @@ pub fn lower_layout_with_cleanup(
                     let enum_sa = oracle.size_align(enum_ty);
                     let variant = rec.aux;
                     let fields: Vec<u32> = func.extra_slice(rec.a, rec.b).to_vec();
+                    let non_zst_fields: Vec<u32> = fields
+                        .iter()
+                        .copied()
+                        .filter(|&fid| {
+                            oracle
+                                .size_align(func.ty(ValueId(fid)))
+                                .is_none_or(|sa| sa.size > 0)
+                        })
+                        .collect();
+
+                    // Single-variant enum (`TagEncoding::Single`, e.g. `ControlFlow<NeverShortCircuitResidual, __m128i>`,
+                    // `Result<T, Infallible>`): NO discriminant tag exists in the physical representation!
+                    // Prepending a synthetic tag word would corrupt 128-bit payloads and break ABI layout.
+                    if let Some(el) = types_snapshot.enum_layout(enum_ty)
+                        && matches!(el.encoding, TagEncoding::Single { .. })
+                    {
+                        if non_zst_fields.is_empty() {
+                            let cid = func.add_const(ConstData::Scalar(0));
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
+                            func.facts[v.index()] = ValueFact::Const(0);
+                        } else if non_zst_fields.len() == 1 {
+                            let payload = ValueId(non_zst_fields[0]);
+                            let alias = func.inst(payload).alias;
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
+                            func.facts[v.index()] = func.fact(payload);
+                        } else {
+                            for f in 0..fields.len() as u32 {
+                                let _ = oracle.field_offset(enum_ty, Some(variant), f);
+                            }
+                            let (s, l) = func.push_extra(&fields);
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, s, l);
+                        }
+                        new_insts.push(v);
+                        continue;
+                    }
 
                     // Single-word Niche enum (e.g. `Option<&T>`, `Option<NonNull<T>>`,
                     // `Option<NonZero*>`): untagged variant IS the payload word itself, and
@@ -453,23 +491,34 @@ pub fn lower_layout_with_cleanup(
                 Opcode::VariantPayload => {
                     let src = ValueId(rec.a);
                     let src_ty = func.ty(src);
-                    let _ = oracle.field_offset(src_ty, Some(rec.aux), rec.b);
+                    let dst_ty = func.ty(v);
+                    let off = oracle.field_offset(src_ty, Some(rec.aux), rec.b);
+                    let is_single = types_snapshot
+                        .enum_layout(src_ty)
+                        .is_some_and(|el| matches!(el.encoding, TagEncoding::Single { .. }));
                     let is_single_word_niche = oracle
                         .size_align(src_ty)
                         .is_some_and(|sa| sa.size <= 8)
                         && types_snapshot
-                            
                             .enum_layout(src_ty)
                             .is_some_and(|el| matches!(el.encoding, TagEncoding::Niche { .. }));
-                    // Single-word Niche enum stores payload directly in word 0; tagged enums store
-                    // tag in word 0 and payload field `b` in word `b + 1`.
-                    let word_idx = if is_single_word_niche {
-                        rec.b
+                    let dst_is_pair = oracle
+                        .size_align(dst_ty)
+                        .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
+                    if is_single && dst_is_pair && off == 0 {
+                        let alias = func.inst(src).alias;
+                        func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
                     } else {
-                        rec.b + 1
-                    };
-                    func.insts[v.index()] =
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, word_idx, src.0, 0);
+                        // Single-variant and single-word Niche enums have no prepended tag word;
+                        // tagged enums store tag in word 0 and payload field `b` in word `b + 1`.
+                        let word_idx = if is_single || is_single_word_niche {
+                            rec.b
+                        } else {
+                            rec.b + 1
+                        };
+                        func.insts[v.index()] =
+                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, word_idx, src.0, 0);
+                    }
                     new_insts.push(v);
                 }
 
@@ -493,9 +542,18 @@ pub fn lower_layout_with_cleanup(
 
                 Opcode::Field => {
                     let src_ty = func.ty(ValueId(rec.a));
-                    let _ = oracle.field_offset(src_ty, None, rec.aux);
-                    func.insts[v.index()] =
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, rec.aux, rec.a, 0);
+                    let dst_ty = func.ty(v);
+                    let off = oracle.field_offset(src_ty, None, rec.aux);
+                    let dst_is_pair = oracle
+                        .size_align(dst_ty)
+                        .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
+                    if dst_is_pair && off == 0 {
+                        let alias = func.inst(ValueId(rec.a)).alias;
+                        func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, rec.a, 0);
+                    } else {
+                        func.insts[v.index()] =
+                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, rec.aux, rec.a, 0);
+                    }
                     new_insts.push(v);
                 }
 
@@ -545,12 +603,20 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
                     let src = alias_map[rec.a as usize];
                     let srec = func.inst(src);
                     if srec.op == Opcode::PackWords {
-                        let chosen = if rec.aux == 0 {
-                            alias_map[srec.a as usize]
+                        let dst_is_pair = func
+                            .types
+                            .size_align(func.ty(v))
+                            .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
+                        if rec.aux == 0 && dst_is_pair {
+                            alias_map[v.index()] = src;
                         } else {
-                            alias_map[srec.b as usize]
-                        };
-                        alias_map[v.index()] = chosen;
+                            let chosen = if rec.aux == 0 {
+                                alias_map[srec.a as usize]
+                            } else {
+                                alias_map[srec.b as usize]
+                            };
+                            alias_map[v.index()] = chosen;
+                        }
                     }
                 }
                 _ => {}

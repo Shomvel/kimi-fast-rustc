@@ -185,6 +185,16 @@ pub fn dump_function(func: &Function) -> String {
                     }
                     out.push(')');
                 }
+                Opcode::InlineAsm => {
+                    let _ = write!(out, "inline_asm#{}(", rec.aux);
+                    for (i, &op) in func.extra_slice(rec.a, rec.b).iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "v{op}");
+                    }
+                    out.push(')');
+                }
                 other => {
                     let _ = write!(out, "{other:?}(aux={}, a={}, b={})", rec.aux, rec.a, rec.b);
                 }

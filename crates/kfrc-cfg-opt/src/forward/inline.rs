@@ -101,6 +101,7 @@ pub(super) fn preview_const_pruned_residual_cost(
                 | Opcode::SlotAddr => 0,
                 Opcode::Call => 4 + r.b.min(6),
                 Opcode::CallIndirect => 6 + r.b.min(6),
+                Opcode::InlineAsm => 4 + r.b.min(6),
                 Opcode::CopyBytes => 4,
                 _ => 1,
             };
@@ -724,6 +725,29 @@ pub(super) fn reduce_inlined_inst(
             return out.append_inst(
                 bb,
                 InstRec::new(Opcode::CallIndirect, mapped_alias, new_abi_idx, s, l),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
+        Opcode::InlineAsm => {
+            let asm_decl = callee.inline_asms[rec.aux as usize].clone();
+            let new_asm_idx = out.inline_asms.len() as u32;
+            out.inline_asms.push(asm_decl);
+            let mapped_ops: Vec<u32> = callee
+                .extra_slice(rec.a, rec.b)
+                .iter()
+                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
+                .collect();
+            for &arg_raw in &mapped_ops {
+                esc.mark_escaped(out.inst(ValueId(arg_raw)).alias);
+            }
+            let (s, l) = out.push_extra(&mapped_ops);
+            mem_cache.retain(|_, cached| {
+                !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *esc)
+            });
+            return out.append_inst(
+                bb,
+                InstRec::new(Opcode::InlineAsm, mapped_alias, new_asm_idx, s, l),
                 mapped_ty,
                 callee.fact(cv),
             );

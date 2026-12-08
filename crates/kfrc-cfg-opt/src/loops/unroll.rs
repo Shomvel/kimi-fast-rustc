@@ -47,6 +47,7 @@ pub(super) fn run_tiny_self_loop_unroll(
                 func.inst(v).op,
                 Opcode::Call
                     | Opcode::CallIndirect
+                    | Opcode::InlineAsm
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
                    
@@ -397,6 +398,7 @@ pub(super) fn collect_cold_trap_spine(
                 op,
                 Opcode::Call
                     | Opcode::CallIndirect
+                    | Opcode::InlineAsm
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
                    
@@ -1510,6 +1512,7 @@ pub(super) fn run_runtime_unroll_4x(
                 func.inst(v).op,
                 Opcode::Call
                     | Opcode::CallIndirect
+                    | Opcode::InlineAsm
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
                    

@@ -141,6 +141,7 @@ fn for_each_inst_operand(func: &Function, v: ValueId, mut f: impl FnMut(ValueId)
         | Opcode::MakeVariant
         | Opcode::Call
         | Opcode::CallIndirect
+        | Opcode::InlineAsm
         | Opcode::CopyBytes
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
@@ -288,6 +289,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::MakeVariant
             | Opcode::Call
             | Opcode::CallIndirect
+            | Opcode::InlineAsm
             | Opcode::CopyBytes
             | Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
@@ -1462,6 +1464,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     slow.symbols = func.symbols.clone();
     slow.data_objects = func.data_objects.clone();
 
+    slow.inline_asms = func.inline_asms.clone();
     let u8_ty = slow.types.intern(
         TypeShape::Int {
             width: kfrc_body::IntegerWidth::W8,
@@ -1615,6 +1618,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::MakeVariant
                 | Opcode::Call
                 | Opcode::CallIndirect
+                | Opcode::InlineAsm
                 | Opcode::CopyBytes
                 | Opcode::IntIntrinsic
                 | Opcode::FloatIntrinsic

@@ -90,6 +90,7 @@ fn for_each_inst_use(func: &Function, v: ValueId, mut f: impl FnMut(ValueId)) {
         | Opcode::MakeVariant
         | Opcode::Call
         | Opcode::CallIndirect
+        | Opcode::InlineAsm
         | Opcode::CopyBytes
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
@@ -211,6 +212,7 @@ fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: ValueId, to: V
         | Opcode::MakeVariant
         | Opcode::Call
         | Opcode::CallIndirect
+        | Opcode::InlineAsm
         | Opcode::CopyBytes
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
@@ -1216,6 +1218,7 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::MakeVariant
                 | Opcode::Call
                 | Opcode::CallIndirect
+                | Opcode::InlineAsm
                 | Opcode::CopyBytes
                 | Opcode::IntIntrinsic
                 | Opcode::FloatIntrinsic

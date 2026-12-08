@@ -292,6 +292,105 @@ impl<'tcx> Converter<'tcx> {
         if input.lanes != result.lanes {
             return Err("SIMD cast has different input/output lengths".to_owned());
         }
+        // Hardware F16C conversions (`f16x4 <-> f32x4`, `f16x8 <-> f32x8`) used by
+        // `core::arch::x86::{_mm_cvtph_ps, _mm256_cvtph_ps}` in Rust 1.94.1!
+        let is_f16_to_f32 = matches!(input.element.kind(), ty::Float(ty::FloatTy::F16))
+            && matches!(result.element.kind(), ty::Float(ty::FloatTy::F32));
+        let is_f32_to_f16 = matches!(input.element.kind(), ty::Float(ty::FloatTy::F32))
+            && matches!(result.element.kind(), ty::Float(ty::FloatTy::F16));
+        if (is_f16_to_f32 || is_f32_to_f16) && matches!(input.lanes, 4 | 8) {
+            let u64_ty = self.tcx.types.u64;
+            let u128_ty = self.tcx.types.u128;
+            let u64_id = self.ty(u64_ty);
+            let u128_id = self.ty(u128_ty);
+            let dst_id = self.ty(result.ty);
+            if is_f16_to_f32 && input.lanes == 4 {
+                let raw64 = self.intrinsic_temp(u64_ty, Rvalue::Cast(CastKind::Transmute, value, u64_id));
+                let in128 = self.intrinsic_cast(raw64, u128_ty);
+                let out128 = self.intrinsic_temp(
+                    u128_ty,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![in128]),
+                );
+                self.builder.push_statement(StatementKind::Assign(
+                    destination,
+                    Rvalue::Cast(CastKind::Transmute, out128, dst_id),
+                ));
+                return Ok(());
+            }
+            if is_f16_to_f32 && input.lanes == 8 {
+                let pair_ty = Ty::new_array(self.tcx, u64_ty, 2);
+                let pair_id = self.ty(pair_ty);
+                let pair = self.intrinsic_temp(pair_ty, Rvalue::Cast(CastKind::Transmute, value, pair_id));
+                let Operand::Copy(pair_place) = pair else { unreachable!() };
+                let lo_pl = self.simd_lane_place(pair_place, 2, 0);
+                let lo64 = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(lo_pl)));
+                let hi_pl = self.simd_lane_place(pair_place, 2, 1);
+                let hi64 = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(hi_pl)));
+                let lo_in = self.intrinsic_cast(lo64, u128_ty);
+                let hi_in = self.intrinsic_cast(hi64, u128_ty);
+                let lo_out = self.intrinsic_temp(
+                    u128_ty,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![lo_in]),
+                );
+                let hi_out = self.intrinsic_temp(
+                    u128_ty,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![hi_in]),
+                );
+                let arr_ty = Ty::new_array(self.tcx, u128_ty, 2);
+                let arr = self.intrinsic_temp(
+                    arr_ty,
+                    Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u128_id), vec![lo_out, hi_out]),
+                );
+                self.builder.push_statement(StatementKind::Assign(
+                    destination,
+                    Rvalue::Cast(CastKind::Transmute, arr, dst_id),
+                ));
+                return Ok(());
+            }
+            if is_f32_to_f16 && input.lanes == 4 {
+                let in128 = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, value, u128_id));
+                let out128 = self.intrinsic_temp(
+                    u128_ty,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPs2Ph(0), vec![in128]),
+                );
+                let out64 = self.intrinsic_cast(out128, u64_ty);
+                self.builder.push_statement(StatementKind::Assign(
+                    destination,
+                    Rvalue::Cast(CastKind::Transmute, out64, dst_id),
+                ));
+                return Ok(());
+            }
+            if is_f32_to_f16 && input.lanes == 8 {
+                let arr_ty = Ty::new_array(self.tcx, u128_ty, 2);
+                let arr_id = self.ty(arr_ty);
+                let arr = self.intrinsic_temp(arr_ty, Rvalue::Cast(CastKind::Transmute, value, arr_id));
+                let Operand::Copy(arr_place) = arr else { unreachable!() };
+                let lo_pl = self.simd_lane_place(arr_place, 2, 0);
+                let lo_in = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(lo_pl)));
+                let hi_pl = self.simd_lane_place(arr_place, 2, 1);
+                let hi_in = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(hi_pl)));
+                let lo_out = self.intrinsic_temp(
+                    u128_ty,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPs2Ph(0), vec![lo_in]),
+                );
+                let hi_out = self.intrinsic_temp(
+                    u128_ty,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPs2Ph(0), vec![hi_in]),
+                );
+                let lo64 = self.intrinsic_cast(lo_out, u64_ty);
+                let hi64 = self.intrinsic_cast(hi_out, u64_ty);
+                let pair_ty = Ty::new_array(self.tcx, u64_ty, 2);
+                let pair = self.intrinsic_temp(
+                    pair_ty,
+                    Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u64_id), vec![lo64, hi64]),
+                );
+                self.builder.push_statement(StatementKind::Assign(
+                    destination,
+                    Rvalue::Cast(CastKind::Transmute, pair, dst_id),
+                ));
+                return Ok(());
+            }
+        }
         // Same-width integer sign-reinterpret (`i8x32 <-> u8x32`, `i8x16 <-> u8x16`,
         // `i64x8 <-> u64x8`, etc.) is a pure bitwise identity (`Transmute`)!
         if input.bits == result.bits

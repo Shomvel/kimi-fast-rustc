@@ -694,6 +694,15 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 // Drop glue is lowered explicitly when needed; trivial drops become Goto.
                 Terminator::Goto(make_target(&mut func, &mut env, pt.src_cfg, *target))
             }
+            BodyTerm::InlineAsm(asm) => {
+                if let Some(dst) = asm.target {
+                    Terminator::Goto(make_target(&mut func, &mut env, pt.src_cfg, dst))
+                } else {
+                    Terminator::Trap {
+                        reason: TrapKind::AssertFailed,
+                    }
+                }
+            }
         };
         func.blocks[pt.src_cfg.index()].term = term;
     }
@@ -1079,6 +1088,98 @@ fn classify_slot_locals(body: &Body) -> Vec<bool> {
             }
             BodyTerm::Assert { condition, .. } => check_operand(body, condition, &mut needs),
             BodyTerm::Drop { place, .. } => check_place_read(body, *place, &mut needs),
+            BodyTerm::InlineAsm(asm) => {
+                for op in &asm.operands {
+                    match op {
+                        kfrc_body::AsmOperand::In { val, ty, .. } => {
+                            check_operand(body, val, &mut needs);
+                            if body.types.size_align(*ty).is_some_and(|l| l.size > 8)
+                                && !matches!(
+                                    body.types.shape(*ty),
+                                    TypeShape::Int {
+                                        width: kfrc_body::IntegerWidth::W128,
+                                        ..
+                                    }
+                                )
+                                && let Operand::Copy(p) | Operand::Move(p) = val
+                            {
+                                let pproj = body.projection(p.projection);
+                                if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                                    needs[p.local.index()] = true;
+                                }
+                            }
+                        }
+                        kfrc_body::AsmOperand::Out {
+                            place: Some(p),
+                            ty,
+                            ..
+                        } => {
+                            check_place_write(body, *p, &mut needs);
+                            if ty.is_some_and(|t| {
+                                body.types.size_align(t).is_some_and(|l| l.size > 8)
+                                    && !matches!(
+                                        body.types.shape(t),
+                                        TypeShape::Int {
+                                            width: kfrc_body::IntegerWidth::W128,
+                                            ..
+                                        }
+                                    )
+                            }) {
+                                let pproj = body.projection(p.projection);
+                                if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                                    needs[p.local.index()] = true;
+                                }
+                            }
+                        }
+                        kfrc_body::AsmOperand::InOut {
+                            in_val,
+                            out_place,
+                            in_ty,
+                            out_ty,
+                            ..
+                        } => {
+                            check_operand(body, in_val, &mut needs);
+                            if body.types.size_align(*in_ty).is_some_and(|l| l.size > 8)
+                                && !matches!(
+                                    body.types.shape(*in_ty),
+                                    TypeShape::Int {
+                                        width: kfrc_body::IntegerWidth::W128,
+                                        ..
+                                    }
+                                )
+                                && let Operand::Copy(p) | Operand::Move(p) = in_val
+                            {
+                                let pproj = body.projection(p.projection);
+                                if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                                    needs[p.local.index()] = true;
+                                }
+                            }
+                            if let Some(p) = out_place {
+                                check_place_write(body, *p, &mut needs);
+                                if out_ty.is_some_and(|t| {
+                                    body.types.size_align(t).is_some_and(|l| l.size > 8)
+                                        && !matches!(
+                                            body.types.shape(t),
+                                            TypeShape::Int {
+                                                width: kfrc_body::IntegerWidth::W128,
+                                                ..
+                                            }
+                                        )
+                                }) {
+                                    let pproj = body.projection(p.projection);
+                                    if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                                        needs[p.local.index()] = true;
+                                    }
+                                }
+                            }
+                        }
+                        kfrc_body::AsmOperand::Out { place: None, .. }
+                        | kfrc_body::AsmOperand::Const(_)
+                        | kfrc_body::AsmOperand::SymFn(_)
+                        | kfrc_body::AsmOperand::SymStatic(_) => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1305,6 +1406,32 @@ fn compute_ssa_live_in(
             }
             BodyTerm::Assert { condition, .. } => record_op(body, condition, def, ubd),
             BodyTerm::Drop { place, .. } => record_place_reads(body, *place, def, ubd),
+            BodyTerm::InlineAsm(asm) => {
+                // Record all reads before writes so `inout` on the same local records a read first.
+                for op in &asm.operands {
+                    match op {
+                        kfrc_body::AsmOperand::In { val, .. } => record_op(body, val, def, ubd),
+                        kfrc_body::AsmOperand::InOut { in_val, .. } => {
+                            record_op(body, in_val, def, ubd);
+                        }
+                        _ => {}
+                    }
+                }
+                for op in &asm.operands {
+                    let out_place = match op {
+                        kfrc_body::AsmOperand::Out { place, .. } => *place,
+                        kfrc_body::AsmOperand::InOut { out_place, .. } => *out_place,
+                        _ => None,
+                    };
+                    if let Some(p) = out_place {
+                        if p.is_local() && !needs_slot[p.local.index()] {
+                            bit_insert(def, p.local);
+                        } else {
+                            record_place_reads(body, p, def, ubd);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2263,7 +2390,252 @@ impl<'a> BlockLowerCtx<'a> {
                 );
                 self.store_abi_call_result(res, *destination, orig_abi.ret)?;
             }
+            BodyTerm::InlineAsm(asm) => {
+                self.lower_inline_asm(asm)?;
+            }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn lower_inline_asm(&mut self, asm: &kfrc_body::InlineAsmStmt) -> Result<(), BuildError> {
+        let mut ir_operands = Vec::with_capacity(asm.operands.len());
+        let mut extra_vals: Vec<u32> = Vec::new();
+        let mut pending_outs: Vec<(Place, TyId, ValueId, AliasDomain, u8, bool)> = Vec::new();
+
+        let ty_info = |func: &Function, ty: TyId| -> (u8, bool, bool) {
+            let bytes = func
+                .types
+                .size_align(ty)
+                .map_or(8, |l| l.size.clamp(1, 64) as u8);
+            let is_float = matches!(func.types.shape(ty), TypeShape::Float { .. });
+            let is_128_int = matches!(
+                func.types.shape(ty),
+                TypeShape::Int {
+                    width: kfrc_body::IntegerWidth::W128,
+                    ..
+                }
+            );
+            (bytes, is_float, is_128_int)
+        };
+
+        let lower_asm_in = |this: &mut Self,
+                            extra_vals: &mut Vec<u32>,
+                            val: &Operand,
+                            ty: TyId|
+         -> Result<(u16, u8, bool, bool), BuildError> {
+            let (bytes, is_float, is_128_int) = ty_info(this.func, ty);
+            let idx = extra_vals.len() as u16;
+            if bytes <= 8 {
+                let v = this.lower_operand(val)?;
+                extra_vals.push(v.0);
+                Ok((idx, bytes, is_float, false))
+            } else {
+                let slot_id = this.func.slots.len() as u32;
+                let alias = AliasDomain::local(slot_id);
+                let align = u32::from(bytes).clamp(8, 32);
+                this.func.add_slot(StackSlotDecl {
+                    ty,
+                    size: u32::from(bytes),
+                    align,
+                    alias,
+                    is_indirect_ret: false,
+                });
+                let pty = this
+                    .func
+                    .types
+                    .intern_shape(TypeShape::PlaceAddress { pointee: ty });
+                let slot_addr = this.func.append_inst(
+                    this.bb,
+                    InstRec::new(Opcode::SlotAddr, alias, slot_id, 0, 0),
+                    pty,
+                    ValueFact::NonNull,
+                );
+                if is_128_int {
+                    let v = this.lower_operand(val)?;
+                    this.func.append_inst(
+                        this.bb,
+                        InstRec::new(Opcode::Store, alias, 0, slot_addr.0, v.0),
+                        this.unit_ty,
+                        ValueFact::Unknown,
+                    );
+                } else if let Operand::Copy(p) | Operand::Move(p) = val {
+                    let (src_addr, _) = this.place_address(*p)?;
+                    let c_sz = this.func.add_const(ConstData::Scalar(u128::from(bytes)));
+                    let sz_v = this.func.append_inst(
+                        this.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, c_sz.0, 0, 0),
+                        this.usize_ty,
+                        ValueFact::Const(u64::from(bytes)),
+                    );
+                    let (es, el) = this.func.push_extra(&[slot_addr.0, src_addr.0, sz_v.0]);
+                    this.func.append_inst(
+                        this.bb,
+                        InstRec::new(Opcode::CopyBytes, alias, 1, es, el),
+                        this.unit_ty,
+                        ValueFact::Unknown,
+                    );
+                } else {
+                    let v = this.lower_operand(val)?;
+                    this.func.append_inst(
+                        this.bb,
+                        InstRec::new(Opcode::Store, alias, 0, slot_addr.0, v.0),
+                        this.unit_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+                extra_vals.push(slot_addr.0);
+                Ok((idx, bytes, is_float, true))
+            }
+        };
+
+        let mut alloc_asm_out = |this: &mut Self,
+                                 extra_vals: &mut Vec<u32>,
+                                 place: Option<Place>,
+                                 ty: Option<TyId>|
+         -> (Option<u16>, u8, bool) {
+            if let (Some(p), Some(out_ty)) = (place, ty) {
+                let (bytes, is_float, is_128_int) = ty_info(this.func, out_ty);
+                let slot_id = this.func.slots.len() as u32;
+                let alias = AliasDomain::local(slot_id);
+                let slot_size = u32::from(bytes).max(8);
+                let align = u32::from(bytes).clamp(8, 32);
+                this.func.add_slot(StackSlotDecl {
+                    ty: out_ty,
+                    size: slot_size,
+                    align,
+                    alias,
+                    is_indirect_ret: false,
+                });
+                let pty = this
+                    .func
+                    .types
+                    .intern_shape(TypeShape::PlaceAddress { pointee: out_ty });
+                let slot_addr = this.func.append_inst(
+                    this.bb,
+                    InstRec::new(Opcode::SlotAddr, alias, slot_id, 0, 0),
+                    pty,
+                    ValueFact::NonNull,
+                );
+                let idx = extra_vals.len() as u16;
+                extra_vals.push(slot_addr.0);
+                pending_outs.push((p, out_ty, slot_addr, alias, bytes, is_128_int));
+                (Some(idx), bytes, is_float)
+            } else {
+                (None, 8, false)
+            }
+        };
+
+        for op in &asm.operands {
+            match op {
+                kfrc_body::AsmOperand::In { reg, val, ty } => {
+                    let (extra_idx, bytes, is_float, is_slot) =
+                        lower_asm_in(self, &mut extra_vals, val, *ty)?;
+                    ir_operands.push(crate::ir::IrAsmOperand::In {
+                        reg: *reg,
+                        extra_idx,
+                        bytes,
+                        is_float,
+                        is_slot,
+                    });
+                }
+                kfrc_body::AsmOperand::Out {
+                    reg,
+                    late,
+                    place,
+                    ty,
+                } => {
+                    let (extra_idx, bytes, is_float) =
+                        alloc_asm_out(self, &mut extra_vals, *place, *ty);
+                    ir_operands.push(crate::ir::IrAsmOperand::Out {
+                        reg: *reg,
+                        late: *late,
+                        extra_idx,
+                        bytes,
+                        is_float,
+                    });
+                }
+                kfrc_body::AsmOperand::InOut {
+                    reg,
+                    late,
+                    in_val,
+                    out_place,
+                    in_ty,
+                    out_ty,
+                } => {
+                    let (in_extra_idx, in_bytes, in_is_float, in_is_slot) =
+                        lower_asm_in(self, &mut extra_vals, in_val, *in_ty)?;
+                    let (out_extra_idx, out_bytes, out_is_float) =
+                        alloc_asm_out(self, &mut extra_vals, *out_place, *out_ty);
+                    ir_operands.push(crate::ir::IrAsmOperand::InOut {
+                        reg: *reg,
+                        late: *late,
+                        in_extra_idx,
+                        in_bytes,
+                        in_is_float,
+                        in_is_slot,
+                        out_extra_idx,
+                        out_bytes,
+                        out_is_float,
+                    });
+                }
+                kfrc_body::AsmOperand::Const(s) => {
+                    ir_operands.push(crate::ir::IrAsmOperand::Const(s.clone()));
+                }
+                kfrc_body::AsmOperand::SymFn(s) => {
+                    ir_operands.push(crate::ir::IrAsmOperand::SymFn(s.clone()));
+                }
+                kfrc_body::AsmOperand::SymStatic(s) => {
+                    ir_operands.push(crate::ir::IrAsmOperand::SymStatic(s.clone()));
+                }
+            }
+        }
+
+        let asm_idx = self.func.inline_asms.len() as u32;
+        self.func.inline_asms.push(crate::ir::InlineAsmDecl {
+            template: asm.template.clone(),
+            operands: ir_operands,
+            options: asm.options,
+        });
+        let (start, len) = self.func.push_extra(&extra_vals);
+        let alias = if asm.options.nomem {
+            AliasDomain::NONE
+        } else {
+            AliasDomain::SHARED_UNKNOWN
+        };
+        self.func.append_inst(
+            self.bb,
+            InstRec::new(Opcode::InlineAsm, alias, asm_idx, start, len),
+            self.unit_ty,
+            ValueFact::Unknown,
+        );
+
+        for (out_place, out_ty, slot_addr, slot_alias, bytes, is_128_int) in pending_outs {
+            if bytes <= 8 || is_128_int {
+                let loaded = self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Load, slot_alias, 0, slot_addr.0, 0),
+                    out_ty,
+                    ValueFact::Unknown,
+                );
+                self.write_place(out_place, loaded)?;
+            } else {
+                let (dst_addr, dst_alias) = self.place_address(out_place)?;
+                let c_sz = self.func.add_const(ConstData::Scalar(u128::from(bytes)));
+                let sz_v = self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, c_sz.0, 0, 0),
+                    self.usize_ty,
+                    ValueFact::Const(u64::from(bytes)),
+                );
+                let (es, el) = self.func.push_extra(&[dst_addr.0, slot_addr.0, sz_v.0]);
+                self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::CopyBytes, dst_alias, 1, es, el),
+                    self.unit_ty,
+                    ValueFact::Unknown,
+                );
+            }
         }
         Ok(())
     }

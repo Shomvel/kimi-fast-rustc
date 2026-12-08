@@ -3,7 +3,12 @@ use super::*;
 /// Fast local physical-register peephole after allocation:
 /// removes redundant `mov a, a`, `mov a, b; mov b, a`, duplicate `mov`, and folds
 /// `mov_imm/lea_sym/load %tmp; mov %tmp, %dst` when `%tmp` is a scratch or dead right before `Call`.
-pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_frame: bool) {
+pub(crate) fn peephole_phys_block(
+    insts: &mut Vec<MInst>,
+    r10_is_scratch: bool,
+    rbp_is_frame: bool,
+    spill_range: (i32, i32),
+) {
     let is_scratch = |r: Reg| -> bool {
         r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
     };
@@ -388,6 +393,14 @@ pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
                     let m_hi = m_lo + b as i64;
                     !(w_lo < m_hi && m_lo < w_hi)
                 });
+            } else if rbp_is_frame && spill_range.0 < spill_range.1 {
+                // Regalloc spill slots never escape and never alias non-RBP heap/sret stores!
+                mc.retain(|&(m, _, _, _)| {
+                    m.base == Reg::Phys(PReg::Rbp)
+                        && m.index.is_none()
+                        && m.disp >= spill_range.0
+                        && m.disp < spill_range.1
+                });
             } else {
                 mc.clear();
             }
@@ -506,7 +519,35 @@ pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
             }
             MInst::StoreImm { mem, imm, bytes } => {
                 inval_mem_write(mem, bytes, &mut mem_cache);
-                cached_out.push(MInst::StoreImm { mem, imm, bytes });
+                let reuse_reg = if bytes >= 4 {
+                    (0u8..16)
+                        .map(PReg::from_u8)
+                        .find(|&p| {
+                            p != PReg::Rsp
+                                && p != PReg::Rbp
+                                && reg_imm[p as usize].is_some_and(|v| {
+                                    if bytes == 8 {
+                                        v == i64::from(imm)
+                                    } else {
+                                        v as i32 == imm
+                                    }
+                                })
+                        })
+                } else {
+                    None
+                };
+                if let Some(s) = reuse_reg {
+                    if s != PReg::R11 && (bytes == 8 || bytes == 4) {
+                        mem_cache.push((mem, bytes, s, true));
+                    }
+                    cached_out.push(MInst::Store {
+                        mem,
+                        src: Reg::Phys(s),
+                        bytes,
+                    });
+                } else {
+                    cached_out.push(MInst::StoreImm { mem, imm, bytes });
+                }
             }
             MInst::MovImm {
                 dst: Reg::Phys(d),
@@ -515,12 +556,38 @@ pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
                 if reg_imm[d as usize] == Some(imm) {
                     continue;
                 }
+                let reuse_reg = if imm != 0 && imm != -1 {
+                    (0u8..16)
+                        .map(PReg::from_u8)
+                        .find(|&p| {
+                            p != d
+                                && p != PReg::Rsp
+                                && p != PReg::Rbp
+                                && reg_imm[p as usize] == Some(imm)
+                        })
+                } else {
+                    None
+                };
                 inval_reg(d, &mut mem_cache, &mut reg_imm);
                 reg_imm[d as usize] = Some(imm);
-                cached_out.push(MInst::MovImm {
-                    dst: Reg::Phys(d),
-                    imm,
-                });
+                if let Some(s) = reuse_reg {
+                    if imm >= 0 && imm <= i64::from(u32::MAX) {
+                        cached_out.push(MInst::Mov32 {
+                            dst: Reg::Phys(d),
+                            src: Reg::Phys(s),
+                        });
+                    } else {
+                        cached_out.push(MInst::Mov {
+                            dst: Reg::Phys(d),
+                            src: Reg::Phys(s),
+                        });
+                    }
+                } else {
+                    cached_out.push(MInst::MovImm {
+                        dst: Reg::Phys(d),
+                        imm,
+                    });
+                }
             }
             MInst::Mov {
                 dst: Reg::Phys(d),
@@ -565,6 +632,11 @@ pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
                 for &pr in clobbers {
                     reg_imm[pr as usize] = None;
                 }
+                cached_out.push(inst);
+            }
+            MInst::InlineAsmRendered(_) => {
+                mem_cache.clear();
+                reg_imm.fill(None);
                 cached_out.push(inst);
             }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
@@ -1026,7 +1098,7 @@ mod tests {
                 ret_regs: vec![PReg::Rax],
             },
         ];
-        peephole_phys_block(&mut insts, false, true);
+        peephole_phys_block(&mut insts, false, true, (0, 0));
         let mfunc = MFunc {
             symbol: "store4_load4_zext".into(),
             blocks: vec![MBlock {

@@ -162,6 +162,37 @@ pub enum AluOp {
     Sar,
 }
 
+/// XMM/YMM input source for `MInst::InlineAsm`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MAsmXmmIn {
+    /// Load 32/64-bit scalar GPR into low lane of `xmm`.
+    FromGpr { xmm: u8, src: Reg, is_f32: bool },
+    /// Load 128-bit or 256-bit vector from `[rbp - slot_offset]` into `xmm`/`ymm`.
+    FromSlot { xmm: u8, slot_offset: i32, bytes: u8 },
+}
+
+/// XMM/YMM output target for `MInst::InlineAsm`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MAsmXmmOut {
+    pub xmm: u8,
+    pub slot_offset: i32,
+    pub bytes: u8,
+    pub is_f32: bool,
+}
+
+/// Machine-level x86-64 inline assembly payload with concrete physical registers assigned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MInlineAsm {
+    pub rendered: String,
+    pub att_syntax: bool,
+    pub preserves_flags: bool,
+    pub in_gprs: Vec<(PReg, Reg)>,
+    pub in_xmms: Vec<MAsmXmmIn>,
+    pub out_gprs: Vec<(PReg, i32, u8)>,
+    pub out_xmms: Vec<MAsmXmmOut>,
+    pub clobber_mask: u16,
+}
+
 /// Compact x86-64 virtual/physical machine instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MInst {
@@ -322,6 +353,8 @@ pub enum MInst {
         relocs: Vec<(u32, kfrc_body::CodeRelocationKind, String, i64)>,
         align: u32,
     },
+    /// Rendered x86-64 inline assembly block lowered from `Opcode::InlineAsm`.
+    InlineAsmRendered(Box<MInlineAsm>),
     Trap,
 }
 
@@ -462,6 +495,16 @@ impl MInst {
                     visit_mem(mem, &mut f);
                 }
             }
+            Self::InlineAsmRendered(asm) => {
+                for &(_, src) in &asm.in_gprs {
+                    f(src);
+                }
+                for xmm_in in &asm.in_xmms {
+                    if let MAsmXmmIn::FromGpr { src, .. } = *xmm_in {
+                        f(src);
+                    }
+                }
+            }
         }
     }
 
@@ -558,6 +601,7 @@ impl MInst {
             | Self::MovVecWide { .. }
             | Self::FloatBinOpXmm { .. }
             | Self::FloatUnaryXmm { .. }
+            | Self::InlineAsmRendered(_)
             | Self::Trap => {}
         }
     }

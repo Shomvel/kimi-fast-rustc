@@ -3,7 +3,7 @@
 use super::{Converter, casts::pointer_pointee};
 use kfrc_body::{
     AggregateKind, CastKind, Constant, ConstantKind, FieldIndex, Operand, Place, ProjectionElem,
-    Rvalue, TypeOracle, TypeShape,
+    Rvalue, TypeShape,
 };
 use rustc_middle::ty::{self, Ty, TypingEnv};
 

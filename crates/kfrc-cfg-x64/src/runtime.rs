@@ -345,7 +345,7 @@ pub fn emit_tail_jmp_thunk(symbol: &str, target_symbol: &str) -> EncodedFunction
             target: target_symbol.to_owned(),
             addend: -4,
         }],
-        align: 16,
+        align: 1,
     }
 }
 

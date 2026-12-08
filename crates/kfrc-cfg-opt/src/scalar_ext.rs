@@ -126,7 +126,8 @@ fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v: ValueId) {
             | Opcode::MakeVariant
             | Opcode::CopyBytes
             | Opcode::Call
-            | Opcode::CallIndirect => {
+            | Opcode::CallIndirect
+            | Opcode::InlineAsm => {
                 let start = rec.a as usize;
                 let end = start + rec.b as usize;
                 for slot in &mut func.extra[start..end] {
@@ -2027,7 +2028,8 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     | Opcode::MakeVariant
                     | Opcode::CopyBytes
                     | Opcode::Call
-                    | Opcode::CallIndirect => {
+                    | Opcode::CallIndirect
+                    | Opcode::InlineAsm => {
                         let ops: Vec<u32> = func
                             .extra_slice(rec.a, rec.b)
                             .iter()

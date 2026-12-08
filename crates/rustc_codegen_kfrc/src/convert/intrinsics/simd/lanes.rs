@@ -22,7 +22,7 @@ impl<'tcx> Converter<'tcx> {
         }
     }
 
-    pub(super) fn simd_lane_place(&mut self, array: Place, lanes: u64, index: u64) -> Place {
+    pub(in crate::convert::intrinsics) fn simd_lane_place(&mut self, array: Place, lanes: u64, index: u64) -> Place {
         let mut projection = self.builder.projection(array.projection).to_vec();
         projection.push(ProjectionElem::ConstantIndex {
             offset: index,

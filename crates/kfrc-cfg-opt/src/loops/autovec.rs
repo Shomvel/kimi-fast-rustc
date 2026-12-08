@@ -36,7 +36,7 @@ pub(super) fn analyze_guardless_vectorizable_loops(
                 match rec.op {
                     Opcode::Load => loads.push(rec.alias),
                     Opcode::Store => stores.push(rec.alias),
-                    Opcode::Call | Opcode::CallIndirect | Opcode::BoundsCheck => {
+                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::BoundsCheck => {
                         has_call_or_trap = true;
                     }
                     _ => {}
@@ -173,6 +173,7 @@ pub(super) fn run_guardless_simd_autovec(
                     func.inst(v).op,
                     Opcode::Call
                         | Opcode::CallIndirect
+                        | Opcode::InlineAsm
                         | Opcode::HeapAlloc
                         | Opcode::HeapFree
                        

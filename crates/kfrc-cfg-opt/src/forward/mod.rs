@@ -228,6 +228,7 @@ pub fn fused_forward_reduce(
     out.slots = std::mem::take(&mut input.slots);
     out.symbols = std::mem::take(&mut input.symbols);
     out.indirect_abis = std::mem::take(&mut input.indirect_abis);
+    out.inline_asms = std::mem::take(&mut input.inline_asms);
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);
@@ -536,8 +537,13 @@ pub fn fused_forward_reduce(
                     let is_tiny_always_inline = is_always_inline
                         && !summary.has_loops
                         && !summary.is_cold_heavy_slowpath
-                        && summary.live_insts <= 48
-                        && summary.block_count <= 4;
+                        && if in_loop || caller_has_tf {
+                            summary.live_insts <= 48 && summary.block_count <= 4
+                        } else {
+                            summary.live_insts <= 32
+                                && summary.block_count <= 4
+                                && summary.residual_cold_cost <= 12
+                        };
                     let is_sole = callees.is_sole_call_site(&callee_sym);
                     let call_sites_total = callees.caller_count(&callee_sym);
                     let (mut net_growth, _savings) = summary.call_site_net_growth(
@@ -559,7 +565,8 @@ pub fn fused_forward_reduce(
                         && !is_tf_always_inline
                         && !is_tiny_always_inline
                         && call_sites_total >= 3
-                        && (summary.has_loops || summary.residual_hot_cost > 28);
+                        && (summary.has_loops
+                            || summary.residual_hot_cost > if in_loop { 28 } else { 22 });
 
                     // Four-tier temperature & loop-profile `NetBenefitInliner` policy!
                     let loop_allowed = !slowpath_blocked
@@ -658,9 +665,15 @@ pub fn fused_forward_reduce(
                         && summary.atomic_or_leaf_dispatcher
                         && !summary.has_loops
                         && !summary.is_cold_heavy_slowpath
-                        && summary.live_insts <= 20
-                        && summary.block_count <= 5
-                        && summary.residual_cold_cost <= 12;
+                        && if in_loop || caller_has_tf {
+                            summary.live_insts <= 20
+                                && summary.block_count <= 5
+                                && summary.residual_cold_cost <= 12
+                        } else {
+                            summary.live_insts <= 10
+                                && summary.block_count <= 3
+                                && summary.residual_cold_cost <= 6
+                        };
                     let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
                         || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
                         || is_tiny_always_inline
@@ -669,8 +682,10 @@ pub fn fused_forward_reduce(
                         || (caller_has_tf && is_tiny_leaf)
                     {
                         4800
-                    } else if is_sole || is_free_site {
+                    } else if is_sole {
                         2800
+                    } else if is_free_site {
+                        if in_loop || caller_has_tf { 2800 } else { 1600 }
                     } else if in_loop {
                         3200
                     } else {
@@ -701,17 +716,8 @@ pub fn fused_forward_reduce(
                         && if is_free_site {
                             true
                         } else if in_cold {
-                            (is_sole && summary.live_insts <= 50 && summary.block_count <= 10)
-                                || (has_const_or_variant
-                                    && summary.switches_on_param
-                                    && !summary.has_loops
-                                    && summary.block_count <= 28
-                                    && net_growth <= 48)
-                                || (summary.is_pure
-                                    && !summary.has_loops
-                                    && summary.hot_insts <= 26
-                                    && summary.block_count <= 7)
-                                || net_growth <= site_threshold
+                            (is_sole && summary.live_insts <= 16 && summary.block_count <= 3)
+                                || net_growth <= 4
                         } else if is_sole {
                             summary.live_insts <= 450
                                 && summary.block_count <= 90

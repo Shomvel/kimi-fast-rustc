@@ -3540,7 +3540,11 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         let lowered = lower_to_x86_64(&opt_f);
-        assert_eq!(lowered.encoded.align, 32, "non-cold functions must default to 32B alignment");
+        assert!(
+            lowered.encoded.align <= 16,
+            "tiny non-loop scalar functions should use compact <=16B alignment, got {}",
+            lowered.encoded.align
+        );
         assert!(
             !lowered.mfunc.used_callee_saved.is_empty(),
             "slow path holding p_x across call must use a callee-saved register"
@@ -4446,4 +4450,462 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
             "expected `btsq $63, %r11` for unsigned u64 FloatToInt into R11"
         );
     }
+}
+
+#[test]
+fn test_sha_aes_f16c_simd_encodings() {
+    use kfrc_body::Simd128Op;
+    use kfrc_cfg_x64::encode::encode_x86_64;
+    use kfrc_cfg_x64::mir::{MBlock, MFunc, MInst};
+
+    let mf = MFunc {
+        symbol: "sha_aes_f16c_enc".to_owned(),
+        blocks: vec![MBlock {
+            label: 0,
+            insts: vec![
+                // sha256msg1 xmm0, xmm1 => 0F 38 CC C1
+                MInst::Simd128Xmm { op: Simd128Op::Sha256Msg1, dst: 0, rhs: 1, bitmask_dst: None },
+                // sha256msg2 xmm2, xmm3 => 0F 38 CD D3
+                MInst::Simd128Xmm { op: Simd128Op::Sha256Msg2, dst: 2, rhs: 3, bitmask_dst: None },
+                // sha256rnds2 xmm2, xmm1, xmm0 => 0F 38 CB D1
+                MInst::Simd128Xmm { op: Simd128Op::Sha256Rnds2, dst: 2, rhs: 1, bitmask_dst: None },
+                // sha1rnds4 xmm0, xmm1, 2 => 0F 3A CC C1 02
+                MInst::Simd128Xmm { op: Simd128Op::Sha1Rnds4(2), dst: 0, rhs: 1, bitmask_dst: None },
+                // sha1nexte xmm0, xmm1 => 0F 38 C8 C1
+                MInst::Simd128Xmm { op: Simd128Op::Sha1NextE, dst: 0, rhs: 1, bitmask_dst: None },
+                // aesenc xmm0, xmm1 => 66 0F 38 DC C1
+                MInst::Simd128Xmm { op: Simd128Op::AesEnc, dst: 0, rhs: 1, bitmask_dst: None },
+                // aeskeygenassist xmm0, xmm0, 0x01 => 66 0F 3A DF C0 01
+                MInst::Simd128Xmm { op: Simd128Op::AesKeygenAssist(1), dst: 0, rhs: 0, bitmask_dst: None },
+                // vcvtph2ps xmm0, xmm0 => C4 E2 79 13 C0
+                MInst::Simd128Xmm { op: Simd128Op::VcvtPh2Ps, dst: 0, rhs: 0, bitmask_dst: None },
+                // vcvtps2ph xmm0, xmm0, 0 => C4 E3 79 1D C0 00
+                MInst::Simd128Xmm { op: Simd128Op::VcvtPs2Ph(0), dst: 0, rhs: 0, bitmask_dst: None },
+                MInst::Ret { ret_regs: Vec::new() },
+            ],
+            is_cold: false,
+            loop_depth: 0,
+            is_diverging: false,
+        }],
+        vreg_count: 0,
+        remat_consts: HashMap::default(),
+        reg_hints: HashMap::default(),
+        local_frame_bytes: 0,
+        used_callee_saved: Vec::new(),
+        total_frame_bytes: 0,
+        has_calls: false,
+        rbp_as_gpr: false,
+    };
+    let enc = encode_x86_64(&mf);
+    for (name, needle) in [
+        ("sha256msg1", &[0x0F, 0x38, 0xCC, 0xC1][..]),
+        ("sha256msg2", &[0x0F, 0x38, 0xCD, 0xD3][..]),
+        ("sha256rnds2", &[0x0F, 0x38, 0xCB, 0xD1][..]),
+        ("sha1rnds4", &[0x0F, 0x3A, 0xCC, 0xC1, 0x02][..]),
+        ("sha1nexte", &[0x0F, 0x38, 0xC8, 0xC1][..]),
+        ("aesenc", &[0x66, 0x0F, 0x38, 0xDC, 0xC1][..]),
+        ("aeskeygenassist", &[0x66, 0x0F, 0x3A, 0xDF, 0xC0, 0x01][..]),
+        ("vcvtph2ps", &[0xC4, 0xE2, 0x79, 0x13, 0xC0][..]),
+        ("vcvtps2ph", &[0xC4, 0xE3, 0x79, 0x1D, 0xC0, 0x00][..]),
+    ] {
+        assert!(
+            enc.bytes.windows(needle.len()).any(|w| w == needle),
+            "missing exact Intel SDM bytes for {name}: expected {needle:02X?}, got {:02X?}",
+            enc.bytes
+        );
+    }
+}
+
+#[test]
+fn test_inline_asm_end_to_end_and_encoders() {
+    use kfrc_body::{
+        AsmOperand, AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece,
+        BlockId as BodyBlockId, Body, BodyBuilder, InlineAsmStmt, LocalDecl, Mutability, Operand,
+        Place, Terminator as BodyTerm,
+    };
+    use kfrc_cfg::build::build_function;
+    use kfrc_cfg_x64::inline_asm_encode::encode_inline_asm;
+
+    // 1. Full pipeline test: `cpuid` (`mov {0:r}, rbx; cpuid; xchg {0:r}, rbx`) through
+    //    `Body -> build_function -> optimize_function -> verify_function_strict -> lower_to_x86_64`.
+    {
+        let mut types = RecordedTypes::new();
+        let u32_ty = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W32,
+                signed: false,
+            },
+            Some(SizeAlign { size: 4, align: 4 }),
+        );
+        let mut b = BodyBuilder::new(
+            "test_cpuid_asm",
+            FunctionAbi {
+                args: vec![PassMode::Direct, PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            types,
+        );
+        let ret = b.add_local(LocalDecl {
+            ty: u32_ty,
+            mutability: Mutability::Mut,
+            name: Some("ret".into()),
+        });
+        let leaf = b.add_local(LocalDecl {
+            ty: u32_ty,
+            mutability: Mutability::Not,
+            name: Some("leaf".into()),
+        });
+        let sub = b.add_local(LocalDecl {
+            ty: u32_ty,
+            mutability: Mutability::Not,
+            name: Some("sub".into()),
+        });
+        let out_eax = b.add_local(LocalDecl {
+            ty: u32_ty,
+            mutability: Mutability::Mut,
+            name: None,
+        });
+        let out_ecx = b.add_local(LocalDecl {
+            ty: u32_ty,
+            mutability: Mutability::Mut,
+            name: None,
+        });
+        let out_edx = b.add_local(LocalDecl {
+            ty: u32_ty,
+            mutability: Mutability::Mut,
+            name: None,
+        });
+        b.set_arg_count(2);
+        b.finish_block(
+            BodyTerm::InlineAsm(Box::new(InlineAsmStmt {
+                template: vec![
+                    AsmTemplatePiece::Str("mov ".into()),
+                    AsmTemplatePiece::Placeholder {
+                        operand_idx: 0,
+                        modifier: Some('r'),
+                    },
+                    AsmTemplatePiece::Str(", rbx\ncpuid\nxchg ".into()),
+                    AsmTemplatePiece::Placeholder {
+                        operand_idx: 0,
+                        modifier: Some('r'),
+                    },
+                    AsmTemplatePiece::Str(", rbx".into()),
+                ],
+                operands: vec![
+                    AsmOperand::Out {
+                        reg: AsmRegSpec::Class(AsmRegClass::Reg),
+                        late: false,
+                        place: Some(Place::local(ret)),
+                        ty: Some(u32_ty),
+                    },
+                    AsmOperand::InOut {
+                        reg: AsmRegSpec::Explicit(AsmReg::Gpr(0)),
+                        late: false,
+                        in_val: Operand::Copy(Place::local(leaf)),
+                        out_place: Some(Place::local(out_eax)),
+                        in_ty: u32_ty,
+                        out_ty: Some(u32_ty),
+                    },
+                    AsmOperand::InOut {
+                        reg: AsmRegSpec::Explicit(AsmReg::Gpr(1)),
+                        late: false,
+                        in_val: Operand::Copy(Place::local(sub)),
+                        out_place: Some(Place::local(out_ecx)),
+                        in_ty: u32_ty,
+                        out_ty: Some(u32_ty),
+                    },
+                    AsmOperand::Out {
+                        reg: AsmRegSpec::Explicit(AsmReg::Gpr(2)),
+                        late: true,
+                        place: Some(Place::local(out_edx)),
+                        ty: Some(u32_ty),
+                    },
+                ],
+                options: AsmOptions {
+                    nomem: true,
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+                target: Some(BodyBlockId(1)),
+                unwind: kfrc_body::UnwindAction::Unreachable,
+            })),
+            false,
+        );
+        b.finish_block(BodyTerm::Return, false);
+        let body: Body = b.finish();
+
+        let ir = build_function(&body).expect("build_function should support InlineAsm");
+        kfrc_cfg::verify::verify_function_strict(&ir).unwrap();
+        let (mut opt_f, _) = optimize_function(ir, &NoCallees, OptConfig::default());
+        kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
+        let _ = kfrc_cfg::abi::lower_layout(&mut opt_f, &HashMap::default());
+        kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
+        let lowered = lower_to_x86_64(&opt_f);
+        // Must contain `cpuid` (`0F A2`) and must NOT emit `mov rbx, rbx` (`48 89 DB`).
+        assert!(
+            lowered.encoded.bytes.windows(2).any(|w| w == [0x0F, 0xA2]),
+            "expected cpuid bytes `0F A2` in {:02X?}",
+            lowered.encoded.bytes
+        );
+        assert!(
+            !lowered.encoded.bytes.windows(3).any(|w| w == [0x48, 0x89, 0xDB]),
+            "must never allocate `rbx` for `out(reg)` in cpuid!"
+        );
+    }
+
+    // 2. Fast zero-subprocess native encoders (`syscall`, `div`, `test+cmovnz`, `vfmadd213sd`).
+    {
+        let (b, r) = encode_inline_asm("syscall", false);
+        assert_eq!(b, vec![0x0F, 0x05]);
+        assert!(r.is_empty());
+
+        let (b, r) = encode_inline_asm("div rcx", false);
+        assert_eq!(b, vec![0x48, 0xF7, 0xF1]);
+        assert!(r.is_empty());
+
+        let (b, r) = encode_inline_asm("test sil, sil\ncmovnz rax, rdx", false);
+        assert_eq!(b, vec![0x40, 0x84, 0xF6, 0x48, 0x0F, 0x45, 0xC2]);
+        assert!(r.is_empty());
+
+        let (b, r) = encode_inline_asm("vfmadd213sd xmm0, xmm1, xmm2", false);
+        assert_eq!(b, vec![0xC4, 0xE2, 0xF1, 0xA9, 0xC2]);
+        assert!(r.is_empty());
+    }
+
+    // 3. General cached ELF64 assembler fallback (`lock cmpxchg16b` + `call ext_sym`).
+    {
+        let (b, r) = encode_inline_asm("lock cmpxchg16b [rdi]\ncall ext_asm_helper", false);
+        assert!(
+            b.windows(5).any(|w| w == [0xF0, 0x48, 0x0F, 0xC7, 0x0F]),
+            "expected `lock cmpxchg16b [rdi]` bytes in {:02X?}",
+            b
+        );
+        assert_eq!(r.len(), 1, "expected 1 relocation for `call ext_asm_helper`");
+        assert_eq!(r[0].target, "ext_asm_helper");
+        assert_eq!(r[0].kind, kfrc_body::CodeRelocationKind::Call);
+    }
+
+    // 4. Regression test: a VReg live strictly across `MInst::InlineAsm` must NEVER be allocated
+    //    to any register in `asm.clobber_mask` (catches `pop_avoiding` bypassing `is_reg_allowed`!).
+    {
+        use kfrc_cfg_x64::mir::{MBlock, MFunc, MInlineAsm, MInst, PReg, Reg, VReg};
+        use kfrc_cfg_x64::regalloc::allocate_registers;
+
+        let mut mf = MFunc {
+            symbol: "inline_asm_clobber_guard".into(),
+            blocks: vec![MBlock {
+                label: 0,
+                insts: vec![
+                    MInst::Mov {
+                        dst: Reg::Virt(VReg(0)),
+                        src: Reg::Phys(PReg::Rdi),
+                    },
+                    MInst::InlineAsmRendered(Box::new(MInlineAsm {
+                        rendered: "div rcx".into(),
+                        att_syntax: false,
+                        preserves_flags: false,
+                        in_gprs: Vec::new(),
+                        in_xmms: Vec::new(),
+                        out_gprs: Vec::new(),
+                        out_xmms: Vec::new(),
+                        clobber_mask: (1 << (PReg::Rax as u8))
+                            | (1 << (PReg::Rcx as u8))
+                            | (1 << (PReg::Rdx as u8)),
+                    })),
+                    MInst::Mov {
+                        dst: Reg::Phys(PReg::Rax),
+                        src: Reg::Virt(VReg(0)),
+                    },
+                    MInst::Ret {
+                        ret_regs: vec![PReg::Rax],
+                    },
+                ],
+                is_cold: false,
+                loop_depth: 0,
+                is_diverging: false,
+            }],
+            vreg_count: 1,
+            remat_consts: HashMap::default(),
+            reg_hints: HashMap::default(),
+            local_frame_bytes: 0,
+            used_callee_saved: Vec::new(),
+            total_frame_bytes: 0,
+            has_calls: true,
+            rbp_as_gpr: false,
+        };
+        allocate_registers(&mut mf);
+        // The final `Mov { dst: Rax, src }` after `InlineAsm` must NOT read `Rax`/`Rcx`/`Rdx`!
+        let asm_pos = mf.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, MInst::InlineAsmRendered(_)))
+            .expect("InlineAsm must remain");
+        let after = &mf.blocks[0].insts[asm_pos + 1..];
+        let mut bad = false;
+        for inst in after {
+            if let MInst::Mov {
+                dst: Reg::Phys(PReg::Rax),
+                src: Reg::Phys(s),
+            } = *inst
+                && matches!(s, PReg::Rax | PReg::Rcx | PReg::Rdx)
+            {
+                bad = true;
+            }
+        }
+        assert!(
+            !bad,
+            "VReg live across InlineAsm must never be allocated to clobbered Rax/Rcx/Rdx: {:?}",
+            mf.blocks[0].insts
+        );
+    }
+}
+
+#[test]
+fn test_single_variant_128bit_enum_abi_lowering() {
+    use kfrc_body::{EnumLayout, TagEncoding};
+
+    // Regression test for `ControlFlow<NeverShortCircuitResidual, __m128i>` (used by
+    // `core::array::from_fn` in `sha2`'s hardware SHA-NI `load_block`):
+    // A `TagEncoding::Single` 16-byte enum has NO discriminant tag word; lowering
+    // `MakeVariant(0, payload_128)` must preserve all 128 bits (`Copy(payload_128)`)
+    // instead of prepending a synthetic `tag = 0` word that shifts `lo64` into `hi64`!
+    let mut types = RecordedTypes::new();
+    let u128_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W128,
+            signed: false,
+        },
+        Some(SizeAlign {
+            size: 16,
+            align: 16,
+        }),
+    );
+    let enum_ty = types.intern(
+        TypeShape::Adt {
+            name: "ControlFlow<Never, u128>".into(),
+        },
+        Some(SizeAlign {
+            size: 16,
+            align: 16,
+        }),
+    );
+    types.enums.insert(
+        enum_ty,
+        EnumLayout {
+            tag: None,
+            encoding: TagEncoding::Single {
+                variant: 0,
+                discriminant: 0,
+            },
+        },
+    );
+    types.record_aggregate(
+        enum_ty,
+        AggregateLayout {
+            fields: vec![],
+            variants: vec![vec![FieldLayout {
+                ty: u128_ty,
+                offset: 0,
+            }]],
+        },
+    );
+
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let mut f = Function::new(
+        "single_variant_128",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        types,
+    );
+    let p_lo = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let p_hi = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let bb0 = f.new_block();
+    let p128 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, p_lo.0, p_hi.0),
+        u128_ty,
+        ValueFact::Unknown,
+    );
+    let (s, l) = f.push_extra(&[p128.0]);
+    let wrapped = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 0, s, l),
+        enum_ty,
+        ValueFact::KnownVariant(0),
+    );
+    let unwrapped = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 0, wrapped.0, 0),
+        u128_ty,
+        ValueFact::Unknown,
+    );
+    let out_lo = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, unwrapped.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let out_hi = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, unwrapped.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    // Combine lo and hi with an asymmetric mix (`lo ^ (hi.wrapping_mul(3))`) so swapping
+    // or zeroing either half immediately fails!
+    let c3_id = f.add_const(ConstData::Scalar(3));
+    let c3 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c3_id.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(3),
+    );
+    let hi_x3 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Mul),
+            out_hi.0,
+            c3.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let mixed = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::BitXor),
+            out_lo.0,
+            hi_x3.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.blocks[bb0.index()].term = Terminator::Return(Some(mixed));
+
+    // Lower directly through `lower_layout` without folding so both `MakeVariant`
+    // and `VariantPayload` are exercised on a 16-byte `TagEncoding::Single` enum!
+    let _ = kfrc_cfg::abi::lower_layout(&mut f, &kfrc_body::fx_hash::HashMap::default());
+    assert_eq!(f.stage, kfrc_cfg::ir::IrStage::Layout);
+    kfrc_cfg::verify::verify_function_strict(&f).unwrap();
+    let lowered = lower_to_x86_64(&f);
+    let lo = 0x6162_6380_0000_0000u64;
+    let hi = 0x1122_3344_5566_7788u64;
+    let got = eval_machine(&lowered.mfunc, &[lo, hi]).unwrap().0;
+    assert_eq!(got, lo ^ hi.wrapping_mul(3), "both lo64 and hi64 must be preserved");
 }

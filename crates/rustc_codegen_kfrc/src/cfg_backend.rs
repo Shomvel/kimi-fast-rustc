@@ -278,6 +278,14 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                         "fma" => (1 << 16) | AVX,
                                         "aes" => 1 << 17,
                                         "sha" => 1 << 18,
+                                        "f16c" => (1 << 19) | AVX,
+                                        "adx" => 1 << 20,
+                                        "rdseed" => 1 << 21,
+                                        "rdrand" => 1 << 22,
+                                        "sse4a" => 1 << 23,
+                                        "avx512dq" => (1 << 24) | AVX512F,
+                                        "avx512cd" => (1 << 25) | AVX512F,
+                                        "vaes" => (1 << 26) | (1 << 17) | AVX,
                                         _ => 1 << 31,
                                     };
                                 }

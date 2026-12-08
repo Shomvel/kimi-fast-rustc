@@ -16,8 +16,8 @@ use std::fmt;
 use std::ops::Range;
 
 use kfrc_body::{
-    BinaryOp, CastKind, DataObject, FloatIntrinsic, FunctionAbi, IntegerIntrinsic, RecordedTypes,
-    Simd128Op, TyId, TypeShape, UnaryOp,
+    AsmOptions, AsmRegSpec, AsmTemplatePiece, BinaryOp, CastKind, DataObject, FloatIntrinsic,
+    FunctionAbi, IntegerIntrinsic, RecordedTypes, Simd128Op, TyId, TypeShape, UnaryOp,
 };
 
 use crate::alias::{AliasDomain, EscapeState};
@@ -147,6 +147,8 @@ pub enum Opcode {
     Call = 50,
     /// Indirect call through function pointer `extra[a]`, args in `extra[a+1..a+b]`, `aux` = abi idx.
     CallIndirect = 51,
+    /// Inline x86-64 assembly (`aux` = index into `Function::inline_asms`, operands in `extra[a..a+b]`).
+    InlineAsm = 52,
 
     // --- Low-level layout / machine helper ops (introduced during layout lowering) ---
     /// Extract physical 64-bit word `aux` from a multi-word SSA aggregate/pair `a`.
@@ -198,6 +200,7 @@ impl Opcode {
                 | Self::HeapFree
                 | Self::Call
                 | Self::CallIndirect
+                | Self::InlineAsm
         )
     }
 
@@ -214,6 +217,7 @@ impl Opcode {
                 | Self::CopyBytes
                 | Self::Call
                 | Self::CallIndirect
+                | Self::InlineAsm
         )
     }
 }
@@ -516,6 +520,52 @@ pub enum IrStage {
     Layout,
 }
 
+/// Operand metadata for an IR `Opcode::InlineAsm` instruction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IrAsmOperand {
+    /// Input-only register operand (`in_extra_idx` indexes into the instruction's `extra` slice).
+    In {
+        reg: AsmRegSpec,
+        extra_idx: u16,
+        bytes: u8,
+        is_float: bool,
+        /// True if `extra[extra_idx]` holds a `SlotAddr` (used for 16B/32B SIMD operands).
+        is_slot: bool,
+    },
+    /// Output-only register operand (or pure clobber when `extra_idx` is `None`).
+    Out {
+        reg: AsmRegSpec,
+        late: bool,
+        /// Index into `extra` holding the output `SlotAddr`, or `None` if discarded (`_`).
+        extra_idx: Option<u16>,
+        bytes: u8,
+        is_float: bool,
+    },
+    /// Input+output register operand (`in_extra_idx` is input value/slot, `out_extra_idx` is optional output slot).
+    InOut {
+        reg: AsmRegSpec,
+        late: bool,
+        in_extra_idx: u16,
+        in_bytes: u8,
+        in_is_float: bool,
+        in_is_slot: bool,
+        out_extra_idx: Option<u16>,
+        out_bytes: u8,
+        out_is_float: bool,
+    },
+    Const(String),
+    SymFn(String),
+    SymStatic(String),
+}
+
+/// Auxiliary declaration for one `Opcode::InlineAsm` instruction in `Function::inline_asms`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InlineAsmDecl {
+    pub template: Vec<AsmTemplatePiece>,
+    pub operands: Vec<IrAsmOperand>,
+    pub options: AsmOptions,
+}
+
 /// Complete CFG-SSA function stored in flat arena pools.
 #[derive(Clone, Debug)]
 pub struct Function {
@@ -544,6 +594,7 @@ pub struct Function {
     pub intrinsics: Vec<IntegerIntrinsic>,
     pub symbols: Vec<String>,
     pub data_objects: Vec<DataObject>,
+    pub inline_asms: Vec<InlineAsmDecl>,
 
     /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
     pub has_loops: bool,
@@ -614,6 +665,7 @@ impl Function {
             intrinsics: Vec::new(),
             symbols: Vec::new(),
             data_objects: Vec::new(),
+            inline_asms: Vec::new(),
             has_loops: false,
             deref_args: Vec::new(),
         }
@@ -878,7 +930,8 @@ impl Function {
             | Opcode::MakeVariant
             | Opcode::CopyBytes
             | Opcode::Call
-            | Opcode::CallIndirect => {
+            | Opcode::CallIndirect
+            | Opcode::InlineAsm => {
                 for &raw in self.extra_slice(rec.a, rec.b) {
                     f(ValueId(raw));
                 }
@@ -939,7 +992,8 @@ impl Function {
             | Opcode::MakeVariant
             | Opcode::CopyBytes
             | Opcode::Call
-            | Opcode::CallIndirect => {
+            | Opcode::CallIndirect
+            | Opcode::InlineAsm => {
                 let start = rec.a as usize;
                 let end = start + rec.b as usize;
                 for slot in &mut self.extra[start..end] {
@@ -1259,7 +1313,7 @@ impl Function {
                     }
                 }
             }
-            Opcode::CallIndirect | Opcode::MakeAggregate | Opcode::MakeVariant => {
+            Opcode::CallIndirect | Opcode::InlineAsm | Opcode::MakeAggregate | Opcode::MakeVariant => {
                 for &raw in self.extra_slice(rec.a, rec.b) {
                     esc.mark_escaped(alias_of(raw));
                 }

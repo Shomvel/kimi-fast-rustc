@@ -57,6 +57,7 @@ struct Interval {
     crosses_call: bool,
     crosses_div: bool,
     crosses_shift: bool,
+    asm_forbidden_mask: u16,
     spill_weight: u64,
     remat_const: Option<i64>,
     remat_sym: Option<u32>,
@@ -105,6 +106,8 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
     let mut call_positions: Vec<u32> = Vec::new();
     let mut div_positions: Vec<u32> = Vec::new();
     let mut shift_positions: Vec<u32> = Vec::new();
+    let mut asm_clobber_positions: Vec<(u32, u16)> = Vec::new();
+    let mut asm_all_clobbers: u16 = 0;
     let mut label_to_idx: HashMap<u32, usize> = HashMap::default();
     for (bi, block) in mfunc.blocks.iter().enumerate() {
         label_to_idx.insert(block.label, bi);
@@ -185,6 +188,10 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
                 } | MInst::RotateCl { .. }
             ) {
                 shift_positions.push(pos);
+            }
+            if let MInst::InlineAsmRendered(asm) = inst {
+                asm_clobber_positions.push((pos, asm.clobber_mask));
+                asm_all_clobbers |= asm.clobber_mask;
             }
             let prev_seen_branch = seen_branch;
             match inst {
@@ -602,6 +609,16 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
                         }
                     }
                 }
+                MInst::InlineAsmRendered(asm) => {
+                    for &(preg, src) in &asm.in_gprs {
+                        if let Reg::Virt(v) = src
+                            && (v.0 as usize) < n_vregs
+                            && inferred_hint[v.0 as usize].is_none()
+                        {
+                            inferred_hint[v.0 as usize] = Some(preg);
+                        }
+                    }
+                }
                 _ => {}
             }
 
@@ -615,6 +632,8 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
                     | MInst::CallDirect { .. }
                     | MInst::TailCallDirect { .. }
                     | MInst::CallIndirect { .. }
+                    | MInst::InlineAsm { .. }
+                    | MInst::InlineAsmRendered(_)
             );
             for_each_use_vreg(inst, |vr| {
                 let i = vr.0 as usize;
@@ -930,6 +949,14 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
         let crosses_call = ranges_cross_any(segs, &call_positions);
         let crosses_div = ranges_cross_any(segs, &div_positions);
         let crosses_shift = ranges_cross_any(segs, &shift_positions);
+        let mut asm_forbidden_mask = 0u16;
+        if !asm_clobber_positions.is_empty() {
+            for &(apos, cmask) in &asm_clobber_positions {
+                if segs.iter().any(|&(s, e)| s < apos && e > apos) {
+                    asm_forbidden_mask |= cmask;
+                }
+            }
+        }
         let live_len = segs
             .iter()
             .fold(0u32, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s).saturating_add(1)))
@@ -942,6 +969,7 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
             crosses_call,
             crosses_div,
             crosses_shift,
+            asm_forbidden_mask,
             spill_weight: weight[i],
             remat_const,
             remat_sym,
@@ -961,7 +989,9 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
             .any(|l| matches!(l, Location::RematSlot(_)))
         || mfunc.blocks.iter().any(|b| {
             b.insts.iter().any(|inst| match inst {
-                MInst::SlotAddr { .. } => true,
+                MInst::SlotAddr { .. }
+                | MInst::InlineAsm { .. }
+                | MInst::InlineAsmRendered(_) => true,
                 MInst::Load { mem, .. }
                 | MInst::AtomicLoad { mem, .. }
                 | MInst::LoadXmm128 { mem, .. }
@@ -1178,6 +1208,7 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
                 (!iv.crosses_call || r.is_callee_saved())
                     && (!iv.crosses_div || (r != PReg::Rax && r != PReg::Rdx))
                     && (!iv.crosses_shift || r != PReg::Rcx)
+                    && (iv.asm_forbidden_mask & (1u16 << (r as u8))) == 0
             };
             let reg_hole_disjoint = |pr: PReg, users: &[Interval]| -> bool {
                 let _ = pr;
@@ -1248,7 +1279,7 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
                 .or_else(|| {
                     if iv.crosses_call {
                         pop_filtered(&mut free_callee)
-                    } else if iv.crosses_div || iv.crosses_shift {
+                    } else if iv.crosses_div || iv.crosses_shift || iv.asm_forbidden_mask != 0 {
                         pop_filtered(&mut free_caller).or_else(|| pop_filtered(&mut free_callee))
                     } else {
                         pop_avoiding(&mut free_caller, avoid_pr)
@@ -1405,6 +1436,11 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
     }
     let mut locations = final_locations;
 
+    for &cs in PReg::CALLEE_SAVED {
+        if (asm_all_clobbers & (1u16 << (cs as u8))) != 0 && !used_callee.contains(&cs) {
+            used_callee.push(cs);
+        }
+    }
     used_callee.sort_by_key(|r| *r as u8);
     mfunc.rbp_as_gpr = used_callee.contains(&PReg::Rbp);
     mfunc.used_callee_saved = used_callee;
@@ -1434,6 +1470,13 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
     let old_blocks = std::mem::take(&mut mfunc.blocks);
     let mut new_blocks = Vec::with_capacity(old_blocks.len());
     let rbp_is_frame = !mfunc.rbp_as_gpr;
+    let spill_range: (i32, i32) = if !rbp_is_frame {
+        (0, 0)
+    } else if spill_first {
+        (-local_shift, 0)
+    } else {
+        (i32::MIN, -(mfunc.local_frame_bytes as i32))
+    };
     for mut blk in old_blocks {
         if local_shift > 0 {
             for inst in &mut blk.insts {
@@ -1575,7 +1618,7 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
             );
             bi_idx += 1;
         }
-        peephole_phys_block(&mut out, r10_is_scratch, rbp_is_frame);
+        peephole_phys_block(&mut out, r10_is_scratch, rbp_is_frame, spill_range);
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,
@@ -1631,6 +1674,25 @@ fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
         } => shift_mem_if_local(mem, shift),
+        MInst::InlineAsmRendered(asm) => {
+            for xmm_in in &mut asm.in_xmms {
+                if let crate::mir::MAsmXmmIn::FromSlot { slot_offset, .. } = xmm_in
+                    && *slot_offset < 0
+                {
+                    *slot_offset -= shift;
+                }
+            }
+            for &mut (_, ref mut slot_offset, _) in &mut asm.out_gprs {
+                if *slot_offset < 0 {
+                    *slot_offset -= shift;
+                }
+            }
+            for xmm_out in &mut asm.out_xmms {
+                if xmm_out.slot_offset < 0 {
+                    xmm_out.slot_offset -= shift;
+                }
+            }
+        }
         _ => {}
     }
 }

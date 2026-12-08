@@ -303,7 +303,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                         direct_calls.push((rec.aux as usize, arg_masks));
                     }
                 }
-                Opcode::CallIndirect => {
+                Opcode::CallIndirect | Opcode::InlineAsm => {
                     has_any_call = true;
                     has_general_call = true;
                     local_writes = true;
@@ -463,6 +463,7 @@ impl FunctionSummary {
                         }
                     }
                     Opcode::CallIndirect => 6 + rec.b.min(6),
+                    Opcode::InlineAsm => 4 + rec.b.min(6),
                     Opcode::BinOp => match crate::ir::decode_binop(rec.aux) {
                         kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem => 3,
                         _ => 1,
@@ -1207,6 +1208,19 @@ impl ShapeKey {
                             feed!(arg);
                         }
                     }
+                    Opcode::InlineAsm => {
+                        if let Some(asm) = func.inline_asms.get(rec.aux as usize) {
+                            asm.hash(&mut h);
+                            asm.hash(&mut h2);
+                        } else {
+                            feed!(rec.aux);
+                        }
+                        let args = func.extra_slice(rec.a, rec.b);
+                        feed!(args.len());
+                        for &arg in args {
+                            feed!(arg);
+                        }
+                    }
                     Opcode::SymbolAddr | Opcode::TlsAddr => {
                         func.symbols[rec.aux as usize].hash(&mut h);
                         func.symbols[rec.aux as usize].hash(&mut h2);
@@ -1799,6 +1813,16 @@ impl<'a> CanonView<'a> {
                             self.id_map[raw as usize].hash(&mut h);
                         }
                     }
+                    Opcode::InlineAsm => {
+                        if let Some(asm) = f.inline_asms.get(rec.aux as usize) {
+                            asm.hash(&mut h);
+                        } else {
+                            rec.aux.hash(&mut h);
+                        }
+                        for &raw in f.extra_slice(rec.a, rec.b) {
+                            self.id_map[raw as usize].hash(&mut h);
+                        }
+                    }
                     Opcode::IntIntrinsic => {
                         if let Some(intr) = f.intrinsics.get(rec.aux as usize) {
                             intr.hash(&mut h);
@@ -2000,6 +2024,18 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                     if fa.indirect_abis.get(ra.aux as usize)
                         != fb.indirect_abis.get(rb.aux as usize)
                     {
+                        return None;
+                    }
+                    let ea = fa.extra_slice(ra.a, ra.b);
+                    let eb = fb.extra_slice(rb.a, rb.b);
+                    if ea.len() != eb.len()
+                        || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
+                    {
+                        return None;
+                    }
+                }
+                Opcode::InlineAsm => {
+                    if fa.inline_asms.get(ra.aux as usize) != fb.inline_asms.get(rb.aux as usize) {
                         return None;
                     }
                     let ea = fa.extra_slice(ra.a, ra.b);

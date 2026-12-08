@@ -99,7 +99,7 @@ pub(super) fn assign_colored_slot_offsets(
                         }
                     }
                 }
-                Opcode::Call | Opcode::CallIndirect => {
+                Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
                     func.for_each_operand(v, |op| {
                         if op.is_valid()
                             && op.index() < val_slot.len()
@@ -636,6 +636,7 @@ pub(super) fn compute_loop_vec_plans(
                 match rec.op {
                     Opcode::Call
                     | Opcode::CallIndirect
+                    | Opcode::InlineAsm
                     | Opcode::Simd128
                     | Opcode::FloatIntrinsic
                     | Opcode::HeapAlloc
@@ -1057,6 +1058,7 @@ pub(super) fn compute_loop_xmm_plans(
                 match rec.op {
                     Opcode::Call
                     | Opcode::CallIndirect
+                    | Opcode::InlineAsm
                     | Opcode::SimdWide
                     | Opcode::FloatIntrinsic
                     | Opcode::HeapAlloc

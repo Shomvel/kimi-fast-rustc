@@ -179,7 +179,7 @@ pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
             | MInst::BroadcastVec256 { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }
             | MInst::Trap => {}
-            MInst::InlineAsm { .. } => {
+            MInst::InlineAsm { .. } | MInst::InlineAsmRendered(_) => {
                 // Conservatively mark all spill slots read across inline asm memory effects.
                 for si in 0..spill_offsets.len() {
                     on_access(si, false);

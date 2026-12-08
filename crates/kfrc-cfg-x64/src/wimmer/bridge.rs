@@ -1393,6 +1393,13 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     if mfunc.blocks.is_empty() {
         return Ok(RegAllocStats::default());
     }
+    if mfunc.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, MInst::InlineAsmRendered(_)))
+    }) {
+        return Err("InlineAsmRendered uses linear-scan regalloc".to_owned());
+    }
 
     // 1. Normalize CFG & split critical edges.
     normalize_cfg(mfunc);
@@ -1640,7 +1647,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
             }
             out.push(inst);
         }
-        peephole_phys_block(&mut out, false, rbp_is_frame);
+        peephole_phys_block(&mut out, false, rbp_is_frame, (0, 0));
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,
@@ -2181,6 +2188,7 @@ fn push_inst_operands(
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::MovVecWide { .. }
+        | MInst::InlineAsmRendered(_)
         | MInst::Trap => (0, NO_CLOBBER),
     }
 }
@@ -2397,6 +2405,7 @@ fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::MovVecWide { .. }
+        | MInst::InlineAsmRendered(_)
         | MInst::Trap => {}
         MInst::AluRM { .. } | MInst::ParallelCopy(_) => unreachable!(),
     }
@@ -2515,6 +2524,7 @@ fn visit_inst_uses(inst: &MInst, mut f: impl FnMut(Reg)) {
         | MInst::Jcc { .. }
         | MInst::Ret { .. }
         | MInst::MFence
+        | MInst::InlineAsmRendered(_)
         | MInst::Trap => {}
     }
 }

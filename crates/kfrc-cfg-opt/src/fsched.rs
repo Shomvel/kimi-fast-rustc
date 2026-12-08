@@ -80,6 +80,7 @@ fn for_each_inst_operand(func: &Function, v: ValueId, mut f: impl FnMut(ValueId)
         | Opcode::MakeVariant
         | Opcode::Call
         | Opcode::CallIndirect
+        | Opcode::InlineAsm
         | Opcode::CopyBytes
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
@@ -183,6 +184,7 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         | Opcode::Assume
         | Opcode::Call
         | Opcode::CallIndirect
+        | Opcode::InlineAsm
         | Opcode::HeapAlloc
         | Opcode::HeapFree
         | Opcode::SimdWide => false,

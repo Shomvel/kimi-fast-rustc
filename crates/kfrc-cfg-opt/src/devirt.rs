@@ -471,6 +471,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
             | Opcode::MakeVariant
             | Opcode::Call
             | Opcode::CallIndirect
+            | Opcode::InlineAsm
             | Opcode::CopyBytes
             | Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
