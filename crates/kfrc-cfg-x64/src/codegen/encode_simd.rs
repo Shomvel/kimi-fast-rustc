@@ -4,57 +4,116 @@ use crate::mir::{MemOp, PReg};
 use super::encode_float::*;
 use super::encode_gpr::*;
 
-pub(super) fn emit_simd_load_const64_xmm2(bytes: &mut Vec<u8>, val: u64) {
+pub(super) fn emit_simd_load_const64_xmm(bytes: &mut Vec<u8>, use_vex_128: bool, dst: u8, val: u64) {
     emit_mov_r64_imm64(bytes, PReg::R11, val);
-    emit_mov_xmm_from_gpr(bytes, 2, PReg::R11, false);
-    emit_punpcklqdq(bytes, 2, 2);
+    if use_vex_128 {
+        emit_vex_rr(bytes, 1, 1, 1, 0, 0x6E, dst, 0, PReg::R11 as u8);
+        emit_vex_rr(bytes, 1, 1, 0, 0, 0x6C, dst, dst, dst);
+    } else {
+        emit_mov_xmm_from_gpr(bytes, dst, PReg::R11, false);
+        emit_punpcklqdq(bytes, dst, dst);
+    }
 }
 
+/// Zero-implicit-XMM-clobber 128-bit SIMD encoder (supports legacy SSE2..SSE4.2/AES/PCLMUL/SHA-NI
+/// and AVX 128-bit VEX when `use_vex_128` is set; 7 SHA-NI instructions always stay legacy!).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_simd128_xmm(
     bytes: &mut Vec<u8>,
+    use_vex_128: bool,
     op: Simd128Op,
     dst: u8,
+    lhs: u8,
     rhs: u8,
     bitmask_dst: Option<PReg>,
+    tmp1: Option<u8>,
+    tmp2: Option<u8>,
 ) {
+    // Helper: emit 2-address legacy SSE2 or 3-address VEX 128-bit binary op.
+    let emit_bin = |bytes: &mut Vec<u8>, mmmmm: u8, pp: u8, legacy_pfx: u8, legacy_opc: &[u8], vex_opc: u8, comm: bool| {
+        if use_vex_128 {
+            emit_vex_rr(bytes, mmmmm, pp, 0, 0, vex_opc, dst, lhs, rhs);
+        } else if dst == lhs {
+            emit_sse_rr(bytes, legacy_pfx, legacy_opc, dst, rhs);
+        } else if comm && dst == rhs {
+            emit_sse_rr(bytes, legacy_pfx, legacy_opc, dst, lhs);
+        } else {
+            debug_assert!(
+                dst != rhs,
+                "non-commutative legacy SSE2 {op:?} must have EarlyDef preventing dst == rhs"
+            );
+            emit_movdqa_rr(bytes, false, dst, lhs);
+            emit_sse_rr(bytes, legacy_pfx, legacy_opc, dst, rhs);
+        }
+    };
+    let emit_bin_imm = |bytes: &mut Vec<u8>, mmmmm: u8, pp: u8, legacy_pfx: u8, legacy_opc: &[u8], vex_opc: u8, imm: u8| {
+        if use_vex_128 {
+            emit_vex_rr(bytes, mmmmm, pp, 0, 0, vex_opc, dst, lhs, rhs);
+            bytes.push(imm);
+        } else {
+            if dst != lhs {
+                debug_assert!(dst != rhs, "legacy {op:?} must not alias dst == rhs");
+                emit_movdqa_rr(bytes, false, dst, lhs);
+            }
+            emit_sse_rr(bytes, legacy_pfx, legacy_opc, dst, rhs);
+            bytes.push(imm);
+        }
+    };
+    let emit_sha_bin = |bytes: &mut Vec<u8>, opc: &[u8]| {
+        // SHA-NI instructions have NO VEX form; always legacy `0F 38`/`0F 3A`.
+        if dst != lhs {
+            debug_assert!(dst != rhs, "SHA-NI {op:?} must have EarlyDef preventing dst == rhs");
+            emit_movdqa_rr(bytes, use_vex_128, dst, lhs);
+        }
+        emit_sse_rr(bytes, 0, opc, dst, rhs);
+    };
+
     match op {
-        Simd128Op::BitAnd => emit_sse_rr(bytes, 0x66, &[0x0F, 0xDB], dst, rhs),
-        Simd128Op::BitOr => emit_sse_rr(bytes, 0x66, &[0x0F, 0xEB], dst, rhs),
-        Simd128Op::BitXor => emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], dst, rhs),
-        Simd128Op::Add8 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xFC], dst, rhs),
-        Simd128Op::Add16 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xFD], dst, rhs),
-        Simd128Op::Add32 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xFE], dst, rhs),
-        Simd128Op::Add64 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xD4], dst, rhs),
-        Simd128Op::Sub8 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xF8], dst, rhs),
-        Simd128Op::Sub16 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xF9], dst, rhs),
-        Simd128Op::Sub32 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xFA], dst, rhs),
-        Simd128Op::Sub64 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xFB], dst, rhs),
-        Simd128Op::CmpEq8 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x74], dst, rhs),
-        Simd128Op::CmpEq16 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x75], dst, rhs),
-        Simd128Op::CmpEq32 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x76], dst, rhs),
+        Simd128Op::BitAnd => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xDB], 0xDB, true),
+        Simd128Op::BitOr => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xEB], 0xEB, true),
+        Simd128Op::BitXor => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xEF], 0xEF, true),
+        Simd128Op::Add8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFC], 0xFC, true),
+        Simd128Op::Add16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFD], 0xFD, true),
+        Simd128Op::Add32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFE], 0xFE, true),
+        Simd128Op::Add64 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xD4], 0xD4, true),
+        Simd128Op::Sub8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xF8], 0xF8, false),
+        Simd128Op::Sub16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xF9], 0xF9, false),
+        Simd128Op::Sub32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFA], 0xFA, false),
+        Simd128Op::Sub64 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFB], 0xFB, false),
+        Simd128Op::CmpEq8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x74], 0x74, true),
+        Simd128Op::CmpEq16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x75], 0x75, true),
+        Simd128Op::CmpEq32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x76], 0x76, true),
         Simd128Op::CmpEq64 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x76], dst, rhs); // pcmpeqd dst, rhs
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], 2, dst); // pshufd xmm2, dst, 0xB1
-            bytes.push(0xB1);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xDB], dst, 2); // pand dst, xmm2
+            let t1 = tmp1.expect("Simd128 CmpEq64 requires tmp1");
+            emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x76], 0x76, true); // pcmpeqd dst, lhs, rhs
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x70, t1, 0, dst);
+                bytes.push(0xB1);
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xDB, dst, dst, t1);
+            } else {
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], t1, dst); // pshufd t1, dst, 0xB1
+                bytes.push(0xB1);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xDB], dst, t1); // pand dst, t1
+            }
         }
-        Simd128Op::CmpGtS8 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x64], dst, rhs),
-        Simd128Op::CmpGtS16 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x65], dst, rhs),
-        Simd128Op::CmpGtS32 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x66], dst, rhs),
-        Simd128Op::CmpLtS8 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], 2, rhs); // movdqa xmm2, rhs
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x64], 2, dst); // pcmpgtb xmm2, dst
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], dst, 2); // movdqa dst, xmm2
-        }
-        Simd128Op::CmpLtS16 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], 2, rhs);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x65], 2, dst);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], dst, 2);
-        }
-        Simd128Op::CmpLtS32 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], 2, rhs);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x66], 2, dst);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], dst, 2);
+        Simd128Op::CmpGtS8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x64], 0x64, false),
+        Simd128Op::CmpGtS16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x65], 0x65, false),
+        Simd128Op::CmpGtS32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x66], 0x66, false),
+        Simd128Op::CmpLtS8 | Simd128Op::CmpLtS16 | Simd128Op::CmpLtS32 => {
+            let opc = match op {
+                Simd128Op::CmpLtS8 => 0x64,
+                Simd128Op::CmpLtS16 => 0x65,
+                _ => 0x66,
+            };
+            if use_vex_128 {
+                // `lhs < rhs` == `rhs > lhs`
+                emit_vex_rr(bytes, 1, 1, 0, 0, opc, dst, rhs, lhs);
+            } else {
+                let t1 = tmp1.expect("Simd128 CmpLtS requires tmp1");
+                emit_movdqa_rr(bytes, false, t1, rhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, opc], t1, lhs);
+                emit_movdqa_rr(bytes, false, dst, t1);
+            }
         }
         Simd128Op::CmpGtU8
         | Simd128Op::CmpGtU16
@@ -62,6 +121,8 @@ pub(super) fn emit_simd128_xmm(
         | Simd128Op::CmpLtU8
         | Simd128Op::CmpLtU16
         | Simd128Op::CmpLtU32 => {
+            let t1 = tmp1.expect("Simd128 unsigned cmp requires tmp1");
+            let t2 = tmp2.expect("Simd128 unsigned cmp requires tmp2");
             let (mask, opc, is_lt) = match op {
                 Simd128Op::CmpGtU8 => (0x8080_8080_8080_8080u64, 0x64u8, false),
                 Simd128Op::CmpGtU16 => (0x8000_8000_8000_8000u64, 0x65u8, false),
@@ -70,141 +131,220 @@ pub(super) fn emit_simd128_xmm(
                 Simd128Op::CmpLtU16 => (0x8000_8000_8000_8000u64, 0x65u8, true),
                 _ => (0x8000_0000_8000_0000u64, 0x66u8, true),
             };
-            emit_simd_load_const64_xmm2(bytes, mask);
-            if rhs != 1 {
-                emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], 1, rhs); // movdqa xmm1, rhs
-            }
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], dst, 2); // pxor dst, xmm2
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], 1, 2); // pxor xmm1, xmm2
-            if is_lt {
-                emit_sse_rr(bytes, 0x66, &[0x0F, opc], 1, dst); // pcmpgt xmm1, dst
-                emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], dst, 1); // movdqa dst, xmm1
+            emit_simd_load_const64_xmm(bytes, use_vex_128, t2, mask);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xEF, t1, rhs, t2); // vpxor t1, rhs, mask
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xEF, dst, lhs, t2); // vpxor dst, lhs, mask
+                if is_lt {
+                    emit_vex_rr(bytes, 1, 1, 0, 0, opc, dst, t1, dst);
+                } else {
+                    emit_vex_rr(bytes, 1, 1, 0, 0, opc, dst, dst, t1);
+                }
             } else {
-                emit_sse_rr(bytes, 0x66, &[0x0F, opc], dst, 1); // pcmpgt dst, xmm1
+                emit_movdqa_rr(bytes, false, t1, rhs);
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], dst, t2);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], t1, t2);
+                if is_lt {
+                    emit_sse_rr(bytes, 0x66, &[0x0F, opc], t1, dst);
+                    emit_movdqa_rr(bytes, false, dst, t1);
+                } else {
+                    emit_sse_rr(bytes, 0x66, &[0x0F, opc], dst, t1);
+                }
             }
         }
-        Simd128Op::MinU8 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xDA], dst, rhs),
-        Simd128Op::MaxU8 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xDE], dst, rhs),
+        Simd128Op::MinU8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xDA], 0xDA, true),
+        Simd128Op::MaxU8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xDE], 0xDE, true),
         Simd128Op::MinS8 | Simd128Op::MaxS8 => {
-            emit_simd_load_const64_xmm2(bytes, 0x8080_8080_8080_8080u64);
-            if rhs != 1 {
-                emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], 1, rhs);
-            }
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], dst, 2);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], 1, 2);
+            let t1 = tmp1.expect("Simd128 MinS8/MaxS8 requires tmp1");
+            let t2 = tmp2.expect("Simd128 MinS8/MaxS8 requires tmp2");
             let opc = if op == Simd128Op::MinS8 { 0xDA } else { 0xDE };
-            emit_sse_rr(bytes, 0x66, &[0x0F, opc], dst, 1);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], dst, 2);
+            emit_simd_load_const64_xmm(bytes, use_vex_128, t2, 0x8080_8080_8080_8080u64);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xEF, t1, rhs, t2);
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xEF, dst, lhs, t2);
+                emit_vex_rr(bytes, 1, 1, 0, 0, opc, dst, dst, t1);
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xEF, dst, dst, t2);
+            } else {
+                emit_movdqa_rr(bytes, false, t1, rhs);
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], dst, t2);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], t1, t2);
+                emit_sse_rr(bytes, 0x66, &[0x0F, opc], dst, t1);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xEF], dst, t2);
+            }
         }
         Simd128Op::Bitmask8 => {
             let d = bitmask_dst.unwrap_or(PReg::Rax);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xD7], d as u8, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xD7, d as u8, 0, lhs);
+            } else {
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xD7], d as u8, lhs);
+            }
         }
         Simd128Op::Bitmask16 => {
             let d = bitmask_dst.unwrap_or(PReg::Rax);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x6F], 2, dst); // movdqa xmm2, dst
-            bytes.extend_from_slice(&[0x66, 0x0F, 0x71, 0xE2, 0x0F]); // psraw xmm2, 15
-            bytes.extend_from_slice(&[0x66, 0x0F, 0x63, 0xD2]); // packsswb xmm2, xmm2
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0xD7], d as u8, 2); // pmovmskb d, xmm2
-            emit_alu_ri_w(bytes, false, 4, d, 0xFF); // and d32, 0xff
+            let t1 = tmp1.expect("Simd128 Bitmask16 requires tmp1");
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x71, 4, t1, lhs); // vpsraw t1, lhs, 15
+                bytes.push(0x0F);
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x63, t1, t1, t1); // vpacksswb t1, t1, t1
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0xD7, d as u8, 0, t1); // vpmovmskb d, t1
+            } else {
+                emit_movdqa_rr(bytes, false, t1, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x71], 4, t1); // psraw t1, 15
+                bytes.push(0x0F);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x63], t1, t1); // packsswb t1, t1
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0xD7], d as u8, t1); // pmovmskb d, t1
+            }
+            emit_alu_ri_w(bytes, false, 4, d, 0xFF);
         }
         Simd128Op::Bitmask32 => {
             let d = bitmask_dst.unwrap_or(PReg::Rax);
-            emit_sse_rr(bytes, 0, &[0x0F, 0x50], d as u8, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 0, 0, 0, 0x50, d as u8, 0, lhs);
+            } else {
+                emit_sse_rr(bytes, 0, &[0x0F, 0x50], d as u8, lhs);
+            }
         }
         Simd128Op::Bitmask64 => {
             let d = bitmask_dst.unwrap_or(PReg::Rax);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x50], d as u8, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x50, d as u8, 0, lhs);
+            } else {
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x50], d as u8, lhs);
+            }
         }
-        Simd128Op::Pshufb => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0x00], dst, rhs),
-        Simd128Op::Pclmul00 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0x44], dst, rhs);
-            bytes.push(0x00);
-        }
-        Simd128Op::Pclmul01 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0x44], dst, rhs);
-            bytes.push(0x01);
-        }
-        Simd128Op::Pclmul10 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0x44], dst, rhs);
-            bytes.push(0x10);
-        }
-        Simd128Op::Pclmul11 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0x44], dst, rhs);
-            bytes.push(0x11);
-        }
-        Simd128Op::PsadBw => emit_sse_rr(bytes, 0x66, &[0x0F, 0xF6], dst, rhs),
-        Simd128Op::PmaddUbSw => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0x04], dst, rhs),
-        Simd128Op::PmaddWd => emit_sse_rr(bytes, 0x66, &[0x0F, 0xF5], dst, rhs),
-        Simd128Op::Shl32 => emit_sse_rr(bytes, 0x66, &[0x0F, 0xF2], dst, rhs),
+        Simd128Op::Pshufb => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0x00], 0x00, false),
+        Simd128Op::Pclmul00 => emit_bin_imm(bytes, 3, 1, 0x66, &[0x0F, 0x3A, 0x44], 0x44, 0x00),
+        Simd128Op::Pclmul01 => emit_bin_imm(bytes, 3, 1, 0x66, &[0x0F, 0x3A, 0x44], 0x44, 0x01),
+        Simd128Op::Pclmul10 => emit_bin_imm(bytes, 3, 1, 0x66, &[0x0F, 0x3A, 0x44], 0x44, 0x10),
+        Simd128Op::Pclmul11 => emit_bin_imm(bytes, 3, 1, 0x66, &[0x0F, 0x3A, 0x44], 0x44, 0x11),
+        Simd128Op::PsadBw => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xF6], 0xF6, true),
+        Simd128Op::PmaddUbSw => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0x04], 0x04, false),
+        Simd128Op::PmaddWd => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xF5], 0xF5, true),
+        Simd128Op::Shl32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xF2], 0xF2, false),
         Simd128Op::Splat8 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x60], dst, dst); // punpcklbw dst, dst
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x61], dst, dst); // punpcklwd dst, dst
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], dst, dst); // pshufd dst, dst, 0
-            bytes.push(0x00);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x60, dst, lhs, lhs);
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x61, dst, dst, dst);
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x70, dst, 0, dst);
+                bytes.push(0x00);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x60], dst, dst);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x61], dst, dst);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], dst, dst);
+                bytes.push(0x00);
+            }
         }
         Simd128Op::Splat16 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x61], dst, dst);
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], dst, dst);
-            bytes.push(0x00);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x61, dst, lhs, lhs);
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x70, dst, 0, dst);
+                bytes.push(0x00);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x61], dst, dst);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], dst, dst);
+                bytes.push(0x00);
+            }
         }
         Simd128Op::Splat32 => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], dst, dst);
-            bytes.push(0x00);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x70, dst, 0, lhs);
+                bytes.push(0x00);
+            } else {
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], dst, lhs);
+                bytes.push(0x00);
+            }
         }
-        Simd128Op::Splat64 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x6C], dst, dst),
-        Simd128Op::Palignr(imm) => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0x0F], dst, rhs);
-            bytes.push(imm);
+        Simd128Op::Splat64 => {
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x6C, dst, lhs, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x6C], dst, dst);
+            }
         }
+        Simd128Op::Palignr(imm) => emit_bin_imm(bytes, 3, 1, 0x66, &[0x0F, 0x3A, 0x0F], 0x0F, imm),
         Simd128Op::ShrU16Imm(imm) => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x71], 2, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x71, 2, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x71], 2, dst);
+            }
             bytes.push(imm);
         }
         Simd128Op::Shl16Imm(imm) => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x71], 6, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x71, 6, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x71], 6, dst);
+            }
             bytes.push(imm);
         }
         Simd128Op::ShrU32Imm(imm) => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x72], 2, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x72, 2, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x72], 2, dst);
+            }
             bytes.push(imm);
         }
         Simd128Op::ShrU64Imm(imm) => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 2, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x73, 2, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 2, dst);
+            }
             bytes.push(imm);
         }
-        Simd128Op::Sha1NextE => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xC8], dst, rhs),
-        Simd128Op::Sha1Msg1 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xC9], dst, rhs),
-        Simd128Op::Sha1Msg2 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCA], dst, rhs),
+        Simd128Op::Sha1NextE => emit_sha_bin(bytes, &[0x0F, 0x38, 0xC8]),
+        Simd128Op::Sha1Msg1 => emit_sha_bin(bytes, &[0x0F, 0x38, 0xC9]),
+        Simd128Op::Sha1Msg2 => emit_sha_bin(bytes, &[0x0F, 0x38, 0xCA]),
         Simd128Op::Sha1Rnds4(imm) => {
-            emit_sse_rr(bytes, 0, &[0x0F, 0x3A, 0xCC], dst, rhs);
+            emit_sha_bin(bytes, &[0x0F, 0x3A, 0xCC]);
             bytes.push(imm);
         }
-        Simd128Op::Sha256Rnds2 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCB], dst, rhs),
-        Simd128Op::Sha256Msg1 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCC], dst, rhs),
-        Simd128Op::Sha256Msg2 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCD], dst, rhs),
-        Simd128Op::AesImc => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDB], dst, dst),
-        Simd128Op::AesEnc => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDC], dst, rhs),
-        Simd128Op::AesEncLast => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDD], dst, rhs),
-        Simd128Op::AesDec => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDE], dst, rhs),
-        Simd128Op::AesDecLast => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDF], dst, rhs),
+        Simd128Op::Sha256Rnds2 => emit_sha_bin(bytes, &[0x0F, 0x38, 0xCB]),
+        Simd128Op::Sha256Msg1 => emit_sha_bin(bytes, &[0x0F, 0x38, 0xCC]),
+        Simd128Op::Sha256Msg2 => emit_sha_bin(bytes, &[0x0F, 0x38, 0xCD]),
+        Simd128Op::AesImc => {
+            if use_vex_128 {
+                emit_vex_rr(bytes, 2, 1, 0, 0, 0xDB, dst, 0, lhs);
+            } else {
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDB], dst, lhs);
+            }
+        }
+        Simd128Op::AesEnc => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0xDC], 0xDC, false),
+        Simd128Op::AesEncLast => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0xDD], 0xDD, false),
+        Simd128Op::AesDec => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0xDE], 0xDE, false),
+        Simd128Op::AesDecLast => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0xDF], 0xDF, false),
         Simd128Op::AesKeygenAssist(imm) => {
-            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0xDF], dst, dst);
+            if use_vex_128 {
+                emit_vex_rr(bytes, 3, 1, 0, 0, 0xDF, dst, 0, lhs);
+            } else {
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0xDF], dst, lhs);
+            }
             bytes.push(imm);
         }
         Simd128Op::VcvtPh2Ps => {
-            // VEX.128.66.0F38.W0 13 /r: VCVTPH2PS xmm_dst, xmm_src
-            emit_vex_rr(bytes, 2, 1, 0, 0, 0x13, dst, 0, dst);
+            emit_vex_rr(bytes, 2, 1, 0, 0, 0x13, dst, 0, lhs);
         }
         Simd128Op::VcvtPs2Ph(imm) => {
             // VEX.128.66.0F3A.W0 1D /r ib: VCVTPS2PH xmm_dst(rm), xmm_src(reg), imm8
-            emit_vex_rr(bytes, 3, 1, 0, 0, 0x1D, dst, 0, dst);
+            emit_vex_rr(bytes, 3, 1, 0, 0, 0x1D, lhs, 0, dst);
             bytes.push(imm);
         }
-        Simd128Op::PackSsDw => emit_sse_rr(bytes, 0x66, &[0x0F, 0x6B], dst, rhs),
-        Simd128Op::PackSsWb => emit_sse_rr(bytes, 0x66, &[0x0F, 0x63], dst, rhs),
-        Simd128Op::PackUsWb => emit_sse_rr(bytes, 0x66, &[0x0F, 0x67], dst, rhs),
-        Simd128Op::PackUsDw => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0x2B], dst, rhs),
+        Simd128Op::PackSsDw => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x6B], 0x6B, false),
+        Simd128Op::PackSsWb => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x63], 0x63, false),
+        Simd128Op::PackUsWb => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x67], 0x67, false),
+        Simd128Op::PackUsDw => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0x2B], 0x2B, false),
         Simd128Op::Perm2x128(_) => {
             unreachable!("Perm2x128 is only valid for 256-bit SimdWide")
         }

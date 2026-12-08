@@ -174,6 +174,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::JumpTable { .. }
             | MInst::Ret { .. }
             | MInst::MFence
+            | MInst::ZeroXmm { .. }
             | MInst::MovToXmm { .. }
             | MInst::MovHiToXmm { .. }
             | MInst::MovFromXmm { .. }
@@ -181,9 +182,12 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::MovXmm { .. }
             | MInst::FloatBinOpXmm { .. }
             | MInst::FloatCmpXmm { .. }
-            | MInst::FloatCastXmm { .. }
+            | MInst::FloatToFloatXmm { .. }
+            | MInst::IntToFloatXmm { .. }
+            | MInst::FloatToIntXmm { .. }
             | MInst::FloatUnaryXmm { .. }
             | MInst::Simd128Xmm { .. }
+            | MInst::ParallelCopyXmm(_)
             | MInst::MovVecWide { .. }
             | MInst::BroadcastVec256 { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }

@@ -760,7 +760,8 @@ pub(crate) fn peephole_phys_block(
                     | MInst::MovFromXmm { dst, .. }
                     | MInst::MovHiFromXmm { dst, .. }
                     | MInst::FloatCmpXmm { dst, .. }
-                    | MInst::FloatCastXmm { dst, .. } => Some(*dst),
+                    | MInst::FloatToIntXmm { dst, .. } => Some(*dst),
+                    MInst::IntToFloatXmm { tmp_gpr: Some(tmp), .. } => Some(*tmp),
                     MInst::Simd128Xmm {
                         bitmask_dst: Some(dst),
                         ..
@@ -779,7 +780,8 @@ pub(crate) fn peephole_phys_block(
                     MInst::AluRR { .. }
                         | MInst::CMov { .. }
                         | MInst::FloatCmpXmm { .. }
-                        | MInst::FloatCastXmm { .. }
+                        | MInst::IntToFloatXmm { .. }
+                        | MInst::FloatToIntXmm { .. }
                         | MInst::Simd128Xmm { .. }
                         | MInst::BitOp { .. }
                         | MInst::Bswap { .. }
@@ -1072,8 +1074,14 @@ pub(crate) fn peephole_phys_block(
             MInst::MovFromXmm { dst, is_f32, .. } => {
                 set_z(&mut zext32, *dst, *is_f32);
             }
-            MInst::MovHiFromXmm { dst, .. } | MInst::FloatCastXmm { dst, .. } => {
+            MInst::MovHiFromXmm { dst, .. } | MInst::FloatToIntXmm { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
+                set_z(&mut zext32, Reg::Phys(PReg::R11), false);
+            }
+            MInst::IntToFloatXmm { tmp_gpr, .. } => {
+                if let Some(t) = tmp_gpr {
+                    set_z(&mut zext32, *t, false);
+                }
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
             }
             MInst::FloatCmpXmm { dst, .. } => {
@@ -1116,6 +1124,7 @@ mod tests {
             },
             MInst::Ret {
                 ret_regs: vec![PReg::Rax],
+                ret_xmms: Vec::new(),
             },
         ];
         peephole_phys_block(&mut insts, false, Some(PReg::Rbp), (0, 0));
@@ -1132,6 +1141,7 @@ mod tests {
             remat_consts: Default::default(),
             reg_hints: Default::default(),
             entry_bindings: Default::default(),
+            entry_bindings_xmm: Default::default(),
             local_frame_bytes: 16,
             used_callee_saved: Vec::new(),
             total_frame_bytes: 16,

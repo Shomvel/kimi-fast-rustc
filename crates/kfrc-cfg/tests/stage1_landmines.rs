@@ -667,6 +667,7 @@ fn test_stage1_l31_tls_r12_emits_mandatory_sib() {
                 },
                 MInst::Ret {
                     ret_regs: vec![PReg::Rax],
+                    ret_xmms: Vec::new(),
                 },
             ],
         }],
@@ -675,6 +676,7 @@ fn test_stage1_l31_tls_r12_emits_mandatory_sib() {
         remat_consts: HashMap::default(),
         reg_hints: HashMap::default(),
         entry_bindings: HashMap::default(),
+        entry_bindings_xmm: HashMap::default(),
         local_frame_bytes: 0,
         used_callee_saved: Vec::new(),
         total_frame_bytes: 0,
@@ -773,6 +775,7 @@ fn test_stage1_l32_l45_cross_block_eflags_preserves_cf() {
                     },
                     MInst::Ret {
                         ret_regs: vec![PReg::Rax],
+                        ret_xmms: Vec::new(),
                     },
                 ],
             },
@@ -782,6 +785,7 @@ fn test_stage1_l32_l45_cross_block_eflags_preserves_cf() {
         remat_consts: HashMap::default(),
         reg_hints: HashMap::default(),
         entry_bindings: HashMap::default(),
+        entry_bindings_xmm: HashMap::default(),
         local_frame_bytes: 0,
         used_callee_saved: Vec::new(),
         total_frame_bytes: 0,

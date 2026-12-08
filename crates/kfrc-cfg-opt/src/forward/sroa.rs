@@ -1,9 +1,17 @@
 use super::*;
 
-/// Return `(byte_size, is_signed)` if `ty` fits in one scalar/pointer register.
-pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool)> {
+/// Return `(byte_size, is_signed, is_float)` if `ty` fits in one scalar/pointer register.
+/// L6: Separates `is_float` so `u64`/`f64` (`u32`/`f32`) are NEVER forwarded with bare `Copy`!
+pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool, bool)> {
+    if let TypeShape::Float { bits } = func.types.shape(ty) {
+        return match *bits {
+            32 => Some((4, false, true)),
+            64 => Some((8, false, true)),
+            _ => None,
+        };
+    }
     if let Some((bits, signed)) = func.scalar_int_info(ty) {
-        return Some((bits.div_ceil(8).clamp(1, 8) as u32, signed));
+        return Some((bits.div_ceil(8).clamp(1, 8) as u32, signed, false));
     }
     if matches!(
         func.types.shape(ty),
@@ -13,7 +21,7 @@ pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool)
     ) && let Some(sa) = func.types.size_align(ty)
         && sa.size <= 8
     {
-        return Some((sa.size.max(1) as u32, false));
+        return Some((sa.size.max(1) as u32, false, false));
     }
     // Single-register transparent wrappers (`MaybeUninit<usize>`, `ManuallyDrop<T>`,
     // `NonZero<usize>`, `NonNull<T>`) AND 2-word register-pair values (`&[T]`, `&str`,
@@ -21,7 +29,7 @@ pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool)
     if let Some(sa) = func.types.size_align(ty)
         && (matches!(sa.size, 1 | 2 | 4 | 8) || (sa.size > 8 && sa.size <= 16))
     {
-        return Some((sa.size as u32, false));
+        return Some((sa.size as u32, false, false));
     }
     None
 }
@@ -309,7 +317,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     let val_id = ValueId(rec.b);
                     let val_ty = func.ty(val_id);
                     let val_op = func.inst(val_id).op;
-                    if single_reg_layout(func, val_ty) == Some((16, false))
+                    if single_reg_layout(func, val_ty) == Some((16, false, false))
                         && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
                         && slot_acc[si]
                             .iter()
@@ -350,7 +358,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     && let Some(off) = base_off.checked_add(rec.aux)
                 {
                     let load_ty = func.ty(v);
-                    if single_reg_layout(func, load_ty) == Some((16, false))
+                    if single_reg_layout(func, load_ty) == Some((16, false, false))
                         && slot_acc[si]
                             .iter()
                             .any(|&(o, s, _)| s <= 8 && o < off + 16 && o + s > off)
@@ -1143,7 +1151,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             });
             let can_fill_undef = !has_field_escapes
                 && !has_cold_escapes
-                && matches!(slot_layout, Some((1 | 2 | 4 | 8, _)))
+                && matches!(slot_layout, Some((1 | 2 | 4 | 8, _, _)))
                 && live_in_count <= 3
                 && !live_in_hits_loop_header
                 && !live_in[0];
@@ -1160,10 +1168,13 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             // `u8`, or `Option<&T>` mixing `&T` and `usize`), or when filling an uninitialized
             // local slot path with `Const(0)`, NEVER give the join `BlockParam` a narrow-validity
             // type (`bool` / `&T` / `NonNull` / `char`) or its `type_value_fact`!
-            // Widen to the neutral raw integer type of the same `(size, signed)` instead.
+            // Widen to the neutral raw integer type of the same `(size, signed)` instead,
+            // while preserving `TypeShape::Float` in Bank 1 (L6).
             let (phi_ty, bp_fact) = if all_same_ty {
                 (slot_ty, type_value_fact(func, slot_ty))
-            } else if let Some((sz, signed)) = slot_layout {
+            } else if let Some((_, _, true)) = slot_layout {
+                (slot_ty, ValueFact::Unknown)
+            } else if let Some((sz, signed, false)) = slot_layout {
                 let signed = if needs_undef_zero { false } else { signed };
                 let neutral = match sz {
                     1 => func.types.intern(

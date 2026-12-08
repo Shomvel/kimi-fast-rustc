@@ -72,6 +72,23 @@ if [ "$stage" -ge 1 ]; then
     fi
 fi
 
+if [ "$stage" -ge 2 ]; then
+    # Stage 2a guards: block-local XMM cache, LoopXmmPlan, and legacy linear-scan allocator deleted
+    if [ -e crates/kfrc-cfg-x64/src/isel/xmm.rs ]; then
+        echo "GUARD FAIL: crates/kfrc-cfg-x64/src/isel/xmm.rs must be deleted in Stage 2a" >&2
+        fail=1
+    else
+        echo "GUARD OK: isel/xmm.rs deleted"
+    fi
+    if [ -e crates/kfrc-cfg-x64/src/regalloc/rewrite.rs ]; then
+        echo "GUARD FAIL: crates/kfrc-cfg-x64/src/regalloc/rewrite.rs must be deleted in Stage 2a" >&2
+        fail=1
+    else
+        echo "GUARD OK: legacy regalloc/rewrite.rs deleted"
+    fi
+    check_absent "zero LoopXmmPlan remnants in kfrc-cfg-x64" 'LoopXmmPlan|compute_loop_xmm_plans|val_to_xmm|xmm_owner' crates/kfrc-cfg-x64/src/
+fi
+
 if [ "$stage" -ge 3 ]; then
     if grep -q 'kfrc-cfg-opt' crates/kfrc-cfg-x64/Cargo.toml; then
         echo "GUARD FAIL: kfrc-cfg-x64 must not depend on kfrc-cfg-opt" >&2

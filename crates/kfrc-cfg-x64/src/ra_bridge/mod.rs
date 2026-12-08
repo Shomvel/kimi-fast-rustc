@@ -67,6 +67,14 @@ fn to_wxmm(x: u8) -> WPReg {
 }
 
 #[inline]
+fn to_wxmm_op(x: XmmOperand) -> WReg {
+    match x {
+        XmmOperand::Phys(p) => WReg::preg(to_wxmm(p.0)),
+        XmmOperand::Virt(v) => WReg::vreg(WVReg(v.0)),
+    }
+}
+
+#[inline]
 fn from_wxmm(p: WPReg) -> u8 {
     debug_assert!(p.0 >= 16 && p.0 < 32, "expected Bank-1 WPReg, got {p:?}");
     p.0 - 16
@@ -138,6 +146,8 @@ enum RematKind {
     Slot(i32),
     /// 1-input `Lea(base, disp)` / `Add(base, imm)` rematerialization.
     AddBase(i32),
+    /// Bank-1 zero vector/float rematerialization (`pxor`/`vpxor`).
+    VecZero(RegClass),
 }
 
 /// Main entry point: allocate registers on `mfunc` using Forge's Wimmer live-range
@@ -274,6 +284,21 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
 
     let call_clobber_id = ra.add_clobber_set(caller_saved_set());
     let div_clobber_id = ra.add_clobber_set(div_clobber_set());
+    // Compute exact `use_vex_128` matching `encode.rs` so `push_inst_operands` knows whether
+    // non-commutative 128-bit SSE2 ops need `EarlyDef` (`!use_vex_128`) or have 3-operand VEX.
+    let uses_wide_vec = mfunc.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i,
+                MInst::LoadVecWide { .. }
+                    | MInst::StoreVecWide { .. }
+                    | MInst::MovVecWide { .. }
+                    | MInst::BroadcastVec256 { .. }
+                    | MInst::SimdWideXmm { .. }
+            )
+        })
+    });
+    let use_vex_128 = uses_wide_vec && mfunc.func_allows_avx;
 
     for bi in 0..n_blocks {
         ra.block_cold[bi] = mfunc.blocks[bi].is_cold;
@@ -339,6 +364,12 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                     ra.remat_base[v.0 as usize] = WVReg(b.0);
                     remat_info[v.0 as usize] = RematKind::AddBase(*imm);
                 }
+                MInst::ZeroXmm {
+                    dst: XmmOperand::Virt(v),
+                } => {
+                    ra.remat[v.0 as usize] = true;
+                    remat_info[v.0 as usize] = RematKind::VecZero(ra.vreg_class[v.0 as usize]);
+                }
                 _ => {}
             }
 
@@ -352,6 +383,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                 div_clobber_id,
                 is_final_diverging_call,
                 can_use_rsp_frame,
+                use_vex_128,
             );
             ra.add_inst(op_start, flags, clobber);
         }

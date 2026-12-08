@@ -6,7 +6,7 @@
 //! with zero stack usage and zero callee-saved registers!
 
 use kfrc_body::fx_hash::HashMap;
-use kfrc_body::{BinaryOp, CodeRelocation, CodeRelocationKind, EncodedFunction};
+use kfrc_body::{CodeRelocation, CodeRelocationKind, EncodedFunction};
 
 pub use crate::eval::eval_machine;
 use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg, Reg, XmmOperand};
@@ -1594,48 +1594,55 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 MInst::MFence => {
                     bytes.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
                 }
+                MInst::ZeroXmm { dst } => {
+                    emit_zero_xmm(&mut bytes, use_vex_128, dst.to_phys().0);
+                }
                 MInst::MovToXmm { xmm, src, is_f32 } => {
+                    let x = xmm.to_phys().0;
                     if use_vex_128 {
-                        emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x6E, *xmm, 0, phys(*src) as u8);
+                        emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x6E, x, 0, phys(*src) as u8);
                     } else {
-                        emit_mov_xmm_from_gpr(&mut bytes, *xmm, phys(*src), *is_f32);
+                        emit_mov_xmm_from_gpr(&mut bytes, x, phys(*src), *is_f32);
                     }
                 }
-                MInst::MovHiToXmm { xmm, src } => {
-                    let sc = if *xmm == 2 { 15 } else { 2 };
+                MInst::MovHiToXmm { dst, lo, src, tmp } => {
+                    let d = dst.to_phys().0;
+                    let l = lo.to_phys().0;
+                    let t = tmp.to_phys().0;
+                    debug_assert!(t != l && t != d, "MovHiToXmm tmp must be EarlyDef distinct from lo/dst");
                     if use_vex_128 {
-                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x6E, sc, 0, phys(*src) as u8);
-                        emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6C, *xmm, *xmm, sc);
+                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x6E, t, 0, phys(*src) as u8);
+                        emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6C, d, l, t);
                     } else {
-                        emit_mov_xmm_from_gpr(&mut bytes, sc, phys(*src), false);
-                        emit_punpcklqdq(&mut bytes, *xmm, sc);
+                        emit_movdqa_rr(&mut bytes, false, d, l);
+                        emit_mov_xmm_from_gpr(&mut bytes, t, phys(*src), false);
+                        emit_punpcklqdq(&mut bytes, d, t);
                     }
                 }
                 MInst::MovFromXmm { dst, xmm, is_f32 } => {
+                    let x = xmm.to_phys().0;
                     if use_vex_128 {
-                        emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x7E, *xmm, 0, phys(*dst) as u8);
+                        emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x7E, x, 0, phys(*dst) as u8);
                     } else {
-                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), *xmm, *is_f32);
+                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), x, *is_f32);
                     }
                 }
-                MInst::MovHiFromXmm { dst, xmm } => {
-                    let sc = if *xmm == 2 { 15 } else { 2 };
+                MInst::MovHiFromXmm { dst, xmm, tmp } => {
+                    let x = xmm.to_phys().0;
+                    let t = tmp.to_phys().0;
                     if use_vex_128 {
-                        emit_vex_rr(&mut bytes, 1, 0, 0, 0, 0x12, sc, sc, *xmm);
-                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x7E, sc, 0, phys(*dst) as u8);
+                        // VEX.128.66.0F.WIG 70 /r ib: vpshufd t, x, 0xEE; vmovq dst, t
+                        emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x70, t, 0, x);
+                        bytes.push(0xEE);
+                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x7E, t, 0, phys(*dst) as u8);
                     } else {
-                        emit_movhlps(&mut bytes, sc, *xmm);
-                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), sc, false);
+                        emit_sse_rr(&mut bytes, 0x66, &[0x0F, 0x70], t, x);
+                        bytes.push(0xEE);
+                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), t, false);
                     }
                 }
                 MInst::MovXmm { dst, src } => {
-                    if *dst != *src {
-                        if use_vex_128 {
-                            emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6F, *dst, 0, *src);
-                        } else {
-                            emit_sse_rr(&mut bytes, 0x66, &[0x0F, 0x6F], *dst, *src);
-                        }
-                    }
+                    emit_movdqa_rr(&mut bytes, use_vex_128, dst.to_phys().0, src.to_phys().0);
                 }
                 MInst::LoadFloat { dst, mem, is_f32 } => {
                     let x = match *dst {
@@ -1686,21 +1693,23 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     }
                 }
                 MInst::LoadXmm128 { xmm, mem } => {
+                    let x = xmm.to_phys().0;
                     if use_vex_128 {
                         // VEX.128.F3.0F.WIG 6F /r: vmovdqu xmm, [mem] (avoids 70-cycle AVX-SSE stall!)
-                        emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x6F, *xmm, 0, *mem);
+                        emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x6F, x, 0, *mem);
                     } else {
                         bytes.push(0xF3);
-                        emit_mem_op(&mut bytes, false, &[0x0F, 0x6F], *xmm, *mem);
+                        emit_mem_op(&mut bytes, false, &[0x0F, 0x6F], x, *mem);
                     }
                 }
                 MInst::StoreXmm128 { mem, xmm } => {
+                    let x = xmm.to_phys().0;
                     if use_vex_128 {
                         // VEX.128.F3.0F.WIG 7F /r: vmovdqu [mem], xmm (avoids 70-cycle AVX-SSE stall!)
-                        emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x7F, *xmm, 0, *mem);
+                        emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x7F, x, 0, *mem);
                     } else {
                         bytes.push(0xF3);
-                        emit_mem_op(&mut bytes, false, &[0x0F, 0x7F], *xmm, *mem);
+                        emit_mem_op(&mut bytes, false, &[0x0F, 0x7F], x, *mem);
                     }
                 }
                 MInst::BroadcastVec256 { dst, src } => {
@@ -1762,17 +1771,18 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     op,
                     is_f32,
                     dst,
+                    lhs,
                     rhs,
                 } => {
-                    let pfx = if *is_f32 { 0xF3 } else { 0xF2 };
-                    let opc = match op {
-                        BinaryOp::Add => 0x58,
-                        BinaryOp::Sub => 0x5C,
-                        BinaryOp::Mul => 0x59,
-                        BinaryOp::Div => 0x5E,
-                        _ => 0x58,
-                    };
-                    emit_sse_rr(&mut bytes, pfx, &[0x0F, opc], *dst, *rhs);
+                    emit_float_binop_xmm(
+                        &mut bytes,
+                        use_vex_128,
+                        *op,
+                        *is_f32,
+                        dst.to_phys().0,
+                        lhs.to_phys().0,
+                        rhs.to_phys().0,
+                    );
                 }
                 MInst::FloatCmpXmm {
                     op,
@@ -1781,38 +1791,112 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     lhs,
                     rhs,
                 } => {
-                    emit_float_cmp_xmm(&mut bytes, *op, *is_f32, phys(*dst), *lhs, *rhs);
+                    emit_float_cmp_xmm(
+                        &mut bytes,
+                        use_vex_128,
+                        *op,
+                        *is_f32,
+                        phys(*dst),
+                        lhs.to_phys().0,
+                        rhs.to_phys().0,
+                    );
                 }
-                MInst::FloatCastXmm {
-                    kind,
+                MInst::FloatToFloatXmm {
+                    src_is_f32,
+                    dst_is_f32,
+                    dst,
+                    src,
+                } => {
+                    emit_float_to_float_xmm(
+                        &mut bytes,
+                        use_vex_128,
+                        *src_is_f32,
+                        *dst_is_f32,
+                        dst.to_phys().0,
+                        src.to_phys().0,
+                    );
+                }
+                MInst::IntToFloatXmm {
                     src_bits,
                     src_signed,
+                    dst_is_f32,
+                    dst,
+                    src,
+                    tmp_gpr,
+                } => {
+                    emit_int_to_float_xmm(
+                        &mut bytes,
+                        use_vex_128,
+                        *src_bits,
+                        *src_signed,
+                        *dst_is_f32,
+                        dst.to_phys().0,
+                        phys(*src),
+                        tmp_gpr.map(phys),
+                    );
+                }
+                MInst::FloatToIntXmm {
+                    src_is_f32,
                     dst_bits,
                     dst_signed,
                     dst,
                     src,
+                    tmp_xmm1,
+                    tmp_xmm2,
                 } => {
-                    emit_float_cast_xmm(
+                    emit_float_to_int_xmm(
                         &mut bytes,
-                        *kind,
-                        *src_bits,
-                        *src_signed,
+                        use_vex_128,
+                        *src_is_f32,
                         *dst_bits,
                         *dst_signed,
                         phys(*dst),
-                        phys(*src),
+                        src.to_phys().0,
+                        tmp_xmm1.map(|x| x.to_phys().0),
+                        tmp_xmm2.map(|x| x.to_phys().0),
                     );
                 }
-                MInst::FloatUnaryXmm { op, is_f32 } => {
-                    emit_float_unary_xmm(&mut bytes, *op, *is_f32);
+                MInst::FloatUnaryXmm {
+                    op,
+                    is_f32,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    emit_float_unary_xmm(
+                        &mut bytes,
+                        use_vex_128,
+                        *op,
+                        *is_f32,
+                        dst.to_phys().0,
+                        lhs.to_phys().0,
+                        rhs.map(|x| x.to_phys().0),
+                    );
                 }
                 MInst::Simd128Xmm {
                     op,
                     dst,
+                    lhs,
                     rhs,
                     bitmask_dst,
+                    tmp1,
+                    tmp2,
+                    ..
                 } => {
-                    emit_simd128_xmm(&mut bytes, *op, *dst, *rhs, bitmask_dst.map(phys));
+                    emit_simd128_xmm(
+                        &mut bytes,
+                        use_vex_128,
+                        *op,
+                        dst.to_phys().0,
+                        lhs.to_phys().0,
+                        rhs.to_phys().0,
+                        bitmask_dst.map(phys),
+                        tmp1.map(|x| x.to_phys().0),
+                        tmp2.map(|x| x.to_phys().0),
+                    );
+                }
+                MInst::ParallelCopyXmm(_) => {
+                    unreachable!("ParallelCopyXmm must be eliminated during SSA construction")
                 }
                 MInst::InlineAsm {
                     code,

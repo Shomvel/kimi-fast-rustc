@@ -2,7 +2,7 @@
 //! register/memory operand iterators (single source of truth shared by `isel`, `regalloc`, `encode`).
 
 use kfrc_body::fx_hash::HashMap;
-use kfrc_body::{BinaryOp, BitCountKind, CastKind, FloatIntrinsic, Simd128Op};
+use kfrc_body::{BinaryOp, BitCountKind, FloatIntrinsic, Simd128Op};
 
 /// Virtual register before register allocation (`VReg(0..)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -203,6 +203,8 @@ pub enum AluOp {
 pub enum MAsmXmmIn {
     /// Load 32/64-bit scalar GPR into low lane of `xmm`.
     FromGpr { xmm: u8, src: Reg, is_f32: bool },
+    /// Move a Bank-1 `XmmOperand` (Float/Vec128) into physical `xmm`.
+    FromXmm { xmm: u8, src: XmmOperand },
     /// Load 128-bit or 256-bit vector from `[rbp - slot_offset]` into `xmm`/`ymm`.
     FromSlot { xmm: u8, slot_offset: i32, bytes: u8 },
 }
@@ -304,8 +306,14 @@ pub enum MInst {
     CallDirect {
         symbol: String,
         args: Vec<Reg>,
+        /// Overflow 8-byte stack arguments placed at `[rsp + si*8]` (both >6 GPR and >8 XMM args).
+        stack_args: Vec<Reg>,
         ret: Option<Reg>,
         ret2: Option<Reg>,
+        /// Bank-1 XMM argument pairs `(phys_xmm_idx, src_operand)` (SysV `xmm0..7` or libm `xmm0..2`).
+        xmm_args: Vec<(u8, XmmOperand)>,
+        /// Bank-1 XMM return pairs `(phys_xmm_idx, dst_operand)` (`xmm0..1`).
+        xmm_rets: Vec<(u8, XmmOperand)>,
         has_wide_vec_arg: bool,
         /// L44: For SysV C variadic calls (`c_variadic == true`), holds the count of
         /// XMM/YMM vector arguments (`0..=8`) to materialize into `%al` before `call`.
@@ -315,6 +323,8 @@ pub enum MInst {
     TailCallDirect {
         symbol: String,
         args: Vec<Reg>,
+        /// Bank-1 XMM argument pairs `(phys_xmm_idx, src_operand)` (`xmm0..7`).
+        xmm_args: Vec<(u8, XmmOperand)>,
         has_wide_vec_arg: bool,
         /// L44: SysV C variadic `%al` vector argument count (`0..=8`), if variadic.
         varargs_al: Option<u8>,
@@ -322,73 +332,131 @@ pub enum MInst {
     CallIndirect {
         target: Reg,
         args: Vec<Reg>,
+        /// Overflow 8-byte stack arguments placed at `[rsp + si*8]` (both >6 GPR and >8 XMM args).
+        stack_args: Vec<Reg>,
         ret: Option<Reg>,
         ret2: Option<Reg>,
+        /// Bank-1 XMM argument pairs `(phys_xmm_idx, src_operand)` (`xmm0..7`).
+        xmm_args: Vec<(u8, XmmOperand)>,
+        /// Bank-1 XMM return pairs `(phys_xmm_idx, dst_operand)` (`xmm0..1`).
+        xmm_rets: Vec<(u8, XmmOperand)>,
         has_wide_vec_arg: bool,
         /// L44: SysV C variadic `%al` vector argument count (`0..=8`), if variadic.
         varargs_al: Option<u8>,
     },
-    /// Parallel copy emitted for CFG block-argument edges before branching.
+    /// Parallel copy emitted for GPR CFG block-argument edges before branching.
     ParallelCopy(Vec<(Reg, Reg)>),
+    /// Parallel copy emitted for Bank-1 XMM CFG block-argument edges / ABI moves.
+    ParallelCopyXmm(Vec<(XmmOperand, XmmOperand)>),
     Jmp { target: u32 },
     Jcc { cc: CondCode, target: u32 },
     /// Dense RIP-relative 32-bit offset jump table (`0 <= idx < targets.len()`, clobbers `tmp` & `R11`).
     JumpTable { idx: Reg, tmp: Reg, targets: Vec<u32> },
-    Ret { ret_regs: Vec<PReg> },
+    Ret {
+        ret_regs: Vec<PReg>,
+        ret_xmms: Vec<XmmReg>,
+    },
     /// Hardware memory fence (`mfence`, 3 bytes: `0f ae f0`), zero register clobbers!
     MFence,
+    /// Zero a 128-bit XMM register (`pxor dst, dst` / `vpxor dst, dst, dst`).
+    ZeroXmm { dst: XmmOperand },
     /// Move 32/64-bit GPR bits into `xmm` (low lane) for float/SIMD/SysV ABI.
-    MovToXmm { xmm: u8, src: Reg, is_f32: bool },
-    /// Insert 64-bit GPR bits into high 64-bit lane of `xmm` (`punpcklqdq`).
-    MovHiToXmm { xmm: u8, src: Reg },
+    MovToXmm { xmm: XmmOperand, src: Reg, is_f32: bool },
+    /// Insert 64-bit GPR bits into high 64-bit lane of `lo`, writing `dst` (`punpcklqdq`).
+    /// Uses explicit `EarlyDef` `tmp` (zero implicit `xmm2`/`xmm15` clobber).
+    MovHiToXmm {
+        dst: XmmOperand,
+        lo: XmmOperand,
+        src: Reg,
+        tmp: XmmOperand,
+    },
     /// Extract 32/64-bit low lane of `xmm` into GPR.
-    MovFromXmm { dst: Reg, xmm: u8, is_f32: bool },
-    /// Extract high 64-bit lane of `xmm` into GPR (`movhlps` + `movq`).
-    MovHiFromXmm { dst: Reg, xmm: u8 },
-    /// Register-to-register 128-bit XMM move (`movdqa dst, src`).
-    MovXmm { dst: u8, src: u8 },
+    MovFromXmm { dst: Reg, xmm: XmmOperand, is_f32: bool },
+    /// Extract high 64-bit lane of `xmm` into GPR (`pshufd tmp, xmm, 0xEE` + `movq dst, tmp`).
+    /// Uses explicit `EarlyDef` `tmp` (zero implicit `xmm2`/`xmm15` clobber).
+    MovHiFromXmm {
+        dst: Reg,
+        xmm: XmmOperand,
+        tmp: XmmOperand,
+    },
+    /// Register-to-register 128-bit XMM move (`movdqa dst, src` / `vmovdqa`).
+    MovXmm { dst: XmmOperand, src: XmmOperand },
     /// Scalar 32-bit (`movss`/`vmovss`) or 64-bit (`movsd`/`vmovsd`) float memory load into XMM.
     /// Bank-1 `Float` spill slots always use `is_f32: false` (8B `movsd`/`vmovsd`).
     LoadFloat { dst: XmmOperand, mem: MemOp, is_f32: bool },
     /// Scalar 32-bit (`movss`/`vmovss`) or 64-bit (`movsd`/`vmovsd`) float memory store from XMM.
     StoreFloat { src: XmmOperand, mem: MemOp, is_f32: bool },
-    /// Direct 128-bit unaligned memory load into XMM (`movdqu xmm, [mem]`).
-    LoadXmm128 { xmm: u8, mem: MemOp },
-    /// Direct 128-bit unaligned store from XMM to memory (`movdqu [mem], xmm`).
-    StoreXmm128 { mem: MemOp, xmm: u8 },
-    /// Scalar SSE2 float binary op on `dst = dst op rhs` (`Add`/`Sub`/`Mul`/`Div`).
+    /// Direct 128-bit unaligned memory load into XMM (`movdqu xmm, [mem]` / `vmovdqu`).
+    LoadXmm128 { xmm: XmmOperand, mem: MemOp },
+    /// Direct 128-bit unaligned store from XMM to memory (`movdqu [mem], xmm` / `vmovdqu`).
+    StoreXmm128 { mem: MemOp, xmm: XmmOperand },
+    /// Scalar SSE2/VEX float binary op `dst = lhs op rhs` (`Add`/`Sub`/`Mul`/`Div`).
     FloatBinOpXmm {
         op: BinaryOp,
         is_f32: bool,
-        dst: u8,
-        rhs: u8,
+        dst: XmmOperand,
+        lhs: XmmOperand,
+        rhs: XmmOperand,
     },
-    /// Scalar SSE2 IEEE-754 float comparison `lhs cmp rhs` -> boolean `0/1` in `dst`.
+    /// Scalar SSE2/VEX IEEE-754 float comparison `lhs cmp rhs` -> boolean `0/1` in GPR `dst`.
     FloatCmpXmm {
         op: BinaryOp,
         is_f32: bool,
         dst: Reg,
-        lhs: u8,
-        rhs: u8,
+        lhs: XmmOperand,
+        rhs: XmmOperand,
     },
-    /// Scalar SSE2 float/int conversion (`IntToFloat`, `FloatToInt`, `FloatToFloat`).
-    FloatCastXmm {
-        kind: CastKind,
+    /// Scalar SSE2/VEX `f32 <-> f64` conversion (`cvtss2sd` / `cvtsd2ss`).
+    FloatToFloatXmm {
+        src_is_f32: bool,
+        dst_is_f32: bool,
+        dst: XmmOperand,
+        src: XmmOperand,
+    },
+    /// Scalar SSE2/VEX integer GPR -> `f32`/`f64` XMM conversion (`cvtsi2ss`/`cvtsi2sd`).
+    /// For unsigned 64-bit (`src_bits == 64 && !src_signed`), `tmp_gpr` is an `EarlyDef` GPR scratch
+    /// (zero implicit `xmm1`/`xmm2` clobbers!).
+    IntToFloatXmm {
         src_bits: u8,
         src_signed: bool,
+        dst_is_f32: bool,
+        dst: XmmOperand,
+        src: Reg,
+        tmp_gpr: Option<Reg>,
+    },
+    /// Scalar SSE2/VEX `f32`/`f64` XMM -> integer GPR conversion (`cvttss2si`/`cvttsd2si`).
+    /// For unsigned 64-bit (`dst_bits == 64 && !dst_signed`), `tmp_xmm1`/`tmp_xmm2` are `EarlyDef`
+    /// Bank-1 scratch registers (zero implicit `xmm0`/`xmm1` clobbers!).
+    FloatToIntXmm {
+        src_is_f32: bool,
         dst_bits: u8,
         dst_signed: bool,
         dst: Reg,
-        src: Reg,
+        src: XmmOperand,
+        tmp_xmm1: Option<XmmOperand>,
+        tmp_xmm2: Option<XmmOperand>,
     },
-    /// Scalar SSE2 float intrinsic on `xmm0[, xmm1] -> xmm0` (`Sqrt`/`MinNum`/`MaxNum`/`Minimum`/`Maximum`).
-    FloatUnaryXmm { op: FloatIntrinsic, is_f32: bool },
-    /// 128-bit integer SIMD op on `dst[, rhs]` -> `dst` (or `bitmask_dst` GPR for `Bitmask*`).
+    /// Scalar SSE2/VEX float intrinsic (`Sqrt`, `MinNum`, `MaxNum`, `Minimum`, `Maximum`)
+    /// operating on explicit `dst`, `lhs`, and optional `rhs` (zero implicit `xmm0`/`xmm1`!).
+    FloatUnaryXmm {
+        op: FloatIntrinsic,
+        is_f32: bool,
+        dst: XmmOperand,
+        lhs: XmmOperand,
+        rhs: Option<XmmOperand>,
+    },
+    /// 128-bit integer SIMD op `dst = lhs op rhs` (or `bitmask_dst` GPR for `Bitmask*`).
+    /// Explicit `EarlyDef` `tmp1`/`tmp2` eliminate all implicit `xmm1`/`xmm2` scratch clobbers;
+    /// `aux_xmm0` holds the 3rd operand (`wk`) for `Sha256Rnds2` (pinned to `xmm0` in `pre_ra`).
     Simd128Xmm {
         op: Simd128Op,
-        dst: u8,
-        rhs: u8,
+        dst: XmmOperand,
+        lhs: XmmOperand,
+        rhs: XmmOperand,
         bitmask_dst: Option<Reg>,
+        tmp1: Option<XmmOperand>,
+        tmp2: Option<XmmOperand>,
+        aux_xmm0: Option<XmmOperand>,
     },
     /// Native 256-bit (AVX2 `ymm`) / 512-bit (AVX-512 `zmm`) unaligned memory load.
     LoadVecWide { reg: u8, mem: MemOp, is_512: bool },
@@ -465,14 +533,18 @@ impl MInst {
             | Self::SetCc { .. }
             | Self::LeaSymbol { .. }
             | Self::SlotAddr { .. }
+            | Self::ZeroXmm { .. }
             | Self::MovFromXmm { .. }
             | Self::MovHiFromXmm { .. }
             | Self::MovXmm { .. }
             | Self::FloatBinOpXmm { .. }
             | Self::FloatCmpXmm { .. }
+            | Self::FloatToFloatXmm { .. }
+            | Self::FloatToIntXmm { .. }
             | Self::FloatUnaryXmm { .. }
             | Self::Simd128Xmm { .. }
             | Self::MovVecWide { .. }
+            | Self::ParallelCopyXmm(_)
             | Self::Jmp { .. }
             | Self::Jcc { .. }
             | Self::Ret { .. }
@@ -484,7 +556,7 @@ impl MInst {
             | Self::UnaryNot { src, .. }
             | Self::MovToXmm { src, .. }
             | Self::MovHiToXmm { src, .. }
-            | Self::FloatCastXmm { src, .. }
+            | Self::IntToFloatXmm { src, .. }
             | Self::BitOp { src, .. }
             | Self::Bswap { src, .. }
             | Self::RotateImm { src, .. }
@@ -540,14 +612,32 @@ impl MInst {
                 visit_mem(mem, &mut f);
                 f(*src);
             }
-            Self::CallDirect { args, .. } | Self::TailCallDirect { args, .. } => {
+            Self::CallDirect {
+                args, stack_args, ..
+            } => {
+                for &a in args {
+                    f(a);
+                }
+                for &a in stack_args {
+                    f(a);
+                }
+            }
+            Self::TailCallDirect { args, .. } => {
                 for &a in args {
                     f(a);
                 }
             }
-            Self::CallIndirect { target, args, .. } => {
+            Self::CallIndirect {
+                target,
+                args,
+                stack_args,
+                ..
+            } => {
                 f(*target);
                 for &a in args {
+                    f(a);
+                }
+                for &a in stack_args {
                     f(a);
                 }
             }
@@ -609,7 +699,12 @@ impl MInst {
             | Self::MovFromXmm { dst, .. }
             | Self::MovHiFromXmm { dst, .. }
             | Self::FloatCmpXmm { dst, .. }
-            | Self::FloatCastXmm { dst, .. } => f(*dst),
+            | Self::FloatToIntXmm { dst, .. } => f(*dst),
+            Self::IntToFloatXmm { tmp_gpr, .. } => {
+                if let Some(t) = tmp_gpr {
+                    f(*t);
+                }
+            }
             Self::JumpTable { tmp, .. } => f(*tmp),
             Self::MulWide { dst_lo, dst_hi, .. } => {
                 f(*dst_lo);
@@ -661,6 +756,7 @@ impl MInst {
             | Self::Jcc { .. }
             | Self::Ret { .. }
             | Self::MFence
+            | Self::ZeroXmm { .. }
             | Self::MovToXmm { .. }
             | Self::MovHiToXmm { .. }
             | Self::MovXmm { .. }
@@ -673,9 +769,134 @@ impl MInst {
             | Self::StoreVecWide { .. }
             | Self::MovVecWide { .. }
             | Self::FloatBinOpXmm { .. }
+            | Self::FloatToFloatXmm { .. }
             | Self::FloatUnaryXmm { .. }
+            | Self::ParallelCopyXmm(_)
             | Self::InlineAsmRendered(_)
             | Self::Trap => {}
+        }
+    }
+
+    /// Visit every Bank-1 `XmmOperand` read by this instruction (single source of truth).
+    pub fn for_each_use_xmm(&self, mut f: impl FnMut(XmmOperand)) {
+        match self {
+            Self::MovHiToXmm { lo, .. } => f(*lo),
+            Self::MovFromXmm { xmm, .. }
+            | Self::MovHiFromXmm { xmm, .. }
+            | Self::StoreXmm128 { xmm, .. } => f(*xmm),
+            Self::MovXmm { src, .. }
+            | Self::StoreFloat { src, .. }
+            | Self::FloatToFloatXmm { src, .. }
+            | Self::FloatToIntXmm { src, .. } => f(*src),
+            Self::FloatBinOpXmm { lhs, rhs, .. } | Self::FloatCmpXmm { lhs, rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::FloatUnaryXmm { lhs, rhs, .. } => {
+                f(*lhs);
+                if let Some(r) = rhs {
+                    f(*r);
+                }
+            }
+            Self::Simd128Xmm {
+                op,
+                lhs,
+                rhs,
+                aux_xmm0,
+                ..
+            } => {
+                f(*lhs);
+                if !op.is_unary() && !op.is_bitmask() {
+                    f(*rhs);
+                }
+                if let Some(a0) = aux_xmm0 {
+                    f(*a0);
+                }
+            }
+            Self::CallDirect { xmm_args, .. }
+            | Self::CallIndirect { xmm_args, .. }
+            | Self::TailCallDirect { xmm_args, .. } => {
+                for &(_, x) in xmm_args {
+                    f(x);
+                }
+            }
+            Self::Ret { ret_xmms, .. } => {
+                for &x in ret_xmms {
+                    f(XmmOperand::Phys(x));
+                }
+            }
+            Self::ParallelCopyXmm(pairs) => {
+                for &(_, s) in pairs {
+                    f(s);
+                }
+            }
+            Self::InlineAsmRendered(asm) => {
+                for xmm_in in &asm.in_xmms {
+                    if let MAsmXmmIn::FromXmm { src, .. } = *xmm_in {
+                        f(src);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Visit every Bank-1 `XmmOperand` written by this instruction (single source of truth).
+    pub fn for_each_def_xmm(&self, mut f: impl FnMut(XmmOperand)) {
+        match self {
+            Self::ZeroXmm { dst }
+            | Self::MovXmm { dst, .. }
+            | Self::LoadFloat { dst, .. }
+            | Self::FloatBinOpXmm { dst, .. }
+            | Self::FloatToFloatXmm { dst, .. }
+            | Self::IntToFloatXmm { dst, .. }
+            | Self::FloatUnaryXmm { dst, .. } => f(*dst),
+            Self::MovToXmm { xmm, .. } | Self::LoadXmm128 { xmm, .. } => f(*xmm),
+            Self::MovHiToXmm { dst, tmp, .. } => {
+                f(*dst);
+                f(*tmp);
+            }
+            Self::MovHiFromXmm { tmp, .. } => f(*tmp),
+            Self::FloatToIntXmm {
+                tmp_xmm1,
+                tmp_xmm2,
+                ..
+            } => {
+                if let Some(t1) = tmp_xmm1 {
+                    f(*t1);
+                }
+                if let Some(t2) = tmp_xmm2 {
+                    f(*t2);
+                }
+            }
+            Self::Simd128Xmm {
+                op,
+                dst,
+                tmp1,
+                tmp2,
+                ..
+            } => {
+                if !op.is_bitmask() {
+                    f(*dst);
+                }
+                if let Some(t1) = tmp1 {
+                    f(*t1);
+                }
+                if let Some(t2) = tmp2 {
+                    f(*t2);
+                }
+            }
+            Self::CallDirect { xmm_rets, .. } | Self::CallIndirect { xmm_rets, .. } => {
+                for &(_, x) in xmm_rets {
+                    f(x);
+                }
+            }
+            Self::ParallelCopyXmm(pairs) => {
+                for &(d, _) in pairs {
+                    f(d);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -704,6 +925,8 @@ pub struct MFunc {
     /// L52: Explicit ABI entry register bindings for entry parameter VRegs (separate from
     /// advisory `reg_hints` so deleting or shuffling `reg_hints` can never alter semantics).
     pub entry_bindings: HashMap<VReg, PReg>,
+    /// L52: Explicit Bank-1 ABI entry XMM register bindings for float/vector parameter VRegs.
+    pub entry_bindings_xmm: HashMap<VReg, XmmReg>,
     /// Total byte size of user local stack slots (before regalloc spill slots).
     pub local_frame_bytes: u32,
     /// Populated by register allocator: callee-saved registers to preserve.

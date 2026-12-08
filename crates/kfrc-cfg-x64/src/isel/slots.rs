@@ -1261,603 +1261,6 @@ pub(super) fn compute_narrow_written_slots(func: &Function) -> HashSet<usize> {
     narrow
 }
 
-/// Cross-block loop-resident 128-bit `XMM` register pinning for `Opcode::Simd128` hot loops.
-///
-/// Pins up to 8 hot 128-bit values (loop-carried 16B `BlockParam`s, 16B local `StackSlot`s,
-/// and loop-invariant 16B vectors like `memchr` needles / `crc32fast` folding constants /
-/// `hashbrown` control splats) into `xmm8..=xmm15` across loop iterations!
-pub(super) fn compute_loop_xmm_plans(
-    func: &Function,
-    slot_offsets: &[i32],
-    slot_escaped: &[bool],
-    slot_dead_at_block_exit: &[bool],
-    claimed_by_vec: &HashMap<BlockId, usize>,
-) -> (
-    Vec<LoopXmmPlan>,
-    HashMap<BlockId, usize>,
-    HashMap<BlockId, usize>,
-) {
-    let mut plans: Vec<LoopXmmPlan> = Vec::new();
-    let mut block_to_plan: HashMap<BlockId, usize> = HashMap::default();
-    let mut preheader_to_plan: HashMap<BlockId, usize> = HashMap::default();
-    if func.blocks.len() > 256 {
-        return (plans, block_to_plan, preheader_to_plan);
-    }
-
-    let dom = kfrc_cfg_ir::ir::DomTree::build(func);
-    let preds = func.predecessors();
-
-    // Map values to their defining block and local `(slot_id, const_byte_off)`.
-    let mut def_block: Vec<BlockId> = vec![BlockId::NONE; func.insts.len()];
-    for &pv in &func.param_values {
-        def_block[pv.index()] = BlockId(0);
-    }
-    let mut val_slot: Vec<Option<(usize, u32)>> = vec![None; func.insts.len()];
-    for &bb in &dom.rpo {
-        for &bp in &func.blocks[bb.index()].params {
-            def_block[bp.index()] = bb;
-        }
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            def_block[v.index()] = bb;
-            match rec.op {
-                Opcode::SlotAddr => {
-                    let si = rec.aux as usize;
-                    if si < func.slots.len() {
-                        val_slot[v.index()] = Some((si, 0));
-                    }
-                }
-                Opcode::Copy => val_slot[v.index()] = val_slot[rec.a as usize],
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    val_slot[v.index()] = val_slot[rec.a as usize];
-                }
-                Opcode::FieldAddr => {
-                    if let Some((si, off)) = val_slot[rec.a as usize]
-                        && let Some(no) = off.checked_add(rec.aux)
-                    {
-                        val_slot[v.index()] = Some((si, no));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut headers: Vec<BlockId> = dom.rpo.clone();
-    headers.sort_by_key(|&bb| std::cmp::Reverse(func.blocks[bb.index()].loop_depth));
-    let mut claimed_hot: HashSet<BlockId> = claimed_by_vec.keys().copied().collect();
-
-    for header in headers {
-        if func.blocks[header.index()].loop_depth == 0
-            || func.blocks[header.index()].is_cold
-            || claimed_hot.contains(&header)
-            || preheader_to_plan.contains_key(&header)
-        {
-            continue;
-        }
-        let h_pos = dom.rpo_pos[header.index()];
-        let mut outside_preds = Vec::new();
-        let mut back_preds = Vec::new();
-        for &p in &preds[header.index()] {
-            if dom.rpo_pos[p.index()] == u32::MAX {
-                continue;
-            }
-            if dom.rpo_pos[p.index()] >= h_pos {
-                back_preds.push(p);
-            } else {
-                outside_preds.push(p);
-            }
-        }
-        if back_preds.is_empty() || outside_preds.len() != 1 {
-            continue;
-        }
-        let preheader = outside_preds[0];
-        if !dom.dominates(preheader, header)
-            || claimed_hot.contains(&preheader)
-            || preheader_to_plan.contains_key(&preheader)
-            || !matches!(
-                func.blocks[preheader.index()].term,
-                Terminator::Goto(t) if t.block == header
-            )
-        {
-            continue;
-        }
-
-        let mut loop_blocks: HashSet<BlockId> = HashSet::default();
-        loop_blocks.insert(header);
-        let mut work = back_preds.clone();
-        let mut is_natural = true;
-        while let Some(b) = work.pop() {
-            if !dom.dominates(header, b) {
-                is_natural = false;
-                break;
-            }
-            if loop_blocks.insert(b) {
-                for &p in &preds[b.index()] {
-                    if dom.rpo_pos[p.index()] == u32::MAX {
-                        continue;
-                    }
-                    if !loop_blocks.contains(&p) {
-                        work.push(p);
-                    }
-                }
-            }
-        }
-        if !is_natural {
-            continue;
-        }
-        let hot_blocks: HashSet<BlockId> = loop_blocks
-            .into_iter()
-            .filter(|&b| !func.blocks[b.index()].is_cold)
-            .collect();
-        if hot_blocks.is_empty()
-            || hot_blocks.len() > 32
-            || hot_blocks
-                .iter()
-                .any(|b| claimed_hot.contains(b) || preheader_to_plan.contains_key(b))
-        {
-            continue;
-        }
-
-        let mut loop_ok = true;
-        let mut has_simd = false;
-        let mut bad_slot: HashSet<usize> = HashSet::default();
-        let mut slot_info: HashMap<usize, (u32, bool)> = HashMap::default(); // (count, written)
-        let mut inv_use_counts: HashMap<ValueId, u32> = HashMap::default();
-        let mut inv_raw_aliases: HashMap<ValueId, Vec<ValueId>> = HashMap::default();
-
-        // Trace back through 16B `Copy`/`Cast(Transmute)` to find root 16B loop-invariant values.
-        let root_16b = |mut v: ValueId| -> ValueId {
-            for _ in 0..4 {
-                if !v.is_valid() || v.index() >= func.insts.len() {
-                    break;
-                }
-                let r = func.inst(v);
-                if r.op == Opcode::Copy
-                    || (r.op == Opcode::Cast
-                        && matches!(
-                            decode_cast(r.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ))
-                {
-                    let prev = ValueId(r.a);
-                    if func
-                        .types
-                        .size_align(func.ty(prev))
-                        .is_some_and(|sa| sa.size == 16)
-                    {
-                        v = prev;
-                        continue;
-                    }
-                }
-                break;
-            }
-            v
-        };
-
-        for &hb in &hot_blocks {
-            let blk = &func.blocks[hb.index()];
-            if matches!(blk.term, Terminator::Return(_)) {
-                loop_ok = false;
-                break;
-            }
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                match rec.op {
-                    Opcode::Call
-                    | Opcode::CallIndirect
-                    | Opcode::InlineAsm
-                    | Opcode::SimdWide
-                    | Opcode::FloatIntrinsic
-                    | Opcode::HeapAlloc
-                    | Opcode::HeapFree => {
-                        loop_ok = false;
-                        break;
-                    }
-                    Opcode::BinOp | Opcode::UnaryOp | Opcode::Cast => {
-                        if matches!(
-                            func.types.shape(func.ty(v)),
-                            TypeShape::Float { .. }
-                        ) || ((rec.a as usize) < func.insts.len()
-                            && matches!(
-                                func.types.shape(func.ty(ValueId(rec.a))),
-                                TypeShape::Float { .. }
-                            ))
-                        {
-                            loop_ok = false;
-                            break;
-                        }
-                    }
-                    Opcode::CopyBytes => {
-                        // Any CopyBytes inside a Simd128 loop may use xmm2 or call memcpy;
-                        // reject if it touches a candidate slot or could call memcpy.
-                        let args = func.extra_slice(rec.a, rec.b);
-                        let const_bytes = if args.len() >= 3 {
-                            let cnt_v = ValueId(args[2]);
-                            let cr = func.inst(cnt_v);
-                            if cr.op == Opcode::Const
-                                && let ConstData::Scalar(c) = func.consts[cr.aux as usize]
-                            {
-                                (c as u64).checked_mul(u64::from(rec.aux))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if !const_bytes.is_some_and(|b| b <= 64) {
-                            loop_ok = false;
-                            break;
-                        }
-                        for &raw in args.iter().take(2) {
-                            if (raw as usize) < val_slot.len()
-                                && let Some((si, _)) = val_slot[raw as usize]
-                            {
-                                bad_slot.insert(si);
-                            }
-                        }
-                    }
-                    Opcode::Simd128 => {
-                        has_simd = true;
-                        let sop = decode_simd128(rec.aux);
-                        let ops = func.extra_slice(rec.a, rec.b);
-                        for (oi, &raw) in ops.iter().enumerate() {
-                            if (oi == 0 && sop.splat_bits().is_some())
-                                || (oi == 1 && sop.is_shift_i32())
-                            {
-                                continue;
-                            }
-                            let raw_v = ValueId(raw);
-                            let rv = root_16b(raw_v);
-                            let dbb = def_block[rv.index()];
-                            if dbb.is_valid()
-                                && !hot_blocks.contains(&dbb)
-                                && dom.dominates(dbb, preheader)
-                                && func
-                                    .types
-                                    .size_align(func.ty(rv))
-                                    .is_some_and(|sa| sa.size == 16)
-                            {
-                                *inv_use_counts.entry(rv).or_insert(0) += 1;
-                                if raw_v != rv {
-                                    let entry = inv_raw_aliases.entry(rv).or_default();
-                                    if !entry.contains(&raw_v) {
-                                        entry.push(raw_v);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Opcode::Load => {
-                        let sz = func.types.size_align(func.ty(v)).map_or(8, |sa| sa.size);
-                        if let Some((si, off)) = val_slot[rec.a as usize] {
-                            let total_off = off.saturating_add(rec.aux);
-                            if sz == 16
-                                && total_off == 0
-                                && !slot_escaped[si]
-                                && !slot_dead_at_block_exit[si]
-                                && func.slots[si].size == 16
-                            {
-                                slot_info
-                                    .entry(si)
-                                    .and_modify(|e| e.0 += 1)
-                                    .or_insert((1, false));
-                            } else {
-                                bad_slot.insert(si);
-                            }
-                        }
-                    }
-                    Opcode::Store => {
-                        let val_v = ValueId(rec.b);
-                        let sz = func.types.size_align(func.ty(val_v)).map_or(8, |sa| sa.size);
-                        if let Some((si, _)) = val_slot[val_v.index()] {
-                            bad_slot.insert(si);
-                        }
-                        if let Some((si, off)) = val_slot[rec.a as usize] {
-                            let total_off = off.saturating_add(rec.aux);
-                            if sz == 16
-                                && total_off == 0
-                                && !slot_escaped[si]
-                                && !slot_dead_at_block_exit[si]
-                                && func.slots[si].size == 16
-                            {
-                                slot_info
-                                    .entry(si)
-                                    .and_modify(|e| {
-                                        e.0 += 1;
-                                        e.1 = true;
-                                    })
-                                    .or_insert((1, true));
-                            } else {
-                                bad_slot.insert(si);
-                            }
-                        }
-                        if sz == 16 {
-                            let rv = root_16b(val_v);
-                            let dbb = def_block[rv.index()];
-                            if dbb.is_valid()
-                                && !hot_blocks.contains(&dbb)
-                                && dom.dominates(dbb, preheader)
-                            {
-                                *inv_use_counts.entry(rv).or_insert(0) += 1;
-                                if val_v != rv {
-                                    let entry = inv_raw_aliases.entry(rv).or_default();
-                                    if !entry.contains(&val_v) {
-                                        entry.push(val_v);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        func.for_each_operand(v, |op| {
-                            if op.is_valid()
-                                && op.index() < val_slot.len()
-                                && let Some((si, _)) = val_slot[op.index()]
-                            {
-                                bad_slot.insert(si);
-                            }
-                        });
-                    }
-                }
-            }
-            if !loop_ok {
-                break;
-            }
-        }
-        if !loop_ok || !has_simd {
-            continue;
-        }
-
-        // Identify pinnable 16-byte loop-carried `BlockParam`s on `header` whose EVERY use
-        // inside `hot_blocks` is XMM-compatible (`Simd128`, 16B `Store`, 16B `Copy`/`Transmute`,
-        // or backedge arg to `header`).
-        let mut bp_cands: Vec<(ValueId, bool)> = Vec::new();
-        for &bp in &func.blocks[header.index()].params {
-            if !func
-                .types
-                .size_align(func.ty(bp))
-                .is_some_and(|sa| sa.size == 16)
-            {
-                continue;
-            }
-            // Collect `bp` and any 16B `Copy`/`Cast(Transmute)` aliases inside `hot_blocks`.
-            let mut family: HashSet<ValueId> = HashSet::default();
-            family.insert(bp);
-            for _ in 0..3 {
-                let mut added = false;
-                for &hb in &hot_blocks {
-                    for &v in &func.blocks[hb.index()].insts {
-                        let r = func.inst(v);
-                        if r.is_dead() || family.contains(&v) {
-                            continue;
-                        }
-                        if (r.op == Opcode::Copy
-                            || (r.op == Opcode::Cast
-                                && matches!(
-                                    decode_cast(r.aux),
-                                    CastKind::PtrToPtr | CastKind::Transmute
-                                )))
-                            && family.contains(&ValueId(r.a))
-                            && func
-                                .types
-                                .size_align(func.ty(v))
-                                .is_some_and(|sa| sa.size == 16)
-                        {
-                            family.insert(v);
-                            added = true;
-                        }
-                    }
-                }
-                if !added {
-                    break;
-                }
-            }
-            let mut ok_bp = true;
-            let mut used_in_simd = false;
-            let mut used_outside = false;
-            for &bb in &dom.rpo {
-                let in_hot = hot_blocks.contains(&bb);
-                let blk = &func.blocks[bb.index()];
-                for &v in &blk.insts {
-                    let r = func.inst(v);
-                    if r.is_dead() {
-                        continue;
-                    }
-                    let mut uses_fam = false;
-                    func.for_each_operand(v, |op| {
-                        if family.contains(&op) {
-                            uses_fam = true;
-                        }
-                    });
-                    if !uses_fam {
-                        continue;
-                    }
-                    if !in_hot {
-                        if family.contains(&bp) {
-                            used_outside = true;
-                        }
-                        // Non-bp alias from inside hot_blocks used outside: reject to keep unpack clean.
-                        let mut uses_alias_only = false;
-                        func.for_each_operand(v, |op| {
-                            if op != bp && family.contains(&op) {
-                                uses_alias_only = true;
-                            }
-                        });
-                        if uses_alias_only {
-                            ok_bp = false;
-                        }
-                        continue;
-                    }
-                    match r.op {
-                        Opcode::Simd128 => {
-                            let sop = decode_simd128(r.aux);
-                            let ops = func.extra_slice(r.a, r.b);
-                            for (oi, &raw) in ops.iter().enumerate() {
-                                if family.contains(&ValueId(raw)) {
-                                    if (oi == 0 && sop.splat_bits().is_some())
-                                        || (oi == 1 && sop.is_shift_i32())
-                                    {
-                                        ok_bp = false;
-                                    } else {
-                                        used_in_simd = true;
-                                    }
-                                }
-                            }
-                        }
-                        Opcode::Store if family.contains(&ValueId(r.b)) && !family.contains(&ValueId(r.a)) => {
-                            used_in_simd = true;
-                        }
-                        Opcode::Copy | Opcode::Cast if family.contains(&v) => {}
-                        _ => {
-                            ok_bp = false;
-                        }
-                    }
-                }
-                match &blk.term {
-                    Terminator::Return(Some(rv)) if family.contains(rv) => {
-                        if in_hot || *rv != bp {
-                            ok_bp = false;
-                        } else {
-                            used_outside = true;
-                        }
-                    }
-                    Terminator::Branch { cond, .. } if family.contains(cond) => ok_bp = false,
-                    Terminator::Switch { discriminant, .. } if family.contains(discriminant) => {
-                        ok_bp = false
-                    }
-                    _ => {}
-                }
-                blk.term.for_each_target(|t| {
-                    let args = func.edge_arg_slice(t.args);
-                    for (ai, &a) in args.iter().enumerate() {
-                        if !family.contains(&a) {
-                            continue;
-                        }
-                        if in_hot && t.block == header {
-                            // Passing to a header param (must also be 16B).
-                            let dst_p = func.blocks[header.index()].params[ai];
-                            if !func
-                                .types
-                                .size_align(func.ty(dst_p))
-                                .is_some_and(|sa| sa.size == 16)
-                            {
-                                ok_bp = false;
-                            }
-                        } else if !in_hot && a == bp {
-                            used_outside = true;
-                        } else if in_hot && !hot_blocks.contains(&t.block) && a == bp {
-                            used_outside = true;
-                        } else {
-                            ok_bp = false;
-                        }
-                    }
-                });
-            }
-            if ok_bp && used_in_simd {
-                bp_cands.push((bp, used_outside));
-            }
-        }
-
-        // Allocate pinned registers from `xmm8..=xmm15` (max 8):
-        // Priority: 1) loop-carried 16B BlockParams, 2) 16B StackSlots, 3) loop-invariant 16B values.
-        let mut next_reg = 8u8;
-        let mut reg_mask = 0u16;
-        let mut pinned_bps: Vec<LoopXmmBp> = Vec::new();
-        for (bp, used_outside) in bp_cands {
-            if next_reg >= 16 {
-                break;
-            }
-            pinned_bps.push(LoopXmmBp {
-                bp,
-                reg: next_reg,
-                used_outside,
-            });
-            reg_mask |= 1u16 << next_reg;
-            next_reg += 1;
-        }
-
-        let mut slot_cands: Vec<(usize, u32, bool)> = slot_info
-            .into_iter()
-            .filter(|(si, _)| !bad_slot.contains(si))
-            .map(|(si, (cnt, written))| (si, cnt, written))
-            .collect();
-        slot_cands.sort_by_key(|&(si, cnt, _)| (std::cmp::Reverse(cnt), si));
-        let mut pinned_slots: Vec<LoopXmmSlot> = Vec::new();
-        for (si, _, written) in slot_cands {
-            if next_reg >= 16 {
-                break;
-            }
-            let so = slot_offsets[si];
-            if pinned_slots.iter().any(|s| s.slot_offset == so) {
-                continue;
-            }
-            pinned_slots.push(LoopXmmSlot {
-                slot_id: si,
-                slot_offset: so,
-                reg: next_reg,
-                written,
-            });
-            reg_mask |= 1u16 << next_reg;
-            next_reg += 1;
-        }
-
-        let mut inv_cands: Vec<(ValueId, u32)> = inv_use_counts.into_iter().collect();
-        inv_cands.sort_by_key(|&(v, cnt)| (std::cmp::Reverse(cnt), v.0));
-        let mut pinned_invs: Vec<(ValueId, u8)> = Vec::new();
-        let mut pinned_inv_aliases: Vec<(ValueId, u8)> = Vec::new();
-        for (iv, _) in inv_cands {
-            if next_reg >= 16 {
-                break;
-            }
-            pinned_invs.push((iv, next_reg));
-            if let Some(aliases) = inv_raw_aliases.get(&iv) {
-                for &al in aliases {
-                    pinned_inv_aliases.push((al, next_reg));
-                }
-            }
-            reg_mask |= 1u16 << next_reg;
-            next_reg += 1;
-        }
-
-        if pinned_bps.is_empty() && pinned_slots.is_empty() && pinned_invs.is_empty() {
-            continue;
-        }
-
-        let needs_exit_wb = pinned_slots.iter().any(|s| s.written)
-            || pinned_bps.iter().any(|b| b.used_outside);
-        let pi = plans.len();
-        for &hb in &hot_blocks {
-            claimed_hot.insert(hb);
-            block_to_plan.insert(hb, pi);
-        }
-        preheader_to_plan.insert(preheader, pi);
-        plans.push(LoopXmmPlan {
-            header,
-            hot_blocks,
-            inv_vals: pinned_invs,
-            inv_aliases: pinned_inv_aliases,
-            bp_vals: pinned_bps,
-            slots: pinned_slots,
-            reg_mask,
-            needs_exit_wb,
-        });
-    }
-
-    (plans, block_to_plan, preheader_to_plan)
-}
-
 /// Merge identical terminating tail blocks (bare `Trap`, identical `Ret`, identical `TailCallDirect`,
 /// or identical cold panic blocks) into one canonical block!
 pub(super) fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
@@ -1961,7 +1364,7 @@ pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc) {
 }
 
 pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
-    let dst = match inst {
+    match inst {
         MInst::MovImm { dst, .. }
         | MInst::Mov { dst, .. }
         | MInst::Mov32 { dst, .. }
@@ -1980,18 +1383,52 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::LeaSymbol { dst, .. }
         | MInst::SlotAddr { dst, .. }
         | MInst::MovFromXmm { dst, .. }
-        | MInst::MovHiFromXmm { dst, .. } => *dst,
-        _ => return None,
-    };
-    match dst {
-        Reg::Virt(v) => Some(v),
-        Reg::Phys(_) => None,
+        | MInst::MovHiFromXmm { dst, .. }
+        | MInst::FloatCmpXmm { dst, .. }
+        | MInst::FloatToIntXmm { dst, .. } => match *dst {
+            Reg::Virt(v) => Some(v),
+            Reg::Phys(_) => None,
+        },
+        MInst::ZeroXmm { dst }
+        | MInst::MovToXmm { xmm: dst, .. }
+        | MInst::MovHiToXmm { dst, .. }
+        | MInst::MovXmm { dst, .. }
+        | MInst::FloatBinOpXmm { dst, .. }
+        | MInst::FloatToFloatXmm { dst, .. }
+        | MInst::IntToFloatXmm { dst, .. }
+        | MInst::FloatUnaryXmm { dst, .. } => match *dst {
+            XmmOperand::Virt(v) => Some(v),
+            XmmOperand::Phys(_) => None,
+        },
+        MInst::Simd128Xmm {
+            dst, bitmask_dst, ..
+        } => {
+            if let Some(d) = bitmask_dst {
+                match *d {
+                    Reg::Virt(v) => Some(v),
+                    Reg::Phys(_) => None,
+                }
+            } else {
+                match *dst {
+                    XmmOperand::Virt(v) => Some(v),
+                    XmmOperand::Phys(_) => None,
+                }
+            }
+        }
+        _ => None,
     }
 }
 
 pub(super) fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
     inst.for_each_use_reg(|r| {
         if let Reg::Virt(v) = r
+            && (v.0 as usize) < used.len()
+        {
+            used[v.0 as usize] = true;
+        }
+    });
+    inst.for_each_use_xmm(|x| {
+        if let XmmOperand::Virt(v) = x
             && (v.0 as usize) < used.len()
         {
             used[v.0 as usize] = true;

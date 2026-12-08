@@ -1,5 +1,58 @@
 use super::*;
 
+fn simd128_is_sha_ni(op: kfrc_body::Simd128Op) -> bool {
+    matches!(
+        op,
+        kfrc_body::Simd128Op::Sha1NextE
+            | kfrc_body::Simd128Op::Sha1Msg1
+            | kfrc_body::Simd128Op::Sha1Msg2
+            | kfrc_body::Simd128Op::Sha1Rnds4(_)
+            | kfrc_body::Simd128Op::Sha256Rnds2
+            | kfrc_body::Simd128Op::Sha256Msg1
+            | kfrc_body::Simd128Op::Sha256Msg2
+    )
+}
+
+fn simd128_is_commutative(op: kfrc_body::Simd128Op) -> bool {
+    matches!(
+        op,
+        kfrc_body::Simd128Op::BitAnd
+            | kfrc_body::Simd128Op::BitOr
+            | kfrc_body::Simd128Op::BitXor
+            | kfrc_body::Simd128Op::Add8
+            | kfrc_body::Simd128Op::Add16
+            | kfrc_body::Simd128Op::Add32
+            | kfrc_body::Simd128Op::Add64
+            | kfrc_body::Simd128Op::CmpEq8
+            | kfrc_body::Simd128Op::CmpEq16
+            | kfrc_body::Simd128Op::CmpEq32
+            | kfrc_body::Simd128Op::CmpEq64
+            | kfrc_body::Simd128Op::MinU8
+            | kfrc_body::Simd128Op::MaxU8
+            | kfrc_body::Simd128Op::PsadBw
+            | kfrc_body::Simd128Op::PmaddWd
+    )
+}
+
+fn simd128_needs_early_def(op: kfrc_body::Simd128Op, use_vex_128: bool) -> bool {
+    if simd128_is_sha_ni(op) {
+        return true;
+    }
+    if matches!(
+        op,
+        kfrc_body::Simd128Op::CmpGtU8
+            | kfrc_body::Simd128Op::CmpGtU16
+            | kfrc_body::Simd128Op::CmpGtU32
+            | kfrc_body::Simd128Op::CmpLtU8
+            | kfrc_body::Simd128Op::CmpLtU16
+            | kfrc_body::Simd128Op::CmpLtU32
+            | kfrc_body::Simd128Op::MinS8
+            | kfrc_body::Simd128Op::MaxS8
+    ) {
+        return true;
+    }
+    !use_vex_128 && !simd128_is_commutative(op)
+}
 
 /// Push operands of `inst` to `ra.operands` in the EXACT order that `apply_inst_allocs` reads.
 /// Returns `(flags, clobber_id)`.
@@ -10,6 +63,7 @@ pub(super) fn push_inst_operands(
     div_clobber_id: u16,
     is_final_diverging_call: bool,
     rsp_frame_candidate: bool,
+    use_vex_128: bool,
 ) -> (u8, u16) {
     macro_rules! def {
         ($r:expr) => {
@@ -25,6 +79,24 @@ pub(super) fn push_inst_operands(
     macro_rules! use_r {
         ($r:expr) => {
             ra.operands.push(Operand::new(to_wreg($r), OperandKind::Use))
+        };
+    }
+    macro_rules! def_x {
+        ($x:expr) => {
+            ra.operands
+                .push(Operand::new(to_wxmm_op($x), OperandKind::Def))
+        };
+    }
+    macro_rules! early_def_x {
+        ($x:expr) => {
+            ra.operands
+                .push(Operand::new(to_wxmm_op($x), OperandKind::EarlyDef))
+        };
+    }
+    macro_rules! use_x {
+        ($x:expr) => {
+            ra.operands
+                .push(Operand::new(to_wxmm_op($x), OperandKind::Use))
         };
     }
     macro_rules! use_mem {
@@ -50,13 +122,21 @@ pub(super) fn push_inst_operands(
             use_r!(*src);
             (INST_IS_MOVE, NO_CLOBBER)
         }
+        MInst::MovXmm { dst, src } => {
+            def_x!(*dst);
+            use_x!(*src);
+            (INST_IS_MOVE, NO_CLOBBER)
+        }
+        MInst::ZeroXmm { dst } => {
+            def_x!(*dst);
+            (0, NO_CLOBBER)
+        }
         MInst::Mov32 { dst, src }
         | MInst::UnaryNeg { dst, src, .. }
         | MInst::UnaryNot { dst, src, .. }
         | MInst::BitOp { dst, src, .. }
         | MInst::Bswap { dst, src, .. }
-        | MInst::RotateImm { dst, src, .. }
-        | MInst::FloatCastXmm { dst, src, .. } => {
+        | MInst::RotateImm { dst, src, .. } => {
             def!(*dst);
             use_r!(*src);
             (INST_REUSE_HINT, NO_CLOBBER)
@@ -167,12 +247,109 @@ pub(super) fn push_inst_operands(
         MInst::MovImm { dst, .. }
         | MInst::SetCc { dst, .. }
         | MInst::LeaSymbol { dst, .. }
-        | MInst::SlotAddr { dst, .. }
-        | MInst::MovFromXmm { dst, .. }
-        | MInst::MovHiFromXmm { dst, .. }
-        | MInst::FloatCmpXmm { dst, .. } => {
+        | MInst::SlotAddr { dst, .. } => {
             def!(*dst);
             (0, NO_CLOBBER)
+        }
+        MInst::MovFromXmm { dst, xmm, .. } => {
+            def!(*dst);
+            use_x!(*xmm);
+            (0, NO_CLOBBER)
+        }
+        MInst::MovHiFromXmm { dst, xmm, tmp } => {
+            def!(*dst);
+            use_x!(*xmm);
+            early_def_x!(*tmp);
+            (0, NO_CLOBBER)
+        }
+        MInst::MovToXmm { xmm, src, .. } => {
+            def_x!(*xmm);
+            use_r!(*src);
+            (0, NO_CLOBBER)
+        }
+        MInst::MovHiToXmm { dst, lo, src, tmp } => {
+            def_x!(*dst);
+            use_x!(*lo);
+            use_r!(*src);
+            early_def_x!(*tmp);
+            (INST_REUSE_HINT, NO_CLOBBER)
+        }
+        MInst::FloatCmpXmm { dst, lhs, rhs, .. } => {
+            def!(*dst);
+            use_x!(*lhs);
+            use_x!(*rhs);
+            (0, NO_CLOBBER)
+        }
+        MInst::FloatBinOpXmm {
+            op, dst, lhs, rhs, ..
+        } => {
+            let comm = matches!(op, kfrc_body::BinaryOp::Add | kfrc_body::BinaryOp::Mul);
+            if use_vex_128 {
+                def_x!(*dst);
+                use_x!(*lhs);
+                use_x!(*rhs);
+                (0, NO_CLOBBER)
+            } else if comm {
+                def_x!(*dst);
+                use_x!(*lhs);
+                use_x!(*rhs);
+                (INST_REUSE_HINT | INST_REUSE_COMMUTES, NO_CLOBBER)
+            } else {
+                // Non-commutative legacy SSE2 Sub/Div: EarlyDef prevents `dst == rhs`.
+                early_def_x!(*dst);
+                use_x!(*lhs);
+                use_x!(*rhs);
+                (0, NO_CLOBBER)
+            }
+        }
+        MInst::FloatToFloatXmm { dst, src, .. } => {
+            def_x!(*dst);
+            use_x!(*src);
+            (INST_REUSE_HINT, NO_CLOBBER)
+        }
+        MInst::IntToFloatXmm {
+            dst, src, tmp_gpr, ..
+        } => {
+            def_x!(*dst);
+            use_r!(*src);
+            if let Some(t) = tmp_gpr {
+                early_def!(*t);
+            }
+            (0, NO_CLOBBER)
+        }
+        MInst::FloatToIntXmm {
+            dst,
+            src,
+            tmp_xmm1,
+            tmp_xmm2,
+            ..
+        } => {
+            def!(*dst);
+            use_x!(*src);
+            if let Some(t1) = tmp_xmm1 {
+                early_def_x!(*t1);
+            }
+            if let Some(t2) = tmp_xmm2 {
+                early_def_x!(*t2);
+            }
+            (0, NO_CLOBBER)
+        }
+        MInst::FloatUnaryXmm {
+            op, dst, lhs, rhs, ..
+        } => {
+            if *op == kfrc_body::FloatIntrinsic::Sqrt {
+                def_x!(*dst);
+                use_x!(*lhs);
+                (INST_REUSE_HINT, NO_CLOBBER)
+            } else {
+                // MinNum/MaxNum/Minimum/Maximum: EarlyDef prevents `dst == rhs`.
+                early_def_x!(*dst);
+                use_x!(*lhs);
+                if let Some(r) = rhs {
+                    use_x!(*r);
+                }
+                (0, NO_CLOBBER)
+            }
         }
         MInst::Load { dst, mem, .. }
         | MInst::AtomicLoad { dst, mem, .. }
@@ -186,15 +363,72 @@ pub(super) fn push_inst_operands(
             use_r!(*src);
             (0, NO_CLOBBER)
         }
-        MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
-        | MInst::LoadFloat { mem, .. }
-        | MInst::StoreFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::StoreVecWide { mem, .. } => {
+        MInst::LoadFloat { dst, mem, .. } => {
+            def_x!(*dst);
             use_mem!(mem);
+            (0, NO_CLOBBER)
+        }
+        MInst::StoreFloat { src, mem, .. } => {
+            use_x!(*src);
+            use_mem!(mem);
+            (0, NO_CLOBBER)
+        }
+        MInst::LoadXmm128 { xmm, mem } => {
+            def_x!(*xmm);
+            use_mem!(mem);
+            (0, NO_CLOBBER)
+        }
+        MInst::StoreXmm128 { mem, xmm } => {
+            use_mem!(mem);
+            use_x!(*xmm);
+            (0, NO_CLOBBER)
+        }
+        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => {
+            use_mem!(mem);
+            (0, NO_CLOBBER)
+        }
+        // Transitional Stage 2a physical Bank-1 constraints on legacy 5 VecWide MInsts
+        // (until Stage 2b virtualizes them!).
+        MInst::LoadVecWide { reg, mem, .. } => {
+            def_x!(XmmOperand::phys(*reg));
+            use_mem!(mem);
+            (0, NO_CLOBBER)
+        }
+        MInst::StoreVecWide { mem, reg, .. } => {
+            use_mem!(mem);
+            use_x!(XmmOperand::phys(*reg));
+            (0, NO_CLOBBER)
+        }
+        MInst::MovVecWide { dst, src, .. } => {
+            def_x!(XmmOperand::phys(*dst));
+            use_x!(XmmOperand::phys(*src));
+            (0, NO_CLOBBER)
+        }
+        MInst::BroadcastVec256 { dst, src } => {
+            def_x!(XmmOperand::phys(*dst));
+            use_r!(*src);
+            (0, NO_CLOBBER)
+        }
+        MInst::SimdWideXmm {
+            op,
+            dst,
+            lhs,
+            rhs,
+            rhs_mem,
+            bitmask_dst,
+            ..
+        } => {
+            if let Some(d) = bitmask_dst {
+                def!(*d);
+            } else {
+                def_x!(XmmOperand::phys(*dst));
+            }
+            use_x!(XmmOperand::phys(*lhs));
+            if let Some(mem) = rhs_mem {
+                use_mem!(mem);
+            } else if !op.is_unary() && !op.is_bitmask() {
+                use_x!(XmmOperand::phys(*rhs));
+            }
             (0, NO_CLOBBER)
         }
         MInst::CmpRR { lhs, rhs, .. } => {
@@ -211,30 +445,56 @@ pub(super) fn push_inst_operands(
             use_mem!(mem);
             (0, NO_CLOBBER)
         }
-        MInst::MovToXmm { src, .. }
-        | MInst::MovHiToXmm { src, .. }
-        | MInst::BroadcastVec256 { src, .. } => {
-            use_r!(*src);
-            (0, NO_CLOBBER)
-        }
-        MInst::Simd128Xmm { bitmask_dst, .. } => {
-            if let Some(d) = bitmask_dst {
-                def!(*d);
-            }
-            (0, NO_CLOBBER)
-        }
-        MInst::SimdWideXmm {
-            rhs_mem,
+        MInst::Simd128Xmm {
+            op,
+            dst,
+            lhs,
+            rhs,
             bitmask_dst,
-            ..
+            tmp1,
+            tmp2,
+            aux_xmm0,
         } => {
-            if let Some(d) = bitmask_dst {
-                def!(*d);
-            }
-            if let Some(mem) = rhs_mem {
-                use_mem!(mem);
-            }
-            (0, NO_CLOBBER)
+            let flags = if op.is_bitmask() {
+                if let Some(d) = bitmask_dst {
+                    def!(*d);
+                }
+                use_x!(*lhs);
+                if let Some(t1) = tmp1 {
+                    early_def_x!(*t1);
+                }
+                0
+            } else if op.is_unary() {
+                def_x!(*dst);
+                use_x!(*lhs);
+                INST_REUSE_HINT
+            } else {
+                let early = simd128_needs_early_def(*op, use_vex_128);
+                if early {
+                    early_def_x!(*dst);
+                } else {
+                    def_x!(*dst);
+                }
+                use_x!(*lhs);
+                use_x!(*rhs);
+                if let Some(a0) = aux_xmm0 {
+                    use_x!(*a0);
+                }
+                if let Some(t1) = tmp1 {
+                    early_def_x!(*t1);
+                }
+                if let Some(t2) = tmp2 {
+                    early_def_x!(*t2);
+                }
+                if early || use_vex_128 {
+                    0
+                } else if simd128_is_commutative(*op) {
+                    INST_REUSE_HINT | INST_REUSE_COMMUTES
+                } else {
+                    INST_REUSE_HINT
+                }
+            };
+            (flags, NO_CLOBBER)
         }
         MInst::JumpTable { idx, tmp, .. } => {
             early_def!(*tmp);
@@ -245,11 +505,16 @@ pub(super) fn push_inst_operands(
             args,
             ret,
             ret2,
+            xmm_args,
+            xmm_rets,
             varargs_al,
             ..
         } => {
             for &a in args {
                 use_r!(a);
+            }
+            for &(_, x) in xmm_args {
+                use_x!(x);
             }
             if varargs_al.is_some() {
                 use_r!(Reg::Phys(PReg::Rax));
@@ -259,6 +524,9 @@ pub(super) fn push_inst_operands(
             }
             if let Some(r2) = ret2 {
                 def!(*r2);
+            }
+            for &(_, x) in xmm_rets {
+                def_x!(x);
             }
             (
                 0,
@@ -274,12 +542,17 @@ pub(super) fn push_inst_operands(
             args,
             ret,
             ret2,
+            xmm_args,
+            xmm_rets,
             varargs_al,
             ..
         } => {
             use_r!(*target);
             for &a in args {
                 use_r!(a);
+            }
+            for &(_, x) in xmm_args {
+                use_x!(x);
             }
             if varargs_al.is_some() {
                 use_r!(Reg::Phys(PReg::Rax));
@@ -289,6 +562,9 @@ pub(super) fn push_inst_operands(
             }
             if let Some(r2) = ret2 {
                 def!(*r2);
+            }
+            for &(_, x) in xmm_rets {
+                def_x!(x);
             }
             (
                 0,
@@ -300,10 +576,16 @@ pub(super) fn push_inst_operands(
             )
         }
         MInst::TailCallDirect {
-            args, varargs_al, ..
+            args,
+            xmm_args,
+            varargs_al,
+            ..
         } => {
             for &a in args {
                 use_r!(a);
+            }
+            for &(_, x) in xmm_args {
+                use_x!(x);
             }
             if varargs_al.is_some() {
                 use_r!(Reg::Phys(PReg::Rax));
@@ -364,23 +646,19 @@ pub(super) fn push_inst_operands(
             };
             (0, cid)
         }
-        MInst::Ret { ret_regs } => {
+        MInst::Ret { ret_regs, ret_xmms } => {
             for &pr in ret_regs {
                 use_r!(Reg::Phys(pr));
             }
+            for &xr in ret_xmms {
+                use_x!(XmmOperand::Phys(xr));
+            }
             (0, NO_CLOBBER)
         }
-        MInst::AluRM { .. } | MInst::ParallelCopy(_) => {
-            unreachable!("AluRM/ParallelCopy must be eliminated before Wimmer")
+        MInst::AluRM { .. } | MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => {
+            unreachable!("AluRM/ParallelCopy/ParallelCopyXmm must be eliminated before Wimmer")
         }
-        MInst::Jmp { .. }
-        | MInst::Jcc { .. }
-        | MInst::MFence
-        | MInst::MovXmm { .. }
-        | MInst::FloatBinOpXmm { .. }
-        | MInst::FloatUnaryXmm { .. }
-        | MInst::MovVecWide { .. }
-        | MInst::Trap => (0, NO_CLOBBER),
+        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::MFence | MInst::Trap => (0, NO_CLOBBER),
     }
 }
 
@@ -391,6 +669,18 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             let pr = from_wpreg(allocs[k]);
             k += 1;
             *$r = Reg::Phys(pr);
+        }};
+    }
+    macro_rules! take_x {
+        ($x:expr) => {{
+            let xr = XmmReg(from_wxmm(allocs[k]));
+            k += 1;
+            *$x = XmmOperand::Phys(xr);
+        }};
+    }
+    macro_rules! skip_op {
+        () => {{
+            k += 1;
         }};
     }
     macro_rules! take_mem {
@@ -409,10 +699,16 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
         | MInst::UnaryNot { dst, src, .. }
         | MInst::BitOp { dst, src, .. }
         | MInst::Bswap { dst, src, .. }
-        | MInst::RotateImm { dst, src, .. }
-        | MInst::FloatCastXmm { dst, src, .. } => {
+        | MInst::RotateImm { dst, src, .. } => {
             take!(dst);
             take!(src);
+        }
+        MInst::MovXmm { dst, src } => {
+            take_x!(dst);
+            take_x!(src);
+        }
+        MInst::ZeroXmm { dst } => {
+            take_x!(dst);
         }
         MInst::RotateCl { dst, src, cnt, .. } => {
             take!(dst);
@@ -482,11 +778,77 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
         MInst::MovImm { dst, .. }
         | MInst::SetCc { dst, .. }
         | MInst::LeaSymbol { dst, .. }
-        | MInst::SlotAddr { dst, .. }
-        | MInst::MovFromXmm { dst, .. }
-        | MInst::MovHiFromXmm { dst, .. }
-        | MInst::FloatCmpXmm { dst, .. } => {
+        | MInst::SlotAddr { dst, .. } => {
             take!(dst);
+        }
+        MInst::MovFromXmm { dst, xmm, .. } => {
+            take!(dst);
+            take_x!(xmm);
+        }
+        MInst::MovHiFromXmm { dst, xmm, tmp } => {
+            take!(dst);
+            take_x!(xmm);
+            take_x!(tmp);
+        }
+        MInst::MovToXmm { xmm, src, .. } => {
+            take_x!(xmm);
+            take!(src);
+        }
+        MInst::MovHiToXmm { dst, lo, src, tmp } => {
+            take_x!(dst);
+            take_x!(lo);
+            take!(src);
+            take_x!(tmp);
+        }
+        MInst::FloatCmpXmm { dst, lhs, rhs, .. } => {
+            take!(dst);
+            take_x!(lhs);
+            take_x!(rhs);
+        }
+        MInst::FloatBinOpXmm { dst, lhs, rhs, .. } => {
+            take_x!(dst);
+            take_x!(lhs);
+            take_x!(rhs);
+        }
+        MInst::FloatToFloatXmm { dst, src, .. } => {
+            take_x!(dst);
+            take_x!(src);
+        }
+        MInst::IntToFloatXmm {
+            dst, src, tmp_gpr, ..
+        } => {
+            take_x!(dst);
+            take!(src);
+            if let Some(t) = tmp_gpr {
+                take!(t);
+            }
+        }
+        MInst::FloatToIntXmm {
+            dst,
+            src,
+            tmp_xmm1,
+            tmp_xmm2,
+            ..
+        } => {
+            take!(dst);
+            take_x!(src);
+            if let Some(t1) = tmp_xmm1 {
+                take_x!(t1);
+            }
+            if let Some(t2) = tmp_xmm2 {
+                take_x!(t2);
+            }
+        }
+        MInst::FloatUnaryXmm {
+            op, dst, lhs, rhs, ..
+        } => {
+            take_x!(dst);
+            take_x!(lhs);
+            if *op != kfrc_body::FloatIntrinsic::Sqrt
+                && let Some(r) = rhs
+            {
+                take_x!(r);
+            }
         }
         MInst::Load { dst, mem, .. }
         | MInst::AtomicLoad { dst, mem, .. }
@@ -498,15 +860,58 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take_mem!(mem);
             take!(src);
         }
-        MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
-        | MInst::LoadFloat { mem, .. }
-        | MInst::StoreFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::StoreVecWide { mem, .. } => {
+        MInst::LoadFloat { dst, mem, .. } => {
+            take_x!(dst);
             take_mem!(mem);
+        }
+        MInst::StoreFloat { src, mem, .. } => {
+            take_x!(src);
+            take_mem!(mem);
+        }
+        MInst::LoadXmm128 { xmm, mem } => {
+            take_x!(xmm);
+            take_mem!(mem);
+        }
+        MInst::StoreXmm128 { mem, xmm } => {
+            take_mem!(mem);
+            take_x!(xmm);
+        }
+        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => {
+            take_mem!(mem);
+        }
+        MInst::LoadVecWide { mem, .. } => {
+            skip_op!();
+            take_mem!(mem);
+        }
+        MInst::StoreVecWide { mem, .. } => {
+            take_mem!(mem);
+            skip_op!();
+        }
+        MInst::MovVecWide { .. } => {
+            skip_op!();
+            skip_op!();
+        }
+        MInst::BroadcastVec256 { src, .. } => {
+            skip_op!();
+            take!(src);
+        }
+        MInst::SimdWideXmm {
+            op,
+            rhs_mem,
+            bitmask_dst,
+            ..
+        } => {
+            if let Some(d) = bitmask_dst {
+                take!(d);
+            } else {
+                skip_op!();
+            }
+            skip_op!(); // lhs
+            if let Some(mem) = rhs_mem {
+                take_mem!(mem);
+            } else if !op.is_unary() && !op.is_bitmask() {
+                skip_op!(); // rhs
+            }
         }
         MInst::CmpRR { lhs, rhs, .. } => {
             take!(lhs);
@@ -519,26 +924,43 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take!(reg);
             take_mem!(mem);
         }
-        MInst::MovToXmm { src, .. }
-        | MInst::MovHiToXmm { src, .. }
-        | MInst::BroadcastVec256 { src, .. } => {
-            take!(src);
-        }
-        MInst::Simd128Xmm { bitmask_dst, .. } => {
-            if let Some(d) = bitmask_dst {
-                take!(d);
-            }
-        }
-        MInst::SimdWideXmm {
-            rhs_mem,
+        MInst::Simd128Xmm {
+            op,
+            dst,
+            lhs,
+            rhs,
             bitmask_dst,
-            ..
+            tmp1,
+            tmp2,
+            aux_xmm0,
         } => {
-            if let Some(d) = bitmask_dst {
-                take!(d);
-            }
-            if let Some(mem) = rhs_mem {
-                take_mem!(mem);
+            if op.is_bitmask() {
+                if let Some(d) = bitmask_dst {
+                    take!(d);
+                }
+                take_x!(lhs);
+                *dst = *lhs;
+                *rhs = *lhs;
+                if let Some(t1) = tmp1 {
+                    take_x!(t1);
+                }
+            } else if op.is_unary() {
+                take_x!(dst);
+                take_x!(lhs);
+                *rhs = *lhs;
+            } else {
+                take_x!(dst);
+                take_x!(lhs);
+                take_x!(rhs);
+                if let Some(a0) = aux_xmm0 {
+                    take_x!(a0);
+                }
+                if let Some(t1) = tmp1 {
+                    take_x!(t1);
+                }
+                if let Some(t2) = tmp2 {
+                    take_x!(t2);
+                }
             }
         }
         MInst::JumpTable { idx, tmp, .. } => {
@@ -546,16 +968,31 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take!(idx);
         }
         MInst::CallDirect {
-            args, ret, ret2, ..
+            args,
+            ret,
+            ret2,
+            xmm_args,
+            xmm_rets,
+            varargs_al,
+            ..
         } => {
             for a in args {
                 take!(a);
+            }
+            for (_, x) in xmm_args {
+                take_x!(x);
+            }
+            if varargs_al.is_some() {
+                skip_op!();
             }
             if let Some(r) = ret {
                 take!(r);
             }
             if let Some(r2) = ret2 {
                 take!(r2);
+            }
+            for (_, x) in xmm_rets {
+                take_x!(x);
             }
         }
         MInst::CallIndirect {
@@ -563,11 +1000,20 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             args,
             ret,
             ret2,
+            xmm_args,
+            xmm_rets,
+            varargs_al,
             ..
         } => {
             take!(target);
             for a in args {
                 take!(a);
+            }
+            for (_, x) in xmm_args {
+                take_x!(x);
+            }
+            if varargs_al.is_some() {
+                skip_op!();
             }
             if let Some(r) = ret {
                 take!(r);
@@ -575,10 +1021,24 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             if let Some(r2) = ret2 {
                 take!(r2);
             }
+            for (_, x) in xmm_rets {
+                take_x!(x);
+            }
         }
-        MInst::TailCallDirect { args, .. } => {
+        MInst::TailCallDirect {
+            args,
+            xmm_args,
+            varargs_al,
+            ..
+        } => {
             for a in args {
                 take!(a);
+            }
+            for (_, x) in xmm_args {
+                take_x!(x);
+            }
+            if varargs_al.is_some() {
+                skip_op!();
             }
         }
         MInst::InlineAsm {
@@ -596,218 +1056,29 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
                 take!(r);
             }
         }
-        MInst::Ret { .. }
-        | MInst::Jmp { .. }
-        | MInst::Jcc { .. }
-        | MInst::MFence
-        | MInst::MovXmm { .. }
-        | MInst::FloatBinOpXmm { .. }
-        | MInst::FloatUnaryXmm { .. }
-        | MInst::MovVecWide { .. }
-        | MInst::Trap => {}
-        MInst::AluRM { .. } | MInst::ParallelCopy(_) => unreachable!(),
+        MInst::Ret { ret_regs, ret_xmms } => {
+            k += ret_regs.len() + ret_xmms.len();
+        }
+        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::MFence | MInst::Trap => {}
+        MInst::AluRM { .. } | MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => unreachable!(),
     }
     let _ = k;
 }
 
-pub(super) fn visit_inst_uses(inst: &MInst, mut f: impl FnMut(Reg)) {
-    macro_rules! mem_f {
-        ($mem:expr) => {{
-            f($mem.base);
-            if let Some((idx, _)) = $mem.index {
-                f(idx);
-            }
-        }};
-    }
-    match inst {
-        MInst::Mov { src, .. }
-        | MInst::Mov32 { src, .. }
-        | MInst::UnaryNeg { src, .. }
-        | MInst::UnaryNot { src, .. }
-        | MInst::BitOp { src, .. }
-        | MInst::Bswap { src, .. }
-        | MInst::RotateImm { src, .. }
-        | MInst::MovToXmm { src, .. }
-        | MInst::MovHiToXmm { src, .. }
-        | MInst::FloatCastXmm { src, .. }
-        | MInst::BroadcastVec256 { src, .. } => f(*src),
-        MInst::RotateCl { src, cnt, .. } => {
-            f(*src);
-            f(*cnt);
-        }
-        MInst::AluRR { lhs, rhs, .. }
-        | MInst::Div { lhs, rhs, .. }
-        | MInst::MulHi { lhs, rhs, .. }
-        | MInst::MulWide { lhs, rhs, .. }
-        | MInst::AddCarry { lhs, rhs, .. }
-        | MInst::AluOverflow { lhs, rhs, .. }
-        | MInst::AdcRR { lhs, rhs, .. }
-        | MInst::CmpRR { lhs, rhs, .. } => {
-            f(*lhs);
-            f(*rhs);
-        }
-        MInst::ShrdImm { lo, hi, .. } => {
-            f(*lo);
-            f(*hi);
-        }
-        MInst::AluRI { lhs, .. }
-        | MInst::AdcRI { lhs, .. }
-        | MInst::CmpRI { lhs, .. }
-        | MInst::TestRI { lhs, .. } => f(*lhs),
-        MInst::CMov { src, fallback, .. } => {
-            f(*src);
-            f(*fallback);
-        }
-        MInst::JumpTable { idx, .. } => f(*idx),
-        MInst::Load { mem, .. }
-        | MInst::AtomicLoad { mem, .. }
-        | MInst::Lea { mem, .. }
-        | MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
-        | MInst::LoadFloat { mem, .. }
-        | MInst::StoreFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::StoreVecWide { mem, .. } => mem_f!(mem),
-        MInst::CmpRM { reg, mem, .. } => {
-            f(*reg);
-            mem_f!(mem);
-        }
-        MInst::AluRM { dst, mem, .. } => {
-            f(*dst);
-            mem_f!(mem);
-        }
-        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
-            mem_f!(mem);
-            f(*src);
-        }
-        MInst::SimdWideXmm { rhs_mem, .. } => {
-            if let Some(mem) = rhs_mem {
-                mem_f!(mem);
-            }
-        }
-        MInst::CallDirect { args, .. } | MInst::TailCallDirect { args, .. } => {
-            for &a in args {
-                f(a);
-            }
-        }
-        MInst::CallIndirect { target, args, .. } => {
-            f(*target);
-            for &a in args {
-                f(a);
-            }
-        }
-        MInst::ParallelCopy(pairs) => {
-            for &(_, s) in pairs {
-                f(s);
-            }
-        }
-        MInst::InlineAsm { inputs, .. } => {
-            for &(_, r) in inputs {
-                f(r);
-            }
-        }
-        MInst::InlineAsmRendered(asm) => {
-            for &(_, r) in &asm.in_gprs {
-                f(r);
-            }
-            for x in &asm.in_xmms {
-                if let MAsmXmmIn::FromGpr { src, .. } = x {
-                    f(*src);
-                }
-            }
-        }
-        MInst::MovImm { .. }
-        | MInst::SetCc { .. }
-        | MInst::LeaSymbol { .. }
-        | MInst::SlotAddr { .. }
-        | MInst::MovFromXmm { .. }
-        | MInst::MovHiFromXmm { .. }
-        | MInst::MovXmm { .. }
-        | MInst::FloatBinOpXmm { .. }
-        | MInst::FloatCmpXmm { .. }
-        | MInst::FloatUnaryXmm { .. }
-        | MInst::Simd128Xmm { .. }
-        | MInst::MovVecWide { .. }
-        | MInst::Jmp { .. }
-        | MInst::Jcc { .. }
-        | MInst::Ret { .. }
-        | MInst::MFence
-        | MInst::Trap => {}
-    }
+pub(super) fn visit_inst_uses(inst: &MInst, f: impl FnMut(Reg)) {
+    inst.for_each_use_reg(f);
 }
 
-pub(super) fn visit_inst_defs(inst: &MInst, mut f: impl FnMut(Reg)) {
-    match inst {
-        MInst::MovImm { dst, .. }
-        | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
-        | MInst::SlotAddr { dst, .. }
-        | MInst::Mov { dst, .. }
-        | MInst::Mov32 { dst, .. }
-        | MInst::UnaryNeg { dst, .. }
-        | MInst::UnaryNot { dst, .. }
-        | MInst::AluRR { dst, .. }
-        | MInst::AluRM { dst, .. }
-        | MInst::Div { dst, .. }
-        | MInst::MulHi { dst, .. }
-        | MInst::BitOp { dst, .. }
-        | MInst::Bswap { dst, .. }
-        | MInst::RotateImm { dst, .. }
-        | MInst::RotateCl { dst, .. }
-        | MInst::ShrdImm { dst, .. }
-        | MInst::AdcRR { dst, .. }
-        | MInst::AdcRI { dst, .. }
-        | MInst::AluRI { dst, .. }
-        | MInst::CMov { dst, .. }
-        | MInst::Load { dst, .. }
-        | MInst::AtomicLoad { dst, .. }
-        | MInst::Lea { dst, .. }
-        | MInst::MovFromXmm { dst, .. }
-        | MInst::MovHiFromXmm { dst, .. }
-        | MInst::FloatCmpXmm { dst, .. }
-        | MInst::FloatCastXmm { dst, .. } => f(*dst),
-        MInst::JumpTable { tmp, .. } => f(*tmp),
-        MInst::MulWide { dst_lo, dst_hi, .. } => {
-            f(*dst_lo);
-            f(*dst_hi);
-        }
-        MInst::AddCarry { dst_lo, carry, .. } => {
-            f(*dst_lo);
-            if let Some(c) = carry {
-                f(*c);
-            }
-        }
-        MInst::AluOverflow { dst, ovf, .. } => {
-            f(*dst);
-            f(*ovf);
-        }
-        MInst::Simd128Xmm { bitmask_dst, .. } | MInst::SimdWideXmm { bitmask_dst, .. } => {
-            if let Some(d) = bitmask_dst {
-                f(*d);
-            }
-        }
-        MInst::CallDirect { ret, ret2, .. } | MInst::CallIndirect { ret, ret2, .. } => {
-            if let Some(r) = ret {
-                f(*r);
-            }
-            if let Some(r2) = ret2 {
-                f(*r2);
-            }
-        }
-        MInst::InlineAsm { outputs, .. } => {
-            for &(r, _) in outputs {
-                f(r);
-            }
-        }
-        MInst::ParallelCopy(pairs) => {
-            for &(d, _) in pairs {
-                f(d);
-            }
-        }
-        _ => {}
-    }
+pub(super) fn visit_inst_defs(inst: &MInst, f: impl FnMut(Reg)) {
+    inst.for_each_def_reg(f);
+}
+
+pub(super) fn visit_inst_uses_xmm(inst: &MInst, f: impl FnMut(XmmOperand)) {
+    inst.for_each_use_xmm(f);
+}
+
+pub(super) fn visit_inst_defs_xmm(inst: &MInst, f: impl FnMut(XmmOperand)) {
+    inst.for_each_def_xmm(f);
 }
 
 pub(super) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
@@ -829,7 +1100,7 @@ pub(super) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::RotateImm { src, .. }
         | MInst::MovToXmm { src, .. }
         | MInst::MovHiToXmm { src, .. }
-        | MInst::FloatCastXmm { src, .. }
+        | MInst::IntToFloatXmm { src, .. }
         | MInst::BroadcastVec256 { src, .. } => f(src),
         MInst::RotateCl { src, cnt, .. } => {
             f(src);
@@ -951,7 +1222,12 @@ pub(super) fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::MovFromXmm { dst, .. }
         | MInst::MovHiFromXmm { dst, .. }
         | MInst::FloatCmpXmm { dst, .. }
-        | MInst::FloatCastXmm { dst, .. } => f(dst),
+        | MInst::FloatToIntXmm { dst, .. } => f(dst),
+        MInst::IntToFloatXmm { tmp_gpr, .. } => {
+            if let Some(t) = tmp_gpr {
+                f(t);
+            }
+        }
         MInst::JumpTable { tmp, .. } => f(tmp),
         MInst::MulWide { dst_lo, dst_hi, .. } => {
             f(dst_lo);
@@ -986,6 +1262,122 @@ pub(super) fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
             }
         }
         MInst::ParallelCopy(pairs) => {
+            for (d, _) in pairs {
+                f(d);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn rewrite_inst_uses_xmm(inst: &mut MInst, mut f: impl FnMut(&mut XmmOperand)) {
+    match inst {
+        MInst::MovHiToXmm { lo, .. } => f(lo),
+        MInst::MovFromXmm { xmm, .. }
+        | MInst::MovHiFromXmm { xmm, .. }
+        | MInst::StoreXmm128 { xmm, .. } => f(xmm),
+        MInst::MovXmm { src, .. }
+        | MInst::StoreFloat { src, .. }
+        | MInst::FloatToFloatXmm { src, .. }
+        | MInst::FloatToIntXmm { src, .. } => f(src),
+        MInst::FloatBinOpXmm { lhs, rhs, .. } | MInst::FloatCmpXmm { lhs, rhs, .. } => {
+            f(lhs);
+            f(rhs);
+        }
+        MInst::FloatUnaryXmm { lhs, rhs, .. } => {
+            f(lhs);
+            if let Some(r) = rhs {
+                f(r);
+            }
+        }
+        MInst::Simd128Xmm {
+            op,
+            lhs,
+            rhs,
+            aux_xmm0,
+            ..
+        } => {
+            f(lhs);
+            if !op.is_unary() && !op.is_bitmask() {
+                f(rhs);
+            }
+            if let Some(a0) = aux_xmm0 {
+                f(a0);
+            }
+        }
+        MInst::CallDirect { xmm_args, .. }
+        | MInst::CallIndirect { xmm_args, .. }
+        | MInst::TailCallDirect { xmm_args, .. } => {
+            for (_, x) in xmm_args {
+                f(x);
+            }
+        }
+        MInst::ParallelCopyXmm(pairs) => {
+            for (_, s) in pairs {
+                f(s);
+            }
+        }
+        MInst::InlineAsmRendered(asm) => {
+            for x in &mut asm.in_xmms {
+                if let MAsmXmmIn::FromXmm { src, .. } = x {
+                    f(src);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn rewrite_inst_defs_xmm(inst: &mut MInst, mut f: impl FnMut(&mut XmmOperand)) {
+    match inst {
+        MInst::ZeroXmm { dst }
+        | MInst::MovXmm { dst, .. }
+        | MInst::LoadFloat { dst, .. }
+        | MInst::FloatBinOpXmm { dst, .. }
+        | MInst::FloatToFloatXmm { dst, .. }
+        | MInst::IntToFloatXmm { dst, .. }
+        | MInst::FloatUnaryXmm { dst, .. } => f(dst),
+        MInst::MovToXmm { xmm, .. } | MInst::LoadXmm128 { xmm, .. } => f(xmm),
+        MInst::MovHiToXmm { dst, tmp, .. } => {
+            f(dst);
+            f(tmp);
+        }
+        MInst::MovHiFromXmm { tmp, .. } => f(tmp),
+        MInst::FloatToIntXmm {
+            tmp_xmm1,
+            tmp_xmm2,
+            ..
+        } => {
+            if let Some(t1) = tmp_xmm1 {
+                f(t1);
+            }
+            if let Some(t2) = tmp_xmm2 {
+                f(t2);
+            }
+        }
+        MInst::Simd128Xmm {
+            op,
+            dst,
+            tmp1,
+            tmp2,
+            ..
+        } => {
+            if !op.is_bitmask() {
+                f(dst);
+            }
+            if let Some(t1) = tmp1 {
+                f(t1);
+            }
+            if let Some(t2) = tmp2 {
+                f(t2);
+            }
+        }
+        MInst::CallDirect { xmm_rets, .. } | MInst::CallIndirect { xmm_rets, .. } => {
+            for (_, x) in xmm_rets {
+                f(x);
+            }
+        }
+        MInst::ParallelCopyXmm(pairs) => {
             for (d, _) in pairs {
                 f(d);
             }

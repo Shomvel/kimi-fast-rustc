@@ -117,52 +117,65 @@ impl<'a> IselCtx<'a> {
 
 
     pub(super) fn lower_load_inst(&mut self, v: ValueId, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
-                let dst = self.vreg_of(v);
                 let mem = self.select_mem_op(ValueId(rec.a), rec.aux as i32);
                 let ty = self.func.ty(v);
+                if let Some(is_f32) = self.float_bits_of_ty(ty) {
+                    let dst = self.vreg_of(v);
+                    out.push(MInst::LoadFloat {
+                        dst: XmmOperand::Virt(dst),
+                        mem,
+                        is_f32,
+                    });
+                    return;
+                }
                 let sa_size = self.func.types.size_align(ty).map_or(8, |sa| sa.size);
+                if sa_size == 16 && self.is_vec128_val(v) {
+                    let dst_x = self.vec128_vreg_of(v);
+                    if !self.ptr_is_narrow_written_slot(ValueId(rec.a)) {
+                        out.push(MInst::LoadXmm128 {
+                            xmm: XmmOperand::Virt(dst_x),
+                            mem,
+                        });
+                    } else {
+                        // Avoid STLF stall on narrow-written slots: load two 8B halves into GPR
+                        // and pack into Bank-1 `Vec128`.
+                        let lo_g = self.alloc_vreg();
+                        let hi_g = self.alloc_vreg();
+                        out.push(MInst::Load {
+                            dst: Reg::Virt(lo_g),
+                            mem,
+                            bytes: 8,
+                        });
+                        let mut mem_hi = mem;
+                        mem_hi.disp = mem.disp.wrapping_add(8);
+                        out.push(MInst::Load {
+                            dst: Reg::Virt(hi_g),
+                            mem: mem_hi,
+                            bytes: 8,
+                        });
+                        let lo_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                        let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                        out.push(MInst::MovToXmm {
+                            xmm: XmmOperand::Virt(lo_x),
+                            src: Reg::Virt(lo_g),
+                            is_f32: false,
+                        });
+                        out.push(MInst::MovHiToXmm {
+                            dst: XmmOperand::Virt(dst_x),
+                            lo: XmmOperand::Virt(lo_x),
+                            src: Reg::Virt(hi_g),
+                            tmp: XmmOperand::Virt(tmp_x),
+                        });
+                    }
+                    return;
+                }
+                let dst = self.vreg_of(v);
                 if sa_size == 0 {
                     self.remat_consts.insert(dst, 0);
                     out.push(MInst::MovImm {
                         dst: Reg::Virt(dst),
                         imm: 0,
                     });
-                } else if sa_size == 16
-                    && let Some(prx) = self.pinned_xmm_slot_reg(ValueId(rec.a), rec.aux)
-                {
-                    self.alias_xmm(v, prx);
-                    if !self.xmm_only_vals.contains(&v) {
-                        out.push(MInst::MovFromXmm {
-                            dst: Reg::Virt(dst),
-                            xmm: prx,
-                            is_f32: false,
-                        });
-                        let hi = self.alloc_vreg();
-                        self.val_to_vreg_hi[v.index()] = Some(hi);
-                        out.push(MInst::MovHiFromXmm {
-                            dst: Reg::Virt(hi),
-                            xmm: prx,
-                        });
-                    }
-                } else if sa_size == 16
-                    && self.xmm_only_vals.contains(&v)
-                    && !self.ptr_is_narrow_written_slot(ValueId(rec.a))
-                {
-                    if let Some(rx) = self.alloc_xmm_reg(0, 0) {
-                        out.push(MInst::LoadXmm128 { xmm: rx, mem });
-                        self.bind_xmm(v, rx);
-                    } else {
-                        out.push(MInst::Load {
-                            dst: Reg::Virt(dst),
-                            mem,
-                            bytes: 8,
-                        });
-                        let hi = self.alloc_vreg();
-                        self.val_to_vreg_hi[v.index()] = Some(hi);
-                        let mut mem_hi = mem;
-                        mem_hi.disp = mem.disp.wrapping_add(8);
-                        self.emit_load_exact(Reg::Virt(hi), mem_hi, 8, out);
-                    }
                 } else if sa_size > 8 && sa_size <= 16 {
                     // 2-word load (`&[T]`, `&str`, 16B enum/struct/tuple): load lo @ +0 and hi @ +8!
                     out.push(MInst::Load {
@@ -208,41 +221,31 @@ impl<'a> IselCtx<'a> {
                 let mem = self.select_mem_op(ValueId(rec.a), rec.aux as i32);
                 let val_id = ValueId(rec.b);
                 let val_ty = self.func.ty(val_id);
+                if let Some(is_f32) = self.float_bits_of_ty(val_ty) {
+                    let src = self.vreg_of(val_id);
+                    out.push(MInst::StoreFloat {
+                        src: XmmOperand::Virt(src),
+                        mem,
+                        is_f32,
+                    });
+                    return;
+                }
                 let sa_size = self.func.types.size_align(val_ty).map_or(8, |sa| sa.size);
                 if sa_size == 0 {
                     return;
                 }
                 if sa_size == 16
-                    && let Some(prx) = self.pinned_xmm_slot_reg(ValueId(rec.a), rec.aux)
+                    && let Some(src_x) = self.val_to_vec128_vreg[val_id.index()]
                 {
-                    if let Some(&vrx) = self.val_to_xmm.get(&val_id) {
-                        if vrx != prx {
-                            out.push(MInst::MovXmm { dst: prx, src: vrx });
-                        }
-                    } else {
-                        let lo = self.vreg_of(val_id);
-                        let hi = self.vreg_hi_or_zero(val_id, out);
-                        out.push(MInst::MovToXmm {
-                            xmm: prx,
-                            src: Reg::Virt(lo),
-                            is_f32: false,
-                        });
-                        out.push(MInst::MovHiToXmm {
-                            xmm: prx,
-                            src: Reg::Virt(hi),
-                        });
-                    }
-                    return;
-                }
-                if sa_size == 16
-                    && let Some(&rx) = self.val_to_xmm.get(&val_id)
-                {
-                    out.push(MInst::StoreXmm128 { mem, xmm: rx });
+                    out.push(MInst::StoreXmm128 {
+                        mem,
+                        xmm: XmmOperand::Virt(src_x),
+                    });
                     return;
                 }
                 if sa_size > 8 && sa_size <= 16 {
-                    let lo = self.vreg_of(val_id);
-                    let hi = self.vreg_hi_or_zero(val_id, out);
+                    let lo = self.ensure_gpr_vreg(val_id, out);
+                    let hi = self.ensure_gpr_hi_vreg(val_id, out);
                     out.push(MInst::Store {
                         mem,
                         src: Reg::Virt(lo),
@@ -256,7 +259,7 @@ impl<'a> IselCtx<'a> {
                     if let Some(imm) = self.const_i32(val_id) {
                         out.push(MInst::StoreImm { mem, imm, bytes });
                     } else {
-                        let val = self.vreg_of(val_id);
+                        let val = self.ensure_gpr_vreg(val_id, out);
                         out.push(MInst::Store {
                             mem,
                             src: Reg::Virt(val),
@@ -274,7 +277,7 @@ impl<'a> IselCtx<'a> {
                             bytes: sz as u8,
                         });
                     } else {
-                        let val = self.vreg_of(val_id);
+                        let val = self.ensure_gpr_vreg(val_id, out);
                         self.emit_store_exact(mem, Reg::Virt(val), sz, out);
                     }
                 }
@@ -330,13 +333,14 @@ impl<'a> IselCtx<'a> {
                 );
                 if (total >= 32 && !is_slot_copy) || total >= 48 {
                     while rem >= 16 {
+                        let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
                         out.push(MInst::LoadXmm128 {
-                            xmm: 2,
+                            xmm: XmmOperand::Virt(tmp_x),
                             mem: self.select_mem_op(src_id, off as i32),
                         });
                         out.push(MInst::StoreXmm128 {
                             mem: self.select_mem_op(dst_id, off as i32),
-                            xmm: 2,
+                            xmm: XmmOperand::Virt(tmp_x),
                         });
                         off += 16;
                         rem -= 16;
@@ -370,7 +374,6 @@ impl<'a> IselCtx<'a> {
             }
         }
         self.flush_all_vec_slots(out);
-        self.invalidate_xmm_cache();
         let cnt = self.vreg_of(cnt_id);
         let total_v = if elem_sz == 1 {
             cnt
@@ -389,8 +392,11 @@ impl<'a> IselCtx<'a> {
         out.push(MInst::CallDirect {
             symbol: "memcpy".to_owned(),
             args: vec![Reg::Virt(dst), Reg::Virt(src), Reg::Virt(total_v)],
+            stack_args: Vec::new(),
             ret: None,
             ret2: None,
+            xmm_args: Vec::new(),
+            xmm_rets: Vec::new(),
             has_wide_vec_arg: false,
             varargs_al: None,
         });

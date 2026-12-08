@@ -23,7 +23,24 @@ pub(super) fn reduce_single_inst(
     let fact = input.fact(old_v);
 
     match rec.op {
-        Opcode::Copy => resolve_val(val_map, ValueId(rec.a)),
+        Opcode::Copy => {
+            let src = resolve_val(val_map, ValueId(rec.a));
+            // L6: Never silently strip a cross-bank `Float <-> Int` Copy; emit explicit Transmute!
+            let dst_is_float = matches!(out.types.shape(ty), TypeShape::Float { .. });
+            let src_is_float = matches!(out.types.shape(out.ty(src)), TypeShape::Float { .. });
+            if dst_is_float != src_is_float {
+                let nrec = InstRec::new(
+                    Opcode::Cast,
+                    AliasDomain::NONE,
+                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                    src.0,
+                    0,
+                );
+                out.append_inst(bb, nrec, ty, ValueFact::Unknown)
+            } else {
+                src
+            }
+        }
 
         Opcode::Const => {
             let data = input.consts[rec.aux as usize].clone();
@@ -2567,11 +2584,17 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                         let crec = out.inst(cur);
+                        let dst_is_float = matches!(out.types.shape(ty), TypeShape::Float { .. });
                         if (crec.op == Opcode::PackWords || crec.op == Opcode::MakeSlice)
                             && rec.aux <= 1
                         {
-                            stats.aggregates_folded += 1;
-                            return ValueId(if rec.aux == 0 { crec.a } else { crec.b });
+                            let chosen = ValueId(if rec.aux == 0 { crec.a } else { crec.b });
+                            let chosen_is_float =
+                                matches!(out.types.shape(out.ty(chosen)), TypeShape::Float { .. });
+                            if dst_is_float == chosen_is_float {
+                                stats.aggregates_folded += 1;
+                                return chosen;
+                            }
                         }
                         if crec.op == Opcode::MakeAggregate
                             && crec.b == 2
@@ -2580,8 +2603,15 @@ pub(super) fn reduce_single_inst(
                             let fs = out.extra_slice(crec.a, crec.b);
                             let f0_sz = out.types.size_align(out.ty(ValueId(fs[0]))).map(|s| s.size);
                             if f0_sz == Some(8) {
-                                stats.aggregates_folded += 1;
-                                return ValueId(fs[rec.aux as usize]);
+                                let chosen = ValueId(fs[rec.aux as usize]);
+                                let chosen_is_float = matches!(
+                                    out.types.shape(out.ty(chosen)),
+                                    TypeShape::Float { .. }
+                                );
+                                if dst_is_float == chosen_is_float {
+                                    stats.aggregates_folded += 1;
+                                    return chosen;
+                                }
                             }
                         }
                         if crec.op == Opcode::Const

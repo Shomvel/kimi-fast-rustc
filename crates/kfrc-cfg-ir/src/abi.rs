@@ -597,7 +597,14 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
             match rec.op {
                 Opcode::Copy => {
                     let root = alias_map[rec.a as usize];
-                    alias_map[v.index()] = root;
+                    // L6: Never collapse cross-bank `Float <-> Int` copies.
+                    let dst_is_float =
+                        matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. });
+                    let src_is_float =
+                        matches!(func.types.shape(func.ty(root)), TypeShape::Float { .. });
+                    if dst_is_float == src_is_float {
+                        alias_map[v.index()] = root;
+                    }
                 }
                 Opcode::ExtractWord => {
                     let src = alias_map[rec.a as usize];
@@ -607,6 +614,8 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
                             .types
                             .size_align(func.ty(v))
                             .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
+                        let dst_is_float =
+                            matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. });
                         if rec.aux == 0 && dst_is_pair {
                             alias_map[v.index()] = src;
                         } else {
@@ -615,7 +624,13 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
                             } else {
                                 alias_map[srec.b as usize]
                             };
-                            alias_map[v.index()] = chosen;
+                            let chosen_is_float = matches!(
+                                func.types.shape(func.ty(chosen)),
+                                TypeShape::Float { .. }
+                            );
+                            if dst_is_float == chosen_is_float {
+                                alias_map[v.index()] = chosen;
+                            }
                         }
                     }
                 }

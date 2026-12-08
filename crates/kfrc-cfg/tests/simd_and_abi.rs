@@ -812,30 +812,44 @@ fn test_sha_aes_f16c_simd_encodings() {
     use kfrc_cfg_x64::encode::encode_x86_64;
     use kfrc_cfg_x64::mir::{MBlock, MFunc, MInst};
 
+    use kfrc_cfg_x64::mir::XmmOperand;
+    let simd_op = |op: Simd128Op, dst: u8, rhs: u8| MInst::Simd128Xmm {
+        op,
+        dst: XmmOperand::phys(dst),
+        lhs: XmmOperand::phys(dst),
+        rhs: XmmOperand::phys(rhs),
+        bitmask_dst: None,
+        tmp1: None,
+        tmp2: None,
+        aux_xmm0: None,
+    };
     let mf = MFunc {
         symbol: "sha_aes_f16c_enc".to_owned(),
         blocks: vec![MBlock {
             label: 0,
             insts: vec![
                 // sha256msg1 xmm0, xmm1 => 0F 38 CC C1
-                MInst::Simd128Xmm { op: Simd128Op::Sha256Msg1, dst: 0, rhs: 1, bitmask_dst: None },
+                simd_op(Simd128Op::Sha256Msg1, 0, 1),
                 // sha256msg2 xmm2, xmm3 => 0F 38 CD D3
-                MInst::Simd128Xmm { op: Simd128Op::Sha256Msg2, dst: 2, rhs: 3, bitmask_dst: None },
+                simd_op(Simd128Op::Sha256Msg2, 2, 3),
                 // sha256rnds2 xmm2, xmm1, xmm0 => 0F 38 CB D1
-                MInst::Simd128Xmm { op: Simd128Op::Sha256Rnds2, dst: 2, rhs: 1, bitmask_dst: None },
+                simd_op(Simd128Op::Sha256Rnds2, 2, 1),
                 // sha1rnds4 xmm0, xmm1, 2 => 0F 3A CC C1 02
-                MInst::Simd128Xmm { op: Simd128Op::Sha1Rnds4(2), dst: 0, rhs: 1, bitmask_dst: None },
+                simd_op(Simd128Op::Sha1Rnds4(2), 0, 1),
                 // sha1nexte xmm0, xmm1 => 0F 38 C8 C1
-                MInst::Simd128Xmm { op: Simd128Op::Sha1NextE, dst: 0, rhs: 1, bitmask_dst: None },
+                simd_op(Simd128Op::Sha1NextE, 0, 1),
                 // aesenc xmm0, xmm1 => 66 0F 38 DC C1
-                MInst::Simd128Xmm { op: Simd128Op::AesEnc, dst: 0, rhs: 1, bitmask_dst: None },
+                simd_op(Simd128Op::AesEnc, 0, 1),
                 // aeskeygenassist xmm0, xmm0, 0x01 => 66 0F 3A DF C0 01
-                MInst::Simd128Xmm { op: Simd128Op::AesKeygenAssist(1), dst: 0, rhs: 0, bitmask_dst: None },
+                simd_op(Simd128Op::AesKeygenAssist(1), 0, 0),
                 // vcvtph2ps xmm0, xmm0 => C4 E2 79 13 C0
-                MInst::Simd128Xmm { op: Simd128Op::VcvtPh2Ps, dst: 0, rhs: 0, bitmask_dst: None },
+                simd_op(Simd128Op::VcvtPh2Ps, 0, 0),
                 // vcvtps2ph xmm0, xmm0, 0 => C4 E3 79 1D C0 00
-                MInst::Simd128Xmm { op: Simd128Op::VcvtPs2Ph(0), dst: 0, rhs: 0, bitmask_dst: None },
-                MInst::Ret { ret_regs: Vec::new() },
+                simd_op(Simd128Op::VcvtPs2Ph(0), 0, 0),
+                MInst::Ret {
+                    ret_regs: Vec::new(),
+                    ret_xmms: Vec::new(),
+                },
             ],
             is_cold: false,
             loop_depth: 0,
@@ -846,6 +860,7 @@ fn test_sha_aes_f16c_simd_encodings() {
         remat_consts: HashMap::default(),
         reg_hints: HashMap::default(),
         entry_bindings: HashMap::default(),
+        entry_bindings_xmm: HashMap::default(),
         local_frame_bytes: 0,
         used_callee_saved: Vec::new(),
         total_frame_bytes: 0,

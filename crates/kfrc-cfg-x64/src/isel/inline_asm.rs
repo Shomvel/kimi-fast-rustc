@@ -20,7 +20,6 @@ impl<'a> IselCtx<'a> {
         use kfrc_cfg_ir::ir::IrAsmOperand;
 
         self.flush_all_vec_slots(out);
-        self.invalidate_xmm_cache();
         self.has_calls = true;
 
         let asm = self.func.inline_asms[rec.aux as usize].clone();
@@ -204,7 +203,7 @@ impl<'a> IselCtx<'a> {
                     let v_id = ValueId(slice[*extra_idx as usize]);
                     match assigned[i] {
                         AssignedReg::Gpr(preg) => {
-                            let vr = self.vreg_of(v_id);
+                            let vr = self.ensure_gpr_vreg(v_id, out);
                             self.reg_hints.entry(vr).or_insert(preg);
                             in_gprs.push((preg, Reg::Virt(vr)));
                         }
@@ -216,8 +215,19 @@ impl<'a> IselCtx<'a> {
                                     slot_offset: off,
                                     bytes: *bytes,
                                 });
+                            } else if self.is_float_val(v_id) {
+                                let fv = self.vreg_of(v_id);
+                                in_xmms.push(MAsmXmmIn::FromXmm {
+                                    xmm,
+                                    src: XmmOperand::Virt(fv),
+                                });
+                            } else if let Some(xv) = self.val_to_vec128_vreg[v_id.index()] {
+                                in_xmms.push(MAsmXmmIn::FromXmm {
+                                    xmm,
+                                    src: XmmOperand::Virt(xv),
+                                });
                             } else {
-                                let vr = self.vreg_of(v_id);
+                                let vr = self.ensure_gpr_vreg(v_id, out);
                                 in_xmms.push(MAsmXmmIn::FromGpr {
                                     xmm,
                                     src: Reg::Virt(vr),
@@ -260,7 +270,7 @@ impl<'a> IselCtx<'a> {
                     let in_v = ValueId(slice[*in_extra_idx as usize]);
                     match assigned[i] {
                         AssignedReg::Gpr(preg) => {
-                            let vr = self.vreg_of(in_v);
+                            let vr = self.ensure_gpr_vreg(in_v, out);
                             self.reg_hints.entry(vr).or_insert(preg);
                             in_gprs.push((preg, Reg::Virt(vr)));
                             if let Some(oi) = out_extra_idx {
@@ -276,8 +286,19 @@ impl<'a> IselCtx<'a> {
                                     slot_offset: off,
                                     bytes: *in_bytes,
                                 });
+                            } else if self.is_float_val(in_v) {
+                                let fv = self.vreg_of(in_v);
+                                in_xmms.push(MAsmXmmIn::FromXmm {
+                                    xmm,
+                                    src: XmmOperand::Virt(fv),
+                                });
+                            } else if let Some(xv) = self.val_to_vec128_vreg[in_v.index()] {
+                                in_xmms.push(MAsmXmmIn::FromXmm {
+                                    xmm,
+                                    src: XmmOperand::Virt(xv),
+                                });
                             } else {
-                                let vr = self.vreg_of(in_v);
+                                let vr = self.ensure_gpr_vreg(in_v, out);
                                 in_xmms.push(MAsmXmmIn::FromGpr {
                                     xmm,
                                     src: Reg::Virt(vr),

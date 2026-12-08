@@ -16,9 +16,11 @@ impl<'a> IselCtx<'a> {
         // parameters never occupy registers or emit moves!
         if is_entry {
             let mut reg_entries: Vec<(Reg, Reg)> = Vec::new();
-            let mut stack_entries: Vec<(VReg, i32)> = Vec::new();
-            let mut xmm_entries: Vec<(VReg, u8, bool)> = Vec::new();
-            let mut xmm_hi_entries: Vec<(VReg, u8)> = Vec::new();
+            let mut xmm_entries: Vec<(XmmOperand, XmmOperand)> = Vec::new();
+            let mut xmm_to_gpr_entries: Vec<(VReg, VReg, bool)> = Vec::new();
+            let mut stack_gpr_entries: Vec<(VReg, i32)> = Vec::new();
+            let mut stack_float_entries: Vec<(VReg, i32, bool)> = Vec::new();
+            let mut stack_vec128_entries: Vec<(VReg, i32)> = Vec::new();
             let mut abi_reg_idx = 0usize;
             let mut abi_xmm_idx = 0u8;
             let mut stack_slot_idx = 0i32;
@@ -46,67 +48,93 @@ impl<'a> IselCtx<'a> {
                     PassMode::Vector { bytes: 16 } => {
                         if abi_xmm_idx < 8 {
                             if live {
-                                let dst = self.vreg_of(pv);
-                                xmm_entries.push((dst, abi_xmm_idx, false));
-                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    xmm_hi_entries.push((hi, abi_xmm_idx));
-                                }
+                                let dst_x = self.vec128_vreg_of(pv);
+                                xmm_entries.push((
+                                    XmmOperand::Virt(dst_x),
+                                    XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                ));
                             }
                             abi_xmm_idx += 1;
                         } else {
                             if live {
-                                let dst = self.vreg_of(pv);
-                                stack_entries.push((dst, 16 + stack_slot_idx * 8));
-                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_entries.push((hi, 16 + (stack_slot_idx + 1) * 8));
-                                }
+                                let dst_x = self.vec128_vreg_of(pv);
+                                stack_vec128_entries.push((dst_x, 16 + stack_slot_idx * 8));
                             }
                             stack_slot_idx += 2;
                         }
                     }
                     PassMode::Cast(cast) => {
-                        if let Some(l0) = cast.lanes[0] {
-                            if l0.is_float && abi_xmm_idx < 8 {
-                                if live {
-                                    let dst = self.vreg_of(pv);
-                                    xmm_entries.push((dst, abi_xmm_idx, l0.bytes <= 4));
-                                }
-                                abi_xmm_idx += 1;
+                        let mut need_gpr = 0usize;
+                        let mut need_xmm = 0usize;
+                        for l in cast.lanes.into_iter().flatten() {
+                            if l.is_float {
+                                need_xmm += 1;
                             } else {
-                                if live {
-                                    let dst = self.vreg_of(pv);
-                                    if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                                        reg_entries.push((Reg::Virt(dst), Reg::Phys(PReg::from_u8(pr))));
-                                    } else {
-                                        stack_entries.push((dst, 16 + stack_slot_idx * 8));
-                                    }
-                                }
-                                if abi_reg_idx < SYSV_ARG_REGS.len() {
-                                    abi_reg_idx += 1;
-                                } else {
-                                    stack_slot_idx += 1;
-                                }
+                                need_gpr += 1;
                             }
                         }
-                        if let Some(l1) = cast.lanes[1] {
-                            if l1.is_float && abi_xmm_idx < 8 {
-                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    xmm_entries.push((hi, abi_xmm_idx, l1.bytes <= 4));
-                                }
-                                abi_xmm_idx += 1;
-                            } else {
-                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                                        reg_entries.push((Reg::Virt(hi), Reg::Phys(PReg::from_u8(pr))));
-                                    } else {
-                                        stack_entries.push((hi, 16 + stack_slot_idx * 8));
+                        let fits_regs = abi_reg_idx + need_gpr <= SYSV_ARG_REGS.len()
+                            && usize::from(abi_xmm_idx) + need_xmm <= 8;
+                        if fits_regs {
+                            if let Some(l0) = cast.lanes[0] {
+                                if l0.is_float {
+                                    if live {
+                                        let dst = self.vreg_of(pv);
+                                        let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
+                                        xmm_entries.push((
+                                            XmmOperand::Virt(tmp_x),
+                                            XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                        ));
+                                        xmm_to_gpr_entries.push((dst, tmp_x, l0.bytes <= 4));
                                     }
-                                }
-                                if abi_reg_idx < SYSV_ARG_REGS.len() {
-                                    abi_reg_idx += 1;
+                                    abi_xmm_idx += 1;
                                 } else {
-                                    stack_slot_idx += 1;
+                                    if live {
+                                        let dst = self.vreg_of(pv);
+                                        let pr = SYSV_ARG_REGS[abi_reg_idx];
+                                        reg_entries.push((
+                                            Reg::Virt(dst),
+                                            Reg::Phys(PReg::from_u8(pr)),
+                                        ));
+                                    }
+                                    abi_reg_idx += 1;
                                 }
+                            }
+                            if let Some(l1) = cast.lanes[1] {
+                                if l1.is_float {
+                                    if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                        let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
+                                        xmm_entries.push((
+                                            XmmOperand::Virt(tmp_x),
+                                            XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                        ));
+                                        xmm_to_gpr_entries.push((hi, tmp_x, l1.bytes <= 4));
+                                    }
+                                    abi_xmm_idx += 1;
+                                } else {
+                                    if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                        let pr = SYSV_ARG_REGS[abi_reg_idx];
+                                        reg_entries.push((
+                                            Reg::Virt(hi),
+                                            Reg::Phys(PReg::from_u8(pr)),
+                                        ));
+                                    }
+                                    abi_reg_idx += 1;
+                                }
+                            }
+                        } else {
+                            if cast.lanes[0].is_some() {
+                                if live {
+                                    let dst = self.vreg_of(pv);
+                                    stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                }
+                                stack_slot_idx += 1;
+                            }
+                            if cast.lanes[1].is_some() {
+                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    stack_gpr_entries.push((hi, 16 + stack_slot_idx * 8));
+                                }
+                                stack_slot_idx += 1;
                             }
                         }
                     }
@@ -118,57 +146,153 @@ impl<'a> IselCtx<'a> {
                         if abi_xmm_idx < 8 {
                             if live {
                                 let dst = self.vreg_of(pv);
-                                xmm_entries.push((dst, abi_xmm_idx, bits == 32));
+                                if self.is_float_val(pv) {
+                                    xmm_entries.push((
+                                        XmmOperand::Virt(dst),
+                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                    ));
+                                } else {
+                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
+                                    xmm_entries.push((
+                                        XmmOperand::Virt(tmp_x),
+                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                    ));
+                                    xmm_to_gpr_entries.push((dst, tmp_x, bits == 32));
+                                }
                             }
                             abi_xmm_idx += 1;
                         } else {
                             if live {
                                 let dst = self.vreg_of(pv);
-                                stack_entries.push((dst, 16 + stack_slot_idx * 8));
+                                if self.is_float_val(pv) {
+                                    stack_float_entries.push((
+                                        dst,
+                                        16 + stack_slot_idx * 8,
+                                        bits == 32,
+                                    ));
+                                } else {
+                                    stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                }
                             }
                             stack_slot_idx += 1;
                         }
                     }
                     PassMode::ScalarPair(p) => {
-                        if p[0].is_float && abi_xmm_idx < 8 {
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                xmm_entries.push((dst, abi_xmm_idx, p[0].bits == 32));
+                        let need_xmm = usize::from(p[0].is_float) + usize::from(p[1].is_float);
+                        let need_gpr = 2 - need_xmm;
+                        let fits_regs = abi_reg_idx + need_gpr <= SYSV_ARG_REGS.len()
+                            && usize::from(abi_xmm_idx) + need_xmm <= 8;
+                        if fits_regs {
+                            if p[0].is_float {
+                                if live {
+                                    let dst = self.vreg_of(pv);
+                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
+                                    xmm_entries.push((
+                                        XmmOperand::Virt(tmp_x),
+                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                    ));
+                                    xmm_to_gpr_entries.push((dst, tmp_x, p[0].bits == 32));
+                                }
+                                abi_xmm_idx += 1;
+                            } else {
+                                if live {
+                                    let dst = self.vreg_of(pv);
+                                    let pr = SYSV_ARG_REGS[abi_reg_idx];
+                                    reg_entries.push((
+                                        Reg::Virt(dst),
+                                        Reg::Phys(PReg::from_u8(pr)),
+                                    ));
+                                }
+                                abi_reg_idx += 1;
                             }
-                            abi_xmm_idx += 1;
+                            if p[1].is_float {
+                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
+                                    xmm_entries.push((
+                                        XmmOperand::Virt(tmp_x),
+                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                    ));
+                                    xmm_to_gpr_entries.push((hi, tmp_x, p[1].bits == 32));
+                                }
+                                abi_xmm_idx += 1;
+                            } else {
+                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    let pr = SYSV_ARG_REGS[abi_reg_idx];
+                                    reg_entries.push((
+                                        Reg::Virt(hi),
+                                        Reg::Phys(PReg::from_u8(pr)),
+                                    ));
+                                }
+                                abi_reg_idx += 1;
+                            }
                         } else {
                             if live {
                                 let dst = self.vreg_of(pv);
-                                if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                                    reg_entries.push((Reg::Virt(dst), Reg::Phys(PReg::from_u8(pr))));
-                                } else {
-                                    stack_entries.push((dst, 16 + stack_slot_idx * 8));
+                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    stack_gpr_entries.push((hi, 16 + (stack_slot_idx + 1) * 8));
                                 }
                             }
-                            if abi_reg_idx < SYSV_ARG_REGS.len() {
-                                abi_reg_idx += 1;
-                            } else {
-                                stack_slot_idx += 1;
-                            }
+                            stack_slot_idx += 2;
                         }
-                        if p[1].is_float && abi_xmm_idx < 8 {
-                            if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                xmm_entries.push((hi, abi_xmm_idx, p[1].bits == 32));
-                            }
-                            abi_xmm_idx += 1;
-                        } else {
-                            if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                                    reg_entries.push((Reg::Virt(hi), Reg::Phys(PReg::from_u8(pr))));
-                                } else {
-                                    stack_entries.push((hi, 16 + stack_slot_idx * 8));
+                    }
+                    PassMode::Pair
+                    | PassMode::DirectScalar(ScalarAbi {
+                        is_float: false,
+                        bits: 128,
+                        ..
+                    }) => {
+                        if abi_reg_idx + 2 <= SYSV_ARG_REGS.len() {
+                            if live {
+                                let dst = self.vreg_of(pv);
+                                reg_entries.push((
+                                    Reg::Virt(dst),
+                                    Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx])),
+                                ));
+                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    reg_entries.push((
+                                        Reg::Virt(hi),
+                                        Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx + 1])),
+                                    ));
                                 }
                             }
-                            if abi_reg_idx < SYSV_ARG_REGS.len() {
-                                abi_reg_idx += 1;
-                            } else {
-                                stack_slot_idx += 1;
+                            abi_reg_idx += 2;
+                        } else {
+                            if live {
+                                let dst = self.vreg_of(pv);
+                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    stack_gpr_entries.push((hi, 16 + (stack_slot_idx + 1) * 8));
+                                }
                             }
+                            stack_slot_idx += 2;
+                        }
+                    }
+                    PassMode::Direct if self.is_128_int(self.func.ty(pv)).is_some() => {
+                        if abi_reg_idx + 2 <= SYSV_ARG_REGS.len() {
+                            if live {
+                                let dst = self.vreg_of(pv);
+                                reg_entries.push((
+                                    Reg::Virt(dst),
+                                    Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx])),
+                                ));
+                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    reg_entries.push((
+                                        Reg::Virt(hi),
+                                        Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx + 1])),
+                                    ));
+                                }
+                            }
+                            abi_reg_idx += 2;
+                        } else {
+                            if live {
+                                let dst = self.vreg_of(pv);
+                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                    stack_gpr_entries.push((hi, 16 + (stack_slot_idx + 1) * 8));
+                                }
+                            }
+                            stack_slot_idx += 2;
                         }
                     }
                     _ => {
@@ -177,7 +301,7 @@ impl<'a> IselCtx<'a> {
                             if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
                                 reg_entries.push((Reg::Virt(dst), Reg::Phys(PReg::from_u8(pr))));
                             } else {
-                                stack_entries.push((dst, 16 + stack_slot_idx * 8));
+                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
                             }
                         }
                         if abi_reg_idx < SYSV_ARG_REGS.len() {
@@ -185,54 +309,40 @@ impl<'a> IselCtx<'a> {
                         } else {
                             stack_slot_idx += 1;
                         }
-                        if matches!(
-                            mode,
-                            PassMode::Pair
-                                | PassMode::DirectScalar(ScalarAbi {
-                                    is_float: false,
-                                    bits: 128,
-                                    ..
-                                })
-                        ) || (mode == PassMode::Direct
-                            && self.is_128_int(self.func.ty(pv)).is_some())
-                        {
-                            if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                                    reg_entries.push((Reg::Virt(hi), Reg::Phys(PReg::from_u8(pr))));
-                                } else {
-                                    stack_entries.push((hi, 16 + stack_slot_idx * 8));
-                                }
-                            }
-                            if abi_reg_idx < SYSV_ARG_REGS.len() {
-                                abi_reg_idx += 1;
-                            } else {
-                                stack_slot_idx += 1;
-                            }
-                        }
                     }
                 }
             }
             if !reg_entries.is_empty() {
                 out.push(MInst::ParallelCopy(reg_entries));
             }
-            for (dst, xmm, is_f32) in xmm_entries {
+            if !xmm_entries.is_empty() {
+                out.push(MInst::ParallelCopyXmm(xmm_entries));
+            }
+            for (dst, tmp_x, is_f32) in xmm_to_gpr_entries {
                 out.push(MInst::MovFromXmm {
                     dst: Reg::Virt(dst),
-                    xmm,
+                    xmm: XmmOperand::Virt(tmp_x),
                     is_f32,
                 });
             }
-            for (dst, xmm) in xmm_hi_entries {
-                out.push(MInst::MovHiFromXmm {
-                    dst: Reg::Virt(dst),
-                    xmm,
-                });
-            }
-            for (dst, disp) in stack_entries {
+            for (dst, disp) in stack_gpr_entries {
                 out.push(MInst::Load {
                     dst: Reg::Virt(dst),
                     mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
                     bytes: 8,
+                });
+            }
+            for (dst, disp, is_f32) in stack_float_entries {
+                out.push(MInst::LoadFloat {
+                    dst: XmmOperand::Virt(dst),
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
+                    is_f32,
+                });
+            }
+            for (dst, disp) in stack_vec128_entries {
+                out.push(MInst::LoadXmm128 {
+                    xmm: XmmOperand::Virt(dst),
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
                 });
             }
             // SysV x86-64 callers (including LLVM) may leave upper bits of narrow integer
@@ -366,11 +476,21 @@ impl<'a> IselCtx<'a> {
         }
 
         // Detect fused `Select(Cmp(a, b), t, e)` opportunities in the same block!
+        // L10: Never fuse GPR `CMov` when the Select result is Bank-1 (`Float` / `Vec128`) or >8B.
         let mut fused_select_cmps: HashMap<ValueId, ValueId> = HashMap::default();
         let mut skipped_cmps: HashMap<ValueId, ()> = HashMap::default();
         for &v in &block.insts {
             let rec = self.func.inst(v);
-            if !rec.is_dead() && rec.op == Opcode::Select {
+            if !rec.is_dead()
+                && rec.op == Opcode::Select
+                && !self.is_float_val(v)
+                && !self.is_vec128_val(v)
+                && self
+                    .func
+                    .types
+                    .size_align(self.func.ty(v))
+                    .is_none_or(|sa| sa.size <= 8)
+            {
                 let c = ValueId(rec.aux);
                 let crec = self.func.inst(c);
                 if crec.op == Opcode::BinOp
@@ -400,39 +520,75 @@ impl<'a> IselCtx<'a> {
             let lrec = self.func.inst(lv);
             if lrec.op == Opcode::Call {
                 let callee = &self.func.callees[lrec.aux as usize];
-                let mut nargs = 0usize;
-                for &raw in self.func.extra_slice(lrec.a, lrec.b) {
+                let mut gpr_args_cnt = 0usize;
+                let mut xmm_args_cnt = 0usize;
+                let mut has_stack_only_arg = false;
+                for (ai, &raw) in self.func.extra_slice(lrec.a, lrec.b).iter().enumerate() {
                     let av = ValueId(raw);
-                    if self
-                        .func
-                        .types
-                        .size_align(self.func.ty(av))
-                        .is_some_and(|sa| sa.size == 0)
+                    let mode = callee.abi.args.get(ai).copied();
+                    if mode == Some(PassMode::Ignore)
+                        || (mode.is_none()
+                            && self
+                                .func
+                                .types
+                                .size_align(self.func.ty(av))
+                                .is_some_and(|sa| sa.size == 0))
                     {
                         continue;
                     }
-                    nargs += 1;
-                    if self.val_to_vreg_hi[av.index()].is_some() {
-                        nargs += 1;
+                    match mode {
+                        Some(PassMode::DirectScalar(ScalarAbi { is_float: true, .. }))
+                        | Some(PassMode::Vector { .. }) => xmm_args_cnt += 1,
+                        Some(PassMode::ScalarPair(p)) => {
+                            if p[0].is_float { xmm_args_cnt += 1; } else { gpr_args_cnt += 1; }
+                            if p[1].is_float { xmm_args_cnt += 1; } else { gpr_args_cnt += 1; }
+                        }
+                        Some(PassMode::Cast(c)) => {
+                            for l in c.lanes.into_iter().flatten() {
+                                if l.is_float { xmm_args_cnt += 1; } else { gpr_args_cnt += 1; }
+                            }
+                        }
+                        Some(PassMode::IndirectOnStack) => has_stack_only_arg = true,
+                        _ => {
+                            gpr_args_cnt += 1;
+                            if self.val_to_vreg_hi[av.index()].is_some() {
+                                gpr_args_cnt += 1;
+                            }
+                        }
                     }
                 }
                 let can_sibling_tco = self.local_frame_bytes == 0
-                    && nargs <= SYSV_ARG_REGS.len()
+                    && !has_stack_only_arg
+                    && gpr_args_cnt <= SYSV_ARG_REGS.len()
+                    && xmm_args_cnt <= 8
                     && matches!(self.func.calling_conv, CallingConv::SysV)
                     && matches!(callee.calling_conv, CallingConv::SysV)
                     && callee.atomic_kind.is_none()
                     && !callee.symbol.starts_with(crate::asm::X86_ASM_PREFIX);
+                let ret_abi_matches = callee.abi.ret == self.func.abi.ret;
+                let callee_is_never =
+                    matches!(self.func.types.shape(self.func.ty(lv)), TypeShape::Never);
                 match &block.term {
-                    Terminator::Return(Some(rv)) if *rv == lv && can_sibling_tco => {
+                    Terminator::Return(Some(rv))
+                        if *rv == lv && can_sibling_tco && ret_abi_matches =>
+                    {
                         tail_call_inst = Some(lv);
                     }
-                    Terminator::Return(None) if can_sibling_tco => {
+                    Terminator::Return(None) if can_sibling_tco && ret_abi_matches => {
                         tail_call_inst = Some(lv);
                     }
-                    Terminator::Trap { .. } | Terminator::Unreachable => {
-                        // Diverging call (`-> !`, e.g. `panic`, `panic_bounds_check`, `panic_fmt`):
-                        // drop trailing `ud2` (saves 2B everywhere), and when `local_frame_bytes == 0`
-                        // lower directly to sibling `jmp` (drops `push rax` + `ud2`!)!
+                    Terminator::Unreachable => {
+                        // UB/diverging control flow (`-> !`): callee never returns.
+                        if can_sibling_tco {
+                            tail_call_inst = Some(lv);
+                        } else {
+                            suppress_trap_after_diverge_call = true;
+                        }
+                    }
+                    // L53: An explicit `Terminator::Trap` after a `Call` may ONLY be omitted
+                    // when the callee is independently proven diverging (`TypeShape::Never`).
+                    // A may-return call followed by `Trap` MUST return and execute `ud2`!
+                    Terminator::Trap { .. } if callee_is_never => {
                         if can_sibling_tco {
                             tail_call_inst = Some(lv);
                         } else {
@@ -529,7 +685,6 @@ impl<'a> IselCtx<'a> {
         let skipped_test_and = fused_test_and.map(|t| t.0);
         self.cur_block_is_cold = block.is_cold;
         self.cur_loop_vec_plan = self.block_to_vec_plan.get(&bb).copied();
-        self.cur_loop_xmm_plan = self.block_to_xmm_plan.get(&bb).copied();
         self.vec_slots.clear();
         self.vec_slot_last_use.clear();
         if self.uses_avx2 || self.uses_avx512 {
@@ -551,31 +706,8 @@ impl<'a> IselCtx<'a> {
                 });
             }
         }
-        self.prepare_block_xmm(bb);
-        // Wave F2: Emit any 16B XMM->GPR unpacks deferred from our sole hot-loop predecessor!
-        if let Some(unpacks) = self.deferred_exit_unpacks.remove(&bb) {
-            for (v, rx) in unpacks {
-                let lo = self.vreg_of(v);
-                out.push(MInst::MovFromXmm {
-                    dst: Reg::Virt(lo),
-                    xmm: rx,
-                    is_f32: false,
-                });
-                let hi = if let Some(existing) = self.val_to_vreg_hi[v.index()] {
-                    existing
-                } else {
-                    let h = self.alloc_vreg();
-                    self.val_to_vreg_hi[v.index()] = Some(h);
-                    h
-                };
-                out.push(MInst::MovHiFromXmm {
-                    dst: Reg::Virt(hi),
-                    xmm: rx,
-                });
-            }
-        }
         for (pos, &v) in block.insts.iter().enumerate() {
-            self.xmm_cur_pos = pos;
+            self.cur_inst_pos = pos;
             let rec = self.func.inst(v);
             if rec.is_dead()
                 || Some(v) == fused_cmp_val
@@ -660,70 +792,14 @@ impl<'a> IselCtx<'a> {
                 });
             }
         }
-        // Wave F2: Record any `xmm_only` values deferred to our sole-predecessor exit block.
-        if let Some((exit_bb, vals)) = self.cur_defer_exit_vals.take() {
-            for v in vals {
-                if let Some(&rx) = self.val_to_xmm.get(&v)
-                    && rx >= 3
-                {
-                    self.deferred_exit_unpacks
-                        .entry(exit_bb)
-                        .or_default()
-                        .push((v, rx));
-                }
-            }
-        }
-        // If `bb` is the preheader of a loop-resident 128-bit `XMM` plan, preload all pinned
-        // 16B slots and loop-invariant 128-bit values into `xmm8..=15` ONCE before entering!
-        if let Some(&pi) = self.preheader_to_xmm_plan.get(&bb) {
-            let slots = self.loop_xmm_plans[pi].slots.clone();
-            let inv_vals = self.loop_xmm_plans[pi].inv_vals.clone();
-            for s in slots {
-                out.push(MInst::LoadXmm128 {
-                    xmm: s.reg,
-                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
-                });
-            }
-            for (iv, rx) in inv_vals {
-                if let Some(&cur_x) = self.val_to_xmm.get(&iv) {
-                    if cur_x != rx {
-                        out.push(MInst::MovXmm {
-                            dst: rx,
-                            src: cur_x,
-                        });
-                    }
-                } else {
-                    let lo = self.vreg_of(iv);
-                    out.push(MInst::MovToXmm {
-                        xmm: rx,
-                        src: Reg::Virt(lo),
-                        is_f32: false,
-                    });
-                    let hi = self.vreg_hi_or_zero(iv, &mut out);
-                    out.push(MInst::MovHiToXmm {
-                        xmm: rx,
-                        src: Reg::Virt(hi),
-                    });
-                }
-            }
-        }
-
         // Disable fallthrough to an exit block when `bb` is inside a loop-resident vector plan
         // with written pinned slots so the exit edge routes cleanly through the writeback block!
         let cur_plan_needs_wb = self
             .cur_loop_vec_plan
             .is_some_and(|pi| self.loop_vec_plans[pi].has_written);
-        let cur_xmm_needs_wb = self
-            .cur_loop_xmm_plan
-            .is_some_and(|pi| self.loop_xmm_plans[pi].needs_exit_wb);
         let fallthrough = if let Some(pi) = self.cur_loop_vec_plan
             && cur_plan_needs_wb
             && fallthrough.is_some_and(|fb| !self.loop_vec_plans[pi].hot_blocks.contains(&fb))
-        {
-            None
-        } else if let Some(pi) = self.cur_loop_xmm_plan
-            && cur_xmm_needs_wb
-            && fallthrough.is_some_and(|fb| !self.loop_xmm_plans[pi].hot_blocks.contains(&fb))
         {
             None
         } else {
@@ -735,19 +811,24 @@ impl<'a> IselCtx<'a> {
             let trec = self.func.inst(tv);
             let callee_sym = self.func.callees[trec.aux as usize].symbol.clone();
             let callee_abi = self.func.callees[trec.aux as usize].abi.clone();
-            let (args, xmm_used) = self.expand_call_args_abi(
+            let expanded = self.expand_call_args_abi(
                 self.func.extra_slice(trec.a, trec.b),
                 Some(&callee_abi),
                 &mut out,
+            );
+            debug_assert!(
+                expanded.stack_args.is_empty(),
+                "sibling TCO must not overflow arguments onto the stack"
             );
             let has_wide_vec_arg = callee_abi
                 .args
                 .iter()
                 .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
-            let varargs_al = callee_abi.c_variadic.then_some(xmm_used);
+            let varargs_al = callee_abi.c_variadic.then_some(expanded.xmm_used);
             out.push(MInst::TailCallDirect {
                 symbol: callee_sym,
-                args,
+                args: expanded.gpr_args,
+                xmm_args: expanded.xmm_args,
                 has_wide_vec_arg,
                 varargs_al,
             });
@@ -773,7 +854,6 @@ impl<'a> IselCtx<'a> {
                 fused_test_and,
                 suppress_trap_after_diverge_call,
                 cur_plan_needs_wb,
-                cur_xmm_needs_wb,
                 extra_start,
             },
             out,

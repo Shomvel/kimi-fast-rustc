@@ -268,7 +268,7 @@ impl<'a> IselCtx<'a> {
                 && self
                     .vec_slot_last_use
                     .get(&e.slot_id)
-                    .is_none_or(|&last| self.xmm_cur_pos > last);
+                    .is_none_or(|&last| self.cur_inst_pos > last);
             if e.dirty && !dead {
                 out.push(MInst::StoreVecWide {
                     mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), e.slot_offset),
@@ -336,7 +336,7 @@ impl<'a> IselCtx<'a> {
                     && self
                         .vec_slot_last_use
                         .get(&removed.slot_id)
-                        .is_none_or(|&last| self.xmm_cur_pos > last);
+                        .is_none_or(|&last| self.cur_inst_pos > last);
                 if removed.dirty && !dead {
                     out.push(MInst::StoreVecWide {
                         mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), removed.slot_offset),
@@ -425,7 +425,7 @@ impl<'a> IselCtx<'a> {
                 && self
                     .vec_slot_last_use
                     .get(&e.slot_id)
-                    .is_none_or(|&last| self.xmm_cur_pos > last)
+                    .is_none_or(|&last| self.cur_inst_pos > last)
         };
         let victim_idx = self
             .vec_slots
@@ -612,7 +612,6 @@ impl<'a> IselCtx<'a> {
         is_512: bool,
         out: &mut Vec<MInst>,
     ) {
-        self.invalidate_xmm_cache();
         let bytes = if is_512 { 64 } else { 32 };
         // Direct external-load-into-slot-reg fast path (eliminates redundant `vmovdqa64`!):
         if self.slot_info_of(src_id).is_none()
@@ -701,7 +700,7 @@ impl<'a> IselCtx<'a> {
             && self
                 .vec_slot_last_use
                 .get(&ssi)
-                .is_some_and(|&lu| self.xmm_cur_pos >= lu)
+                .is_some_and(|&lu| self.cur_inst_pos >= lu)
             && let Some(sidx) = self
                 .vec_slots
                 .iter()
@@ -789,7 +788,6 @@ impl<'a> IselCtx<'a> {
     }
 
     pub(super) fn lower_simd_wide(&mut self, v: ValueId, out: &mut Vec<MInst>) {
-        self.invalidate_xmm_cache();
         let rec = self.func.inst(v);
         let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
         let ops = self.func.extra_slice(rec.a, rec.b).to_vec();

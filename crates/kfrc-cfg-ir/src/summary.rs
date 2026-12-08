@@ -1722,6 +1722,10 @@ impl<'a> CanonView<'a> {
 
     fn hole_val(&self, v: crate::ir::ValueId) -> Option<HoleValue> {
         let rec = self.func.inst(v);
+        // L7: Float constants require XMM ABI (`DirectScalar { is_float: true }`), not GPR holes.
+        if matches!(self.func.types.shape(self.func.ty(v)), TypeShape::Float { .. }) {
+            return None;
+        }
         match rec.op {
             Opcode::Const => match &self.func.consts[rec.aux as usize] {
                 crate::ir::ConstData::Scalar(c) => Some(HoleValue::Scalar(*c)),
@@ -1739,6 +1743,12 @@ impl<'a> CanonView<'a> {
     }
 
     fn word_class(&self, ty: TyId) -> u8 {
+        // L7: Distinguish Float32/Float64 from 1-word integers!
+        match self.func.types.shape(ty) {
+            TypeShape::Float { bits: 32 } => return 5,
+            TypeShape::Float { bits: 64 } => return 6,
+            _ => {}
+        }
         match self.func.types.size_align(ty).map(|sa| sa.size) {
             Some(0) => 0,
             Some(1..=8) => 1,
@@ -1841,24 +1851,28 @@ impl<'a> CanonView<'a> {
                 (wc, is_32_val(ty), c32)
             }
             Opcode::Cast => {
-                // Hash the EXACT `need_trunc_mask` that `isel.rs` computes for `Cast`!
-                let mask: u32 = if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::IntToInt
-                    && let Some((dst_bits, false)) = f.scalar_int_info(ty)
-                    && dst_bits < 64
-                    && dst_bits <= 31
-                {
-                    let already_narrow_u = f
-                        .scalar_int_info(f.ty(crate::ir::ValueId(rec.a)))
-                        .is_some_and(|(sb, sgn)| !sgn && sb <= dst_bits);
-                    if already_narrow_u {
-                        0
-                    } else {
-                        ((1u64 << dst_bits) - 1) as u32
+                // L7: Distinguish CastKind, source/dest signedness, width, and float family so
+                // e.g. `f64 -> i64` and `f64 -> u64` are NEVER merged into one helper!
+                let src_ty = f.ty(crate::ir::ValueId(rec.a));
+                let encode_ty_sig = |t: TyId| -> u32 {
+                    match f.types.shape(t) {
+                        TypeShape::Float { bits } => 0x8000 | u32::from(*bits),
+                        TypeShape::Bool => 0x4001,
+                        TypeShape::Char => 0x4002,
+                        _ => f.scalar_int_info(t).map_or_else(
+                            || {
+                                f.types
+                                    .size_align(t)
+                                    .map_or(0, |sa| 0x2000 | (sa.size.min(255) as u32))
+                            },
+                            |(b, s)| (u32::from(b) << 1) | u32::from(s),
+                        ),
                     }
-                } else {
-                    0
                 };
-                (wc, mask, 0)
+                let src_sig = encode_ty_sig(src_ty);
+                let dst_sig = encode_ty_sig(ty);
+                let sig_a = ((rec.aux & 0xFF) << 16) | (src_sig & 0xFFFF);
+                (wc, sig_a, dst_sig)
             }
             Opcode::Call => {
                 let is_pair = f

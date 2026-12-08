@@ -380,8 +380,11 @@ impl<'a> IselCtx<'a> {
                         Reg::Virt(b_lo),
                         Reg::Virt(b_hi),
                     ],
+                    stack_args: Vec::new(),
                     ret: Some(Reg::Virt(dst)),
                     ret2: Some(Reg::Virt(dst_hi)),
+                    xmm_args: Vec::new(),
+                    xmm_rets: Vec::new(),
                     has_wide_vec_arg: false,
                     varargs_al: None,
                 });

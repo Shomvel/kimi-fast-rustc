@@ -512,12 +512,22 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                 MInst::CallDirect {
                     symbol,
                     args,
+                    stack_args,
                     ret,
                     ret2,
+                    xmm_args,
+                    xmm_rets,
                     has_wide_vec_arg,
                     varargs_al,
                 } => {
-                    let n_stack_args = args.len().saturating_sub(SYSV_ARG_REGS.len());
+                    let mut all_stack: Vec<Reg> = Vec::with_capacity(
+                        args.len().saturating_sub(SYSV_ARG_REGS.len()) + stack_args.len(),
+                    );
+                    if args.len() > SYSV_ARG_REGS.len() {
+                        all_stack.extend_from_slice(&args[SYSV_ARG_REGS.len()..]);
+                    }
+                    all_stack.extend_from_slice(&stack_args);
+                    let n_stack_args = all_stack.len();
                     let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
                     if stack_alloc > 0 {
                         if use_dynamic_realign {
@@ -533,7 +543,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                                 is_32: false,
                             });
                         }
-                        for (si, &a) in args[SYSV_ARG_REGS.len()..].iter().enumerate() {
+                        for (si, &a) in all_stack.iter().enumerate() {
                             out.push(MInst::Store {
                                 mem: MemOp::base_disp(Reg::Phys(PReg::Rsp), (si * 8) as i32),
                                 src: a,
@@ -550,6 +560,20 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         });
                         phys_args.push(Reg::Phys(pr));
                     }
+                    let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
+                    if !xmm_args.is_empty() {
+                        let mut xmm_pairs = Vec::with_capacity(xmm_args.len());
+                        for (x_idx, x_src) in xmm_args {
+                            let px = XmmOperand::Phys(XmmReg(x_idx));
+                            xmm_pairs.push((px, x_src));
+                            phys_xmm_args.push((x_idx, px));
+                        }
+                        out.push(MInst::ParallelCopyXmm(xmm_pairs));
+                    }
+                    let phys_xmm_rets: Vec<(u8, XmmOperand)> = xmm_rets
+                        .iter()
+                        .map(|&(x_idx, _)| (x_idx, XmmOperand::Phys(XmmReg(x_idx))))
+                        .collect();
                     if let Some(al) = varargs_al {
                         out.push(MInst::MovImm {
                             dst: Reg::Phys(PReg::Rax),
@@ -559,8 +583,11 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     out.push(MInst::CallDirect {
                         symbol,
                         args: phys_args,
+                        stack_args: Vec::new(),
                         ret: ret.map(|_| Reg::Phys(PReg::Rax)),
                         ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
+                        xmm_args: phys_xmm_args,
+                        xmm_rets: phys_xmm_rets,
                         has_wide_vec_arg,
                         varargs_al,
                     });
@@ -589,16 +616,32 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                             });
                         }
                     }
+                    for (x_idx, dst_x) in xmm_rets {
+                        let px = XmmOperand::Phys(XmmReg(x_idx));
+                        if dst_x != px {
+                            out.push(MInst::MovXmm { dst: dst_x, src: px });
+                        }
+                    }
                 }
                 MInst::CallIndirect {
                     target,
                     args,
+                    stack_args,
                     ret,
                     ret2,
+                    xmm_args,
+                    xmm_rets,
                     has_wide_vec_arg,
                     varargs_al,
                 } => {
-                    let n_stack_args = args.len().saturating_sub(SYSV_ARG_REGS.len());
+                    let mut all_stack: Vec<Reg> = Vec::with_capacity(
+                        args.len().saturating_sub(SYSV_ARG_REGS.len()) + stack_args.len(),
+                    );
+                    if args.len() > SYSV_ARG_REGS.len() {
+                        all_stack.extend_from_slice(&args[SYSV_ARG_REGS.len()..]);
+                    }
+                    all_stack.extend_from_slice(&stack_args);
+                    let n_stack_args = all_stack.len();
                     let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
                     if stack_alloc > 0 {
                         if use_dynamic_realign {
@@ -612,7 +655,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                                 is_32: false,
                             });
                         }
-                        for (si, &a) in args[SYSV_ARG_REGS.len()..].iter().enumerate() {
+                        for (si, &a) in all_stack.iter().enumerate() {
                             out.push(MInst::Store {
                                 mem: MemOp::base_disp(Reg::Phys(PReg::Rsp), (si * 8) as i32),
                                 src: a,
@@ -629,6 +672,20 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         });
                         phys_args.push(Reg::Phys(pr));
                     }
+                    let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
+                    if !xmm_args.is_empty() {
+                        let mut xmm_pairs = Vec::with_capacity(xmm_args.len());
+                        for (x_idx, x_src) in xmm_args {
+                            let px = XmmOperand::Phys(XmmReg(x_idx));
+                            xmm_pairs.push((px, x_src));
+                            phys_xmm_args.push((x_idx, px));
+                        }
+                        out.push(MInst::ParallelCopyXmm(xmm_pairs));
+                    }
+                    let phys_xmm_rets: Vec<(u8, XmmOperand)> = xmm_rets
+                        .iter()
+                        .map(|&(x_idx, _)| (x_idx, XmmOperand::Phys(XmmReg(x_idx))))
+                        .collect();
                     // Move indirect target to `R10` BEFORE setting `%al` in `Rax` so a target
                     // residing in `Rax` is never clobbered by the SysV varargs `%al` write!
                     out.push(MInst::Mov {
@@ -644,8 +701,11 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     out.push(MInst::CallIndirect {
                         target: Reg::Phys(PReg::R10),
                         args: phys_args,
+                        stack_args: Vec::new(),
                         ret: ret.map(|_| Reg::Phys(PReg::Rax)),
                         ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
+                        xmm_args: phys_xmm_args,
+                        xmm_rets: phys_xmm_rets,
                         has_wide_vec_arg,
                         varargs_al,
                     });
@@ -674,10 +734,17 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                             });
                         }
                     }
+                    for (x_idx, dst_x) in xmm_rets {
+                        let px = XmmOperand::Phys(XmmReg(x_idx));
+                        if dst_x != px {
+                            out.push(MInst::MovXmm { dst: dst_x, src: px });
+                        }
+                    }
                 }
                 MInst::TailCallDirect {
                     symbol,
                     args,
+                    xmm_args,
                     has_wide_vec_arg,
                     varargs_al,
                 } => {
@@ -690,6 +757,16 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         });
                         phys_args.push(Reg::Phys(pr));
                     }
+                    let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
+                    if !xmm_args.is_empty() {
+                        let mut xmm_pairs = Vec::with_capacity(xmm_args.len());
+                        for (x_idx, x_src) in xmm_args {
+                            let px = XmmOperand::Phys(XmmReg(x_idx));
+                            xmm_pairs.push((px, x_src));
+                            phys_xmm_args.push((x_idx, px));
+                        }
+                        out.push(MInst::ParallelCopyXmm(xmm_pairs));
+                    }
                     if let Some(al) = varargs_al {
                         out.push(MInst::MovImm {
                             dst: Reg::Phys(PReg::Rax),
@@ -699,8 +776,35 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     out.push(MInst::TailCallDirect {
                         symbol,
                         args: phys_args,
+                        xmm_args: phys_xmm_args,
                         has_wide_vec_arg,
                         varargs_al,
+                    });
+                }
+                MInst::Simd128Xmm {
+                    op,
+                    dst,
+                    lhs,
+                    rhs,
+                    bitmask_dst,
+                    tmp1,
+                    tmp2,
+                    aux_xmm0: Some(wk),
+                } => {
+                    // `Sha256Rnds2` reads its 3rd input (`wk`) implicitly from hardware `xmm0`.
+                    let px0 = XmmOperand::Phys(XmmReg(0));
+                    if wk != px0 {
+                        out.push(MInst::MovXmm { dst: px0, src: wk });
+                    }
+                    out.push(MInst::Simd128Xmm {
+                        op,
+                        dst,
+                        lhs,
+                        rhs,
+                        bitmask_dst,
+                        tmp1,
+                        tmp2,
+                        aux_xmm0: Some(px0),
                     });
                 }
                 MInst::Div {
@@ -864,7 +968,17 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     for xmm_in in in_xmms {
                         match xmm_in {
                             MAsmXmmIn::FromGpr { xmm, src, is_f32 } => {
-                                out.push(MInst::MovToXmm { xmm, src, is_f32 });
+                                out.push(MInst::MovToXmm {
+                                    xmm: XmmOperand::Phys(XmmReg(xmm)),
+                                    src,
+                                    is_f32,
+                                });
+                            }
+                            MAsmXmmIn::FromXmm { xmm, src } => {
+                                let dst = XmmOperand::Phys(XmmReg(xmm));
+                                if src != dst {
+                                    out.push(MInst::MovXmm { dst, src });
+                                }
                             }
                             MAsmXmmIn::FromSlot {
                                 xmm,
@@ -879,7 +993,10 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                                         is_f32: bytes == 4,
                                     });
                                 } else if bytes <= 16 {
-                                    out.push(MInst::LoadXmm128 { xmm, mem });
+                                    out.push(MInst::LoadXmm128 {
+                                        xmm: XmmOperand::Phys(XmmReg(xmm)),
+                                        mem,
+                                    });
                                 } else {
                                     out.push(MInst::LoadVecWide {
                                         reg: xmm,
@@ -929,7 +1046,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         } else if xmm_out.bytes <= 16 {
                             out.push(MInst::StoreXmm128 {
                                 mem,
-                                xmm: xmm_out.xmm,
+                                xmm: XmmOperand::Phys(XmmReg(xmm_out.xmm)),
                             });
                         } else {
                             out.push(MInst::StoreVecWide {
@@ -946,6 +1063,9 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
         blk.insts = out;
     }
     mfunc.vreg_count = next_vreg;
+    if mfunc.vreg_classes.len() < next_vreg as usize {
+        mfunc.vreg_classes.resize(next_vreg as usize, RegClass::Int);
+    }
     mfunc.dynamic_realign_outgoing_bytes = if use_dynamic_realign {
         align_up(max_outgoing_bytes, 16)
     } else {

@@ -6,7 +6,6 @@ pub(super) struct TermLowerCtx<'b> {
     pub(super) fused_test_and: Option<(ValueId, ValueId, i32, bool, CondCode)>,
     pub(super) suppress_trap_after_diverge_call: bool,
     pub(super) cur_plan_needs_wb: bool,
-    pub(super) cur_xmm_needs_wb: bool,
     pub(super) extra_start: usize,
 }
 
@@ -25,7 +24,6 @@ impl<'a> IselCtx<'a> {
             fused_test_and,
             suppress_trap_after_diverge_call,
             cur_plan_needs_wb,
-            cur_xmm_needs_wb,
             extra_start,
         } = tctx;
         // Lower terminator with fallthrough jump elimination & parallel edge copies.
@@ -409,20 +407,18 @@ impl<'a> IselCtx<'a> {
             }
             Terminator::Return(ret_opt) => {
                 let mut ret_regs = Vec::new();
+                let mut ret_xmms = Vec::new();
                 if let Some(rv) = ret_opt {
-                    let lo = self.vreg_of(*rv);
+                    let mut ret_copies: Vec<(Reg, Reg)> = Vec::new();
+                    let mut ret_xmm_copies: Vec<(XmmOperand, XmmOperand)> = Vec::new();
                     match self.func.abi.ret {
                         PassMode::Vector { bytes: 16 } => {
-                            let hi = self.vreg_hi_or_zero(*rv, &mut out);
-                            out.push(MInst::MovToXmm {
-                                xmm: 0,
-                                src: Reg::Virt(lo),
-                                is_f32: false,
-                            });
-                            out.push(MInst::MovHiToXmm {
-                                xmm: 0,
-                                src: Reg::Virt(hi),
-                            });
+                            let xv = self.ensure_vec128_vreg(*rv, &mut out);
+                            ret_xmm_copies.push((
+                                XmmOperand::Phys(XmmReg(0)),
+                                XmmOperand::Virt(xv),
+                            ));
+                            ret_xmms.push(XmmReg(0));
                         }
                         PassMode::Cast(cast)
                             if cast.lanes[0].is_some_and(|l| l.is_float)
@@ -430,16 +426,17 @@ impl<'a> IselCtx<'a> {
                         {
                             let mut xmm_r = 0u8;
                             let mut gpr_r = 0usize;
-                            let mut ret_copies: Vec<(Reg, Reg)> = Vec::new();
                             if let Some(l0) = cast.lanes[0] {
                                 if l0.is_float {
-                                    out.push(MInst::MovToXmm {
-                                        xmm: xmm_r,
-                                        src: Reg::Virt(lo),
-                                        is_f32: l0.bytes <= 4,
-                                    });
+                                    let fv = self.ensure_float_vreg(*rv, l0.bytes <= 4, &mut out);
+                                    ret_xmm_copies.push((
+                                        XmmOperand::Phys(XmmReg(xmm_r)),
+                                        XmmOperand::Virt(fv),
+                                    ));
+                                    ret_xmms.push(XmmReg(xmm_r));
                                     xmm_r += 1;
                                 } else {
+                                    let lo = self.ensure_gpr_vreg(*rv, &mut out);
                                     let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
                                     gpr_r += 1;
                                     self.reg_hints.insert(lo, r);
@@ -448,22 +445,25 @@ impl<'a> IselCtx<'a> {
                                 }
                             }
                             if let Some(l1) = cast.lanes[1] {
-                                let hi = self.vreg_hi_or_zero(*rv, &mut out);
+                                let hi = self.ensure_gpr_hi_vreg(*rv, &mut out);
                                 if l1.is_float {
+                                    let fx = self.alloc_xmm_vreg(RegClass::Float);
                                     out.push(MInst::MovToXmm {
-                                        xmm: xmm_r,
+                                        xmm: XmmOperand::Virt(fx),
                                         src: Reg::Virt(hi),
                                         is_f32: l1.bytes <= 4,
                                     });
+                                    ret_xmm_copies.push((
+                                        XmmOperand::Phys(XmmReg(xmm_r)),
+                                        XmmOperand::Virt(fx),
+                                    ));
+                                    ret_xmms.push(XmmReg(xmm_r));
                                 } else {
                                     let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
                                     self.reg_hints.insert(hi, r);
                                     ret_copies.push((Reg::Phys(r), Reg::Virt(hi)));
                                     ret_regs.push(r);
                                 }
-                            }
-                            if !ret_copies.is_empty() {
-                                out.push(MInst::ParallelCopy(ret_copies));
                             }
                         }
                         PassMode::DirectScalar(ScalarAbi {
@@ -471,65 +471,78 @@ impl<'a> IselCtx<'a> {
                             bits,
                             ..
                         }) => {
-                            out.push(MInst::MovToXmm {
-                                xmm: 0,
-                                src: Reg::Virt(lo),
-                                is_f32: bits == 32,
-                            });
+                            let fv = self.ensure_float_vreg(*rv, bits == 32, &mut out);
+                            ret_xmm_copies.push((
+                                XmmOperand::Phys(XmmReg(0)),
+                                XmmOperand::Virt(fv),
+                            ));
+                            ret_xmms.push(XmmReg(0));
                         }
                         PassMode::ScalarPair(p) if p[0].is_float || p[1].is_float => {
                             let mut xmm_r = 0u8;
                             let mut gpr_r = 0usize;
-                            let mut ret_copies: Vec<(Reg, Reg)> = Vec::new();
                             if p[0].is_float {
-                                out.push(MInst::MovToXmm {
-                                    xmm: xmm_r,
-                                    src: Reg::Virt(lo),
-                                    is_f32: p[0].bits == 32,
-                                });
+                                let fv = self.ensure_float_vreg(*rv, p[0].bits == 32, &mut out);
+                                ret_xmm_copies.push((
+                                    XmmOperand::Phys(XmmReg(xmm_r)),
+                                    XmmOperand::Virt(fv),
+                                ));
+                                ret_xmms.push(XmmReg(xmm_r));
                                 xmm_r += 1;
                             } else {
+                                let lo = self.ensure_gpr_vreg(*rv, &mut out);
                                 let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
                                 gpr_r += 1;
                                 self.reg_hints.insert(lo, r);
                                 ret_copies.push((Reg::Phys(r), Reg::Virt(lo)));
                                 ret_regs.push(r);
                             }
-                            if let Some(hi) = self.val_to_vreg_hi[rv.index()] {
-                                if p[1].is_float {
-                                    out.push(MInst::MovToXmm {
-                                        xmm: xmm_r,
-                                        src: Reg::Virt(hi),
-                                        is_f32: p[1].bits == 32,
-                                    });
-                                } else {
-                                    let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
-                                    self.reg_hints.insert(hi, r);
-                                    ret_copies.push((Reg::Phys(r), Reg::Virt(hi)));
-                                    ret_regs.push(r);
-                                }
-                            }
-                            if !ret_copies.is_empty() {
-                                out.push(MInst::ParallelCopy(ret_copies));
+                            let hi = self.ensure_gpr_hi_vreg(*rv, &mut out);
+                            if p[1].is_float {
+                                let fx = self.alloc_xmm_vreg(RegClass::Float);
+                                out.push(MInst::MovToXmm {
+                                    xmm: XmmOperand::Virt(fx),
+                                    src: Reg::Virt(hi),
+                                    is_f32: p[1].bits == 32,
+                                });
+                                ret_xmm_copies.push((
+                                    XmmOperand::Phys(XmmReg(xmm_r)),
+                                    XmmOperand::Virt(fx),
+                                ));
+                                ret_xmms.push(XmmReg(xmm_r));
+                            } else {
+                                let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
+                                self.reg_hints.insert(hi, r);
+                                ret_copies.push((Reg::Phys(r), Reg::Virt(hi)));
+                                ret_regs.push(r);
                             }
                         }
                         _ => {
+                            let lo = self.ensure_gpr_vreg(*rv, &mut out);
                             let r0 = PReg::from_u8(SYSV_RET_REGS[0]);
                             self.reg_hints.insert(lo, r0);
                             ret_regs.push(r0);
-                            let mut ret_copies = vec![(Reg::Phys(r0), Reg::Virt(lo))];
+                            ret_copies.push((Reg::Phys(r0), Reg::Virt(lo)));
 
-                            if let Some(hi) = self.val_to_vreg_hi[rv.index()] {
+                            if self.val_to_vreg_hi[rv.index()].is_some()
+                                || self.val_to_vec128_vreg[rv.index()].is_some()
+                            {
+                                let hi = self.ensure_gpr_hi_vreg(*rv, &mut out);
                                 let r1 = PReg::from_u8(SYSV_RET_REGS[1]);
                                 self.reg_hints.insert(hi, r1);
                                 ret_copies.push((Reg::Phys(r1), Reg::Virt(hi)));
                                 ret_regs.push(r1);
                             }
-                            out.push(MInst::ParallelCopy(ret_copies));
                         }
                     }
+                    if !ret_copies.is_empty() {
+                        out.push(MInst::ParallelCopy(ret_copies));
+                    }
+                    if !ret_xmm_copies.is_empty() {
+                        out.push(MInst::ParallelCopyXmm(ret_xmm_copies));
+                    }
                 }
-                out.push(MInst::Ret { ret_regs });
+                out.push(MInst::Ret { ret_regs, ret_xmms });
             }
             Terminator::Trap { .. } | Terminator::Unreachable => {
                 if !suppress_trap_after_diverge_call {
@@ -694,102 +707,6 @@ impl<'a> IselCtx<'a> {
             self.tail_blocks.extend(new_tramps);
         }
 
-        // Route any exit edges leaving a loop-resident 128-bit `XMM` plan with written pinned
-        // 16B slots or live-out pinned `BlockParam`s through a shared exit trampoline!
-        if let Some(pi) = self.cur_loop_xmm_plan
-            && cur_xmm_needs_wb
-        {
-            let hot_blocks = self.loop_xmm_plans[pi].hot_blocks.clone();
-            let written_slots: Vec<LoopXmmSlot> = self.loop_xmm_plans[pi]
-                .slots
-                .iter()
-                .copied()
-                .filter(|s| s.written)
-                .collect();
-            let live_out_raw: Vec<(ValueId, u8)> = self.loop_xmm_plans[pi]
-                .bp_vals
-                .iter()
-                .filter(|b| b.used_outside)
-                .map(|b| (b.bp, b.reg))
-                .collect();
-            let live_out_bps: Vec<(VReg, Option<VReg>, u8)> = live_out_raw
-                .into_iter()
-                .map(|(bp, rx)| (self.vreg_of(bp), self.val_to_vreg_hi[bp.index()], rx))
-                .collect();
-            let mut extra_tail = self.extra_blocks.split_off(extra_start);
-            let n_orig_blocks = self.func.blocks.len() as u32;
-            let mut rewrite_targets = |insts: &mut [MInst], extra_out: &mut Vec<MBlock>| {
-                let mut rewrite_one = |tgt: &mut u32| {
-                    if *tgt < n_orig_blocks && !hot_blocks.contains(&BlockId(*tgt)) {
-                        let orig = *tgt;
-                        let orig_blk = &self.func.blocks[orig as usize];
-                        if orig_blk.is_cold
-                            && matches!(
-                                orig_blk.term,
-                                Terminator::Trap { .. } | Terminator::Unreachable
-                            )
-                        {
-                            return;
-                        }
-                        if let Some(&wb_lbl) = self.loop_xmm_wb_tramps.get(&(pi, orig)) {
-                            *tgt = wb_lbl;
-                        } else {
-                            let wb_lbl = self.alloc_synth_label();
-                            self.loop_xmm_wb_tramps.insert((pi, orig), wb_lbl);
-                            let mut wb_insts =
-                                Vec::with_capacity(written_slots.len() + live_out_bps.len() * 2 + 1);
-                            for s in &written_slots {
-                                wb_insts.push(MInst::StoreXmm128 {
-                                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
-                                    xmm: s.reg,
-                                });
-                            }
-                            for &(bp_lo, bp_hi, rx) in &live_out_bps {
-                                wb_insts.push(MInst::MovFromXmm {
-                                    dst: Reg::Virt(bp_lo),
-                                    xmm: rx,
-                                    is_f32: false,
-                                });
-                                if let Some(hi) = bp_hi {
-                                    wb_insts.push(MInst::MovHiFromXmm {
-                                        dst: Reg::Virt(hi),
-                                        xmm: rx,
-                                    });
-                                }
-                            }
-                            wb_insts.push(MInst::Jmp { target: orig });
-                            extra_out.push(MBlock {
-                                label: wb_lbl,
-                                loop_depth: orig_blk.loop_depth,
-                                is_cold: orig_blk.is_cold,
-                                is_diverging: false,
-                                insts: wb_insts,
-                            });
-                            *tgt = wb_lbl;
-                        }
-                    }
-                };
-                for inst in insts.iter_mut() {
-                    match inst {
-                        MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
-                        MInst::JumpTable { targets, .. } => {
-                            for target in targets.iter_mut() {
-                                rewrite_one(target);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            };
-            let mut new_tramps = Vec::new();
-            rewrite_targets(&mut out, &mut new_tramps);
-            for eb in &mut extra_tail {
-                rewrite_targets(&mut eb.insts, &mut new_tramps);
-            }
-            self.extra_blocks.extend(extra_tail);
-            self.tail_blocks.extend(new_tramps);
-        }
-
         MBlock {
             label: bb.0,
             loop_depth: block.loop_depth,
@@ -807,135 +724,44 @@ impl<'a> IselCtx<'a> {
         if arg_vals.is_empty() {
             return;
         }
-        let target_xmm_plan = self
-            .loop_xmm_plans
-            .iter()
-            .position(|p| p.header == target.block);
         let dst_params = &self.func.blocks[target.block.index()].params;
-        let mut copies = Vec::with_capacity(arg_vals.len());
-        let mut xmm_reg_moves: Vec<(u8, u8)> = Vec::new();
-        let mut xmm_gpr_loads: Vec<(u8, ValueId)> = Vec::new();
-        let mut xmm_exit_unpacks: Vec<(VReg, Option<VReg>, u8)> = Vec::new();
+        let mut copies: Vec<(Reg, Reg)> = Vec::with_capacity(arg_vals.len());
+        let mut xmm_copies: Vec<(XmmOperand, XmmOperand)> = Vec::new();
 
         for (&dst_p, &src_v) in dst_params.iter().zip(arg_vals.iter()) {
-            // If `dst_p` is a loop-pinned 128-bit XMM BlockParam on `target.block`, transfer it
-            // directly in XMM registers with zero GPR/stack traffic!
-            if let Some(tpi) = target_xmm_plan
-                && let Some(bp_info) = self.loop_xmm_plans[tpi]
-                    .bp_vals
-                    .iter()
-                    .find(|b| b.bp == dst_p)
-            {
-                let dst_rx = bp_info.reg;
-                if let Some(&src_rx) = self.val_to_xmm.get(&src_v) {
-                    if dst_rx != src_rx {
-                        xmm_reg_moves.push((dst_rx, src_rx));
-                    }
-                } else {
-                    xmm_gpr_loads.push((dst_rx, src_v));
+            if let Some(is_f32) = self.float_bits_of_ty(self.func.ty(dst_p)) {
+                let d = self.vreg_of(dst_p);
+                let s = self.ensure_float_vreg(src_v, is_f32, out);
+                if d != s {
+                    xmm_copies.push((XmmOperand::Virt(d), XmmOperand::Virt(s)));
                 }
                 continue;
             }
-            // If leaving a `LoopXmmPlan` and passing a pinned `bp` as a GPR edge arg, unpack it first!
-            if let Some(cpi) = self.cur_loop_xmm_plan
-                && self.loop_xmm_plans[cpi].header != target.block
-                && let Some(bp_rx) = self.loop_xmm_plans[cpi]
-                    .bp_vals
-                    .iter()
-                    .find(|b| b.bp == src_v)
-                    .map(|b| b.reg)
-            {
-                let s = self.vreg_of(src_v);
-                out.push(MInst::MovFromXmm {
-                    dst: Reg::Virt(s),
-                    xmm: bp_rx,
-                    is_f32: false,
-                });
-                if let Some(s_hi) = self.val_to_vreg_hi[src_v.index()] {
-                    out.push(MInst::MovHiFromXmm {
-                        dst: Reg::Virt(s_hi),
-                        xmm: bp_rx,
-                    });
+            if self.is_vec128_val(dst_p) {
+                let d = self.vec128_vreg_of(dst_p);
+                let s = self.ensure_vec128_vreg(src_v, out);
+                if d != s {
+                    xmm_copies.push((XmmOperand::Virt(d), XmmOperand::Virt(s)));
                 }
-            }
-            // Wave E4: Unpack `xmm_only` 16-byte loop-produced values directly on exit edges!
-            if self.xmm_only_vals.contains(&src_v)
-                && let Some(&src_rx) = self.val_to_xmm.get(&src_v)
-            {
-                let d = self.vreg_of(dst_p);
-                let d_hi = self.val_to_vreg_hi[dst_p.index()];
-                xmm_exit_unpacks.push((d, d_hi, src_rx));
                 continue;
             }
             let d = self.vreg_of(dst_p);
-            let s = self.vreg_of(src_v);
+            let s = self.ensure_gpr_vreg(src_v, out);
             if d != s {
                 copies.push((Reg::Virt(d), Reg::Virt(s)));
             }
             if let Some(d_hi) = self.val_to_vreg_hi[dst_p.index()] {
-                if let Some(s_hi) = self.val_to_vreg_hi[src_v.index()] {
-                    if d_hi != s_hi {
-                        copies.push((Reg::Virt(d_hi), Reg::Virt(s_hi)));
-                    }
-                } else {
-                    let zero_vr = self.alloc_vreg();
-                    self.remat_consts.insert(zero_vr, 0);
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(zero_vr),
-                        imm: 0,
-                    });
-                    copies.push((Reg::Virt(d_hi), Reg::Virt(zero_vr)));
+                let s_hi = self.ensure_gpr_hi_vreg(src_v, out);
+                if d_hi != s_hi {
+                    copies.push((Reg::Virt(d_hi), Reg::Virt(s_hi)));
                 }
             }
         }
         if !copies.is_empty() {
             out.push(MInst::ParallelCopy(copies));
         }
-        for (d, d_hi, src_rx) in xmm_exit_unpacks {
-            out.push(MInst::MovFromXmm {
-                dst: Reg::Virt(d),
-                xmm: src_rx,
-                is_f32: false,
-            });
-            if let Some(hi) = d_hi {
-                out.push(MInst::MovHiFromXmm {
-                    dst: Reg::Virt(hi),
-                    xmm: src_rx,
-                });
-            }
-        }
-        // Emit cycle-safe XMM parallel copies using `xmm0` scratch before any GPR->XMM loads.
-        while !xmm_reg_moves.is_empty() {
-            if let Some(pos) = xmm_reg_moves
-                .iter()
-                .position(|&(d, _)| !xmm_reg_moves.iter().any(|&(_, s)| s == d))
-            {
-                let (d, s) = xmm_reg_moves.swap_remove(pos);
-                out.push(MInst::MovXmm { dst: d, src: s });
-            } else {
-                // Break cycle via `xmm0`.
-                let (d0, s0) = xmm_reg_moves[0];
-                out.push(MInst::MovXmm { dst: 0, src: d0 });
-                for &mut (_, ref mut s) in &mut xmm_reg_moves {
-                    if *s == d0 {
-                        *s = 0;
-                    }
-                }
-                let _ = s0;
-            }
-        }
-        for (dst_rx, src_v) in xmm_gpr_loads {
-            let lo = self.vreg_of(src_v);
-            out.push(MInst::MovToXmm {
-                xmm: dst_rx,
-                src: Reg::Virt(lo),
-                is_f32: false,
-            });
-            let hi = self.vreg_hi_or_zero(src_v, out);
-            out.push(MInst::MovHiToXmm {
-                xmm: dst_rx,
-                src: Reg::Virt(hi),
-            });
+        if !xmm_copies.is_empty() {
+            out.push(MInst::ParallelCopyXmm(xmm_copies));
         }
     }
 

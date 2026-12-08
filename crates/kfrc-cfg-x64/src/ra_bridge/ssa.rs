@@ -1,9 +1,45 @@
 use super::*;
-use super::operands::{rewrite_inst_defs, rewrite_inst_uses, visit_inst_defs, visit_inst_uses};
+use super::operands::{
+    rewrite_inst_defs, rewrite_inst_defs_xmm, rewrite_inst_uses, rewrite_inst_uses_xmm,
+    visit_inst_defs, visit_inst_defs_xmm, visit_inst_uses, visit_inst_uses_xmm,
+};
 use super::pre_ra::block_succ_indices;
 
+#[derive(Clone, Copy)]
+enum EntryUndefInit {
+    GprPhys(PReg, VReg),
+    GprZero(VReg),
+    XmmPhys(XmmReg, VReg),
+    XmmZero(VReg),
+}
 
-/// Convert `MFunc` (which may have multi-def `VReg`s and `ParallelCopy` instructions)
+fn visit_any_vreg_uses(inst: &MInst, mut f: impl FnMut(VReg)) {
+    visit_inst_uses(inst, |r| {
+        if let Reg::Virt(v) = r {
+            f(v);
+        }
+    });
+    visit_inst_uses_xmm(inst, |x| {
+        if let XmmOperand::Virt(v) = x {
+            f(v);
+        }
+    });
+}
+
+fn visit_any_vreg_defs(inst: &MInst, mut f: impl FnMut(VReg)) {
+    visit_inst_defs(inst, |r| {
+        if let Reg::Virt(v) = r {
+            f(v);
+        }
+    });
+    visit_inst_defs_xmm(inst, |x| {
+        if let XmmOperand::Virt(v) = x {
+            f(v);
+        }
+    });
+}
+
+/// Convert `MFunc` (which may have multi-def Bank-0/Bank-1 `VReg`s and `ParallelCopy`/`ParallelCopyXmm`)
 /// into strict SSA form with explicit per-block parameters and edge arguments.
 ///
 /// Returns `(block_params, block_args)` indexed by block index.
@@ -12,6 +48,11 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     if n_blocks == 0 {
         return (Vec::new(), Vec::new());
     }
+    let n_orig = mfunc.vreg_count as usize;
+    if mfunc.vreg_classes.len() < n_orig {
+        mfunc.vreg_classes.resize(n_orig, RegClass::Int);
+    }
+
     let mut label_to_idx: HashMap<u32, usize> = HashMap::default();
     for (bi, b) in mfunc.blocks.iter().enumerate() {
         label_to_idx.insert(b.label, bi);
@@ -26,40 +67,52 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         }
     }
 
-    // 1. Identify all virtual registers and compute per-block liveness & multi-def set.
-    let n_orig = mfunc.vreg_count as usize;
+    // 1. Identify all virtual registers (Bank 0 & Bank 1) and compute multi-def set.
     let mut def_count = vec![0u32; n_orig];
     let mut def_blocks: Vec<Vec<usize>> = vec![Vec::new(); n_orig];
     let mut pc_defined = vec![false; n_orig];
 
     for (bi, blk) in mfunc.blocks.iter().enumerate() {
         for inst in &blk.insts {
-            if let MInst::ParallelCopy(pairs) = inst {
-                for &(d, _) in pairs {
-                    if let Reg::Virt(v) = d {
-                        let vi = v.0 as usize;
-                        def_count[vi] += 1;
-                        pc_defined[vi] = true;
-                        if def_blocks[vi].last() != Some(&bi) {
-                            def_blocks[vi].push(bi);
+            match inst {
+                MInst::ParallelCopy(pairs) => {
+                    for &(d, _) in pairs {
+                        if let Reg::Virt(v) = d {
+                            let vi = v.0 as usize;
+                            def_count[vi] += 1;
+                            pc_defined[vi] = true;
+                            if def_blocks[vi].last() != Some(&bi) {
+                                def_blocks[vi].push(bi);
+                            }
                         }
                     }
                 }
-            } else {
-                visit_inst_defs(inst, |r| {
-                    if let Reg::Virt(v) = r {
+                MInst::ParallelCopyXmm(pairs) => {
+                    for &(d, _) in pairs {
+                        if let XmmOperand::Virt(v) = d {
+                            let vi = v.0 as usize;
+                            def_count[vi] += 1;
+                            pc_defined[vi] = true;
+                            if def_blocks[vi].last() != Some(&bi) {
+                                def_blocks[vi].push(bi);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    visit_any_vreg_defs(inst, |v| {
                         let vi = v.0 as usize;
                         def_count[vi] += 1;
                         if def_blocks[vi].last() != Some(&bi) {
                             def_blocks[vi].push(bi);
                         }
-                    }
-                });
+                    });
+                }
             }
         }
     }
 
-    // Any vreg defined more than once, or written by a ParallelCopy (which we eliminate),
+    // Any vreg defined more than once, or written by a ParallelCopy/ParallelCopyXmm,
     // participates in SSA renaming + phi placement.
     let mut ssa_vars: Vec<usize> = Vec::new();
     let mut is_ssa_var = vec![false; n_orig];
@@ -72,9 +125,8 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         }
     }
 
-    // Also check if any single-def vreg is used in a block not dominated by its def
-    // (or used without any def at all) — if so, add it to `ssa_vars` so SSA construction
-    // materializes a clean zero def on missing paths!
+    // Also include any single-def vreg used without a dominating def (e.g. entry param
+    // when `uses` was stale, or uninitialized high-word path).
     let idom = compute_idom(n_blocks, &preds, &succs);
     let dominates = |a: usize, mut b: usize| -> bool {
         if a == b {
@@ -91,11 +143,9 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     let mut def_pos_single = vec![(usize::MAX, usize::MAX); n_orig];
     for (bi, blk) in mfunc.blocks.iter().enumerate() {
         for (ii, inst) in blk.insts.iter().enumerate() {
-            if !matches!(inst, MInst::ParallelCopy(_)) {
-                visit_inst_defs(inst, |r| {
-                    if let Reg::Virt(v) = r
-                        && !is_ssa_var[v.0 as usize]
-                    {
+            if !matches!(inst, MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_)) {
+                visit_any_vreg_defs(inst, |v| {
+                    if !is_ssa_var[v.0 as usize] {
                         def_pos_single[v.0 as usize] = (bi, ii);
                     }
                 });
@@ -104,38 +154,50 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     }
     for (bi, blk) in mfunc.blocks.iter().enumerate() {
         for (ii, inst) in blk.insts.iter().enumerate() {
-            visit_inst_uses(inst, |r| {
-                if let Reg::Virt(v) = r {
-                    let vi = v.0 as usize;
-                    if !is_ssa_var[vi] {
-                        let (db, di) = def_pos_single[vi];
-                        let bad = db == usize::MAX || !dominates(db, bi) || (db == bi && di >= ii);
-                        if bad {
-                            var_to_idx[vi] = ssa_vars.len();
-                            ssa_vars.push(vi);
-                            is_ssa_var[vi] = true;
-                        }
+            visit_any_vreg_uses(inst, |v| {
+                let vi = v.0 as usize;
+                if !is_ssa_var[vi] {
+                    let (db, di) = def_pos_single[vi];
+                    let bad = db == usize::MAX || !dominates(db, bi) || (db == bi && di >= ii);
+                    if bad {
+                        var_to_idx[vi] = ssa_vars.len();
+                        ssa_vars.push(vi);
+                        is_ssa_var[vi] = true;
                     }
                 }
             });
         }
     }
 
+    let mut next_vreg = mfunc.vreg_count;
+    let mut vreg_classes = std::mem::take(&mut mfunc.vreg_classes);
+    let alloc_typed_v = |cls: RegClass, next: &mut u32, classes: &mut Vec<RegClass>| -> VReg {
+        let v = VReg(*next);
+        *next += 1;
+        classes.push(cls);
+        v
+    };
+
     let n_vars = ssa_vars.len();
     if n_vars == 0 {
-        // Still strip any empty or Phys-only ParallelCopy instructions.
         for blk in &mut mfunc.blocks {
             let old = std::mem::take(&mut blk.insts);
             let mut out = Vec::with_capacity(old.len());
             for inst in old {
-                if let MInst::ParallelCopy(pairs) = inst {
-                    emit_phys_parallel_copy(&pairs, &mut out);
-                } else {
-                    out.push(inst);
+                match inst {
+                    MInst::ParallelCopy(pairs) => emit_phys_parallel_copy(&pairs, &mut out),
+                    MInst::ParallelCopyXmm(pairs) => {
+                        emit_phys_parallel_copy_xmm(&pairs, &mut out, &mut || {
+                            alloc_typed_v(RegClass::Vec128, &mut next_vreg, &mut vreg_classes)
+                        });
+                    }
+                    other => out.push(other),
                 }
             }
             blk.insts = out;
         }
+        mfunc.vreg_count = next_vreg;
+        mfunc.vreg_classes = vreg_classes;
         return (vec![Vec::new(); n_blocks], vec![Vec::new(); n_blocks]);
     }
 
@@ -145,24 +207,20 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     let mut blk_def = vec![vec![0u64; words]; n_blocks];
     for (bi, blk) in mfunc.blocks.iter().enumerate() {
         for inst in &blk.insts {
-            visit_inst_uses(inst, |r| {
-                if let Reg::Virt(v) = r {
-                    let idx = var_to_idx[v.0 as usize];
-                    if idx != usize::MAX {
-                        let (w, bit) = (idx / 64, 1u64 << (idx % 64));
-                        if blk_def[bi][w] & bit == 0 {
-                            blk_use[bi][w] |= bit;
-                        }
+            visit_any_vreg_uses(inst, |v| {
+                let idx = var_to_idx[v.0 as usize];
+                if idx != usize::MAX {
+                    let (w, bit) = (idx / 64, 1u64 << (idx % 64));
+                    if blk_def[bi][w] & bit == 0 {
+                        blk_use[bi][w] |= bit;
                     }
                 }
             });
-            visit_inst_defs(inst, |r| {
-                if let Reg::Virt(v) = r {
-                    let idx = var_to_idx[v.0 as usize];
-                    if idx != usize::MAX {
-                        let (w, bit) = (idx / 64, 1u64 << (idx % 64));
-                        blk_def[bi][w] |= bit;
-                    }
+            visit_any_vreg_defs(inst, |v| {
+                let idx = var_to_idx[v.0 as usize];
+                if idx != usize::MAX {
+                    let (w, bit) = (idx / 64, 1u64 << (idx % 64));
+                    blk_def[bi][w] |= bit;
                 }
             });
         }
@@ -214,16 +272,11 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     }
 
     // `phi_vars[b]` lists `(var_idx, fresh_param_vreg)` for block `b`.
-    let mut next_vreg = mfunc.vreg_count;
-    let mut alloc_v = || -> VReg {
-        let v = VReg(next_vreg);
-        next_vreg += 1;
-        v
-    };
     let mut phi_vars: Vec<Vec<(usize, VReg)>> = vec![Vec::new(); n_blocks];
     let mut has_phi = vec![usize::MAX; n_blocks];
     let mut worklist: Vec<usize> = Vec::new();
     for (idx, &vi) in ssa_vars.iter().enumerate() {
+        let cls = vreg_classes[vi];
         let (w, bit) = (idx / 64, 1u64 << (idx % 64));
         worklist.clear();
         for &db in &def_blocks[vi] {
@@ -233,7 +286,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
             for &y in &df[b] {
                 if has_phi[y] != idx && (live_in[y][w] & bit != 0) {
                     has_phi[y] = idx;
-                    let pv = alloc_v();
+                    let pv = alloc_typed_v(cls, &mut next_vreg, &mut vreg_classes);
                     phi_vars[y].push((idx, pv));
                     worklist.push(y);
                 }
@@ -244,7 +297,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     // 4. Dominator-tree SSA renaming.
     let mut stacks: Vec<Vec<VReg>> = vec![Vec::new(); n_vars];
     let mut block_args: Vec<Vec<VReg>> = vec![Vec::new(); n_blocks];
-    let mut entry_undef_inits: Vec<(Option<PReg>, VReg)> = Vec::new();
+    let mut entry_undef_inits: Vec<EntryUndefInit> = Vec::new();
     let mut undef_vreg_for_var: Vec<Option<VReg>> = vec![None; n_vars];
     let mut shared_zero_undef: Option<VReg> = None;
 
@@ -252,27 +305,46 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         idx: usize,
         ssa_vars: &[usize],
         entry_bindings: &HashMap<VReg, PReg>,
+        entry_bindings_xmm: &HashMap<VReg, XmmReg>,
+        vreg_classes: &mut Vec<RegClass>,
         stacks: &[Vec<VReg>],
         undef_vreg_for_var: &mut [Option<VReg>],
         shared_zero_undef: &mut Option<VReg>,
-        entry_undef_inits: &mut Vec<(Option<PReg>, VReg)>,
-        alloc_v: &mut impl FnMut() -> VReg,
+        entry_undef_inits: &mut Vec<EntryUndefInit>,
+        next_vreg: &mut u32,
     ) -> VReg {
         if let Some(&v) = stacks[idx].last() {
             v
         } else {
             let orig_v = VReg(ssa_vars[idx] as u32);
-            // L52: Only consult explicit ABI `entry_bindings` — NEVER advisory `reg_hints`!
-            if let Some(&pr) = entry_bindings.get(&orig_v) {
+            let cls = vreg_classes[orig_v.0 as usize];
+            if cls.is_bank1() {
                 *undef_vreg_for_var[idx].get_or_insert_with(|| {
-                    let u = alloc_v();
-                    entry_undef_inits.push((Some(pr), u));
+                    let u = VReg(*next_vreg);
+                    *next_vreg += 1;
+                    vreg_classes.push(cls);
+                    if let Some(&xr) = entry_bindings_xmm.get(&orig_v) {
+                        entry_undef_inits.push(EntryUndefInit::XmmPhys(xr, u));
+                    } else {
+                        entry_undef_inits.push(EntryUndefInit::XmmZero(u));
+                    }
+                    u
+                })
+            } else if let Some(&pr) = entry_bindings.get(&orig_v) {
+                // L52: Only consult explicit ABI `entry_bindings` — NEVER advisory `reg_hints`!
+                *undef_vreg_for_var[idx].get_or_insert_with(|| {
+                    let u = VReg(*next_vreg);
+                    *next_vreg += 1;
+                    vreg_classes.push(RegClass::Int);
+                    entry_undef_inits.push(EntryUndefInit::GprPhys(pr, u));
                     u
                 })
             } else {
                 *shared_zero_undef.get_or_insert_with(|| {
-                    let u = alloc_v();
-                    entry_undef_inits.push((None, u));
+                    let u = VReg(*next_vreg);
+                    *next_vreg += 1;
+                    vreg_classes.push(RegClass::Int);
+                    entry_undef_inits.push(EntryUndefInit::GprZero(u));
                     u
                 })
             }
@@ -285,48 +357,57 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         dom_children: &'a [Vec<usize>],
         ssa_vars: &'a [usize],
         entry_bindings: &'a HashMap<VReg, PReg>,
+        entry_bindings_xmm: &'a HashMap<VReg, XmmReg>,
+        vreg_classes: &'a mut Vec<RegClass>,
         var_to_idx: &'a [usize],
         phi_vars: &'a [Vec<(usize, VReg)>],
         block_args: &'a mut [Vec<VReg>],
         stacks: &'a mut [Vec<VReg>],
         undef_vreg_for_var: &'a mut [Option<VReg>],
         shared_zero_undef: &'a mut Option<VReg>,
-        entry_undef_inits: &'a mut Vec<(Option<PReg>, VReg)>,
+        entry_undef_inits: &'a mut Vec<EntryUndefInit>,
         next_vreg: &'a mut u32,
     }
 
     impl RenameCtx<'_> {
-        fn alloc_v(&mut self) -> VReg {
+        fn alloc_v(&mut self, cls: RegClass) -> VReg {
             let v = VReg(*self.next_vreg);
             *self.next_vreg += 1;
+            self.vreg_classes.push(cls);
             v
+        }
+
+        fn read_vreg(&mut self, v: VReg) -> VReg {
+            let idx = self.var_to_idx[v.0 as usize];
+            if idx == usize::MAX {
+                v
+            } else {
+                get_or_undef(
+                    idx,
+                    self.ssa_vars,
+                    self.entry_bindings,
+                    self.entry_bindings_xmm,
+                    self.vreg_classes,
+                    self.stacks,
+                    self.undef_vreg_for_var,
+                    self.shared_zero_undef,
+                    self.entry_undef_inits,
+                    self.next_vreg,
+                )
+            }
         }
 
         fn read_reg(&mut self, r: Reg) -> Reg {
             match r {
                 Reg::Phys(p) => Reg::Phys(p),
-                Reg::Virt(v) => {
-                    let idx = self.var_to_idx[v.0 as usize];
-                    if idx == usize::MAX {
-                        Reg::Virt(v)
-                    } else {
-                        let nv = get_or_undef(
-                            idx,
-                            self.ssa_vars,
-                            self.entry_bindings,
-                            self.stacks,
-                            self.undef_vreg_for_var,
-                            self.shared_zero_undef,
-                            self.entry_undef_inits,
-                            &mut || {
-                                let v = VReg(*self.next_vreg);
-                                *self.next_vreg += 1;
-                                v
-                            },
-                        );
-                        Reg::Virt(nv)
-                    }
-                }
+                Reg::Virt(v) => Reg::Virt(self.read_vreg(v)),
+            }
+        }
+
+        fn read_xmm(&mut self, x: XmmOperand) -> XmmOperand {
+            match x {
+                XmmOperand::Phys(p) => XmmOperand::Phys(p),
+                XmmOperand::Virt(v) => XmmOperand::Virt(self.read_vreg(v)),
             }
         }
 
@@ -341,7 +422,6 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
             let mut out = Vec::with_capacity(old.len());
             for mut inst in old {
                 if let MInst::ParallelCopy(pairs) = inst {
-                    // Snapshot all sources simultaneously BEFORE binding any destinations!
                     let resolved: Vec<(Reg, Reg)> = pairs
                         .into_iter()
                         .map(|(d, s)| (d, self.read_reg(s)))
@@ -357,7 +437,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                             }
                             (Reg::Virt(dv), Reg::Phys(sp)) => {
                                 let idx = self.var_to_idx[dv.0 as usize];
-                                let fresh = self.alloc_v();
+                                let fresh = self.alloc_v(RegClass::Int);
                                 out.push(MInst::Mov {
                                     dst: Reg::Virt(fresh),
                                     src: Reg::Phys(sp),
@@ -377,18 +457,71 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                     }
                     continue;
                 }
+                if let MInst::ParallelCopyXmm(pairs) = inst {
+                    let resolved: Vec<(XmmOperand, XmmOperand)> = pairs
+                        .into_iter()
+                        .map(|(d, s)| (d, self.read_xmm(s)))
+                        .collect();
+                    let mut phys_moves: Vec<(XmmOperand, XmmOperand)> = Vec::new();
+                    for (d, s) in resolved {
+                        match (d, s) {
+                            (XmmOperand::Virt(dv), XmmOperand::Virt(sv)) => {
+                                let idx = self.var_to_idx[dv.0 as usize];
+                                debug_assert!(idx != usize::MAX);
+                                self.stacks[idx].push(sv);
+                                pushed.push(idx);
+                            }
+                            (XmmOperand::Virt(dv), XmmOperand::Phys(sp)) => {
+                                let idx = self.var_to_idx[dv.0 as usize];
+                                let cls = self.vreg_classes[dv.0 as usize];
+                                let fresh = self.alloc_v(cls);
+                                out.push(MInst::MovXmm {
+                                    dst: XmmOperand::Virt(fresh),
+                                    src: XmmOperand::Phys(sp),
+                                });
+                                if idx != usize::MAX {
+                                    self.stacks[idx].push(fresh);
+                                    pushed.push(idx);
+                                }
+                            }
+                            (XmmOperand::Phys(dp), s_xmm) => {
+                                phys_moves.push((XmmOperand::Phys(dp), s_xmm));
+                            }
+                        }
+                    }
+                    if !phys_moves.is_empty() {
+                        emit_phys_parallel_copy_xmm(&phys_moves, &mut out, &mut || {
+                            self.alloc_v(RegClass::Vec128)
+                        });
+                    }
+                    continue;
+                }
 
-                // Rewrite uses first.
+                // Rewrite uses first (both GPR and Bank-1 XMM).
                 rewrite_inst_uses(&mut inst, |r| *r = self.read_reg(*r));
-                // Rewrite defs to fresh SSA vregs for any `ssa_var`.
+                rewrite_inst_uses_xmm(&mut inst, |x| *x = self.read_xmm(*x));
+                // Rewrite defs to fresh SSA vregs for any `ssa_var` (preserving RegClass!).
                 rewrite_inst_defs(&mut inst, |r| {
                     if let Reg::Virt(v) = *r {
                         let idx = self.var_to_idx[v.0 as usize];
                         if idx != usize::MAX {
-                            let fresh = self.alloc_v();
+                            let cls = self.vreg_classes[v.0 as usize];
+                            let fresh = self.alloc_v(cls);
                             self.stacks[idx].push(fresh);
                             pushed.push(idx);
                             *r = Reg::Virt(fresh);
+                        }
+                    }
+                });
+                rewrite_inst_defs_xmm(&mut inst, |x| {
+                    if let XmmOperand::Virt(v) = *x {
+                        let idx = self.var_to_idx[v.0 as usize];
+                        if idx != usize::MAX {
+                            let cls = self.vreg_classes[v.0 as usize];
+                            let fresh = self.alloc_v(cls);
+                            self.stacks[idx].push(fresh);
+                            pushed.push(idx);
+                            *x = XmmOperand::Virt(fresh);
                         }
                     }
                 });
@@ -396,9 +529,6 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
             }
             self.blocks[b].insts = out;
 
-            // Populate `block_args[b]` if `b` has a single successor with block params.
-            // (Since critical edges are split, any successor with params MUST only be
-            // entered from single-successor blocks!)
             if self.succs[b].len() == 1 {
                 let s = self.succs[b][0];
                 if !self.phi_vars[s].is_empty() {
@@ -408,15 +538,13 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                             idx,
                             self.ssa_vars,
                             self.entry_bindings,
+                            self.entry_bindings_xmm,
+                            self.vreg_classes,
                             self.stacks,
                             self.undef_vreg_for_var,
                             self.shared_zero_undef,
                             self.entry_undef_inits,
-                            &mut || {
-                                let v = VReg(*self.next_vreg);
-                                *self.next_vreg += 1;
-                                v
-                            },
+                            self.next_vreg,
                         );
                         args.push(v);
                     }
@@ -440,6 +568,8 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         dom_children: &dom_children,
         ssa_vars: &ssa_vars,
         entry_bindings: &mfunc.entry_bindings,
+        entry_bindings_xmm: &mfunc.entry_bindings_xmm,
+        vreg_classes: &mut vreg_classes,
         var_to_idx: &var_to_idx,
         phi_vars: &phi_vars,
         block_args: &mut block_args,
@@ -451,24 +581,25 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     };
     ctx.rename_block(0);
 
-    // Prepend entry initializations for any undefined vregs in entry block 0.
-    // If the original vreg carries an ABI register hint (e.g. an unoptimized function
-    // lowered without `recompute_uses()`), bind it from its ABI physical register.
     if !entry_undef_inits.is_empty() {
         let mut prefix: Vec<MInst> = entry_undef_inits
             .into_iter()
-            .map(|(hint, v)| {
-                if let Some(pr) = hint {
-                    MInst::Mov {
-                        dst: Reg::Virt(v),
-                        src: Reg::Phys(pr),
-                    }
-                } else {
-                    MInst::MovImm {
-                        dst: Reg::Virt(v),
-                        imm: 0,
-                    }
-                }
+            .map(|init| match init {
+                EntryUndefInit::GprPhys(pr, v) => MInst::Mov {
+                    dst: Reg::Virt(v),
+                    src: Reg::Phys(pr),
+                },
+                EntryUndefInit::GprZero(v) => MInst::MovImm {
+                    dst: Reg::Virt(v),
+                    imm: 0,
+                },
+                EntryUndefInit::XmmPhys(xr, v) => MInst::MovXmm {
+                    dst: XmmOperand::Virt(v),
+                    src: XmmOperand::Phys(xr),
+                },
+                EntryUndefInit::XmmZero(v) => MInst::ZeroXmm {
+                    dst: XmmOperand::Virt(v),
+                },
             })
             .collect();
         prefix.append(&mut mfunc.blocks[0].insts);
@@ -476,6 +607,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     }
 
     mfunc.vreg_count = next_vreg;
+    mfunc.vreg_classes = vreg_classes;
     let block_params: Vec<Vec<VReg>> = phi_vars
         .into_iter()
         .map(|ps| ps.into_iter().map(|(_, pv)| pv).collect())
@@ -484,8 +616,6 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
 }
 
 fn emit_phys_parallel_copy(pairs: &[(Reg, Reg)], out: &mut Vec<MInst>) {
-    // Emit `(Phys <- Virt/Phys)` moves cleanly: Virt sources can be emitted directly via `Mov`,
-    // and Phys-to-Phys cycles are broken via `R11`.
     let mut phys_to_phys: Vec<(PReg, PReg)> = Vec::new();
     let mut virt_to_phys: Vec<(PReg, VReg)> = Vec::new();
     for &(d, s) in pairs {
@@ -495,7 +625,6 @@ fn emit_phys_parallel_copy(pairs: &[(Reg, Reg)], out: &mut Vec<MInst>) {
             _ => {}
         }
     }
-    // Emit phys->phys first (before overwriting phys with virt), breaking cycles with R11.
     while !phys_to_phys.is_empty() {
         if let Some(pos) = phys_to_phys
             .iter()
@@ -527,58 +656,112 @@ fn emit_phys_parallel_copy(pairs: &[(Reg, Reg)], out: &mut Vec<MInst>) {
     }
 }
 
-/// Cooper-Harvey-Kennedy iterative dominator tree computation.
+fn emit_phys_parallel_copy_xmm(
+    pairs: &[(XmmOperand, XmmOperand)],
+    out: &mut Vec<MInst>,
+    alloc_tmp: &mut impl FnMut() -> VReg,
+) {
+    let mut phys_to_phys: Vec<(XmmReg, XmmReg)> = Vec::new();
+    let mut virt_to_phys: Vec<(XmmReg, VReg)> = Vec::new();
+    for &(d, s) in pairs {
+        match (d, s) {
+            (XmmOperand::Phys(dp), XmmOperand::Phys(sp)) if dp != sp => {
+                phys_to_phys.push((dp, sp))
+            }
+            (XmmOperand::Phys(dp), XmmOperand::Virt(sv)) => virt_to_phys.push((dp, sv)),
+            _ => {}
+        }
+    }
+    while !phys_to_phys.is_empty() {
+        if let Some(pos) = phys_to_phys
+            .iter()
+            .position(|&(d, _)| !phys_to_phys.iter().any(|&(_, s)| s == d))
+        {
+            let (d, s) = phys_to_phys.swap_remove(pos);
+            out.push(MInst::MovXmm {
+                dst: XmmOperand::Phys(d),
+                src: XmmOperand::Phys(s),
+            });
+        } else {
+            // Break phys->phys cycle cleanly with a fresh Bank-1 VReg (zero hardcoded scratch!).
+            let (d, s) = phys_to_phys.swap_remove(0);
+            let tmp = alloc_tmp();
+            out.push(MInst::MovXmm {
+                dst: XmmOperand::Virt(tmp),
+                src: XmmOperand::Phys(d),
+            });
+            out.push(MInst::MovXmm {
+                dst: XmmOperand::Phys(d),
+                src: XmmOperand::Phys(s),
+            });
+            for (pd, ps) in &mut phys_to_phys {
+                if *ps == d {
+                    virt_to_phys.push((*pd, tmp));
+                    *ps = *pd; // mark handled
+                }
+            }
+            phys_to_phys.retain(|&(pd, ps)| pd != ps);
+        }
+    }
+    for (dp, sv) in virt_to_phys {
+        out.push(MInst::MovXmm {
+            dst: XmmOperand::Phys(dp),
+            src: XmmOperand::Virt(sv),
+        });
+    }
+}
+
+/// Standard Cooper-Harvey-Kennedy iterative dominator tree over `0..n_blocks`.
 fn compute_idom(n_blocks: usize, preds: &[Vec<usize>], succs: &[Vec<usize>]) -> Vec<usize> {
+    // Compute RPO order from block 0.
     let mut visited = vec![false; n_blocks];
     let mut postorder = Vec::with_capacity(n_blocks);
     let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
     visited[0] = true;
-    while let Some((b, idx)) = stack.last_mut() {
-        let cur = *b;
-        if *idx < succs[cur].len() {
-            let s = succs[cur][*idx];
-            *idx += 1;
+    while let Some((b, si)) = stack.pop() {
+        if si < succs[b].len() {
+            stack.push((b, si + 1));
+            let s = succs[b][si];
             if !visited[s] {
                 visited[s] = true;
                 stack.push((s, 0));
             }
         } else {
-            postorder.push(cur);
-            stack.pop();
+            postorder.push(b);
         }
     }
+    postorder.reverse();
+    let rpo = postorder;
     let mut rpo_num = vec![usize::MAX; n_blocks];
-    for (ri, &b) in postorder.iter().rev().enumerate() {
-        rpo_num[b] = ri;
+    for (pos, &b) in rpo.iter().enumerate() {
+        rpo_num[b] = pos;
     }
+
     let mut idom = vec![usize::MAX; n_blocks];
     idom[0] = 0;
-    let intersect = |mut a: usize, mut b: usize, idom: &[usize]| -> usize {
-        while a != b {
-            while rpo_num[a] > rpo_num[b] {
-                a = idom[a];
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
+        while b1 != b2 {
+            while rpo_num[b1] > rpo_num[b2] {
+                b1 = idom[b1];
             }
-            while rpo_num[b] > rpo_num[a] {
-                b = idom[b];
+            while rpo_num[b2] > rpo_num[b1] {
+                b2 = idom[b2];
             }
         }
-        a
+        b1
     };
     let mut changed = true;
     while changed {
         changed = false;
-        for &b in postorder.iter().rev() {
-            if b == 0 {
-                continue;
-            }
+        for &b in rpo.iter().skip(1) {
             let mut new_idom = usize::MAX;
             for &p in &preds[b] {
                 if idom[p] != usize::MAX {
-                    new_idom = if new_idom == usize::MAX {
-                        p
+                    if new_idom == usize::MAX {
+                        new_idom = p;
                     } else {
-                        intersect(p, new_idom, &idom)
-                    };
+                        new_idom = intersect(p, new_idom, &idom);
+                    }
                 }
             }
             if new_idom != usize::MAX && idom[b] != new_idom {

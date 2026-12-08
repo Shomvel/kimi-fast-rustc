@@ -18,7 +18,10 @@ pub(super) fn emit_gap_edits(
                     if sx != dx {
                         match class {
                             RegClass::Float | RegClass::Vec128 => {
-                                out.push(MInst::MovXmm { dst: dx, src: sx });
+                                out.push(MInst::MovXmm {
+                                    dst: XmmOperand::Phys(XmmReg(dx)),
+                                    src: XmmOperand::Phys(XmmReg(sx)),
+                                });
                             }
                             RegClass::Vec256 => {
                                 out.push(MInst::MovVecWide {
@@ -38,6 +41,36 @@ pub(super) fn emit_gap_edits(
                         }
                     }
                 }
+                (Loc::Remat(v), Loc::Reg(d)) => {
+                    let dx = from_wxmm(d);
+                    match remat_info[v as usize] {
+                        RematKind::VecZero(_) => {
+                            out.push(MInst::ZeroXmm {
+                                dst: XmmOperand::Phys(XmmReg(dx)),
+                            });
+                        }
+                        _ => unreachable!("unexpected Bank-1 RematKind for Remat({v})"),
+                    }
+                }
+                (Loc::Remat(v), Loc::Stack(d)) => {
+                    match remat_info[v as usize] {
+                        RematKind::VecZero(cls) => {
+                            let units = cls.slot_units();
+                            let d_base = spill_disp(d, cls);
+                            for u in 0..units {
+                                out.push(MInst::StoreImm {
+                                    mem: MemOp::base_disp(
+                                        Reg::Phys(frame_reg),
+                                        d_base + (u * 8) as i32,
+                                    ),
+                                    imm: 0,
+                                    bytes: 8,
+                                });
+                            }
+                        }
+                        _ => unreachable!("unexpected Bank-1 RematKind for Remat({v})"),
+                    }
+                }
                 (Loc::Stack(s), Loc::Reg(d)) => {
                     let dx = from_wxmm(d);
                     let mem = MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s, class));
@@ -47,7 +80,10 @@ pub(super) fn emit_gap_edits(
                             mem,
                             is_f32: false,
                         }),
-                        RegClass::Vec128 => out.push(MInst::LoadXmm128 { xmm: dx, mem }),
+                        RegClass::Vec128 => out.push(MInst::LoadXmm128 {
+                            xmm: XmmOperand::Phys(XmmReg(dx)),
+                            mem,
+                        }),
                         RegClass::Vec256 => out.push(MInst::LoadVecWide {
                             reg: dx,
                             mem,
@@ -70,7 +106,10 @@ pub(super) fn emit_gap_edits(
                             mem,
                             is_f32: false,
                         }),
-                        RegClass::Vec128 => out.push(MInst::StoreXmm128 { xmm: sx, mem }),
+                        RegClass::Vec128 => out.push(MInst::StoreXmm128 {
+                            xmm: XmmOperand::Phys(XmmReg(sx)),
+                            mem,
+                        }),
                         RegClass::Vec256 => out.push(MInst::StoreVecWide {
                             reg: sx,
                             mem,

@@ -407,7 +407,7 @@ fn test_wave1_i128_legalize_fastrand_wyrand_and_mulwide() {
 #[test]
 fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
     use kfrc_body::fx_hash::HashMap;
-    use kfrc_body::{CastKind, EnumLayout, FieldLayout, TagEncoding};
+    use kfrc_body::{EnumLayout, FieldLayout, TagEncoding};
     use kfrc_cfg::codegen::encode::encode_x86_64;
     use kfrc_cfg::codegen::isel::{AluOp, MBlock, MFunc, MInst, PReg, Reg};
     use kfrc_cfg::ir::ValueId;
@@ -571,16 +571,19 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
                         hi: Reg::Phys(PReg::R11),
                         imm: 7,
                     },
-                    MInst::FloatCastXmm {
-                        kind: CastKind::FloatToInt,
-                        src_bits: 64,
-                        src_signed: true,
+                    MInst::FloatToIntXmm {
+                        src_is_f32: false,
                         dst_bits: 64,
                         dst_signed: false,
                         dst: Reg::Phys(PReg::R11),
-                        src: Reg::Phys(PReg::Rax),
+                        src: kfrc_cfg_x64::mir::XmmOperand::phys(0),
+                        tmp_xmm1: Some(kfrc_cfg_x64::mir::XmmOperand::phys(1)),
+                        tmp_xmm2: Some(kfrc_cfg_x64::mir::XmmOperand::phys(2)),
                     },
-                    MInst::Ret { ret_regs: Vec::new() },
+                    MInst::Ret {
+                        ret_regs: Vec::new(),
+                        ret_xmms: Vec::new(),
+                    },
                 ],
                 is_cold: false,
                 loop_depth: 0,
@@ -591,6 +594,7 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
             remat_consts: HashMap::default(),
             reg_hints: HashMap::default(),
             entry_bindings: HashMap::default(),
+            entry_bindings_xmm: HashMap::default(),
             local_frame_bytes: 0,
             used_callee_saved: Vec::new(),
             total_frame_bytes: 0,
@@ -824,6 +828,7 @@ fn test_inline_asm_end_to_end_and_encoders() {
                     },
                     MInst::Ret {
                         ret_regs: vec![PReg::Rax],
+                        ret_xmms: Vec::new(),
                     },
                 ],
                 is_cold: false,
@@ -835,6 +840,7 @@ fn test_inline_asm_end_to_end_and_encoders() {
             remat_consts: HashMap::default(),
             reg_hints: HashMap::default(),
             entry_bindings: HashMap::default(),
+            entry_bindings_xmm: HashMap::default(),
             local_frame_bytes: 0,
             used_callee_saved: Vec::new(),
             total_frame_bytes: 0,

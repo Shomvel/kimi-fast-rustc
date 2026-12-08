@@ -685,6 +685,26 @@ impl Simd128Op {
     pub fn is_shift_i32(self) -> bool {
         matches!(self, Self::Shl32)
     }
+
+    /// Returns `true` for 1-vector-input ops (`Splat*`, immediate lane shifts, `AesImc`,
+    /// `AesKeygenAssist`, `VcvtPh2Ps`, `VcvtPs2Ph`) that ignore `rhs`.
+    pub const fn is_unary(self) -> bool {
+        matches!(
+            self,
+            Self::Splat8
+                | Self::Splat16
+                | Self::Splat32
+                | Self::Splat64
+                | Self::ShrU16Imm(_)
+                | Self::Shl16Imm(_)
+                | Self::ShrU32Imm(_)
+                | Self::ShrU64Imm(_)
+                | Self::AesImc
+                | Self::AesKeygenAssist(_)
+                | Self::VcvtPh2Ps
+                | Self::VcvtPs2Ph(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
