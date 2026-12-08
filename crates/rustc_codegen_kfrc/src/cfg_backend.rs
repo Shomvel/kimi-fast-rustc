@@ -7,6 +7,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ACTIVE_CODEGEN_CRATES: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveCrateGuard;
+
+impl ActiveCrateGuard {
+    fn enter() -> (Self, usize) {
+        let active = ACTIVE_CODEGEN_CRATES.fetch_add(1, Ordering::Relaxed) + 1;
+        (Self, active)
+    }
+}
+
+impl Drop for ActiveCrateGuard {
+    fn drop(&mut self) {
+        ACTIVE_CODEGEN_CRATES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_cfg::build::build_function;
@@ -41,6 +59,7 @@ struct AsyncCfgJob {
     t_collect: Option<std::time::Instant>,
     t_extract: Option<std::time::Instant>,
     pool: parallel::WorkPool,
+    _active_guard: ActiveCrateGuard,
     extracted: Vec<(kfrc_body::Body, crate::dod_bridge::DodFunctionHints)>,
     crate_types: Arc<kfrc_body::RecordedTypes>,
     shared_atomic_symbols: Arc<HashMap<String, kfrc_cfg::ir::AtomicCallKind>>,
@@ -86,8 +105,22 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         .iter()
         .map(|cgu| cgu.items().len())
         .sum();
+    let opt_from_sess = !matches!(tcx.sess.opts.optimize, rustc_session::config::OptLevel::No);
+    let optimize = cfg.optimize_override.unwrap_or(opt_from_sess);
+    let inline = cfg.inline_override.unwrap_or(optimize);
+    let (_active_guard, active_crates) = ActiveCrateGuard::enter();
+    let in_server = std::env::var_os("KFRC_SERVER_ACTIVE").is_some();
     let under_jobserver = std::env::var_os("CARGO_MAKEFLAGS").is_some();
-    let effective_max = if under_jobserver {
+    let effective_max = if in_server {
+        let dynamic_budget = (max_threads / active_crates).max(2);
+        if fn_count_est < 64 {
+            dynamic_budget.min(2)
+        } else if fn_count_est < 256 {
+            dynamic_budget.min(4)
+        } else {
+            dynamic_budget
+        }
+    } else if under_jobserver {
         if fn_count_est < 128 {
             max_threads.min(4)
         } else if fn_count_est < 512 {
@@ -132,7 +165,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         }
     }
     let shared_atomic_symbols = Arc::new(exact_atomic_symbols);
-    let pre_opt = cfg.optimize;
+    let pre_opt = optimize;
     let mut extracted: Vec<(kfrc_body::Body, crate::dod_bridge::DodFunctionHints)> =
         Vec::with_capacity(fn_count_est);
 
@@ -410,14 +443,15 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let job = AsyncCfgJob {
         crate_name: crate_name_str.clone(),
         threads,
-        optimize: cfg.optimize,
-        inline: cfg.inline,
+        optimize,
+        inline,
         pre_opt,
         phase_timings: cfg.phase_timings,
         t_start,
         t_collect,
         t_extract,
         pool,
+        _active_guard,
         extracted,
         crate_types,
         shared_atomic_symbols,
@@ -438,17 +472,6 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         data_order,
     };
 
-    #[cfg(feature = "kfrc-dod-fork")]
-    let modules = {
-        let (mods, ipra_entries) = finish_cfg_codegen(job)
-            .unwrap_or_else(|error| tcx.dcx().fatal(error));
-        for (sym, is_leaf) in ipra_entries {
-            crate::dod_bridge::record_ipra_clobber(tcx, &sym, 0x0fff, 0x00ff, is_leaf, 0);
-        }
-        OngoingModules::Ready(mods)
-    };
-
-    #[cfg(not(feature = "kfrc-dod-fork"))]
     let modules = {
         let handle = std::thread::Builder::new()
             .name(format!("kfrc-cfg-{crate_name_str}"))
@@ -495,6 +518,7 @@ fn finish_cfg_codegen(
         t_collect,
         t_extract,
         pool,
+        _active_guard,
         extracted,
         crate_types,
         shared_atomic_symbols,

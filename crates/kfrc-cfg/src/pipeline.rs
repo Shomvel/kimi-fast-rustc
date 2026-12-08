@@ -598,7 +598,19 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     };
 
     while !frontier.is_empty() {
-        let batch = std::mem::take(&mut frontier);
+        let mut batch = std::mem::take(&mut frontier);
+        // LPT scheduling: dispatch largest functions first to prevent tail stragglers on parallel waves.
+        if batch.len() > 2 {
+            batch.sort_by(|(a_sym, a_fn), (b_sym, b_fn)| {
+                let a_sz = a_fn
+                    .as_ref()
+                    .map_or_else(|| shared_irs.get(a_sym).map_or(0, |f| f.insts.len()), |f| f.insts.len());
+                let b_sz = b_fn
+                    .as_ref()
+                    .map_or_else(|| shared_irs.get(b_sym).map_or(0, |f| f.insts.len()), |f| f.insts.len());
+                b_sz.cmp(&a_sz)
+            });
+        }
         let lowered_results = exec.par_map(batch, {
             let shared_irs = shared_irs.clone();
             let shared_sums = shared_sums.clone();
@@ -731,8 +743,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         live_lir_for_encode = Some(live_lir);
     }
 
-    // Phase 2c: Parallel x86-64 Encoding & Safe ICF.
-    let encode_list: Vec<(String, Function)> = work_symbols
+    // Phase 2c: Parallel x86-64 Encoding & Safe ICF (LPT-sorted largest first).
+    let mut encode_list: Vec<(String, Function)> = work_symbols
         .into_iter()
         .filter(|s| {
             live_lir_for_encode
@@ -741,6 +753,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         })
         .filter_map(|s| lowered_map.remove(&s).map(|f| (s, f)))
         .collect();
+    if encode_list.len() > 2 {
+        encode_list.sort_by(|(_, a), (_, b)| b.insts.len().cmp(&a.insts.len()));
+    }
     let compiled_results = exec.par_map(encode_list, |(sym, func)| {
         let encoded = crate::encode_lowered_function(&func);
         (sym, encoded)

@@ -6,19 +6,19 @@ use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub(crate) struct Config {
-    pub optimize: bool,
-    pub inline: bool,
+    pub optimize_override: Option<bool>,
+    pub inline_override: Option<bool>,
     pub dump_body: bool,
     pub phase_timings: bool,
 }
 
 impl Config {
     fn from_env() -> Self {
-        let enabled = |name: &str| std::env::var(name).as_deref() != Ok("0");
+        let opt_override = |name: &str| std::env::var(name).ok().map(|v| v != "0");
         let is_set = |name: &str| std::env::var_os(name).is_some();
         Self {
-            optimize: enabled("KFRC_OPTIMIZE"),
-            inline: enabled("KFRC_INLINE"),
+            optimize_override: opt_override("KFRC_OPTIMIZE"),
+            inline_override: opt_override("KFRC_INLINE"),
             dump_body: is_set("KFRC_DUMP_BODY"),
             phase_timings: is_set("KFRC_PHASE_TIMINGS"),
         }

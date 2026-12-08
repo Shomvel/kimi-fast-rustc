@@ -58,8 +58,6 @@ use rustc_target::spec::PanicStrategy;
 pub struct KfrcCodegenBackend;
 
 pub(crate) enum OngoingModules {
-    #[cfg(feature = "kfrc-dod-fork")]
-    Ready(Vec<CompiledModule>),
     Async(std::thread::JoinHandle<Result<Vec<CompiledModule>, String>>),
 }
 
@@ -126,8 +124,6 @@ impl CodegenBackend for KfrcCodegenBackend {
             .downcast::<OngoingCodegen>()
             .expect("kfrc ongoing codegen");
         let modules = match ongoing.modules {
-            #[cfg(feature = "kfrc-dod-fork")]
-            OngoingModules::Ready(m) => m,
             OngoingModules::Async(handle) => handle
                 .join()
                 .unwrap_or_else(|_| Err("kfrc-cfg: async codegen thread panicked".to_owned()))

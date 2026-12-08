@@ -97,6 +97,7 @@ pub(crate) fn apply_dod_hints(func: &mut Function, hints: &DodFunctionHints) {
 /// Pillar 2 bottom-up IPRA callback: write back exact physical clobber mask into `Shomvel/rustc`.
 #[cfg(feature = "kfrc-dod-fork")]
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn record_ipra_clobber(
     tcx: TyCtxt<'_>,
     symbol: &str,
