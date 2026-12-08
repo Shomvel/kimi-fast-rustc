@@ -149,6 +149,34 @@ impl<'a> IselCtx<'a> {
                         break;
                     }
                 }
+                Opcode::BinOp => {
+                    let bop = decode_binop(arec.aux);
+                    let delta_and_base = match bop {
+                        BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
+                            if let Some(k) = self.const_i32(ValueId(arec.b)) {
+                                Some((k, ValueId(arec.a)))
+                            } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
+                                && let Some(k) = self.const_i32(ValueId(arec.a))
+                            {
+                                Some((k, ValueId(arec.b)))
+                            } else {
+                                None
+                            }
+                        }
+                        BinaryOp::Sub | BinaryOp::SubUnchecked => self
+                            .const_i32(ValueId(arec.b))
+                            .and_then(|k| k.checked_neg().map(|nk| (nk, ValueId(arec.a)))),
+                        _ => None,
+                    };
+                    if let Some((d, base_v)) = delta_and_base
+                        && let Some(next_disp) = extra_disp.checked_add(d)
+                    {
+                        extra_disp = next_disp;
+                        addr = base_v;
+                        continue;
+                    }
+                    break;
+                }
                 Opcode::SlotAddr => {
                     let off = self.slot_offsets[arec.aux as usize];
                     if let Some(disp) = off.checked_add(extra_disp) {

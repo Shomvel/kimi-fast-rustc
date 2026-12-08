@@ -203,12 +203,16 @@ pub fn optimize_and_lower_prepared_function(
             .callees
             .iter()
             .any(|c| c.symbol != func.symbol && callees.may_inline(&c.symbol));
+    let fn_flags = func.compute_flags();
     let needs_deferred_passes = cfg.run_loops
-        && func.compute_flags().has_any(
+        && (fn_flags.has_any(
             crate::ir::FuncFlags::HAS_LOOPS
                 | crate::ir::FuncFlags::HAS_HEAP_OPS
-                | crate::ir::FuncFlags::HAS_I128,
-        );
+                | crate::ir::FuncFlags::HAS_I128
+                | crate::ir::FuncFlags::HAS_SWITCH
+                | crate::ir::FuncFlags::HAS_COPY_BYTES,
+        ) || (fn_flags.has(crate::ir::FuncFlags::HAS_MEMOPS)
+            && func.blocks.iter().any(|b| b.insts.len() >= 12)));
 
     let (mut opt_func, calls_inlined) =
         if pre_optimized && !has_inlineable_call && !needs_deferred_passes {
@@ -284,6 +288,40 @@ pub fn compile_crate(
 
     crate::summary::compute_module_fnattrs(&s_irs, &mut summaries);
 
+    let env = crate::PassEnv::get();
+    if cfg.optimize {
+        let mut ipcp_arg_touched = false;
+        if !env.is_disabled("ipcp") {
+            let st = crate::opt::module_opt::run_module_ipcp(
+                &mut s_irs,
+                internal_symbols,
+                address_taken,
+            );
+            for sym in st.touched_funcs {
+                if let Some(f) = s_irs.get(&sym) {
+                    summaries.insert(sym, FunctionSummary::compute(f));
+                    ipcp_arg_touched = true;
+                }
+            }
+        }
+        if !env.is_disabled("argfacts") {
+            let st = crate::opt::module_opt::run_module_argfacts(
+                &mut s_irs,
+                internal_symbols,
+                address_taken,
+            );
+            for sym in st.touched_funcs {
+                if let Some(f) = s_irs.get(&sym) {
+                    summaries.insert(sym, FunctionSummary::compute(f));
+                    ipcp_arg_touched = true;
+                }
+            }
+        }
+        if ipcp_arg_touched {
+            crate::summary::compute_module_fnattrs(&s_irs, &mut summaries);
+        }
+    }
+
     let provider = MapCalleeProvider {
         bodies: &s_irs,
         summaries: &summaries,
@@ -316,6 +354,21 @@ pub fn compile_crate(
         let deps = lower_layout(&mut opt_func, &summaries);
         if verify {
             verify_function(&opt_func)?;
+        }
+
+        if cfg.optimize
+            && !env.is_disabled("fastpath")
+            && let Some(slow_fn) = crate::opt::module_opt::try_split_fastpath(&mut opt_func)
+        {
+            if verify {
+                verify_function(&opt_func)?;
+                verify_function(&slow_fn)?;
+            }
+            let slow_machine = lower_to_x86_64(&slow_fn);
+            report.total_text_bytes += slow_machine.encoded.bytes.len();
+            report
+                .encoded
+                .insert(slow_fn.symbol.clone(), slow_machine.encoded);
         }
 
         let shape_key = ShapeKey::compute(&opt_func);

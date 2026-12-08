@@ -1523,6 +1523,78 @@ impl<'a> IselCtx<'a> {
             Opcode::Call => {
                 let callee = self.func.callees[rec.aux as usize].clone();
                 let raw_args = self.func.extra_slice(rec.a, rec.b).to_vec();
+                if let Some(desc_str) = callee.symbol.strip_prefix(crate::asm::X86_ASM_PREFIX)
+                    && let Some(desc) = crate::asm::parse(desc_str)
+                {
+                    if desc.stack {
+                        self.has_calls = true;
+                    }
+                    let mut inputs: Vec<(PReg, Reg)> = Vec::new();
+                    let mut sym_names: Vec<Option<String>> = vec![None; desc.args.len()];
+                    for (ai, &arg_spec) in desc.args.iter().enumerate() {
+                        let Some(&arg_raw) = raw_args.get(ai) else {
+                            continue;
+                        };
+                        let arg_v = ValueId(arg_raw);
+                        match arg_spec {
+                            crate::asm::AsmArg::Gpr { reg, .. } => {
+                                let vr = self.vreg_of(arg_v);
+                                inputs.push((reg, Reg::Virt(vr)));
+                            }
+                            crate::asm::AsmArg::Sym => {
+                                let mut cur = arg_v;
+                                for _ in 0..8 {
+                                    let arec = self.func.inst(cur);
+                                    match arec.op {
+                                        Opcode::SymbolAddr => {
+                                            sym_names[ai] =
+                                                Some(self.func.symbols[arec.aux as usize].clone());
+                                            break;
+                                        }
+                                        Opcode::Const => {
+                                            if let ConstData::SymbolAddress { symbol, .. } =
+                                                self.func.consts[arec.aux as usize]
+                                            {
+                                                sym_names[ai] =
+                                                    Some(self.func.symbols[symbol.index()].clone());
+                                            }
+                                            break;
+                                        }
+                                        Opcode::Copy | Opcode::Cast => {
+                                            cur = ValueId(arec.a);
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut outputs: Vec<(Reg, PReg)> = Vec::new();
+                    if let Some(r0) = desc.rets.first() {
+                        let vr = self.vreg_of(v);
+                        outputs.push((Reg::Virt(vr), r0.reg));
+                    }
+                    if let Some(r1) = desc.rets.get(1)
+                        && let Some(hi) = self.val_to_vreg_hi[v.index()]
+                    {
+                        outputs.push((Reg::Virt(hi), r1.reg));
+                    }
+                    let mut relocs = Vec::with_capacity(desc.relocs.len());
+                    for r in &desc.relocs {
+                        if let Some(sym) = sym_names.get(r.arg).and_then(|s| s.clone()) {
+                            relocs.push((r.offset, r.kind, sym, r.addend));
+                        }
+                    }
+                    out.push(MInst::InlineAsm {
+                        code: desc.code,
+                        inputs,
+                        outputs,
+                        clobbers: desc.clobbers,
+                        relocs,
+                        align: desc.align,
+                    });
+                    return;
+                }
                 match callee.atomic_kind {
                     Some(kfrc_cfg_ir::ir::AtomicCallKind::Fence) => {
                         out.push(MInst::MFence);

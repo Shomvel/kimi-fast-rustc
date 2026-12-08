@@ -3,7 +3,7 @@ use super::*;
 /// Fast local physical-register peephole after allocation:
 /// removes redundant `mov a, a`, `mov a, b; mov b, a`, duplicate `mov`, and folds
 /// `mov_imm/lea_sym/load %tmp; mov %tmp, %dst` when `%tmp` is a scratch or dead right before `Call`.
-pub(super) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_frame: bool) {
+pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_frame: bool) {
     let is_scratch = |r: Reg| -> bool {
         r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
     };
@@ -553,6 +553,20 @@ pub(super) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
                 mem_cache.clear();
                 cached_out.push(MInst::MFence);
             }
+            MInst::InlineAsm {
+                ref outputs,
+                ref clobbers,
+                ..
+            } => {
+                mem_cache.clear();
+                for &(_, pr) in outputs {
+                    reg_imm[pr as usize] = None;
+                }
+                for &pr in clobbers {
+                    reg_imm[pr as usize] = None;
+                }
+                cached_out.push(inst);
+            }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
                 mem_cache.clear();
                 for p in [
@@ -949,6 +963,16 @@ pub(super) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
             }
             MInst::AdcRR { dst, .. } | MInst::AdcRI { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
+            }
+            MInst::InlineAsm {
+                outputs, clobbers, ..
+            } => {
+                for &mut (_, pr) in outputs {
+                    set_z(&mut zext32, Reg::Phys(pr), false);
+                }
+                for &mut pr in clobbers {
+                    set_z(&mut zext32, Reg::Phys(pr), false);
+                }
             }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
                 zext32 &= !caller_saved_mask;

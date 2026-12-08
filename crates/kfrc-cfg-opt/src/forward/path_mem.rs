@@ -688,6 +688,51 @@ pub(super) fn try_fold_rodata_load(
                 total_off = total_off.checked_add(i64::from(rec.aux))?;
                 cur = ValueId(rec.a);
             }
+            Opcode::IndexAddr => {
+                let idx_rec = out.inst(ValueId(rec.b));
+                if idx_rec.op != Opcode::Const {
+                    return None;
+                }
+                let ConstData::Scalar(c) = out.consts.get(idx_rec.aux as usize)? else {
+                    return None;
+                };
+                let step = (*c as i64).checked_mul(i64::from(rec.aux))?;
+                total_off = total_off.checked_add(step)?;
+                cur = ValueId(rec.a);
+            }
+            Opcode::BinOp => {
+                let bop = decode_binop(rec.aux);
+                let const_i64 = |vid: ValueId| -> Option<i64> {
+                    let r = out.inst(vid);
+                    if r.op == Opcode::Const {
+                        if let Some(ConstData::Scalar(c)) = out.consts.get(r.aux as usize) {
+                            return Some(*c as i64);
+                        }
+                    }
+                    None
+                };
+                match bop {
+                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
+                        if let Some(k) = const_i64(ValueId(rec.b)) {
+                            total_off = total_off.checked_add(k)?;
+                            cur = ValueId(rec.a);
+                        } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
+                            && let Some(k) = const_i64(ValueId(rec.a))
+                        {
+                            total_off = total_off.checked_add(k)?;
+                            cur = ValueId(rec.b);
+                        } else {
+                            return None;
+                        }
+                    }
+                    BinaryOp::Sub | BinaryOp::SubUnchecked => {
+                        let k = const_i64(ValueId(rec.b))?;
+                        total_off = total_off.checked_sub(k)?;
+                        cur = ValueId(rec.a);
+                    }
+                    _ => return None,
+                }
+            }
             Opcode::SymbolAddr => {
                 let sym = out.symbols.get(rec.aux as usize)?.clone();
                 return fold_rodata_bytes(out, bb, &sym, total_off, ty, gvn, stats);

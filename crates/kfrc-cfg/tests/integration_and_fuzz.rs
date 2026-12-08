@@ -2714,11 +2714,24 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
         f.param_tys.push(u64_ty);
         let bb0 = f.new_block();
         let mut ret_bbs = Vec::new();
-        for val in [10u64, 20, 30, 40, 99] {
+        let ops = [
+            (BinaryOp::Add, 10u64),
+            (BinaryOp::BitXor, 20u64),
+            (BinaryOp::Mul, 3u64),
+            (BinaryOp::Sub, 5u64),
+            (BinaryOp::Add, 99u64),
+        ];
+        for (op, val) in ops {
             let b = f.new_block();
             let cid = f.add_const(ConstData::Scalar(u128::from(val)));
             let cv = f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u64_ty, ValueFact::Const(val));
-            f.blocks[b.index()].term = Terminator::Return(Some(cv));
+            let res = f.append_inst(
+                b,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), p_k.0, cv.0),
+                u64_ty,
+                ValueFact::Unknown,
+            );
+            f.blocks[b.index()].term = Terminator::Return(Some(res));
             ret_bbs.push(b);
         }
         let jt = |b: kfrc_cfg::ir::BlockId| JumpTarget { block: b, args: RangeU32::EMPTY };

@@ -7,7 +7,7 @@ use super::*;
 /// intra-block spill reloads to registers, many spill stores become completely dead (0 remaining
 /// reads on any reachable path, or overwritten before any read). Removing them directly eliminates
 /// Store-Queue saturation in high-pressure loops (e.g. `base64`, `semver`, `ryu`).
-pub(super) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
+pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
     let n_blocks = mfunc.blocks.len();
     let n_spills = spill_offsets.len();
     if n_blocks == 0 || n_spills == 0 {
@@ -178,9 +178,13 @@ pub(super) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
             | MInst::MovVecWide { .. }
             | MInst::BroadcastVec256 { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }
-           
-            | MInst::Trap
-            => {}
+            | MInst::Trap => {}
+            MInst::InlineAsm { .. } => {
+                // Conservatively mark all spill slots read across inline asm memory effects.
+                for si in 0..spill_offsets.len() {
+                    on_access(si, false);
+                }
+            }
         }
     };
 
@@ -269,7 +273,7 @@ pub(super) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
 /// 1. For 0-epilogue leaf functions (`total_frame_bytes == 0 && used_callee_saved.is_empty() && !has_calls`),
 ///    replace `Jmp { target: ret_blk }` where `ret_blk` is `[Ret]` (1B) directly with `Ret`!
 /// 2. Merge byte-identical physical tail blocks (`Trap`, `Ret`, `TailCallDirect`, `Jmp` up to 10 insts).
-pub(super) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
+pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     let zero_epilogue = mfunc.total_frame_bytes == 0
         && mfunc.used_callee_saved.is_empty()
         && !mfunc.has_calls;

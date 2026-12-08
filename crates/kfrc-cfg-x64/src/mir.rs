@@ -313,6 +313,15 @@ pub enum MInst {
         is_512: bool,
         bitmask_dst: Option<Reg>,
     },
+    /// In-place assembled x86-64 inline assembly block (Issue #29 Part 1.2).
+    InlineAsm {
+        code: Vec<u8>,
+        inputs: Vec<(PReg, Reg)>,
+        outputs: Vec<(Reg, PReg)>,
+        clobbers: Vec<PReg>,
+        relocs: Vec<(u32, kfrc_body::CodeRelocationKind, String, i64)>,
+        align: u32,
+    },
     Trap,
 }
 
@@ -438,6 +447,11 @@ impl MInst {
                     f(a);
                 }
             }
+            Self::InlineAsm { inputs, .. } => {
+                for &(_, s) in inputs {
+                    f(s);
+                }
+            }
             Self::ParallelCopy(pairs) => {
                 for &(_, s) in pairs {
                     f(s);
@@ -508,6 +522,11 @@ impl MInst {
                 }
                 if let Some(r2) = ret2 {
                     f(*r2);
+                }
+            }
+            Self::InlineAsm { outputs, .. } => {
+                for &(d, _) in outputs {
+                    f(d);
                 }
             }
             Self::ParallelCopy(pairs) => {

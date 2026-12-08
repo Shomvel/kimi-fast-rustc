@@ -420,7 +420,8 @@ impl<'a> IselCtx<'a> {
                     && nargs <= SYSV_ARG_REGS.len()
                     && matches!(self.func.calling_conv, CallingConv::SysV)
                     && matches!(callee.calling_conv, CallingConv::SysV)
-                    && callee.atomic_kind.is_none();
+                    && callee.atomic_kind.is_none()
+                    && !callee.symbol.starts_with(crate::asm::X86_ASM_PREFIX);
                 match &block.term {
                     Terminator::Return(Some(rv)) if *rv == lv && can_sibling_tco => {
                         tail_call_inst = Some(lv);

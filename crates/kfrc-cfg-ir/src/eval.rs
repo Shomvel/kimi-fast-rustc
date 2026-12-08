@@ -213,6 +213,16 @@ fn eval_with_memory(
         .iter()
         .map(|s| mem.alloc(s.size.max(8) as usize, s.align.max(8) as usize))
         .collect();
+    let mut data_addrs: HashMap<&str, u64> = HashMap::default();
+    for obj in &func.data_objects {
+        let sz = obj.bytes.len().max(1);
+        let align = (obj.align as usize).clamp(1, 64);
+        let addr = mem.alloc(sz, align);
+        if !obj.bytes.is_empty() {
+            let _ = mem.write_bytes(addr, &obj.bytes);
+        }
+        data_addrs.insert(obj.symbol.as_str(), addr);
+    }
 
     let mut cur_bb = BlockId(0);
     let mut steps = 0usize;
@@ -247,8 +257,23 @@ fn eval_with_memory(
                         }
                     }
                     ConstData::ZeroSized => EvalValue::Unit,
-                    ConstData::SymbolAddress { addend, .. } => EvalValue::Scalar(*addend as u64),
+                    ConstData::SymbolAddress { symbol, addend } => {
+                        let base = func
+                            .symbols
+                            .get(symbol.index())
+                            .and_then(|s| data_addrs.get(s.as_str()).copied())
+                            .unwrap_or(0);
+                        EvalValue::Scalar(base.wrapping_add(*addend as u64))
+                    }
                 },
+                Opcode::SymbolAddr => {
+                    let base = func
+                        .symbols
+                        .get(rec.aux as usize)
+                        .and_then(|s| data_addrs.get(s.as_str()).copied())
+                        .unwrap_or(0);
+                    EvalValue::Scalar(base)
+                }
                 Opcode::Copy | Opcode::Opaque => get(ValueId(rec.a), &vals)?,
                 Opcode::BinOp => {
                     let signed = rec.is_signed();

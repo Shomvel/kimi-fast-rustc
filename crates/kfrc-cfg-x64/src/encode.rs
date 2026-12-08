@@ -258,6 +258,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     | MInst::BitOp { .. }
                     | MInst::CallDirect { .. }
                     | MInst::CallIndirect { .. }
+                    | MInst::InlineAsm { .. }
                     | MInst::FloatCmpXmm { .. } => {
                         live_f = false;
                     }
@@ -1578,6 +1579,30 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     bitmask_dst,
                 } => {
                     emit_simd128_xmm(&mut bytes, *op, *dst, *rhs, bitmask_dst.map(phys));
+                }
+                MInst::InlineAsm {
+                    code,
+                    relocs,
+                    align,
+                    ..
+                } => {
+                    if *align >= 2 {
+                        let a = *align as usize;
+                        let rem = bytes.len() % a;
+                        if rem != 0 {
+                            emit_nop_padding(&mut bytes, a - rem);
+                        }
+                    }
+                    let base_off = bytes.len();
+                    bytes.extend_from_slice(code);
+                    for (ro, rk, sym, addend) in relocs {
+                        relocations.push(CodeRelocation {
+                            offset: (base_off + *ro as usize) as u64,
+                            target: sym.clone(),
+                            kind: *rk,
+                            addend: *addend,
+                        });
+                    }
                 }
                 MInst::Trap => {
                     bytes.extend_from_slice(&[0x0F, 0x0B]); // ud2

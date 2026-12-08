@@ -1522,6 +1522,51 @@ pub(super) fn rewrite_inst(
                 });
             }
         }
+        MInst::InlineAsm {
+            code,
+            inputs,
+            outputs,
+            clobbers,
+            relocs,
+            align,
+        } => {
+            let mut reg_moves = Vec::new();
+            let mut late_loads: Vec<(PReg, Location)> = Vec::new();
+            let mut phys_inputs = Vec::with_capacity(inputs.len());
+            for (pr, src) in inputs {
+                match src {
+                    Reg::Phys(p) => reg_moves.push((pr, p)),
+                    Reg::Virt(v) => match locs[v.0 as usize] {
+                        Location::Reg(p) => reg_moves.push((pr, p)),
+                        other => late_loads.push((pr, other)),
+                    },
+                }
+                phys_inputs.push((pr, Reg::Phys(pr)));
+            }
+            emit_parallel_reg_moves(&mut reg_moves, out);
+            for (pr, loc) in late_loads {
+                emit_single_loc_move(Location::Reg(pr), loc, PReg::R11, remat_syms, out);
+            }
+            let phys_outputs: Vec<(Reg, PReg)> =
+                outputs.iter().map(|&(_, pr)| (Reg::Phys(pr), pr)).collect();
+            out.push(MInst::InlineAsm {
+                code,
+                inputs: phys_inputs,
+                outputs: phys_outputs,
+                clobbers,
+                relocs,
+                align,
+            });
+            for (dst, pr) in outputs {
+                let dloc = match dst {
+                    Reg::Phys(p) => Location::Reg(p),
+                    Reg::Virt(v) => locs[v.0 as usize],
+                };
+                if dloc != Location::Reg(pr) {
+                    emit_single_loc_move(dloc, Location::Reg(pr), PReg::R11, remat_syms, out);
+                }
+            }
+        }
         MInst::JumpTable { idx, tmp, targets } => {
             let ip = resolve_read(idx, locs, remat_syms, PReg::R10, out);
             let tp = match tmp {

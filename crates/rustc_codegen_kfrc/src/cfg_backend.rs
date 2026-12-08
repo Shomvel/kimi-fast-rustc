@@ -603,6 +603,7 @@ fn finish_cfg_codegen(
             pre_opt,
             enable_merge_functions: !output_shards.is_empty(),
         },
+        Some(&all_data),
         &WorkPoolExecutor(&pool),
     )?;
 

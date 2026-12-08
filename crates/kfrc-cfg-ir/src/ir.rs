@@ -565,6 +565,9 @@ impl FuncFlags {
     pub const HAS_SIMD: u16 = 1 << 3;
     pub const HAS_HEAP_OPS: u16 = 1 << 4;
     pub const HAS_BOUNDS_CHECK: u16 = 1 << 5;
+    pub const HAS_CALLS: u16 = 1 << 6;
+    pub const HAS_SWITCH: u16 = 1 << 7;
+    pub const HAS_MEMOPS: u16 = 1 << 8;
 
     #[inline]
     pub const fn has(self, bit: u16) -> bool {
@@ -649,6 +652,8 @@ impl Function {
                     Opcode::Simd128 | Opcode::SimdWide => flags.set(FuncFlags::HAS_SIMD),
                     Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
                     Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
+                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
+                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
                     _ => {}
                 }
                 if matches!(
@@ -657,6 +662,9 @@ impl Function {
                 ) {
                     flags.set(FuncFlags::HAS_I128);
                 }
+            }
+            if matches!(block.term, Terminator::Switch { .. }) {
+                flags.set(FuncFlags::HAS_SWITCH);
             }
         }
         flags
