@@ -4,6 +4,7 @@
 
 pub mod encode;
 pub mod eval;
+pub mod inline_asm_encode;
 pub mod isel;
 pub mod mir;
 pub mod regalloc;

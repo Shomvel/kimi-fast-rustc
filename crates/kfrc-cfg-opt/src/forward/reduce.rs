@@ -2079,6 +2079,17 @@ pub(super) fn reduce_single_inst(
                             *cur_escape,
                         )
                     });
+                } else if rec.op == Opcode::InlineAsm {
+                    for &arg_raw in &mapped {
+                        cur_escape.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
+                    }
+                    mem_cache.retain(|_, cached| {
+                        !write_may_clobber_read(
+                            AliasDomain::SHARED_UNKNOWN,
+                            cached.domain,
+                            *cur_escape,
+                        )
+                    });
                 } else if rec.op == Opcode::CopyBytes {
                     let dst_dom = mapped
                         .first()

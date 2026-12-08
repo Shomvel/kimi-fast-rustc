@@ -233,7 +233,7 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                         stats.perceus_reuses += 1;
                     }
                 }
-                Opcode::Call | Opcode::CallIndirect => {
+                Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
                     available_freed.clear();
                 }
                 _ => {}

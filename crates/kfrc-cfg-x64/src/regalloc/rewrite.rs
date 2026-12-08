@@ -1065,6 +1065,118 @@ pub(super) fn rewrite_inst(
             }
             emit_call_ret_moves(ret, ret_live, ret2, ret2_live, locs, out);
         }
+        MInst::InlineAsm(mut asm) => {
+            use crate::mir::MAsmXmmIn;
+
+            // 1. Load XMM/YMM inputs BEFORE GPR parallel copy (so `FromGpr` reads live GPRs untouched).
+            let in_xmms = std::mem::take(&mut asm.in_xmms);
+            for xmm_in in in_xmms {
+                match xmm_in {
+                    MAsmXmmIn::FromGpr { xmm, src, is_f32 } => {
+                        let pr = match src {
+                            Reg::Phys(p) => p,
+                            Reg::Virt(v) => match locs[v.0 as usize] {
+                                Location::Reg(p) => p,
+                                other => {
+                                    emit_single_loc_move(
+                                        Location::Reg(PReg::R11),
+                                        other,
+                                        PReg::R11,
+                                        remat_syms,
+                                        out,
+                                    );
+                                    PReg::R11
+                                }
+                            },
+                        };
+                        out.push(MInst::MovToXmm {
+                            xmm,
+                            src: Reg::Phys(pr),
+                            is_f32,
+                        });
+                    }
+                    MAsmXmmIn::FromSlot {
+                        xmm,
+                        slot_offset,
+                        bytes,
+                    } => {
+                        let mem = MemOp::base_disp(Reg::Phys(PReg::Rbp), slot_offset);
+                        if bytes <= 16 {
+                            out.push(MInst::LoadXmm128 { xmm, mem });
+                        } else {
+                            out.push(MInst::LoadVecWide {
+                                reg: xmm,
+                                mem,
+                                is_512: bytes >= 64,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Parallel-copy GPR inputs into their target physical registers.
+            let in_gprs = std::mem::take(&mut asm.in_gprs);
+            let mut reg_moves: Vec<(PReg, PReg)> = Vec::new();
+            let mut late_loads: Vec<(PReg, Location)> = Vec::new();
+            for (target, src) in in_gprs {
+                match src {
+                    Reg::Phys(p) => reg_moves.push((target, p)),
+                    Reg::Virt(v) => match locs[v.0 as usize] {
+                        Location::Reg(p) => reg_moves.push((target, p)),
+                        other @ (Location::Remat(_)
+                        | Location::RematSym(_)
+                        | Location::RematSlot(_)
+                        | Location::Spill(_)) => {
+                            late_loads.push((target, other));
+                        }
+                    },
+                }
+            }
+            emit_parallel_reg_moves(&mut reg_moves, out);
+            for (target, loc) in late_loads {
+                emit_single_loc_move(Location::Reg(target), loc, PReg::R11, remat_syms, out);
+            }
+
+            // 3. Emit the raw inline assembly instruction.
+            let out_gprs = std::mem::take(&mut asm.out_gprs);
+            let out_xmms = std::mem::take(&mut asm.out_xmms);
+            out.push(MInst::InlineAsm(asm));
+
+            // 4. Store physical GPR and XMM/YMM outputs directly into their `[rbp + slot_offset]` slots.
+            for (preg, slot_offset, bytes) in out_gprs {
+                out.push(MInst::Store {
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), slot_offset),
+                    src: Reg::Phys(preg),
+                    bytes: bytes.clamp(1, 8),
+                });
+            }
+            for xmm_out in out_xmms {
+                let mem = MemOp::base_disp(Reg::Phys(PReg::Rbp), xmm_out.slot_offset);
+                if xmm_out.bytes <= 8 {
+                    out.push(MInst::MovFromXmm {
+                        dst: Reg::Phys(PReg::R11),
+                        xmm: xmm_out.xmm,
+                        is_f32: xmm_out.is_f32,
+                    });
+                    out.push(MInst::Store {
+                        mem,
+                        src: Reg::Phys(PReg::R11),
+                        bytes: xmm_out.bytes.clamp(1, 8),
+                    });
+                } else if xmm_out.bytes <= 16 {
+                    out.push(MInst::StoreXmm128 {
+                        mem,
+                        xmm: xmm_out.xmm,
+                    });
+                } else {
+                    out.push(MInst::StoreVecWide {
+                        mem,
+                        reg: xmm_out.xmm,
+                        is_512: xmm_out.bytes >= 64,
+                    });
+                }
+            }
+        }
         MInst::ParallelCopy(pairs) => {
             // Unified cycle-safe parallel move sequencer over ALL `Location`s (`Reg`, `Spill`, `Remat`)!
             // Guarantees sound lowering even for swap cycles involving spilled VRegs, while

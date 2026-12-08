@@ -101,6 +101,17 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
                         f(target);
                     }
                 }
+                Opcode::InlineAsm => {
+                    if let Some(asm) = func.inline_asms.get(rec.aux as usize) {
+                        for op in &asm.operands {
+                            if let crate::ir::IrAsmOperand::SymFn(target)
+                            | crate::ir::IrAsmOperand::SymStatic(target) = op
+                            {
+                                f(target);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }

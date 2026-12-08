@@ -809,6 +809,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
         Opcode::Load
         | Opcode::Call
         | Opcode::CallIndirect
+        | Opcode::InlineAsm
         | Opcode::VariantPayload => {
             // Typed Rust values inherit producer-certified scalar validity (`bool`, `char`, `u8`, `u16`, `u32`, niches)!
             lattice_from_type(func, func.ty(v))

@@ -179,6 +179,7 @@ pub(super) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
             | MInst::BroadcastVec256 { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }
            
+            | MInst::InlineAsm(_)
             | MInst::Trap
             => {}
         }

@@ -2,7 +2,8 @@
 
 use super::Converter;
 use kfrc_body::{
-    BlockId, Callee, Constant, ConstantKind, LocalDecl, Mutability, Operand, Place, Rvalue,
+    AsmOperand, AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BlockId, Callee,
+    Constant, ConstantKind, InlineAsmStmt, LocalDecl, Mutability, Operand, Place, Rvalue,
     StatementKind, SwitchTargets, Terminator, UnwindAction,
 };
 use rustc_middle::mir;
@@ -176,7 +177,9 @@ impl<'tcx> Converter<'tcx> {
             mir::TerminatorKind::InlineAsm {
                 template,
                 operands,
+                options,
                 targets,
+                unwind,
                 ..
             } => {
                 if targets.len() == 1 && is_x86_fence_inline_asm(template) {
@@ -210,40 +213,21 @@ impl<'tcx> Converter<'tcx> {
                         unwind: UnwindAction::Unreachable,
                     });
                 }
-                if !is_noop_inline_asm(template) || targets.len() != 1 {
-                    return Err("terminator \"InlineAsm\"".to_owned());
-                }
-                for operand in operands.iter() {
-                    match operand {
-                        mir::InlineAsmOperand::In { value, .. } => {
-                            let val = self.operand(value)?;
-                            let mir = self.tcx.instance_mir(self.instance.def);
-                            let val_ty = self.monomorphize(value.ty(&mir.local_decls, self.tcx));
-                            let local_ty = self.ty(val_ty);
-                            let sink = self.builder.add_local(LocalDecl {
-                                ty: local_ty,
-                                mutability: Mutability::Not,
-                                name: None,
-                            });
-                            self.builder.push_statement(StatementKind::Assign(
-                                Place::local(sink),
-                                Rvalue::Opaque(val),
-                            ));
-                        }
-                        mir::InlineAsmOperand::InOut {
-                            in_value,
-                            out_place,
-                            ..
-                        } => {
-                            let val = self.operand(in_value)?;
-                            if let Some(place) = out_place {
-                                let dst = self.place(*place)?;
-                                self.builder
-                                    .push_statement(StatementKind::Assign(dst, Rvalue::Opaque(val)));
-                            } else {
+                if is_noop_inline_asm(template)
+                    && targets.len() == 1
+                    && operands.iter().all(|op| {
+                        !matches!(
+                            op,
+                            mir::InlineAsmOperand::Out { .. } | mir::InlineAsmOperand::Label { .. }
+                        )
+                    })
+                {
+                    for operand in operands.iter() {
+                        match operand {
+                            mir::InlineAsmOperand::In { value, .. } => {
+                                let val = self.operand(value)?;
                                 let mir = self.tcx.instance_mir(self.instance.def);
-                                let val_ty =
-                                    self.monomorphize(in_value.ty(&mir.local_decls, self.tcx));
+                                let val_ty = self.monomorphize(value.ty(&mir.local_decls, self.tcx));
                                 let local_ty = self.ty(val_ty);
                                 let sink = self.builder.add_local(LocalDecl {
                                     ty: local_ty,
@@ -255,16 +239,171 @@ impl<'tcx> Converter<'tcx> {
                                     Rvalue::Opaque(val),
                                 ));
                             }
+                            mir::InlineAsmOperand::InOut {
+                                in_value,
+                                out_place,
+                                ..
+                            } => {
+                                let val = self.operand(in_value)?;
+                                if let Some(place) = out_place {
+                                    let dst = self.place(*place)?;
+                                    self.builder.push_statement(StatementKind::Assign(
+                                        dst,
+                                        Rvalue::Opaque(val),
+                                    ));
+                                } else {
+                                    let mir = self.tcx.instance_mir(self.instance.def);
+                                    let val_ty = self
+                                        .monomorphize(in_value.ty(&mir.local_decls, self.tcx));
+                                    let local_ty = self.ty(val_ty);
+                                    let sink = self.builder.add_local(LocalDecl {
+                                        ty: local_ty,
+                                        mutability: Mutability::Not,
+                                        name: None,
+                                    });
+                                    self.builder.push_statement(StatementKind::Assign(
+                                        Place::local(sink),
+                                        Rvalue::Opaque(val),
+                                    ));
+                                }
+                            }
+                            mir::InlineAsmOperand::Const { .. }
+                            | mir::InlineAsmOperand::SymFn { .. }
+                            | mir::InlineAsmOperand::SymStatic { .. } => {}
+                            mir::InlineAsmOperand::Out { .. }
+                            | mir::InlineAsmOperand::Label { .. } => unreachable!(),
                         }
-                        mir::InlineAsmOperand::Const { .. }
-                        | mir::InlineAsmOperand::SymFn { .. }
-                        | mir::InlineAsmOperand::SymStatic { .. } => {}
-                        mir::InlineAsmOperand::Out { .. } | mir::InlineAsmOperand::Label { .. } => {
-                            return Err("terminator \"InlineAsm\"".to_owned());
+                    }
+                    return Ok(Terminator::Goto(block(&targets[0])));
+                }
+                if targets.len() > 1 {
+                    return Err("terminator \"InlineAsm\" (asm_goto labels)".to_owned());
+                }
+                let mir = self.tcx.instance_mir(self.instance.def);
+                let mut conv_template = Vec::with_capacity(template.len());
+                for piece in template.iter() {
+                    match piece {
+                        rustc_ast::InlineAsmTemplatePiece::String(s) => {
+                            conv_template.push(AsmTemplatePiece::Str(s.to_string()));
+                        }
+                        rustc_ast::InlineAsmTemplatePiece::Placeholder {
+                            operand_idx,
+                            modifier,
+                            ..
+                        } => {
+                            conv_template.push(AsmTemplatePiece::Placeholder {
+                                operand_idx: *operand_idx as u16,
+                                modifier: *modifier,
+                            });
                         }
                     }
                 }
-                Terminator::Goto(block(&targets[0]))
+                let mut conv_operands = Vec::with_capacity(operands.len());
+                for operand in operands.iter() {
+                    match operand {
+                        mir::InlineAsmOperand::In { reg, value } => {
+                            let spec = convert_x86_reg_spec(*reg, false)?;
+                            let val = self.operand(value)?;
+                            let val_ty = self.monomorphize(value.ty(&mir.local_decls, self.tcx));
+                            let ty = self.ty(val_ty);
+                            conv_operands.push(AsmOperand::In { reg: spec, val, ty });
+                        }
+                        mir::InlineAsmOperand::Out { reg, late, place } => {
+                            let spec = convert_x86_reg_spec(*reg, place.is_none())?;
+                            let (pl, ty) = if let Some(p) = place {
+                                let p_ty = self
+                                    .monomorphize(p.ty(&mir.local_decls, self.tcx).ty);
+                                (Some(self.place(*p)?), Some(self.ty(p_ty)))
+                            } else {
+                                (None, None)
+                            };
+                            conv_operands.push(AsmOperand::Out {
+                                reg: spec,
+                                late: *late,
+                                place: pl,
+                                ty,
+                            });
+                        }
+                        mir::InlineAsmOperand::InOut {
+                            reg,
+                            late,
+                            in_value,
+                            out_place,
+                        } => {
+                            let spec = convert_x86_reg_spec(*reg, false)?;
+                            let in_val = self.operand(in_value)?;
+                            let in_mir_ty =
+                                self.monomorphize(in_value.ty(&mir.local_decls, self.tcx));
+                            let in_ty = self.ty(in_mir_ty);
+                            let (out_pl, out_ty) = if let Some(p) = out_place {
+                                let p_ty = self
+                                    .monomorphize(p.ty(&mir.local_decls, self.tcx).ty);
+                                (Some(self.place(*p)?), Some(self.ty(p_ty)))
+                            } else {
+                                (None, None)
+                            };
+                            conv_operands.push(AsmOperand::InOut {
+                                reg: spec,
+                                late: *late,
+                                in_val,
+                                out_place: out_pl,
+                                in_ty,
+                                out_ty,
+                            });
+                        }
+                        mir::InlineAsmOperand::Const { value } => {
+                            conv_operands.push(AsmOperand::Const(value.to_string()));
+                        }
+                        mir::InlineAsmOperand::SymFn { value } => {
+                            let fn_ty = self.monomorphize(value.ty());
+                            let ty::FnDef(def_id, args) = *fn_ty.kind() else {
+                                return Err(format!(
+                                    "InlineAsm SymFn non-FnDef type: {fn_ty}"
+                                ));
+                            };
+                            let inst = Instance::try_resolve(
+                                self.tcx,
+                                ty::TypingEnv::fully_monomorphized(),
+                                def_id,
+                                args,
+                            )
+                            .ok()
+                            .flatten()
+                            .ok_or_else(|| format!("InlineAsm SymFn unresolved: {fn_ty}"))?;
+                            let sym = self.tcx.symbol_name(inst).name.to_string();
+                            conv_operands.push(AsmOperand::SymFn(sym));
+                        }
+                        mir::InlineAsmOperand::SymStatic { def_id } => {
+                            let sym = self
+                                .tcx
+                                .symbol_name(Instance::mono(self.tcx, *def_id))
+                                .name
+                                .to_string();
+                            conv_operands.push(AsmOperand::SymStatic(sym));
+                        }
+                        mir::InlineAsmOperand::Label { .. } => {
+                            return Err("terminator \"InlineAsm\" (Label operand)".to_owned());
+                        }
+                    }
+                }
+                let conv_options = AsmOptions {
+                    att_syntax: options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX),
+                    preserves_flags: options
+                        .contains(rustc_ast::InlineAsmOptions::PRESERVES_FLAGS),
+                    pure: options.contains(rustc_ast::InlineAsmOptions::PURE),
+                    nomem: options.contains(rustc_ast::InlineAsmOptions::NOMEM),
+                    readonly: options.contains(rustc_ast::InlineAsmOptions::READONLY),
+                    noreturn: options.contains(rustc_ast::InlineAsmOptions::NORETURN),
+                    nostack: options.contains(rustc_ast::InlineAsmOptions::NOSTACK),
+                    clobber_abi_c: false,
+                };
+                Terminator::InlineAsm(Box::new(InlineAsmStmt {
+                    template: conv_template,
+                    operands: conv_operands,
+                    options: conv_options,
+                    target: targets.first().map(block),
+                    unwind: self.unwind(unwind),
+                }))
             }
             other => return Err(format!("terminator {:?}", other.name())),
         })
@@ -345,4 +484,98 @@ fn is_noop_inline_asm(template: &[rustc_ast::InlineAsmTemplatePiece]) -> bool {
         }
     }
     true
+}
+
+fn convert_x86_reg_spec(
+    reg: rustc_target::asm::InlineAsmRegOrRegClass,
+    is_discarded_clobber: bool,
+) -> Result<AsmRegSpec, String> {
+    use rustc_target::asm::{
+        InlineAsmReg, InlineAsmRegClass, InlineAsmRegOrRegClass, X86InlineAsmReg as R,
+        X86InlineAsmRegClass as C,
+    };
+    match reg {
+        InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)) => {
+            let mapped = match r {
+                R::ax | R::al => AsmReg::Gpr(0),
+                R::cx | R::cl => AsmReg::Gpr(1),
+                R::dx | R::dl => AsmReg::Gpr(2),
+                R::bx | R::bl => AsmReg::Gpr(3),
+                R::si | R::sil => AsmReg::Gpr(6),
+                R::di | R::dil => AsmReg::Gpr(7),
+                R::r8 | R::r8b => AsmReg::Gpr(8),
+                R::r9 | R::r9b => AsmReg::Gpr(9),
+                R::r10 | R::r10b => AsmReg::Gpr(10),
+                R::r11 | R::r11b => AsmReg::Gpr(11),
+                R::r12 | R::r12b => AsmReg::Gpr(12),
+                R::r13 | R::r13b => AsmReg::Gpr(13),
+                R::r14 | R::r14b => AsmReg::Gpr(14),
+                R::r15 | R::r15b => AsmReg::Gpr(15),
+                R::xmm0 => AsmReg::Xmm(0),
+                R::xmm1 => AsmReg::Xmm(1),
+                R::xmm2 => AsmReg::Xmm(2),
+                R::xmm3 => AsmReg::Xmm(3),
+                R::xmm4 => AsmReg::Xmm(4),
+                R::xmm5 => AsmReg::Xmm(5),
+                R::xmm6 => AsmReg::Xmm(6),
+                R::xmm7 => AsmReg::Xmm(7),
+                R::xmm8 => AsmReg::Xmm(8),
+                R::xmm9 => AsmReg::Xmm(9),
+                R::xmm10 => AsmReg::Xmm(10),
+                R::xmm11 => AsmReg::Xmm(11),
+                R::xmm12 => AsmReg::Xmm(12),
+                R::xmm13 => AsmReg::Xmm(13),
+                R::xmm14 => AsmReg::Xmm(14),
+                R::xmm15 => AsmReg::Xmm(15),
+                R::ymm0 => AsmReg::Ymm(0),
+                R::ymm1 => AsmReg::Ymm(1),
+                R::ymm2 => AsmReg::Ymm(2),
+                R::ymm3 => AsmReg::Ymm(3),
+                R::ymm4 => AsmReg::Ymm(4),
+                R::ymm5 => AsmReg::Ymm(5),
+                R::ymm6 => AsmReg::Ymm(6),
+                R::ymm7 => AsmReg::Ymm(7),
+                R::ymm8 => AsmReg::Ymm(8),
+                R::ymm9 => AsmReg::Ymm(9),
+                R::ymm10 => AsmReg::Ymm(10),
+                R::ymm11 => AsmReg::Ymm(11),
+                R::ymm12 => AsmReg::Ymm(12),
+                R::ymm13 => AsmReg::Ymm(13),
+                R::ymm14 => AsmReg::Ymm(14),
+                R::ymm15 => AsmReg::Ymm(15),
+                R::zmm0 => AsmReg::Zmm(0),
+                R::zmm1 => AsmReg::Zmm(1),
+                R::zmm2 => AsmReg::Zmm(2),
+                R::zmm3 => AsmReg::Zmm(3),
+                R::zmm4 => AsmReg::Zmm(4),
+                R::zmm5 => AsmReg::Zmm(5),
+                R::zmm6 => AsmReg::Zmm(6),
+                R::zmm7 => AsmReg::Zmm(7),
+                R::zmm8 => AsmReg::Zmm(8),
+                R::zmm9 => AsmReg::Zmm(9),
+                R::zmm10 => AsmReg::Zmm(10),
+                R::zmm11 => AsmReg::Zmm(11),
+                R::zmm12 => AsmReg::Zmm(12),
+                R::zmm13 => AsmReg::Zmm(13),
+                R::zmm14 => AsmReg::Zmm(14),
+                R::zmm15 => AsmReg::Zmm(15),
+                _ if is_discarded_clobber => AsmReg::OtherClobber,
+                other => return Err(format!("InlineAsm unsupported x86 reg: {other:?}")),
+            };
+            Ok(AsmRegSpec::Explicit(mapped))
+        }
+        InlineAsmRegOrRegClass::RegClass(InlineAsmRegClass::X86(c)) => {
+            let mapped = match c {
+                C::reg => AsmRegClass::Reg,
+                C::reg_abcd => AsmRegClass::RegAbcd,
+                C::reg_byte => AsmRegClass::RegByte,
+                C::xmm_reg => AsmRegClass::XmmReg,
+                C::ymm_reg => AsmRegClass::YmmReg,
+                C::zmm_reg => AsmRegClass::ZmmReg,
+                other => return Err(format!("InlineAsm unsupported x86 reg_class: {other:?}")),
+            };
+            Ok(AsmRegSpec::Class(mapped))
+        }
+        other => Err(format!("InlineAsm unsupported reg spec: {other:?}")),
+    }
 }

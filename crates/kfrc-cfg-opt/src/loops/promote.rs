@@ -154,9 +154,14 @@ pub(super) fn run_loop_scalar_promote(
                             }
                         }
                     }
-                    Opcode::CallIndirect => {
+                    Opcode::CallIndirect | Opcode::InlineAsm => {
                         loop_has_write_call_or_fence = true;
                         loop_has_trap_or_call = true;
+                        for &raw in func.extra_slice(rec.a, rec.b) {
+                            if (raw as usize) < func.insts.len() {
+                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                            }
+                        }
                     }
                     Opcode::BoundsCheck => {
                         loop_has_trap_or_call = true;

@@ -110,6 +110,99 @@ impl<'tcx> Converter<'tcx> {
                 let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
                 Ok(Some(Terminator::Goto(next)))
             }
+            "llvm.x86.xgetbv" => {
+                if args.len() != 1 {
+                    return Err("`llvm.x86.xgetbv` expects 1 operand".to_owned());
+                }
+                let u32_id = self.ty(self.tcx.types.u32);
+                let u64_id = self.ty(self.tcx.types.u64);
+                Ok(Some(Terminator::InlineAsm(Box::new(kfrc_body::InlineAsmStmt {
+                    template: vec![kfrc_body::AsmTemplatePiece::Str(
+                        "xgetbv\nshl rdx, 32\nor rax, rdx".to_owned(),
+                    )],
+                    operands: vec![
+                        kfrc_body::AsmOperand::In {
+                            reg: kfrc_body::AsmRegSpec::Explicit(kfrc_body::AsmReg::Gpr(1)),
+                            val: args[0],
+                            ty: u32_id,
+                        },
+                        kfrc_body::AsmOperand::Out {
+                            reg: kfrc_body::AsmRegSpec::Explicit(kfrc_body::AsmReg::Gpr(0)),
+                            late: true,
+                            place: Some(destination),
+                            ty: Some(u64_id),
+                        },
+                        kfrc_body::AsmOperand::Out {
+                            reg: kfrc_body::AsmRegSpec::Explicit(kfrc_body::AsmReg::Gpr(2)),
+                            late: true,
+                            place: None,
+                            ty: None,
+                        },
+                    ],
+                    options: kfrc_body::AsmOptions {
+                        nomem: true,
+                        nostack: true,
+                        ..kfrc_body::AsmOptions::default()
+                    },
+                    target,
+                    unwind,
+                }))))
+            }
+            "llvm.x86.addcarry.8"
+            | "llvm.x86.addcarry.16"
+            | "llvm.x86.addcarry.32"
+            | "llvm.x86.addcarry.64"
+            | "llvm.x86.addcarryx.u32"
+            | "llvm.x86.addcarryx.u64"
+            | "llvm.x86.subborrow.8"
+            | "llvm.x86.subborrow.16"
+            | "llvm.x86.subborrow.32"
+            | "llvm.x86.subborrow.64" => {
+                self.lower_x86_addcarry_subborrow(symbol, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
+            "llvm.x86.aesni.aesenc.256"
+            | "llvm.x86.aesni.aesenclast.256"
+            | "llvm.x86.aesni.aesdec.256"
+            | "llvm.x86.aesni.aesdeclast.256"
+            | "llvm.x86.aesni.aesenc.512"
+            | "llvm.x86.aesni.aesenclast.512"
+            | "llvm.x86.aesni.aesdec.512"
+            | "llvm.x86.aesni.aesdeclast.512"
+            | "llvm.x86.avx2.packssdw"
+            | "llvm.x86.avx2.packsswb"
+            | "llvm.x86.avx2.packuswb"
+            | "llvm.x86.avx2.packusdw"
+            | "llvm.x86.sse2.packssdw.128"
+            | "llvm.x86.sse2.packsswb.128"
+            | "llvm.x86.sse2.packuswb.128"
+            | "llvm.x86.sse41.packusdw" => {
+                self.lower_x86_wide_lane_128_binop(symbol, instance, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
+            "llvm.x86.sha256msg1"
+            | "llvm.x86.sha256msg2"
+            | "llvm.x86.sha256rnds2"
+            | "llvm.x86.sha1nexte"
+            | "llvm.x86.sha1msg1"
+            | "llvm.x86.sha1msg2"
+            | "llvm.x86.sha1rnds4"
+            | "llvm.x86.aesni.aesimc"
+            | "llvm.x86.aesni.aesenc"
+            | "llvm.x86.aesni.aesenclast"
+            | "llvm.x86.aesni.aesdec"
+            | "llvm.x86.aesni.aesdeclast"
+            | "llvm.x86.aesni.aeskeygenassist"
+            | "llvm.x86.vcvtph2ps.128"
+            | "llvm.x86.vcvtps2ph.128"
+            | "llvm.x86.vcvtph2ps.256"
+            | "llvm.x86.vcvtps2ph.256" => {
+                self.lower_x86_crypto_or_f16c(symbol, instance, args, destination)?;
+                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+                Ok(Some(Terminator::Goto(next)))
+            }
             _ => Ok(None),
         }
     }
@@ -678,5 +771,367 @@ impl<'tcx> Converter<'tcx> {
             out_lanes.push(Operand::Copy(elem_place));
         }
         self.simd_write_lanes(destination, out_simd, &out_lanes)
+    }
+
+    fn lower_x86_crypto_or_f16c(
+        &mut self,
+        symbol: &str,
+        instance: Instance<'tcx>,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        let sig = self
+            .tcx
+            .fn_sig(instance.def_id())
+            .instantiate(self.tcx, instance.args)
+            .skip_binder();
+        let ret_ty = self.monomorphize(sig.output());
+        let ret_id = self.ty(ret_ty);
+        let u128_ty = self.tcx.types.u128;
+        let u128_id = self.ty(u128_ty);
+
+        let as_u128 = |this: &mut Self, op: Operand| -> Operand {
+            this.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, op, u128_id))
+        };
+
+        // 256-bit F16C helpers split cleanly into two 128-bit F16C ops!
+        if symbol == "llvm.x86.vcvtps2ph.256" {
+            if args.len() != 2 {
+                return Err(format!("`{symbol}` expects 2 operands"));
+            }
+            let imm8 = self
+                .resolve_const_scalar(args[1])
+                .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
+            let arr128_ty = Ty::new_array(self.tcx, u128_ty, 2);
+            let arr128_id = self.ty(arr128_ty);
+            let arr = self.intrinsic_temp(arr128_ty, Rvalue::Cast(CastKind::Transmute, args[0], arr128_id));
+            let Operand::Copy(arr_place) = arr else {
+                unreachable!()
+            };
+            let lo_place = self.simd_lane_place(arr_place, 2, 0);
+            let lo_in = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(lo_place)));
+            let hi_place = self.simd_lane_place(arr_place, 2, 1);
+            let hi_in = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(hi_place)));
+            let op = kfrc_body::Simd128Op::VcvtPs2Ph(imm8);
+            let lo_out = self.intrinsic_temp(u128_ty, Rvalue::Simd128(op, vec![lo_in]));
+            let hi_out = self.intrinsic_temp(u128_ty, Rvalue::Simd128(op, vec![hi_in]));
+            let u64_ty = self.tcx.types.u64;
+            let u64_id = self.ty(u64_ty);
+            let lo64 = self.intrinsic_cast(lo_out, u64_ty);
+            let hi64 = self.intrinsic_cast(hi_out, u64_ty);
+            let pair_ty = Ty::new_array(self.tcx, u64_ty, 2);
+            let pair = self.intrinsic_temp(
+                pair_ty,
+                Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u64_id), vec![lo64, hi64]),
+            );
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::Cast(CastKind::Transmute, pair, ret_id),
+            ));
+            return Ok(());
+        }
+        if symbol == "llvm.x86.vcvtph2ps.256" {
+            if args.len() != 1 {
+                return Err(format!("`{symbol}` expects 1 operand"));
+            }
+            let u64_ty = self.tcx.types.u64;
+            let pair_ty = Ty::new_array(self.tcx, u64_ty, 2);
+            let pair_id = self.ty(pair_ty);
+            let pair = self.intrinsic_temp(pair_ty, Rvalue::Cast(CastKind::Transmute, args[0], pair_id));
+            let Operand::Copy(pair_place) = pair else {
+                unreachable!()
+            };
+            let lo64_place = self.simd_lane_place(pair_place, 2, 0);
+            let lo64 = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(lo64_place)));
+            let hi64_place = self.simd_lane_place(pair_place, 2, 1);
+            let hi64 = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(hi64_place)));
+            let lo_in = self.intrinsic_cast(lo64, u128_ty);
+            let hi_in = self.intrinsic_cast(hi64, u128_ty);
+            let op = kfrc_body::Simd128Op::VcvtPh2Ps;
+            let lo_out = self.intrinsic_temp(u128_ty, Rvalue::Simd128(op, vec![lo_in]));
+            let hi_out = self.intrinsic_temp(u128_ty, Rvalue::Simd128(op, vec![hi_in]));
+            let arr128_ty = Ty::new_array(self.tcx, u128_ty, 2);
+            let arr = self.intrinsic_temp(
+                arr128_ty,
+                Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u128_id), vec![lo_out, hi_out]),
+            );
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::Cast(CastKind::Transmute, arr, ret_id),
+            ));
+            return Ok(());
+        }
+
+        let (op, simd_args): (kfrc_body::Simd128Op, Vec<Operand>) = match symbol {
+            "llvm.x86.sha256msg1" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::Sha256Msg1, vec![a, b])
+            }
+            "llvm.x86.sha256msg2" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::Sha256Msg2, vec![a, b])
+            }
+            "llvm.x86.sha256rnds2" => {
+                if args.len() != 3 {
+                    return Err(format!("`{symbol}` expects 3 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                let c = as_u128(self, args[2]);
+                (kfrc_body::Simd128Op::Sha256Rnds2, vec![a, b, c])
+            }
+            "llvm.x86.sha1nexte" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::Sha1NextE, vec![a, b])
+            }
+            "llvm.x86.sha1msg1" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::Sha1Msg1, vec![a, b])
+            }
+            "llvm.x86.sha1msg2" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::Sha1Msg2, vec![a, b])
+            }
+            "llvm.x86.sha1rnds4" => {
+                if args.len() != 3 {
+                    return Err(format!("`{symbol}` expects 3 operands"));
+                }
+                let imm8 = self
+                    .resolve_const_scalar(args[2])
+                    .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::Sha1Rnds4(imm8), vec![a, b])
+            }
+            "llvm.x86.aesni.aesimc" => {
+                if args.len() != 1 {
+                    return Err(format!("`{symbol}` expects 1 operand"));
+                }
+                let a = as_u128(self, args[0]);
+                (kfrc_body::Simd128Op::AesImc, vec![a])
+            }
+            "llvm.x86.aesni.aesenc" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::AesEnc, vec![a, b])
+            }
+            "llvm.x86.aesni.aesenclast" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::AesEncLast, vec![a, b])
+            }
+            "llvm.x86.aesni.aesdec" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::AesDec, vec![a, b])
+            }
+            "llvm.x86.aesni.aesdeclast" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let a = as_u128(self, args[0]);
+                let b = as_u128(self, args[1]);
+                (kfrc_body::Simd128Op::AesDecLast, vec![a, b])
+            }
+            "llvm.x86.aesni.aeskeygenassist" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let imm8 = self
+                    .resolve_const_scalar(args[1])
+                    .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
+                let a = as_u128(self, args[0]);
+                (kfrc_body::Simd128Op::AesKeygenAssist(imm8), vec![a])
+            }
+            "llvm.x86.vcvtph2ps.128" => {
+                if args.len() != 1 {
+                    return Err(format!("`{symbol}` expects 1 operand"));
+                }
+                let a = as_u128(self, args[0]);
+                (kfrc_body::Simd128Op::VcvtPh2Ps, vec![a])
+            }
+            "llvm.x86.vcvtps2ph.128" => {
+                if args.len() != 2 {
+                    return Err(format!("`{symbol}` expects 2 operands"));
+                }
+                let imm8 = self
+                    .resolve_const_scalar(args[1])
+                    .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
+                let a = as_u128(self, args[0]);
+                (kfrc_body::Simd128Op::VcvtPs2Ph(imm8), vec![a])
+            }
+            _ => unreachable!(),
+        };
+
+        let out_u128 = self.intrinsic_temp(u128_ty, Rvalue::Simd128(op, simd_args));
+        self.builder.push_statement(StatementKind::Assign(
+            destination,
+            Rvalue::Cast(CastKind::Transmute, out_u128, ret_id),
+        ));
+        Ok(())
+    }
+
+    fn lower_x86_addcarry_subborrow(
+        &mut self,
+        symbol: &str,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        if args.len() != 3 {
+            return Err(format!("`{symbol}` expects 3 operands"));
+        }
+        let is_sub = symbol.contains("subborrow");
+        let (bits, val_ty) = if symbol.ends_with("64") {
+            (64u128, self.tcx.types.u64)
+        } else if symbol.ends_with("32") {
+            (32u128, self.tcx.types.u32)
+        } else if symbol.ends_with("16") {
+            (16u128, self.tcx.types.u16)
+        } else {
+            (8u128, self.tcx.types.u8)
+        };
+        let u8_ty = self.tcx.types.u8;
+        let u128_ty = self.tcx.types.u128;
+        let zero8 = self.intrinsic_constant(u8_ty, 0);
+        let c_nz = self.intrinsic_temp(
+            self.tcx.types.bool,
+            Rvalue::BinaryOp(BinaryOp::Ne, args[0], zero8),
+        );
+        let c_u128 = self.intrinsic_cast(c_nz, u128_ty);
+        let a_u128 = self.intrinsic_cast(args[1], u128_ty);
+        let b_u128 = self.intrinsic_cast(args[2], u128_ty);
+        let shift_c = self.intrinsic_constant(u128_ty, bits);
+        let one128 = self.intrinsic_constant(u128_ty, 1);
+
+        let (flag_out, val_out) = if is_sub {
+            let d1 = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::Sub, a_u128, b_u128));
+            let d2 = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::Sub, d1, c_u128));
+            let val = self.intrinsic_cast(d2, val_ty);
+            let shifted = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::Shr, d2, shift_c));
+            let masked = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::BitAnd, shifted, one128));
+            let borrow = self.intrinsic_cast(masked, u8_ty);
+            (borrow, val)
+        } else {
+            let s1 = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::Add, a_u128, b_u128));
+            let s2 = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::Add, s1, c_u128));
+            let val = self.intrinsic_cast(s2, val_ty);
+            let shifted = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::Shr, s2, shift_c));
+            let masked = self.intrinsic_temp(u128_ty, Rvalue::BinaryOp(BinaryOp::BitAnd, shifted, one128));
+            let carry = self.intrinsic_cast(masked, u8_ty);
+            (carry, val)
+        };
+        self.builder.push_statement(StatementKind::Assign(
+            destination,
+            Rvalue::Aggregate(kfrc_body::AggregateKind::Tuple, vec![flag_out, val_out]),
+        ));
+        Ok(())
+    }
+
+    /// Lowers 128/256/512-bit lane-independent binary x86 SIMD intrinsics (VAES, SSE2/AVX2 pack*)
+    /// by splitting into 1, 2, or 4 independent 128-bit `Simd128Op` operations.
+    fn lower_x86_wide_lane_128_binop(
+        &mut self,
+        symbol: &str,
+        instance: Instance<'tcx>,
+        args: &[Operand],
+        destination: Place,
+    ) -> Result<(), String> {
+        if args.len() != 2 {
+            return Err(format!("`{symbol}` expects 2 operands"));
+        }
+        let (op, lanes_128) = match symbol {
+            "llvm.x86.aesni.aesenc.256" => (kfrc_body::Simd128Op::AesEnc, 2usize),
+            "llvm.x86.aesni.aesenclast.256" => (kfrc_body::Simd128Op::AesEncLast, 2),
+            "llvm.x86.aesni.aesdec.256" => (kfrc_body::Simd128Op::AesDec, 2),
+            "llvm.x86.aesni.aesdeclast.256" => (kfrc_body::Simd128Op::AesDecLast, 2),
+            "llvm.x86.aesni.aesenc.512" => (kfrc_body::Simd128Op::AesEnc, 4),
+            "llvm.x86.aesni.aesenclast.512" => (kfrc_body::Simd128Op::AesEncLast, 4),
+            "llvm.x86.aesni.aesdec.512" => (kfrc_body::Simd128Op::AesDec, 4),
+            "llvm.x86.aesni.aesdeclast.512" => (kfrc_body::Simd128Op::AesDecLast, 4),
+            "llvm.x86.avx2.packssdw" => (kfrc_body::Simd128Op::PackSsDw, 2),
+            "llvm.x86.avx2.packsswb" => (kfrc_body::Simd128Op::PackSsWb, 2),
+            "llvm.x86.avx2.packuswb" => (kfrc_body::Simd128Op::PackUsWb, 2),
+            "llvm.x86.avx2.packusdw" => (kfrc_body::Simd128Op::PackUsDw, 2),
+            "llvm.x86.sse2.packssdw.128" => (kfrc_body::Simd128Op::PackSsDw, 1),
+            "llvm.x86.sse2.packsswb.128" => (kfrc_body::Simd128Op::PackSsWb, 1),
+            "llvm.x86.sse2.packuswb.128" => (kfrc_body::Simd128Op::PackUsWb, 1),
+            "llvm.x86.sse41.packusdw" => (kfrc_body::Simd128Op::PackUsDw, 1),
+            _ => unreachable!(),
+        };
+        let sig = self
+            .tcx
+            .fn_sig(instance.def_id())
+            .instantiate(self.tcx, instance.args)
+            .skip_binder();
+        let ret_ty = self.monomorphize(sig.output());
+        let ret_id = self.ty(ret_ty);
+        let u128_ty = self.tcx.types.u128;
+        let u128_id = self.ty(u128_ty);
+
+        if lanes_128 == 1 {
+            let a = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, args[0], u128_id));
+            let b = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, args[1], u128_id));
+            let out = self.intrinsic_temp(u128_ty, Rvalue::Simd128(op, vec![a, b]));
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::Cast(CastKind::Transmute, out, ret_id),
+            ));
+            return Ok(());
+        }
+
+        let arr_ty = Ty::new_array(self.tcx, u128_ty, lanes_128 as u64);
+        let arr_id = self.ty(arr_ty);
+        let a_arr = self.intrinsic_temp(arr_ty, Rvalue::Cast(CastKind::Transmute, args[0], arr_id));
+        let b_arr = self.intrinsic_temp(arr_ty, Rvalue::Cast(CastKind::Transmute, args[1], arr_id));
+        let (Operand::Copy(a_place), Operand::Copy(b_place)) = (a_arr, b_arr) else {
+            unreachable!()
+        };
+        let mut results = Vec::with_capacity(lanes_128);
+        for i in 0..lanes_128 as u64 {
+            let ap = self.simd_lane_place(a_place, lanes_128 as u64, i);
+            let av = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(ap)));
+            let bp = self.simd_lane_place(b_place, lanes_128 as u64, i);
+            let bv = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(bp)));
+            let r = self.intrinsic_temp(u128_ty, Rvalue::Simd128(op, vec![av, bv]));
+            results.push(r);
+        }
+        let out_arr = self.intrinsic_temp(
+            arr_ty,
+            Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u128_id), results),
+        );
+        self.builder.push_statement(StatementKind::Assign(
+            destination,
+            Rvalue::Cast(CastKind::Transmute, out_arr, ret_id),
+        ));
+        Ok(())
     }
 }

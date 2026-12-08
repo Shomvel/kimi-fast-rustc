@@ -282,6 +282,17 @@ pub fn verify_function_strict(func: &Function) -> Result<(), VerifyError> {
                         message: format!("CalleeId {} out of bounds ({})", rec.aux, func.callees.len()),
                     });
                 }
+                Opcode::InlineAsm if (rec.aux as usize) >= func.inline_asms.len() => {
+                    return Err(VerifyError {
+                        block: Some(bb),
+                        value: Some(v),
+                        message: format!(
+                            "InlineAsmId {} out of bounds ({})",
+                            rec.aux,
+                            func.inline_asms.len()
+                        ),
+                    });
+                }
                 _ => {}
             }
         }

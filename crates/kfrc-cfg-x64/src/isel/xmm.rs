@@ -234,8 +234,13 @@ impl<'a> IselCtx<'a> {
             def_pos.insert(v, pos);
             let is_call = match rec.op {
                 Opcode::Call => self.func.callees[rec.aux as usize].atomic_kind.is_none(),
-                Opcode::CallIndirect | Opcode::HeapAlloc | Opcode::HeapFree | Opcode::CopyBytes => {
-                    true
+                Opcode::CallIndirect
+                | Opcode::InlineAsm
+                | Opcode::HeapAlloc
+                | Opcode::HeapFree
+                | Opcode::CopyBytes => true,
+                Opcode::Simd128 => {
+                    decode_simd128(rec.aux) == kfrc_body::Simd128Op::Sha256Rnds2
                 }
                 Opcode::BinOp => {
                     decode_binop(rec.aux) == BinaryOp::Rem
@@ -262,16 +267,18 @@ impl<'a> IselCtx<'a> {
             match rec.op {
                 Opcode::Simd128 => {
                     let sop = decode_simd128(rec.aux);
-                    let ops = self.func.extra_slice(rec.a, rec.b);
-                    if let Some(&a0) = ops.first()
-                        && sop.splat_bits().is_none()
-                    {
-                        *xmm_use_count.entry(ValueId(a0)).or_insert(0) += 1;
-                    }
-                    if let Some(&b0) = ops.get(1)
-                        && !sop.is_shift_i32()
-                    {
-                        *xmm_use_count.entry(ValueId(b0)).or_insert(0) += 1;
+                    if sop != kfrc_body::Simd128Op::Sha256Rnds2 {
+                        let ops = self.func.extra_slice(rec.a, rec.b);
+                        if let Some(&a0) = ops.first()
+                            && sop.splat_bits().is_none()
+                        {
+                            *xmm_use_count.entry(ValueId(a0)).or_insert(0) += 1;
+                        }
+                        if let Some(&b0) = ops.get(1)
+                            && !sop.is_shift_i32()
+                        {
+                            *xmm_use_count.entry(ValueId(b0)).or_insert(0) += 1;
+                        }
                     }
                 }
                 Opcode::BinOp => {

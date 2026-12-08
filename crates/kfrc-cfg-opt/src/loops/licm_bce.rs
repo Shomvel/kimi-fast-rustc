@@ -163,7 +163,7 @@ pub(super) fn run_alias_licm(
                             written_domains.push(AliasDomain::SHARED_UNKNOWN);
                         }
                     }
-                    Opcode::CallIndirect => {
+                    Opcode::CallIndirect | Opcode::InlineAsm => {
                         loop_has_call_or_fence = true;
                         written_domains.push(AliasDomain::SHARED_UNKNOWN);
                     }

@@ -47,6 +47,8 @@ impl<'tcx> Converter<'tcx> {
                 | "simd_insert"
                 | "simd_insert_dyn"
                 | "simd_select"
+                | "simd_cast"
+                | "simd_as"
         ) {
             let input = self.simd_type_any(instance.args.type_at(0))?;
             return match name {
@@ -59,6 +61,11 @@ impl<'tcx> Converter<'tcx> {
                     intrinsic_arity(name, args, if name == "simd_shuffle" { 3 } else { 2 })?;
                     let result = self.simd_type_any(result_ty)?;
                     self.simd_shuffle(instance, input, result, args, mir_args, destination)
+                }
+                "simd_cast" | "simd_as" => {
+                    intrinsic_arity(name, args, 1)?;
+                    let result = self.simd_type_any(result_ty)?;
+                    self.simd_cast(input, result, args[0], destination)
                 }
                 _ => {
                     let insert = name.starts_with("simd_insert");
@@ -76,11 +83,6 @@ impl<'tcx> Converter<'tcx> {
                 intrinsic_arity(name, args, 2)?;
                 let result = self.simd_type(result_ty)?;
                 self.simd_binary(name, input, result, args, destination)
-            }
-            "simd_cast" | "simd_as" => {
-                intrinsic_arity(name, args, 1)?;
-                let result = self.simd_type(result_ty)?;
-                self.simd_cast(input, result, args[0], destination)
             }
             "simd_bitmask" => {
                 intrinsic_arity(name, args, 1)?;

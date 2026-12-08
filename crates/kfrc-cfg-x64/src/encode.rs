@@ -24,7 +24,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     // instruction references `%rbp` (e.g. stack-passed args) — saving 5-13B per zero-frame fn!
     let uses_rbp_mem = mfunc.blocks.iter().any(|b| {
         b.insts.iter().any(|inst| {
-            if matches!(inst, MInst::SlotAddr { .. }) {
+            if matches!(inst, MInst::SlotAddr { .. } | MInst::InlineAsm(_)) {
                 return true;
             }
             let mut found = false;
@@ -47,6 +47,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     | MInst::StoreVecWide { .. }
                     | MInst::MovVecWide { .. }
                     | MInst::SimdWideXmm { .. }
+            ) || matches!(
+                i,
+                MInst::InlineAsm(asm)
+                    if asm.rendered.contains("ymm") || asm.rendered.contains("zmm")
             )
         })
     });
@@ -90,7 +94,12 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             }
         }
     }
-    let share_epilogue = (needs_rbp_frame || mfunc.used_callee_saved.len() >= 2) && ret_count >= 2;
+    let epilogue_bytes_est = mfunc.used_callee_saved.len()
+        + usize::from(needs_rbp_frame)
+        + usize::from(need_no_rbp_align)
+        + usize::from(uses_wide_vec) * 3
+        + 1;
+    let share_epilogue = epilogue_bytes_est >= 3 && ret_count >= 2;
     if share_epilogue {
         branch_count += ret_count - 1;
     }
@@ -117,9 +126,11 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 emit_pop(bytes, cs);
             }
             if aligned_frame_sub_bytes > 0 {
-                emit_add_rsp_imm(bytes, aligned_frame_sub_bytes as i32);
+                // `leave` (`0xC9`, 1 byte: `mov rsp, rbp; pop rbp`) replaces 5-8B `add rsp, imm; pop rbp`!
+                bytes.push(0xC9);
+            } else {
+                emit_pop(bytes, PReg::Rbp);
             }
-            emit_pop(bytes, PReg::Rbp);
         } else {
             if need_no_rbp_align {
                 // 1-byte `pop rcx` on `ret` (never clobbers `rax`/`rdx`); `pop r11` on `tailcall`
@@ -1417,12 +1428,13 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     }
                 }
                 MInst::MovHiToXmm { xmm, src } => {
+                    let sc = if *xmm == 2 { 15 } else { 2 };
                     if uses_wide_vec {
-                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x6E, 2, 0, phys(*src) as u8);
-                        emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6C, *xmm, *xmm, 2);
+                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x6E, sc, 0, phys(*src) as u8);
+                        emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6C, *xmm, *xmm, sc);
                     } else {
-                        emit_mov_xmm_from_gpr(&mut bytes, 2, phys(*src), false);
-                        emit_punpcklqdq(&mut bytes, *xmm, 2);
+                        emit_mov_xmm_from_gpr(&mut bytes, sc, phys(*src), false);
+                        emit_punpcklqdq(&mut bytes, *xmm, sc);
                     }
                 }
                 MInst::MovFromXmm { dst, xmm, is_f32 } => {
@@ -1433,12 +1445,13 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     }
                 }
                 MInst::MovHiFromXmm { dst, xmm } => {
+                    let sc = if *xmm == 2 { 15 } else { 2 };
                     if uses_wide_vec {
-                        emit_vex_rr(&mut bytes, 1, 0, 0, 0, 0x12, 2, 2, *xmm);
-                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x7E, 2, 0, phys(*dst) as u8);
+                        emit_vex_rr(&mut bytes, 1, 0, 0, 0, 0x12, sc, sc, *xmm);
+                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x7E, sc, 0, phys(*dst) as u8);
                     } else {
-                        emit_movhlps(&mut bytes, 2, *xmm);
-                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), 2, false);
+                        emit_movhlps(&mut bytes, sc, *xmm);
+                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), sc, false);
                     }
                 }
                 MInst::MovXmm { dst, src } => {
@@ -1579,6 +1592,16 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 } => {
                     emit_simd128_xmm(&mut bytes, *op, *dst, *rhs, bitmask_dst.map(phys));
                 }
+                MInst::InlineAsm(asm) => {
+                    let base_off = bytes.len() as u64;
+                    let (asm_bytes, asm_relocs) =
+                        crate::inline_asm_encode::encode_inline_asm(&asm.rendered, asm.att_syntax);
+                    bytes.extend_from_slice(&asm_bytes);
+                    for mut r in asm_relocs {
+                        r.offset += base_off;
+                        relocations.push(r);
+                    }
+                }
                 MInst::Trap => {
                     bytes.extend_from_slice(&[0x0F, 0x0B]); // ud2
                 }
@@ -1633,10 +1656,22 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
     }
 
+    let has_simd128 = mfunc.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i,
+                MInst::Simd128Xmm { .. } | MInst::LoadXmm128 { .. } | MInst::StoreXmm128 { .. }
+            )
+        })
+    });
     let align = if mfunc.blocks.first().is_some_and(|b| b.is_cold) {
-        16
-    } else {
+        1
+    } else if max_loop_depth > 0 || uses_wide_vec || has_simd128 {
         fn_align()
+    } else if bytes.len() <= 32 {
+        4
+    } else {
+        fn_align().min(16)
     };
     EncodedFunction {
         symbol: mfunc.symbol.clone(),
@@ -2227,6 +2262,38 @@ fn emit_simd128_xmm(
             emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 2, dst);
             bytes.push(imm);
         }
+        Simd128Op::Sha1NextE => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xC8], dst, rhs),
+        Simd128Op::Sha1Msg1 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xC9], dst, rhs),
+        Simd128Op::Sha1Msg2 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCA], dst, rhs),
+        Simd128Op::Sha1Rnds4(imm) => {
+            emit_sse_rr(bytes, 0, &[0x0F, 0x3A, 0xCC], dst, rhs);
+            bytes.push(imm);
+        }
+        Simd128Op::Sha256Rnds2 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCB], dst, rhs),
+        Simd128Op::Sha256Msg1 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCC], dst, rhs),
+        Simd128Op::Sha256Msg2 => emit_sse_rr(bytes, 0, &[0x0F, 0x38, 0xCD], dst, rhs),
+        Simd128Op::AesImc => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDB], dst, dst),
+        Simd128Op::AesEnc => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDC], dst, rhs),
+        Simd128Op::AesEncLast => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDD], dst, rhs),
+        Simd128Op::AesDec => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDE], dst, rhs),
+        Simd128Op::AesDecLast => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0xDF], dst, rhs),
+        Simd128Op::AesKeygenAssist(imm) => {
+            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0xDF], dst, dst);
+            bytes.push(imm);
+        }
+        Simd128Op::VcvtPh2Ps => {
+            // VEX.128.66.0F38.W0 13 /r: VCVTPH2PS xmm_dst, xmm_src
+            emit_vex_rr(bytes, 2, 1, 0, 0, 0x13, dst, 0, dst);
+        }
+        Simd128Op::VcvtPs2Ph(imm) => {
+            // VEX.128.66.0F3A.W0 1D /r ib: VCVTPS2PH xmm_dst(rm), xmm_src(reg), imm8
+            emit_vex_rr(bytes, 3, 1, 0, 0, 0x1D, dst, 0, dst);
+            bytes.push(imm);
+        }
+        Simd128Op::PackSsDw => emit_sse_rr(bytes, 0x66, &[0x0F, 0x6B], dst, rhs),
+        Simd128Op::PackSsWb => emit_sse_rr(bytes, 0x66, &[0x0F, 0x63], dst, rhs),
+        Simd128Op::PackUsWb => emit_sse_rr(bytes, 0x66, &[0x0F, 0x67], dst, rhs),
+        Simd128Op::PackUsDw => emit_sse_rr(bytes, 0x66, &[0x0F, 0x38, 0x2B], dst, rhs),
         Simd128Op::Perm2x128(_) => {
             unreachable!("Perm2x128 is only valid for 256-bit SimdWide")
         }
@@ -2628,10 +2695,6 @@ fn emit_alu_ri_w(bytes: &mut Vec<u8>, rex_w: bool, subop: u8, dst: PReg, imm: i3
 
 fn emit_sub_rsp_imm(bytes: &mut Vec<u8>, imm: i32) {
     emit_alu_ri_w(bytes, true, 5, PReg::Rsp, imm);
-}
-
-fn emit_add_rsp_imm(bytes: &mut Vec<u8>, imm: i32) {
-    emit_alu_ri_w(bytes, true, 0, PReg::Rsp, imm);
 }
 
 fn emit_mem_op_byte(bytes: &mut Vec<u8>, opcodes: &[u8], reg: u8, mem: MemOp) {
