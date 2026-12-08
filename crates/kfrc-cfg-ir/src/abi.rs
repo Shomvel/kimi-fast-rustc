@@ -71,19 +71,19 @@ pub fn lower_layout_with_cleanup(
     summaries: &HashMap<String, FunctionSummary>,
     cleanup_cfg: impl FnOnce(&mut Function),
 ) -> crate::summary::QueryDeps {
-    let types_clone = func.types.clone();
-    let oracle = TrackedQueryOracle::new(&types_clone, summaries);
+    let u64_ty = func.types.table.intern(TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W64,
+        signed: false,
+    });
+    // Move `func.types` out (O(1), zero clone) so `oracle` can borrow it while we mutate `func`.
+    let types_snapshot = std::mem::take(&mut func.types);
+    let oracle = TrackedQueryOracle::new(&types_snapshot, summaries);
 
     // Record return and parameter layout queries so F14 cache keys always cover them.
     let _ = oracle.size_align(func.return_ty);
     for &pty in &func.param_tys {
         let _ = oracle.size_align(pty);
     }
-
-    let u64_ty = func.types.table.intern(TypeShape::Int {
-        width: kfrc_body::IntegerWidth::W64,
-        signed: false,
-    });
 
     // Walk every block and lower remaining un-folded semantic ops into scalar/word ops.
     for bi in 0..func.blocks.len() {
@@ -106,7 +106,7 @@ pub fn lower_layout_with_cleanup(
                     // `Option<NonZero*>`): untagged variant IS the payload word itself, and
                     // empty niche variant IS `niche_start` (0 for null-pointer niche)!
                     if enum_sa.is_some_and(|sa| sa.size <= 8)
-                        && let Some(el) = types_clone.enums.get(&enum_ty)
+                        && let Some(el) = types_snapshot.enums.get(&enum_ty)
                         && let TagEncoding::Niche {
                             untagged_variant, ..
                         } = &el.encoding
@@ -119,7 +119,7 @@ pub fn lower_layout_with_cleanup(
                             func.facts[v.index()] = func.fact(payload);
                         } else if fields.is_empty()
                             && let Some(niche_bits) =
-                                encode_niche_tag(&types_clone, enum_ty, variant)
+                                encode_niche_tag(&types_snapshot, enum_ty, variant)
                         {
                             let niche_val = niche_bits as u64;
                             let cid = func.add_const(ConstData::Scalar(niche_bits));
@@ -133,7 +133,7 @@ pub fn lower_layout_with_cleanup(
                                 InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
                             func.facts[v.index()] = func.fact(payload);
                         } else {
-                            let tag_val = encode_variant_tag(&types_clone, enum_ty, variant);
+                            let tag_val = encode_variant_tag(&types_snapshot, enum_ty, variant);
                             let cid = func.add_const(ConstData::Scalar(u128::from(tag_val)));
                             func.insts[v.index()] =
                                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
@@ -143,7 +143,7 @@ pub fn lower_layout_with_cleanup(
                         continue;
                     }
 
-                    let tag_val = encode_variant_tag(&types_clone, enum_ty, variant);
+                    let tag_val = encode_variant_tag(&types_snapshot, enum_ty, variant);
 
                     // Lower to packed scalar (tag, payload0) when <= 2 words (fast register form!).
                     let tag_cid = func.add_const(ConstData::Scalar(u128::from(tag_val)));
@@ -186,11 +186,11 @@ pub fn lower_layout_with_cleanup(
                     let src_ty = func.ty(src);
                     let _ = oracle.size_align(src_ty);
                     // Extract tag word (word 0 of packed variant) and map niche if needed.
-                    if let Some(el) = types_clone.enums.get(&src_ty) {
+                    if let Some(el) = types_snapshot.enums.get(&src_ty) {
                         match &el.encoding {
                             TagEncoding::Single { discriminant, .. } => {
                                 let dst_ty = func.ty(v);
-                                let dval = normalize_disc_for_ty(func, dst_ty, *discriminant);
+                                let dval = normalize_disc_for_ty_in(&types_snapshot, dst_ty, *discriminant);
                                 let cid = func.add_const(ConstData::Scalar(u128::from(dval)));
                                 func.insts[v.index()] =
                                     InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
@@ -202,20 +202,10 @@ pub fn lower_layout_with_cleanup(
                                 niche_start,
                             } => {
                                 let dst_ty = func.ty(v);
-                                let tag_mask = niche_tag_mask(&types_clone, src_ty);
-                                let start_v = *niche_variants.start();
-                                let end_v = *niche_variants.end();
-                                let untagged_disc = normalize_disc_for_ty(
-                                    func,
-                                    dst_ty,
-                                    types_clone
-                                        .semantic()
-                                        .discriminant(src_ty, *untagged_variant)
-                                        .unwrap_or(u128::from(*untagged_variant)),
-                                );
+                                let tag_mask = niche_tag_mask(&types_snapshot, src_ty);
                                 let tag_off = el.tag.map_or(0, |t| t.offset);
                                 let (tag_word_idx, tag_bit_shift) =
-                                    if let Some([f0, f1]) = types_clone.abi_pairs.get(&src_ty) {
+                                    if let Some([f0, f1]) = types_snapshot.abi_pairs.get(&src_ty) {
                                         if tag_off >= f1.offset {
                                             (1u32, (tag_off - f1.offset) * 8)
                                         } else {
@@ -297,258 +287,29 @@ pub fn lower_layout_with_cleanup(
                                     new_insts.push(masked);
                                     w0 = masked;
                                 }
-                                let niche_start_masked = (*niche_start as u64) & tag_mask;
-                                let niche_c =
-                                    func.add_const(ConstData::Scalar(u128::from(niche_start_masked)));
-                                let niche_v = func.alloc_inst(
-                                    InstRec::new(Opcode::Const, AliasDomain::NONE, niche_c.0, 0, 0),
+                                let disc_v = emit_niche_discriminant(
+                                    func,
+                                    &types_snapshot,
+                                    src_ty,
+                                    dst_ty,
+                                    w0,
                                     u64_ty,
-                                    ValueFact::Const(niche_start_masked),
+                                    u64_ty,
+                                    tag_mask,
+                                    *untagged_variant,
+                                    niche_variants,
+                                    *niche_start,
+                                    &mut new_insts,
                                 );
-                                new_insts.push(niche_v);
-                                if start_v == end_v {
-                                    let niche_disc = normalize_disc_for_ty(
-                                        func,
-                                        dst_ty,
-                                        types_clone
-                                            .semantic()
-                                            .discriminant(src_ty, start_v)
-                                            .unwrap_or(u128::from(start_v)),
-                                    );
-                                    if (niche_disc == 1 && untagged_disc == 0)
-                                        || (niche_disc == 0 && untagged_disc == 1)
-                                    {
-                                        let cmp_op = if niche_disc == 1 {
-                                            kfrc_body::BinaryOp::Eq
-                                        } else {
-                                            kfrc_body::BinaryOp::Ne
-                                        };
-                                        func.insts[v.index()] = InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(cmp_op),
-                                            w0.0,
-                                            niche_v.0,
-                                        );
-                                    } else {
-                                        let eq_v = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::BinOp,
-                                                AliasDomain::NONE,
-                                                encode_binop(kfrc_body::BinaryOp::Eq),
-                                                w0.0,
-                                                niche_v.0,
-                                            ),
-                                            u64_ty,
-                                            ValueFact::UnsignedRange { min: 0, max: 1 },
-                                        );
-                                        new_insts.push(eq_v);
-                                        let tc = func.add_const(ConstData::Scalar(u128::from(niche_disc)));
-                                        let tv = func.alloc_inst(
-                                            InstRec::new(Opcode::Const, AliasDomain::NONE, tc.0, 0, 0),
-                                            dst_ty,
-                                            ValueFact::Const(niche_disc),
-                                        );
-                                        new_insts.push(tv);
-                                        let fc = func.add_const(ConstData::Scalar(u128::from(untagged_disc)));
-                                        let fv = func.alloc_inst(
-                                            InstRec::new(Opcode::Const, AliasDomain::NONE, fc.0, 0, 0),
-                                            dst_ty,
-                                            ValueFact::Const(untagged_disc),
-                                        );
-                                        new_insts.push(fv);
-                                        func.insts[v.index()] = InstRec::new(
-                                            Opcode::Select,
-                                            AliasDomain::NONE,
-                                            eq_v.0,
-                                            tv.0,
-                                            fv.0,
-                                        );
-                                    }
-                                } else {
-                                    // Multi-variant niche enum (`start_v < end_v`):
-                                    // `rel = (w0 - niche_start_masked) & tag_mask`
-                                    let diff = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(kfrc_body::BinaryOp::Sub),
-                                            w0.0,
-                                            niche_v.0,
-                                        ),
-                                        u64_ty,
-                                        ValueFact::Unknown,
-                                    );
-                                    new_insts.push(diff);
-                                    let rel = if tag_mask != u64::MAX {
-                                        let mc = func.add_const(ConstData::Scalar(u128::from(tag_mask)));
-                                        let mv = func.alloc_inst(
-                                            InstRec::new(Opcode::Const, AliasDomain::NONE, mc.0, 0, 0),
-                                            u64_ty,
-                                            ValueFact::Const(tag_mask),
-                                        );
-                                        new_insts.push(mv);
-                                        let masked = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::BinOp,
-                                                AliasDomain::NONE,
-                                                encode_binop(kfrc_body::BinaryOp::BitAnd),
-                                                diff.0,
-                                                mv.0,
-                                            ),
-                                            u64_ty,
-                                            ValueFact::UnsignedRange { min: 0, max: tag_mask },
-                                        );
-                                        new_insts.push(masked);
-                                        masked
-                                    } else {
-                                        diff
-                                    };
-                                    let span = u64::from(end_v - start_v);
-                                    let sequential_discs = (start_v..=end_v).all(|var| {
-                                        let d = normalize_disc_for_ty(
-                                            func,
-                                            dst_ty,
-                                            types_clone
-                                                .semantic()
-                                                .discriminant(src_ty, var)
-                                                .unwrap_or(u128::from(var)),
-                                        );
-                                        d == u64::from(var)
-                                    });
-                                    if sequential_discs {
-                                        let sc = func.add_const(ConstData::Scalar(u128::from(span)));
-                                        let sv = func.alloc_inst(
-                                            InstRec::new(Opcode::Const, AliasDomain::NONE, sc.0, 0, 0),
-                                            u64_ty,
-                                            ValueFact::Const(span),
-                                        );
-                                        new_insts.push(sv);
-                                        let in_niche = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::BinOp,
-                                                AliasDomain::NONE,
-                                                encode_binop(kfrc_body::BinaryOp::Le),
-                                                rel.0,
-                                                sv.0,
-                                            ),
-                                            u64_ty,
-                                            ValueFact::UnsignedRange { min: 0, max: 1 },
-                                        );
-                                        new_insts.push(in_niche);
-                                        let niche_disc_v = if start_v == 0 {
-                                            rel
-                                        } else {
-                                            let bc = func.add_const(ConstData::Scalar(u128::from(start_v)));
-                                            let bv = func.alloc_inst(
-                                                InstRec::new(Opcode::Const, AliasDomain::NONE, bc.0, 0, 0),
-                                                u64_ty,
-                                                ValueFact::Const(u64::from(start_v)),
-                                            );
-                                            new_insts.push(bv);
-                                            let added = func.alloc_inst(
-                                                InstRec::new(
-                                                    Opcode::BinOp,
-                                                    AliasDomain::NONE,
-                                                    encode_binop(kfrc_body::BinaryOp::Add),
-                                                    rel.0,
-                                                    bv.0,
-                                                ),
-                                                dst_ty,
-                                                ValueFact::Unknown,
-                                            );
-                                            new_insts.push(added);
-                                            added
-                                        };
-                                        let uc = func.add_const(ConstData::Scalar(u128::from(untagged_disc)));
-                                        let uv = func.alloc_inst(
-                                            InstRec::new(Opcode::Const, AliasDomain::NONE, uc.0, 0, 0),
-                                            dst_ty,
-                                            ValueFact::Const(untagged_disc),
-                                        );
-                                        new_insts.push(uv);
-                                        func.insts[v.index()] = InstRec::new(
-                                            Opcode::Select,
-                                            AliasDomain::NONE,
-                                            in_niche.0,
-                                            niche_disc_v.0,
-                                            uv.0,
-                                        );
-                                    } else {
-                                        let uc = func.add_const(ConstData::Scalar(u128::from(untagged_disc)));
-                                        let mut acc = func.alloc_inst(
-                                            InstRec::new(Opcode::Const, AliasDomain::NONE, uc.0, 0, 0),
-                                            dst_ty,
-                                            ValueFact::Const(untagged_disc),
-                                        );
-                                        new_insts.push(acc);
-                                        for var in start_v..=end_v {
-                                            let off = u64::from(var - start_v);
-                                            let oc = func.add_const(ConstData::Scalar(u128::from(off)));
-                                            let ov = func.alloc_inst(
-                                                InstRec::new(Opcode::Const, AliasDomain::NONE, oc.0, 0, 0),
-                                                u64_ty,
-                                                ValueFact::Const(off),
-                                            );
-                                            new_insts.push(ov);
-                                            let eq = func.alloc_inst(
-                                                InstRec::new(
-                                                    Opcode::BinOp,
-                                                    AliasDomain::NONE,
-                                                    encode_binop(kfrc_body::BinaryOp::Eq),
-                                                    rel.0,
-                                                    ov.0,
-                                                ),
-                                                u64_ty,
-                                                ValueFact::UnsignedRange { min: 0, max: 1 },
-                                            );
-                                            new_insts.push(eq);
-                                            let d = normalize_disc_for_ty(
-                                                func,
-                                                dst_ty,
-                                                types_clone
-                                                    .semantic()
-                                                    .discriminant(src_ty, var)
-                                                    .unwrap_or(u128::from(var)),
-                                            );
-                                            let dc = func.add_const(ConstData::Scalar(u128::from(d)));
-                                            let dv = func.alloc_inst(
-                                                InstRec::new(Opcode::Const, AliasDomain::NONE, dc.0, 0, 0),
-                                                dst_ty,
-                                                ValueFact::Const(d),
-                                            );
-                                            new_insts.push(dv);
-                                            if var == end_v {
-                                                func.insts[v.index()] = InstRec::new(
-                                                    Opcode::Select,
-                                                    AliasDomain::NONE,
-                                                    eq.0,
-                                                    dv.0,
-                                                    acc.0,
-                                                );
-                                            } else {
-                                                acc = func.alloc_inst(
-                                                    InstRec::new(
-                                                        Opcode::Select,
-                                                        AliasDomain::NONE,
-                                                        eq.0,
-                                                        dv.0,
-                                                        acc.0,
-                                                    ),
-                                                    dst_ty,
-                                                    ValueFact::Unknown,
-                                                );
-                                                new_insts.push(acc);
-                                            }
-                                        }
-                                    }
-                                }
+                                func.insts[v.index()] =
+                                    InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, disc_v.0, 0);
+                                func.facts[v.index()] = func.fact(disc_v);
                             }
                             TagEncoding::Direct { .. } => {
                                 let tag_off = el.tag.map_or(0, |t| t.offset);
-                                let tag_mask = niche_tag_mask(&types_clone, src_ty);
+                                let tag_mask = niche_tag_mask(&types_snapshot, src_ty);
                                 let (tag_word_idx, tag_bit_shift) =
-                                    if let Some([f0, f1]) = types_clone.abi_pairs.get(&src_ty) {
+                                    if let Some([f0, f1]) = types_snapshot.abi_pairs.get(&src_ty) {
                                         if tag_off >= f1.offset {
                                             (1u32, (tag_off - f1.offset) * 8)
                                         } else {
@@ -558,7 +319,7 @@ pub fn lower_layout_with_cleanup(
                                         ((tag_off / 8) as u32, (tag_off % 8) * 8)
                                     };
                                 let tag_signed_ty = el.tag.and_then(|t| {
-                                    func.scalar_int_info(t.ty)
+                                    crate::ir::scalar_int_info_in(&types_snapshot, t.ty)
                                         .filter(|&(bits, signed)| signed && bits < 64)
                                         .map(|_| t.ty)
                                 });
@@ -696,7 +457,7 @@ pub fn lower_layout_with_cleanup(
                     let is_single_word_niche = oracle
                         .size_align(src_ty)
                         .is_some_and(|sa| sa.size <= 8)
-                        && types_clone
+                        && types_snapshot
                             .enums
                             .get(&src_ty)
                             .is_some_and(|el| matches!(el.encoding, TagEncoding::Niche { .. }));
@@ -746,8 +507,7 @@ pub fn lower_layout_with_cleanup(
                 }
 
                 Opcode::Call => {
-                    let callee_sym = func.callees[rec.aux as usize].symbol.clone();
-                    let _ = oracle.callee_summary(&callee_sym);
+                    let _ = oracle.callee_summary(&func.callees[rec.aux as usize].symbol);
                     new_insts.push(v);
                 }
 
@@ -757,11 +517,13 @@ pub fn lower_layout_with_cleanup(
         func.blocks[bi].insts = new_insts;
     }
 
+    let deps = oracle.finish_deps();
+    func.types = types_snapshot;
     func.stage = IrStage::Layout;
     // Fast O(N) post-layout Copy/ExtractWord propagation + reverse linear DCE
     // eliminates dead tag/predicate/constant computations introduced by lowering or Assume erasure!
     post_layout_cleanup(func, cleanup_cfg);
-    oracle.finish_deps()
+    deps
 }
 
 fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Function)) {
@@ -797,85 +559,13 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
     }
 
     // Rewrite operand references through `alias_map`.
-    for i in 0..func.insts.len() {
-        let mut rec = func.insts[i];
-        if rec.is_dead() {
-            continue;
+    func.remap_all_operands(|v| {
+        if v.index() < alias_map.len() {
+            alias_map[v.index()]
+        } else {
+            v
         }
-        match rec.op {
-            Opcode::Param
-            | Opcode::BlockParam
-            | Opcode::Const
-            | Opcode::SymbolAddr
-            | Opcode::TlsAddr
-            | Opcode::SlotAddr => {}
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::UnaryOp
-            | Opcode::Cast
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::Escape
-            | Opcode::Assume
-            | Opcode::ExtractWord => {
-                rec.a = alias_map[rec.a as usize].0;
-            }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::HeapFree
-            | Opcode::PackWords => {
-                rec.a = alias_map[rec.a as usize].0;
-                rec.b = alias_map[rec.b as usize].0;
-            }
-            Opcode::Select => {
-                rec.aux = alias_map[rec.aux as usize].0;
-                rec.a = alias_map[rec.a as usize].0;
-                rec.b = alias_map[rec.b as usize].0;
-            }
-            Opcode::IntIntrinsic
-            | Opcode::FloatIntrinsic
-            | Opcode::Simd128
-            | Opcode::SimdWide
-            | Opcode::MakeAggregate
-            | Opcode::MakeVariant
-            | Opcode::CopyBytes
-            | Opcode::Call
-            | Opcode::CallIndirect => {
-                let start = rec.a as usize;
-                let end = start + rec.b as usize;
-                for slot in &mut func.extra[start..end] {
-                    *slot = alias_map[*slot as usize].0;
-                }
-            }
-        }
-        func.insts[i] = rec;
-    }
-    for arg in &mut func.edge_args {
-        if arg.is_valid() && arg.index() < alias_map.len() {
-            *arg = alias_map[arg.index()];
-        }
-    }
-    for block in &mut func.blocks {
-        match &mut block.term {
-            crate::ir::Terminator::Branch { cond, .. } => *cond = alias_map[cond.index()],
-            crate::ir::Terminator::Switch { discriminant, .. } => {
-                *discriminant = alias_map[discriminant.index()];
-            }
-            crate::ir::Terminator::Return(Some(v)) => *v = alias_map[v.index()],
-            _ => {}
-        }
-    }
+    });
 
     // 1.5. Unescaped Local-Slot Dead Store Elimination (DSE):
     //      After inlining `&self` methods (`Result::is_err`, `Option::is_some`, etc.),
@@ -1240,11 +930,310 @@ pub fn decode_niche_variant(
 }
 
 /// Normalize a raw discriminant constant to the canonical signed/unsigned representation of `dst_ty`.
-pub fn normalize_disc_for_ty(func: &Function, dst_ty: TyId, disc: u128) -> u64 {
-    match func.scalar_int_info(dst_ty) {
+pub fn normalize_disc_for_ty_in(
+    types: &kfrc_body::RecordedTypes,
+    dst_ty: TyId,
+    disc: u128,
+) -> u64 {
+    match crate::ir::scalar_int_info_in(types, dst_ty) {
         Some((bits, signed)) if bits < 64 => crate::eval::mask_or_sext(disc as u64, bits, signed),
         _ => disc as u64,
     }
+}
+
+/// Normalize a raw discriminant constant to the canonical signed/unsigned representation of `dst_ty`.
+pub fn normalize_disc_for_ty(func: &Function, dst_ty: TyId, disc: u128) -> u64 {
+    normalize_disc_for_ty_in(&func.types, dst_ty, disc)
+}
+
+/// Single-source-of-truth IR emitter decoding an already-extracted, already-masked unsigned tag
+/// value `tag_val` (type `tag_ty`) of a `TagEncoding::Niche` enum into its logical discriminant
+/// of type `dst_ty`. Appends all emitted `ValueId`s to `out` and returns the result `ValueId`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_niche_discriminant(
+    func: &mut Function,
+    types: &kfrc_body::RecordedTypes,
+    enum_ty: TyId,
+    dst_ty: TyId,
+    tag_val: ValueId,
+    tag_ty: TyId,
+    cmp_ty: TyId,
+    tag_mask: u64,
+    untagged_variant: u32,
+    niche_variants: &std::ops::RangeInclusive<u32>,
+    niche_start: u128,
+    out: &mut Vec<ValueId>,
+) -> ValueId {
+    let start_v = *niche_variants.start();
+    let end_v = *niche_variants.end();
+    let untagged_disc = normalize_disc_for_ty_in(
+        types,
+        dst_ty,
+        types
+            .semantic()
+            .discriminant(enum_ty, untagged_variant)
+            .unwrap_or(u128::from(untagged_variant)),
+    );
+    let niche_start_masked = (niche_start as u64) & tag_mask;
+    let niche_c = func.add_const(ConstData::Scalar(u128::from(niche_start_masked)));
+    let niche_v = func.alloc_inst(
+        InstRec::new(Opcode::Const, AliasDomain::NONE, niche_c.0, 0, 0),
+        tag_ty,
+        ValueFact::Const(niche_start_masked),
+    );
+    out.push(niche_v);
+
+    if start_v == end_v {
+        let niche_disc = normalize_disc_for_ty_in(
+            types,
+            dst_ty,
+            types
+                .semantic()
+                .discriminant(enum_ty, start_v)
+                .unwrap_or(u128::from(start_v)),
+        );
+        if (niche_disc == 1 && untagged_disc == 0) || (niche_disc == 0 && untagged_disc == 1) {
+            let cmp_op = if niche_disc == 1 {
+                kfrc_body::BinaryOp::Eq
+            } else {
+                kfrc_body::BinaryOp::Ne
+            };
+            let cmp = func.alloc_inst(
+                InstRec::new(
+                    Opcode::BinOp,
+                    AliasDomain::NONE,
+                    encode_binop(cmp_op),
+                    tag_val.0,
+                    niche_v.0,
+                ),
+                dst_ty,
+                ValueFact::UnsignedRange { min: 0, max: 1 },
+            );
+            out.push(cmp);
+            return cmp;
+        }
+        let eq_v = func.alloc_inst(
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(kfrc_body::BinaryOp::Eq),
+                tag_val.0,
+                niche_v.0,
+            ),
+            cmp_ty,
+            ValueFact::UnsignedRange { min: 0, max: 1 },
+        );
+        out.push(eq_v);
+        let tc = func.add_const(ConstData::Scalar(u128::from(niche_disc)));
+        let tv = func.alloc_inst(
+            InstRec::new(Opcode::Const, AliasDomain::NONE, tc.0, 0, 0),
+            dst_ty,
+            ValueFact::Const(niche_disc),
+        );
+        out.push(tv);
+        let fc = func.add_const(ConstData::Scalar(u128::from(untagged_disc)));
+        let fv = func.alloc_inst(
+            InstRec::new(Opcode::Const, AliasDomain::NONE, fc.0, 0, 0),
+            dst_ty,
+            ValueFact::Const(untagged_disc),
+        );
+        out.push(fv);
+        let sel = func.alloc_inst(
+            InstRec::new(Opcode::Select, AliasDomain::NONE, eq_v.0, tv.0, fv.0),
+            dst_ty,
+            ValueFact::Unknown,
+        );
+        out.push(sel);
+        return sel;
+    }
+
+    // Multi-variant niche enum (`start_v < end_v`): `rel = (tag_val - niche_start_masked) & tag_mask`.
+    let diff = func.alloc_inst(
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(kfrc_body::BinaryOp::Sub),
+            tag_val.0,
+            niche_v.0,
+        ),
+        tag_ty,
+        ValueFact::Unknown,
+    );
+    out.push(diff);
+    let rel = if tag_mask != u64::MAX {
+        let mc = func.add_const(ConstData::Scalar(u128::from(tag_mask)));
+        let mv = func.alloc_inst(
+            InstRec::new(Opcode::Const, AliasDomain::NONE, mc.0, 0, 0),
+            tag_ty,
+            ValueFact::Const(tag_mask),
+        );
+        out.push(mv);
+        let masked = func.alloc_inst(
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(kfrc_body::BinaryOp::BitAnd),
+                diff.0,
+                mv.0,
+            ),
+            tag_ty,
+            ValueFact::UnsignedRange {
+                min: 0,
+                max: tag_mask,
+            },
+        );
+        out.push(masked);
+        masked
+    } else {
+        diff
+    };
+
+    let span = u64::from(end_v - start_v);
+    let sequential_discs = (start_v..=end_v).all(|var| {
+        let d = normalize_disc_for_ty_in(
+            types,
+            dst_ty,
+            types
+                .semantic()
+                .discriminant(enum_ty, var)
+                .unwrap_or(u128::from(var)),
+        );
+        d == u64::from(var)
+    });
+    if sequential_discs {
+        let sc = func.add_const(ConstData::Scalar(u128::from(span)));
+        let sv = func.alloc_inst(
+            InstRec::new(Opcode::Const, AliasDomain::NONE, sc.0, 0, 0),
+            tag_ty,
+            ValueFact::Const(span),
+        );
+        out.push(sv);
+        let in_niche = func.alloc_inst(
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(kfrc_body::BinaryOp::Le),
+                rel.0,
+                sv.0,
+            ),
+            cmp_ty,
+            ValueFact::UnsignedRange { min: 0, max: 1 },
+        );
+        out.push(in_niche);
+        let rel_dst = if tag_ty == dst_ty {
+            rel
+        } else {
+            let casted = func.alloc_inst(
+                InstRec::new(
+                    Opcode::Cast,
+                    AliasDomain::NONE,
+                    crate::ir::encode_cast(kfrc_body::CastKind::IntToInt),
+                    rel.0,
+                    0,
+                ),
+                dst_ty,
+                ValueFact::Unknown,
+            );
+            out.push(casted);
+            casted
+        };
+        let niche_disc_v = if start_v == 0 {
+            rel_dst
+        } else {
+            let bc = func.add_const(ConstData::Scalar(u128::from(start_v)));
+            let bv = func.alloc_inst(
+                InstRec::new(Opcode::Const, AliasDomain::NONE, bc.0, 0, 0),
+                dst_ty,
+                ValueFact::Const(u64::from(start_v)),
+            );
+            out.push(bv);
+            let added = func.alloc_inst(
+                InstRec::new(
+                    Opcode::BinOp,
+                    AliasDomain::NONE,
+                    encode_binop(kfrc_body::BinaryOp::Add),
+                    rel_dst.0,
+                    bv.0,
+                ),
+                dst_ty,
+                ValueFact::Unknown,
+            );
+            out.push(added);
+            added
+        };
+        let uc = func.add_const(ConstData::Scalar(u128::from(untagged_disc)));
+        let uv = func.alloc_inst(
+            InstRec::new(Opcode::Const, AliasDomain::NONE, uc.0, 0, 0),
+            dst_ty,
+            ValueFact::Const(untagged_disc),
+        );
+        out.push(uv);
+        let sel = func.alloc_inst(
+            InstRec::new(
+                Opcode::Select,
+                AliasDomain::NONE,
+                in_niche.0,
+                niche_disc_v.0,
+                uv.0,
+            ),
+            dst_ty,
+            ValueFact::Unknown,
+        );
+        out.push(sel);
+        return sel;
+    }
+
+    let uc = func.add_const(ConstData::Scalar(u128::from(untagged_disc)));
+    let mut acc = func.alloc_inst(
+        InstRec::new(Opcode::Const, AliasDomain::NONE, uc.0, 0, 0),
+        dst_ty,
+        ValueFact::Const(untagged_disc),
+    );
+    out.push(acc);
+    for var in start_v..=end_v {
+        let off = u64::from(var - start_v);
+        let oc = func.add_const(ConstData::Scalar(u128::from(off)));
+        let ov = func.alloc_inst(
+            InstRec::new(Opcode::Const, AliasDomain::NONE, oc.0, 0, 0),
+            tag_ty,
+            ValueFact::Const(off),
+        );
+        out.push(ov);
+        let eq = func.alloc_inst(
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(kfrc_body::BinaryOp::Eq),
+                rel.0,
+                ov.0,
+            ),
+            cmp_ty,
+            ValueFact::UnsignedRange { min: 0, max: 1 },
+        );
+        out.push(eq);
+        let d = normalize_disc_for_ty_in(
+            types,
+            dst_ty,
+            types
+                .semantic()
+                .discriminant(enum_ty, var)
+                .unwrap_or(u128::from(var)),
+        );
+        let dc = func.add_const(ConstData::Scalar(u128::from(d)));
+        let dv = func.alloc_inst(
+            InstRec::new(Opcode::Const, AliasDomain::NONE, dc.0, 0, 0),
+            dst_ty,
+            ValueFact::Const(d),
+        );
+        out.push(dv);
+        acc = func.alloc_inst(
+            InstRec::new(Opcode::Select, AliasDomain::NONE, eq.0, dv.0, acc.0),
+            dst_ty,
+            ValueFact::Unknown,
+        );
+        out.push(acc);
+    }
+    acc
 }
 
 fn encode_variant_tag(types: &kfrc_body::RecordedTypes, enum_ty: TyId, variant: u32) -> u64 {

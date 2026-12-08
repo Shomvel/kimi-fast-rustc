@@ -2,6 +2,7 @@
 
 pub mod encode;
 pub mod isel;
+pub mod mir;
 pub mod regalloc;
 pub mod runtime;
 

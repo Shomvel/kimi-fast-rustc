@@ -96,7 +96,7 @@ pub fn optimize_loops_and_heap_with_callees(
         env.post_pass(func, "licm");
     }
     if !env.is_disabled("promote") {
-        run_loop_scalar_promote(func, &dom, callees, &mut stats);
+        run_loop_scalar_promote(func, callees, &mut stats);
         if stats.scalars_promoted > 0 {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
@@ -130,12 +130,8 @@ pub fn optimize_loops_and_heap_with_callees(
         env.post_pass(func, "loop_idiom");
     }
     if !env.is_disabled("autovec") {
-        if dom_dirty {
-            dom = DomTree::build(func);
-            dom_dirty = false;
-        }
         let prev_v = stats.loops_vectorized;
-        run_guardless_simd_autovec(func, &dom, &mut runrolled_headers, &mut stats);
+        run_guardless_simd_autovec(func, &mut runrolled_headers, &mut stats);
         if stats.loops_vectorized > prev_v {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
@@ -143,23 +139,15 @@ pub fn optimize_loops_and_heap_with_callees(
         env.post_pass(func, "autovec");
     }
     if !env.is_disabled("unroll") {
-        if dom_dirty {
-            dom = DomTree::build(func);
-            dom_dirty = false;
-        }
         let prev_u = stats.loops_unrolled;
-        run_const_trip_full_unroll(func, &dom, &mut stats);
+        run_const_trip_full_unroll(func, &mut stats);
         if stats.loops_unrolled > prev_u {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
         }
         env.post_pass(func, "full_unroll");
-        if dom_dirty {
-            dom = DomTree::build(func);
-            dom_dirty = false;
-        }
         let prev_b = stats.loops_unrolled;
-        run_bounded_div_loop_unroll(func, &dom, &mut stats);
+        run_bounded_div_loop_unroll(func, &mut stats);
         if stats.loops_unrolled > prev_b {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
@@ -167,12 +155,8 @@ pub fn optimize_loops_and_heap_with_callees(
         env.post_pass(func, "bounded_unroll");
     }
     if !env.is_disabled("runroll") {
-        if dom_dirty {
-            dom = DomTree::build(func);
-            dom_dirty = false;
-        }
         let prev_r = stats.loops_runrolled;
-        run_runtime_unroll_4x(func, &dom, &mut runrolled_headers, &mut stats);
+        run_runtime_unroll_4x(func, &mut runrolled_headers, &mut stats);
         if stats.loops_runrolled > prev_r {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
@@ -515,28 +499,11 @@ fn run_alias_licm(
             continue;
         }
 
-        // Collect all blocks belonging to this natural loop (verify every predecessor stays
-        // dominated by `header`; skip irreducible loops with secondary entries!).
-        let mut loop_blocks: HashSet<BlockId> = HashSet::default();
-        loop_blocks.insert(header);
-        let mut work = back_preds;
-        let mut is_natural = true;
-        while let Some(b) = work.pop() {
-            if !dom.dominates(header, b) {
-                is_natural = false;
-                break;
-            }
-            if loop_blocks.insert(b) {
-                for &p in &preds[b.index()] {
-                    if !loop_blocks.contains(&p) {
-                        work.push(p);
-                    }
-                }
-            }
-        }
-        if !is_natural {
+        // Collect all blocks belonging to this natural loop (deterministic RPO order).
+        let Some(loop_blocks) = crate::util::collect_natural_loop(&preds, dom, header, &back_preds)
+        else {
             continue;
-        }
+        };
 
         // Collect all memory domains written inside the loop (and merged escape state).
         let mut written_domains: Vec<AliasDomain> = Vec::new();
@@ -723,28 +690,11 @@ fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats)
         if then_t.block == else_t.block {
             continue;
         }
-        // Collect natural loop blocks (verify every member is dominated by `header` so
-        // irreducible loops with secondary entries never pull outside blocks into `loop_blocks`!).
-        let mut loop_blocks: HashSet<BlockId> = HashSet::default();
-        loop_blocks.insert(header);
-        let mut work = vec![latch];
-        let mut is_natural = true;
-        while let Some(b) = work.pop() {
-            if !dom.dominates(header, b) {
-                is_natural = false;
-                break;
-            }
-            if loop_blocks.insert(b) {
-                for &p in &preds[b.index()] {
-                    if !loop_blocks.contains(&p) {
-                        work.push(p);
-                    }
-                }
-            }
-        }
-        if !is_natural {
+        // Collect natural loop blocks (deterministic RPO order).
+        let Some(loop_blocks) = crate::util::collect_natural_loop(&preds, dom, header, &[latch])
+        else {
             continue;
-        }
+        };
         let then_in = loop_blocks.contains(&then_t.block) && then_t.block != header;
         let else_in = loop_blocks.contains(&else_t.block) && else_t.block != header;
         if then_in == else_in {
@@ -1222,113 +1172,14 @@ fn check_term_operands(func: &Function, bb: BlockId, mut f: impl FnMut(ValueId))
 }
 
 fn remap_block_operands(func: &mut Function, bb: BlockId, map: &HashMap<ValueId, ValueId>) {
-    let sub = |raw: u32| -> u32 {
-        map.get(&ValueId(raw)).map_or(raw, |nv| nv.0)
-    };
+    let sub = |v: ValueId| map.get(&v).copied().unwrap_or(v);
     let insts = func.blocks[bb.index()].insts.clone();
     for v in insts {
-        let rec = func.insts[v.index()];
-        if rec.is_dead() {
-            continue;
-        }
-        if rec.op.uses_extra_slice() {
-            let start = rec.a as usize;
-            let end = start + rec.b as usize;
-            for slot in &mut func.extra[start..end] {
-                *slot = sub(*slot);
-            }
-        } else {
-            let r = &mut func.insts[v.index()];
-            match r.op {
-                Opcode::Select => {
-                    r.aux = sub(r.aux);
-                    r.a = sub(r.a);
-                    r.b = sub(r.b);
-                }
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::UpdateField
-                | Opcode::MakeSlice
-                | Opcode::PackWords
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
-                | Opcode::HeapFree => {
-                    r.a = sub(r.a);
-                    r.b = sub(r.b);
-                }
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::Field
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::FieldAddr
-                | Opcode::Load
-                | Opcode::ExtractWord
-                | Opcode::Assume
-                | Opcode::Escape => {
-                    r.a = sub(r.a);
-                }
-                _ => {}
-            }
+        if !func.insts[v.index()].is_dead() {
+            func.remap_inst_operands(v, sub);
         }
     }
-    let remap_range = |func: &mut Function, range: RangeU32| {
-        let start = range.start as usize;
-        let end = start + range.len as usize;
-        for slot in &mut func.edge_args[start..end] {
-            if let Some(&nv) = map.get(slot) {
-                *slot = nv;
-            }
-        }
-    };
-    let term = func.blocks[bb.index()].term.clone();
-    match term {
-        Terminator::Goto(t) => remap_range(func, t.args),
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            if let Some(&nc) = map.get(&cond)
-                && let Terminator::Branch { cond: c_mut, .. } =
-                    &mut func.blocks[bb.index()].term
-            {
-                *c_mut = nc;
-            }
-            remap_range(func, then_target.args);
-            remap_range(func, else_target.args);
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            if let Some(&nd) = map.get(&discriminant)
-                && let Terminator::Switch {
-                    discriminant: d_mut,
-                    ..
-                } = &mut func.blocks[bb.index()].term
-            {
-                *d_mut = nd;
-            }
-            for &(_, t) in &cases {
-                remap_range(func, t.args);
-            }
-            remap_range(func, otherwise.args);
-        }
-        Terminator::Return(Some(rv)) => {
-            if let Some(&nrv) = map.get(&rv) {
-                func.blocks[bb.index()].term = Terminator::Return(Some(nrv));
-            }
-        }
-        _ => {}
-    }
+    func.remap_term_operands(bb, sub);
 }
 
 fn clone_inst_into_block(
@@ -1337,9 +1188,6 @@ fn clone_inst_into_block(
     src_v: ValueId,
     map: &HashMap<ValueId, ValueId>,
 ) -> ValueId {
-    let sub = |raw: u32| -> u32 {
-        map.get(&ValueId(raw)).map_or(raw, |nv| nv.0)
-    };
     let mut rec = func.inst(src_v);
     let ty = func.ty(src_v);
     let fact = func.fact(src_v);
@@ -1347,52 +1195,19 @@ fn clone_inst_into_block(
         let mapped: Vec<u32> = func
             .extra_slice(rec.a, rec.b)
             .iter()
-            .map(|&raw| sub(raw))
+            .map(|&raw| map.get(&ValueId(raw)).map_or(raw, |nv| nv.0))
             .collect();
         let (s, l) = func.push_extra(&mapped);
         rec.a = s;
         rec.b = l;
-    } else {
-        match rec.op {
-            Opcode::Select => {
-                rec.aux = sub(rec.aux);
-                rec.a = sub(rec.a);
-                rec.b = sub(rec.b);
-            }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::PackWords
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::HeapFree => {
-                rec.a = sub(rec.a);
-                rec.b = sub(rec.b);
-            }
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::Cast
-            | Opcode::UnaryOp
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::ExtractWord
-            | Opcode::Assume
-            | Opcode::Escape => {
-                rec.a = sub(rec.a);
-            }
-            _ => {}
-        }
+    }
+    let new_v = func.append_inst(dst_bb, rec, ty, fact);
+    if !rec.op.uses_extra_slice() {
+        func.remap_inst_operands(new_v, |v| map.get(&v).copied().unwrap_or(v));
     }
     // Fold chained `FieldAddr` offsets into `FieldAddr`/`Load`/`Store` when unrolling
     // pointer-IV loops (`p1 = p0 + 1; load(p1)` -> `load.+1(p0)`), eliminating N-1 `leaq`s!
+    let mut rec = func.inst(new_v);
     if matches!(rec.op, Opcode::FieldAddr | Opcode::Load | Opcode::Store) {
         let mut cur_ptr = ValueId(rec.a);
         let mut extra_off = rec.aux;
@@ -1428,9 +1243,10 @@ fn clone_inst_into_block(
         if folded {
             rec.a = cur_ptr.0;
             rec.aux = extra_off;
+            func.insts[new_v.index()] = rec;
         }
     }
-    func.append_inst(dst_bb, rec, ty, fact)
+    new_v
 }
 
 /// Guardless Auto-Vectorization Eligibility Proof (Issue #24 P1.4):
@@ -1502,7 +1318,6 @@ fn analyze_guardless_vectorizable_loops(
 /// Rust's `AliasDomain` (`Unique` vs `Frozen`/`Unique`) proves strict disjointness statically.
 fn run_guardless_simd_autovec(
     func: &mut Function,
-    _initial_dom: &DomTree,
     vectorized_headers: &mut HashSet<BlockId>,
     stats: &mut LoopOptStats,
 ) {
@@ -2627,16 +2442,7 @@ fn run_guardless_simd_autovec(
 }
 
 fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let ConstData::Scalar(c) = func.consts[rec.aux as usize]
-    {
-        return Some(c as u64);
-    }
-    None
+    crate::util::const_scalar_of(func, v)
 }
 
 /// Returns true if `Load` instruction `v` is provably in-bounds / non-faulting even when
@@ -2720,7 +2526,6 @@ fn canonicalize_ptr_offset(func: &Function, mut ptr: ValueId, extra_off: u32) ->
 /// onto each loop exit edge.
 fn run_loop_scalar_promote(
     func: &mut Function,
-    _initial_dom: &DomTree,
     callees: &dyn CalleeProvider,
     stats: &mut LoopOptStats,
 ) {
@@ -2788,27 +2593,13 @@ fn run_loop_scalar_promote(
             continue;
         }
 
-        // Collect natural loop blocks.
-        let mut loop_blocks: HashSet<BlockId> = HashSet::default();
-        loop_blocks.insert(header);
-        let mut work = back_preds.clone();
-        let mut is_natural = true;
-        while let Some(b) = work.pop() {
-            if !dom.dominates(header, b) {
-                is_natural = false;
-                break;
-            }
-            if loop_blocks.insert(b) {
-                for &p in &preds[b.index()] {
-                    if !loop_blocks.contains(&p) {
-                        work.push(p);
-                    }
-                }
-            }
-        }
+        // Collect natural loop blocks (deterministic RPO order).
+        let Some(loop_blocks) = crate::util::collect_natural_loop(&preds, &dom, header, &back_preds)
+        else {
+            continue;
+        };
         let h_depth = func.blocks[header.index()].loop_depth;
-        if !is_natural
-            || loop_blocks.len() > 16
+        if loop_blocks.len() > 16
             || loop_blocks
                 .iter()
                 .any(|&lb| func.blocks[lb.index()].loop_depth > h_depth)
@@ -3780,7 +3571,6 @@ fn clone_spine_iteration(
 /// eliminate all bounds checks in `post_loops_cleanup` and unlock `run_store_merge`!
 fn run_const_trip_full_unroll(
     func: &mut Function,
-    _initial_dom: &DomTree,
     stats: &mut LoopOptStats,
 ) {
     if func.blocks.len() > 140 {
@@ -4205,7 +3995,6 @@ fn run_const_trip_full_unroll(
 /// the loop, all bounds checks, and unlocking 16-bit/32-bit `run_store_merge`!
 fn run_bounded_div_loop_unroll(
     func: &mut Function,
-    _initial_dom: &DomTree,
     stats: &mut LoopOptStats,
 ) {
     if func.blocks.len() > 140 {
@@ -4621,7 +4410,6 @@ fn run_bounded_div_loop_unroll(
 /// exposes `[base + iv + k*step]` addressing-mode displacement folding & 4-wide ILP!
 fn run_runtime_unroll_4x(
     func: &mut Function,
-    _initial_dom: &DomTree,
     runrolled_headers: &mut HashSet<BlockId>,
     stats: &mut LoopOptStats,
 ) {

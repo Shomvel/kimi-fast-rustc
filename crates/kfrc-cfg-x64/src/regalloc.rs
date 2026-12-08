@@ -76,8 +76,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     // 1. Scan linear instruction positions, collect per-block `use` / `def` bitsets,
     //    and collect ABI + 2-address + copy coalescing hints.
     let words = n_vregs.div_ceil(64);
-    let mut block_use = vec![vec![0u64; words]; n_blocks];
-    let mut block_def = vec![vec![0u64; words]; n_blocks];
+    let mut block_use = vec![0u64; n_blocks * words];
+    let mut block_def = vec![0u64; n_blocks * words];
     let mut block_start_pos = vec![0u32; n_blocks];
     let mut block_end_pos = vec![0u32; n_blocks];
     // Per-block touched `(first_pos, last_pos)` for exact per-block live-range segments!
@@ -599,7 +599,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     let w = i / 64;
                     let mask = 1u64 << (i % 64);
                     if block_tail_idx[bi] == usize::MAX && (local_def[w] & mask) == 0 {
-                        block_use[bi][w] |= mask;
+                        block_use[bi * words + w] |= mask;
                     }
                 }
             });
@@ -621,7 +621,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     let mask = 1u64 << (i % 64);
                     local_def[w] |= mask;
                     if block_tail_idx[bi] == usize::MAX {
-                        block_def[bi][w] |= mask;
+                        block_def[bi * words + w] |= mask;
                     }
                 }
             });
@@ -640,8 +640,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
     // 2. True backward block-level bitset liveness (`live_in` / `live_out`) + exact per-VReg
     //    sorted live-range segments (`live_ranges[i]`) preserving lifetime holes across cold blocks
     //    and sibling branches!
-    let mut live_in = vec![vec![0u64; words]; n_blocks];
-    let mut live_out = vec![vec![0u64; words]; n_blocks];
+    let mut live_in = vec![0u64; n_blocks * words];
+    let mut live_out = vec![0u64; n_blocks * words];
     let mut live_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_vregs];
     let push_seg = |segs: &mut Vec<(u32, u32)>, lo: u32, hi: u32| {
         if let Some(last) = segs.last_mut()
@@ -657,17 +657,19 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         loop {
             let mut changed = false;
             for bi in (0..n_blocks).rev() {
+                let b_base = bi * words;
                 let tstart = block_tail_idx[bi];
                 if tstart == usize::MAX {
                     for w in 0..words {
                         let mut out_w = 0u64;
                         for &si in &succs[bi] {
-                            out_w |= live_in[si][w];
+                            out_w |= live_in[si * words + w];
                         }
-                        let in_w = block_use[bi][w] | (out_w & !block_def[bi][w]);
-                        if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
-                            live_out[bi][w] = out_w;
-                            live_in[bi][w] = in_w;
+                        let in_w =
+                            block_use[b_base + w] | (out_w & !block_def[b_base + w]);
+                        if out_w != live_out[b_base + w] || in_w != live_in[b_base + w] {
+                            live_out[b_base + w] = out_w;
+                            live_in[b_base + w] = in_w;
                             changed = true;
                         }
                     }
@@ -675,7 +677,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     // Exact reverse intra-block transfer across post-branch edge copies so
                     // `BlockParam` defs emitted after `Jcc` NEVER leak backward into `live_in[bi]`!
                     if block_falls_through[bi] && bi + 1 < n_blocks {
-                        tail_live.copy_from_slice(&live_in[bi + 1]);
+                        let next_base = (bi + 1) * words;
+                        tail_live.copy_from_slice(&live_in[next_base..next_base + words]);
                     } else {
                         tail_live.fill(0);
                     }
@@ -683,7 +686,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                         match inst {
                             MInst::Jmp { target } => {
                                 if let Some(&ti) = label_to_idx.get(target) {
-                                    tail_live.copy_from_slice(&live_in[ti]);
+                                    let t_base = ti * words;
+                                    tail_live.copy_from_slice(&live_in[t_base..t_base + words]);
                                 } else {
                                     tail_live.fill(0);
                                 }
@@ -695,16 +699,18 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                                 tail_live.fill(0);
                                 for t in targets {
                                     if let Some(&ti) = label_to_idx.get(t) {
+                                        let t_base = ti * words;
                                         for w in 0..words {
-                                            tail_live[w] |= live_in[ti][w];
+                                            tail_live[w] |= live_in[t_base + w];
                                         }
                                     }
                                 }
                             }
                             MInst::Jcc { target, .. } => {
                                 if let Some(&ti) = label_to_idx.get(target) {
+                                    let t_base = ti * words;
                                     for w in 0..words {
-                                        tail_live[w] |= live_in[ti][w];
+                                        tail_live[w] |= live_in[t_base + w];
                                     }
                                 }
                             }
@@ -726,12 +732,13 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     for w in 0..words {
                         let mut out_w = 0u64;
                         for &si in &succs[bi] {
-                            out_w |= live_in[si][w];
+                            out_w |= live_in[si * words + w];
                         }
-                        let in_w = block_use[bi][w] | (tail_live[w] & !block_def[bi][w]);
-                        if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
-                            live_out[bi][w] = out_w;
-                            live_in[bi][w] = in_w;
+                        let in_w =
+                            block_use[b_base + w] | (tail_live[w] & !block_def[b_base + w]);
+                        if out_w != live_out[b_base + w] || in_w != live_in[b_base + w] {
+                            live_out[b_base + w] = out_w;
+                            live_in[b_base + w] = in_w;
                             changed = true;
                         }
                     }
@@ -742,12 +749,13 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             }
         }
         for bi in 0..n_blocks {
+            let b_base = bi * words;
             let bs = block_start_pos[bi];
             let be = block_end_pos[bi];
             let touches = &block_touches[bi];
             // Emit segments for all vregs live-in or live-out of block `bi`.
             for w in 0..words {
-                let mut bits_any = live_in[bi][w] | live_out[bi][w];
+                let mut bits_any = live_in[b_base + w] | live_out[b_base + w];
                 while bits_any != 0 {
                     let tz = bits_any.trailing_zeros() as usize;
                     let mask = 1u64 << tz;
@@ -756,8 +764,8 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     if i >= n_vregs {
                         continue;
                     }
-                    let is_in = (live_in[bi][w] & mask) != 0;
-                    let is_out = (live_out[bi][w] & mask) != 0;
+                    let is_in = (live_in[b_base + w] & mask) != 0;
+                    let is_out = (live_out[b_base + w] & mask) != 0;
                     let touch = touches.get(&(i as u32)).copied();
                     let seg_lo = if is_in {
                         bs - 1
@@ -779,7 +787,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 let i = vr_raw as usize;
                 let w = i / 64;
                 let mask = 1u64 << (i % 64);
-                if ((live_in[bi][w] | live_out[bi][w]) & mask) == 0 {
+                if ((live_in[b_base + w] | live_out[b_base + w]) & mask) == 0 {
                     push_seg(&mut live_ranges[i], lo, hi);
                 }
             }
@@ -1775,11 +1783,12 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
     };
 
     // 1. Compute per-block `use_bits` (upward-exposed reads) and `def_bits` (kills).
-    let mut use_bits = vec![vec![0u64; words]; n_blocks];
-    let mut def_bits = vec![vec![0u64; words]; n_blocks];
+    let mut use_bits = vec![0u64; n_blocks * words];
+    let mut def_bits = vec![0u64; n_blocks * words];
     for (bi, b) in mfunc.blocks.iter().enumerate() {
-        let u = &mut use_bits[bi];
-        let d = &mut def_bits[bi];
+        let base = bi * words;
+        let u = &mut use_bits[base..base + words];
+        let d = &mut def_bits[base..base + words];
         for inst in &b.insts {
             visit_inst_mem(inst, &mut |si, is_kill| {
                 let mask = 1u64 << (si & 63);
@@ -1793,20 +1802,21 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
     }
 
     // 2. Standard backward liveness fixpoint.
-    let mut live_in = vec![vec![0u64; words]; n_blocks];
-    let mut live_out = vec![vec![0u64; words]; n_blocks];
+    let mut live_in = vec![0u64; n_blocks * words];
+    let mut live_out = vec![0u64; n_blocks * words];
     for _ in 0..64 {
         let mut changed = false;
         for bi in (0..n_blocks).rev() {
+            let b_base = bi * words;
             for w in 0..words {
                 let mut out_w = 0u64;
                 for &s in &succs[bi] {
-                    out_w |= live_in[s][w];
+                    out_w |= live_in[s * words + w];
                 }
-                let in_w = use_bits[bi][w] | (out_w & !def_bits[bi][w]);
-                if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
-                    live_out[bi][w] = out_w;
-                    live_in[bi][w] = in_w;
+                let in_w = use_bits[b_base + w] | (out_w & !def_bits[b_base + w]);
+                if out_w != live_out[b_base + w] || in_w != live_in[b_base + w] {
+                    live_out[b_base + w] = out_w;
+                    live_in[b_base + w] = in_w;
                     changed = true;
                 }
             }
@@ -1819,7 +1829,8 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
     // 3. Backward sweep per block: delete any spill store to a dead spill slot.
     let mut live = vec![0u64; words];
     for (bi, b) in mfunc.blocks.iter_mut().enumerate() {
-        live.copy_from_slice(&live_out[bi]);
+        let b_base = bi * words;
+        live.copy_from_slice(&live_out[b_base..b_base + words]);
         let mut keep = vec![true; b.insts.len()];
         let mut removed_any = false;
         for (ii, inst) in b.insts.iter().enumerate().rev() {
@@ -2184,82 +2195,99 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
             break;
         }
 
+        // Bucket eligible blocks by their trailing instruction discriminant so we never scan
+        // unrelated pairs (`Ret` vs `Jmp` vs `CallDirect` vs `Trap`).
+        let mut buckets: Vec<(std::mem::Discriminant<MInst>, Vec<usize>)> = Vec::new();
+        for &bi in &eligible {
+            let disc = std::mem::discriminant(mfunc.blocks[bi].insts.last().unwrap());
+            if let Some((_, list)) = buckets.iter_mut().find(|(d, _)| *d == disc) {
+                list.push(bi);
+            } else {
+                buckets.push((disc, vec![bi]));
+            }
+        }
+
         // Find the `(canon_bi, suffix_len, matching_other_bis)` with maximum estimated byte savings.
         let mut best: Option<(usize, usize, usize, Vec<usize>)> = None; // (savings, canon, k, others)
 
-        for idx_a in 0..eligible.len() {
-            let bi = eligible[idx_a];
-            let a_insts = &mfunc.blocks[bi].insts;
-            let a_last = a_insts.last().unwrap();
-            let a_is_cold_or_div = mfunc.blocks[bi].is_cold || mfunc.blocks[bi].is_diverging;
-            // Quick scan for other blocks ending in the exact same last instruction.
-            let mut max_k = 0usize;
-            for &bj in &eligible[idx_a + 1..] {
-                let b_insts = &mfunc.blocks[bj].insts;
-                if b_insts.last() != Some(a_last) {
-                    continue;
-                }
-                let mut k = 1usize;
-                let limit = a_insts.len().min(b_insts.len());
-                while k < limit {
-                    let ai = &a_insts[a_insts.len() - 1 - k];
-                    let bi_inst = &b_insts[b_insts.len() - 1 - k];
-                    if ai == bi_inst && is_non_branch_phys_inst(ai) {
-                        k += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if k > max_k {
-                    max_k = k;
-                }
-            }
-            if max_k == 0 {
+        for (_, bucket) in &buckets {
+            if bucket.len() < 2 {
                 continue;
             }
-            // Test longest match, 2-inst panic/return tail, and 1-inst `ret`/tailcall/diverging call.
-            let tried_ks = [max_k, max_k.min(2), 1];
-            for k in tried_ks {
-                if k == 0 || k > a_insts.len() {
-                    continue;
-                }
-                if k == 1
-                    && !matches!(
-                        a_last,
-                        MInst::Ret { .. } | MInst::TailCallDirect { .. }
-                    )
-                    && !(a_is_cold_or_div && matches!(a_last, MInst::CallDirect { .. }))
-                {
-                    continue;
-                }
-                let suffix = &a_insts[a_insts.len() - k..];
-                let suffix_bytes: usize = suffix
-                    .iter()
-                    .map(|inst| est_phys_inst_bytes(inst, epilogue_bytes))
-                    .sum();
-                let min_bytes = if a_is_cold_or_div { 5 } else { 6 };
-                if suffix_bytes < min_bytes {
-                    continue;
-                }
-                let mut group = Vec::new();
-                for &bj in &eligible {
-                    if bj == bi {
+            for idx_a in 0..bucket.len() {
+                let bi = bucket[idx_a];
+                let a_insts = &mfunc.blocks[bi].insts;
+                let a_last = a_insts.last().unwrap();
+                let a_is_cold_or_div = mfunc.blocks[bi].is_cold || mfunc.blocks[bi].is_diverging;
+                // Quick scan within the same trailing-instruction bucket.
+                let mut max_k = 0usize;
+                for &bj in &bucket[idx_a + 1..] {
+                    let b_insts = &mfunc.blocks[bj].insts;
+                    if b_insts.last() != Some(a_last) {
                         continue;
                     }
-                    let b_insts = &mfunc.blocks[bj].insts;
-                    if b_insts.len() >= k && &b_insts[b_insts.len() - k..] == suffix {
-                        group.push(bj);
+                    let mut k = 1usize;
+                    let limit = a_insts.len().min(b_insts.len());
+                    while k < limit {
+                        let ai = &a_insts[a_insts.len() - 1 - k];
+                        let bi_inst = &b_insts[b_insts.len() - 1 - k];
+                        if ai == bi_inst && is_non_branch_phys_inst(ai) {
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k > max_k {
+                        max_k = k;
                     }
                 }
-                if group.is_empty() || (suffix_bytes == 5 && group.len() < 2) {
+                if max_k == 0 {
                     continue;
                 }
-                let savings = group.len() * suffix_bytes.saturating_sub(3);
-                if savings == 0 {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|b| savings > b.0) {
-                    best = Some((savings, bi, k, group));
+                // Test longest match, 2-inst panic/return tail, and 1-inst `ret`/tailcall/diverging call.
+                let tried_ks = [max_k, max_k.min(2), 1];
+                for k in tried_ks {
+                    if k == 0 || k > a_insts.len() {
+                        continue;
+                    }
+                    if k == 1
+                        && !matches!(
+                            a_last,
+                            MInst::Ret { .. } | MInst::TailCallDirect { .. }
+                        )
+                        && !(a_is_cold_or_div && matches!(a_last, MInst::CallDirect { .. }))
+                    {
+                        continue;
+                    }
+                    let suffix = &a_insts[a_insts.len() - k..];
+                    let suffix_bytes: usize = suffix
+                        .iter()
+                        .map(|inst| est_phys_inst_bytes(inst, epilogue_bytes))
+                        .sum();
+                    let min_bytes = if a_is_cold_or_div { 5 } else { 6 };
+                    if suffix_bytes < min_bytes {
+                        continue;
+                    }
+                    let mut group = Vec::new();
+                    for &bj in bucket {
+                        if bj == bi {
+                            continue;
+                        }
+                        let b_insts = &mfunc.blocks[bj].insts;
+                        if b_insts.len() >= k && &b_insts[b_insts.len() - k..] == suffix {
+                            group.push(bj);
+                        }
+                    }
+                    if group.is_empty() || (suffix_bytes == 5 && group.len() < 2) {
+                        continue;
+                    }
+                    let savings = group.len() * suffix_bytes.saturating_sub(3);
+                    if savings == 0 {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|b| savings > b.0) {
+                        best = Some((savings, bi, k, group));
+                    }
                 }
             }
         }
@@ -2957,20 +2985,12 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
             }
         }
     };
-    let caller_saved_mask: u16 = (1 << (PReg::Rax as u8))
-        | (1 << (PReg::Rcx as u8))
-        | (1 << (PReg::Rdx as u8))
-        | (1 << (PReg::Rsi as u8))
-        | (1 << (PReg::Rdi as u8))
-        | (1 << (PReg::R8 as u8))
-        | (1 << (PReg::R9 as u8))
-        | (1 << (PReg::R10 as u8))
-        | (1 << (PReg::R11 as u8));
+    let caller_saved_mask: u16 = PReg::CALLER_SAVED_MASK;
 
     let mut narrowed = Vec::with_capacity(out.len());
-    let len = out.len();
-    for i in 0..len {
-        let next_cc = out.get(i + 1).and_then(|ni| match *ni {
+    let mut iter = out.into_iter().peekable();
+    while let Some(mut cur) = iter.next() {
+        let next_cc = iter.peek().and_then(|ni| match *ni {
             MInst::Jcc { cc, .. } | MInst::SetCc { cc, .. } | MInst::CMov { cc, .. } => Some(cc),
             _ => None,
         });
@@ -2991,8 +3011,6 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                 crate::isel::CondCode::E | crate::isel::CondCode::Ne
             )
         });
-
-        let mut cur = out[i].clone();
         // Elide redundant `CmpRI { lhs, imm: 0, is_32 }` right after a flag-setting ALU op on `lhs`
         // when the immediately following instruction ONLY tests ZF (`E`/`Ne`)!
         if let MInst::CmpRI { lhs, imm: 0, is_32 } = cur
@@ -5180,239 +5198,17 @@ fn coalesce_block_parallel_copies(mfunc: &mut MFunc) {
 }
 
 fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
-    let mut visit = |r: Reg| {
+    inst.for_each_use_reg(|r| {
         if let Reg::Virt(v) = r {
             f(v);
         }
-    };
-    match inst {
-        MInst::MovImm { .. }
-        | MInst::SetCc { .. }
-        | MInst::LeaSymbol { .. }
-        | MInst::SlotAddr { .. }
-        | MInst::MovFromXmm { .. }
-        | MInst::MovHiFromXmm { .. }
-        | MInst::MovXmm { .. }
-        | MInst::FloatBinOpXmm { .. }
-        | MInst::FloatCmpXmm { .. }
-        | MInst::FloatUnaryXmm { .. }
-        | MInst::Simd128Xmm { .. }
-        | MInst::Jmp { .. }
-        | MInst::Jcc { .. }
-        | MInst::Ret { .. }
-        | MInst::MFence
-        | MInst::Trap
-        => {}
-        MInst::Mov { src, .. }
-        | MInst::Mov32 { src, .. }
-        | MInst::UnaryNeg { src, .. }
-        | MInst::UnaryNot { src, .. }
-        | MInst::MovToXmm { src, .. }
-        | MInst::MovHiToXmm { src, .. }
-        | MInst::FloatCastXmm { src, .. }
-        | MInst::BitOp { src, .. }
-        | MInst::Bswap { src, .. }
-        | MInst::RotateImm { src, .. } => {
-            visit(*src);
-        }
-        MInst::RotateCl { src, cnt, .. } => {
-            visit(*src);
-            visit(*cnt);
-        }
-        MInst::AluRR { lhs, rhs, .. }
-        | MInst::Div { lhs, rhs, .. }
-        | MInst::MulHi { lhs, rhs, .. }
-        | MInst::MulWide { lhs, rhs, .. }
-        | MInst::AddCarry { lhs, rhs, .. }
-        | MInst::AluOverflow { lhs, rhs, .. }
-        | MInst::AdcRR { lhs, rhs, .. } => {
-            visit(*lhs);
-            visit(*rhs);
-        }
-        MInst::ShrdImm { lo, hi, .. } => {
-            visit(*lo);
-            visit(*hi);
-        }
-        MInst::AluRI { lhs, .. } | MInst::AdcRI { lhs, .. } => visit(*lhs),
-        MInst::JumpTable { idx, .. } => visit(*idx),
-        MInst::CmpRR { lhs, rhs, .. } => {
-            visit(*lhs);
-            visit(*rhs);
-        }
-        MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => visit(*lhs),
-        MInst::CMov { src, fallback, .. } => {
-            visit(*src);
-            visit(*fallback);
-        }
-        MInst::Load { mem, .. }
-        | MInst::AtomicLoad { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::StoreVecWide { mem, .. }
-        | MInst::Lea { mem, .. }
-        | MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. } => {
-            visit(mem.base);
-            if let Some((ir, _)) = mem.index {
-                visit(ir);
-            }
-        }
-        MInst::CmpRM { reg, mem, .. } => {
-            visit(*reg);
-            visit(mem.base);
-            if let Some((ir, _)) = mem.index {
-                visit(ir);
-            }
-        }
-        MInst::AluRM { dst, mem, .. } => {
-            visit(*dst);
-            visit(mem.base);
-            if let Some((ir, _)) = mem.index {
-                visit(ir);
-            }
-        }
-        MInst::BroadcastVec256 { src, .. } => {
-            visit(*src);
-        }
-        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
-            visit(mem.base);
-            if let Some((ir, _)) = mem.index {
-                visit(ir);
-            }
-            visit(*src);
-        }
-        MInst::CallDirect { args, .. } | MInst::TailCallDirect { args, .. } => {
-            for &a in args {
-                visit(a);
-            }
-        }
-        MInst::CallIndirect { target, args, .. } => {
-            visit(*target);
-            for &a in args {
-                visit(a);
-            }
-        }
-        MInst::ParallelCopy(pairs) => {
-            for &(_, s) in pairs {
-                visit(s);
-            }
-        }
-        MInst::SimdWideXmm { rhs_mem, .. } => {
-            if let Some(mem) = rhs_mem {
-                visit(mem.base);
-                if let Some((ir, _)) = mem.index {
-                    visit(ir);
-                }
-            }
-        }
-        MInst::MovVecWide { .. } => {}
-    }
+    });
 }
 
 fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
-    let mut visit = |r: Reg| {
+    inst.for_each_def_reg(|r| {
         if let Reg::Virt(v) = r {
             f(v);
         }
-    };
-    match inst {
-        MInst::MovImm { dst, .. }
-        | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
-        | MInst::SlotAddr { dst, .. }
-        | MInst::Mov { dst, .. }
-        | MInst::Mov32 { dst, .. }
-        | MInst::UnaryNeg { dst, .. }
-        | MInst::UnaryNot { dst, .. }
-        | MInst::AluRR { dst, .. }
-        | MInst::AluRM { dst, .. }
-        | MInst::Div { dst, .. }
-        | MInst::MulHi { dst, .. }
-        | MInst::BitOp { dst, .. }
-        | MInst::Bswap { dst, .. }
-        | MInst::RotateImm { dst, .. }
-        | MInst::RotateCl { dst, .. }
-        | MInst::ShrdImm { dst, .. }
-        | MInst::AdcRR { dst, .. }
-        | MInst::AdcRI { dst, .. }
-        | MInst::AluRI { dst, .. }
-        | MInst::CMov { dst, .. }
-        | MInst::Load { dst, .. }
-        | MInst::AtomicLoad { dst, .. }
-        | MInst::Lea { dst, .. }
-        | MInst::MovFromXmm { dst, .. }
-        | MInst::MovHiFromXmm { dst, .. }
-        | MInst::FloatCmpXmm { dst, .. }
-        | MInst::FloatCastXmm { dst, .. } => visit(*dst),
-        MInst::JumpTable { tmp, .. } => visit(*tmp),
-        MInst::MulWide { dst_lo, dst_hi, .. } => {
-            visit(*dst_lo);
-            visit(*dst_hi);
-        }
-        MInst::AddCarry { dst_lo, carry, .. } => {
-            visit(*dst_lo);
-            if let Some(c) = carry {
-                visit(*c);
-            }
-        }
-        MInst::AluOverflow { dst, ovf, .. } => {
-            visit(*dst);
-            visit(*ovf);
-        }
-        MInst::Simd128Xmm { bitmask_dst, .. }
-        | MInst::SimdWideXmm { bitmask_dst, .. } => {
-            if let Some(d) = bitmask_dst {
-                visit(*d);
-            }
-        }
-        MInst::CallDirect { ret, ret2, .. } => {
-            if let Some(r) = ret {
-                visit(*r);
-            }
-            if let Some(r2) = ret2 {
-                visit(*r2);
-            }
-        }
-        MInst::CallIndirect { ret, ret2, .. } => {
-            if let Some(r) = ret {
-                visit(*r);
-            }
-            if let Some(r2) = ret2 {
-                visit(*r2);
-            }
-        }
-        MInst::ParallelCopy(pairs) => {
-            for &(d, _) in pairs {
-                visit(d);
-            }
-        }
-        MInst::CmpRR { .. }
-        | MInst::CmpRI { .. }
-        | MInst::TestRI { .. }
-        | MInst::CmpRM { .. }
-        | MInst::CmpMI { .. }
-        | MInst::Store { .. }
-        | MInst::AtomicStore { .. }
-        | MInst::StoreImm { .. }
-        | MInst::TailCallDirect { .. }
-        | MInst::Jmp { .. }
-        | MInst::Jcc { .. }
-        | MInst::Ret { .. }
-        | MInst::MFence
-        | MInst::MovToXmm { .. }
-        | MInst::MovHiToXmm { .. }
-        | MInst::MovXmm { .. }
-        | MInst::LoadXmm128 { .. }
-        | MInst::StoreXmm128 { .. }
-        | MInst::LoadVecWide { .. }
-        | MInst::BroadcastVec256 { .. }
-        | MInst::StoreVecWide { .. }
-        | MInst::MovVecWide { .. }
-       
-        | MInst::FloatBinOpXmm { .. }
-        | MInst::FloatUnaryXmm { .. }
-        | MInst::Trap
-        => {}
-    }
+    });
 }

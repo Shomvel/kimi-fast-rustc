@@ -1227,16 +1227,17 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                                 ac.src_ptr
                             } else {
                                 let src_ty = func.ty(src_v);
-                                let fa_id = ValueId(func.insts.len() as u32);
-                                func.insts.push(InstRec::new(
-                                    Opcode::FieldAddr,
-                                    ac.src_dom,
-                                    delta as u32,
-                                    ac.src_ptr.0,
-                                    0,
-                                ));
-                                func.tys.push(src_ty);
-                                func.facts.push(ValueFact::Unknown);
+                                let fa_id = func.alloc_inst(
+                                    InstRec::new(
+                                        Opcode::FieldAddr,
+                                        ac.src_dom,
+                                        delta as u32,
+                                        ac.src_ptr.0,
+                                        0,
+                                    ),
+                                    src_ty,
+                                    ValueFact::Unknown,
+                                );
                                 new_insts.push(fa_id);
                                 fa_id
                             };
@@ -1350,16 +1351,17 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                                     ac.src_ptr
                                 } else {
                                     let src_ty = func.ty(src_v);
-                                    let fa_id = ValueId(func.insts.len() as u32);
-                                    func.insts.push(InstRec::new(
-                                        Opcode::FieldAddr,
-                                        ac.src_dom,
-                                        delta as u32,
-                                        ac.src_ptr.0,
-                                        0,
-                                    ));
-                                    func.tys.push(src_ty);
-                                    func.facts.push(ValueFact::Unknown);
+                                    let fa_id = func.alloc_inst(
+                                        InstRec::new(
+                                            Opcode::FieldAddr,
+                                            ac.src_dom,
+                                            delta as u32,
+                                            ac.src_ptr.0,
+                                            0,
+                                        ),
+                                        src_ty,
+                                        ValueFact::Unknown,
+                                    );
                                     new_insts.push(fa_id);
                                     fa_id
                                 };
@@ -1386,16 +1388,17 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                                         ac.src_ptr
                                     } else {
                                         let op_ty = func.ty(op_v);
-                                        let fa_id = ValueId(func.insts.len() as u32);
-                                        func.insts.push(InstRec::new(
-                                            Opcode::FieldAddr,
-                                            ac.src_dom,
-                                            delta as u32,
-                                            ac.src_ptr.0,
-                                            0,
-                                        ));
-                                        func.tys.push(op_ty);
-                                        func.facts.push(ValueFact::Unknown);
+                                        let fa_id = func.alloc_inst(
+                                            InstRec::new(
+                                                Opcode::FieldAddr,
+                                                ac.src_dom,
+                                                delta as u32,
+                                                ac.src_ptr.0,
+                                                0,
+                                            ),
+                                            op_ty,
+                                            ValueFact::Unknown,
+                                        );
                                         new_insts.push(fa_id);
                                         fa_id
                                     };
@@ -2046,9 +2049,11 @@ fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut MemcpyOptStats
         .types
         .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
 
-    // 4. Apply rewrites in place per block: replace `CopyBytes` with direct `Store(dst + off, val)`
-    //    at the exact `CopyBytes` position, and delete the dead writes to the temporary slot.
-    for (bb, rewrites) in rewrites_by_block {
+    // 4. Apply rewrites in deterministic block order: replace `CopyBytes` with direct
+    //    `Store(dst + off, val)` at the exact `CopyBytes` position, and delete dead writes.
+    let mut sorted_rewrites: Vec<_> = rewrites_by_block.into_iter().collect();
+    sorted_rewrites.sort_by_key(|(bb, _)| bb.0);
+    for (bb, rewrites) in sorted_rewrites {
         let mut by_copy: HashMap<ValueId, (ValueId, Vec<SlotStore>)> = HashMap::default();
         for (cv, dv, stores) in rewrites {
             by_copy.insert(cv, (dv, stores));

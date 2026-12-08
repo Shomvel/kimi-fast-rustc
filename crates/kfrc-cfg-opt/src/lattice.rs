@@ -1016,6 +1016,16 @@ fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
     {
         return LatticeVal::range(vr.start() as u64, vr.end() as u64);
     }
+    if crate::util::is_thin_non_null_type(func, ty) {
+        return LatticeVal::Known {
+            known_zero: 0,
+            known_one: 0,
+            umin: 1,
+            umax: u64::MAX,
+            variant_mask: 0,
+            non_null: true,
+        };
+    }
     match func.types.table.shape(ty) {
         kfrc_body::TypeShape::Bool => LatticeVal::range(0, 1),
         kfrc_body::TypeShape::Char => LatticeVal::range(0, 0x10_FFFF),
@@ -1025,34 +1035,6 @@ fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
                 LatticeVal::range(0, (1u64 << bits) - 1)
             } else {
                 LatticeVal::Bottom
-            }
-        }
-        kfrc_body::TypeShape::Reference { .. }
-            if func.types.size_align(ty).is_some_and(|sa| sa.size <= 8) =>
-        {
-            LatticeVal::Known {
-                known_zero: 0,
-                known_one: 0,
-                umin: 1,
-                umax: u64::MAX,
-                variant_mask: 0,
-                non_null: true,
-            }
-        }
-        kfrc_body::TypeShape::Adt { name }
-            if func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
-                && (name.starts_with("core::ptr::non_null::NonNull<")
-                    || name.starts_with("alloc::boxed::Box<")
-                    || name.starts_with("core::num::nonzero::NonZero<")
-                    || name.starts_with("core::num::NonZero")) =>
-        {
-            LatticeVal::Known {
-                known_zero: 0,
-                known_one: 0,
-                umin: 1,
-                umax: u64::MAX,
-                variant_mask: 0,
-                non_null: true,
             }
         }
         _ => LatticeVal::Bottom,

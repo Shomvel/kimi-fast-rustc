@@ -22,28 +22,19 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     // Omit the `%rbp` frame pointer completely whenever `total_frame_bytes == 0` and no
     // instruction references `%rbp` (e.g. stack-passed args) — saving 5-13B per zero-frame fn!
     let uses_rbp_mem = mfunc.blocks.iter().any(|b| {
-        b.insts.iter().any(|inst| match inst {
-            MInst::Load { mem, .. }
-            | MInst::AtomicLoad { mem, .. }
-            | MInst::LoadXmm128 { mem, .. }
-            | MInst::LoadVecWide { mem, .. }
-            | MInst::Store { mem, .. }
-            | MInst::AtomicStore { mem, .. }
-            | MInst::StoreXmm128 { mem, .. }
-            | MInst::StoreVecWide { mem, .. }
-            | MInst::StoreImm { mem, .. }
-            | MInst::Lea { mem, .. }
-            | MInst::CmpRM { mem, .. }
-            | MInst::CmpMI { mem, .. }
-            | MInst::AluRM { mem, .. }
-            | MInst::SimdWideXmm {
-                rhs_mem: Some(mem), ..
-            } => {
-                mem.base == Reg::Phys(PReg::Rbp)
-                    || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
+        b.insts.iter().any(|inst| {
+            if matches!(inst, MInst::SlotAddr { .. }) {
+                return true;
             }
-            MInst::SlotAddr { .. } => true,
-            _ => false,
+            let mut found = false;
+            inst.for_each_mem_op(|mem| {
+                if mem.base == Reg::Phys(PReg::Rbp)
+                    || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
+                {
+                    found = true;
+                }
+            });
+            found
         })
     });
     let uses_wide_vec = mfunc.blocks.iter().any(|b| {
@@ -110,19 +101,22 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     let mut fixups: Vec<(usize, u32, usize, bool)> = Vec::new();
     let mut jump_tables: Vec<(usize, Vec<u32>)> = Vec::new();
 
+    let aligned_frame_sub_bytes = {
+        let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
+        if (mfunc.total_frame_bytes + pushed_bytes).is_multiple_of(16) {
+            mfunc.total_frame_bytes
+        } else {
+            mfunc.total_frame_bytes + 8
+        }
+    };
+
     let emit_epilogue_body = |bytes: &mut Vec<u8>, is_tail: bool| {
         if needs_rbp_frame {
-            let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
-            let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
-                mfunc.total_frame_bytes
-            } else {
-                mfunc.total_frame_bytes + 8
-            };
             for &cs in mfunc.used_callee_saved.iter().rev() {
                 emit_pop(bytes, cs);
             }
-            if sub_bytes > 0 {
-                emit_add_rsp_imm(bytes, sub_bytes as i32);
+            if aligned_frame_sub_bytes > 0 {
+                emit_add_rsp_imm(bytes, aligned_frame_sub_bytes as i32);
             }
             emit_pop(bytes, PReg::Rbp);
         } else {
@@ -172,99 +166,59 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
     }
 
-    loop {
-        bytes.clear();
-        relocations.clear();
-        label_offsets.clear();
-        fixups.clear();
-        jump_tables.clear();
-        let mut branch_idx = 0usize;
-        let mut rets_seen = 0usize;
-
-        let emit_prologue_body = |bytes: &mut Vec<u8>| {
-            if needs_rbp_frame {
-                emit_push(bytes, PReg::Rbp);
-                emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
-                let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
-                let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
-                    mfunc.total_frame_bytes
+    // Hoist loop-invariant per-block alignment, shrink-wrap remapped bb0, and flag-liveness tables
+    // out of the `rel8` branch-relaxation loop!
+    let block_want_align: Vec<Option<usize>> = mfunc
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, block)| {
+            if !align_loop_header[bi] {
+                return None;
+            }
+            let is_simd_loop = block.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    MInst::Simd128Xmm { .. }
+                        | MInst::LoadXmm128 { .. }
+                        | MInst::StoreXmm128 { .. }
+                        | MInst::SimdWideXmm { .. }
+                        | MInst::LoadVecWide { .. }
+                        | MInst::BroadcastVec256 { .. }
+                )
+            });
+            Some(
+                if is_simd_loop && block.loop_depth == max_loop_depth && block.insts.len() <= 24 {
+                    32usize
                 } else {
-                    mfunc.total_frame_bytes + 8
-                };
-                if sub_bytes > 0 {
-                    emit_sub_rsp_imm(bytes, sub_bytes as i32);
-                }
-                for &cs in &mfunc.used_callee_saved {
-                    emit_push(bytes, cs);
-                }
-            } else {
-                if has_cs {
-                    for &cs in &mfunc.used_callee_saved {
-                        emit_push(bytes, cs);
-                    }
-                }
-                if need_no_rbp_align {
-                    emit_push(bytes, PReg::Rax);
-                }
-            }
-        };
+                    16usize
+                },
+            )
+        })
+        .collect();
 
-        // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
-        if prologue_at_bi.is_none() {
-            emit_prologue_body(&mut bytes);
+    let sw_bb0_insts: Option<Vec<MInst>> = shrink_wrap.as_ref().and_then(|sw| {
+        if sw.sunk_entry_moves.is_empty() || mfunc.blocks.is_empty() {
+            return None;
         }
+        let skip = sw.sunk_entry_moves.len();
+        Some(
+            mfunc.blocks[0].insts[skip..]
+                .iter()
+                .map(|i| remap_shrinkwrap_inst(i, &sw.sunk_entry_moves))
+                .collect(),
+        )
+    });
 
-        for (bi, block) in mfunc.blocks.iter().enumerate() {
-            if align_loop_header[bi] {
-                let is_simd_loop = block.insts.iter().any(|i| {
-                    matches!(
-                        i,
-                        MInst::Simd128Xmm { .. }
-                            | MInst::LoadXmm128 { .. }
-                            | MInst::StoreXmm128 { .. }
-                            | MInst::SimdWideXmm { .. }
-                            | MInst::LoadVecWide { .. }
-                            | MInst::BroadcastVec256 { .. }
-                    )
-                });
-                let want_align =
-                    if is_simd_loop && block.loop_depth == max_loop_depth && block.insts.len() <= 24 {
-                        32usize
-                    } else {
-                        16usize
-                    };
-                let rem = bytes.len() & (want_align - 1);
-                if rem != 0 {
-                    let pad = want_align - rem;
-                    if pad <= 8 || block.loop_depth == max_loop_depth {
-                        emit_nop_padding(&mut bytes, pad);
-                    }
-                }
-            }
-            label_offsets.insert(block.label, bytes.len());
-            if prologue_at_bi == Some(bi) {
-                emit_prologue_body(&mut bytes);
-                if let Some(ref sw) = shrink_wrap {
-                    for &(cs, arg) in &sw.sunk_entry_moves {
-                        emit_mov_rr(&mut bytes, cs, arg);
-                    }
-                }
-            }
-            let sw_skip_prefix = if bi == 0 {
-                shrink_wrap.as_ref().map_or(0, |p| p.sunk_entry_moves.len())
-            } else {
-                0
-            };
-            let sw_remap_buf: Vec<MInst>;
+    let block_flags_live: Vec<Vec<bool>> = mfunc
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, block)| {
             let block_insts: &[MInst] = if bi == 0
-                && let Some(ref sw) = shrink_wrap
-                && !sw.sunk_entry_moves.is_empty()
+                && let Some(ref sw_insts) = sw_bb0_insts
             {
-                sw_remap_buf = block.insts[sw_skip_prefix..]
-                    .iter()
-                    .map(|i| remap_shrinkwrap_inst(i, &sw.sunk_entry_moves))
-                    .collect();
-                &sw_remap_buf
+                sw_insts
             } else {
                 &block.insts
             };
@@ -309,6 +263,73 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     _ => {}
                 }
             }
+            flags_live
+        })
+        .collect();
+
+    loop {
+        bytes.clear();
+        relocations.clear();
+        label_offsets.clear();
+        fixups.clear();
+        jump_tables.clear();
+        let mut branch_idx = 0usize;
+        let mut rets_seen = 0usize;
+
+        let emit_prologue_body = |bytes: &mut Vec<u8>| {
+            if needs_rbp_frame {
+                emit_push(bytes, PReg::Rbp);
+                emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
+                if aligned_frame_sub_bytes > 0 {
+                    emit_sub_rsp_imm(bytes, aligned_frame_sub_bytes as i32);
+                }
+                for &cs in &mfunc.used_callee_saved {
+                    emit_push(bytes, cs);
+                }
+            } else {
+                if has_cs {
+                    for &cs in &mfunc.used_callee_saved {
+                        emit_push(bytes, cs);
+                    }
+                }
+                if need_no_rbp_align {
+                    emit_push(bytes, PReg::Rax);
+                }
+            }
+        };
+
+        // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
+        if prologue_at_bi.is_none() {
+            emit_prologue_body(&mut bytes);
+        }
+
+        for (bi, block) in mfunc.blocks.iter().enumerate() {
+            if let Some(want_align) = block_want_align[bi] {
+                let rem = bytes.len() & (want_align - 1);
+                if rem != 0 {
+                    let pad = want_align - rem;
+                    if pad <= 8 || block.loop_depth == max_loop_depth {
+                        emit_nop_padding(&mut bytes, pad);
+                    }
+                }
+            }
+            label_offsets.insert(block.label, bytes.len());
+            if prologue_at_bi == Some(bi) {
+                emit_prologue_body(&mut bytes);
+                if let Some(ref sw) = shrink_wrap {
+                    for &(cs, arg) in &sw.sunk_entry_moves {
+                        emit_mov_rr(&mut bytes, cs, arg);
+                    }
+                }
+            }
+            let block_insts: &[MInst] = if bi == 0
+                && let Some(ref sw_insts) = sw_bb0_insts
+            {
+                sw_insts
+            } else {
+                &block.insts
+            };
+            let flags_live = &block_flags_live[bi];
             for (inst_idx, inst) in block_insts.iter().enumerate() {
                 match inst {
                 MInst::MovImm { dst, imm } => {
@@ -3007,30 +3028,7 @@ fn emit_modrm_sib_disp(
     idx: Option<(u8, u8)>,
     disp: i32,
 ) {
-    let needs_disp0_workaround = (base & 7) == 5 && disp == 0;
-    let (md, disp_bytes) = if disp == 0 && !needs_disp0_workaround {
-        (0u8, 0usize)
-    } else if i8::try_from(disp).is_ok() {
-        (1u8, 1usize)
-    } else {
-        (2u8, 4usize)
-    };
-
-    if let Some((ir, sc)) = idx {
-        bytes.push(modrm(md, reg, 4)); // SIB escape
-        bytes.push(sib(sc, ir, base));
-    } else if (base & 7) == 4 {
-        bytes.push(modrm(md, reg, 4));
-        bytes.push(sib(1, 4, base));
-    } else {
-        bytes.push(modrm(md, reg, base));
-    }
-
-    match disp_bytes {
-        1 => bytes.push((disp as i8) as u8),
-        4 => bytes.extend_from_slice(&disp.to_le_bytes()),
-        _ => {}
-    }
+    emit_modrm_mem(bytes, reg, base, idx, disp, false);
 }
 
 fn cc_code(cc: CondCode) -> u8 {

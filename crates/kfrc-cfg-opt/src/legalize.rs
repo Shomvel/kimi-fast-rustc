@@ -11,7 +11,7 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape, UnaryOp}
 
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, FuncFlags, Function, InstRec, Opcode, RangeU32, Terminator,
+    BlockId, ConstData, DomTree, FuncFlags, Function, InstRec, Opcode, Terminator,
     ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop, encode_cast,
     encode_unop, inst_flags,
 };
@@ -853,118 +853,12 @@ fn remap_single_inst(func: &mut Function, v: ValueId, map: &HashMap<ValueId, Val
     if map.is_empty() {
         return;
     }
-    let sub = |raw: u32| -> u32 {
-        let mut cur = ValueId(raw);
-        while let Some(&nv) = map.get(&cur) {
-            if nv == cur {
-                break;
-            }
-            cur = nv;
-        }
-        cur.0
-    };
-    let rec = func.insts[v.index()];
-    if rec.op.uses_extra_slice() {
-        let start = rec.a as usize;
-        let end = start + rec.b as usize;
-        for slot in &mut func.extra[start..end] {
-            *slot = sub(*slot);
-        }
-    } else {
-        let r = &mut func.insts[v.index()];
-        match r.op {
-            Opcode::Select => {
-                r.aux = sub(r.aux);
-                r.a = sub(r.a);
-                r.b = sub(r.b);
-            }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::PackWords
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::HeapFree => {
-                r.a = sub(r.a);
-                r.b = sub(r.b);
-            }
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::Cast
-            | Opcode::UnaryOp
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::ExtractWord
-            | Opcode::Assume
-            | Opcode::Escape => {
-                r.a = sub(r.a);
-            }
-            _ => {}
-        }
-    }
+    func.remap_inst_operands(v, |op| crate::util::resolve_remap_chain(map, op));
 }
 
 fn remap_term(func: &mut Function, bb: BlockId, map: &HashMap<ValueId, ValueId>) {
     if map.is_empty() {
         return;
     }
-    let remap_range = |func: &mut Function, range: RangeU32| {
-        let start = range.start as usize;
-        let end = start + range.len as usize;
-        for slot in &mut func.edge_args[start..end] {
-            if let Some(&nv) = map.get(slot) {
-                *slot = nv;
-            }
-        }
-    };
-    let term = func.blocks[bb.index()].term.clone();
-    match term {
-        Terminator::Goto(t) => remap_range(func, t.args),
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            if let Some(&nc) = map.get(&cond)
-                && let Terminator::Branch { cond: c_mut, .. } =
-                    &mut func.blocks[bb.index()].term
-            {
-                *c_mut = nc;
-            }
-            remap_range(func, then_target.args);
-            remap_range(func, else_target.args);
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            if let Some(&nd) = map.get(&discriminant)
-                && let Terminator::Switch {
-                    discriminant: d_mut,
-                    ..
-                } = &mut func.blocks[bb.index()].term
-            {
-                *d_mut = nd;
-            }
-            for &(_, t) in &cases {
-                remap_range(func, t.args);
-            }
-            remap_range(func, otherwise.args);
-        }
-        Terminator::Return(Some(rv)) => {
-            if let Some(&nrv) = map.get(&rv) {
-                func.blocks[bb.index()].term = Terminator::Return(Some(nrv));
-            }
-        }
-        _ => {}
-    }
+    func.remap_term_operands(bb, |op| crate::util::resolve_remap_chain(map, op));
 }

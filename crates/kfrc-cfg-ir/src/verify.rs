@@ -27,6 +27,10 @@ impl std::error::Error for VerifyError {}
 
 /// Verify structural integrity, block-argument arities, and SSA dominance.
 pub fn verify_function(func: &Function) -> Result<(), VerifyError> {
+    verify_function_with_dom(func).map(|_| ())
+}
+
+fn verify_function_with_dom(func: &Function) -> Result<DomTree, VerifyError> {
     if func.blocks.is_empty() {
         return Err(VerifyError {
             block: None,
@@ -227,14 +231,14 @@ pub fn verify_function(func: &Function) -> Result<(), VerifyError> {
         }
     }
 
-    Ok(())
+    Ok(dom)
 }
 
 /// Strict per-pass verifier (`KFRC_VERIFY_EACH_PASS=1`): checks structural & SSA dominance
 /// invariants PLUS fresh `DomTree`/CFG metadata consistency (back-edge `has_loops`, `deref_args`
 /// length, callee/slot/const indices).
 pub fn verify_function_strict(func: &Function) -> Result<(), VerifyError> {
-    verify_function(func)?;
+    let dom = verify_function_with_dom(func)?;
 
     if !func.deref_args.is_empty() && func.deref_args.len() != func.param_values.len() {
         return Err(VerifyError {
@@ -283,8 +287,7 @@ pub fn verify_function_strict(func: &Function) -> Result<(), VerifyError> {
         }
     }
 
-    // Verify `has_loops` consistency against fresh RPO back-edge detection.
-    let dom = DomTree::build(func);
+    // Verify `has_loops` consistency against fresh RPO back-edge detection (reusing `dom`).
     let mut actual_has_back_edge = false;
     for &bb in &dom.rpo {
         let bb_pos = dom.rpo_pos[bb.index()];

@@ -68,6 +68,7 @@ pub enum EvalError {
     TypeMismatch(String),
     MemoryOutOfBounds(u64),
     UnknownCallee(String),
+    Unsupported(String),
 }
 
 impl fmt::Display for EvalError {
@@ -645,7 +646,12 @@ fn eval_with_memory(
                                 }
                             }
                         }
-                        _ => 0,
+                        other => {
+                            return Err(EvalError::Unsupported(format!(
+                                "integer intrinsic {other:?} (arity {})",
+                                ops.len()
+                            )));
+                        }
                     };
                     EvalValue::Scalar(res)
                 }
@@ -722,10 +728,14 @@ fn eval_with_memory(
                             let w = a128 as u64;
                             EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
                         }
-                        _ => EvalValue::Unit,
+                        other => {
+                            return Err(EvalError::Unsupported(format!("simd128 op {other:?}")));
+                        }
                     }
                 }
-                _ => EvalValue::Unit,
+                other => {
+                    return Err(EvalError::Unsupported(format!("opcode {other:?}")));
+                }
             };
             vals[v.index()] = Some(result);
         }

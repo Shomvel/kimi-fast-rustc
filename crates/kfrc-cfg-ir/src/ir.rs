@@ -771,6 +771,24 @@ impl Function {
         id
     }
 
+    /// Append a new entry parameter, keeping `param_values`, `param_tys`, and `deref_args` in sync.
+    #[inline]
+    pub fn add_param(&mut self, ty: TyId, fact: ValueFact, deref_bytes: u32) -> ValueId {
+        let idx = self.param_values.len() as u32;
+        let id = self.alloc_inst(
+            InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
+            ty,
+            fact,
+        );
+        self.param_values.push(id);
+        self.param_tys.push(ty);
+        if !self.deref_args.is_empty() || deref_bytes > 0 {
+            self.deref_args.resize(idx as usize, 0);
+            self.deref_args.push(deref_bytes);
+        }
+        id
+    }
+
     #[inline]
     pub fn inst(&self, v: ValueId) -> InstRec {
         self.insts[v.index()]
@@ -860,11 +878,116 @@ impl Function {
         }
     }
 
+    /// Rewrite every operand `ValueId` referenced by instruction `v` in place.
+    /// Single source of truth mirroring `for_each_operand`.
+    pub fn remap_inst_operands(&mut self, v: ValueId, mut f: impl FnMut(ValueId) -> ValueId) {
+        let mut rec = self.insts[v.index()];
+        match rec.op {
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::SymbolAddr
+            | Opcode::TlsAddr
+            | Opcode::SlotAddr => return,
+            Opcode::Copy
+            | Opcode::Opaque
+            | Opcode::UnaryOp
+            | Opcode::Cast
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::FieldAddr
+            | Opcode::Load
+            | Opcode::Escape
+            | Opcode::Assume
+            | Opcode::ExtractWord => {
+                rec.a = f(ValueId(rec.a)).0;
+            }
+            Opcode::BinOp
+            | Opcode::CheckedBinOp
+            | Opcode::UpdateField
+            | Opcode::MakeSlice
+            | Opcode::IndexAddr
+            | Opcode::Store
+            | Opcode::BoundsCheck
+            | Opcode::HeapAlloc
+            | Opcode::HeapFree
+            | Opcode::PackWords => {
+                rec.a = f(ValueId(rec.a)).0;
+                rec.b = f(ValueId(rec.b)).0;
+            }
+            Opcode::Select => {
+                rec.aux = f(ValueId(rec.aux)).0;
+                rec.a = f(ValueId(rec.a)).0;
+                rec.b = f(ValueId(rec.b)).0;
+            }
+            Opcode::IntIntrinsic
+            | Opcode::FloatIntrinsic
+            | Opcode::Simd128
+            | Opcode::SimdWide
+            | Opcode::MakeAggregate
+            | Opcode::MakeVariant
+            | Opcode::CopyBytes
+            | Opcode::Call
+            | Opcode::CallIndirect => {
+                let start = rec.a as usize;
+                let end = start + rec.b as usize;
+                for slot in &mut self.extra[start..end] {
+                    *slot = f(ValueId(*slot)).0;
+                }
+                return;
+            }
+        }
+        self.insts[v.index()] = rec;
+    }
+
+    /// Rewrite every operand `ValueId` referenced by block `bb`'s terminator (and its edge args).
+    pub fn remap_term_operands(&mut self, bb: BlockId, mut f: impl FnMut(ValueId) -> ValueId) {
+        let block = &mut self.blocks[bb.index()];
+        match &mut block.term {
+            Terminator::Branch { cond, .. } => *cond = f(*cond),
+            Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
+            Terminator::Return(Some(v)) => *v = f(*v),
+            _ => {}
+        }
+        let edge_args = &mut self.edge_args;
+        block.term.for_each_target(|t| {
+            let s = t.args.start as usize;
+            let e = s + t.args.len as usize;
+            for arg in &mut edge_args[s..e] {
+                if arg.is_valid() {
+                    *arg = f(*arg);
+                }
+            }
+        });
+    }
+
+    /// Rewrite every operand across all live instructions, terminators, and edge arguments.
+    pub fn remap_all_operands(&mut self, mut f: impl FnMut(ValueId) -> ValueId) {
+        for i in 0..self.insts.len() {
+            if !self.insts[i].is_dead() {
+                self.remap_inst_operands(ValueId(i as u32), &mut f);
+            }
+        }
+        for arg in &mut self.edge_args {
+            if arg.is_valid() {
+                *arg = f(*arg);
+            }
+        }
+        for block in &mut self.blocks {
+            match &mut block.term {
+                Terminator::Branch { cond, .. } => *cond = f(*cond),
+                Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
+                Terminator::Return(Some(v)) => *v = f(*v),
+                _ => {}
+            }
+        }
+    }
+
     /// Recompute exact saturating 1-byte use counts for all live instructions and terminators.
     pub fn recompute_uses(&mut self) {
-        for rec in &mut self.insts {
-            rec.uses = 0;
-        }
         let rpo = self.compute_rpo();
         let mut counts = vec![0u8; self.insts.len()];
         for &bb in &rpo {
@@ -987,9 +1110,10 @@ impl Function {
         }
         self.has_loops = has_loops;
 
+        let preds = self.predecessors();
+
         // Mark natural loop bodies by walking predecessors from back-edge tail to header.
         if has_loops {
-            let preds = self.predecessors();
             for (tail, header) in back_edges {
                 let mut in_loop = vec![false; self.blocks.len()];
                 in_loop[header.index()] = true;
@@ -1015,7 +1139,6 @@ impl Function {
         }
 
         // 2. Flow-sensitive escape dataflow (monotone bitwise OR over RPO until fixpoint).
-        let preds = self.predecessors();
         for b in &mut self.blocks {
             b.escape_in = EscapeState::EMPTY;
             b.escape_out = EscapeState::EMPTY;
@@ -1195,23 +1318,32 @@ impl Function {
     }
 
     /// Return the integer bit-width and signedness of a scalar `TyId`, if applicable.
+    /// Scalar integer/pointer width in bits and signedness, if `ty` is a scalar integer/pointer.
     pub fn scalar_int_info(&self, ty: TyId) -> Option<(u8, bool)> {
-        match self.types.table.shape(ty) {
-            TypeShape::Bool => Some((1, false)),
-            TypeShape::Char => Some((32, false)),
-            TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),
-            TypeShape::Reference { .. }
-            | TypeShape::RawPointer { .. }
-            | TypeShape::PlaceAddress { .. } => {
-                if self.types.semantic().is_product(ty) {
-                    None
-                } else {
-                    Some((64, false))
-                }
-            }
-            _ => None,
-        }
+        scalar_int_info_in(&self.types, ty)
     }
+}
+
+/// Scalar integer/pointer width in bits and signedness from a `RecordedTypes` table.
+pub fn scalar_int_info_in(types: &RecordedTypes, ty: TyId) -> Option<(u8, bool)> {
+    match types.table.shape(ty) {
+        TypeShape::Bool => Some((1, false)),
+        TypeShape::Char => Some((32, false)),
+        TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),
+        TypeShape::Reference { .. }
+        | TypeShape::RawPointer { .. }
+        | TypeShape::PlaceAddress { .. } => {
+            if types.semantic().is_product(ty) {
+                None
+            } else {
+                Some((64, false))
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Function {
 }
 
 /// Cooper-Harvey-Kennedy fast iterative dominator tree over RPO blocks.

@@ -4,7 +4,7 @@
 //! conservative read/write barriers so the optimizer never drops, forwards, merges, or reorders
 //! them. Only referenced routines are emitted into the final ELF object.
 
-use kfrc_body::EncodedFunction;
+use kfrc_body::{CodeRelocation, CodeRelocationKind, EncodedFunction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicOperation {
@@ -330,6 +330,22 @@ pub fn lower_clmul_u64(symbol: &str) -> EncodedFunction {
         bytes: CODE.to_vec(),
         align: 16,
         relocations: Vec::new(),
+    }
+}
+
+/// Emit a 5-byte x86-64 `jmp rel32` tail-call thunk (`0xE9 rel32`) targeting `target_symbol`
+/// (used for Safe ICF identical-body deduplication).
+pub fn emit_tail_jmp_thunk(symbol: &str, target_symbol: &str) -> EncodedFunction {
+    EncodedFunction {
+        symbol: symbol.to_owned(),
+        bytes: vec![0xE9, 0x00, 0x00, 0x00, 0x00],
+        relocations: vec![CodeRelocation {
+            offset: 1,
+            kind: CodeRelocationKind::Call,
+            target: target_symbol.to_owned(),
+            addend: -4,
+        }],
+        align: 16,
     }
 }
 

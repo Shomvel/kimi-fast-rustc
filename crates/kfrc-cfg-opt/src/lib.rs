@@ -14,6 +14,7 @@ pub mod lattice;
 pub mod legalize;
 pub mod loops;
 pub mod memcpyopt;
+pub(crate) mod util;
 
 pub use kfrc_cfg_ir::PassEnv;
 

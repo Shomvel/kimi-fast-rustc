@@ -508,10 +508,13 @@ pub fn fused_forward_reduce(
                     let has_const_or_variant = arg_const_mask != 0;
                     let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
                     let in_cold = input.blocks[old_bb.index()].is_cold;
-                    let summary = callees
-                        .get_summary(&callee_sym)
-                        .cloned()
-                        .unwrap_or_else(|| FunctionSummary::compute(callee_fn));
+                    let owned_summary;
+                    let summary = if let Some(s) = callees.get_summary(&callee_sym) {
+                        s
+                    } else {
+                        owned_summary = FunctionSummary::compute(callee_fn);
+                        &owned_summary
+                    };
 
                     let is_always_inline = callees.is_always_inline(&callee_sym);
                     let is_hint_inline = callees.is_hint_inline(&callee_sym);
@@ -1473,7 +1476,7 @@ pub fn cleanup_layout_cfg(func: &mut Function) {
     merge_linear_blocks(func);
 }
 
-fn known_discriminant_of(func: &Function, v: ValueId) -> Option<u64> {
+fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -> Option<u64> {
     let mut cur = v;
     for _ in 0..4 {
         let rec = func.inst(cur);
@@ -1501,149 +1504,56 @@ fn known_discriminant_of(func: &Function, v: ValueId) -> Option<u64> {
             .semantic()
             .discriminant(func.ty(cur), var)
             .unwrap_or(u128::from(var));
-        return Some(disc as u64);
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc));
     }
     if rec.op == Opcode::PackWords
         && let Some(tag_c) = const_scalar_of(func, ValueId(rec.a))
         && let Some(el) = func.types.enums.get(&func.ty(cur))
         && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
     {
-        return Some(tag_c);
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(
+            func,
+            dst_ty,
+            u128::from(tag_c),
+        ));
     }
     if let Some(c) = const_scalar_of(func, cur) {
         let cur_ty = func.ty(cur);
         if let Some(el) = func.types.enums.get(&cur_ty) {
             return match &el.encoding {
-                kfrc_body::TagEncoding::Single { discriminant, .. } => Some(*discriminant as u64),
-                kfrc_body::TagEncoding::Direct { .. } => Some(c),
+                kfrc_body::TagEncoding::Single { discriminant, .. } => Some(
+                    kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, *discriminant),
+                ),
+                kfrc_body::TagEncoding::Direct { .. } => Some(
+                    kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(c)),
+                ),
                 kfrc_body::TagEncoding::Empty => None,
                 kfrc_body::TagEncoding::Niche { .. } => {
                     kfrc_cfg_ir::abi::decode_niche_variant(&func.types, cur_ty, u128::from(c))
-                        .map(|(_, d)| d)
+                        .map(|(_, d)| {
+                            kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(d))
+                        })
                 }
             };
         }
-        return Some(c);
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(
+            func,
+            dst_ty,
+            u128::from(c),
+        ));
     }
     None
 }
 
 fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: ValueId, new_v: ValueId) {
+    let sub = |v: ValueId| if v == old_v { new_v } else { v };
     let insts = func.blocks[bb.index()].insts.clone();
     for v in insts {
-        let rec = func.insts[v.index()];
-        if rec.is_dead() {
-            continue;
-        }
-        if rec.op.uses_extra_slice() {
-            let start = rec.a as usize;
-            let end = start + rec.b as usize;
-            for slot in &mut func.extra[start..end] {
-                if *slot == old_v.0 {
-                    *slot = new_v.0;
-                }
-            }
-        } else {
-            let r = &mut func.insts[v.index()];
-            match r.op {
-                Opcode::Select => {
-                    if r.aux == old_v.0 {
-                        r.aux = new_v.0;
-                    }
-                    if r.a == old_v.0 {
-                        r.a = new_v.0;
-                    }
-                    if r.b == old_v.0 {
-                        r.b = new_v.0;
-                    }
-                }
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::UpdateField
-                | Opcode::MakeSlice
-                | Opcode::PackWords
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
-                | Opcode::HeapFree => {
-                    if r.a == old_v.0 {
-                        r.a = new_v.0;
-                    }
-                    if r.b == old_v.0 {
-                        r.b = new_v.0;
-                    }
-                }
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::Field
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::FieldAddr
-                | Opcode::Load
-                | Opcode::ExtractWord
-                | Opcode::Assume
-                | Opcode::Escape => {
-                    if r.a == old_v.0 {
-                        r.a = new_v.0;
-                    }
-                }
-                _ => {}
-            }
+        if !func.insts[v.index()].is_dead() {
+            func.remap_inst_operands(v, sub);
         }
     }
-    let mut term = std::mem::replace(
-        &mut func.blocks[bb.index()].term,
-        Terminator::Unreachable,
-    );
-    let mut rw_t = |t: &mut JumpTarget| {
-        let args = func.edge_arg_slice(t.args);
-        if args.contains(&old_v) {
-            let mapped: Vec<ValueId> = args
-                .iter()
-                .map(|&a| if a == old_v { new_v } else { a })
-                .collect();
-            t.args = func.push_edge_args(&mapped);
-        }
-    };
-    match &mut term {
-        Terminator::Goto(t) => rw_t(t),
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            if *cond == old_v {
-                *cond = new_v;
-            }
-            rw_t(then_target);
-            rw_t(else_target);
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            if *discriminant == old_v {
-                *discriminant = new_v;
-            }
-            for (_, t) in cases {
-                rw_t(t);
-            }
-            rw_t(otherwise);
-        }
-        Terminator::Return(Some(rv)) => {
-            if *rv == old_v {
-                *rv = new_v;
-            }
-        }
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    func.blocks[bb.index()].term = term;
+    func.remap_term_operands(bb, sub);
 }
 
 /// SSA-dominance-preserving jump threading for `Option`/`Result`/`ControlFlow` discriminant
@@ -1789,7 +1699,7 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
             //     — matches EVERY Rust niche-optimized `Option<&T>` / `Option<&[u8]>` iterator merge!
             enum JoinTest {
                 DirectScalar { bp_pi: usize },
-                Discriminant { bp_pi: usize, cmp: Option<(BinaryOp, u64)> },
+                Discriminant { bp_pi: usize, disc_ty: TyId, cmp: Option<(BinaryOp, u64)> },
                 ScalarCmp { bp_pi: usize, op: BinaryOp, rhs: u64 },
             }
 
@@ -1838,7 +1748,11 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
                 if trec.op == Opcode::Discriminant
                     && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == trec.a)
                 {
-                    JoinTest::Discriminant { bp_pi, cmp: None }
+                    JoinTest::Discriminant {
+                        bp_pi,
+                        disc_ty: func.ty(cur_test),
+                        cmp: None,
+                    }
                 } else if trec.op == Opcode::BinOp
                     && matches!(decode_binop(trec.aux), BinaryOp::Eq | BinaryOp::Ne)
                 {
@@ -1860,6 +1774,7 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
                     {
                         JoinTest::Discriminant {
                             bp_pi,
+                            disc_ty: func.ty(var_v),
                             cmp: Some((op, k)),
                         }
                     } else {
@@ -1910,8 +1825,8 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
                             return None;
                         }
                     }
-                    JoinTest::Discriminant { cmp, .. } => {
-                        let d = known_discriminant_of(func, arg)?;
+                    JoinTest::Discriminant { disc_ty, cmp, .. } => {
+                        let d = known_discriminant_of(func, arg, disc_ty)?;
                         match cmp {
                             None => d,
                             Some((BinaryOp::Eq, k)) => u64::from(d == k),
@@ -2275,7 +2190,7 @@ fn narrow_discriminant_only_block_params(func: &mut Function, stats: &mut Forwar
                     continue;
                 };
                 let orig = *arg_slot;
-                let new_val = if let Some(disc) = known_discriminant_of(func, orig) {
+                let new_val = if let Some(disc) = known_discriminant_of(func, orig, disc_ty) {
                     let cid = func.add_const(ConstData::Scalar(disc as u128));
                     func.append_inst(
                         bb,
@@ -2321,37 +2236,15 @@ fn narrow_discriminant_only_block_params(func: &mut Function, stats: &mut Forwar
 
 /// Evaluate a constant integer comparison at exact `bits` width and signedness.
 fn eval_const_int_cmp(op: BinaryOp, signed: bool, bits: u8, lhs: u64, rhs: u64) -> Option<bool> {
-    let mask = if bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
-    let a = lhs & mask;
-    let b = rhs & mask;
-    if signed {
-        let shift = 64u32.saturating_sub(bits as u32);
-        let sa = ((a << shift) as i64) >> shift;
-        let sb = ((b << shift) as i64) >> shift;
-        Some(match op {
-            BinaryOp::Eq => sa == sb,
-            BinaryOp::Ne => sa != sb,
-            BinaryOp::Lt => sa < sb,
-            BinaryOp::Le => sa <= sb,
-            BinaryOp::Gt => sa > sb,
-            BinaryOp::Ge => sa >= sb,
-            _ => return None,
-        })
-    } else {
-        Some(match op {
-            BinaryOp::Eq => a == b,
-            BinaryOp::Ne => a != b,
-            BinaryOp::Lt => a < b,
-            BinaryOp::Le => a <= b,
-            BinaryOp::Gt => a > b,
-            BinaryOp::Ge => a >= b,
-            _ => return None,
-        })
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    ) {
+        return None;
     }
+    kfrc_cfg_ir::eval::eval_binop_typed(op, lhs, rhs, bits, signed)
+        .ok()
+        .map(|v| v != 0)
 }
 
 /// Fold constant-arg join comparisons: when a `BlockParam` `bp` receives a scalar constant `c_i`
@@ -7288,33 +7181,7 @@ fn is_zero_or_one_val(func: &Function, v: ValueId) -> bool {
 }
 
 pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
-    if !v.is_valid() || v.index() >= func.insts.len() {
-        return None;
-    }
-    if let ValueFact::Const(c) = func.fact(v) {
-        if func
-            .types
-            .size_align(func.ty(v))
-            .is_some_and(|sa| sa.size > 8)
-        {
-            return None;
-        }
-        return Some(c);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let ConstData::Scalar(c) = func.consts[rec.aux as usize]
-    {
-        if func
-            .types
-            .size_align(func.ty(v))
-            .is_some_and(|sa| sa.size > 8)
-        {
-            return None;
-        }
-        return Some(c as u64);
-    }
-    None
+    crate::util::const_scalar_of(func, v)
 }
 
 fn emit_const_scalar(
@@ -8186,146 +8053,186 @@ fn fold_rodata_bytes(
         return None;
     }
     let off = byte_off as usize;
-    let obj = out
-        .data_objects
-        .iter()
-        .find(|o| o.symbol == sym && !o.writable && !o.thread_local)?;
-    let bytes = obj.bytes.clone();
-    let relocs = obj.relocations.clone();
 
-    let overlaps_reloc = |start: usize, len: usize| -> bool {
-        let end = start.saturating_add(len);
-        relocs.iter().any(|r| {
-            let rs = r.offset as usize;
-            let re = rs.saturating_add(8);
-            rs < end && re > start
-        })
-    };
-
-    let read_le = |start: usize, len: usize| -> Option<u64> {
-        if start.checked_add(len)? > bytes.len() || len == 0 || len > 8 {
-            return None;
-        }
-        if overlaps_reloc(start, len) {
-            return None;
-        }
-        let mut buf = [0u8; 8];
-        buf[..len].copy_from_slice(&bytes[start..start + len]);
-        Some(u64::from_le_bytes(buf))
-    };
-
-    // 1. Scalar / 1-word load (`1..=8` bytes) with no overlapping relocation: fold directly into `Const`!
-    if let Some((bits, _)) = out.scalar_int_info(ty) {
-        let n = bits.div_ceil(8) as usize;
-        if let Some(val) = read_le(off, n) {
-            stats.constants_folded += 1;
-            return Some(emit_const_scalar(out, bb, val, ty, gvn));
-        }
+    enum RodataFold {
+        Scalar(u64),
+        SymPtr { target: String, addend: i64 },
+        FatPtr { target: String, addend: i64, len: u64 },
+        TwoWords(u64, u64),
     }
-    let sa = out.types.size_align(ty)?;
-    if sa.size >= 1 && sa.size <= 8 {
-        if let Some(val) = read_le(off, sa.size as usize) {
-            stats.constants_folded += 1;
-            return Some(emit_const_scalar(out, bb, val, ty, gvn));
+
+    // Borrow `out.data_objects` immutably to inspect bytes/relocations with zero `Vec` clones.
+    let plan = {
+        let obj = out
+            .data_objects
+            .iter()
+            .find(|o| o.symbol == sym && !o.writable && !o.thread_local)?;
+        let bytes = &obj.bytes;
+        let relocs = &obj.relocations;
+
+        let overlaps_reloc = |start: usize, len: usize| -> bool {
+            let end = start.saturating_add(len);
+            relocs.iter().any(|r| {
+                let rs = r.offset as usize;
+                let re = rs.saturating_add(8);
+                rs < end && re > start
+            })
+        };
+
+        let read_le = |start: usize, len: usize| -> Option<u64> {
+            if start.checked_add(len)? > bytes.len() || len == 0 || len > 8 {
+                return None;
+            }
+            if overlaps_reloc(start, len) {
+                return None;
+            }
+            let mut buf = [0u8; 8];
+            buf[..len].copy_from_slice(&bytes[start..start + len]);
+            Some(u64::from_le_bytes(buf))
+        };
+
+        // 1. Scalar / 1-word load (`1..=8` bytes) with no overlapping relocation.
+        if let Some((bits, _)) = out.scalar_int_info(ty) {
+            let n = bits.div_ceil(8) as usize;
+            if let Some(val) = read_le(off, n) {
+                Some(RodataFold::Scalar(val))
+            } else {
+                None
+            }
+        } else {
+            None
         }
-        // Single 8-byte relocated pointer stored in `.rodata` -> `Const(SymbolAddress)`!
-        // Covers `&T`, `*const T`, `fn(...)` (`TypeShape::Other`), `usize`/`u64`,
-        // `Option<&T>`, `NonNull<T>`, and single-pointer 8B tuples/ADTs.
-        if sa.size == 8
-            && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
-            && matches!(
-                out.types.shape(ty),
-                TypeShape::Reference { .. }
-                    | TypeShape::RawPointer { .. }
-                    | TypeShape::Int {
-                        width: kfrc_body::IntegerWidth::W64,
-                        ..
-                    }
-                    | TypeShape::Adt { .. }
-                    | TypeShape::Tuple(_)
-                    | TypeShape::Other { .. }
-            )
-        {
-            let sym_id = out.intern_symbol(&r.target);
+        .or_else(|| {
+            let sa = out.types.size_align(ty)?;
+            if sa.size >= 1 && sa.size <= 8 {
+                if let Some(val) = read_le(off, sa.size as usize) {
+                    return Some(RodataFold::Scalar(val));
+                }
+                if sa.size == 8
+                    && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+                    && matches!(
+                        out.types.shape(ty),
+                        TypeShape::Reference { .. }
+                            | TypeShape::RawPointer { .. }
+                            | TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W64,
+                                ..
+                            }
+                            | TypeShape::Adt { .. }
+                            | TypeShape::Tuple(_)
+                            | TypeShape::Other { .. }
+                    )
+                {
+                    return Some(RodataFold::SymPtr {
+                        target: r.target.clone(),
+                        addend: r.addend,
+                    });
+                }
+                return None;
+            }
+            // 2. 2-word (`9..=16` byte) immutable `.rodata` fat pointer / struct / tuple / enum.
+            if sa.size == 16
+                && matches!(
+                    out.types.shape(ty),
+                    TypeShape::Reference { .. }
+                        | TypeShape::RawPointer { .. }
+                        | TypeShape::Adt { .. }
+                        | TypeShape::Tuple(_)
+                )
+                && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+                && let Some(len_val) = read_le(off + 8, 8)
+            {
+                return Some(RodataFold::FatPtr {
+                    target: r.target.clone(),
+                    addend: r.addend,
+                    len: len_val,
+                });
+            }
+            if sa.size > 8 && sa.size <= 16 {
+                let w0 = if let Some(el) = out.types.enums.get(&ty)
+                    && matches!(
+                        el.encoding,
+                        kfrc_body::TagEncoding::Direct { .. }
+                            | kfrc_body::TagEncoding::Niche { .. }
+                    )
+                    && let Some(tag_field) = el.tag
+                    && tag_field.offset == 0
+                {
+                    let tag_sz = out.types.size_align(tag_field.ty)?.size as usize;
+                    read_le(off, tag_sz)?
+                } else if matches!(
+                    out.types.shape(ty),
+                    TypeShape::Adt { .. } | TypeShape::Tuple(_)
+                ) && !out.types.enums.contains_key(&ty)
+                {
+                    read_le(off, 8)?
+                } else {
+                    return None;
+                };
+                let rem = (sa.size as usize).saturating_sub(8);
+                let w1 = if rem > 0 { read_le(off + 8, rem)? } else { 0 };
+                return Some(RodataFold::TwoWords(w0, w1));
+            }
+            None
+        })
+    }?;
+
+    match plan {
+        RodataFold::Scalar(val) => {
+            stats.constants_folded += 1;
+            Some(emit_const_scalar(out, bb, val, ty, gvn))
+        }
+        RodataFold::SymPtr { target, addend } => {
+            let sym_id = out.intern_symbol(&target);
             let cid = out.add_const(ConstData::SymbolAddress {
                 symbol: sym_id,
-                addend: r.addend,
+                addend,
             });
             stats.constants_folded += 1;
-            return Some(out.append_inst(
+            Some(out.append_inst(
                 bb,
                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                 ty,
                 ValueFact::NonNull,
-            ));
+            ))
         }
-        return None;
+        RodataFold::FatPtr {
+            target,
+            addend,
+            len,
+        } => {
+            let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+                width: kfrc_body::IntegerWidth::W64,
+                signed: false,
+            });
+            let sym_id = out.intern_symbol(&target);
+            let cid = out.add_const(ConstData::SymbolAddress {
+                symbol: sym_id,
+                addend,
+            });
+            let ptr_v = out.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                u64_ty,
+                ValueFact::NonNull,
+            );
+            let len_v = emit_const_scalar(out, bb, len, u64_ty, gvn);
+            let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, ptr_v.0, len_v.0);
+            stats.constants_folded += 1;
+            Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats))
+        }
+        RodataFold::TwoWords(w0, w1) => {
+            let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+                width: kfrc_body::IntegerWidth::W64,
+                signed: false,
+            });
+            let c0 = emit_const_scalar(out, bb, w0, u64_ty, gvn);
+            let c1 = emit_const_scalar(out, bb, w1, u64_ty, gvn);
+            let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, c0.0, c1.0);
+            stats.constants_folded += 1;
+            Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats))
+        }
     }
-    // 2. 2-word (`9..=16` byte) immutable `.rodata` fat pointer (`&'static [T]` / `&'static str`),
-    //    struct, tuple, or enum constant: fold directly to `PackWords(w0, w1)`!
-    if sa.size == 16
-        && matches!(
-            out.types.shape(ty),
-            TypeShape::Reference { .. }
-                | TypeShape::RawPointer { .. }
-                | TypeShape::Adt { .. }
-                | TypeShape::Tuple(_)
-        )
-        && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
-        && let Some(len_val) = read_le(off + 8, 8)
-    {
-        let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W64,
-            signed: false,
-        });
-        let sym_id = out.intern_symbol(&r.target);
-        let cid = out.add_const(ConstData::SymbolAddress {
-            symbol: sym_id,
-            addend: r.addend,
-        });
-        let ptr_v = out.append_inst(
-            bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            u64_ty,
-            ValueFact::NonNull,
-        );
-        let len_v = emit_const_scalar(out, bb, len_val, u64_ty, gvn);
-        let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, ptr_v.0, len_v.0);
-        stats.constants_folded += 1;
-        return Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats));
-    }
-    if sa.size > 8 && sa.size <= 16 {
-        let w0 = if let Some(el) = out.types.enums.get(&ty)
-            && matches!(
-                el.encoding,
-                kfrc_body::TagEncoding::Direct { .. } | kfrc_body::TagEncoding::Niche { .. }
-            )
-            && let Some(tag_field) = el.tag
-            && tag_field.offset == 0
-        {
-            let tag_sz = out.types.size_align(tag_field.ty)?.size as usize;
-            read_le(off, tag_sz)?
-        } else if matches!(
-            out.types.shape(ty),
-            TypeShape::Adt { .. } | TypeShape::Tuple(_)
-        ) && !out.types.enums.contains_key(&ty) {
-            read_le(off, 8)?
-        } else {
-            return None;
-        };
-        let rem = (sa.size as usize).saturating_sub(8);
-        let w1 = if rem > 0 { read_le(off + 8, rem)? } else { 0 };
-        let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W64,
-            signed: false,
-        });
-        let c0 = emit_const_scalar(out, bb, w0, u64_ty, gvn);
-        let c1 = emit_const_scalar(out, bb, w1, u64_ty, gvn);
-        let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, c0.0, c1.0);
-        stats.constants_folded += 1;
-        return Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats));
-    }
-    None
 }
 
 /// Trace a function pointer value back to a static symbol name if it comes directly from
@@ -8365,22 +8272,12 @@ fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<Strin
 
 /// Derive an intrinsic `ValueFact` from a Rust type (used on `Load` and promoted `BlockParam`s).
 pub(crate) fn type_value_fact(func: &Function, ty: TyId) -> ValueFact {
-    let is_thin = func.types.size_align(ty).is_some_and(|sa| sa.size <= 8);
-    match func.types.shape(ty) {
-        TypeShape::Reference { .. } if is_thin => ValueFact::NonNull,
-        TypeShape::Bool => ValueFact::UnsignedRange { min: 0, max: 1 },
-        TypeShape::Adt { name } if is_thin => {
-            if name.starts_with("core::ptr::non_null::NonNull<")
-                || name.starts_with("alloc::boxed::Box<")
-                || name.starts_with("core::num::nonzero::NonZero<")
-                || name.starts_with("core::num::NonZero")
-            {
-                ValueFact::NonNull
-            } else {
-                ValueFact::Unknown
-            }
-        }
-        _ => ValueFact::Unknown,
+    if crate::util::is_thin_non_null_type(func, ty) {
+        ValueFact::NonNull
+    } else if matches!(func.types.shape(ty), TypeShape::Bool) {
+        ValueFact::UnsignedRange { min: 0, max: 1 }
+    } else {
+        ValueFact::Unknown
     }
 }
 

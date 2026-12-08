@@ -13,7 +13,7 @@
 
 use std::fmt;
 
-use kfrc_body::fx_hash::{HashMap, HashSet};
+use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
     AggregateKind, AssertKind, BinaryOp, BlockId as BodyBlockId, Body, Callee, CastKind,
     ConstantKind, FunctionAbi, LocalId, Mutability, Operand, PassMode, Place, ProjectionElem,
@@ -167,7 +167,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     let mir_preds = body.predecessors();
     let mir_idom = compute_body_idom(body, &mir_rpo, &mir_preds);
-    let live_in = compute_ssa_live_in(body, &needs_slot, &mir_rpo);
+    let (live_in, live_words) = compute_ssa_live_in(body, &needs_slot, &mir_rpo);
 
     // Join blocks (in-degree >= 2) get block params for each live-in SSA local.
     let mut block_param_locals: Vec<Vec<LocalId>> = vec![Vec::new(); func.blocks.len()];
@@ -181,13 +181,18 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             .filter(|p| mir_to_cfg[p.index()].is_some())
             .count();
         if reachable_preds >= 2 || (mbb.index() == 0 && reachable_preds >= 1) {
-            let mut locals: Vec<LocalId> = live_in[mbb.index()].iter().copied().collect();
-            locals.sort_by_key(|l| l.0);
-            for local in locals {
-                let ty = body.locals[local.index()].ty;
-                let pval = func.add_block_param(cbb, ty);
-                block_param_locals[cbb.index()].push(local);
-                block_param_values[cbb.index()].insert(local, pval);
+            let base = mbb.index() * live_words;
+            for w in 0..live_words {
+                let mut bits = live_in[base + w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let local = LocalId((w * 64 + tz) as u32);
+                    let ty = body.locals[local.index()].ty;
+                    let pval = func.add_block_param(cbb, ty);
+                    block_param_locals[cbb.index()].push(local);
+                    block_param_values[cbb.index()].insert(local, pval);
+                }
             }
         }
     }
@@ -1169,17 +1174,32 @@ fn compute_ssa_live_in(
     body: &Body,
     needs_slot: &[bool],
     rpo: &[BodyBlockId],
-) -> Vec<HashSet<LocalId>> {
+) -> (Vec<u64>, usize) {
     let n = body.blocks.len();
-    let mut use_before_def: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
-    let mut def_set: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
+    let words = body.locals.len().div_ceil(64);
+    if words == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut use_before_def = vec![0u64; n * words];
+    let mut def_set = vec![0u64; n * words];
 
-    let record_use = |local: LocalId, def: &HashSet<LocalId>, ubd: &mut HashSet<LocalId>| {
-        if !needs_slot[local.index()] && !def.contains(&local) {
-            ubd.insert(local);
+    #[inline]
+    fn bit_contains(slice: &[u64], local: LocalId) -> bool {
+        let idx = local.index();
+        (slice[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+    #[inline]
+    fn bit_insert(slice: &mut [u64], local: LocalId) {
+        let idx = local.index();
+        slice[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    let record_use = |local: LocalId, def: &[u64], ubd: &mut [u64]| {
+        if !needs_slot[local.index()] && !bit_contains(def, local) {
+            bit_insert(ubd, local);
         }
     };
-    let record_place_reads = |body: &Body, place: Place, def: &HashSet<LocalId>, ubd: &mut HashSet<LocalId>| {
+    let record_place_reads = |body: &Body, place: Place, def: &[u64], ubd: &mut [u64]| {
         record_use(place.local, def, ubd);
         for elem in body.projection(place.projection) {
             if let ProjectionElem::Index(idx_local) = elem {
@@ -1187,15 +1207,16 @@ fn compute_ssa_live_in(
             }
         }
     };
-    let record_op = |body: &Body, op: &Operand, def: &HashSet<LocalId>, ubd: &mut HashSet<LocalId>| {
+    let record_op = |body: &Body, op: &Operand, def: &[u64], ubd: &mut [u64]| {
         if let Operand::Copy(p) | Operand::Move(p) = op {
             record_place_reads(body, *p, def, ubd);
         }
     };
 
     for &bb in rpo {
-        let def = &mut def_set[bb.index()];
-        let ubd = &mut use_before_def[bb.index()];
+        let base = bb.index() * words;
+        let def = &mut def_set[base..base + words];
+        let ubd = &mut use_before_def[base..base + words];
         for stmt in body.block_statements(bb) {
             match stmt {
                 StatementKind::Assign(dst, rv) => {
@@ -1226,7 +1247,7 @@ fn compute_ssa_live_in(
                     }
                     if dst.is_local() {
                         if !needs_slot[dst.local.index()] {
-                            def.insert(dst.local);
+                            bit_insert(def, dst.local);
                         }
                     } else {
                         // Partial write / deref write still reads the base local!
@@ -1261,7 +1282,7 @@ fn compute_ssa_live_in(
                     record_op(body, a, def, ubd);
                 }
                 if destination.is_local() && !needs_slot[destination.local.index()] {
-                    def.insert(destination.local);
+                    bit_insert(def, destination.local);
                 } else {
                     record_place_reads(body, *destination, def, ubd);
                 }
@@ -1277,7 +1298,7 @@ fn compute_ssa_live_in(
                     record_op(body, a, def, ubd);
                 }
                 if destination.is_local() && !needs_slot[destination.local.index()] {
-                    def.insert(destination.local);
+                    bit_insert(def, destination.local);
                 } else {
                     record_place_reads(body, *destination, def, ubd);
                 }
@@ -1288,26 +1309,27 @@ fn compute_ssa_live_in(
         }
     }
 
-    let mut live_in = use_before_def.clone();
+    let mut live_in = use_before_def;
     let mut changed = true;
     while changed {
         changed = false;
         for &bb in rpo.iter().rev() {
-            let mut out = HashSet::default();
+            let b_base = bb.index() * words;
             for succ in body.block(bb).terminator.successors() {
-                for &l in &live_in[succ.index()] {
-                    out.insert(l);
-                }
-            }
-            let lin = &mut live_in[bb.index()];
-            for l in out {
-                if !def_set[bb.index()].contains(&l) && lin.insert(l) {
-                    changed = true;
+                let s_base = succ.index() * words;
+                for w in 0..words {
+                    let add = live_in[s_base + w] & !def_set[b_base + w];
+                    let prev = live_in[b_base + w];
+                    let next = prev | add;
+                    if next != prev {
+                        live_in[b_base + w] = next;
+                        changed = true;
+                    }
                 }
             }
         }
     }
-    live_in
+    (live_in, words)
 }
 
 fn emit_undef_or_zero(func: &mut Function, bb: BlockId, ty: TyId) -> ValueId {
@@ -1442,14 +1464,16 @@ impl<'a> BlockLowerCtx<'a> {
                 discriminants.get(variant as usize).copied().unwrap_or(u128::from(variant))
             }
             TagEncoding::Niche {
-                untagged_variant,
-                niche_variants,
-                niche_start,
+                untagged_variant, ..
             } => {
                 if variant == *untagged_variant {
                     return;
                 }
-                niche_start.wrapping_add(u128::from(variant.saturating_sub(*niche_variants.start())))
+                let Some(bits) = crate::abi::encode_niche_tag(&self.func.types, enum_ty, variant)
+                else {
+                    return;
+                };
+                bits
             }
         };
         let tag_addr = self.field_addr(addr, alias, tag.offset, tag.ty);
@@ -1581,192 +1605,27 @@ impl<'a> BlockLowerCtx<'a> {
                     tag_unsigned_ty,
                     ValueFact::Unknown,
                 );
-                let tag_mask = if tag_sz >= 8 {
-                    u64::MAX
-                } else {
-                    (1u64 << (tag_sz * 8)) - 1
-                };
-                let niche_start_masked = (*niche_start as u64) & tag_mask;
+                let tag_mask = crate::abi::niche_tag_mask(&self.func.types, enum_ty);
                 let bool_ty = self.func.types.table.intern(TypeShape::Bool);
-                let untagged_disc = self
-                    .func
-                    .types
-                    .semantic()
-                    .discriminant(enum_ty, *untagged_variant)
-                    .unwrap_or(u128::from(*untagged_variant));
-
-                if niche_variants.start() == niche_variants.end() {
-                    let nv = *niche_variants.start();
-                    let niche_disc = self
-                        .func
-                        .types
-                        .semantic()
-                        .discriminant(enum_ty, nv)
-                        .unwrap_or(u128::from(nv));
-                    let ncid = self
-                        .func
-                        .add_const(ConstData::Scalar(u128::from(niche_start_masked)));
-                    let niche_c = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, ncid.0, 0, 0),
-                        tag_unsigned_ty,
-                        ValueFact::Const(niche_start_masked),
-                    );
-                    let is_niche = self.emit_binop(BinaryOp::Eq, raw, niche_c, bool_ty);
-                    let tval_norm =
-                        crate::abi::normalize_disc_for_ty(self.func, dst_ty, niche_disc);
-                    let tcid = self.func.add_const(ConstData::Scalar(u128::from(tval_norm)));
-                    let tval = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, tcid.0, 0, 0),
-                        dst_ty,
-                        ValueFact::Const(tval_norm),
-                    );
-                    let fval_norm =
-                        crate::abi::normalize_disc_for_ty(self.func, dst_ty, untagged_disc);
-                    let fcid = self.func.add_const(ConstData::Scalar(u128::from(fval_norm)));
-                    let fval = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, fcid.0, 0, 0),
-                        dst_ty,
-                        ValueFact::Const(fval_norm),
-                    );
-                    self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Select, AliasDomain::NONE, is_niche.0, tval.0, fval.0),
-                        dst_ty,
-                        ValueFact::Unknown,
-                    )
-                } else {
-                    let ncid = self
-                        .func
-                        .add_const(ConstData::Scalar(u128::from(niche_start_masked)));
-                    let niche_c = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, ncid.0, 0, 0),
-                        tag_unsigned_ty,
-                        ValueFact::Const(niche_start_masked),
-                    );
-                    let diff = self.emit_binop(BinaryOp::Sub, raw, niche_c, tag_unsigned_ty);
-                    let rel = if tag_sz < 8 {
-                        let mcid = self.func.add_const(ConstData::Scalar(u128::from(tag_mask)));
-                        let mc = self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, mcid.0, 0, 0),
-                            tag_unsigned_ty,
-                            ValueFact::Const(tag_mask),
-                        );
-                        self.emit_binop(BinaryOp::BitAnd, diff, mc, tag_unsigned_ty)
-                    } else {
-                        diff
-                    };
-                    let span = u64::from(*niche_variants.end() - *niche_variants.start());
-                    let scid = self.func.add_const(ConstData::Scalar(u128::from(span)));
-                    let span_c = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, scid.0, 0, 0),
-                        tag_unsigned_ty,
-                        ValueFact::Const(span),
-                    );
-                    let in_range = self.emit_binop(BinaryOp::Le, rel, span_c, bool_ty);
-                    let rel_dst = if tag_unsigned_ty == dst_ty {
-                        rel
-                    } else {
-                        self.func.append_inst(
-                            self.bb,
-                            InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                encode_cast(kfrc_body::CastKind::IntToInt),
-                                rel.0,
-                                0,
-                            ),
-                            dst_ty,
-                            ValueFact::Unknown,
-                        )
-                    };
-                    let start_v = *niche_variants.start();
-                    let all_identity = (*niche_variants.start()..=*niche_variants.end()).all(|v| {
-                        self.func
-                            .types
-                            .semantic()
-                            .discriminant(enum_ty, v)
-                            .is_none_or(|d| d == u128::from(v))
-                    });
-                    if all_identity {
-                        let base_cid = self.func.add_const(ConstData::Scalar(u128::from(start_v)));
-                        let base_c = self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, base_cid.0, 0, 0),
-                            dst_ty,
-                            ValueFact::Const(u64::from(start_v)),
-                        );
-                        let niche_idx = self.emit_binop(BinaryOp::Add, rel_dst, base_c, dst_ty);
-                        let uval_norm =
-                            crate::abi::normalize_disc_for_ty(self.func, dst_ty, untagged_disc);
-                        let ucid = self.func.add_const(ConstData::Scalar(u128::from(uval_norm)));
-                        let uval = self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, ucid.0, 0, 0),
-                            dst_ty,
-                            ValueFact::Const(uval_norm),
-                        );
-                        self.func.append_inst(
-                            self.bb,
-                            InstRec::new(
-                                Opcode::Select,
-                                AliasDomain::NONE,
-                                in_range.0,
-                                niche_idx.0,
-                                uval.0,
-                            ),
-                            dst_ty,
-                            ValueFact::Unknown,
-                        )
-                    } else {
-                        let uval_norm =
-                            crate::abi::normalize_disc_for_ty(self.func, dst_ty, untagged_disc);
-                        let ucid = self.func.add_const(ConstData::Scalar(u128::from(uval_norm)));
-                        let mut acc = self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, ucid.0, 0, 0),
-                            dst_ty,
-                            ValueFact::Const(uval_norm),
-                        );
-                        for v in *niche_variants.start()..=*niche_variants.end() {
-                            let off = u64::from(v - start_v);
-                            let ocid = self.func.add_const(ConstData::Scalar(u128::from(off)));
-                            let oc = self.func.append_inst(
-                                self.bb,
-                                InstRec::new(Opcode::Const, AliasDomain::NONE, ocid.0, 0, 0),
-                                tag_unsigned_ty,
-                                ValueFact::Const(off),
-                            );
-                            let eq = self.emit_binop(BinaryOp::Eq, rel, oc, bool_ty);
-                            let d = self
-                                .func
-                                .types
-                                .semantic()
-                                .discriminant(enum_ty, v)
-                                .unwrap_or(u128::from(v));
-                            let d_norm = crate::abi::normalize_disc_for_ty(self.func, dst_ty, d);
-                            let dcid = self.func.add_const(ConstData::Scalar(u128::from(d_norm)));
-                            let dval = self.func.append_inst(
-                                self.bb,
-                                InstRec::new(Opcode::Const, AliasDomain::NONE, dcid.0, 0, 0),
-                                dst_ty,
-                                ValueFact::Const(d_norm),
-                            );
-                            acc = self.func.append_inst(
-                                self.bb,
-                                InstRec::new(Opcode::Select, AliasDomain::NONE, eq.0, dval.0, acc.0),
-                                dst_ty,
-                                ValueFact::Unknown,
-                            );
-                        }
-                        acc
-                    }
-                }
+                let types_snapshot = std::mem::take(&mut self.func.types);
+                let mut emitted = Vec::new();
+                let disc_v = crate::abi::emit_niche_discriminant(
+                    self.func,
+                    &types_snapshot,
+                    enum_ty,
+                    dst_ty,
+                    raw,
+                    tag_unsigned_ty,
+                    bool_ty,
+                    tag_mask,
+                    *untagged_variant,
+                    niche_variants,
+                    *niche_start,
+                    &mut emitted,
+                );
+                self.func.types = types_snapshot;
+                self.func.blocks[self.bb.index()].insts.extend(emitted);
+                disc_v
             }
         }
     }

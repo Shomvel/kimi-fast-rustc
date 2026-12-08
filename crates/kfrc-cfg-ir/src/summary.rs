@@ -172,8 +172,189 @@ pub struct FunctionSummary {
     pub fingerprint: u64,
 }
 
+struct LocalEffectScan {
+    param_origin: Vec<u64>,
+    local_writes: bool,
+    local_traps: bool,
+    local_captured: u64,
+    has_fence_or_atomic: bool,
+    has_general_call: bool,
+    has_any_call: bool,
+    /// Non-atomic direct call sites: `(callee_idx_in_func, arg_param_origin_masks)`.
+    direct_calls: Vec<(usize, Vec<u64>)>,
+}
+
+/// Shared local effect & parameter-capture scanner used by both `FunctionSummary::compute`
+/// and interprocedural `compute_module_fnattrs` (single source of truth).
+fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
+    let mut param_origin = vec![0u64; func.insts.len()];
+    for (pi, &p) in func.param_values.iter().enumerate() {
+        if pi < 64 && p.index() < param_origin.len() {
+            param_origin[p.index()] = 1u64 << pi;
+        }
+    }
+    let mut local_writes = false;
+    let mut local_traps = false;
+    let mut local_captured = 0u64;
+    let mut has_fence_or_atomic = false;
+    let mut has_general_call = false;
+    let mut has_any_call = false;
+    let mut direct_calls = Vec::new();
+
+    for block in &func.blocks {
+        if matches!(block.term, Terminator::Trap { .. }) {
+            local_traps = true;
+        }
+        block.term.for_each_target(|t| {
+            for &arg in func.edge_arg_slice(t.args) {
+                if arg.index() < param_origin.len() {
+                    local_captured |= param_origin[arg.index()];
+                }
+            }
+        });
+        if let Terminator::Return(Some(rv)) = block.term
+            && rv.index() < param_origin.len()
+        {
+            local_captured |= param_origin[rv.index()];
+        }
+        for &v in &block.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                    if (rec.a as usize) < param_origin.len() {
+                        param_origin[v.index()] |= param_origin[rec.a as usize];
+                    }
+                }
+                Opcode::Cast => {
+                    if (rec.a as usize) < param_origin.len() {
+                        if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr {
+                            param_origin[v.index()] |= param_origin[rec.a as usize];
+                        } else {
+                            local_captured |= param_origin[rec.a as usize];
+                        }
+                    }
+                }
+                Opcode::Store => {
+                    if !rec.alias.is_local() {
+                        local_writes = true;
+                    }
+                    if (rec.b as usize) < param_origin.len() {
+                        local_captured |= param_origin[rec.b as usize];
+                    }
+                }
+                Opcode::CopyBytes => {
+                    if !rec.alias.is_local() {
+                        local_writes = true;
+                    }
+                }
+                Opcode::SimdWide => {
+                    let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
+                    if !sop.is_bitmask() && !rec.alias.is_local() {
+                        local_writes = true;
+                    }
+                }
+                Opcode::HeapAlloc | Opcode::HeapFree => {
+                    local_writes = true;
+                }
+                Opcode::BoundsCheck => local_traps = true,
+                Opcode::BinOp => {
+                    if rec.is_pinned() {
+                        local_traps = true;
+                    }
+                    if (rec.a as usize) < param_origin.len() {
+                        local_captured |= param_origin[rec.a as usize];
+                    }
+                    if (rec.b as usize) < param_origin.len() {
+                        local_captured |= param_origin[rec.b as usize];
+                    }
+                }
+                Opcode::Call => {
+                    has_any_call = true;
+                    let callee = &func.callees[rec.aux as usize];
+                    let arg_masks: Vec<u64> = func
+                        .extra_slice(rec.a, rec.b)
+                        .iter()
+                        .map(|&raw| {
+                            if (raw as usize) < param_origin.len() {
+                                param_origin[raw as usize]
+                            } else {
+                                0
+                            }
+                        })
+                        .collect();
+                    if callee.atomic_kind.is_some() {
+                        local_writes = true;
+                        has_fence_or_atomic = true;
+                        for &m in &arg_masks {
+                            local_captured |= m;
+                        }
+                    } else {
+                        let sym = &callee.symbol;
+                        if !sym.contains("panicking")
+                            && !sym.contains("slice_index_fail")
+                            && !sym.contains("index_order_fail")
+                            && !sym.contains("index_end_fail")
+                        {
+                            has_general_call = true;
+                        }
+                        direct_calls.push((rec.aux as usize, arg_masks));
+                    }
+                }
+                Opcode::CallIndirect => {
+                    has_any_call = true;
+                    has_general_call = true;
+                    local_writes = true;
+                    local_traps = true;
+                    for &raw in func.extra_slice(rec.a, rec.b) {
+                        if (raw as usize) < param_origin.len() {
+                            local_captured |= param_origin[raw as usize];
+                        }
+                    }
+                }
+                Opcode::MakeAggregate | Opcode::MakeVariant => {
+                    for &raw in func.extra_slice(rec.a, rec.b) {
+                        if (raw as usize) < param_origin.len() {
+                            local_captured |= param_origin[raw as usize];
+                        }
+                    }
+                }
+                Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField | Opcode::Select => {
+                    if (rec.a as usize) < param_origin.len() {
+                        local_captured |= param_origin[rec.a as usize];
+                    }
+                    if (rec.b as usize) < param_origin.len() {
+                        local_captured |= param_origin[rec.b as usize];
+                    }
+                }
+                Opcode::Escape => {
+                    if (rec.a as usize) < param_origin.len() {
+                        local_captured |= param_origin[rec.a as usize];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    LocalEffectScan {
+        param_origin,
+        local_writes,
+        local_traps,
+        local_captured,
+        has_fence_or_atomic,
+        has_general_call,
+        has_any_call,
+        direct_calls,
+    }
+}
+
 impl FunctionSummary {
     pub fn compute(func: &Function) -> Self {
+        let scan = scan_local_effects_and_captures(func);
+        let param_origin = &scan.param_origin;
         let mut live_insts = 0u32;
         let mut hot_insts = 0u32;
         let mut cold_insts = 0u32;
@@ -185,22 +366,13 @@ impl FunctionSummary {
         let mut loop_block_count = 0u32;
         let mut loop_body_insts = 0u32;
         let mut loop_has_simd = false;
-        let mut may_write_memory = false;
-        let mut may_trap = false;
-        let mut calls_external = false;
-        let mut has_general_call = false;
-        let mut has_fence_or_atomic = false;
         let mut param_derived = vec![false; func.insts.len()];
         let mut param_derived_mask: Vec<u8> = vec![0u8; func.insts.len()];
-        let mut param_origin: Vec<u64> = vec![0u64; func.insts.len()];
         for (pi, &p) in func.param_values.iter().enumerate() {
             if p.index() < param_derived.len() {
                 param_derived[p.index()] = true;
                 if pi < 8 {
                     param_derived_mask[p.index()] = 1u8 << pi;
-                }
-                if pi < 64 {
-                    param_origin[p.index()] = 1u64 << pi;
                 }
             }
         }
@@ -233,13 +405,9 @@ impl FunctionSummary {
                 .unwrap_or(16)
                 .min(u16::MAX as u32) as u16;
         }
-        let mut captured_params = 0u64;
         let mut switches_on_param = false;
 
         for block in &func.blocks {
-            if matches!(block.term, Terminator::Trap { .. }) {
-                may_trap = true;
-            }
             if block.loop_depth > 0 && !block.is_cold {
                 loop_block_count += 1;
             }
@@ -396,23 +564,6 @@ impl FunctionSummary {
                     }
                 }
                 match rec.op {
-                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
-                        if (rec.a as usize) < param_origin.len() {
-                            param_origin[v.index()] |= param_origin[rec.a as usize];
-                        }
-                    }
-                    Opcode::Cast => {
-                        if (rec.a as usize) < param_origin.len() {
-                            if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr {
-                                param_origin[v.index()] |= param_origin[rec.a as usize];
-                            } else {
-                                captured_params |= param_origin[rec.a as usize];
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                match rec.op {
                     Opcode::Copy
                     | Opcode::Cast
                     | Opcode::Discriminant
@@ -437,98 +588,6 @@ impl FunctionSummary {
                                 param_derived_mask[v.index()] |= param_derived_mask[rec.b as usize];
                             }
                         }
-                        if (rec.a as usize) < param_origin.len() {
-                            captured_params |= param_origin[rec.a as usize];
-                        }
-                        if (rec.b as usize) < param_origin.len() {
-                            captured_params |= param_origin[rec.b as usize];
-                        }
-                    }
-                    _ => {}
-                }
-                match rec.op {
-                    Opcode::Store => {
-                        if !rec.alias.is_local() {
-                            may_write_memory = true;
-                        }
-                        if (rec.b as usize) < param_origin.len() {
-                            captured_params |= param_origin[rec.b as usize];
-                        }
-                    }
-                    Opcode::CopyBytes => {
-                        if !rec.alias.is_local() {
-                            may_write_memory = true;
-                        }
-                    }
-                    Opcode::SimdWide => {
-                        let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
-                        if !sop.is_bitmask() && !rec.alias.is_local() {
-                            may_write_memory = true;
-                        }
-                    }
-                    Opcode::HeapAlloc | Opcode::HeapFree => {
-                        may_write_memory = true;
-                    }
-                    Opcode::BoundsCheck => may_trap = true,
-                    Opcode::Call => {
-                        if !block.is_cold {
-                            may_write_memory = true;
-                        }
-                        may_trap = true;
-                        calls_external = true;
-                        for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < param_origin.len() {
-                                captured_params |= param_origin[raw as usize];
-                            }
-                        }
-                        let callee = &func.callees[rec.aux as usize];
-                        if callee.atomic_kind.is_some() {
-                            may_write_memory = true;
-                            has_fence_or_atomic = true;
-                        }
-                        let sym = &callee.symbol;
-                        if callee.atomic_kind.is_none()
-                            && !sym.contains("panicking")
-                            && !sym.contains("slice_index_fail")
-                            && !sym.contains("index_order_fail")
-                            && !sym.contains("index_end_fail")
-                        {
-                            has_general_call = true;
-                        }
-                    }
-                    Opcode::CallIndirect => {
-                        may_write_memory = true;
-                        may_trap = true;
-                        calls_external = true;
-                        has_general_call = true;
-                        for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < param_origin.len() {
-                                captured_params |= param_origin[raw as usize];
-                            }
-                        }
-                    }
-                    Opcode::MakeAggregate | Opcode::MakeVariant => {
-                        for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < param_origin.len() {
-                                captured_params |= param_origin[raw as usize];
-                            }
-                        }
-                    }
-                    Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField | Opcode::Select => {
-                        if (rec.a as usize) < param_origin.len() {
-                            captured_params |= param_origin[rec.a as usize];
-                        }
-                        if (rec.b as usize) < param_origin.len() {
-                            captured_params |= param_origin[rec.b as usize];
-                        }
-                    }
-                    Opcode::Escape => {
-                        if (rec.a as usize) < param_origin.len() {
-                            captured_params |= param_origin[rec.a as usize];
-                        }
-                    }
-                    Opcode::BinOp if rec.is_pinned() => {
-                        may_trap = true;
                     }
                     _ => {}
                 }
@@ -566,22 +625,11 @@ impl FunctionSummary {
             }
         }
 
-        // Check return properties (identity param passthrough, return facts, and captured params).
+        // Check return properties (identity param passthrough and return facts).
         let mut ret_param: Option<Option<u32>> = None;
         let mut ret_fact: Option<ValueFact> = None;
         for block in &func.blocks {
-            // Conservatively capture any param passed into a block-param edge (could cycle/escape).
-            block.term.for_each_target(|t| {
-                for &arg in func.edge_arg_slice(t.args) {
-                    if arg.index() < param_origin.len() {
-                        captured_params |= param_origin[arg.index()];
-                    }
-                }
-            });
             if let Terminator::Return(Some(rv)) = block.term {
-                if rv.index() < param_origin.len() {
-                    captured_params |= param_origin[rv.index()];
-                }
                 let rf = func.fact(rv);
                 ret_fact = Some(match ret_fact {
                     None => rf,
@@ -601,6 +649,17 @@ impl FunctionSummary {
             }
         }
 
+        let mut captured_params = scan.local_captured;
+        for (_, arg_masks) in &scan.direct_calls {
+            for &m in arg_masks {
+                captured_params |= m;
+            }
+        }
+        let calls_external = scan.has_any_call;
+        let may_write_memory = scan.local_writes || !scan.direct_calls.is_empty();
+        let may_trap = scan.local_traps || !scan.direct_calls.is_empty();
+        let has_fence_or_atomic = scan.has_fence_or_atomic;
+        let has_general_call = scan.has_general_call;
         let is_pure = !may_write_memory && !may_trap && !calls_external;
         let no_write = !may_write_memory && !has_fence_or_atomic && !calls_external;
         let param_bits = if func.param_values.len() >= 64 {
@@ -954,146 +1013,21 @@ pub fn compute_module_fnattrs(
     let mut locals: Vec<LocalFacts> = Vec::with_capacity(syms.len());
     for sym in &syms {
         let func = &irs[sym];
-        let mut param_origin = vec![0u64; func.insts.len()];
-        for (pi, &p) in func.param_values.iter().enumerate() {
-            if pi < 64 && p.index() < param_origin.len() {
-                param_origin[p.index()] = 1u64 << pi;
-            }
-        }
-        let mut local_writes = false;
-        let mut local_traps = false;
-        let mut local_captured = 0u64;
+        let scan = scan_local_effects_and_captures(func);
+        let mut local_writes = scan.local_writes;
+        let mut local_traps = scan.local_traps;
+        let mut local_captured = scan.local_captured;
         let mut calls = Vec::new();
-
-        for block in &func.blocks {
-            if matches!(block.term, Terminator::Trap { .. }) {
+        for (callee_idx, arg_masks) in scan.direct_calls {
+            let callee = &func.callees[callee_idx];
+            if let Some(&target_idx) = sym_to_idx.get(callee.symbol.as_str()) {
+                calls.push((target_idx, arg_masks));
+            } else {
+                // Unknown external call: conservative write, trap, capture all args.
+                local_writes = true;
                 local_traps = true;
-            }
-            block.term.for_each_target(|t| {
-                for &arg in func.edge_arg_slice(t.args) {
-                    if arg.index() < param_origin.len() {
-                        local_captured |= param_origin[arg.index()];
-                    }
-                }
-            });
-            if let Terminator::Return(Some(rv)) = block.term
-                && rv.index() < param_origin.len()
-            {
-                local_captured |= param_origin[rv.index()];
-            }
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                match rec.op {
-                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
-                        if (rec.a as usize) < param_origin.len() {
-                            param_origin[v.index()] |= param_origin[rec.a as usize];
-                        }
-                    }
-                    Opcode::Cast => {
-                        if (rec.a as usize) < param_origin.len() {
-                            if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr {
-                                param_origin[v.index()] |= param_origin[rec.a as usize];
-                            } else {
-                                local_captured |= param_origin[rec.a as usize];
-                            }
-                        }
-                    }
-                    Opcode::Store => {
-                        if !rec.alias.is_local() {
-                            local_writes = true;
-                        }
-                        if (rec.b as usize) < param_origin.len() {
-                            local_captured |= param_origin[rec.b as usize];
-                        }
-                    }
-                    Opcode::CopyBytes => {
-                        if !rec.alias.is_local() {
-                            local_writes = true;
-                        }
-                    }
-                    Opcode::SimdWide => {
-                        let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
-                        if !sop.is_bitmask() && !rec.alias.is_local() {
-                            local_writes = true;
-                        }
-                    }
-                    Opcode::HeapAlloc | Opcode::HeapFree => {
-                        local_writes = true;
-                    }
-                    Opcode::BoundsCheck => local_traps = true,
-                    Opcode::BinOp => {
-                        if rec.is_pinned() {
-                            local_traps = true;
-                        }
-                        if (rec.a as usize) < param_origin.len() {
-                            local_captured |= param_origin[rec.a as usize];
-                        }
-                        if (rec.b as usize) < param_origin.len() {
-                            local_captured |= param_origin[rec.b as usize];
-                        }
-                    }
-                    Opcode::Call => {
-                        let callee = &func.callees[rec.aux as usize];
-                        let arg_masks: Vec<u64> = func
-                            .extra_slice(rec.a, rec.b)
-                            .iter()
-                            .map(|&raw| {
-                                if (raw as usize) < param_origin.len() {
-                                    param_origin[raw as usize]
-                                } else {
-                                    0
-                                }
-                            })
-                            .collect();
-                        if callee.atomic_kind.is_some() {
-                            local_writes = true;
-                            for &m in &arg_masks {
-                                local_captured |= m;
-                            }
-                        } else if let Some(&target_idx) = sym_to_idx.get(callee.symbol.as_str()) {
-                            calls.push((target_idx, arg_masks));
-                        } else {
-                            // Unknown external call: conservative write, trap, capture all args.
-                            local_writes = true;
-                            local_traps = true;
-                            for &m in &arg_masks {
-                                local_captured |= m;
-                            }
-                        }
-                    }
-                    Opcode::CallIndirect => {
-                        local_writes = true;
-                        local_traps = true;
-                        for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < param_origin.len() {
-                                local_captured |= param_origin[raw as usize];
-                            }
-                        }
-                    }
-                    Opcode::MakeAggregate | Opcode::MakeVariant => {
-                        for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < param_origin.len() {
-                                local_captured |= param_origin[raw as usize];
-                            }
-                        }
-                    }
-                    Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField | Opcode::Select => {
-                        if (rec.a as usize) < param_origin.len() {
-                            local_captured |= param_origin[rec.a as usize];
-                        }
-                        if (rec.b as usize) < param_origin.len() {
-                            local_captured |= param_origin[rec.b as usize];
-                        }
-                    }
-                    Opcode::Escape => {
-                        if (rec.a as usize) < param_origin.len() {
-                            local_captured |= param_origin[rec.a as usize];
-                        }
-                    }
-                    _ => {}
+                for &m in &arg_masks {
+                    local_captured |= m;
                 }
             }
         }
@@ -2216,7 +2150,7 @@ pub fn merge_parameterized_functions(
     funcs: &HashMap<String, Function>,
     live_order: &[String],
 ) -> Vec<MergedGroup> {
-    let mut views: HashMap<String, CanonView<'_>> = HashMap::default();
+    let mut views: HashMap<String, (CanonView<'_>, u64)> = HashMap::default();
     let mut buckets: HashMap<u64, Vec<String>> = HashMap::default();
     for sym in live_order {
         if let Some(f) = funcs.get(sym)
@@ -2224,7 +2158,7 @@ pub fn merge_parameterized_functions(
         {
             let h = view.skeleton_hash();
             buckets.entry(h).or_default().push(sym.clone());
-            views.insert(sym.clone(), view);
+            views.insert(sym.clone(), (view, h));
         }
     }
 
@@ -2236,11 +2170,10 @@ pub fn merge_parameterized_functions(
         if claimed.contains(sym) {
             continue;
         }
-        let Some(canon_view) = views.get(sym) else {
+        let Some((canon_view, h)) = views.get(sym) else {
             continue;
         };
-        let h = canon_view.skeleton_hash();
-        let Some(bucket) = buckets.get(&h) else {
+        let Some(bucket) = buckets.get(h) else {
             continue;
         };
         if bucket.len() < 2 {
@@ -2268,7 +2201,7 @@ pub fn merge_parameterized_functions(
             if cand == sym || claimed.contains(cand) {
                 continue;
             }
-            let Some(cand_view) = views.get(cand) else {
+            let Some((cand_view, _)) = views.get(cand) else {
                 continue;
             };
             let Some(diffs) = exact_skeleton_diffs(canon_view, cand_view) else {
@@ -2296,7 +2229,7 @@ pub fn merge_parameterized_functions(
             for &(bi, ii) in &trial_union {
                 let mut tuple = Vec::with_capacity(members.len() + 1);
                 for m in &members {
-                    let mv = &views[m];
+                    let mv = &views[m].0;
                     let Some(hv) = mv.hole_val(mv.live_insts[bi][ii]) else {
                         all_valid = false;
                         break;
@@ -2334,7 +2267,7 @@ pub fn merge_parameterized_functions(
             let tuple: Vec<HoleValue> = members
                 .iter()
                 .map(|m| {
-                    let mv = &views[m];
+                    let mv = &views[m].0;
                     mv.hole_val(mv.live_insts[bi][ii]).unwrap()
                 })
                 .collect();
@@ -2383,7 +2316,6 @@ pub fn merge_parameterized_functions(
         for fact in &mut helper.facts {
             *fact = ValueFact::Unknown;
         }
-        let orig_param_count = helper.param_values.len();
         if use_desc_table {
             // Append ONE descriptor-pointer parameter (`*const u64`) and replace each hole
             // instruction with `Load(desc_param, offset = hidx * 8)`!
@@ -2395,23 +2327,8 @@ pub fn merge_parameterized_functions(
                 pointee: u64_ty,
                 mutability: kfrc_body::Mutability::Not,
             });
-            let desc_param = helper.alloc_inst(
-                crate::ir::InstRec::new(
-                    Opcode::Param,
-                    crate::alias::AliasDomain::NONE,
-                    orig_param_count as u32,
-                    0,
-                    0,
-                ),
-                ptr_ty,
-                ValueFact::NonNull,
-            );
-            helper.param_values.push(desc_param);
-            helper.param_tys.push(ptr_ty);
+            let desc_param = helper.add_param(ptr_ty, ValueFact::NonNull, (num_holes * 8) as u32);
             helper.abi.args.push(PassMode::Direct);
-            if !helper.deref_args.is_empty() {
-                helper.deref_args.push((num_holes * 8) as u32);
-            }
             for &(bi, ii, hidx) in &pos_to_hole {
                 let inst_v = canon_view.live_insts[bi][ii];
                 helper.insts[inst_v.index()] = crate::ir::InstRec::new(
@@ -2424,26 +2341,10 @@ pub fn merge_parameterized_functions(
             }
         } else {
             let mut hole_params = Vec::with_capacity(num_holes);
-            for (hi, &(bi, ii)) in hole_rep_pos.iter().enumerate() {
+            for &(bi, ii) in &hole_rep_pos {
                 let hole_ty = helper.ty(canon_view.live_insts[bi][ii]);
-                let p_idx = (orig_param_count + hi) as u32;
-                let pv = helper.alloc_inst(
-                    crate::ir::InstRec::new(
-                        Opcode::Param,
-                        crate::alias::AliasDomain::NONE,
-                        p_idx,
-                        0,
-                        0,
-                    ),
-                    hole_ty,
-                    ValueFact::Unknown,
-                );
-                helper.param_values.push(pv);
-                helper.param_tys.push(hole_ty);
+                let pv = helper.add_param(hole_ty, ValueFact::Unknown, 0);
                 helper.abi.args.push(PassMode::Direct);
-                if !helper.deref_args.is_empty() {
-                    helper.deref_args.push(0);
-                }
                 hole_params.push(pv);
             }
             for &(bi, ii, hidx) in &pos_to_hole {
@@ -2463,7 +2364,7 @@ pub fn merge_parameterized_functions(
         // Build 1-block sibling tail-call wrapper for every member (including `canon`)!
         let mut wrappers = Vec::with_capacity(members.len());
         for (mi, m_sym) in members.iter().enumerate() {
-            let orig = views[m_sym].func;
+            let orig = views[m_sym].0.func;
             let mut w = Function::new(
                 orig.symbol.clone(),
                 orig.abi.clone(),
@@ -2552,7 +2453,7 @@ pub fn merge_parameterized_functions(
                 })
             } else {
                 for (hi, &(bi, ii)) in hole_rep_pos.iter().enumerate() {
-                    let hole_ty = orig.ty(views[m_sym].live_insts[bi][ii]);
+                    let hole_ty = orig.ty(views[m_sym].0.live_insts[bi][ii]);
                     let hv = &seen_tuples[hi][mi];
                     let arg_v = match hv {
                         HoleValue::Scalar(c) => {
