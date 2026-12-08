@@ -1,0 +1,122 @@
+# `cfg v2` 中端：Turboshaft Reducer 栈、双点 SROA 与 `InlinePolicy`
+
+本文档细化 `kfrc-cfg2-opt` 的中端架构设计：参考 V8 Turboshaft 的 `CopyingPhase + Reducer Stack` 架构，把所有中端逻辑按数学性质拆入 **3 个正交桶（`Canonicalize` / `AnalysisCache` / `Cost-Guided`）**，并在保留单趟双缓冲极速执行的同时，修补代码库审计中发现的 SROA、常量循环展开与内联代价模型缺陷。
+
+---
+
+## 1. 三类正交 Pass 桶与 `CopyingPhase` 执行融合
+
+```mermaid
+flowchart LR
+    IN["Input SirFunction (只读)"] --> CP["CopyingPhase (单趟 RPO 双缓冲)"]
+    AC["AnalysisCache<br/>(脏纪元缓存: DomTree / Preds / LoopForest / FactLattice)"] -. 只读查询 .-> CP
+    POL["InlinePolicy<br/>(硬护栏 + 预测总大小连续代价)"] -. 决策查询 .-> R1
+
+    subgraph STACK["Reducer Stack (概念正交, 物理融合于同一 RPO 拷贝)"]
+        R1["1. InliningReducer<br/>(On-the-fly 部分求值)"] --> R2["2. BranchElimReducer<br/>(区间/变体/死臂剪枝)"]
+        R2 --> R3["3. LoadElimReducer<br/>(AliasDomain + 多前驱 MemCache)"]
+        R3 --> R4["4. InstSimplifyReducer<br/>(代数/溢出降级/DemandedBits)"]
+        R4 --> R5["5. ValueNumberingReducer<br/>(支配树作用域 GVN, 含纯 Vec*)"]
+    end
+
+    CP --> R1
+    R5 --> OUT["Output SirFunction (追加写)"]
+```
+
+### 1.1 桶 1：`AnalysisCache`（只读分析，按脏纪元缓存）
+
+当前 v1 在单轮优化内会将 `DomTree` 与 `predecessors` 重复计算 4–5 次。`kfrc-cfg2-ir::analysis::AnalysisCache` 引入两个单调递增纪元：
+- `cfg_epoch: u32`：仅在基本块/终结符变更时递增，控制 `DomTree`、`Preds`、`RpoOrder`、`LoopForest` 的缓存命中；
+- `def_epoch: u32`：在指令/槽位变更时递增，控制 `EscapeState`、`AliasAnalysis`、`FactLattice` 的缓存命中。
+
+任何只读分析按需惰性计算并跨相邻 pass 共享，消除重复构建开销。
+
+### 1.2 桶 2：`Canonicalize`（单调规范化，零启发式，永远有益）
+
+所有规范化 Reducer 均保证**结果严格更小或更精确，绝不引入代码膨胀或策略分支**：
+1. **`InstSimplifyReducer`**（拆分自 `forward/reduce.rs` + `algebra.rs` + `idioms.rs`）：常量/代数/位运算折叠、`Dead-Overflow Downgrade`、`DemandedBits`、单用 `VecSplat`/`VecBinOp` 恒等归约；
+2. **`BranchElimReducer`**（拆分自 `forward/cfg_simplify.rs`）：空块穿透、`KnownVariant` 穿透、无符号区间折叠 `(x - lo) <= (hi - lo)`、菱形分支化简、不可达臂剪枝；
+3. **`LoadElimReducer`**（拆分自 `forward/path_mem.rs` + `memcpyopt/`）：基于 `AliasDomain` 的支配树作用域 `MemCache`（含多前驱交集继承与 `mem_access_bytes` 32B/64B 精确失效区间）；
+4. **`ValueNumberingReducer`**：支配树作用域 GVN，自动覆盖所有 `is_pure_for_gvn() == true` 的 `VecUnary`/`VecBinOp`/`VecSplat`/`VecBitmask`（合并重复 `VecSplat(0x0f)` 等 AVX2 常量广播）；
+5. **双点 SROA**（见 §2）；
+6. **紧上限常量小循环完全展开**（见 §3）。
+
+### 1.3 桶 3：`Cost-Guided Transforms`（全中端仅 2 处做体积/速度权衡）
+
+1. **`policy::InlinePolicy`**（见 §4）：独立于 `InliningReducer` 机制，全部内联策略集中于此；
+2. **`loops::LoopOptimizer`**：仅在 `HotLoop` Tier 执行 `Rotate → LICM → BCE → Unroll → AutoVec / SLP / Idiom`。因 `Vec*` 已是一等 SSA 且复用 `Load`/`Store`，标准 `licm_bce.rs` 自动覆盖 AVX2 常量广播与 `.rodata` 只读掩码外提。
+
+---
+
+## 2. 双点 SROA 细化设计（修复 `Early-SROA` 时机与 `SlimAVX2<3>` 96B 限制）
+
+### 2.1 为什么必须保留“双点”而非单点 SROA？
+- **`Early-SROA`（`CopyingPhase` 之前）**：函数无 `StackSlot` 时 O(1) 跳过。提前把显式局部槽提升为 SSA 值，直接给 `InliningReducer` 喂入干净的 `Const` / `KnownVariant` 实参，大幅提升 On-the-fly 折叠率；
+- **按需 `Post-Inline SROA`（`CopyingPhase` 末尾）**：大量 Rust 热点局部槽（例如 `httparse` 的 `Option<(usize, &u8)>`、`regex_automata` 的 `Option<HalfMatch>`）恰恰是在内联将 `&mut` callee 展开进 caller 之后，或死分支剪枝/循环展开之后才变为“未逃逸”的。
+
+### 2.2 审计发现的 4 项必改细节
+
+1. **`Early-SROA` 必须内置常量 `IndexAddr` 识别**：
+   - 现状 `IndexAddr(slot, Const(k)) -> FieldAddr` 折叠写在 [forward/reduce.rs:2513-2538](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L2513-L2538)，而 [sroa.rs:723-727](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L723-L727) 见到任何 `IndexAddr` 直接标 `ineligible[si] = true`。若把 `Early-SROA` 直接挪到 `forward` 前面，常量下标访问 `[u8; 8]` / `[__m256i; 3]` 全会提升失败！
+   - **修复**：在 `sroa.rs` 地址追踪中直接解析 `IndexAddr(base, Const(k))` 为偏移 `base_off + k * elem_stride`（动态下标仍安全标为 `ineligible`，留给展开后的 `Post-Inline SROA` 处理）。
+2. **放宽纯向量数组槽位上限至 `256B`**：
+   - 现状 [sroa.rs:155, 391](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L155) 硬限制 `s.size <= 64`，直接卡死 96B 的 `SlimAVX2<3>`（`[__m256i; 3]`）！
+   - **修复**：`single_reg_layout` 支持 `32B`/`64B` 的 `TypeShape::Simd`；`slot_acc` 宽度放宽至 `1|2|4|8|16|32|64`；对“全由 `TypeShape::Simd` 组成的局部槽/数组”，上限放宽到 `256B`（覆盖 `[__m256i; 8]`、`[__m512i; 4]`）；对 `[u8; 8]` 支持全槽 8B 与按字节偏移拆分的标量化。
+3. **补全 `Post-Inline SROA` 触发条件**：
+   - 仅靠 `stats.calls_inlined > 0` 会漏掉“无内联但死分支剪枝消除逃逸 / `IndexAddr` 常量折叠 / `memcpyopt` 转发 / 循环展开”后变为可提升的槽。
+   - **精确触发条件**：`func.has_slots() && (stats.calls_inlined > 0 || stats.branches_folded > 0 || stats.index_addrs_folded > 0 || stats.loops_unrolled > 0)`。
+4. **保持 `undef -> Const(0)` 的严格 soundness 护栏**：
+   - 延续 `82b2a3a`（[sroa.rs:1144-1222](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1144-L1222)）的中性无符号整数宽化与 `ValueFact::Unknown` 策略（`!has_field_escapes && !has_cold_escapes && !live_in_hits_loop_header && !live_in[0]`），向量槽使用 `ConstData::VecZero` + `ValueFact::Unknown`，绝不扩展到部分逃逸或跨回边未证明初始化的槽位；并顺手清理 [sroa.rs:1224](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1224) 不可达的 `if live_in[0]` 死分支。
+
+---
+
+## 3. `pre_opt_fast` 常量小循环展开的严格边界（Phase 3）
+
+**审计发现（P1）**：
+- `pre_opt_fast` 跑在所有内联之前，且 [loops/unroll.rs:397-410](../../../crates/kfrc-cfg-opt/src/loops/unroll.rs#L397-L410) 的 `collect_cold_trap_spine` 会拒绝任何含 `Call`、`SlotAddr`、`CopyBytes`、`SimdWide` 的循环——因此 `pre_opt_fast` 仅能展开**已经无调用、无栈槽、字面量迭代次数 `<= 8` 的纯标量/纯 SSA 向量小循环**（带迭代器/方法调用的循环依然在内联后的 `LoopOptimizer` 展开）；
+- 若在 `pre_opt_fast` 沿用现有 `unroll.rs:854` 的 `160..260` 指令预算，会把小 helper 撑爆 `THIN_IMPORT_MAX_INSTS = 80`（[cross_crate.rs:112](../../../crates/kfrc-cfg/src/cross_crate.rs#L112)）与 Phase 1.5 `160` 阈值，**反而阻断跨 crate 与 CGSCC 内联**！
+
+**精确规格**：
+- **O(1) 跳过**：`if !func.has_loops { return; }`（跳过 ~85% 无循环函数，零编译耗时惩罚）；
+- **紧展开上限**：`pre_opt_fast` 模式传入专用预算 `max_trip = 8, max_unrolled_insts = 48`（展开后总指令数严控在 `<= 64`，绝不越过 Thin-Import 80 指令线）；
+- 展开后仅对发生展开的函数补跑 1 趟轻量 `InstSimplify + Early-SROA`，把小 helper 的 `summary.has_loops` 降为 `false`，释放后续内联潜力。
+
+---
+
+## 4. `policy::InlinePolicy`：完整硬护栏 + 预测总大小连续代价模型（Phase 4）
+
+将 [forward/mod.rs:528-861](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L528-L861) 中十余个互相覆盖的布尔开关整体抽离到 `kfrc-cfg2-opt::policy::inline`，严格分为 **3 个顺序阶段**：
+
+### 4.1 阶段 A：硬安全护栏（置于代价模型之前，任何数值不可覆盖！）
+
+按顺序逐条检查，任一不满足即强制拒绝（`Reject`）：
+1. **Target Feature 子集安全边界（修复既有 `1 << 31` 碰撞 bug！）**：
+   - 现状 [cfg_backend.rs:294](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs#L294) 把所有未知 feature 映到同一 bit `1 << 31`，会导致不同未知 feature 误通过子集检查；
+   - **修复**：未知 feature 记录独立列表或直接标记 `has_unknown_feature = true`（仅当特征名集合严格子集时通过）；
+   - **铁律**：`#[inline(always)]` 放行**严格排在 target_feature 子集检查之后**，绝不允许把 `avx2` callee 塞进非 `avx2` caller 引发 `SIGILL`！
+2. **显式禁止内联标记**：`#[inline(never)]`、`#[cold]` callee、`dod_hints.is_cold_preserve_most`、`protect_exported_sole_wrappers`；
+3. **递归保护**：直接自递归（`callee_sym == caller_sym`）与互递归深度上限（`inline_depth <= MAX_INLINE_DEPTH`）；
+4. **ABI / 签名匹配**：拒绝 `callee.abi.c_variadic` 或 `args.len() != callee.param_values.len()`（补齐主内联器缺失的检查）；
+5. **栈帧与 `AliasDomain` 槽位护栏**：`caller_slot_bytes + callee_slot_bytes <= MAX_INLINED_FRAME_BYTES`（如 4096B）且 `caller_slots + callee_slots <= 56`（防止把 caller 推过 [alias.rs:29-31](../../../crates/kfrc-cfg-ir/src/alias.rs#L29-L31) `MAX_TRACKED_LOCALS = 63` 退化为 `LOCAL_OVERFLOW`）；
+6. **`InlineAsm` 局部标签保护**：含非数字局部标签的内联汇编禁止重复多点内联；
+7. **跨 Crate 局部 `DataObject` 护栏**：callee 引用的跨 crate `Local` 数据对象须已登记进 `ProgramGraph` 或满足 `<= 1024B` 随体拷贝契约；
+8. **强制放行特例（仅在 #1–#7 全部通过后生效）**：`caller_has_target_feature && callee.is_always_inline` 的 SIMD helper（如 `_mm256_*` 封装）强制通过。
+
+### 4.2 阶段 B：热点优先级预扫描（防前期非热调用饿死热循环）
+
+保留现有 [forward/mod.rs:315-400](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L315-L400) 的轻量 O(N) 预扫描：
+- 扫描调用点，给 `loop_depth > 0`（热循环）调用点预留独立预算配额；
+- `in_cold` 调用点（冷块 / `#[cold]` 分支）仅放行零增长微函数（`residual_hot_cost <= 4`），不消耗主热路径预算。
+
+### 4.3 阶段 C：基于“预测总大小”的单一连续代价模型
+
+**审计修复（P1）**：原计划用 `live_out_insts`（当前 `out` 已发射指令数）作为 `l1i_penalty` 输入，在单趟 RPO 拷贝中存在严重的**前缀盲区**——一个 500 指令的大函数刚跑到第 1 个块时 `live_out_insts ≈ 10`，`l1i_penalty(10)` 几乎为零，导致前期非热点调用被贪婪内联，把后面热循环的 L1I 预算吃光。
+
+**修复后公式**：
+$$\text{projected\_insts} = \text{input\_live\_insts} + \text{net\_added\_so\_far}$$
+$$\text{benefit} = \text{call\_overhead} + \text{const\_sroa\_discount} + \text{loop\_bonus} + \text{sole\_bonus}$$
+$$\text{cost} = \text{residual\_hot\_cost} \times \text{l1i\_penalty}(\text{projected\_insts}) + \text{cold\_penalty}$$
+
+- `input_live_insts` 在进入 `CopyingPhase` 前由 `AnalysisCache` 一次性算好（扣除已死指令与 `Assume`/`Escape`）；
+- 每次实际内联后累加 `net_added_so_far += (inlined_emitted_insts - 1)`，既消除 RPO 前缀盲区，又准确反映单 caller 连续吸收多个 callee 时的实时 L1I 压力；
+- `l1i_penalty(n)` 在 `n <= 300` 时为 `1.0`，超过 `300` 后按平滑二次曲线抬升，彻底消除硬阈值悬崖，同时守住 Zen 4 32 KB L1I 红线。

@@ -20,7 +20,7 @@ flowchart TD
 | 目录 / 文件 | 内容 |
 | --- | --- |
 | [ir/cfg-backend.md](ir/cfg-backend.md) | `kfrc-cfg` 核心架构设计、优化清单与 Top-500 / 20-crate 实测数据 |
-| [conceptual-redesign.md](conceptual-redesign.md) | 系统性概念重构计划（Wimmer 多宽向量、一等 SSA `Vec*`、`Sir`/`Lir` 边界、双点 SROA、`ProgramGraph`） |
+| [cfg-v2/README.md](cfg-v2/README.md) | `cfg v2` 架构重构设计目录（V8 映射、8-Crate 拓扑、一等 SSA `Vec*`、Wimmer 多宽后端、`ProgramGraph` 与迁移计划） |
 | [ir/scalar-abi.md](ir/scalar-abi.md)、[ir/representation.md](ir/representation.md)、[ir/noreturn.md](ir/noreturn.md)、[ir/ownership-drop-unwind.md](ir/ownership-drop-unwind.md) | 标量 ABI、值表示、发散与所有权/drop 语义契约 |
 | [frontend/body.md](frontend/body.md)、[frontend/types.md](frontend/types.md)、[frontend/overview.md](frontend/overview.md) | `kfrc-body` Typed Body 与类型事实契约 |
 | [machine/object.md](machine/object.md)、[backend.md](backend.md)、[ids.md](ids.md) | ELF 目标文件发射、调用边界与共享 ID |
