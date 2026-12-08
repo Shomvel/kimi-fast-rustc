@@ -1,10 +1,12 @@
 //! Direct native x86-64 code generation backend (zero Cranelift/LLVM middle layer).
 
 pub mod encode;
+pub mod eval;
 pub mod isel;
 pub mod mir;
 pub mod regalloc;
 pub mod runtime;
+mod shrink_wrap;
 
 use kfrc_body::EncodedFunction;
 

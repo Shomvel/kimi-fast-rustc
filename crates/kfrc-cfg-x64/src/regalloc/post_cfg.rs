@@ -1,0 +1,742 @@
+use super::*;
+
+/// Inter-block backward liveness-driven Dead Spill Store Elimination.
+///
+/// Regalloc spill slots (`spill_offsets`, sorted `[rbp + disp]`) are purely compiler-generated
+/// and never have their address taken. After `peephole_phys_block`'s `mem_cache` forwards
+/// intra-block spill reloads to registers, many spill stores become completely dead (0 remaining
+/// reads on any reachable path, or overwritten before any read). Removing them directly eliminates
+/// Store-Queue saturation in high-pressure loops (e.g. `base64`, `semver`, `ryu`).
+pub(super) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
+    let n_blocks = mfunc.blocks.len();
+    let n_spills = spill_offsets.len();
+    if n_blocks == 0 || n_spills == 0 {
+        return;
+    }
+    let words = n_spills.div_ceil(64);
+    let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        lbl_to_bi.insert(b.label, bi);
+    }
+
+    // Build exact physical CFG successors for each block.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        let mut falls_through = true;
+        for inst in &b.insts {
+            match *inst {
+                MInst::Jmp { target } => {
+                    if let Some(&tbi) = lbl_to_bi.get(&target)
+                        && !succs[bi].contains(&tbi)
+                    {
+                        succs[bi].push(tbi);
+                    }
+                    falls_through = false;
+                }
+                MInst::Jcc { target, .. } => {
+                    if let Some(&tbi) = lbl_to_bi.get(&target)
+                        && !succs[bi].contains(&tbi)
+                    {
+                        succs[bi].push(tbi);
+                    }
+                }
+                MInst::JumpTable { ref targets, .. } => {
+                    for &t in targets {
+                        if let Some(&tbi) = lbl_to_bi.get(&t)
+                            && !succs[bi].contains(&tbi)
+                        {
+                            succs[bi].push(tbi);
+                        }
+                    }
+                    falls_through = false;
+                }
+                MInst::Ret { .. } | MInst::TailCallDirect { .. } | MInst::Trap => {
+                    falls_through = false;
+                }
+                _ => {}
+            }
+        }
+        if falls_through && bi + 1 < n_blocks && !succs[bi].contains(&(bi + 1)) {
+            succs[bi].push(bi + 1);
+        }
+    }
+
+    let spill_index = |disp: i32| -> Option<usize> { spill_offsets.binary_search(&disp).ok() };
+    let mark_overlapping_reads = |mem: MemOp, access_bytes: i64, f: &mut dyn FnMut(usize)| {
+        if mem.base != Reg::Phys(PReg::Rbp) || mem.index.is_some() {
+            return;
+        }
+        let lo = i64::from(mem.disp);
+        let hi = lo + access_bytes;
+        // Fast exact check (99.9% of cases: 8-byte aligned spill reload).
+        if access_bytes == 8
+            && let Some(si) = spill_index(mem.disp)
+        {
+            f(si);
+            return;
+        }
+        // Conservative range check for any partial or wide `[rbp + disp]` access.
+        let start = spill_offsets.partition_point(|&off| i64::from(off) + 8 <= lo);
+        for (si, &off) in spill_offsets.iter().enumerate().skip(start) {
+            if i64::from(off) >= hi {
+                break;
+            }
+            f(si);
+        }
+    };
+
+    let visit_inst_mem = |inst: &MInst, on_access: &mut dyn FnMut(usize, bool)| {
+        match inst {
+            MInst::Store { mem, bytes: 8, .. }
+                if mem.base == Reg::Phys(PReg::Rbp) && mem.index.is_none() =>
+            {
+                if let Some(si) = spill_index(mem.disp) {
+                    on_access(si, true);
+                }
+            }
+            MInst::Store { mem, bytes, .. }
+            | MInst::AtomicStore { mem, bytes, .. }
+            | MInst::StoreImm { mem, bytes, .. } => {
+                // Partial non-8B store overlapping a spill slot: conservatively treat as read.
+                mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
+            }
+            MInst::Load { mem, bytes, .. } | MInst::AtomicLoad { mem, bytes, .. } => {
+                mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
+            }
+            MInst::CmpRM { mem, is_32, .. }
+            | MInst::CmpMI { mem, is_32, .. }
+            | MInst::AluRM { mem, is_32, .. } => {
+                mark_overlapping_reads(*mem, if *is_32 { 4 } else { 8 }, &mut |si| {
+                    on_access(si, false)
+                });
+            }
+            MInst::Lea { mem, .. } => {
+                mark_overlapping_reads(*mem, 8, &mut |si| on_access(si, false));
+            }
+            MInst::LoadXmm128 { mem, .. } | MInst::StoreXmm128 { mem, .. } => {
+                mark_overlapping_reads(*mem, 16, &mut |si| on_access(si, false));
+            }
+            MInst::LoadVecWide { mem, is_512, .. } | MInst::StoreVecWide { mem, is_512, .. } => {
+                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| {
+                    on_access(si, false)
+                });
+            }
+            MInst::SimdWideXmm {
+                rhs_mem: Some(mem),
+                is_512,
+                ..
+            } => {
+                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| {
+                    on_access(si, false)
+                });
+            }
+            MInst::MovImm { .. }
+            | MInst::Mov { .. }
+            | MInst::Mov32 { .. }
+            | MInst::AluRR { .. }
+            | MInst::AluRI { .. }
+            | MInst::UnaryNeg { .. }
+            | MInst::UnaryNot { .. }
+            | MInst::Div { .. }
+            | MInst::MulHi { .. }
+            | MInst::MulWide { .. }
+            | MInst::BitOp { .. }
+            | MInst::Bswap { .. }
+            | MInst::ShrdImm { .. }
+            | MInst::RotateImm { .. }
+            | MInst::RotateCl { .. }
+            | MInst::AddCarry { .. }
+            | MInst::AluOverflow { .. }
+            | MInst::AdcRR { .. }
+            | MInst::AdcRI { .. }
+            | MInst::CmpRR { .. }
+            | MInst::CmpRI { .. }
+            | MInst::TestRI { .. }
+            | MInst::SetCc { .. }
+            | MInst::CMov { .. }
+            | MInst::LeaSymbol { .. }
+            | MInst::SlotAddr { .. }
+            | MInst::CallDirect { .. }
+            | MInst::TailCallDirect { .. }
+            | MInst::CallIndirect { .. }
+            | MInst::ParallelCopy(_)
+            | MInst::Jmp { .. }
+            | MInst::Jcc { .. }
+            | MInst::JumpTable { .. }
+            | MInst::Ret { .. }
+            | MInst::MFence
+            | MInst::MovToXmm { .. }
+            | MInst::MovHiToXmm { .. }
+            | MInst::MovFromXmm { .. }
+            | MInst::MovHiFromXmm { .. }
+            | MInst::MovXmm { .. }
+            | MInst::FloatBinOpXmm { .. }
+            | MInst::FloatCmpXmm { .. }
+            | MInst::FloatCastXmm { .. }
+            | MInst::FloatUnaryXmm { .. }
+            | MInst::Simd128Xmm { .. }
+            | MInst::MovVecWide { .. }
+            | MInst::BroadcastVec256 { .. }
+            | MInst::SimdWideXmm { rhs_mem: None, .. }
+           
+            | MInst::Trap
+            => {}
+        }
+    };
+
+    // 1. Compute per-block `use_bits` (upward-exposed reads) and `def_bits` (kills).
+    let mut use_bits = vec![0u64; n_blocks * words];
+    let mut def_bits = vec![0u64; n_blocks * words];
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        let base = bi * words;
+        let u = &mut use_bits[base..base + words];
+        let d = &mut def_bits[base..base + words];
+        for inst in &b.insts {
+            visit_inst_mem(inst, &mut |si, is_kill| {
+                let mask = 1u64 << (si & 63);
+                if is_kill {
+                    d[si >> 6] |= mask;
+                } else if (d[si >> 6] & mask) == 0 {
+                    u[si >> 6] |= mask;
+                }
+            });
+        }
+    }
+
+    // 2. Standard backward liveness fixpoint.
+    let mut live_in = vec![0u64; n_blocks * words];
+    let mut live_out = vec![0u64; n_blocks * words];
+    for _ in 0..64 {
+        let mut changed = false;
+        for bi in (0..n_blocks).rev() {
+            let b_base = bi * words;
+            for w in 0..words {
+                let mut out_w = 0u64;
+                for &s in &succs[bi] {
+                    out_w |= live_in[s * words + w];
+                }
+                let in_w = use_bits[b_base + w] | (out_w & !def_bits[b_base + w]);
+                if out_w != live_out[b_base + w] || in_w != live_in[b_base + w] {
+                    live_out[b_base + w] = out_w;
+                    live_in[b_base + w] = in_w;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 3. Backward sweep per block: delete any spill store to a dead spill slot.
+    let mut live = vec![0u64; words];
+    for (bi, b) in mfunc.blocks.iter_mut().enumerate() {
+        let b_base = bi * words;
+        live.copy_from_slice(&live_out[b_base..b_base + words]);
+        let mut keep = vec![true; b.insts.len()];
+        let mut removed_any = false;
+        for (ii, inst) in b.insts.iter().enumerate().rev() {
+            let mut is_dead_store = false;
+            visit_inst_mem(inst, &mut |si, is_kill| {
+                let mask = 1u64 << (si & 63);
+                if is_kill {
+                    if (live[si >> 6] & mask) == 0 {
+                        is_dead_store = true;
+                    } else {
+                        live[si >> 6] &= !mask;
+                    }
+                } else {
+                    live[si >> 6] |= mask;
+                }
+            });
+            if is_dead_store {
+                keep[ii] = false;
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let mut idx = 0usize;
+            b.insts.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+        }
+    }
+}
+
+/// Post-regalloc physical CFG cleanup:
+/// 1. For 0-epilogue leaf functions (`total_frame_bytes == 0 && used_callee_saved.is_empty() && !has_calls`),
+///    replace `Jmp { target: ret_blk }` where `ret_blk` is `[Ret]` (1B) directly with `Ret`!
+/// 2. Merge byte-identical physical tail blocks (`Trap`, `Ret`, `TailCallDirect`, `Jmp` up to 10 insts).
+pub(super) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
+    let zero_epilogue = mfunc.total_frame_bytes == 0
+        && mfunc.used_callee_saved.is_empty()
+        && !mfunc.has_calls;
+
+    if zero_epilogue && mfunc.blocks.len() >= 2 {
+        let mut bare_rets: HashMap<u32, Vec<MInst>> = HashMap::default();
+        for blk in &mfunc.blocks {
+            if blk.insts.len() == 1 && matches!(blk.insts[0], MInst::Ret { .. }) {
+                bare_rets.insert(blk.label, blk.insts.clone());
+            }
+        }
+        if !bare_rets.is_empty() {
+            for blk in &mut mfunc.blocks {
+                if let Some(MInst::Jmp { target }) = blk.insts.last()
+                    && let Some(ret_seq) = bare_rets.get(target)
+                {
+                    blk.insts.pop();
+                    blk.insts.extend_from_slice(ret_seq);
+                }
+            }
+        }
+    }
+
+    // Merge identical physical tail blocks across the function!
+    if mfunc.blocks.len() < 2 {
+        return;
+    }
+    let mut remap: HashMap<u32, u32> = HashMap::default();
+    let mut seen: Vec<(u32, usize)> = Vec::new();
+    for (bi, blk) in mfunc.blocks.iter().enumerate() {
+        if bi == 0 {
+            continue;
+        }
+        // Never remove a block that the preceding block falls through into!
+        let prev_falls_through = !mfunc.blocks[bi - 1].is_diverging
+            && !matches!(
+                mfunc.blocks[bi - 1].insts.last(),
+                Some(MInst::Jmp { .. } | MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. })
+            );
+        if prev_falls_through {
+            continue;
+        }
+        let is_tail = blk.is_diverging
+            || matches!(
+                blk.insts.last(),
+                Some(MInst::Trap | MInst::Ret { .. } | MInst::TailCallDirect { .. } | MInst::Jmp { .. })
+            );
+        if !is_tail || blk.insts.is_empty() || blk.insts.len() > 10 {
+            continue;
+        }
+        if let Some(&(canon, _)) = seen
+            .iter()
+            .find(|&&(_, prev_bi)| mfunc.blocks[prev_bi].insts == blk.insts)
+        {
+            if blk.label != canon {
+                remap.insert(blk.label, canon);
+            }
+        } else {
+            seen.push((blk.label, bi));
+        }
+    }
+    if !remap.is_empty() {
+        for blk in &mut mfunc.blocks {
+            for inst in &mut blk.insts {
+                match inst {
+                    MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                        if let Some(&c) = remap.get(target) {
+                            *target = c;
+                        }
+                    }
+                    MInst::JumpTable { targets, .. } => {
+                        for t in targets.iter_mut() {
+                            if let Some(&c) = remap.get(t) {
+                                *t = c;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        mfunc.blocks.retain(|b| !remap.contains_key(&b.label));
+    }
+
+    // Generalized Physical Tail-Suffix Merging (`MachineBranchFolding`):
+    // Merge shared trailing straight-line instruction sequences across terminating/diverging
+    // blocks (panic tails, `Err`/`None` returns, shared epilogues) into a single shared suffix!
+    tail_merge_phys_blocks(mfunc);
+
+    // Strip trampoline `[Jmp t]` redirects and redundant fallthrough `Jmp next_block` (`jmp +0`)!
+    let mut tramp: HashMap<u32, u32> = HashMap::default();
+    for (bi, blk) in mfunc.blocks.iter().enumerate() {
+        if bi != 0 && blk.insts.len() == 1
+            && let MInst::Jmp { target } = blk.insts[0]
+            && target != blk.label
+        {
+            tramp.insert(blk.label, target);
+        }
+    }
+    if !tramp.is_empty() {
+        for blk in &mut mfunc.blocks {
+            for inst in &mut blk.insts {
+                match inst {
+                    MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                        let mut cur = *target;
+                        for _ in 0..8 {
+                            if let Some(&next) = tramp.get(&cur) {
+                                cur = next;
+                            } else {
+                                break;
+                            }
+                        }
+                        *target = cur;
+                    }
+                    MInst::JumpTable { targets, .. } => {
+                        for t in targets.iter_mut() {
+                            let mut cur = *t;
+                            for _ in 0..8 {
+                                if let Some(&next) = tramp.get(&cur) {
+                                    cur = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                            *t = cur;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Prune any completely unreachable blocks (e.g. a bare `ret` block whose jumps were all inlined!).
+    let mut referenced = vec![false; mfunc.blocks.len()];
+    let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
+    for (bi, blk) in mfunc.blocks.iter().enumerate() {
+        lbl_to_bi.insert(blk.label, bi);
+    }
+    let mut stack = vec![0usize];
+    while let Some(bi) = stack.pop() {
+        if referenced[bi] {
+            continue;
+        }
+        referenced[bi] = true;
+        let mut falls_through = !mfunc.blocks[bi].is_diverging;
+        for inst in &mfunc.blocks[bi].insts {
+            match inst {
+                MInst::Jmp { target } => {
+                    if let Some(&ti) = lbl_to_bi.get(target) {
+                        stack.push(ti);
+                    }
+                    falls_through = false;
+                }
+                MInst::Jcc { target, .. } => {
+                    if let Some(&ti) = lbl_to_bi.get(target) {
+                        stack.push(ti);
+                    }
+                }
+                MInst::JumpTable { targets, .. } => {
+                    for t in targets {
+                        if let Some(&ti) = lbl_to_bi.get(t) {
+                            stack.push(ti);
+                        }
+                    }
+                    falls_through = false;
+                }
+                MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. } => {
+                    falls_through = false;
+                }
+                _ => {}
+            }
+        }
+        if falls_through && bi + 1 < mfunc.blocks.len() {
+            stack.push(bi + 1);
+        }
+    }
+    if referenced.iter().any(|&r| !r) {
+        let mut keep = Vec::with_capacity(mfunc.blocks.len());
+        for (bi, blk) in mfunc.blocks.drain(..).enumerate() {
+            if referenced[bi] {
+                keep.push(blk);
+            }
+        }
+        mfunc.blocks = keep;
+    }
+
+    // Invert `Jcc(cc, next_lbl); Jmp(other)` -> `Jcc(!cc, other)` (removes taken `Jmp` + shrinks `.text`!).
+    for bi in 0..mfunc.blocks.len().saturating_sub(1) {
+        let next_lbl = mfunc.blocks[bi + 1].label;
+        let insts = &mut mfunc.blocks[bi].insts;
+        if insts.len() >= 2
+            && let MInst::Jmp { target: other } = insts[insts.len() - 1]
+            && let MInst::Jcc { cc, target: jcc_t } = insts[insts.len() - 2]
+            && jcc_t == next_lbl
+            && other != next_lbl
+        {
+            insts.pop();
+            *insts.last_mut().unwrap() = MInst::Jcc {
+                cc: cc.invert(),
+                target: other,
+            };
+        }
+    }
+
+    // Strip zero-offset fallthrough `Jmp`/`Jcc` targeting the immediately following block
+    // (and any dead `Cmp`/`Test` whose sole consumer was that stripped `Jcc`)!
+    for bi in 0..mfunc.blocks.len().saturating_sub(1) {
+        let next_lbl = mfunc.blocks[bi + 1].label;
+        while let Some(last) = mfunc.blocks[bi].insts.last() {
+            match *last {
+                MInst::Jmp { target } if target == next_lbl => {
+                    mfunc.blocks[bi].insts.pop();
+                }
+                MInst::Jcc { target, .. } if target == next_lbl => {
+                    mfunc.blocks[bi].insts.pop();
+                    if matches!(
+                        mfunc.blocks[bi].insts.last(),
+                        Some(
+                            MInst::CmpRR { .. }
+                                | MInst::CmpRI { .. }
+                                | MInst::CmpRM { .. }
+                                | MInst::CmpMI { .. }
+                                | MInst::TestRI { .. }
+                        )
+                    ) {
+                        mfunc.blocks[bi].insts.pop();
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
+    match inst {
+        MInst::Ret { .. } => epilogue_bytes,
+        MInst::TailCallDirect { .. } => epilogue_bytes.saturating_sub(1) + 5,
+        MInst::MFence => 3,
+        MInst::Trap => 2,
+        MInst::CallDirect { .. } => 5,
+        MInst::CallIndirect { .. } => 3,
+        MInst::LeaSymbol { .. } => 7,
+        MInst::MovImm { imm, .. } => {
+            if *imm == 0 {
+                2
+            } else if u32::try_from(*imm).is_ok() {
+                5
+            } else {
+                10
+            }
+        }
+        MInst::StoreImm { .. } => 7,
+        MInst::Load { .. }
+        | MInst::AtomicLoad { .. }
+        | MInst::LoadXmm128 { .. }
+        | MInst::LoadVecWide { .. }
+        | MInst::Store { .. }
+        | MInst::AtomicStore { .. }
+        | MInst::StoreXmm128 { .. }
+        | MInst::StoreVecWide { .. }
+        | MInst::Lea { .. }
+        | MInst::CmpRM { .. }
+        | MInst::CmpMI { .. }
+        | MInst::AluRM { .. } => 4,
+        MInst::Jmp { .. } | MInst::Mov32 { .. } => 2,
+        _ => 3,
+    }
+}
+
+fn is_non_branch_phys_inst(inst: &MInst) -> bool {
+    !matches!(
+        inst,
+        MInst::Jmp { .. }
+            | MInst::Jcc { .. }
+            | MInst::JumpTable { .. }
+            | MInst::Ret { .. }
+            | MInst::Trap
+            | MInst::TailCallDirect { .. }
+    )
+}
+
+/// Generalized physical tail-suffix merging (`MachineBranchFolding`):
+/// Identifies non-fallthrough blocks sharing a common trailing suffix of straight-line
+/// physical instructions (panic calls, `Err`/`None` returns, shared epilogues), splits the
+/// canonical block with zero fallthrough overhead, and replaces duplicate suffixes with `Jmp`.
+pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
+    if mfunc.blocks.len() < 2 {
+        return;
+    }
+    let has_frame = mfunc.total_frame_bytes > 0;
+    let epilogue_bytes = 1
+        + mfunc.used_callee_saved.len() * 2
+        + if has_frame {
+            5
+        } else if mfunc.has_calls && (mfunc.used_callee_saved.len() % 2 == 0) {
+            1
+        } else {
+            0
+        };
+
+    for _round in 0..48 {
+        let eligible: Vec<usize> = mfunc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                !b.insts.is_empty()
+                    && (b.is_diverging
+                        || matches!(
+                            b.insts.last(),
+                            Some(
+                                MInst::Ret { .. }
+                                    | MInst::Trap
+                                    | MInst::TailCallDirect { .. }
+                                    | MInst::Jmp { .. }
+                            )
+                        ))
+                    && !matches!(b.insts.last(), Some(MInst::Jcc { .. }))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if eligible.len() < 2 || eligible.len() > 1024 {
+            break;
+        }
+
+        // Bucket eligible blocks by their trailing instruction discriminant so we never scan
+        // unrelated pairs (`Ret` vs `Jmp` vs `CallDirect` vs `Trap`).
+        let mut buckets: Vec<(std::mem::Discriminant<MInst>, Vec<usize>)> = Vec::new();
+        for &bi in &eligible {
+            let disc = std::mem::discriminant(mfunc.blocks[bi].insts.last().unwrap());
+            if let Some((_, list)) = buckets.iter_mut().find(|(d, _)| *d == disc) {
+                list.push(bi);
+            } else {
+                buckets.push((disc, vec![bi]));
+            }
+        }
+
+        // Find the `(canon_bi, suffix_len, matching_other_bis)` with maximum estimated byte savings.
+        let mut best: Option<(usize, usize, usize, Vec<usize>)> = None; // (savings, canon, k, others)
+
+        for (_, bucket) in &buckets {
+            if bucket.len() < 2 {
+                continue;
+            }
+            for idx_a in 0..bucket.len() {
+                let bi = bucket[idx_a];
+                let a_insts = &mfunc.blocks[bi].insts;
+                let a_last = a_insts.last().unwrap();
+                let a_is_cold_or_div = mfunc.blocks[bi].is_cold || mfunc.blocks[bi].is_diverging;
+                // Quick scan within the same trailing-instruction bucket.
+                let mut max_k = 0usize;
+                for &bj in &bucket[idx_a + 1..] {
+                    let b_insts = &mfunc.blocks[bj].insts;
+                    if b_insts.last() != Some(a_last) {
+                        continue;
+                    }
+                    let mut k = 1usize;
+                    let limit = a_insts.len().min(b_insts.len());
+                    while k < limit {
+                        let ai = &a_insts[a_insts.len() - 1 - k];
+                        let bi_inst = &b_insts[b_insts.len() - 1 - k];
+                        if ai == bi_inst && is_non_branch_phys_inst(ai) {
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k > max_k {
+                        max_k = k;
+                    }
+                }
+                if max_k == 0 {
+                    continue;
+                }
+                // Test longest match, 2-inst panic/return tail, and 1-inst `ret`/tailcall/diverging call.
+                let tried_ks = [max_k, max_k.min(2), 1];
+                for k in tried_ks {
+                    if k == 0 || k > a_insts.len() {
+                        continue;
+                    }
+                    if k == 1
+                        && !matches!(
+                            a_last,
+                            MInst::Ret { .. } | MInst::TailCallDirect { .. }
+                        )
+                        && !(a_is_cold_or_div && matches!(a_last, MInst::CallDirect { .. }))
+                    {
+                        continue;
+                    }
+                    let suffix = &a_insts[a_insts.len() - k..];
+                    let suffix_bytes: usize = suffix
+                        .iter()
+                        .map(|inst| est_phys_inst_bytes(inst, epilogue_bytes))
+                        .sum();
+                    let min_bytes = if a_is_cold_or_div { 5 } else { 6 };
+                    if suffix_bytes < min_bytes {
+                        continue;
+                    }
+                    let mut group = Vec::new();
+                    for &bj in bucket {
+                        if bj == bi {
+                            continue;
+                        }
+                        let b_insts = &mfunc.blocks[bj].insts;
+                        if b_insts.len() >= k && &b_insts[b_insts.len() - k..] == suffix {
+                            group.push(bj);
+                        }
+                    }
+                    if group.is_empty() || (suffix_bytes == 5 && group.len() < 2) {
+                        continue;
+                    }
+                    let savings = group.len() * suffix_bytes.saturating_sub(3);
+                    if savings == 0 {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|b| savings > b.0) {
+                        best = Some((savings, bi, k, group));
+                    }
+                }
+            }
+        }
+
+        let Some((_, canon_bi, k, others)) = best else {
+            break;
+        };
+
+        // Check if any non-entry block in the group IS already the exact suffix!
+        // Never reuse block 0 as a jump target (encode.rs prepends the prologue at block 0!).
+        let existing_full = std::iter::once(canon_bi)
+            .chain(others.iter().copied())
+            .find(|&bi| bi != 0 && mfunc.blocks[bi].insts.len() == k);
+
+        if let Some(target_bi) = existing_full {
+            let target_lbl = mfunc.blocks[target_bi].label;
+            for bi in std::iter::once(canon_bi).chain(others.into_iter()) {
+                if bi == target_bi {
+                    continue;
+                }
+                let new_len = mfunc.blocks[bi].insts.len() - k;
+                mfunc.blocks[bi].insts.truncate(new_len);
+                mfunc.blocks[bi].insts.push(MInst::Jmp { target: target_lbl });
+                mfunc.blocks[bi].is_diverging = false;
+            }
+        } else {
+            // Split `canon_bi` right before its last `k` instructions into a fresh fallthrough block!
+            let max_label = mfunc.blocks.iter().map(|b| b.label).max().unwrap_or(0);
+            let new_lbl = max_label + 1;
+            let split_at = mfunc.blocks[canon_bi].insts.len() - k;
+            let suffix = mfunc.blocks[canon_bi].insts.split_off(split_at);
+            let new_blk = MBlock {
+                label: new_lbl,
+                loop_depth: mfunc.blocks[canon_bi].loop_depth,
+                is_cold: mfunc.blocks[canon_bi].is_cold,
+                is_diverging: mfunc.blocks[canon_bi].is_diverging,
+                insts: suffix,
+            };
+            mfunc.blocks[canon_bi].is_diverging = false;
+            for bi in others {
+                let new_len = mfunc.blocks[bi].insts.len() - k;
+                mfunc.blocks[bi].insts.truncate(new_len);
+                mfunc.blocks[bi].insts.push(MInst::Jmp { target: new_lbl });
+                mfunc.blocks[bi].is_diverging = false;
+            }
+            mfunc.blocks.insert(canon_bi + 1, new_blk);
+        }
+    }
+}
+

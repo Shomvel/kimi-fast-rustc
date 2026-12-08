@@ -1,0 +1,595 @@
+use super::*;
+
+/// Semantic Bounds-Check Elimination (BCE, Issue #24 P1.4):
+/// Collects dominating `<` / `<=` branch guards `(idx, limit)` along the dominator tree.
+/// Inside any dominated block (including loop bodies guarded by `i < slice.len`), every
+/// `BoundsCheck(idx, limit)` where `idx < limit` is already proven by a dominating `Branch`
+/// is eliminated immediately!
+pub(super) fn run_semantic_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
+    let mut active_lt_guards: HashSet<(ValueId, ValueId)> = HashSet::default();
+    let preds = func.predecessors();
+    bce_dfs(func, dom, &preds, BlockId(0), &mut active_lt_guards, stats);
+}
+
+pub(super) fn bce_dfs(
+    func: &mut Function,
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+    bb: BlockId,
+    guards: &mut HashSet<(ValueId, ValueId)>,
+    stats: &mut LoopOptStats,
+) {
+    // Eliminate any BoundsCheck(idx, len) already proven by dominating guards.
+    for &v in &func.blocks[bb.index()].insts {
+        let rec = func.inst(v);
+        if rec.is_dead() || rec.op != Opcode::BoundsCheck {
+            continue;
+        }
+        let idx = ValueId(rec.a);
+        let len = ValueId(rec.b);
+        let proven = guards.contains(&(idx, len)) || proven_lt_via_facts(func, idx, len);
+        if proven {
+            func.insts[v.index()].mark_dead();
+            stats.bounds_checks_eliminated += 1;
+        }
+    }
+
+    // Check if this block ends in a conditional branch on `idx < len` (unsigned or non-negative)
+    // and propagate that proof strictly to the `then` child (when `bb` is the sole predecessor of `then`).
+    let branch_guard = if let Terminator::Branch {
+        cond,
+        then_target,
+        ..
+    } = &func.blocks[bb.index()].term
+    {
+        let crec = func.inst(*cond);
+        if crec.op == Opcode::BinOp && decode_binop(crec.aux) == BinaryOp::Lt {
+            Some((then_target.block, (ValueId(crec.a), ValueId(crec.b))))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let children = dom.children[bb.index()].clone();
+    for child in children {
+        let mut added = None;
+        if let Some((then_bb, pair)) = branch_guard
+            && child == then_bb
+            && preds[child.index()].len() == 1
+            && guards.insert(pair)
+        {
+            added = Some(pair);
+        }
+        bce_dfs(func, dom, preds, child, guards, stats);
+        if let Some(pair) = added {
+            guards.remove(&pair);
+        }
+    }
+}
+
+pub(super) fn proven_lt_via_facts(func: &Function, idx: ValueId, len: ValueId) -> bool {
+    let idx_max = match func.fact(idx) {
+        ValueFact::Const(c) => Some(c),
+        ValueFact::UnsignedRange { max, .. } => Some(max),
+        _ => None,
+    };
+    let len_min = match func.fact(len) {
+        ValueFact::Const(c) => Some(c),
+        ValueFact::UnsignedRange { min, .. } => Some(min),
+        _ => None,
+    };
+    matches!((idx_max, len_min), (Some(imax), Some(lmin)) if imax < lmin)
+}
+
+/// Alias-Domain LICM:
+/// For each natural loop with a unique dominating preheader, hoists loop-invariant pure
+/// instructions and non-clobbered `Frozen`/`Unique` loads out of the loop body into the preheader.
+pub(super) fn run_alias_licm(
+    func: &mut Function,
+    dom: &DomTree,
+    callees: &dyn CalleeProvider,
+    stats: &mut LoopOptStats,
+) {
+    let preds = func.predecessors();
+    // Map every ValueId -> defining BlockId.
+    let mut def_block = vec![BlockId::NONE; func.insts.len()];
+    for &p in &func.param_values {
+        def_block[p.index()] = BlockId(0);
+    }
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        for &p in &b.params {
+            def_block[p.index()] = bb;
+        }
+        for &v in &b.insts {
+            if !func.inst(v).is_dead() {
+                def_block[v.index()] = bb;
+            }
+        }
+    }
+
+    // Find loop headers (blocks with at least one back-edge predecessor).
+    for &header in &dom.rpo {
+        let h_pos = dom.rpo_pos[header.index()];
+        let mut outside_preds = Vec::new();
+        let mut back_preds = Vec::new();
+        for &p in &preds[header.index()] {
+            if dom.rpo_pos[p.index()] == u32::MAX {
+                continue;
+            }
+            if dom.rpo_pos[p.index()] >= h_pos {
+                back_preds.push(p);
+            } else {
+                outside_preds.push(p);
+            }
+        }
+        if back_preds.is_empty() || outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        if !dom.dominates(preheader, header) {
+            continue;
+        }
+
+        // Collect all blocks belonging to this natural loop (deterministic RPO order).
+        let Some(loop_blocks) = crate::util::collect_natural_loop(&preds, dom, header, &back_preds)
+        else {
+            continue;
+        };
+
+        // Collect all memory domains written inside the loop (and merged escape state).
+        let mut written_domains: Vec<AliasDomain> = Vec::new();
+        let mut loop_escape = func.blocks[header.index()].escape_in;
+        let mut loop_has_call_or_fence = false;
+        for &lb in &loop_blocks {
+            loop_escape = loop_escape.merge(func.blocks[lb.index()].escape_out);
+            for &v in &func.blocks[lb.index()].insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Store | Opcode::CopyBytes | Opcode::SimdWide => {
+                        written_domains.push(rec.alias);
+                    }
+                    Opcode::Call => {
+                        let cdecl = &func.callees[rec.aux as usize];
+                        let is_no_write = cdecl.atomic_kind.is_none()
+                            && callees.get_summary(&cdecl.symbol).is_some_and(|s| s.no_write);
+                        if !is_no_write {
+                            loop_has_call_or_fence = true;
+                            written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                        }
+                    }
+                    Opcode::CallIndirect => {
+                        loop_has_call_or_fence = true;
+                        written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Multi-sweep Body-LICM:
+        // - Non-trapping pure instructions (`!Div && !Rem`) can safely hoist from ANY block in
+        //   `loop_blocks` to `preheader` even if the loop executes 0 times.
+        // - `Load` (non-clobbered Frozen/ReadOnlyConst or unescaped Unique/Local) and `Div`/`Rem`
+        //   only hoist from `header` (guaranteed to execute on every entry) when `preheader`
+        //   unconditionally transfers control to `header` (`Goto(header)`).
+        let preheader_is_uncond = matches!(
+            func.blocks[preheader.index()].term,
+            Terminator::Goto(t) if t.block == header
+        );
+        let mut loop_rpo: Vec<BlockId> = dom
+            .rpo
+            .iter()
+            .copied()
+            .filter(|b| loop_blocks.contains(b))
+            .collect();
+        if loop_rpo.is_empty() {
+            loop_rpo.push(header);
+        }
+        let mut hoisted_set = HashSet::default();
+        for _sweep in 0..3 {
+            let mut sweep_hoisted = 0u32;
+            for &lb in &loop_rpo {
+                let is_header = lb == header;
+                let lb_insts = func.blocks[lb.index()].insts.clone();
+                let mut remaining = Vec::with_capacity(lb_insts.len());
+                let mut lb_changed = false;
+
+                for v in lb_insts {
+                    let rec = func.inst(v);
+                    if rec.is_dead() {
+                        continue;
+                    }
+                    let may_trap_pure =
+                        rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap();
+                    let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
+                        !may_trap_pure || (is_header && preheader_is_uncond)
+                    } else if rec.op == Opcode::Load
+                        && ((is_header && preheader_is_uncond)
+                            || load_is_proven_deref_safe(func, v))
+                    {
+                        // Only hoist Frozen/ReadOnlyConst or unescaped non-clobbered Unique/Local loads!
+                        let clobbered = written_domains
+                            .iter()
+                            .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
+                        !clobbered
+                            && (rec.alias.is_frozen_or_const()
+                                || (!loop_has_call_or_fence
+                                    && (rec.alias.is_local() || rec.alias.unique_index().is_some())
+                                    && !rec.alias.is_escaped(loop_escape)))
+                    } else {
+                        false
+                    };
+
+                    if eligible {
+                        let mut all_ops_outside = true;
+                        func.for_each_operand(v, |op| {
+                            let db = def_block[op.index()];
+                            if loop_blocks.contains(&db) && !hoisted_set.contains(&op) {
+                                all_ops_outside = false;
+                            }
+                        });
+                        if all_ops_outside {
+                            func.blocks[preheader.index()].insts.push(v);
+                            def_block[v.index()] = preheader;
+                            hoisted_set.insert(v);
+                            stats.licm_hoisted += 1;
+                            sweep_hoisted += 1;
+                            lb_changed = true;
+                            continue;
+                        }
+                    }
+                    remaining.push(v);
+                }
+                if lb_changed {
+                    func.blocks[lb.index()].insts = remaining;
+                }
+            }
+            if sweep_hoisted == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Loop Rotation (Pillar 4B):
+/// Converts top-tested `while` loops (`header(cond) -> body -> ... -> latch -> header`) into
+/// bottom-tested `do-while` loops (`guard(cond) -> preheader -> body -> ... -> latch(cond) -> body`).
+/// Eliminates 1 unconditional jump per iteration AND creates an unconditional `preheader`
+/// executing iff iterations >= 1, unlocking Body-LICM on `body`'s loads!
+pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
+    if func.blocks.len() > 160 {
+        return;
+    }
+    let preds = func.predecessors();
+    let mut rotated_any = HashSet::default();
+
+    // Rotate innermost loops FIRST (descending `loop_depth`) so rotating an outer loop
+    // never adds inner loop blocks to `rotated_any` and prevents inner loops from rotating!
+    let mut rpo_by_depth: Vec<BlockId> = dom.rpo.clone();
+    rpo_by_depth.sort_by(|a, b| {
+        func.blocks[b.index()]
+            .loop_depth
+            .cmp(&func.blocks[a.index()].loop_depth)
+    });
+
+    for header in rpo_by_depth {
+        if header == BlockId(0) || rotated_any.contains(&header) {
+            continue;
+        }
+        let h_pos = dom.rpo_pos[header.index()];
+        let mut outside_preds = Vec::new();
+        let mut back_preds = Vec::new();
+        for &p in &preds[header.index()] {
+            if dom.rpo_pos[p.index()] == u32::MAX {
+                continue;
+            }
+            if dom.rpo_pos[p.index()] >= h_pos {
+                back_preds.push(p);
+            } else {
+                outside_preds.push(p);
+            }
+        }
+        if back_preds.len() != 1 || outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        let latch = back_preds[0];
+        if latch == header
+            || !dom.dominates(preheader, header)
+            || !dom.dominates(header, latch)
+            || rotated_any.contains(&latch)
+        {
+            continue;
+        }
+        // Latch must jump unconditionally back to `header`.
+        let back_edge = match func.blocks[latch.index()].term {
+            Terminator::Goto(t) if t.block == header => t,
+            _ => continue,
+        };
+        // Header must be a Branch with one arm entering `body` and the other exiting the loop.
+        let (_cond, then_t, else_t) = match func.blocks[header.index()].term {
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => (cond, then_target, else_target),
+            _ => continue,
+        };
+        if then_t.block == else_t.block {
+            continue;
+        }
+        // Collect natural loop blocks (deterministic RPO order).
+        let Some(loop_blocks) = crate::util::collect_natural_loop(&preds, dom, header, &[latch])
+        else {
+            continue;
+        };
+        let then_in = loop_blocks.contains(&then_t.block) && then_t.block != header;
+        let else_in = loop_blocks.contains(&else_t.block) && else_t.block != header;
+        if then_in == else_in {
+            continue;
+        }
+        let (body_edge, exit_edge, _body_is_then) = if then_in {
+            (then_t, else_t, true)
+        } else {
+            (else_t, then_t, false)
+        };
+        let body = body_edge.block;
+        // Require `body` to have `header` as its unique predecessor, carry no pre-existing
+        // params/edge args, share `header`'s loop depth (not an inner loop header), and be
+        // disjoint from any previously rotated loop in this pass!
+        if preds[body.index()].len() != 1
+            || !body_edge.args.is_empty()
+            || !func.blocks[body.index()].params.is_empty()
+            || func.blocks[body.index()].loop_depth != func.blocks[header.index()].loop_depth
+            || rotated_any.contains(&preheader)
+            || rotated_any.contains(&exit_edge.block)
+            || loop_blocks.iter().any(|b| rotated_any.contains(b))
+        {
+            continue;
+        }
+        // Eliminate trivial loop-invariant `Copy`s sitting in `header` (typically left over
+        // from redundant `BlockParam` folding) before checking clonability / SSA safety!
+        let h_params = func.blocks[header.index()].params.clone();
+        let h_param_set_init: HashSet<ValueId> = h_params.iter().copied().collect();
+        let header_inst_set_init: HashSet<ValueId> =
+            func.blocks[header.index()].insts.iter().copied().collect();
+        let mut copy_subst: HashMap<ValueId, ValueId> = HashMap::default();
+        for &v in &func.blocks[header.index()].insts {
+            let r = func.inst(v);
+            if !r.is_dead() && r.op == Opcode::Copy {
+                let mut src = ValueId(r.a);
+                while let Some(&s2) = copy_subst.get(&src) {
+                    src = s2;
+                }
+                if !h_param_set_init.contains(&src)
+                    && !header_inst_set_init.contains(&src)
+                    && func.ty(v) == func.ty(src)
+                {
+                    copy_subst.insert(v, src);
+                }
+            }
+        }
+        if !copy_subst.is_empty() {
+            for bi in 0..func.blocks.len() {
+                remap_block_operands(func, BlockId(bi as u32), &copy_subst);
+            }
+            for &v in copy_subst.keys() {
+                func.insts[v.index()].mark_dead();
+            }
+        }
+        // Re-read header terminator in case `exit_edge.args` or `cond` was updated by `copy_subst`.
+        let (cond, then_t, else_t) = match func.blocks[header.index()].term {
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => (cond, then_target, else_target),
+            _ => continue,
+        };
+        let (body_edge, exit_edge, body_is_then) = if then_in {
+            (then_t, else_t, true)
+        } else {
+            (else_t, then_t, false)
+        };
+        let _ = body_edge;
+        // Require `header` to contain only small pure/side-effect-free condition instructions (<= 16).
+        let header_live: Vec<ValueId> = func.blocks[header.index()]
+            .insts
+            .iter()
+            .copied()
+            .filter(|&v| !func.inst(v).is_dead())
+            .collect();
+        if header_live.len() > 16 {
+            continue;
+        }
+        let header_all_clonable = header_live.iter().all(|&v| {
+            let r = func.inst(v);
+            (r.op.is_pure_for_gvn() || r.op == Opcode::Copy)
+                && !r.is_pinned()
+                && r.op != Opcode::SlotAddr
+        });
+        if !header_all_clonable {
+            continue;
+        }
+        let back_args = func.edge_arg_slice(back_edge.args).to_vec();
+        if back_args.len() != h_params.len() {
+            continue;
+        }
+
+        // Verify SSA safety:
+        // 1) No `header_live` instruction is used outside `header` (except in `exit_edge.args`).
+        // 2) If any `h_params` are used outside `loop_blocks`, lift them into `exit_edge.block`
+        //    `BlockParam`s (LCSSA) whenever `exit_edge.block` has `header` as sole predecessor!
+        let h_inst_set: HashSet<ValueId> = header_live.iter().copied().collect();
+        let h_param_set: HashSet<ValueId> = h_params.iter().copied().collect();
+        let exit_sole_pred_is_header = preds[exit_edge.block.index()]
+            .iter()
+            .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+            .all(|&p| p == header);
+        let mut ssa_safe = true;
+        let mut lcssa_hps: Vec<ValueId> = Vec::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            if bb == header || (bi < dom.rpo_pos.len() && dom.rpo_pos[bi] == u32::MAX) {
+                continue;
+            }
+            let in_loop = loop_blocks.contains(&bb);
+            let dom_by_exit = exit_sole_pred_is_header
+                && bi < dom.rpo_pos.len()
+                && dom.dominates(exit_edge.block, bb);
+            let mut check_op = |op: ValueId| {
+                if h_inst_set.contains(&op) {
+                    ssa_safe = false;
+                } else if !in_loop && h_param_set.contains(&op) {
+                    if dom_by_exit {
+                        if !lcssa_hps.contains(&op) {
+                            lcssa_hps.push(op);
+                        }
+                    } else {
+                        ssa_safe = false;
+                    }
+                }
+            };
+            for &iv in &blk.insts {
+                if func.inst(iv).is_dead() {
+                    continue;
+                }
+                func.for_each_operand(iv, &mut check_op);
+            }
+            check_term_operands(func, bb, &mut check_op);
+            if !ssa_safe {
+                break;
+            }
+        }
+        if !ssa_safe {
+            continue;
+        }
+        let mut exit_edge = exit_edge;
+        if !lcssa_hps.is_empty() {
+            let mut lcssa_map: HashMap<ValueId, ValueId> = HashMap::default();
+            let mut new_exit_args = func.edge_arg_slice(exit_edge.args).to_vec();
+            for &hp in &lcssa_hps {
+                let ep = func.add_block_param(exit_edge.block, func.ty(hp));
+                func.facts[ep.index()] = func.fact(hp);
+                lcssa_map.insert(hp, ep);
+                new_exit_args.push(hp);
+            }
+            exit_edge.args = func.push_edge_args(&new_exit_args);
+            for (bi, _) in (0..func.blocks.len()).enumerate() {
+                let ob = BlockId(bi as u32);
+                if ob != header && !loop_blocks.contains(&ob) {
+                    remap_block_operands(func, ob, &lcssa_map);
+                }
+            }
+        }
+
+        // Perform rotation:
+        // 1. Add cloned block parameters to `body` corresponding to `h_params` and rewrite all uses
+        //    of `h_params` inside `loop_blocks \ {header}` to `new_body_params`.
+        let mut param_remap: HashMap<ValueId, ValueId> = HashMap::default();
+        let mut new_body_params = Vec::with_capacity(h_params.len());
+        for &hp in &h_params {
+            let ty = func.ty(hp);
+            let nbp = func.add_block_param(body, ty);
+            func.facts[nbp.index()] = func.fact(hp);
+            func.insts[nbp.index()].alias = func.inst(hp).alias;
+            param_remap.insert(hp, nbp);
+            new_body_params.push(nbp);
+        }
+        for &lb in &loop_blocks {
+            if lb != header {
+                remap_block_operands(func, lb, &param_remap);
+            }
+        }
+
+        // 2. Create dedicated unconditional `rot_preheader` block (`guard -> rot_preheader -> body`)
+        //    so `body` has a clean unconditional preheader executing iff iterations >= 1!
+        let rot_preheader = func.new_block();
+        func.blocks[rot_preheader.index()].loop_depth =
+            func.blocks[preheader.index()].loop_depth;
+        func.blocks[rot_preheader.index()].is_cold = func.blocks[header.index()].is_cold;
+        let entry_body_args = func.push_edge_args(&h_params);
+        func.blocks[rot_preheader.index()].term = Terminator::Goto(JumpTarget {
+            block: body,
+            args: entry_body_args,
+        });
+        let guard_to_pre = JumpTarget {
+            block: rot_preheader,
+            args: RangeU32::EMPTY,
+        };
+        func.blocks[header.index()].term = if body_is_then {
+            Terminator::Branch {
+                cond,
+                then_target: guard_to_pre,
+                else_target: exit_edge,
+            }
+        } else {
+            Terminator::Branch {
+                cond,
+                then_target: exit_edge,
+                else_target: guard_to_pre,
+            }
+        };
+
+        // 3. Clone `header_live` into `latch`, remapping `h_params[i] -> back_args_remapped[i]`.
+        let back_args_remapped: Vec<ValueId> = back_args
+            .iter()
+            .map(|&a| *param_remap.get(&a).unwrap_or(&a))
+            .collect();
+        let mut latch_map: HashMap<ValueId, ValueId> = HashMap::default();
+        for (&hp, &ba) in h_params.iter().zip(&back_args_remapped) {
+            latch_map.insert(hp, ba);
+        }
+        for &hv in &header_live {
+            let cloned = clone_inst_into_block(func, latch, hv, &latch_map);
+            latch_map.insert(hv, cloned);
+        }
+        let latch_cond = *latch_map.get(&cond).unwrap_or(&cond);
+        let latch_body_args = func.push_edge_args(&back_args_remapped);
+        let latch_body_target = JumpTarget {
+            block: body,
+            args: latch_body_args,
+        };
+        let exit_args_orig = func.edge_arg_slice(exit_edge.args).to_vec();
+        let latch_exit_args = if exit_args_orig.is_empty() {
+            RangeU32::EMPTY
+        } else {
+            let mapped: Vec<ValueId> = exit_args_orig
+                .iter()
+                .map(|&a| *latch_map.get(&a).unwrap_or(&a))
+                .collect();
+            func.push_edge_args(&mapped)
+        };
+        let latch_exit_target = JumpTarget {
+            block: exit_edge.block,
+            args: latch_exit_args,
+        };
+        func.blocks[latch.index()].term = if body_is_then {
+            Terminator::Branch {
+                cond: latch_cond,
+                then_target: latch_body_target,
+                else_target: latch_exit_target,
+            }
+        } else {
+            Terminator::Branch {
+                cond: latch_cond,
+                then_target: latch_exit_target,
+                else_target: latch_body_target,
+            }
+        };
+
+        for &lb in &loop_blocks {
+            rotated_any.insert(lb);
+        }
+        rotated_any.insert(preheader);
+        rotated_any.insert(exit_edge.block);
+        stats.loops_rotated += 1;
+    }
+}
+

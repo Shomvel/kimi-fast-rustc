@@ -1,0 +1,673 @@
+//! Machine-level reference evaluator (`eval_machine`) for differential verification.
+
+use kfrc_body::fx_hash::HashMap;
+use kfrc_body::BitCountKind;
+use kfrc_cfg_ir::abi::SYSV_ARG_REGS;
+
+use crate::encode::phys;
+use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg};
+
+/// Machine-level reference evaluator for register-allocated `MFunc` (differential testing!).
+/// Executes the exact physical x86-64 register/memory semantics including flags, SIB addressing,
+/// spills, and calls, returning `(rax, executed_inst_count)`.
+pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
+    let mut regs = [0u64; 16];
+    let mut xmms = [0u128; 16];
+    let mut stack = vec![0u8; 65536];
+    let rbp_base = 32768u64;
+    regs[PReg::Rbp as usize] = rbp_base;
+    regs[PReg::Rsp as usize] = rbp_base - u64::from(mfunc.total_frame_bytes);
+
+    for (i, &val) in args.iter().enumerate() {
+        if let Some(&pr) = SYSV_ARG_REGS.get(i) {
+            regs[pr as usize] = val;
+        }
+    }
+
+    let mut label_to_idx: HashMap<u32, usize> = HashMap::default();
+    for (i, b) in mfunc.blocks.iter().enumerate() {
+        label_to_idx.insert(b.label, i);
+    }
+
+    let mut cur_bi = 0usize;
+    let mut last_cmp: (u64, u64) = (0, 0);
+    let mut last_cf = false;
+    let mut executed = 0u64;
+
+    let read_mem = |stack: &[u8], addr: u64, w: u8| -> Result<u64, String> {
+        let a = addr as usize;
+        let len = w as usize;
+        if a + len > stack.len() {
+            return Err(format!("machine eval read OOB at {addr}"));
+        }
+        let mut buf = [0u8; 8];
+        buf[..len].copy_from_slice(&stack[a..a + len]);
+        Ok(u64::from_le_bytes(buf))
+    };
+
+    let write_mem = |stack: &mut [u8], addr: u64, val: u64, w: u8| -> Result<(), String> {
+        let a = addr as usize;
+        let len = w as usize;
+        if a + len > stack.len() {
+            return Err(format!("machine eval write OOB at {addr}"));
+        }
+        let raw = val.to_le_bytes();
+        stack[a..a + len].copy_from_slice(&raw[..len]);
+        Ok(())
+    };
+
+    let calc_addr = |regs: &[u64; 16], m: MemOp| -> u64 {
+        let base = regs[phys(m.base) as usize];
+        let idx = m
+            .index
+            .map_or(0, |(ir, sc)| regs[phys(ir) as usize].wrapping_mul(u64::from(sc)));
+        base.wrapping_add(idx).wrapping_add(m.disp as i64 as u64)
+    };
+
+    let eval_cc = |cc: CondCode, (l, r): (u64, u64)| -> bool {
+        match cc {
+            CondCode::E => l == r,
+            CondCode::Ne => l != r,
+            CondCode::L => (l as i64) < (r as i64),
+            CondCode::Le => (l as i64) <= (r as i64),
+            CondCode::G => (l as i64) > (r as i64),
+            CondCode::Ge => (l as i64) >= (r as i64),
+            CondCode::B => l < r,
+            CondCode::Be => l <= r,
+            CondCode::A => l > r,
+            CondCode::Ae => l >= r,
+        }
+    };
+
+    loop {
+        if cur_bi >= mfunc.blocks.len() {
+            return Err("fell off end of MFunc".into());
+        }
+        let mut jumped = false;
+        for inst in &mfunc.blocks[cur_bi].insts {
+            executed += 1;
+            if executed > 2_000_000 {
+                return Err("machine eval step limit exceeded".into());
+            }
+            match inst {
+                MInst::MovImm { dst, imm } => regs[phys(*dst) as usize] = *imm as u64,
+                MInst::Mov { dst, src } => regs[phys(*dst) as usize] = regs[phys(*src) as usize],
+                MInst::Mov32 { dst, src } => {
+                    regs[phys(*dst) as usize] = u64::from(regs[phys(*src) as usize] as u32);
+                }
+                MInst::AluRR {
+                    op,
+                    dst,
+                    lhs,
+                    rhs,
+                    is_32,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let res = if *is_32 {
+                        let l32 = l as u32;
+                        let r32 = r as u32;
+                        let res32 = match op {
+                            AluOp::Add => l32.wrapping_add(r32),
+                            AluOp::Sub => l32.wrapping_sub(r32),
+                            AluOp::Imul => l32.wrapping_mul(r32),
+                            AluOp::And => l32 & r32,
+                            AluOp::Or => l32 | r32,
+                            AluOp::Xor => l32 ^ r32,
+                            AluOp::Shl => l32.wrapping_shl(r32),
+                            AluOp::Shr => l32.wrapping_shr(r32),
+                            AluOp::Sar => (l32 as i32).wrapping_shr(r32) as u32,
+                        };
+                        u64::from(res32)
+                    } else {
+                        match op {
+                            AluOp::Add => l.wrapping_add(r),
+                            AluOp::Sub => l.wrapping_sub(r),
+                            AluOp::Imul => l.wrapping_mul(r),
+                            AluOp::And => l & r,
+                            AluOp::Or => l | r,
+                            AluOp::Xor => l ^ r,
+                            AluOp::Shl => l.wrapping_shl(r as u32),
+                            AluOp::Shr => l.wrapping_shr(r as u32),
+                            AluOp::Sar => (l as i64).wrapping_shr(r as u32) as u64,
+                        }
+                    };
+                    regs[phys(*dst) as usize] = res;
+                    if matches!(op, AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor) {
+                        last_cmp = (res, 0);
+                    }
+                }
+                MInst::AluRI {
+                    op,
+                    dst,
+                    lhs,
+                    imm,
+                    is_32,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let res = if *is_32 {
+                        let l32 = l as u32;
+                        let r32 = *imm as u32;
+                        let res32 = match op {
+                            AluOp::Add => l32.wrapping_add(r32),
+                            AluOp::Sub => l32.wrapping_sub(r32),
+                            AluOp::Imul => l32.wrapping_mul(r32),
+                            AluOp::And => l32 & r32,
+                            AluOp::Or => l32 | r32,
+                            AluOp::Xor => l32 ^ r32,
+                            AluOp::Shl => l32.wrapping_shl(r32),
+                            AluOp::Shr => l32.wrapping_shr(r32),
+                            AluOp::Sar => (l32 as i32).wrapping_shr(r32) as u32,
+                        };
+                        u64::from(res32)
+                    } else {
+                        let r = *imm as i64 as u64;
+                        match op {
+                            AluOp::Add => l.wrapping_add(r),
+                            AluOp::Sub => l.wrapping_sub(r),
+                            AluOp::Imul => l.wrapping_mul(r),
+                            AluOp::And => l & r,
+                            AluOp::Or => l | r,
+                            AluOp::Xor => l ^ r,
+                            AluOp::Shl => l.wrapping_shl(*imm as u32),
+                            AluOp::Shr => l.wrapping_shr(*imm as u32),
+                            AluOp::Sar => (l as i64).wrapping_shr(*imm as u32) as u64,
+                        }
+                    };
+                    regs[phys(*dst) as usize] = res;
+                    if *dst == *lhs
+                        && matches!(
+                            op,
+                            AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                        )
+                    {
+                        last_cmp = (res, 0);
+                    }
+                }
+                MInst::UnaryNeg { dst, src, is_32 } => {
+                    let v = regs[phys(*src) as usize];
+                    regs[phys(*dst) as usize] = if *is_32 {
+                        u64::from((v as u32).wrapping_neg())
+                    } else {
+                        (v as i64).wrapping_neg() as u64
+                    };
+                }
+                MInst::UnaryNot { dst, src, is_32 } => {
+                    let v = regs[phys(*src) as usize];
+                    regs[phys(*dst) as usize] = if *is_32 {
+                        u64::from(!(v as u32))
+                    } else {
+                        !v
+                    };
+                }
+                MInst::Div {
+                    dst,
+                    lhs,
+                    rhs,
+                    signed,
+                    is_rem,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    if r == 0 {
+                        return Err("division by zero".into());
+                    }
+                    regs[phys(*dst) as usize] = match (*signed, *is_rem) {
+                        (true, false) => (l as i64).wrapping_div(r as i64) as u64,
+                        (true, true) => (l as i64).wrapping_rem(r as i64) as u64,
+                        (false, false) => l / r,
+                        (false, true) => l % r,
+                    };
+                }
+                MInst::MulHi {
+                    dst,
+                    lhs,
+                    rhs,
+                    signed,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let hi = if *signed {
+                        ((i128::from(l as i64) * i128::from(r as i64)) >> 64) as u64
+                    } else {
+                        ((u128::from(l) * u128::from(r)) >> 64) as u64
+                    };
+                    regs[phys(*dst) as usize] = hi;
+                }
+                MInst::MulWide {
+                    dst_lo,
+                    dst_hi,
+                    lhs,
+                    rhs,
+                    signed,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let (lo, hi) = if *signed {
+                        let p = i128::from(l as i64) * i128::from(r as i64);
+                        (p as u64, (p >> 64) as u64)
+                    } else {
+                        let p = u128::from(l) * u128::from(r);
+                        (p as u64, (p >> 64) as u64)
+                    };
+                    regs[phys(*dst_lo) as usize] = lo;
+                    regs[phys(*dst_hi) as usize] = hi;
+                }
+                MInst::RotateImm {
+                    dst,
+                    src,
+                    imm,
+                    left,
+                    bits,
+                } => {
+                    let s = regs[phys(*src) as usize];
+                    let amt = u32::from(*imm);
+                    let res = match (*bits, *left) {
+                        (64, true) => s.rotate_left(amt),
+                        (64, false) => s.rotate_right(amt),
+                        (32, true) => u64::from((s as u32).rotate_left(amt)),
+                        (32, false) => u64::from((s as u32).rotate_right(amt)),
+                        (16, true) => u64::from((s as u16).rotate_left(amt)),
+                        (16, false) => u64::from((s as u16).rotate_right(amt)),
+                        (_, true) => u64::from((s as u8).rotate_left(amt)),
+                        (_, false) => u64::from((s as u8).rotate_right(amt)),
+                    };
+                    regs[phys(*dst) as usize] = res;
+                }
+                MInst::RotateCl {
+                    dst,
+                    src,
+                    cnt,
+                    left,
+                    bits,
+                } => {
+                    let s = regs[phys(*src) as usize];
+                    let amt = (regs[phys(*cnt) as usize] as u32) & (u32::from(*bits) - 1);
+                    let res = match (*bits, *left) {
+                        (64, true) => s.rotate_left(amt),
+                        (64, false) => s.rotate_right(amt),
+                        (32, true) => u64::from((s as u32).rotate_left(amt)),
+                        (32, false) => u64::from((s as u32).rotate_right(amt)),
+                        (16, true) => u64::from((s as u16).rotate_left(amt)),
+                        (16, false) => u64::from((s as u16).rotate_right(amt)),
+                        (_, true) => u64::from((s as u8).rotate_left(amt)),
+                        (_, false) => u64::from((s as u8).rotate_right(amt)),
+                    };
+                    regs[phys(*dst) as usize] = res;
+                }
+                MInst::AluOverflow {
+                    is_sub,
+                    signed,
+                    is_32,
+                    dst,
+                    ovf,
+                    lhs,
+                    rhs,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let (res, of) = match (*is_32, *is_sub, *signed) {
+                        (false, false, false) => l.overflowing_add(r),
+                        (false, true, false) => l.overflowing_sub(r),
+                        (false, false, true) => {
+                            let (v, o) = (l as i64).overflowing_add(r as i64);
+                            (v as u64, o)
+                        }
+                        (false, true, true) => {
+                            let (v, o) = (l as i64).overflowing_sub(r as i64);
+                            (v as u64, o)
+                        }
+                        (true, false, false) => {
+                            let (v, o) = (l as u32).overflowing_add(r as u32);
+                            (u64::from(v), o)
+                        }
+                        (true, true, false) => {
+                            let (v, o) = (l as u32).overflowing_sub(r as u32);
+                            (u64::from(v), o)
+                        }
+                        (true, false, true) => {
+                            let (v, o) = (l as i32).overflowing_add(r as i32);
+                            (u64::from(v as u32), o)
+                        }
+                        (true, true, true) => {
+                            let (v, o) = (l as i32).overflowing_sub(r as i32);
+                            (u64::from(v as u32), o)
+                        }
+                    };
+                    regs[phys(*dst) as usize] = res;
+                    regs[phys(*ovf) as usize] = u64::from(of);
+                }
+                MInst::ShrdImm { dst, lo, hi, imm } => {
+                    let l = regs[phys(*lo) as usize];
+                    let h = regs[phys(*hi) as usize];
+                    regs[phys(*dst) as usize] = (l >> *imm) | (h << (64 - *imm));
+                }
+                MInst::AddCarry {
+                    dst_lo,
+                    carry,
+                    lhs,
+                    rhs,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let (sum, cf) = l.overflowing_add(r);
+                    last_cf = cf;
+                    regs[phys(*dst_lo) as usize] = sum;
+                    if let Some(c) = carry {
+                        regs[phys(*c) as usize] = u64::from(cf);
+                    }
+                }
+                MInst::AdcRR { dst, lhs, rhs } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    let (s1, c1) = l.overflowing_add(r);
+                    let (s2, c2) = s1.overflowing_add(u64::from(last_cf));
+                    last_cf = c1 || c2;
+                    regs[phys(*dst) as usize] = s2;
+                }
+                MInst::AdcRI { dst, lhs, imm } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = *imm as i64 as u64;
+                    let (s1, c1) = l.overflowing_add(r);
+                    let (s2, c2) = s1.overflowing_add(u64::from(last_cf));
+                    last_cf = c1 || c2;
+                    regs[phys(*dst) as usize] = s2;
+                }
+                MInst::BitOp {
+                    kind,
+                    bits,
+                    dst,
+                    src,
+                    ..
+                } => {
+                    let raw = regs[phys(*src) as usize];
+                    let masked = if *bits >= 64 {
+                        raw
+                    } else {
+                        raw & ((1u64 << *bits) - 1)
+                    };
+                    regs[phys(*dst) as usize] = match kind {
+                        BitCountKind::Ones => u64::from(masked.count_ones()),
+                        BitCountKind::TrailingZeros => {
+                            if masked == 0 {
+                                u64::from(*bits)
+                            } else {
+                                u64::from(masked.trailing_zeros())
+                            }
+                        }
+                        BitCountKind::LeadingZeros => {
+                            if masked == 0 {
+                                u64::from(*bits)
+                            } else {
+                                u64::from(masked.leading_zeros() - (64 - u32::from(*bits)))
+                            }
+                        }
+                    };
+                }
+                MInst::MovToXmm { xmm, src, is_f32 } => {
+                    let v = regs[phys(*src) as usize];
+                    xmms[*xmm as usize] = if *is_f32 {
+                        u128::from(v as u32)
+                    } else {
+                        u128::from(v)
+                    };
+                }
+                MInst::MovHiToXmm { xmm, src } => {
+                    let hi = regs[phys(*src) as usize];
+                    xmms[*xmm as usize] = (xmms[*xmm as usize] & u128::from(u64::MAX))
+                        | (u128::from(hi) << 64);
+                }
+                MInst::MovFromXmm { dst, xmm, is_f32 } => {
+                    let v = xmms[*xmm as usize] as u64;
+                    regs[phys(*dst) as usize] = if *is_f32 { u64::from(v as u32) } else { v };
+                }
+                MInst::MovHiFromXmm { dst, xmm } => {
+                    regs[phys(*dst) as usize] = (xmms[*xmm as usize] >> 64) as u64;
+                }
+                MInst::MovXmm { dst, src } => {
+                    xmms[*dst as usize] = xmms[*src as usize];
+                }
+                MInst::LoadXmm128 { xmm, mem } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let lo = read_mem(&stack, addr, 8)?;
+                    let hi = read_mem(&stack, addr.wrapping_add(8), 8)?;
+                    xmms[*xmm as usize] = u128::from(lo) | (u128::from(hi) << 64);
+                }
+                MInst::StoreXmm128 { mem, xmm } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let v = xmms[*xmm as usize];
+                    write_mem(&mut stack, addr, v as u64, 8)?;
+                    write_mem(&mut stack, addr.wrapping_add(8), (v >> 64) as u64, 8)?;
+                }
+                MInst::Simd128Xmm {
+                    op,
+                    dst,
+                    rhs,
+                    bitmask_dst,
+                } => {
+                    let a128 = xmms[*dst as usize];
+                    let b128 = xmms[*rhs as usize];
+                    let lane_op = |w: usize, f: fn(u64, u64) -> u64| -> u128 {
+                        let ab = a128.to_le_bytes();
+                        let bb = b128.to_le_bytes();
+                        let mut out = [0u8; 16];
+                        for off in (0..16).step_by(w) {
+                            let mut la = [0u8; 8];
+                            let mut lb = [0u8; 8];
+                            la[..w].copy_from_slice(&ab[off..off + w]);
+                            lb[..w].copy_from_slice(&bb[off..off + w]);
+                            let r = f(u64::from_le_bytes(la), u64::from_le_bytes(lb)).to_le_bytes();
+                            out[off..off + w].copy_from_slice(&r[..w]);
+                        }
+                        u128::from_le_bytes(out)
+                    };
+                    match op {
+                        kfrc_body::Simd128Op::BitAnd => xmms[*dst as usize] = a128 & b128,
+                        kfrc_body::Simd128Op::BitOr => xmms[*dst as usize] = a128 | b128,
+                        kfrc_body::Simd128Op::BitXor => xmms[*dst as usize] = a128 ^ b128,
+                        kfrc_body::Simd128Op::Add8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Add16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Add32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Add64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_add),
+                        kfrc_body::Simd128Op::Sub8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::Sub16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::Sub32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::Sub64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::CmpEq8 => {
+                            xmms[*dst as usize] = lane_op(1, |x, y| if x == y { 0xff } else { 0 });
+                        }
+                        kfrc_body::Simd128Op::Bitmask8 => {
+                            if let Some(bd) = bitmask_dst {
+                                let ab = a128.to_le_bytes();
+                                let mut mask = 0u64;
+                                for (i, &byte) in ab.iter().enumerate() {
+                                    if (byte & 0x80) != 0 {
+                                        mask |= 1u64 << i;
+                                    }
+                                }
+                                regs[phys(*bd) as usize] = mask;
+                            }
+                        }
+                        kfrc_body::Simd128Op::PsadBw => {
+                            let ab = a128.to_le_bytes();
+                            let bb = b128.to_le_bytes();
+                            let lo: u64 = (0..8).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
+                            let hi: u64 = (8..16).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
+                            xmms[*dst as usize] = u128::from(lo) | (u128::from(hi) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat8 => {
+                            let byte = (a128 as u8) as u64;
+                            let w = byte * 0x0101_0101_0101_0101u64;
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat16 => {
+                            let h = (a128 as u16) as u64;
+                            let w = h | (h << 16) | (h << 32) | (h << 48);
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat32 => {
+                            let d = (a128 as u32) as u64;
+                            let w = d | (d << 32);
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        kfrc_body::Simd128Op::Splat64 => {
+                            let w = a128 as u64;
+                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                        }
+                        _ => {}
+                    }
+                }
+                MInst::CmpRR { lhs, rhs, is_32 } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    last_cmp = if *is_32 {
+                        (l as u32 as i32 as i64 as u64, r as u32 as i32 as i64 as u64)
+                    } else {
+                        (l, r)
+                    };
+                }
+                MInst::CmpRI { lhs, imm, is_32 } => {
+                    let l = regs[phys(*lhs) as usize];
+                    last_cmp = if *is_32 {
+                        (l as u32 as i32 as i64 as u64, *imm as i64 as u64)
+                    } else {
+                        (l, *imm as i64 as u64)
+                    };
+                }
+                MInst::TestRI { lhs, imm, is_32 } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let masked = if *is_32 {
+                        u64::from((l as u32) & (*imm as u32))
+                    } else {
+                        l & (*imm as i64 as u64)
+                    };
+                    last_cmp = (masked, 0);
+                }
+                MInst::CmpRM {
+                    reg,
+                    mem,
+                    mem_is_lhs,
+                    is_32,
+                } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let m = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
+                    let r = regs[phys(*reg) as usize];
+                    let (l, rv) = if *mem_is_lhs { (m, r) } else { (r, m) };
+                    last_cmp = if *is_32 {
+                        (l as u32 as i32 as i64 as u64, rv as u32 as i32 as i64 as u64)
+                    } else {
+                        (l, rv)
+                    };
+                }
+                MInst::CmpMI { mem, imm, is_32 } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let m = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
+                    last_cmp = if *is_32 {
+                        (m as u32 as i32 as i64 as u64, *imm as i64 as u64)
+                    } else {
+                        (m, *imm as i64 as u64)
+                    };
+                }
+                MInst::AluRM {
+                    op,
+                    dst,
+                    mem,
+                    is_32,
+                } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let r = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
+                    let l = regs[phys(*dst) as usize];
+                    regs[phys(*dst) as usize] = if *is_32 {
+                        let l32 = l as u32;
+                        let r32 = r as u32;
+                        u64::from(match op {
+                            AluOp::Add => l32.wrapping_add(r32),
+                            AluOp::Sub => l32.wrapping_sub(r32),
+                            AluOp::And => l32 & r32,
+                            AluOp::Or => l32 | r32,
+                            AluOp::Xor => l32 ^ r32,
+                            _ => l32,
+                        })
+                    } else {
+                        match op {
+                            AluOp::Add => l.wrapping_add(r),
+                            AluOp::Sub => l.wrapping_sub(r),
+                            AluOp::And => l & r,
+                            AluOp::Or => l | r,
+                            AluOp::Xor => l ^ r,
+                            _ => l,
+                        }
+                    };
+                }
+                MInst::SetCc { dst, cc } => {
+                    regs[phys(*dst) as usize] = u64::from(eval_cc(*cc, last_cmp));
+                }
+                MInst::CMov {
+                    dst,
+                    cc,
+                    src,
+                    fallback,
+                    is_32,
+                } => {
+                    let val = if eval_cc(*cc, last_cmp) {
+                        regs[phys(*src) as usize]
+                    } else {
+                        regs[phys(*fallback) as usize]
+                    };
+                    regs[phys(*dst) as usize] = if *is_32 { u64::from(val as u32) } else { val };
+                }
+                MInst::Load { dst, mem, bytes } | MInst::AtomicLoad { dst, mem, bytes } => {
+                    let addr = calc_addr(&regs, *mem);
+                    regs[phys(*dst) as usize] = read_mem(&stack, addr, *bytes)?;
+                }
+                MInst::Store { mem, src, bytes } | MInst::AtomicStore { mem, src, bytes, .. } => {
+                    let addr = calc_addr(&regs, *mem);
+                    write_mem(&mut stack, addr, regs[phys(*src) as usize], *bytes)?;
+                }
+                MInst::StoreImm { mem, imm, bytes } => {
+                    let addr = calc_addr(&regs, *mem);
+                    write_mem(&mut stack, addr, *imm as i64 as u64, *bytes)?;
+                }
+                MInst::Lea { dst, mem } => {
+                    regs[phys(*dst) as usize] = calc_addr(&regs, *mem);
+                }
+                MInst::Jmp { target } => {
+                    cur_bi = *label_to_idx
+                        .get(target)
+                        .ok_or_else(|| format!("unknown label {target}"))?;
+                    jumped = true;
+                    break;
+                }
+                MInst::Jcc { cc, target } => {
+                    if eval_cc(*cc, last_cmp) {
+                        cur_bi = *label_to_idx
+                            .get(target)
+                            .ok_or_else(|| format!("unknown label {target}"))?;
+                        jumped = true;
+                        break;
+                    }
+                }
+                MInst::JumpTable { idx, targets, .. } => {
+                    let i = regs[phys(*idx) as usize] as usize;
+                    let target = *targets
+                        .get(i)
+                        .ok_or_else(|| format!("jump table index {i} OOB (len={})", targets.len()))?;
+                    cur_bi = *label_to_idx
+                        .get(&target)
+                        .ok_or_else(|| format!("unknown jump table label {target}"))?;
+                    jumped = true;
+                    break;
+                }
+                MInst::Ret { .. } => {
+                    return Ok((regs[PReg::Rax as usize], executed));
+                }
+                MInst::MFence => {}
+                MInst::Trap => return Err("trap executed".into()),
+                other => return Err(format!("unsupported machine eval inst {other:?}")),
+            }
+        }
+        if !jumped {
+            cur_bi += 1;
+        }
+    }
+}

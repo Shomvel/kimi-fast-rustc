@@ -11,6 +11,8 @@ pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;
 pub use kfrc_cfg_x64::runtime;
 
+pub mod pipeline;
+
 /// Layout and calling-convention lowering with post-layout CFG cleanup wired to `kfrc-cfg-opt`.
 pub mod abi {
     pub use kfrc_cfg_ir::abi::*;
