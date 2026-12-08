@@ -1,4 +1,5 @@
 use super::*;
+use kfrc_cfg_ir::ir::SlotId;
 
 /// Color non-overlapping local `StackSlot` lifetimes into shared `[rbp - off]` frame intervals!
 /// Shrinks multi-temporary frames (e.g. sequential `?` error slots in parsers) by 4x-8x,
@@ -20,6 +21,7 @@ pub(super) fn assign_colored_slot_offsets(
     let mut slot_min = vec![usize::MAX; n_slots];
     let mut slot_max = vec![0usize; n_slots];
     let mut slot_addr_escaped = vec![false; n_slots];
+    let mut slot_has_addr = vec![false; n_slots];
     let n_rpo = rpo.len();
 
     for (ri, &bb) in rpo.iter().enumerate() {
@@ -34,6 +36,7 @@ pub(super) fn assign_colored_slot_offsets(
                     let si = rec.aux as usize;
                     if si < n_slots {
                         val_slot[v.index()] = Some((si, 0));
+                        slot_has_addr[si] = true;
                     }
                 }
                 Opcode::Copy => {
@@ -350,8 +353,14 @@ pub(super) fn assign_colored_slot_offsets(
     }
 
     let mut placed: Vec<(usize, usize, u32, u32)> = Vec::new();
+    // L48: Skip explicitly retired slots, while keeping live addressable ZST slots
+    // (size == 0, e.g. `#[repr(align(64))] struct Zst;`) so their stack address is
+    // non-null and satisfies their full alignment requirement!
     let mut order: Vec<usize> = (0..n_slots)
-        .filter(|&si| func.slots[si].size > 0)
+        .filter(|&si| {
+            !func.is_slot_retired(SlotId(si as u32))
+                && (func.slots[si].size > 0 || slot_has_addr[si])
+        })
         .collect();
     order.sort_by_key(|&si| {
         let span = if slot_escaped[si]

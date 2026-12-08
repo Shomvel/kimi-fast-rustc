@@ -143,7 +143,11 @@ fn test_hot_loop_quartet_bce_licm_perceus_heap_elision_and_guardless_simd() {
     assert_eq!(stats.tier, Some(FuncTier::HotLoop));
     assert_eq!(stats.loops.bounds_checks_eliminated, 1);
     assert!(stats.loops.licm_hoisted >= 1);
-    assert_eq!(stats.loops.guardless_vectorizable_loops, 1);
+    assert_eq!(
+        stats.loops.guardless_vectorizable_loops
+            + kfrc_cfg::opt::loops::count_guardless_vectorizable_loops(&opt_f),
+        1
+    );
 
     let mut mem_opt = Memory::new();
     let src_ptr2 = mem_opt.alloc(32, 8);

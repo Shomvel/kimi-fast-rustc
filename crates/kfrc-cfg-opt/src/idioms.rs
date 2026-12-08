@@ -346,11 +346,14 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                     | Opcode::FieldAddr
                     | Opcode::IndexAddr
                     | Opcode::Cast
-                    | Opcode::BinOp
                     | Opcode::UnaryOp
                     | Opcode::Select
+                    | Opcode::VecUnary
+                    | Opcode::VecBinOp
+                    | Opcode::VecOp3
                     | Opcode::Assume
                     | Opcode::Escape => {}
+                    Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
                     _ => flush_run(&mut active, &mut run, &mut plans, func),
                 }
             }

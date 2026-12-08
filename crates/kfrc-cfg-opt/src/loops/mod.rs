@@ -20,6 +20,7 @@
 
 mod autovec;
 pub mod bump;
+pub mod cloner;
 pub mod heap_opt;
 mod idiom;
 mod licm_bce;
@@ -27,11 +28,14 @@ pub mod peel;
 mod promote;
 mod unroll;
 
-use self::autovec::{analyze_guardless_vectorizable_loops, run_guardless_simd_autovec};
+pub use self::autovec::count_guardless_vectorizable_loops;
+pub use self::cloner::FullUnrollBudget;
+pub use self::unroll::{run_full_unroll, run_runtime_unroll};
+use self::autovec::run_guardless_simd_autovec;
 use self::idiom::run_loop_idiom_recognize;
 use self::licm_bce::{run_alias_licm, run_loop_rotate, run_semantic_bce};
 use self::promote::run_loop_scalar_promote;
-use self::unroll::{match_iv_step, peel_ptr_copy, run_bounded_div_loop_unroll, run_const_trip_full_unroll, run_runtime_unroll_4x, run_tiny_self_loop_unroll};
+use self::unroll::{match_iv_step, peel_ptr_copy};
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
@@ -155,47 +159,42 @@ pub fn optimize_loops_and_heap_with_callees(
     }
     if !env.is_disabled("unroll") {
         let prev_u = stats.loops_unrolled;
-        run_const_trip_full_unroll(func, &mut stats);
+        run_full_unroll(func, FullUnrollBudget::HOT_LOOP, true, &mut stats);
         if stats.loops_unrolled > prev_u {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
         }
         env.post_pass(func, "full_unroll");
-        let prev_b = stats.loops_unrolled;
-        run_bounded_div_loop_unroll(func, &mut stats);
-        if stats.loops_unrolled > prev_b {
-            func.analyze_cfg_and_escapes();
-            dom_dirty = true;
-        }
-        env.post_pass(func, "bounded_unroll");
     }
-    if !env.is_disabled("runroll") {
-        let prev_r = stats.loops_runrolled;
-        run_runtime_unroll_4x(func, &mut runrolled_headers, &mut stats);
-        if stats.loops_runrolled > prev_r {
-            func.analyze_cfg_and_escapes();
-            dom_dirty = true;
-        }
-        env.post_pass(func, "runroll");
-    }
-    if !env.is_disabled("unroll") {
+    let do_runroll_4x = !env.is_disabled("runroll");
+    let do_tiny_unroll = !env.is_disabled("unroll");
+    if do_runroll_4x || do_tiny_unroll {
         if dom_dirty {
             dom = DomTree::build(func);
             dom_dirty = false;
         }
+        let prev_r = stats.loops_runrolled;
         let prev_u = stats.loops_unrolled;
-        run_tiny_self_loop_unroll(func, &dom, &runrolled_headers, &mut stats);
-        if stats.loops_unrolled > prev_u {
+        run_runtime_unroll(
+            func,
+            &dom,
+            do_runroll_4x,
+            do_tiny_unroll,
+            &mut runrolled_headers,
+            &mut stats,
+        );
+        if stats.loops_runrolled > prev_r || stats.loops_unrolled > prev_u {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
         }
-        env.post_pass(func, "unroll");
+        if do_runroll_4x {
+            env.post_pass(func, "runroll");
+        }
+        if do_tiny_unroll {
+            env.post_pass(func, "unroll");
+        }
     }
-    if dom_dirty {
-        dom = DomTree::build(func);
-    }
-    analyze_guardless_vectorizable_loops(func, &dom, &mut stats);
-
+    let _ = dom_dirty;
     func.recompute_uses();
     stats
 }

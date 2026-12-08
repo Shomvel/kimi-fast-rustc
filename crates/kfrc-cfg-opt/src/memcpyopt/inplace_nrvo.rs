@@ -462,7 +462,7 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
             }
         }
     }
-    func.slots[target_si].size = 0;
+    func.retire_slot(SlotId(target_si as u32));
     stats.narrow_or_inplace_copies += 1;
 }
 

@@ -325,36 +325,54 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         }
                     });
                 }
-                Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
-                    active.retain(|&(mid_slot, _), ac| {
-                        let mid_clobbered = write_clobbers_slot(
-                            mid_slot,
-                            None,
-                            AliasDomain::SHARED_UNKNOWN,
-                            AliasDomain::SHARED_UNKNOWN,
-                            func,
-                            &slot_escaped,
-                        );
-                        if mid_clobbered {
-                            return false;
-                        }
-                        if let Some(src_sid) = ac.src_slot {
-                            !write_clobbers_slot(
-                                src_sid,
+                Opcode::Call
+                | Opcode::CallIndirect
+                | Opcode::InlineAsm
+                | Opcode::HeapAlloc
+                | Opcode::HeapFree
+                | Opcode::Opaque => {
+                    // L27: HeapFree/HeapAlloc/Opaque/Calls can invalidate or alias heap/escaped
+                    // pointers; conservatively drop all potentially affected forwarding entries.
+                    if matches!(rec.op, Opcode::HeapFree | Opcode::Opaque) {
+                        active.clear();
+                        last_full_write.clear();
+                    } else {
+                        active.retain(|&(mid_slot, _), ac| {
+                            let mid_clobbered = write_clobbers_slot(
+                                mid_slot,
                                 None,
                                 AliasDomain::SHARED_UNKNOWN,
                                 AliasDomain::SHARED_UNKNOWN,
                                 func,
                                 &slot_escaped,
-                            )
-                        } else {
-                            !write_may_clobber_read(
-                                AliasDomain::SHARED_UNKNOWN,
-                                ac.src_dom,
-                                global_esc,
-                            )
-                        }
-                    });
+                            );
+                            if mid_clobbered {
+                                return false;
+                            }
+                            if let Some(src_sid) = ac.src_slot {
+                                !write_clobbers_slot(
+                                    src_sid,
+                                    None,
+                                    AliasDomain::SHARED_UNKNOWN,
+                                    AliasDomain::SHARED_UNKNOWN,
+                                    func,
+                                    &slot_escaped,
+                                )
+                            } else {
+                                !write_may_clobber_read(
+                                    AliasDomain::SHARED_UNKNOWN,
+                                    ac.src_dom,
+                                    global_esc,
+                                )
+                            }
+                        });
+                    }
+                }
+                Opcode::BinOp
+                    if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() || rec.is_pinned() =>
+                {
+                    // L27: Do not forward/reorder across trapping integer Div/Rem/DivExact.
+                    active.clear();
                 }
                 _ => {}
             }
@@ -510,7 +528,7 @@ pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
     }
     for (si, &alive) in final_slot_used.iter().enumerate() {
         if !alive {
-            func.slots[si].size = 0;
+            func.retire_slot(SlotId(si as u32));
         }
     }
     total_removed

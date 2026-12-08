@@ -1722,7 +1722,7 @@ impl<'a> CanonView<'a> {
                     let si = rec.aux as usize;
                     if si < func.slots.len() && slot_map[si] == u32::MAX {
                         let s = &func.slots[si];
-                        let key = if s.size == 0 {
+                        let key = if func.is_slot_retired(crate::ir::SlotId(si as u32)) {
                             (0u32, 0u32, false)
                         } else {
                             ((s.size.max(8) + 7) & !7, s.align.max(8), s.is_indirect_ret)

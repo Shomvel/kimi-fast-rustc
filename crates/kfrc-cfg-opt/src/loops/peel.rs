@@ -157,6 +157,19 @@ fn find_rodata_loop(func: &Function) -> Option<RodataLoopCand> {
         if size > MAX_LOOP_INSTS {
             continue;
         }
+        // Never clone a loop containing `InlineAsm` (could duplicate non-numeric local asm labels!).
+        let has_inline_asm = in_loop.iter().any(|&b| {
+            func.blocks[b.index()]
+                .insts
+                .iter()
+                .any(|&v| {
+                    let r = func.inst(v);
+                    !r.is_dead() && r.op == Opcode::InlineAsm
+                })
+        });
+        if has_inline_asm {
+            continue;
+        }
         // Require a single outside entry predecessor (with a single edge to `h`).
         let mut entry_pred: Option<BlockId> = None;
         let mut entry_args: Option<Vec<ValueId>> = None;

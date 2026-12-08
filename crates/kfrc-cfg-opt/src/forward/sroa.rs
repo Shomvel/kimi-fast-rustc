@@ -1,4 +1,5 @@
 use super::*;
+use kfrc_cfg_ir::ir::SlotId;
 
 /// Return `(byte_size, is_signed, bank_tag)` if `ty` fits in one scalar/pointer/vector register.
 /// `bank_tag`: `0` = GPR / 16B scalar pair, `1` = Float (Bank 1), `2` = SIMD Vector (Bank 1, 16/32/64B).
@@ -153,7 +154,7 @@ fn collect_pure_simd_leaves(
 /// Promotes both whole scalar slots (`char`/`u32`, pointers, loop vars) AND disjoint constant-offset
 /// struct/tuple/Option/Result fields accessed via `FieldAddr` or copied via `CopyBytes` chains,
 /// zeroing any fully-promoted stack slot.
-pub(super) fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
+pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
@@ -292,7 +293,10 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             .iter()
             .enumerate()
             .map(|(si, s)| {
-                s.is_indirect_ret || s.size == 0 || (s.size > 64 && !slot_is_pure_simd_agg[si])
+                s.is_indirect_ret
+                    || func.is_slot_retired(SlotId(si as u32))
+                    || s.size == 0
+                    || (s.size > 64 && !slot_is_pure_simd_agg[si])
             })
             .collect();
         for &bb in &rpo {
@@ -806,7 +810,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     // where a slot escapes ONLY on cold error/panic branches so hot paths stay register-resident!
     let mut cold_escape_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_slots];
     for (si, s) in func.slots.iter().enumerate() {
-        if s.is_indirect_ret || s.size == 0 {
+        if s.is_indirect_ret || func.is_slot_retired(SlotId(si as u32)) || s.size == 0 {
             ineligible[si] = true;
         }
     }
@@ -954,7 +958,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 func.insts_mut()[s_inst.index()].mark_dead();
                 stats.dead_insts_removed += 1;
             }
-            func.slots[si].size = 0;
+            func.retire_slot(SlotId(si as u32));
             promoted_any = true;
             continue;
         }
@@ -1377,9 +1381,6 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 None
             };
             let mut entry_val: Vec<Option<ValueId>> = vec![None; n_blocks];
-            if live_in[0] {
-                entry_val[0] = undef_zero;
-            }
             for &bb in &dom.rpo {
                 if bb != BlockId(0) && live_in[bb.index()] {
                     let bp = func.add_block_param(bb, phi_ty);
@@ -1459,7 +1460,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             }
         }
         if all_fields_promoted {
-            func.slots[si].size = 0;
+            func.retire_slot(SlotId(si as u32));
             promoted_any = true;
         }
     }
@@ -1472,7 +1473,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 && rec.op == Opcode::Escape
                 && (rec.a as usize) < any_slot_ptr.len()
                 && let Some(si) = any_slot_ptr[rec.a as usize]
-                && func.slots[si].size == 0
+                && func.is_slot_retired(SlotId(si as u32))
             {
                 func.inst_table.get_mut(v).mark_dead();
             }

@@ -1465,14 +1465,18 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
                 }
             }
             count_use(c2);
-            for t in [t2, e2] {
-                for &a in func.edge_arg_slice(t.args) {
-                    count_use(a);
-                }
-            }
-            let escapes = live_defs
-                .iter()
-                .any(|&(idx, dv)| u16::from(func.inst(dv).uses) > local_uses[idx]);
+            // L29: NEVER count `t2`/`e2` edge arguments as local uses inside `next_bb`!
+            // If `t2` or `e2` passes a value defined inside `next_bb`, bypassing `next_bb`
+            // would leave a dangling SSA edge argument whose defining block is now dead!
+            let edge_uses_local_def = [t2, e2].iter().any(|t| {
+                func.edge_arg_slice(t.args)
+                    .iter()
+                    .any(|&a| live_defs.iter().any(|&(_, dv)| dv == a))
+            });
+            let escapes = edge_uses_local_def
+                || live_defs
+                    .iter()
+                    .any(|&(idx, dv)| u16::from(func.inst(dv).uses) > local_uses[idx]);
             if escapes {
                 continue;
             }

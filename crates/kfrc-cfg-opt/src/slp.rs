@@ -13,7 +13,7 @@
 //! Strict alias/memory-window safety and a profitability cost model ensure SLP only fires
 //! when vectorization is 100% sound and strictly reduces instruction count.
 
-use std::collections::HashMap;
+use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, SizeAlign, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
@@ -178,9 +178,9 @@ fn mem_range_may_alias(
     true
 }
 
-fn is_mem_write_or_barrier(op: Opcode) -> bool {
+fn is_mem_write_or_barrier(rec: &InstRec) -> bool {
     matches!(
-        op,
+        rec.op,
         Opcode::Store
             | Opcode::CopyBytes
             | Opcode::Escape
@@ -191,11 +191,12 @@ fn is_mem_write_or_barrier(op: Opcode) -> bool {
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
             | Opcode::HeapFree
-    )
+    ) || rec.is_pinned()
+        || (rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap())
 }
 
-fn is_mem_access_or_barrier(op: Opcode) -> bool {
-    op == Opcode::Load || is_mem_write_or_barrier(op)
+fn is_mem_access_or_barrier(rec: &InstRec) -> bool {
+    rec.op == Opcode::Load || is_mem_write_or_barrier(rec)
 }
 
 #[derive(Clone, Debug)]
@@ -322,7 +323,7 @@ fn build_tree(
             let safe = (min_pos..store_max_pos).all(|idx| {
                 let u = block_insts[idx];
                 let r = func.inst(u);
-                if r.is_dead() || !is_mem_write_or_barrier(r.op) {
+                if r.is_dead() || !is_mem_write_or_barrier(&r) {
                     return true;
                 }
                 if r.op == Opcode::Store
@@ -534,7 +535,8 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         if insts.len() < 4 || insts.len() > MAX_BLOCK_INSTS {
             break;
         }
-        let mut pos_map: HashMap<ValueId, usize> = HashMap::with_capacity(insts.len());
+        let mut pos_map: HashMap<ValueId, usize> =
+            HashMap::with_capacity_and_hasher(insts.len(), Default::default());
         let mut stores: Vec<StoreCand> = Vec::new();
         for (pos, &v) in insts.iter().enumerate() {
             pos_map.insert(v, pos);
@@ -571,7 +573,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         }
 
         // Group by `(base, elem_bytes)`.
-        let mut groups: HashMap<(ValueId, u32), Vec<StoreCand>> = HashMap::new();
+        let mut groups: HashMap<(ValueId, u32), Vec<StoreCand>> = HashMap::default();
         for s in stores {
             groups.entry((s.base, s.elem_bytes)).or_default().push(s);
         }
@@ -616,7 +618,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
                         return true;
                     }
                     let r = func.inst(u);
-                    if r.is_dead() || !is_mem_access_or_barrier(r.op) {
+                    if r.is_dead() || !is_mem_access_or_barrier(&r) {
                         return true;
                     }
                     if matches!(r.op, Opcode::Load | Opcode::Store)

@@ -1,4 +1,12 @@
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn next_graph_id() -> u64 {
+    NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use kfrc_body::{
     AsmOptions, AsmRegSpec, AsmTemplatePiece, CastKind, DataObject, FunctionAbi, IntegerIntrinsic,
@@ -305,6 +313,18 @@ pub struct Function {
     /// unioned with per-function `#[target_feature]` attributes). Shared truth
     /// source for inlining compatibility and backend ISA legality.
     pub target_features: crate::target_features::TargetFeatureSet,
+    /// Unique monotonic identifier for this IR graph instance (guards `AnalysisCache`
+    /// against reusing `ValueId`-indexed facts across double-buffered `CopyingPhase` swaps).
+    pub graph_id: u64,
+    /// 5-dimensional dirty epochs for `AnalysisCache` (CFG, value defs, memory, slots, heap).
+    pub cfg_epoch: u32,
+    pub def_epoch: u32,
+    pub mem_epoch: u32,
+    pub slot_epoch: u32,
+    pub heap_epoch: u32,
+    /// Explicit per-slot retirement bits (L48: separates retired slots from live
+    /// zero-sized addressable slots such as `#[repr(align(64))] struct Zst;`).
+    pub retired_slots: Vec<bool>,
 }
 
 /// 16-bit function feature flags computed in one O(N) linear scan (inspired by `forge-opt`
@@ -373,6 +393,13 @@ impl Function {
             has_loops: false,
             deref_args: Vec::new(),
             target_features: crate::target_features::TargetFeatureSet::baseline(),
+            graph_id: next_graph_id(),
+            cfg_epoch: 0,
+            def_epoch: 0,
+            mem_epoch: 0,
+            slot_epoch: 0,
+            heap_epoch: 0,
+            retired_slots: Vec::new(),
         }
     }
 
@@ -430,9 +457,115 @@ impl Function {
     }
 
     #[inline]
+    pub fn bump_cfg_epoch(&mut self) {
+        self.cfg_epoch = self.cfg_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_def_epoch(&mut self) {
+        self.def_epoch = self.def_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_mem_epoch(&mut self) {
+        self.mem_epoch = self.mem_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_slot_epoch(&mut self) {
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_heap_epoch(&mut self) {
+        self.heap_epoch = self.heap_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_all_epochs(&mut self) {
+        self.bump_cfg_epoch();
+        self.bump_def_epoch();
+        self.bump_mem_epoch();
+        self.bump_slot_epoch();
+        self.bump_heap_epoch();
+    }
+
+    /// Semantic mutator: replace a block's terminator and bump `cfg_epoch`.
+    #[inline]
+    pub fn set_term(&mut self, bb: BlockId, term: Terminator) {
+        self.blocks[bb.index()].term = term;
+        self.bump_cfg_epoch();
+    }
+
+    /// Semantic mutator: update a single CFG edge argument in place and bump `cfg_epoch`.
+    #[inline]
+    pub fn set_edge_arg(&mut self, edge_idx: usize, val: ValueId) {
+        self.edge_args[edge_idx] = val;
+        self.bump_cfg_epoch();
+    }
+
+    /// Semantic mutator: update a single `extra` operand in place and bump `def_epoch`.
+    #[inline]
+    pub fn set_extra_arg(&mut self, extra_idx: usize, val: u32) {
+        self.extra[extra_idx] = val;
+        self.bump_def_epoch();
+    }
+
+    /// Semantic mutator: mark an instruction dead and bump the relevant dirty epochs.
+    #[inline]
+    pub fn mark_dead(&mut self, v: ValueId) {
+        let rec = self.inst_table.get_mut(v);
+        if rec.is_dead() {
+            return;
+        }
+        let op = rec.op;
+        rec.mark_dead();
+        self.bump_def_epoch();
+        if matches!(
+            op,
+            Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect
+        ) {
+            self.bump_mem_epoch();
+        }
+        if matches!(op, Opcode::HeapAlloc | Opcode::HeapFree) {
+            self.bump_heap_epoch();
+            self.bump_mem_epoch();
+        }
+    }
+
+    /// Retire a local stack slot without erasing its Rust layout `size` (L48).
+    #[inline]
+    pub fn retire_slot(&mut self, slot: SlotId) {
+        let idx = slot.index();
+        if idx < self.slots.len() {
+            if self.retired_slots.len() < self.slots.len() {
+                self.retired_slots.resize(self.slots.len(), false);
+            }
+            if !self.retired_slots[idx] {
+                self.retired_slots[idx] = true;
+                self.bump_slot_epoch();
+                self.bump_mem_epoch();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_slot_retired(&self, slot: SlotId) -> bool {
+        self.retired_slots.get(slot.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn live_slot_count(&self) -> usize {
+        (0..self.slots.len())
+            .filter(|&i| !self.is_slot_retired(SlotId(i as u32)))
+            .count()
+    }
+
+    #[inline]
     pub fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(BlockData::new());
+        self.bump_cfg_epoch();
         id
     }
 
@@ -440,6 +573,7 @@ impl Function {
     pub fn push_extra(&mut self, values: &[u32]) -> (u32, u32) {
         let start = self.extra.len() as u32;
         self.extra.extend_from_slice(values);
+        self.bump_def_epoch();
         (start, values.len() as u32)
     }
 
@@ -452,6 +586,7 @@ impl Function {
     pub fn push_edge_args(&mut self, args: &[ValueId]) -> RangeU32 {
         let start = self.edge_args.len() as u32;
         self.edge_args.extend_from_slice(args);
+        self.bump_cfg_epoch();
         RangeU32::new(start, args.len() as u32)
     }
 
@@ -504,11 +639,26 @@ impl Function {
     pub fn add_slot(&mut self, decl: StackSlotDecl) -> SlotId {
         let id = SlotId(self.slots.len() as u32);
         self.slots.push(decl);
+        if self.retired_slots.len() < self.slots.len() {
+            self.retired_slots.resize(self.slots.len(), false);
+        }
+        self.bump_slot_epoch();
         id
     }
 
     #[inline]
     pub fn alloc_inst(&mut self, rec: InstRec, ty: TyId, fact: ValueFact) -> ValueId {
+        self.bump_def_epoch();
+        if matches!(
+            rec.op,
+            Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect
+        ) {
+            self.bump_mem_epoch();
+        }
+        if matches!(rec.op, Opcode::HeapAlloc | Opcode::HeapFree) {
+            self.bump_heap_epoch();
+            self.bump_mem_epoch();
+        }
         self.inst_table.push(rec, ty, fact)
     }
 

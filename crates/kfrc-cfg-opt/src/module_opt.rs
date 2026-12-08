@@ -13,7 +13,7 @@
 //!    and a single slow calling region into a 100% frameless leaf fast path + sibling tail-call
 //!    to an internal hidden `<sym>.slow` helper!
 
-use std::collections::{HashMap, HashSet};
+use kfrc_body::fx_hash::{HashMap, HashSet};
 
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use kfrc_body::{BinaryOp, CastKind, FunctionAbi, PassMode, TypeOracle, TypeShape};
@@ -310,7 +310,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
 
 /// Collect every function symbol whose address is taken inside any IR function body.
 fn collect_ir_addr_taken(funcs: &FxHashMap<String, Function>) -> HashSet<String> {
-    let mut taken = HashSet::new();
+    let mut taken = HashSet::default();
     for f in funcs.values() {
         for blk in &f.blocks {
             for &v in &blk.insts {
@@ -386,7 +386,7 @@ pub fn run_module_ipcp(
     let ir_taken = collect_ir_addr_taken(funcs);
 
     // Build candidate map: `callee_sym -> Vec<ArgFact>`.
-    let mut cand: HashMap<String, Vec<ArgFact>> = HashMap::new();
+    let mut cand: HashMap<String, Vec<ArgFact>> = HashMap::default();
     for (sym, f) in funcs.iter() {
         if !internal_symbols.contains(sym)
             || address_taken.contains(sym)
@@ -427,7 +427,7 @@ pub fn run_module_ipcp(
     }
 
     // Track caller->callee parameter forwarding edges for fixpoint propagation.
-    let mut forwarded: HashMap<(String, usize), Vec<(String, usize)>> = HashMap::new();
+    let mut forwarded: HashMap<(String, usize), Vec<(String, usize)>> = HashMap::default();
 
     for (caller_sym, f) in funcs.iter() {
         let track_caller = cand.contains_key(caller_sym);
@@ -494,7 +494,7 @@ pub fn run_module_ipcp(
     }
 
     // Compute uniform returned symbol addresses across all functions in module.
-    let mut ret_syms: HashMap<String, (String, i64)> = HashMap::new();
+    let mut ret_syms: HashMap<String, (String, i64)> = HashMap::default();
     for (sym, f) in funcs.iter() {
         let mut agreed: Option<(String, i64)> = None;
         let mut ok = true;
@@ -522,7 +522,7 @@ pub fn run_module_ipcp(
     }
 
     // Rewrite callees with propagated constant/symbol params.
-    let mut touched_set: HashSet<String> = HashSet::new();
+    let mut touched_set: HashSet<String> = HashSet::default();
     for (sym, states) in cand {
         let Some(f) = funcs.get_mut(&sym) else {
             continue;
@@ -668,7 +668,7 @@ enum SlotArgState {
 
 /// Check if `func` may capture pointer `p` (store it as a value, pass it to a call, return it).
 fn captures_param(func: &Function, p: ValueId) -> bool {
-    let mut derived: HashSet<ValueId> = HashSet::new();
+    let mut derived: HashSet<ValueId> = HashSet::default();
     derived.insert(p);
     for _ in 0..16 {
         let mut grew = false;
@@ -900,8 +900,8 @@ pub fn run_module_argfacts(
     }
     let ir_taken = collect_ir_addr_taken(funcs);
 
-    let mut cand: HashMap<String, Vec<SlotArgState>> = HashMap::new();
-    let mut nocapture: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut cand: HashMap<String, Vec<SlotArgState>> = HashMap::default();
+    let mut nocapture: HashMap<String, Vec<bool>> = HashMap::default();
 
     for (sym, f) in funcs.iter() {
         if !internal_symbols.contains(sym)
@@ -982,7 +982,7 @@ pub fn run_module_argfacts(
     }
 
     // Apply upgraded `deref_args` + promote derived `SHARED_UNKNOWN` loads/stores to fresh `Unique`!
-    let mut touched_set: HashSet<String> = HashSet::new();
+    let mut touched_set: HashSet<String> = HashSet::default();
     for (sym, st) in cand {
         let Some(f) = funcs.get_mut(&sym) else {
             continue;
@@ -1012,7 +1012,7 @@ pub fn run_module_argfacts(
             }
             if next_uid < AliasDomain::MAX_TRACKED_UNIQUES {
                 let dom = AliasDomain::unique(next_uid);
-                let mut derived: HashSet<ValueId> = HashSet::new();
+                let mut derived: HashSet<ValueId> = HashSet::default();
                 derived.insert(f.param_values[k]);
                 for _ in 0..8 {
                     let prev = derived.len();
@@ -1282,7 +1282,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     }
 
     // 5. Find values defined outside `rest` that are used inside `rest`.
-    let mut def_in_rest: HashSet<ValueId> = HashSet::new();
+    let mut def_in_rest: HashSet<ValueId> = HashSet::default();
     for &b in &rest_order {
         for &p in &func.blocks[b.index()].params {
             def_in_rest.insert(p);
@@ -1293,7 +1293,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     }
 
     // Map every value defined in `kept` to its defining block so we can verify dominance for multi-target.
-    let mut def_bb: HashMap<ValueId, BlockId> = HashMap::new();
+    let mut def_bb: HashMap<ValueId, BlockId> = HashMap::default();
     for &b in &rpo {
         for &p in &func.blocks[b.index()].params {
             def_bb.insert(p, b);
@@ -1423,7 +1423,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         },
         Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
     );
-    let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut vmap: HashMap<ValueId, ValueId> = HashMap::default();
     let sel_param = if needs_selector {
         let p = slow.alloc_inst(
             InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
@@ -1469,7 +1469,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         None
     };
 
-    let mut bmap: HashMap<BlockId, BlockId> = HashMap::new();
+    let mut bmap: HashMap<BlockId, BlockId> = HashMap::default();
     for (idx, &old_b) in rest_order.iter().enumerate() {
         let nb = slow.new_block();
         slow.blocks[nb.index()].loop_depth = func.blocks[old_b.index()].loop_depth;

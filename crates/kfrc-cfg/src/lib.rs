@@ -9,8 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub use kfrc_cfg_ir::{
-    LirFunction, PassEnv, SirFunction, TargetFeatureSet, alias, build, dump, eval, ir, stage,
-    summary, verify,
+    LirFunction, PassEnv, SirFunction, TargetFeatureSet, alias, analysis, build, dump, eval, ir,
+    stage, summary, verify,
 };
 pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;

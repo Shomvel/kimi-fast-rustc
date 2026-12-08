@@ -113,4 +113,22 @@ if [ "$stage" -ge 3 ]; then
     fi
 fi
 
+if [ "$stage" -ge 4 ]; then
+    # Stage 4 guards: deterministic FxHashMap/FxHashSet, zero production dead-stat scan,
+    # zero deferred_terms in CopyingPhase, AnalysisCache & LoopSpineCloner present.
+    check_absent "zero std::collections::HashMap/HashSet in production kfrc-cfg* sources" \
+        'std::collections::.*Hash(Map|Set)' \
+        crates/kfrc-cfg-ir/src crates/kfrc-cfg-opt/src crates/kfrc-cfg-x64/src crates/kfrc-cfg/src
+    check_absent "zero production analyze_guardless_vectorizable_loops call in loops/mod.rs" \
+        'analyze_guardless_vectorizable_loops' crates/kfrc-cfg-opt/src/loops/mod.rs
+    check_absent "zero deferred_terms in CopyingPhase (forward/mod.rs)" \
+        'deferred_terms' crates/kfrc-cfg-opt/src/forward/mod.rs
+    if [ -f crates/kfrc-cfg-ir/src/analysis.rs ] && [ -f crates/kfrc-cfg-opt/src/loops/cloner.rs ]; then
+        echo "GUARD OK: AnalysisCache and LoopSpineCloner present"
+    else
+        echo "GUARD FAIL: missing AnalysisCache or LoopSpineCloner" >&2
+        fail=1
+    fi
+fi
+
 exit "$fail"

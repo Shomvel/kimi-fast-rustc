@@ -17,7 +17,7 @@
 //! into `Opcode::Call`! Also folds any `Load` whose vtable set agrees on a single relocation or
 //! constant, and replaces uniform-symbol `BlockParam`s with direct `SymbolAddr`s.
 
-use std::collections::HashMap;
+use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::fx_hash::HashMap as FxHashMap;
 use kfrc_body::{BinaryOp, CastKind, DataObject, TypeOracle};
@@ -166,7 +166,7 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     fn new(func: &'a Function, module_data: Option<&'a FxHashMap<String, DataObject>>) -> Self {
         let mut incoming = vec![Vec::new(); func.blocks.len()];
-        let mut bp_owner = HashMap::new();
+        let mut bp_owner = HashMap::default();
         for (bi, blk) in func.blocks.iter().enumerate() {
             let bb = BlockId(bi as u32);
             for (k, &p) in blk.params.iter().enumerate() {
@@ -183,7 +183,7 @@ impl<'a> Walk<'a> {
             module_data,
             incoming,
             bp_owner,
-            memo: HashMap::new(),
+            memo: HashMap::default(),
             open: Vec::new(),
             visits: 0,
         }

@@ -166,6 +166,24 @@ pub(super) fn run_loop_scalar_promote(
                     Opcode::BoundsCheck => {
                         loop_has_trap_or_call = true;
                     }
+                    Opcode::HeapAlloc | Opcode::HeapFree | Opcode::Opaque => {
+                        // L27: Explicitly block promotion across heap lifecycle ops and Opaque barriers
+                        // (prevents write-after-free on loop exit or escaped pointer writes).
+                        loop_has_write_call_or_fence = true;
+                        loop_has_trap_or_call = true;
+                        func.for_each_operand(v, |op| {
+                            if op.index() < func.num_insts() {
+                                bad_domains.insert(func.value_ptr_alias(op));
+                            }
+                        });
+                    }
+                    Opcode::BinOp
+                        if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap()
+                            || rec.is_pinned() =>
+                    {
+                        // L27: Trapping integer Div/Rem/DivExact can exit abnormally mid-loop.
+                        loop_has_trap_or_call = true;
+                    }
                     Opcode::CopyBytes => {
                         bad_domains.insert(rec.alias);
                         for &raw in func.extra_slice(rec.a, rec.b) {
@@ -247,22 +265,37 @@ pub(super) fn run_loop_scalar_promote(
                                     && !existing_is_float
                                     && vec_bits.is_none()
                                     && existing_vec.is_none()
-                                    && (sz == 8
-                                        || func.scalar_int_info(existing.ty)
-                                            == func.scalar_int_info(val_ty)));
+                                    && (matches!(sz, 1 | 2 | 4 | 8)
+                                        && (func.scalar_int_info(existing.ty).is_none()
+                                            || func.scalar_int_info(val_ty).is_none()
+                                            || func.scalar_int_info(existing.ty)
+                                                == func.scalar_int_info(val_ty))));
                             if !same_repr || existing.size != sz {
                                 bad_domains.insert(dom_tag);
                             } else {
-                                if existing.ty != val_ty && sz == 8 {
-                                    // Widen mixed 8B types (e.g. `&T` + `usize`/`Option<&T>`) to
-                                    // neutral `u64` so preheader loads never fabricate `NonNull`!
-                                    existing.ty = func.types.intern(
-                                        TypeShape::Int {
-                                            width: kfrc_body::IntegerWidth::W64,
-                                            signed: false,
-                                        },
-                                        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-                                    );
+                                // L21: Widen mixed 1/2/4/8B scalar/ADT types (e.g. `Option<NonZeroU32>`
+                                // + `u32`, or `&T` + `usize`) to neutral unsigned `u8`/`u16`/`u32`/`u64`
+                                // so preheader loads never fabricate `NonNull` or `NonZero*` validity!
+                                if existing.ty != val_ty && !is_float && vec_bits.is_none() {
+                                    let neutral_w = match sz {
+                                        1 => Some(kfrc_body::IntegerWidth::W8),
+                                        2 => Some(kfrc_body::IntegerWidth::W16),
+                                        4 => Some(kfrc_body::IntegerWidth::W32),
+                                        8 => Some(kfrc_body::IntegerWidth::W64),
+                                        _ => None,
+                                    };
+                                    if let Some(width) = neutral_w {
+                                        existing.ty = func.types.intern(
+                                            TypeShape::Int {
+                                                width,
+                                                signed: false,
+                                            },
+                                            Some(kfrc_body::SizeAlign {
+                                                size: sz,
+                                                align: sz,
+                                            }),
+                                        );
+                                    }
                                 }
                                 if is_store {
                                     existing.has_store = true;

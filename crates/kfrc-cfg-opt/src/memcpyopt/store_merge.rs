@@ -145,10 +145,14 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                 | Opcode::FieldAddr
                 | Opcode::Copy
                 | Opcode::Cast
-                | Opcode::BinOp
                 | Opcode::UnaryOp
                 | Opcode::SymbolAddr
+                | Opcode::VecUnary
+                | Opcode::VecBinOp
+                | Opcode::VecOp3
                 | Opcode::Assume => {}
+                Opcode::BinOp
+                    if !kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
                 _ => {
                     flush_run(&mut active_base, &mut run, &mut plans);
                 }
@@ -444,9 +448,14 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                     | Opcode::FieldAddr
                     | Opcode::IndexAddr
                     | Opcode::Cast
-                    | Opcode::BinOp
                     | Opcode::UnaryOp
-                    | Opcode::Select => {}
+                    | Opcode::Select
+                    | Opcode::VecUnary
+                    | Opcode::VecBinOp
+                    | Opcode::VecOp3 => {}
+                    Opcode::BinOp
+                        if !kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap()
+                            && !rec.is_pinned() => {}
                     _ => {
                         flush_const(&mut active, &mut run, &mut plans);
                     }
@@ -599,6 +608,14 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                 }
                 match rec.op {
                     Opcode::Load => {
+                        // L28: If this Load may read any pending Copy-Pair destination store
+                        // (e.g. `dst[0]=src[0]; x=dst[0]; dst[1]=src[1]`), flush the Copy-Pair
+                        // window IMMEDIATELY before the Load executes so `x` sees `dst[0]`!
+                        if let Some((_, _, _, dst_alias, _)) = active_key
+                            && write_may_clobber_read(dst_alias, rec.alias, block_escape)
+                        {
+                            flush_copy(&mut active_key, &mut run, &mut plans);
+                        }
                         let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v));
                         if rec.uses == 1
                             && matches!(bytes, 1 | 2 | 4)
@@ -677,11 +694,16 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                     | Opcode::FieldAddr
                     | Opcode::IndexAddr
                     | Opcode::Cast
-                    | Opcode::BinOp
                     | Opcode::UnaryOp
                     | Opcode::Select
+                    | Opcode::VecUnary
+                    | Opcode::VecBinOp
+                    | Opcode::VecOp3
                     | Opcode::Assume
                     | Opcode::Escape => {}
+                    Opcode::BinOp
+                        if !kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap()
+                            && !rec.is_pinned() => {}
                     _ => {
                         flush_copy(&mut active_key, &mut run, &mut plans);
                         pending_loads.clear();

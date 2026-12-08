@@ -9,6 +9,7 @@
 
 pub mod abi;
 pub mod alias;
+pub mod analysis;
 pub mod build;
 pub mod dump;
 pub mod eval;

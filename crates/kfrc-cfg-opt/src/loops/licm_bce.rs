@@ -171,6 +171,15 @@ pub(super) fn run_alias_licm(
                         loop_has_call_or_fence = true;
                         written_domains.push(AliasDomain::SHARED_UNKNOWN);
                     }
+                    Opcode::HeapFree => {
+                        // L26: HeapFree invalidates heap memory; treat as write + call barrier.
+                        loop_has_call_or_fence = true;
+                        written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                    }
+                    Opcode::HeapAlloc => {
+                        // L26: HeapAlloc invokes the allocator; prevent read-only loop assumptions.
+                        loop_has_call_or_fence = true;
+                    }
                     _ => {}
                 }
             }
@@ -228,18 +237,60 @@ pub(super) fn run_alias_licm(
                 }
                 (p, off)
             };
-            for &db in &dom.rpo {
-                if !dom.dominates(db, preheader) {
-                    continue;
+            // L26: Walk strict dominator chain from entry -> preheader in dominance order
+            // and invalidate non-stack/non-rodata deref proofs whenever a `HeapFree` or
+            // potentially freeing call/asm occurs between the dominating Load and `preheader`!
+            let mut dom_chain = Vec::new();
+            let mut cur = preheader;
+            while cur.is_valid() {
+                dom_chain.push(cur);
+                if cur == BlockId(0) {
+                    break;
                 }
+                let next = dom.idom[cur.index()];
+                if !next.is_valid() || next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            dom_chain.reverse();
+            for db in dom_chain {
                 for &v in &func.blocks[db.index()].insts {
                     let r = func.inst(v);
-                    if !r.is_dead()
-                        && r.op == Opcode::Load
-                        && let Some(sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size)
-                    {
-                        let (bp, bo) = norm_ptr(func, ValueId(r.a), r.aux);
-                        dom_deref_loads.insert((bp, bo, sz));
+                    if r.is_dead() {
+                        continue;
+                    }
+                    match r.op {
+                        Opcode::Load => {
+                            if let Some(sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size) {
+                                let (bp, bo) = norm_ptr(func, ValueId(r.a), r.aux);
+                                dom_deref_loads.insert((bp, bo, sz));
+                            }
+                        }
+                        Opcode::HeapFree | Opcode::CallIndirect | Opcode::InlineAsm => {
+                            dom_deref_loads.retain(|&(bp, _, _)| {
+                                bp.index() < func.num_insts()
+                                    && matches!(
+                                        func.inst(bp).op,
+                                        Opcode::SlotAddr | Opcode::SymbolAddr
+                                    )
+                            });
+                        }
+                        Opcode::Call => {
+                            let cdecl = &func.callees[r.aux as usize];
+                            let is_no_write = cdecl.atomic_kind.is_none()
+                                && callees.get_summary(&cdecl.symbol).is_some_and(|s| s.no_write);
+                            if !is_no_write {
+                                dom_deref_loads.retain(|&(bp, _, _)| {
+                                    bp.index() < func.num_insts()
+                                        && matches!(
+                                            func.inst(bp).op,
+                                            Opcode::SlotAddr | Opcode::SymbolAddr
+                                        )
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -290,6 +341,12 @@ pub(super) fn run_alias_licm(
                 let mut remaining = Vec::with_capacity(lb_insts.len());
                 let mut lb_changed = false;
 
+                // L26: Inside the loop header, a potentially trapping instruction (`Load`,
+                // `Div`/`Rem`/`DivExact`) may only be hoisted before any earlier trap/call/barrier
+                // in the same block (otherwise an empty-slice `BoundsCheck` followed by `Load`
+                // would hoist the `Load` above the `BoundsCheck` and SIGSEGV!).
+                let mut header_seen_barrier = false;
+
                 for v in lb_insts {
                     let rec = func.inst(v);
                     if rec.is_dead() {
@@ -297,10 +354,11 @@ pub(super) fn run_alias_licm(
                     }
                     let may_trap_pure =
                         rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap();
+                    let header_safe = is_header && preheader_is_uncond && !header_seen_barrier;
                     let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
-                        !may_trap_pure || (is_header && preheader_is_uncond)
+                        !may_trap_pure || header_safe
                     } else if rec.op == Opcode::Load
-                        && ((is_header && preheader_is_uncond)
+                        && (header_safe
                             || load_is_proven_deref_safe(func, v)
                             || ((loop_is_read_only || rec.alias.is_frozen_or_const())
                                 && load_dom_deref(func, v)))
@@ -341,6 +399,23 @@ pub(super) fn run_alias_licm(
                             lb_changed = true;
                             continue;
                         }
+                    }
+                    if is_header
+                        && (matches!(
+                            rec.op,
+                            Opcode::BoundsCheck
+                                | Opcode::Call
+                                | Opcode::CallIndirect
+                                | Opcode::InlineAsm
+                                | Opcode::HeapAlloc
+                                | Opcode::HeapFree
+                                | Opcode::Opaque
+                                | Opcode::Store
+                                | Opcode::CopyBytes
+                        ) || rec.is_pinned()
+                            || may_trap_pure)
+                    {
+                        header_seen_barrier = true;
                     }
                     remaining.push(v);
                 }

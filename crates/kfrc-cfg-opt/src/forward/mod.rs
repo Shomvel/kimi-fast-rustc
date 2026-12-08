@@ -25,12 +25,12 @@ mod reduce;
 mod sroa;
 
 pub use self::cfg_simplify::{cleanup_layout_cfg, merge_linear_blocks};
+pub use self::sroa::promote_local_slots;
 use self::block_param_opt::*;
 use self::cfg_simplify::*;
 use self::inline::*;
 use self::path_mem::*;
 use self::reduce::*;
-use self::sroa::*;
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
@@ -233,6 +233,7 @@ pub fn fused_forward_reduce(
     );
     out.calling_conv = input.calling_conv;
     out.slots = std::mem::take(&mut input.slots);
+    out.retired_slots = std::mem::take(&mut input.retired_slots);
     out.symbols = std::mem::take(&mut input.symbols);
     out.indirect_abis = std::mem::take(&mut input.indirect_abis);
     out.inline_asms = std::mem::take(&mut input.inline_asms);
@@ -281,8 +282,13 @@ pub fn fused_forward_reduce(
     let mut path_by_block: Vec<PathFacts> = vec![PathFacts::default(); out.blocks.len()];
     // Track canonical shared cold trap blocks for Cold TailMerge (Issue #24 P1.5).
     let mut cold_trap_blocks: HashMap<TrapKind, BlockId> = HashMap::default();
-    // Deferred terminators (wired after all block params and inlined continuations exist).
-    let mut deferred_terms: Vec<(BlockId, BlockId)> = Vec::new();
+    // Dynamic reachability & live incoming forward edges for immediate terminator folding:
+    // dead successor blocks of folded branches are NEVER visited and NEVER trigger inlining!
+    let mut reachable = vec![false; input.blocks.len()];
+    if !reachable.is_empty() {
+        reachable[0] = true;
+    }
+    let mut live_fwd_preds: Vec<Vec<BlockId>> = vec![Vec::new(); input.blocks.len()];
     // Tracks the actual exit block for each old block (changes if inlining splits the block!).
     let mut block_tail: Vec<Option<BlockId>> = block_map.clone();
     // Tracks old blocks aborted by statically-false `Assume(0)` so dominated successors
@@ -413,9 +419,10 @@ pub fn fused_forward_reduce(
         let Some(start_bb) = block_map[old_bb.index()] else {
             continue;
         };
-        if old_bb != BlockId(0)
-            && dom.idom[old_bb.index()].is_valid()
-            && aborted_old_block[dom.idom[old_bb.index()].index()]
+        if !reachable[old_bb.index()]
+            || (old_bb != BlockId(0)
+                && dom.idom[old_bb.index()].is_valid()
+                && aborted_old_block[dom.idom[old_bb.index()].index()])
         {
             aborted_old_block[old_bb.index()] = true;
             out.blocks[start_bb.index()].params.clear();
@@ -437,10 +444,20 @@ pub fn fused_forward_reduce(
         };
 
         // Cross-block alias-domain memory cache & single-predecessor edge refinement!
+        // Forward predecessors must have emitted a live folded edge to `old_bb`; back-edges
+        // (not yet visited in RPO) are conservatively kept live.
+        let my_rpo = dom.rpo_pos[old_bb.index()];
         let reachable_preds: Vec<BlockId> = input_preds[old_bb.index()]
             .iter()
             .copied()
-            .filter(|p| block_map[p.index()].is_some())
+            .filter(|&p| {
+                block_map[p.index()].is_some()
+                    && if dom.rpo_pos[p.index()] < my_rpo {
+                        live_fwd_preds[old_bb.index()].contains(&p)
+                    } else {
+                        true
+                    }
+            })
             .collect();
         let mut mem_cache: HashMap<MemLocKey, CachedMemVal> = if reachable_preds.len() == 1
             && let Some(p_new) = block_map[reachable_preds[0].index()]
@@ -993,17 +1010,23 @@ pub fn fused_forward_reduce(
         if aborted_unreachable {
             aborted_old_block[old_bb.index()] = true;
             out.blocks[cur_bb.index()].term = Terminator::Unreachable;
-        } else {
-            deferred_terms.push((old_bb, cur_bb));
+            continue;
         }
-    }
 
-    // Wire terminators with constant-branch folding and Cold TailMerge!
-    for (old_bb, cur_bb) in deferred_terms {
-        let map_target = |out: &mut Function, t: JumpTarget| -> JumpTarget {
+        // Immediate terminator folding & Cold TailMerge at block end (Stage 4 CopyingPhase):
+        // folds constant/path-known branches immediately and marks ONLY live targets reachable
+        // so folded dead arms are skipped without triggering inlining!
+        let map_and_mark = |out: &mut Function,
+                            t: JumpTarget,
+                            merge_trap: bool,
+                            cold_trap_blocks: &mut HashMap<TrapKind, BlockId>,
+                            reachable: &mut [bool],
+                            live_fwd_preds: &mut [Vec<BlockId>],
+                            stats: &mut ForwardStats|
+         -> JumpTarget {
             let dst = block_map[t.block.index()].expect("live target block mapped");
             let old_args = input.edge_arg_slice(t.args);
-            if old_args.is_empty() || out.blocks[dst.index()].params.is_empty() {
+            let mapped_t = if old_args.is_empty() || out.blocks[dst.index()].params.is_empty() {
                 JumpTarget {
                     block: dst,
                     args: RangeU32::EMPTY,
@@ -1018,13 +1041,40 @@ pub fn fused_forward_reduce(
                     block: dst,
                     args: range,
                 }
+            };
+            let final_t = if merge_trap {
+                maybe_merge_cold_trap_input(
+                    input,
+                    out,
+                    t.block,
+                    mapped_t,
+                    cold_trap_blocks,
+                    stats,
+                )
+            } else {
+                mapped_t
+            };
+            if final_t.block == dst {
+                reachable[t.block.index()] = true;
+                if dom.rpo_pos[old_bb.index()] < dom.rpo_pos[t.block.index()] {
+                    live_fwd_preds[t.block.index()].push(old_bb);
+                }
             }
+            final_t
         };
 
         let new_term = match &input.blocks[old_bb.index()].term {
             Terminator::Goto(t) => {
                 if block_map[t.block.index()].is_some() {
-                    Terminator::Goto(map_target(&mut out, *t))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *t,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else {
                     Terminator::Unreachable
                 }
@@ -1035,7 +1085,6 @@ pub fn fused_forward_reduce(
                 else_target,
             } => {
                 let c = resolve_val(&val_map, *cond);
-                let start_bb = block_map[old_bb.index()].unwrap();
                 let path_known = path_by_block
                     .get(start_bb.index())
                     .and_then(|pf| pf.known_bool_of(c))
@@ -1046,16 +1095,40 @@ pub fn fused_forward_reduce(
                     stats.branches_folded += 1;
                     let chosen = if cv != 0 { *then_target } else { *else_target };
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(map_target(&mut out, chosen))
+                        Terminator::Goto(map_and_mark(
+                            &mut out,
+                            chosen,
+                            false,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        ))
                     } else {
                         Terminator::Unreachable
                     }
                 } else if t_live && !e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_target(&mut out, *then_target))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *then_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else if !t_live && e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_target(&mut out, *else_target))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *else_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else if !t_live && !e_live {
                     stats.branches_folded += 1;
                     Terminator::Unreachable
@@ -1064,16 +1137,35 @@ pub fn fused_forward_reduce(
                         == input.edge_arg_slice(else_target.args)
                 {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_target(&mut out, *then_target))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *then_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else {
-                    let mut tt = map_target(&mut out, *then_target);
-                    let mut et = map_target(&mut out, *else_target);
-                    // Cold TailMerge: collapse identical empty Trap target blocks into one shared cold trap!
-                    tt = maybe_merge_cold_trap(&mut out, tt, &mut cold_trap_blocks, &mut stats);
-                    et = maybe_merge_cold_trap(&mut out, et, &mut cold_trap_blocks, &mut stats);
+                    let tt = map_and_mark(
+                        &mut out,
+                        *then_target,
+                        true,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    );
+                    let et = map_and_mark(
+                        &mut out,
+                        *else_target,
+                        true,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    );
                     // 1) Unwrap widening `Cast(IntToInt, inner)` (e.g. `bool -> isize/u8/u64`):
-                    //    `x != 0` iff `zext/sext(x) != 0`! Eliminates `setne + movzx + test` on
-                    //    every Rust `Option`/`Result`/iterator branch!
                     let c_unwrapped = if out.inst(c).op == Opcode::Cast
                         && decode_cast(out.inst(c).aux) == CastKind::IntToInt
                     {
@@ -1091,8 +1183,7 @@ pub fn fused_forward_reduce(
                     } else {
                         c
                     };
-                    // 2) `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`! Eliminates 27B of
-                    // `Ordering` materialization (`seta/setb/sub/and/test`) in `binary_search`!
+                    // 2) `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`!
                     let final_cond = if out.inst(c_unwrapped).op == Opcode::BinOp
                         && decode_binop(out.inst(c_unwrapped).aux) == BinaryOp::Cmp
                     {
@@ -1129,7 +1220,6 @@ pub fn fused_forward_reduce(
                 otherwise,
             } => {
                 let d = resolve_val(&val_map, *discriminant);
-                let start_bb = block_map[old_bb.index()].unwrap();
                 let path_dv = path_by_block
                     .get(start_bb.index())
                     .and_then(|pf| pf.known_const_of(d));
@@ -1140,14 +1230,20 @@ pub fn fused_forward_reduce(
                         .find(|&&(k, _)| k == dv)
                         .map_or(*otherwise, |&(_, t)| t);
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(map_target(&mut out, chosen))
+                        Terminator::Goto(map_and_mark(
+                            &mut out,
+                            chosen,
+                            false,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        ))
                     } else {
                         Terminator::Unreachable
                     }
                 } else {
                     let start_pf = path_by_block.get(start_bb.index());
-                    // `BinaryOp::Cmp` (`Ordering`) only yields `{-1 (0xff), 0, 1}` — prune
-                    // impossible niche switch cases (e.g. `Option<Ordering>::None == 2`)!
                     let d_is_three_way_cmp = {
                         let mut cur = d;
                         let mut found = false;
@@ -1160,7 +1256,8 @@ pub fn fused_forward_reduce(
                                 }
                                 Opcode::Copy => cur = ValueId(r.a),
                                 Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
-                                    if out.scalar_int_info(out.ty(cur)).is_some_and(|(b, _)| b >= 8) {
+                                    if out.scalar_int_info(out.ty(cur)).is_some_and(|(b, _)| b >= 8)
+                                    {
                                         cur = ValueId(r.a);
                                     } else {
                                         break;
@@ -1189,10 +1286,17 @@ pub fn fused_forward_reduce(
                                     || matches!(k, 0 | 1 | 0xff | 0xffff | 0xffff_ffff | u64::MAX))
                         })
                         .map(|&(k, t)| {
-                            let mt = map_target(&mut out, t);
                             (
                                 k,
-                                maybe_merge_cold_trap(&mut out, mt, &mut cold_trap_blocks, &mut stats),
+                                map_and_mark(
+                                    &mut out,
+                                    t,
+                                    true,
+                                    &mut cold_trap_blocks,
+                                    &mut reachable,
+                                    &mut live_fwd_preds,
+                                    &mut stats,
+                                ),
                             )
                         })
                         .collect();
@@ -1202,22 +1306,6 @@ pub fn fused_forward_reduce(
                         matches!(ob.term, Terminator::Unreachable)
                             && ob.insts.iter().all(|&v| input.inst(v).is_dead())
                     };
-                    let mut mo = if otherwise_live {
-                        let m = map_target(&mut out, *otherwise);
-                        maybe_merge_cold_trap(&mut out, m, &mut cold_trap_blocks, &mut stats)
-                    } else if let Some((_, last_t)) = mapped_cases.pop() {
-                        stats.branches_folded += 1;
-                        last_t
-                    } else {
-                        // All targets proven unreachable by lattice!
-                        out.blocks[cur_bb.index()].term = Terminator::Unreachable;
-                        continue;
-                    };
-
-                    // Exhaustive Switch simplification:
-                    // If `otherwise` is an empty `Unreachable` block, OR if `mapped_cases` covers
-                    // the entire known `[min, max]` range of `d` (e.g. `bool`/`[0,1]`, `x & 3`, enums),
-                    // promote the last case to `otherwise` so the impossible default disappears!
                     let range_covered = if is_zero_or_one_val(&out, d) {
                         (0..=1u64).all(|val| {
                             mapped_cases.iter().any(|&(k, _)| k == val)
@@ -1239,10 +1327,33 @@ pub fn fused_forward_reduce(
                     } else {
                         false
                     };
-                    if otherwise_live && (otherwise_unreachable || range_covered) && !mapped_cases.is_empty() {
-                        mo = mapped_cases.pop().unwrap().1;
+                    let mut mo = if otherwise_live && !(otherwise_unreachable || range_covered) {
+                        map_and_mark(
+                            &mut out,
+                            *otherwise,
+                            true,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        )
+                    } else if let Some((_, last_t)) = mapped_cases.pop() {
                         stats.branches_folded += 1;
-                    }
+                        last_t
+                    } else if otherwise_live {
+                        map_and_mark(
+                            &mut out,
+                            *otherwise,
+                            true,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        )
+                    } else {
+                        out.blocks[cur_bb.index()].term = Terminator::Unreachable;
+                        continue;
+                    };
 
                     // Drop any case whose target is identical to `otherwise`!
                     let mo_args = out.edge_arg_slice(mo.args).to_vec();
@@ -1263,7 +1374,6 @@ pub fn fused_forward_reduce(
                             _ => None,
                         }
                     {
-                        // Fold `Switch(Cmp(a, b), [(val, t)], otherwise: o)` into `Branch(cmp_op(a, b), t, o)`!
                         let crec = out.inst(d);
                         let bool_ty = out.types.intern(
                             kfrc_body::TypeShape::Bool,
@@ -1287,7 +1397,6 @@ pub fn fused_forward_reduce(
                             else_target: mo,
                         }
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {
-                        // `Switch(d, [(0, t0)], otherwise: t_nz)` == `Branch(d != 0 ? t_nz : t0)`!
                         stats.branches_folded += 1;
                         Terminator::Branch {
                             cond: d,
@@ -1305,6 +1414,7 @@ pub fn fused_forward_reduce(
                             else_target: mo,
                         }
                     } else {
+                        let _ = &mut mo;
                         Terminator::Switch {
                             discriminant: d,
                             cases: mapped_cases,
@@ -1436,14 +1546,103 @@ pub fn fused_forward_reduce(
     promote_local_slots(&mut out, &mut stats);
     chk(&out, "promote_local_slots");
 
+    // 10. L42/L48 Live-Slot Compaction: compact genuinely retired slots while preserving
+    //     live addressable ZSTs (e.g. `#[repr(align(64))]`) and rewriting `SlotAddr`,
+    //     `StackSlotDecl.alias`, and instruction `AliasDomain::Local(k)` with one unified map!
+    compact_live_slots(&mut out);
+    chk(&out, "compact_live_slots");
+
     out.analyze_cfg_and_escapes();
     out.recompute_uses();
     (out, stats)
 }
 
+/// Compact genuinely retired stack slots while keeping all live non-retired slots (including
+/// addressable ZSTs with `size == 0`, L48) and rewriting `SlotAddr`, `StackSlotDecl.alias`,
+/// and every instruction's `AliasDomain::Local(k)` through one consistent remap (L42).
+pub fn compact_live_slots(func: &mut Function) {
+    let n_slots = func.slots.len();
+    if n_slots == 0 {
+        return;
+    }
+    let any_retired = (0..n_slots).any(|i| func.is_slot_retired(kfrc_cfg_ir::ir::SlotId(i as u32)));
+    if !any_retired {
+        return;
+    }
+    // Keep any slot that is NOT retired, OR is `is_indirect_ret`, OR is still referenced by a live `SlotAddr`.
+    let mut keep = vec![false; n_slots];
+    for i in 0..n_slots {
+        let sid = kfrc_cfg_ir::ir::SlotId(i as u32);
+        if !func.is_slot_retired(sid) || func.slots[i].is_indirect_ret {
+            keep[i] = true;
+        }
+    }
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let r = func.inst(v);
+            if !r.is_dead() && r.op == Opcode::SlotAddr && (r.aux as usize) < n_slots {
+                keep[r.aux as usize] = true;
+            }
+        }
+    }
+    if keep.iter().all(|&k| k) {
+        return;
+    }
 
-fn maybe_merge_cold_trap(
+    let mut old_to_new: Vec<Option<u32>> = vec![None; n_slots];
+    let mut new_slots = Vec::with_capacity(n_slots);
+    let mut new_retired = Vec::with_capacity(n_slots);
+    for (old_i, slot) in func.slots.drain(..).enumerate() {
+        if keep[old_i] {
+            let new_i = new_slots.len() as u32;
+            let mut s = slot;
+            s.alias = AliasDomain::local(new_i);
+            old_to_new[old_i] = Some(new_i);
+            new_slots.push(s);
+            new_retired.push(func.retired_slots.get(old_i).copied().unwrap_or(false));
+        }
+    }
+    func.slots = new_slots;
+    func.retired_slots = new_retired;
+    func.bump_slot_epoch();
+
+    // Rewrite every instruction's `SlotAddr.aux` AND `AliasDomain::Local(k)` with the same map!
+    for v_idx in 0..func.num_insts() {
+        let mut rec = func.insts()[v_idx];
+        if rec.is_dead() {
+            continue;
+        }
+        let mut changed = false;
+        if rec.op == Opcode::SlotAddr
+            && (rec.aux as usize) < old_to_new.len()
+            && let Some(new_i) = old_to_new[rec.aux as usize]
+            && rec.aux != new_i
+        {
+            rec.aux = new_i;
+            changed = true;
+        }
+        if let Some(old_loc) = rec.alias.local_index()
+            && (old_loc as usize) < old_to_new.len()
+        {
+            let new_dom = match old_to_new[old_loc as usize] {
+                Some(new_i) => AliasDomain::local(new_i),
+                None => AliasDomain::SHARED_UNKNOWN,
+            };
+            if rec.alias != new_dom {
+                rec.alias = new_dom;
+                changed = true;
+            }
+        }
+        if changed {
+            func.insts_mut()[v_idx] = rec;
+        }
+    }
+}
+
+fn maybe_merge_cold_trap_input(
+    input: &Function,
     out: &mut Function,
+    old_target: BlockId,
     target: JumpTarget,
     canonical: &mut HashMap<TrapKind, BlockId>,
     stats: &mut ForwardStats,
@@ -1451,10 +1650,10 @@ fn maybe_merge_cold_trap(
     if !target.args.is_empty() {
         return target;
     }
-    let b = &out.blocks[target.block.index()];
-    if b.params.is_empty()
-        && b.insts.is_empty()
-        && let Terminator::Trap { reason } = b.term
+    let old_b = &input.blocks[old_target.index()];
+    if old_b.params.is_empty()
+        && old_b.insts.iter().all(|&v| input.inst(v).is_dead())
+        && let Terminator::Trap { reason } = old_b.term
     {
         if let Some(&canon_bb) = canonical.get(&reason) {
             if canon_bb != target.block {
@@ -1465,6 +1664,7 @@ fn maybe_merge_cold_trap(
                 };
             }
         } else {
+            out.blocks[target.block.index()].term = Terminator::Trap { reason };
             canonical.insert(reason, target.block);
         }
     }

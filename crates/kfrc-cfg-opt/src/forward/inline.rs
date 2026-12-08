@@ -204,13 +204,16 @@ pub(super) fn inline_callee_partial_eval(
     // Clear `is_indirect_ret` because the inlined callee returns via SSA `cont_ret_param`
     // rather than the caller's hidden sret pointer — enabling SROA, Mem2Reg, DSE, and slot coloring!
     let slot_base = out.slots.len() as u32;
-    for slot in &callee.slots {
+    for (ci, slot) in callee.slots.iter().enumerate() {
         let mut s = slot.clone();
         let new_idx = out.slots.len() as u32;
         s.alias = AliasDomain::local(new_idx);
         s.is_indirect_ret = false;
         s.ty = remap_ty(callee, out, &mut ty_cache, s.ty);
-        out.slots.push(s);
+        let new_sid = out.add_slot(s);
+        if callee.is_slot_retired(kfrc_cfg_ir::ir::SlotId(ci as u32)) {
+            out.retire_slot(new_sid);
+        }
     }
 
     // Value mapping from callee ValueId -> caller ValueId.

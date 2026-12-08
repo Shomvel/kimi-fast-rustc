@@ -4,7 +4,16 @@ use super::*;
 /// Identifies counted loops whose memory writes target an unescaped `Unique` domain and
 /// whose reads target disjoint `Frozen`/`Unique` domains, proving zero runtime alias checks
 /// are required to emit SIMD vector loops.
-pub(super) fn analyze_guardless_vectorizable_loops(
+/// Diagnostic helper (not invoked by the production loop pipeline): counts remaining
+/// natural loops eligible for guardless SIMD auto-vectorization.
+pub fn count_guardless_vectorizable_loops(func: &Function) -> u32 {
+    let dom = DomTree::build(func);
+    let mut stats = LoopOptStats::default();
+    analyze_guardless_vectorizable_loops(func, &dom, &mut stats);
+    stats.guardless_vectorizable_loops
+}
+
+fn analyze_guardless_vectorizable_loops(
     func: &Function,
     dom: &DomTree,
     stats: &mut LoopOptStats,
