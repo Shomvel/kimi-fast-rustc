@@ -67,8 +67,8 @@ flowchart TD
 | 铁律 | 实现方式 | 收益 |
 | :--- | :--- | :--- |
 | **`kfrc-cfg2-regalloc` 零 IR / 零 ISA 依赖** | 仅依赖 `std`（可选仅依赖 `kfrc-body` 的 `FxHash`），不依赖 `kfrc-cfg2-ir` 或 `kfrc-cfg2-x64` | 任何 x64 改动不触发 9.7K 行 Wimmer 重编译；未来 `kfrc-cfg2-arm64` 直接复用 |
-| **`kfrc-cfg2-x64` 看不见优化器也看不见 `Sir`** | 不依赖 `kfrc-cfg2-opt`；公开入口只接受 `LirFunction`（`SirFunction` 仅能由 `kfrc-cfg2-opt::lowering::lower_sir_to_lir` 转为 `LirFunction`） | 编译期彻底杜绝 `isel` 出现高阶语义补丁或绕过 `MachineLoweringPhase` |
-| **`kfrc-cfg2-opt` 与 `kfrc-cfg2-x64` 完全解耦** | 两者互不依赖，处于 Cargo Tier 2 并行编译 | 中端与后端开发构建并行化；中端绝不会偷偷引入 x64 寄存器/帧假设 |
+| **`kfrc-cfg2-x64` 看不见优化器也看不见 `Sir`** | 不依赖 `kfrc-cfg2-opt`；公开入口只接受 `&LirFunction`（`LirFunction` 只能经 `kfrc-cfg2-ir::stage::LirFunction::try_seal` 过 `verify_lir` 后生成；原 `kfrc_cfg_ir::abi::{SYSV_ARG_REGS, SYSV_RET_REGS}` 迁入 `kfrc-cfg2-x64` 消除反向依赖） | 编译期彻底杜绝 `isel` 出现高阶语义补丁或绕过 `MachineLoweringPhase` |
+| **`kfrc-cfg2-opt` 与 `kfrc-cfg2-x64` 完全解耦** | 两者互不依赖，处于 Cargo Tier 2 并行编译；核心编译器工作区（`body`/`ir`/`opt`/`regalloc`/`x64`/`program`/`cfg`）**严格维持零第三方依赖**（并行走 `ParExecutor` trait + `std::thread::scope`，位标志手写 `u16`） | 中端与后端开发构建并行化；零外部依赖拖慢冷编译；中端绝不会偷偷引入 x64 寄存器/帧假设 |
 | **`kfrc-cfg2-ir` 零优化启发式、零全程序状态** | 把 `abi.rs` 移入 `kfrc-cfg2-opt::lowering`，把 `MergeFunctions`/`SafeICF` 从 `summary.rs` 移入 `kfrc-cfg2-program` | `kfrc-cfg2-ir` 从 11.6K 瘦身为核心 IR + Builder + Verifier + Interpreter，变更频率骤降 |
 | **`kfrc-cfg2-program` 独占全程序符号图** | 所有跨函数/跨 crate 集合收口到 `ProgramGraph`，`rustc_codegen_kfrc` 只负责提供本地 `InMemCrateUnit` 与上游依赖清单 | 根治 18+ 散装集合同步漏改引发的链接错误 |
 
@@ -92,9 +92,10 @@ crates/kfrc-body/src/
 ```text
 crates/kfrc-cfg2-ir/src/
 ├── lib.rs
-├── ir.rs            # FunctionData (16B InstRec, extra, Block, Terminator, StackSlot)
+├── ir.rs            # FunctionData (16B InstRec, extra, Block, Terminator, StackSlot;
+│                    #   blocks/insts/slots 经 blocks_mut()/insts_mut() 自动递增脏纪元)
 ├── stage.rs         # 零开销阶段封装: SirFunction(FunctionData) / LirFunction(FunctionData)
-│                    #   仅提供 pub(crate)/sealed 构造门，保证 Sir → Lir 单向不可绕过
+│                    #   LirFunction::try_seal(data) 强制过 verify_lir，LirFunction::mutate_lir(|f|...) 受控闭环修改
 ├── simd.rs          # VecUnary / VecBinOp / VecOp3 / VecSplat / VecBitmask 编解码与类型规则
 ├── alias.rs         # AliasDomain (Local / Unique / Frozen / ReadOnlyConst / Shared)
 ├── sidetable.rs     # V8 风格 FixedOpSideTable<T> / SparseOpSideTable<T> / BlockSideTable<T>
@@ -126,27 +127,29 @@ crates/kfrc-cfg2-opt/src/
 │   ├── branch_elim.rs   # V8 BranchEliminationReducer (空块/Variant 穿透、无符号区间折叠、菱形化简)
 │   ├── gvn.rs           # V8 ValueNumberingReducer (支配树作用域 GVN, 覆盖纯 Vec*)
 │   ├── load_elim.rs     # V8 LateLoadEliminationReducer (AliasDomain + 多前驱 MemCache)
-│   ├── memcpy_opt.rs    # copy_fwd / inplace_nrvo / store_merge
-│   ├── scalar_ext.rs    # switch_lut (返回函数级合成 DataObject 列表) / 标量扩展
-│   └── inline_reducer.rs# On-the-fly 部分求值展开 (读取 InlinePolicy 决策)
+│   ├── memcpy_opt.rs    # splat_store_coalesce / store_merge / copy_fwd / sret_nrvo / narrow_inplace / dse (退役 simd_wide_build_in_place)
+│   ├── scalar_ext.rs    # 中段 heapfwd / tagsplit + 晚段 switch_lut (返回 Vec<DataObject>) / slice_cmp / smallcopy
+│   ├── devirt.rs        # 函内 + 可选模块 .rodata 去虚化 (供单函数 Phase 1b.5 与 ProgramGraph Phase 1.75 共用)
+│   └── inline_reducer.rs# On-the-fly 部分求值递归展开 (读取 InlinePolicy 决策)
 ├── policy/          # 代价驱动策略 (Cost-Guided — 独立成模块, 绝不混入 Canonicalize)
 │   ├── mod.rs
 │   └── inline.rs    # 硬护栏 + 预测总大小连续代价模型 + 热点预扫描预算
 ├── loops/           # 仅 HotLoop Tier 执行 (含紧上限 pre_opt_fast TinyUnroll)
-│   ├── mod.rs       # Rotate → LICM → BCE → Unroll → AutoVec / SLP / Idiom
-│   ├── licm_bce.rs  # 自动覆盖一等 SSA Vec* 与 Load/Store(Vec)
-│   ├── unroll.rs    # Constant-Trip Tiny Unroll (pre_opt 紧上限) + 热循环展开
-│   ├── promote.rs   # 循环标量/向量提升
+│   ├── mod.rs       # Perceus/Heap2Stack → Peel → Rotate → BCE → LICM → Promote → Rotate2 → Idiom → AutoVec → Unroll/RUnroll → Bump
+│   ├── heap_opt.rs  # Perceus 原地堆复用 + 非逃逸 Heap-to-Stack 提升 (从旧 loops/mod.rs 拆分独立)
+│   ├── licm_bce.rs  # LoopRotate + Semantic BCE + Alias-Domain LICM (自动覆盖一等 SSA Vec* 与 Load/Store(Vec))
+│   ├── unroll.rs    # 4 种展开器 (Const-Trip 含 pre_opt 紧上限 / Bounded-Div / 4x Runtime / Tiny Self-Loop)
+│   ├── promote.rs   # 循环标量/向量累加器提升 (放开 16/32/64B Simd)
 │   ├── autovec.rs   # 发射一等 Vec128 (告别 [u8;16] hack 与 ExtractWord)
-│   ├── slp.rs       # SLP 向量化
-│   ├── idiom.rs     # memchr/memset 惯用法识别
-│   └── loop_ext.rs
-├── fsched.rs        # S-IR 函数内调度与逃逸/Perceus 清理
+│   ├── slp.rs       # 块内 SLP 向量化 (改发 VecBinOp + Load/Store(Vec128))
+│   ├── idiom.rs     # memchr/memset 循环惯用法识别
+│   └── loop_ext.rs  # rodata 循环剥离 (peel) + 后增指针偏移重写 (bump)
+├── fsched.rs        # Pre-ISel 块内调度与活跃区间收缩 (sink_constants / sink_increments / list scheduling)
 └── lowering/        # 唯一单向边界: SirFunction → LirFunction (对标 V8 MachineLoweringPhase)
-    ├── mod.rs       # lower_sir_to_lir(SirFunction) -> LirFunction + verify_lir
+    ├── mod.rs       # lower_sir_to_lir(SirFunction) -> LirFunction (调用 LirFunction::try_seal)
     ├── abi_lower.rs # MakeVariant/Field/UpdateField/MakeAggregate/BoundsCheck(块切分)/HeapAlloc/HeapFree/Slice
-    ├── legalize.rs  # i128 合法化 (从 S-IR 清晰收口到降级关口)
-    └── post_lir.rs  # post_layout_cleanup + cleanup_layout_cfg + sink_single_use_constants
+    ├── legalize.rs  # i128 合法化 (配合紧随其后的轻量死半字 DCE，保持 (lo,hi) 死半字消除能力)
+    └── post_lir.rs  # post_layout_cleanup + cleanup_layout_cfg + eliminate_dead_local_slot_stores + sink_single_use_constants + i128 死半字清理
 ```
 
 ### 3.4 `crates/kfrc-cfg2-regalloc`（对标 V8 `backend/register-allocator`）
@@ -167,8 +170,8 @@ crates/kfrc-cfg2-x64/src/
 ├── lib.rs           # 唯一入口: compile_lir_to_x64(&LirFunction, ...) -> EncodedFunction
 ├── mir.rs           # MFunc (含 vreg_classes), MInst, 分离的 PReg(0..15) 与 XmmReg(0..15),
 │                    #   LoadFloat/StoreFloat, MInlineAsm(含 xmm_clobber_mask)
-├── isel/            # 纯指令选择 (净删 ~3,500 行手工向量缓存!)
-│   ├── mod.rs
+├── isel/            # 纯指令选择 (净删 ~3,100 行手工向量缓存!)
+│   ├── mod.rs       # 含原 isel/xmm.rs:501-862 迁回的通用标量/ABI 辅助与 SYSV_ARG_REGS/SYSV_RET_REGS
 │   ├── block.rs     # 控制流与参数/返回值 ABI 固定约束 (无 detour)
 │   ├── inst.rs      # 标量/内存/分支/调用指令选择 (零高阶 S-IR 分支!)
 │   ├── simd.rs      # 纯 VReg VecUnary/VecBinOp/VecOp3/VecSplat/VecBitmask + 单用 rhs_mem 融合
@@ -201,11 +204,13 @@ crates/kfrc-cfg2-program/src/
 ├── verify.rs        # verify_program_graph (全图闭包与重定位封闭性校验)
 ├── assemble.rs      # off / thin / fat / fat_lazy 统一图组装 + 确定性 LinkOnce 去重
 ├── dce.rs           # GlobalDCE + freeze_unwritten_statics + .rodata 活收割
-├── devirt.rs        # 单实现去虚化
+├── fnattrs.rs       # 跨函数属性传播 (compute_module_fnattrs: no_write / nocapture)
+├── ipcp.rs          # 全程序 S-IR 常量参数传播 (run_module_ipcp, 原 module_opt.rs) + 触发二次 devirt
+├── argfacts.rs      # 全程序 S-IR 实参区间/非空事实传播 (run_module_argfacts, 原 module_opt.rs)
 ├── merge_fns.rs     # L-IR ShapeKey / CanonView / merge_parameterized_functions (增量注册 .Lkfrc_mdesc_*)
-├── fastpath.rs      # L-IR run_module_fastpath (增量注册 <sym>.slow)
+├── fastpath.rs      # L-IR run_module_fastpath (原 module_opt.rs, 增量注册 <sym>.slow)
 ├── safe_icf.rs      # Encoded 阶段 Safe ICF (增量注册 tail-jmp thunk 与重定位改写)
-└── pipeline.rs      # 并行波次编排 (S-IR 并行优化 → 汇总合成数据 → L-IR 模块优化 → 并行编码 → Safe ICF)
+└── pipeline.rs      # 多波次 BSP 编排 (Pre-Opt → CGSCC → Freeze/Devirt/IPCP/ArgFacts → Full Opt+Lower → L-IR Opt → Codegen+SafeICF)
 ```
 
 ### 3.7 `crates/kfrc-cfg`（薄门面 + 兼容层 + 集成测试）
@@ -232,4 +237,4 @@ members = [
 exclude = ["crates/rustc_codegen_kfrc", "crates/rustc_codegen_llvm_profile"]
 ```
 
-> 迁移过渡期采用**渐进式新建与替换**（见 [migration-plan.md](migration-plan.md)）：先抽出 `kfrc-cfg2-regalloc`，再演进 `ir`/`x64`/`opt`/`program`，最终移除旧 `kfrc-cfg-{ir,opt,x64}` 或将其原地切换，确保每一步 `cargo test` 均可独立通过。
+> 迁移过渡期采用**最小新拆 + 原位演进**策略（见 [migration-plan.md](migration-plan.md)）：仅新拆两个真正新增边界的 crate——`kfrc-cfg2-regalloc`（Stage 0）与 `kfrc-cfg2-program`（Stage 5）；原有 `kfrc-cfg-{ir,opt,x64}` 均**原位演进**并在 Stage 3/4/6 一次性切换/更名依赖，**绝不出现 `kfrc-cfg-ir` 与 `kfrc-cfg2-ir` 两套 IR 并存的过渡断层**，确保每一步 `cargo test` 均可独立通过。

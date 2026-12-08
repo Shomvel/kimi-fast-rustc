@@ -1,6 +1,6 @@
 # `cfg v2` 全程序图 `ProgramGraph` 规范
 
-本文档细化独立 crate `kfrc-cfg2-program` 的核心数据结构 `ProgramGraph`（概念 2 / Phase 1），将分散在 `cfg_backend.rs`、`inmem_lto.rs`、`cross_crate.rs`、`pipeline.rs` 中的 **18+ 个并行符号/数据集合**收敛为唯一事实源，并补全代码库审计发现的 ELF 可见性、阶段演进、并发合成与后端隐式引用缺口。
+本文档细化独立 crate `kfrc-cfg2-program` 的核心数据结构 `ProgramGraph`（概念 2 / Stage 5），将分散在 `cfg_backend.rs`、`inmem_lto.rs`、`cross_crate.rs`、`pipeline.rs` 中的 **18+ 个并行符号/数据集合**收敛为唯一事实源，并补全代码库审计发现的 ELF 可见性、阶段演进、多波次并发合成与后端隐式引用缺口（**严格维持核心工作区零第三方依赖，不引入 `bitflags` / `rayon`**）。
 
 ---
 
@@ -41,16 +41,18 @@ pub enum SymbolLinkage {
     External,                                   // 仅声明未定义（外部库/sysroot/libc）
 }
 
-bitflags::bitflags! {
-    pub struct SymbolFlags: u16 {
-        const ADDR_TAKEN       = 1 << 0; // vtable / 函数指针 / 数据重定位 / InlineAsm
-        const RUST_PRIVATE     = 1 << 1; // off/thin 下为 Global/Weak；仅封闭世界 Fat LTO 可内部化为 Local 或冻结
-        const UNNAMED_ADDR     = 1 << 2; // 匿名常量/vtable（.Lkfrc_*_alloc*），可安全按内容去重/回收
-        const NO_INLINE        = 1 << 3;
-        const ALWAYS_INLINE    = 1 << 4;
-        const HINT_INLINE      = 1 << 5;
-        const COLD_PRESERVE    = 1 << 6;
-    }
+/// 零第三方依赖位标志（保持整个编译器工作区零外部 crate 依赖）
+#[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
+pub struct SymbolFlags(pub u16);
+
+impl SymbolFlags {
+    pub const ADDR_TAKEN: u16    = 1 << 0; // vtable / 函数指针 / 数据重定位 / InlineAsm
+    pub const RUST_PRIVATE: u16  = 1 << 1; // off/thin 下为 Global/Weak；仅封闭世界 Fat LTO 可内部化为 Local 或冻结
+    pub const UNNAMED_ADDR: u16  = 1 << 2; // 匿名常量/vtable（.Lkfrc_*_alloc*），可安全按内容去重/回收
+    pub const NO_INLINE: u16     = 1 << 3;
+    pub const ALWAYS_INLINE: u16 = 1 << 4;
+    pub const HINT_INLINE: u16   = 1 << 5;
+    pub const COLD_PRESERVE: u16 = 1 << 6;
 }
 
 pub enum SymbolKind {
@@ -91,9 +93,9 @@ pub enum FuncStage {
 
 **后端隐式 / 晚阶段合成引用契约（审计补全）**：
 以下符号在初始 S-IR 阶段尚未显式出现在 `Opcode::Call` 中，必须按两个时机分别兜底：
-1. **S-IR 预扫保活（防止 Fat LTO 误杀外部/运行时依赖）**：
-   - `Opcode::HeapAlloc` / `HeapFree` → `__rust_alloc` / `__rust_dealloc`（Phase 2c 后在 L-IR 变为显式 `Call`）；
-   - `Opcode::CopyBytes`（动态或 `>64B`/`>16B`）→ `memcpy`；`loops/idiom.rs` 合成 `memset`；
+1. **S-IR 预扫保活（防止 Fat LTO / `no_std` `compiler_builtins` 误杀外部或本地依赖符号）**：
+   - `Opcode::HeapAlloc` / `HeapFree` → `__rust_alloc` / `__rust_dealloc`（Stage 3 后在 L-IR 变为显式 `Call`）；
+   - `Opcode::CopyBytes`（动态或 `>64B`/`>16B`）→ `memcpy`；`build.rs` 与 `loops/idiom.rs` 合成 `memset`；`scalar_ext::run_slice_cmp` 合成 **`memcmp` / `bcmp`**（原计划漏列！）；
    - `Opcode::FloatIntrinsic` / `Float Rem` → `floorf`/`floor`/`ceilf`/`ceil`/`truncf`/`trunc`/`roundf`/`round`/`rintf`/`rint`/`fmaf`/`fma`/`fmodf`/`fmod`；
    - 128-bit `Div`/`Rem` → `__udivti3`/`__umodti3`/`__divti3`/`__modti3`；
 2. **Encoded 阶段按需物化**：
@@ -101,23 +103,29 @@ pub enum FuncStage {
 
 ---
 
-## 3. 并行波次与增量合成符号协议（解决 `par_map` 并发冲突）
+## 3. 多波次 BSP 并行编排与增量合成符号协议（完整还原真实管线）
 
-**审计发现（P1）**：`switch_lut` 运行在并行 `exec.par_map` 内，绝不能直接持有 `&mut ProgramGraph`；而 `merge_parameterized_functions`（`.Lkfrc_mdesc_*` + `__kfrc_merged_*`）、`run_module_fastpath`（`<sym>.slow`）和 Safe ICF（tail-jmp thunks）则运行在并行波次之间的串行汇合点。
+**审计发现（P1）**：
+1. 真实管线（[pipeline.rs:325-565](../../../crates/kfrc-cfg/src/pipeline.rs#L325-L565)）在 S-IR 阶段并非单一并行波，而是包含 `pre_opt_fast`、**Phase 1.5 分层自底向上 CGSCC 预内联**（含 `compute_module_fnattrs`）以及 **Phase 1.75 串行全程序优化**（`freeze_unwritten_statics` → `devirt` → `ipcp` + 二次 `devirt` → `argfacts`）；
+2. `switch_lut` 运行在并行 `ParExecutor::par_map`（基于 `std::thread::scope`，零第三方依赖）内，绝不能直接持有 `&mut ProgramGraph`；而 `merge_parameterized_functions`（`.Lkfrc_mdesc_*` + `__kfrc_merged_*`）、`run_module_fastpath`（`<sym>.slow`）和 Safe ICF（tail-jmp thunks）则运行在并行波次之间的串行汇合点。
 
-因此 `ProgramGraph` 遵循严格的 **BSP（Bulk Synchronous Parallel）波次更新协议**：
+因此 `ProgramGraph` 遵循严格的 **多波次 BSP（Bulk Synchronous Parallel）更新协议**：
 
 ```mermaid
 sequenceDiagram
     participant PG as ProgramGraph (串行所有权)
-    participant PAR as Rayon 并行波次 (只读图视图)
+    participant PAR as ParExecutor::par_map (只读图视图)
 
     Note over PG: Wave 0: 组装 off/thin/fat/fat_lazy 图 → verify_program_graph
-    PG->>PAR: Wave 1 (S-IR): 派发可优化 SirFunction 集合
+    PG->>PAR: Wave 1a (Pre-Opt): Early-SROA + 紧上限 TinyUnroll + 轻量规范化
+    PAR-->>PG: 返回更新后的 SirFunction + FunctionSummary
+    Note over PG: Wave 1b (Levelized Bottom-Up CGSCC): 按 Tarjan SCC 拓扑层级多轮 par_map 预内联 → compute_module_fnattrs
+    Note over PG: Serial 1c (全程序 S-IR 优化):<br/>1. freeze_unwritten_statics (等原子包装已展开)<br/>2. devirt (含模块 .rodata) → ipcp (触发二次 devirt) → argfacts → 刷新 summary
+    PG->>PAR: Wave 1d (主优化 + 降级, LPT 调度): CopyingPhase + Post-Inline SROA + LoopOpt + lower_sir_to_lir
     PAR-->>PG: 返回 (GlobalSymId, LirFunction, Vec<SynthesizedData /* .Lkfrc_lut_* */>)
-    Note over PG: 串行合入: graph.commit_lowered_wave(...) + 注册 .Lkfrc_lut_*
-    Note over PG: 串行 L-IR 模块优化:<br/>1. merge_parameterized_functions → graph.apply_merge_group(...)<br/>2. run_module_fastpath → graph.add_split_slowpath(...)
-    PG->>PAR: Wave 2 (Codegen): 派发活 LirFunction 集合
+    Note over PG: 串行合入: graph.commit_lowered_wave(...) + 注册 .Lkfrc_lut_* + 释放 S-IR
+    Note over PG: Serial 2a (L-IR 模块优化):<br/>1. merge_parameterized_functions → graph.apply_merge_group(...)<br/>2. run_module_fastpath → graph.add_split_slowpath(...)<br/>3. 活 .rodata 传递闭包收割
+    PG->>PAR: Wave 2b (Codegen, LPT 调度): 派发活 LirFunction 集合
     PAR-->>PG: 返回 (GlobalSymId, EncodedFunction)
     Note over PG: 串行合入 + Safe ICF: graph.apply_icf_redirects(...)<br/>按需物化 surviving RuntimeRoutineSpec<br/>最终 verify_program_graph → kfrc-object ELF 发射
 ```
