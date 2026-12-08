@@ -147,7 +147,7 @@ impl LatticeVal {
                 let known_one = o1 & o2;
                 let umin = if min1 < min2 { min1 } else { min2 };
                 let umax = if max1 > max2 { max1 } else { max2 };
-                let variant_mask = vm1 | vm2;
+                let variant_mask = if vm1 == 0 || vm2 == 0 { 0 } else { vm1 | vm2 };
                 let non_null = nn1 && nn2;
                 if known_zero == 0
                     && known_one == 0
@@ -653,17 +653,21 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             if decode_cast(rec.aux) == CastKind::IntToInt
                 && let Some((bits, false)) = func.scalar_int_info(func.ty(v))
             {
-                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-                if let Some(xc) = x.as_const() {
-                    return LatticeVal::constant(xc & mask);
+                let src_info = func.scalar_int_info(func.ty(ValueId(rec.a)));
+                let is_signed_widen = src_info.is_some_and(|(sb, ss)| ss && bits > sb);
+                if !is_signed_widen {
+                    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                    if let Some(xc) = x.as_const() {
+                        return LatticeVal::constant(xc & mask);
+                    }
+                    let (_, _, xmin, xmax) = unpack_bits_range(x);
+                    if xmax <= mask {
+                        // Widening or lossless unsigned cast (e.g. `char as usize`, `u8 as usize`)
+                        // preserves the exact tight range `[xmin, xmax]`!
+                        return LatticeVal::range(xmin, xmax);
+                    }
+                    return LatticeVal::range(0, mask);
                 }
-                let (_, _, xmin, xmax) = unpack_bits_range(x);
-                if xmax <= mask {
-                    // Widening or lossless unsigned cast (e.g. `char as usize`, `u8 as usize`)
-                    // preserves the exact tight range `[xmin, xmax]`!
-                    return LatticeVal::range(xmin, xmax);
-                }
-                return LatticeVal::range(0, mask);
             }
             let ckind = decode_cast(rec.aux);
             if matches!(ckind, CastKind::PtrToPtr | CastKind::Transmute)
@@ -990,7 +994,7 @@ fn eval_binop_abstract(
                 LatticeVal::range(0, 1)
             }
         }
-        BinaryOp::Eq => {
+        BinaryOp::Eq if !signed || bits == 64 => {
             // KnownBits disjointness proves inequality immediately!
             if ((lo & rz) | (lz & ro)) != 0 || lmax < rmin || rmax < lmin {
                 LatticeVal::constant(0)
@@ -998,7 +1002,7 @@ fn eval_binop_abstract(
                 LatticeVal::range(0, 1)
             }
         }
-        BinaryOp::Ne => {
+        BinaryOp::Ne if !signed || bits == 64 => {
             if ((lo & rz) | (lz & ro)) != 0 || lmax < rmin || rmax < lmin {
                 LatticeVal::constant(1)
             } else {
@@ -1011,7 +1015,8 @@ fn eval_binop_abstract(
 
 /// Derive a sound initial `LatticeVal` from Rust's static type & producer-certified `ScalarValidRange`.
 fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
-    if let Some(vr) = func.types.scalar_valid_range(ty)
+    if !matches!(func.types.shape(ty), TypeShape::Int { signed: true, .. })
+        && let Some(vr) = func.types.scalar_valid_range(ty)
         && vr.bits() <= 64
         && vr.start() <= vr.end()
     {

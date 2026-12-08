@@ -2150,7 +2150,7 @@ impl<'a> IselCtx<'a> {
             if total == 0 {
                 return;
             }
-            let inline_limit = if !self.cur_block_is_cold { 64 } else { 32 };
+            let inline_limit = if self.cur_block_is_cold { 16 } else { 64 };
             if total <= inline_limit {
                 // Fast native YMM/ZMM vector copy (with zero-memory slot cache hit!) in functions
                 // that already enable AVX2/AVX-512!
@@ -2165,8 +2165,8 @@ impl<'a> IselCtx<'a> {
                 }
                 // Inline constant copies up to 64B in hot/normal blocks (covers `Vec`, `String`,
                 // `&[T]`, `Result`, `__m256i`, `__m512i` without `call memcpy@plt` overhead and
-                // caller-saved register clobbering!). Use 16B XMM `movdqu` for 64B vector copies
-                // and non-slot `>= 32B` copies, and 8B GPR for `<= 32B` slot copies (zero STLF).
+                // caller-saved register clobbering!). Use 16B XMM `movdqu` for `>= 48B` or
+                // non-slot `>= 32B` copies, and 8B GPR for `<= 32B` slot copies (zero STLF).
                 let mut off = 0u64;
                 let mut rem = total;
                 let is_slot_copy = matches!(
@@ -2176,7 +2176,7 @@ impl<'a> IselCtx<'a> {
                     self.func.inst(dst_id).op,
                     Opcode::SlotAddr | Opcode::FieldAddr
                 );
-                if (total >= 32 && !is_slot_copy) || total == 64 {
+                if (total >= 32 && !is_slot_copy) || total >= 48 {
                     while rem >= 16 {
                         out.push(MInst::LoadXmm128 {
                             xmm: 2,

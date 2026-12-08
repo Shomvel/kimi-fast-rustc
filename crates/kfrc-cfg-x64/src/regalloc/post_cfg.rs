@@ -7,7 +7,11 @@ use super::*;
 /// intra-block spill reloads to registers, many spill stores become completely dead (0 remaining
 /// reads on any reachable path, or overwritten before any read). Removing them directly eliminates
 /// Store-Queue saturation in high-pressure loops (e.g. `base64`, `semver`, `ryu`).
-pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
+pub(crate) fn eliminate_dead_spill_stores(
+    mfunc: &mut MFunc,
+    frame_reg: PReg,
+    spill_offsets: &[i32],
+) {
     let n_blocks = mfunc.blocks.len();
     let n_spills = spill_offsets.len();
     if n_blocks == 0 || n_spills == 0 {
@@ -63,7 +67,7 @@ pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
 
     let spill_index = |disp: i32| -> Option<usize> { spill_offsets.binary_search(&disp).ok() };
     let mark_overlapping_reads = |mem: MemOp, access_bytes: i64, f: &mut dyn FnMut(usize)| {
-        if mem.base != Reg::Phys(PReg::Rbp) || mem.index.is_some() {
+        if mem.base != Reg::Phys(frame_reg) || mem.index.is_some() {
             return;
         }
         let lo = i64::from(mem.disp);
@@ -88,7 +92,7 @@ pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
     let visit_inst_mem = |inst: &MInst, on_access: &mut dyn FnMut(usize, bool)| {
         match inst {
             MInst::Store { mem, bytes: 8, .. }
-                if mem.base == Reg::Phys(PReg::Rbp) && mem.index.is_none() =>
+                if mem.base == Reg::Phys(frame_reg) && mem.index.is_none() =>
             {
                 if let Some(si) = spill_index(mem.disp) {
                     on_access(si, true);
@@ -210,7 +214,8 @@ pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
     // 2. Standard backward liveness fixpoint.
     let mut live_in = vec![0u64; n_blocks * words];
     let mut live_out = vec![0u64; n_blocks * words];
-    for _ in 0..64 {
+    let mut converged = false;
+    for _ in 0..512 {
         let mut changed = false;
         for bi in (0..n_blocks).rev() {
             let b_base = bi * words;
@@ -228,8 +233,12 @@ pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return;
     }
 
     // 3. Backward sweep per block: delete any spill store to a dead spill slot.
@@ -455,6 +464,101 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
         let mut keep = Vec::with_capacity(mfunc.blocks.len());
         for (bi, blk) in mfunc.blocks.drain(..).enumerate() {
             if referenced[bi] {
+                keep.push(blk);
+            }
+        }
+        mfunc.blocks = keep;
+    }
+
+    // Wave 1B: Fuse single-predecessor edge/continuation blocks (`P` ends in `Jmp E` where `E`
+    // has in-degree 1 and does not fall through into `E + 1`) directly into `P`, eliminating
+    // residual split-critical-edge trampolines and 5B `jmp rel32` hops.
+    for _ in 0..3 {
+        let nb = mfunc.blocks.len();
+        if nb < 2 {
+            break;
+        }
+        let mut lbl_to_idx: HashMap<u32, usize> = HashMap::default();
+        for (bi, blk) in mfunc.blocks.iter().enumerate() {
+            lbl_to_idx.insert(blk.label, bi);
+        }
+        let mut pred_cnt = vec![0u32; nb];
+        for (bi, blk) in mfunc.blocks.iter().enumerate() {
+            let mut ft = !blk.is_diverging;
+            for inst in &blk.insts {
+                match inst {
+                    MInst::Jmp { target } => {
+                        if let Some(&ti) = lbl_to_idx.get(target) {
+                            pred_cnt[ti] += 1;
+                        }
+                        ft = false;
+                    }
+                    MInst::Jcc { target, .. } => {
+                        if let Some(&ti) = lbl_to_idx.get(target) {
+                            pred_cnt[ti] += 1;
+                        }
+                    }
+                    MInst::JumpTable { targets, .. } => {
+                        for t in targets {
+                            if let Some(&ti) = lbl_to_idx.get(t) {
+                                pred_cnt[ti] += 1;
+                            }
+                        }
+                        ft = false;
+                    }
+                    MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. } => {
+                        ft = false;
+                    }
+                    _ => {}
+                }
+            }
+            if ft && bi + 1 < nb {
+                pred_cnt[bi + 1] += 1;
+            }
+        }
+        let mut fused = vec![false; nb];
+        let mut any_fused = false;
+        for pi in 0..nb {
+            if fused[pi] {
+                continue;
+            }
+            let Some(&MInst::Jmp { target }) = mfunc.blocks[pi].insts.last() else {
+                continue;
+            };
+            let Some(&ei) = lbl_to_idx.get(&target) else {
+                continue;
+            };
+            if ei == 0 || ei == pi || fused[ei] || pred_cnt[ei] != 1 {
+                continue;
+            }
+            let e_ends_cleanly = mfunc.blocks[ei].is_diverging
+                || matches!(
+                    mfunc.blocks[ei].insts.last(),
+                    Some(
+                        MInst::Jmp { .. }
+                            | MInst::Ret { .. }
+                            | MInst::Trap
+                            | MInst::TailCallDirect { .. }
+                            | MInst::JumpTable { .. }
+                    )
+                );
+            if !e_ends_cleanly || mfunc.blocks[ei].insts.len() > 24 {
+                continue;
+            }
+            let e_insts = std::mem::take(&mut mfunc.blocks[ei].insts);
+            let e_div = mfunc.blocks[ei].is_diverging;
+            mfunc.blocks[pi].insts.pop(); // remove `Jmp { target }`
+            mfunc.blocks[pi].insts.extend(e_insts);
+            mfunc.blocks[pi].is_diverging = e_div;
+            fused[ei] = true;
+            any_fused = true;
+        }
+        if !any_fused {
+            break;
+        }
+        let mut keep = Vec::with_capacity(nb);
+        for (bi, blk) in mfunc.blocks.drain(..).enumerate() {
+            if !fused[bi] {
                 keep.push(blk);
             }
         }

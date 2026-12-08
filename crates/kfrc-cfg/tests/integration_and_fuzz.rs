@@ -5253,3 +5253,354 @@ fn test_p0_p1_ripgrep_perf_optimizations() {
         assert!(!encoded.bytes.is_empty());
     }
 }
+
+#[test]
+fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
+    use kfrc_cfg::codegen::isel::{MInst, PReg, Reg};
+
+    // 1. Fixed-frame RSP addressing frees `%rbp` as 14th GPR when local stack slots are tiny
+    //    and there are no incoming stack arguments or dynamic RSP adjustments; `eval_machine`
+    //    must match `eval_function` bit-exact across inputs!
+    {
+        let (mut types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
+        let ptr_u64 = types.intern(
+            TypeShape::RawPointer {
+                mutability: Mutability::Mut,
+                pointee: u64_ty,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            "wave2_rsp_fixed_frame",
+            FunctionAbi {
+                args: vec![PassMode::Direct, PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            u64_ty,
+            types,
+        );
+        let p_a = f.add_param(u64_ty, ValueFact::Unknown, 0);
+        let p_b = f.add_param(u64_ty, ValueFact::Unknown, 0);
+        let slot = f.add_slot(StackSlotDecl {
+            ty: u64_ty,
+            size: 8,
+            align: 8,
+            alias: AliasDomain::local(0),
+            is_indirect_ret: false,
+        });
+        let bb0 = f.new_block();
+        let saddr = f.append_inst(
+            bb0,
+            InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0),
+            ptr_u64,
+            ValueFact::NonNull,
+        );
+        let sum = f.append_inst(
+            bb0,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(BinaryOp::Add),
+                p_a.0,
+                p_b.0,
+            ),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        f.append_inst(
+            bb0,
+            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, saddr.0, sum.0),
+            unit_ty,
+            ValueFact::Unknown,
+        );
+        let ld = f.append_inst(
+            bb0,
+            InstRec::new(Opcode::Load, AliasDomain::local(0), 0, saddr.0, 0),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        let out = f.append_inst(
+            bb0,
+            InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(BinaryOp::BitXor),
+                ld.0,
+                p_a.0,
+            ),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        f.blocks[bb0.index()].term = Terminator::Return(Some(out));
+
+        // Lower directly (bypassing SROA) so the local stack slot stays live in machine IR.
+        let lowered = lower_to_x86_64(&f);
+        assert!(
+            lowered.mfunc.rbp_as_gpr,
+            "tiny local-frame function without stack args should use RSP fixed frame (`rbp_as_gpr == true`)"
+        );
+        assert!(lowered.mfunc.total_frame_bytes >= 8);
+        let uses_rsp_mem = lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i,
+                MInst::Store { mem, .. } | MInst::Load { mem, .. }
+                    if mem.base == Reg::Phys(PReg::Rsp) && mem.disp >= 0
+            )
+        });
+        assert!(uses_rsp_mem, "local slot must be addressed via [rsp + non_neg_disp]");
+        for (a, b) in [(7u64, 13u64), (0xdead_beef, 0x1234_5678), (u64::MAX, 1)] {
+            let want = a.wrapping_add(b) ^ a;
+            let got = eval_machine(&lowered.mfunc, &[a, b]).unwrap().0;
+            assert_eq!(got, want);
+        }
+        let encoded = kfrc_cfg::codegen::encode::encode_x86_64(&lowered.mfunc);
+        assert!(!encoded.bytes.is_empty());
+    }
+
+    // 2. Precise loop-local stack slot coloring: two sibling written-before-read slots inside
+    //    mutually exclusive loop branches share stack bytes while a loop-carried slot remains
+    //    disjoint across back-edges (`eval_machine` bit-exact against `eval_function`)!
+    {
+        let (mut types, u64_ty, bool_ty, unit_ty) = make_u64_types();
+        let ptr_u64 = types.intern(
+            TypeShape::RawPointer {
+                mutability: Mutability::Mut,
+                pointee: u64_ty,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            "wave2_precise_loop_slot_coloring",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            u64_ty,
+            types,
+        );
+        let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
+        let s_acc = f.add_slot(StackSlotDecl {
+            ty: u64_ty,
+            size: 8,
+            align: 8,
+            alias: AliasDomain::local(0),
+            is_indirect_ret: false,
+        });
+        let s_even = f.add_slot(StackSlotDecl {
+            ty: u64_ty,
+            size: 16,
+            align: 8,
+            alias: AliasDomain::local(1),
+            is_indirect_ret: false,
+        });
+        let s_odd = f.add_slot(StackSlotDecl {
+            ty: u64_ty,
+            size: 16,
+            align: 8,
+            alias: AliasDomain::local(2),
+            is_indirect_ret: false,
+        });
+        let bb0 = f.new_block();
+        let bb_hdr = f.new_block();
+        let bb_even = f.new_block();
+        let bb_odd = f.new_block();
+        let bb_latch = f.new_block();
+        let bb_exit = f.new_block();
+
+        let a_acc = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_acc.0, 0, 0), ptr_u64, ValueFact::NonNull);
+        let a_even = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_even.0, 0, 0), ptr_u64, ValueFact::NonNull);
+        let a_odd = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(2), s_odd.0, 0, 0), ptr_u64, ValueFact::NonNull);
+        let c0_id = f.add_const(ConstData::Scalar(0));
+        let c1_id = f.add_const(ConstData::Scalar(1));
+        let c3_id = f.add_const(ConstData::Scalar(3));
+        let c5_id = f.add_const(ConstData::Scalar(5));
+        let c0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0), u64_ty, ValueFact::Const(0));
+        let c1 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c1_id.0, 0, 0), u64_ty, ValueFact::Const(1));
+        let c3 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c3_id.0, 0, 0), u64_ty, ValueFact::Const(3));
+        let c5 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c5_id.0, 0, 0), u64_ty, ValueFact::Const(5));
+        f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a_acc.0, c0.0), unit_ty, ValueFact::Unknown);
+        let init_e = f.push_edge_args(&[c0]);
+        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget { block: bb_hdr, args: init_e });
+
+        let iv = f.add_block_param(bb_hdr, u64_ty);
+        let bit = f.append_inst(bb_hdr, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitAnd), iv.0, c1.0), u64_ty, ValueFact::Unknown);
+        let is_even = f.append_inst(bb_hdr, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), bit.0, c0.0), bool_ty, ValueFact::Unknown);
+        f.blocks[bb_hdr.index()].term = Terminator::Branch {
+            cond: is_even,
+            then_target: JumpTarget { block: bb_even, args: RangeU32::EMPTY },
+            else_target: JumpTarget { block: bb_odd, args: RangeU32::EMPTY },
+        };
+
+        let ev_v = f.append_inst(bb_even, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), iv.0, c3.0), u64_ty, ValueFact::Unknown);
+        f.append_inst(bb_even, InstRec::new(Opcode::Store, AliasDomain::local(1), 0, a_even.0, ev_v.0), unit_ty, ValueFact::Unknown);
+        let ev_ld = f.append_inst(bb_even, InstRec::new(Opcode::Load, AliasDomain::local(1), 0, a_even.0, 0), u64_ty, ValueFact::Unknown);
+        let ev_edge = f.push_edge_args(&[ev_ld]);
+        f.blocks[bb_even.index()].term = Terminator::Goto(JumpTarget { block: bb_latch, args: ev_edge });
+
+        let od_v = f.append_inst(bb_odd, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Mul), iv.0, c5.0), u64_ty, ValueFact::Unknown);
+        f.append_inst(bb_odd, InstRec::new(Opcode::Store, AliasDomain::local(2), 0, a_odd.0, od_v.0), unit_ty, ValueFact::Unknown);
+        let od_ld = f.append_inst(bb_odd, InstRec::new(Opcode::Load, AliasDomain::local(2), 0, a_odd.0, 0), u64_ty, ValueFact::Unknown);
+        let od_edge = f.push_edge_args(&[od_ld]);
+        f.blocks[bb_odd.index()].term = Terminator::Goto(JumpTarget { block: bb_latch, args: od_edge });
+
+        let delta = f.add_block_param(bb_latch, u64_ty);
+        let cur_acc = f.append_inst(bb_latch, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a_acc.0, 0), u64_ty, ValueFact::Unknown);
+        let next_acc = f.append_inst(bb_latch, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), cur_acc.0, delta.0), u64_ty, ValueFact::Unknown);
+        f.append_inst(bb_latch, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a_acc.0, next_acc.0), unit_ty, ValueFact::Unknown);
+        let iv_next = f.append_inst(bb_latch, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), iv.0, c1.0), u64_ty, ValueFact::Unknown);
+        let more = f.append_inst(bb_latch, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), iv_next.0, p_n.0), bool_ty, ValueFact::Unknown);
+        let back = f.push_edge_args(&[iv_next]);
+        f.blocks[bb_latch.index()].term = Terminator::Branch {
+            cond: more,
+            then_target: JumpTarget { block: bb_hdr, args: back },
+            else_target: JumpTarget { block: bb_exit, args: RangeU32::EMPTY },
+        };
+
+        let final_acc = f.append_inst(bb_exit, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a_acc.0, 0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb_exit.index()].term = Terminator::Return(Some(final_acc));
+
+        // Lower directly so all 3 local slots remain in isel slot coloring.
+        let lowered = lower_to_x86_64(&f);
+        assert!(
+            lowered.mfunc.local_frame_bytes <= 24,
+            "s_even (16B) and s_odd (16B) should color into the same 16B interval alongside 8B s_acc (got {}B)",
+            lowered.mfunc.local_frame_bytes
+        );
+        let empty: HashMap<String, &Function> = HashMap::default();
+        for n in [1u64, 5, 17] {
+            let want = eval_function(&f, &[EvalValue::Scalar(n)], &empty).unwrap().value.as_u64().unwrap();
+            let got = eval_machine(&lowered.mfunc, &[n]).unwrap().0;
+            assert_eq!(got, want, "loop slot coloring mismatch for n={n}");
+        }
+    }
+
+    // 3. Regression test for `slots.rs` `Load`/`Store` `rec.aux` byte offset in `slot_written_before_read`:
+    //    a 16B slot written at offset 0 and read at offset 8 inside one loop block MUST NOT be
+    //    classified as `slot_written_before_read` (offset 8 is loop-carried!), so a sibling loop
+    //    block's temporary slot MUST NOT share its bytes!
+    {
+        let (mut types, u64_ty, bool_ty, unit_ty) = make_u64_types();
+        let pair_ty = types.intern(
+            TypeShape::Array { element: u64_ty, length: 2 },
+            Some(SizeAlign { size: 16, align: 8 }),
+        );
+        let ptr_u64 = types.intern(
+            TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u64_ty },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            "wave2_slot_aux_offset_loop_carried",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            u64_ty,
+            types,
+        );
+        let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
+        let s_pair = f.add_slot(StackSlotDecl {
+            ty: pair_ty,
+            size: 16,
+            align: 8,
+            alias: AliasDomain::local(0),
+            is_indirect_ret: false,
+        });
+        let s_sib = f.add_slot(StackSlotDecl {
+            ty: pair_ty,
+            size: 16,
+            align: 8,
+            alias: AliasDomain::local(1),
+            is_indirect_ret: false,
+        });
+        let bb0 = f.new_block();
+        let bb_hdr = f.new_block();
+        let bb_use_pair = f.new_block();
+        let bb_use_sib = f.new_block();
+        let bb_latch = f.new_block();
+        let bb_exit = f.new_block();
+
+        let a_pair = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_pair.0, 0, 0), ptr_u64, ValueFact::NonNull);
+        let a_sib = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_sib.0, 0, 0), ptr_u64, ValueFact::NonNull);
+        let c0_id = f.add_const(ConstData::Scalar(0));
+        let c1_id = f.add_const(ConstData::Scalar(1));
+        let c99_id = f.add_const(ConstData::Scalar(99));
+        let c0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0), u64_ty, ValueFact::Const(0));
+        let c1 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c1_id.0, 0, 0), u64_ty, ValueFact::Const(1));
+        let c99 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c99_id.0, 0, 0), u64_ty, ValueFact::Const(99));
+        let init_e = f.push_edge_args(&[c0, c0]);
+        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget { block: bb_hdr, args: init_e });
+
+        let iv = f.add_block_param(bb_hdr, u64_ty);
+        let acc = f.add_block_param(bb_hdr, u64_ty);
+        let bit = f.append_inst(bb_hdr, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitAnd), iv.0, c1.0), u64_ty, ValueFact::Unknown);
+        let is_even = f.append_inst(bb_hdr, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), bit.0, c0.0), bool_ty, ValueFact::Unknown);
+        f.blocks[bb_hdr.index()].term = Terminator::Branch {
+            cond: is_even,
+            then_target: JumpTarget { block: bb_use_pair, args: RangeU32::EMPTY },
+            else_target: JumpTarget { block: bb_use_sib, args: RangeU32::EMPTY },
+        };
+
+        // In `bb_use_pair` (sole block touching `s_pair`!): write offset 0, read offset 8 (aux=8!),
+        // then write updated value to offset 8. Offset 8 carries state across iterations!
+        f.append_inst(bb_use_pair, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a_pair.0, iv.0), unit_ty, ValueFact::Unknown);
+        let prev_hi = f.append_inst(bb_use_pair, InstRec::new(Opcode::Load, AliasDomain::local(0), 8, a_pair.0, 0), u64_ty, ValueFact::Unknown);
+        let next_hi = f.append_inst(bb_use_pair, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), prev_hi.0, c1.0), u64_ty, ValueFact::Unknown);
+        f.append_inst(bb_use_pair, InstRec::new(Opcode::Store, AliasDomain::local(0), 8, a_pair.0, next_hi.0), unit_ty, ValueFact::Unknown);
+        let pe = f.push_edge_args(&[next_hi]);
+        f.blocks[bb_use_pair.index()].term = Terminator::Goto(JumpTarget { block: bb_latch, args: pe });
+
+        // Sibling branch writes 99 to both halves of `s_sib` (must NOT clobber `s_pair`+8!).
+        f.append_inst(bb_use_sib, InstRec::new(Opcode::Store, AliasDomain::local(1), 0, a_sib.0, c99.0), unit_ty, ValueFact::Unknown);
+        f.append_inst(bb_use_sib, InstRec::new(Opcode::Store, AliasDomain::local(1), 8, a_sib.0, c99.0), unit_ty, ValueFact::Unknown);
+        let sib_ld = f.append_inst(bb_use_sib, InstRec::new(Opcode::Load, AliasDomain::local(1), 8, a_sib.0, 0), u64_ty, ValueFact::Unknown);
+        let se = f.push_edge_args(&[sib_ld]);
+        f.blocks[bb_use_sib.index()].term = Terminator::Goto(JumpTarget { block: bb_latch, args: se });
+
+        let delta = f.add_block_param(bb_latch, u64_ty);
+        let next_acc = f.append_inst(bb_latch, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), acc.0, delta.0), u64_ty, ValueFact::Unknown);
+        let iv_next = f.append_inst(bb_latch, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), iv.0, c1.0), u64_ty, ValueFact::Unknown);
+        let more = f.append_inst(bb_latch, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), iv_next.0, p_n.0), bool_ty, ValueFact::Unknown);
+        let back = f.push_edge_args(&[iv_next, next_acc]);
+        let done = f.push_edge_args(&[next_acc]);
+        f.blocks[bb_latch.index()].term = Terminator::Branch {
+            cond: more,
+            then_target: JumpTarget { block: bb_hdr, args: back },
+            else_target: JumpTarget { block: bb_exit, args: done },
+        };
+        let ret_v = f.add_block_param(bb_exit, u64_ty);
+        f.blocks[bb_exit.index()].term = Terminator::Return(Some(ret_v));
+
+        let lowered = lower_to_x86_64(&f);
+        assert!(
+            lowered.mfunc.local_frame_bytes >= 32,
+            "loop-carried `s_pair` (aux=8 read before write) must NOT share stack bytes with `s_sib` (got {}B)",
+            lowered.mfunc.local_frame_bytes
+        );
+        // On n=6: even iters 0,2,4 increment `s_pair[1]` (0->1->2->3 = 6), odd iters 1,3,5 add 99*3 = 297 -> total 303!
+        assert_eq!(eval_machine(&lowered.mfunc, &[6]).unwrap().0, 303);
+    }
+
+    // 4. Regression test for `LatticeVal::join` on `variant_mask`: joining a known enum variant
+    //    (`variant_mask != 0`) with an unconstrained value (`variant_mask == 0`, e.g. from `Load`/`Call`)
+    //    MUST clear `variant_mask` to `0` instead of preserving `KnownVariant(0)`!
+    {
+        use kfrc_cfg::opt::lattice::LatticeVal;
+        let v0 = LatticeVal::variant(0);
+        let unknown_var = LatticeVal::range(0, 1);
+        let joined = v0.join(unknown_var);
+        assert_eq!(
+            joined.as_single_variant(),
+            None,
+            "joining KnownVariant(0) with unconstrained range (variant_mask=0) must not claim single variant"
+        );
+        let joined_rev = unknown_var.join(v0);
+        assert_eq!(joined_rev.as_single_variant(), None);
+        // Joining two distinct known variants keeps both bits (not single variant).
+        assert_eq!(v0.join(LatticeVal::variant(1)).as_single_variant(), None);
+        // Joining identical known variants preserves the single variant.
+        assert_eq!(v0.join(LatticeVal::variant(0)).as_single_variant(), Some(0));
+    }
+}

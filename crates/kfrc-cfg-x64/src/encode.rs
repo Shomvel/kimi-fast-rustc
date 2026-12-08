@@ -61,12 +61,27 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     });
     let needs_rbp_frame = !mfunc.rbp_as_gpr && (mfunc.total_frame_bytes > 0 || uses_rbp_mem);
     let has_cs = !mfunc.used_callee_saved.is_empty();
-    // Without `%rbp`, `rsp` starts 8 mod 16 (return address). Pushing an EVEN number of
-    // callee-saved regs leaves `rsp` 8 mod 16 -> need 1 dummy `push rax` (1B) iff `has_calls`.
+    // Wave 2: Fixed-frame RSP addressing (`!needs_rbp_frame && total_frame_bytes > 0`).
+    // Entry `rsp` is 8 mod 16; after pushing `cs` regs + `sub rsp, rsp_frame_sub`, `rsp` is 0 mod 16!
+    let rsp_frame_sub: u32 = if !needs_rbp_frame && mfunc.total_frame_bytes > 0 {
+        let raw = (mfunc.total_frame_bytes + 7) & !7;
+        let cs_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
+        if (8 + cs_bytes + raw).is_multiple_of(16) {
+            raw
+        } else {
+            raw + 8
+        }
+    } else {
+        0
+    };
+    // Without `%rbp` and without `rsp_frame_sub`, `rsp` starts 8 mod 16 (return address).
+    // Pushing an EVEN number of callee-saved regs leaves `rsp` 8 mod 16 -> need 1 dummy `push rax` (1B) iff `has_calls`.
     // Pushing an ODD number (1, 3, 5) of callee-saved regs ALREADY aligns `rsp` to 16B!
-    let need_no_rbp_align =
-        !needs_rbp_frame && mfunc.has_calls && (mfunc.used_callee_saved.len() % 2 == 0);
-    let has_prologue = needs_rbp_frame || has_cs || need_no_rbp_align;
+    let need_no_rbp_align = !needs_rbp_frame
+        && rsp_frame_sub == 0
+        && mfunc.has_calls
+        && (mfunc.used_callee_saved.len() % 2 == 0);
+    let has_prologue = needs_rbp_frame || has_cs || rsp_frame_sub > 0 || need_no_rbp_align;
 
     // Stage 3 ①: Lightweight Shrink-Wrapping (`encode.rs`).
     // When `bb0` guards an immediate frame-free fast return (`Ret` or `TailCallDirect`) that
@@ -101,6 +116,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     }
     let epilogue_bytes_est = mfunc.used_callee_saved.len()
         + usize::from(needs_rbp_frame)
+        + usize::from(rsp_frame_sub > 0) * 4
         + usize::from(need_no_rbp_align)
         + usize::from(uses_wide_vec) * 3
         + 1;
@@ -137,7 +153,9 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 emit_pop(bytes, PReg::Rbp);
             }
         } else {
-            if need_no_rbp_align {
+            if rsp_frame_sub > 0 {
+                emit_add_rsp_imm(bytes, rsp_frame_sub as i32);
+            } else if need_no_rbp_align {
                 // 1-byte `pop rcx` on `ret` (never clobbers `rax`/`rdx`); `pop r11` on `tailcall`
                 // (never clobbers `rcx` arg3)!
                 emit_pop(bytes, if is_tail { PReg::R11 } else { PReg::Rcx });
@@ -310,7 +328,9 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         emit_push(bytes, cs);
                     }
                 }
-                if need_no_rbp_align {
+                if rsp_frame_sub > 0 {
+                    emit_sub_rsp_imm(bytes, rsp_frame_sub as i32);
+                } else if need_no_rbp_align {
                     emit_push(bytes, PReg::Rax);
                 }
             }
@@ -2725,6 +2745,10 @@ fn emit_alu_ri_w(bytes: &mut Vec<u8>, rex_w: bool, subop: u8, dst: PReg, imm: i3
 
 fn emit_sub_rsp_imm(bytes: &mut Vec<u8>, imm: i32) {
     emit_alu_ri_w(bytes, true, 5, PReg::Rsp, imm);
+}
+
+fn emit_add_rsp_imm(bytes: &mut Vec<u8>, imm: i32) {
+    emit_alu_ri_w(bytes, true, 0, PReg::Rsp, imm);
 }
 
 fn emit_mem_op_byte(bytes: &mut Vec<u8>, opcodes: &[u8], reg: u8, mem: MemOp) {

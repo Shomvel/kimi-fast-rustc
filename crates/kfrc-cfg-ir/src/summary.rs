@@ -2216,18 +2216,47 @@ pub fn merge_parameterized_functions(
             continue;
         }
         let reg_holes_cap = 6usize.saturating_sub(canon_view.abi_arg_regs);
+        // Wave 1A: Never degrade hot-loop engines (e.g. `regex_automata::meta::regex::Regex::search`)
+        // via parameterized `.rodata` descriptor merging or hot-path function-pointer holes!
+        // Exact 0-diff cross-CGU duplicates (`diffs.is_empty()`) are STILL merged cleanly.
+        let canon_fn = &funcs[sym];
+        let has_hot_loop = canon_fn
+            .blocks
+            .iter()
+            .any(|b| b.loop_depth > 0 && !b.is_cold);
+        let forbid_param_merge = has_hot_loop && canon_view.total_live >= 80;
         // Up to `reg_holes_cap` holes are passed directly in SysV arg regs; larger hole sets
         // (up to 16, e.g. Unicode category tables + cold panic locations) pack into one 8B-aligned
         // read-only `.rodata` descriptor passed in a single register (`leaq desc(%rip), %reg; jmp`)!
         // When `reg_holes_cap == 0` (6 ABI arg regs), we can STILL merge exact 0-hole cross-CGU
         // duplicates (`max_holes = 0`)!
-        let max_holes = if reg_holes_cap == 0 {
+        let max_holes = if reg_holes_cap == 0 || forbid_param_merge {
             0usize
         } else if canon_view.total_live >= 30 {
             16usize
         } else {
             reg_holes_cap
         };
+
+        // Precompute any `SymbolAddr` values used directly as `CallIndirect` function pointers
+        // in non-cold blocks so we never turn hot direct/known calls into indirect `.rodata` loads.
+        let mut hot_call_sym_vals: kfrc_body::fx_hash::HashSet<crate::ir::ValueId> =
+            Default::default();
+        if max_holes > 0 {
+            for b in &canon_fn.blocks {
+                if b.is_cold {
+                    continue;
+                }
+                for &v in &b.insts {
+                    let rec = canon_fn.inst(v);
+                    if !rec.is_dead() && rec.op == Opcode::CallIndirect {
+                        if let Some(&fn_raw) = canon_fn.extra_slice(rec.a, rec.b).first() {
+                            hot_call_sym_vals.insert(crate::ir::ValueId(fn_raw));
+                        }
+                    }
+                }
+            }
+        }
 
         // Collect all unclaimed members in this bucket whose diff union fits in `<= max_holes`!
         let mut members: Vec<String> = vec![sym.clone()];
@@ -2250,6 +2279,18 @@ pub fn merge_parameterized_functions(
                 continue;
             }
             if max_holes == 0 {
+                continue;
+            }
+            // Reject parameterized merging if any diff sits inside a hot loop or turns a hot
+            // callee pointer into a descriptor hole (non-loop generic monomorphizations like
+            // `grep_searcher` / `grep_printer` still merge cleanly for `.text` density!).
+            let diff_hurts_hot_path = diffs.iter().any(|&(ri, ii)| {
+                let bb = canon_view.rpo[ri];
+                let blk = &canon_fn.blocks[bb.index()];
+                let v = canon_view.live_insts[ri][ii];
+                (!blk.is_cold && blk.loop_depth > 0) || hot_call_sym_vals.contains(&v)
+            });
+            if diff_hurts_hot_path {
                 continue;
             }
             let mut trial_union = union_diffs.clone();

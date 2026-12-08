@@ -281,6 +281,34 @@ pub fn fused_forward_reduce(
     // never read unmapped `ValueId`s from an aborted block!
     let mut aborted_old_block = vec![false; input.blocks.len()];
     let inline_cfg = PassEnv::get();
+    // Wave 1A: Identify low-frequency multi-way Switch dispatch arms (`>= 4` cases, outside loops)
+    // so parsers / state machines (`ParserI::parse_with_comments`, `sparse::find_fwd_imp`) do not
+    // explode `.text` by absorbing shared helpers into every rare arm.
+    let mut rare_blocks = vec![false; input.blocks.len()];
+    {
+        let mut pred_cnt = vec![0u32; input.blocks.len()];
+        let mut switch_arm = vec![false; input.blocks.len()];
+        for &bb in &dom.rpo {
+            let term = &input.blocks[bb.index()].term;
+            term.for_each_target(|t| {
+                pred_cnt[t.block.index()] += 1;
+            });
+            if let Terminator::Switch { cases, otherwise, .. } = term
+                && cases.len() >= 4
+            {
+                for &(_, t) in cases {
+                    switch_arm[t.block.index()] = true;
+                }
+                switch_arm[otherwise.block.index()] = true;
+            }
+        }
+        for (bi, blk) in input.blocks.iter().enumerate() {
+            if blk.loop_depth == 0 && pred_cnt[bi] == 1 && switch_arm[bi] {
+                rare_blocks[bi] = true;
+            }
+        }
+    }
+    let mut inlined_per_callee: HashMap<String, u32> = HashMap::default();
     // Intra-function callsite priority pre-pass: when a caller has multiple non-free direct
     // calls, reserve shared hot/ordinary growth budgets in strict `Priority` order so hot-loop
     // and high-SROA/const-discount calls never starve behind earlier ordinary calls!
@@ -522,6 +550,8 @@ pub fn fused_forward_reduce(
                     let has_const_or_variant = arg_const_mask != 0;
                     let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
                     let in_cold = input.blocks[old_bb.index()].is_cold;
+                    let in_rare_arm = rare_blocks[old_bb.index()];
+                    let is_drop_glue = callee_sym.contains("drop_in_place");
                     let owned_summary;
                     let summary = if let Some(s) = callees.get_summary(&callee_sym) {
                         s
@@ -623,7 +653,7 @@ pub fn fused_forward_reduce(
                     let mut site_threshold: u32 = if in_cold {
                         6
                     } else if is_sole {
-                        450
+                        if in_loop { 260 } else { 180 }
                     } else if is_tf_always_inline {
                         600
                     } else if is_tiny_always_inline {
@@ -660,6 +690,15 @@ pub fn fused_forward_reduce(
                                 0
                             }
                     };
+                    // Wave 1A: Downgrade rare multi-way switch arms and non-tiny `drop_in_place`.
+                    if !in_loop && !is_tf_always_inline {
+                        if in_rare_arm {
+                            site_threshold = site_threshold.min(6);
+                        }
+                        if is_drop_glue && summary.live_insts > 14 {
+                            site_threshold = site_threshold.min(6);
+                        }
+                    }
                     if multi_caller_heavy {
                         if in_loop {
                             if !is_always_inline && summary.has_loops {
@@ -706,14 +745,30 @@ pub fn fused_forward_reduce(
                         || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
                         || is_tiny_always_inline
                         || is_tiny_leaf;
+                    // Wave 1A: Per-caller repeat cap (`REPEAT_MAX`) prevents parser/state-machine
+                    // callers from expanding the same non-trivial helper across 10+ match arms.
+                    let repeat_count = inlined_per_callee.get(&callee_sym).copied().unwrap_or(0);
+                    let repeat_max = if in_loop { 8 } else { 4 };
+                    let repeat_blocked = !is_tf_always_inline
+                        && !is_tiny_leaf
+                        && repeat_count >= repeat_max
+                        && summary.live_insts > 10
+                        && net_growth > 2;
+                    // Wave 1A: Big-caller footprint gate (`BIG_CALLER`) stops already-large
+                    // functions from absorbing unspecialized shared helpers outside loops.
+                    let big_caller_blocked = !in_loop
+                        && !is_tf_always_inline
+                        && !is_tiny_leaf
+                        && out.insts.len() >= 450
+                        && net_growth > 4;
                     let caller_hard_cap = if is_tf_always_inline
                         || (caller_has_tf && is_tiny_leaf)
                     {
                         4800
                     } else if is_sole {
-                        1200
+                        if in_loop { 1200 } else { 900 }
                     } else if is_free_site {
-                        if in_loop || caller_has_tf { 2400 } else { 1400 }
+                        if in_loop || caller_has_tf { 2400 } else { 1200 }
                     } else if in_loop {
                         if caller_has_tf || is_always_inline {
                             2800
@@ -721,7 +776,7 @@ pub fn fused_forward_reduce(
                             1600
                         }
                     } else {
-                        1000
+                        600
                     };
 
                     let budget_ok = if is_free_site || is_sole || is_tf_always_inline {
@@ -744,6 +799,8 @@ pub fn fused_forward_reduce(
                     };
 
                     let profitable = loop_allowed
+                        && !repeat_blocked
+                        && !big_caller_blocked
                         && out.insts.len() <= caller_hard_cap
                         && if is_free_site {
                             true
@@ -754,13 +811,15 @@ pub fn fused_forward_reduce(
                             out.insts.len() + (summary.live_insts as usize) <= 1400
                                 && if in_loop {
                                     summary.live_insts <= 260
-                                        && summary.block_count <= 56
+                                        && summary.block_count <= 48
                                         && (out.insts.len() <= 600
                                             || (summary.live_insts <= 64 && !summary.has_loops))
+                                } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
+                                    summary.live_insts <= 32 && summary.block_count <= 6
                                 } else {
                                     (out.insts.len() <= 100
-                                        && summary.live_insts <= 220
-                                        && summary.block_count <= 48)
+                                        && summary.live_insts <= 180
+                                        && summary.block_count <= 36)
                                         || (out.insts.len() <= 500
                                             && summary.live_insts <= 80
                                             && summary.block_count <= 18)
@@ -796,6 +855,7 @@ pub fn fused_forward_reduce(
                             &mut stats,
                         )
                     {
+                        *inlined_per_callee.entry(callee_sym.clone()).or_insert(0) += 1;
                         if !is_free_site && !is_sole && !in_cold {
                             if in_loop {
                                 hot_growth_used = hot_growth_used.saturating_add(net_growth);

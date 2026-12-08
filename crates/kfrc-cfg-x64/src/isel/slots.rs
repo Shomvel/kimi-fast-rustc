@@ -140,6 +140,7 @@ pub(super) fn assign_colored_slot_offsets(
     // is strictly preceded by a write to those same bytes in that block (provably dead at block
     // exit even when the block is inside a loop, including multi-vector `[__m256i; 4]` temps!).
     let mut slot_dead_at_block_exit = vec![false; n_slots];
+    let mut slot_written_before_read = vec![false; n_slots];
     let write_chunk_mask = |off: u32, len: u32| -> Option<u64> {
         if off % 4 != 0 || len == 0 || len % 4 != 0 {
             return None;
@@ -350,9 +351,11 @@ pub(super) fn assign_colored_slot_offsets(
                             .types
                             .size_align(func.ty(v))
                             .and_then(|sa| u32::try_from(sa.size).ok());
+                        let eff_off = off.checked_add(rec.aux);
                         if !ok
-                            || lbytes
-                                .and_then(|lb| read_chunk_mask(off, lb))
+                            || eff_off
+                                .zip(lbytes)
+                                .and_then(|(eo, lb)| read_chunk_mask(eo, lb))
                                 .is_none_or(|m| (written & m) != m)
                         {
                             ok = false;
@@ -371,7 +374,11 @@ pub(super) fn assign_colored_slot_offsets(
                         if !ok {
                             break;
                         }
-                        if let Some(m) = sbytes.and_then(|sb| write_chunk_mask(off, sb)) {
+                        if let Some(m) = off
+                            .checked_add(rec.aux)
+                            .zip(sbytes)
+                            .and_then(|(eo, sb)| write_chunk_mask(eo, sb))
+                        {
                             written |= m;
                             any_write = true;
                         } else {
@@ -399,18 +406,58 @@ pub(super) fn assign_colored_slot_offsets(
         }
         if ok && any_write {
             slot_dead_at_block_exit[si] = true;
+            slot_written_before_read[si] = true;
         }
     }
 
-    // For frame interval coloring: if a slot is touched inside any loop, extend its coloring
-    // span conservatively across the whole loop range (`0..n_rpo`) so back-edge re-entries never
-    // alias another colored slot.
-    let mut slot_escaped = slot_addr_escaped.clone();
+    // Wave 2: Precise loop-aware stack slot coloring!
+    // Previously, any slot touching any `loop_depth > 0` block was forced to `[0, n_rpo]`,
+    // exploding local stack frames to 500–1600B in functions with loops (like `dense::find_fwd_imp`).
+    // Instead:
+    // 1. A non-escaped slot strictly within one block (`slot_min == slot_max`) that is proven
+    //    `slot_dead_at_block_exit` (overwritten before read, never live out) CANNOT carry a value
+    //    across any loop back-edge — keep its exact `[ri, ri]` span so sibling arms/blocks share bytes!
+    // 2. Any other non-escaped slot overlapping a loop back-edge `[rpo(header), rpo(back_pred)]`
+    //    is widened ONLY to cover the overlapping loop span(s) (fixed point for nested loops),
+    //    never to the entire `[0, n_rpo]` function.
+    let mut rpo_pos = vec![usize::MAX; func.blocks.len()];
     for (ri, &bb) in rpo.iter().enumerate() {
-        if func.blocks[bb.index()].loop_depth > 0 {
-            for si in 0..n_slots {
-                if slot_min[si] <= ri && ri <= slot_max[si] {
-                    slot_escaped[si] = true;
+        rpo_pos[bb.index()] = ri;
+    }
+    let mut back_spans: Vec<(usize, usize)> = Vec::new();
+    for (ri, &bb) in rpo.iter().enumerate() {
+        func.blocks[bb.index()].term.for_each_target(|t| {
+            let ti = rpo_pos[t.block.index()];
+            if ti <= ri {
+                back_spans.push((ti, ri));
+            }
+        });
+    }
+    let slot_escaped = slot_addr_escaped.clone();
+    if !back_spans.is_empty() {
+        for si in 0..n_slots {
+            if slot_escaped[si] || slot_min[si] == usize::MAX {
+                continue;
+            }
+            if slot_min[si] == slot_max[si] && slot_written_before_read[si] {
+                continue;
+            }
+            loop {
+                let mut changed = false;
+                for &(lo, hi) in &back_spans {
+                    if slot_min[si] <= hi && lo <= slot_max[si] {
+                        if lo < slot_min[si] {
+                            slot_min[si] = lo;
+                            changed = true;
+                        }
+                        if hi > slot_max[si] {
+                            slot_max[si] = hi;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
                 }
             }
         }
@@ -1024,11 +1071,17 @@ pub(super) fn compute_loop_vec_plans(
         let mut pinned_slots: Vec<LoopVecSlot> = Vec::new();
         let mut ro_loads: Vec<LoopVecRoLoad> = Vec::new();
         let mut reg_mask = 0u16;
-        let mut next_reg = 8u8;
+        // Wave 3: Expand `LoopVecPlan` pool from 8 (`ymm8..=15`) to 11 registers
+        // (`ymm8..=15` + `ymm5..=7`), keeping `ymm0..1` scratch and `ymm2..4` (3 unpinned cache
+        // regs > max 2 `avoid` operands) so `SlimAVX2<4>::find` holds all 8 bucket masks + nybble
+        // mask + live accumulators in registers with zero spills!
+        const PIN_REGS: [u8; 11] = [8, 9, 10, 11, 12, 13, 14, 15, 5, 6, 7];
+        let mut pin_idx = 0usize;
         for cand in cands {
-            if next_reg >= 16 {
+            if pin_idx >= PIN_REGS.len() {
                 break;
             }
+            let reg = PIN_REGS[pin_idx];
             match cand {
                 VecPinCand::Slot { si, is_512, written, .. } => {
                     let so = slot_offsets[si];
@@ -1038,22 +1091,22 @@ pub(super) fn compute_loop_vec_plans(
                     pinned_slots.push(LoopVecSlot {
                         slot_id: si,
                         slot_offset: so,
-                        reg: next_reg,
+                        reg,
                         is_512,
                         written,
                     });
-                    reg_mask |= 1u16 << next_reg;
-                    next_reg += 1;
+                    reg_mask |= 1u16 << reg;
+                    pin_idx += 1;
                 }
                 VecPinCand::Ro { base, byte_off, is_512, .. } => {
                     ro_loads.push(LoopVecRoLoad {
                         base,
                         byte_off,
-                        reg: next_reg,
+                        reg,
                         is_512,
                     });
-                    reg_mask |= 1u16 << next_reg;
-                    next_reg += 1;
+                    reg_mask |= 1u16 << reg;
+                    pin_idx += 1;
                 }
             }
         }

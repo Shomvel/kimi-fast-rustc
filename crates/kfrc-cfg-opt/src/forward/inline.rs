@@ -264,26 +264,29 @@ pub(super) fn inline_callee_partial_eval(
     {
         let mut mem_cache = HashMap::default();
         let mut esc = *caller_escape;
+        let mut cur_bb = call_bb;
         for &cv in &callee.blocks[rpo[0].index()].insts {
             let rec = callee.inst(cv);
             if rec.is_dead() {
                 continue;
             }
             if rec.op == Opcode::Call
-                && recurse_depth == 0
-                && let Some(sub_val) = try_inline_tiny_leaf_call(
+                && recurse_depth < 2
+                && let Some((next_bb, sub_val)) = try_inline_tiny_leaf_call(
                     callee,
                     out,
-                    call_bb,
+                    cur_bb,
                     cv,
                     &cmap,
                     &mut ty_cache,
                     gvn,
                     &mut esc,
                     callees,
+                    recurse_depth + 1,
                     stats,
                 )
             {
+                cur_bb = next_bb;
                 mem_cache.clear();
                 cmap[cv.index()] = sub_val;
                 continue;
@@ -291,7 +294,7 @@ pub(super) fn inline_callee_partial_eval(
             let nv = reduce_inlined_inst(
                 callee,
                 out,
-                call_bb,
+                cur_bb,
                 cv,
                 slot_base,
                 &alias_map,
@@ -308,9 +311,9 @@ pub(super) fn inline_callee_partial_eval(
         *caller_escape = caller_escape.merge(esc);
         let ret_val = match ret_opt {
             Some(rv) => resolve_val(&cmap, *rv),
-            None => emit_const_scalar(out, call_bb, 0, ret_ty, gvn),
+            None => emit_const_scalar(out, cur_bb, 0, ret_ty, gvn),
         };
-        return Some((call_bb, ret_val));
+        return Some((cur_bb, ret_val));
     }
 
     // Multi-block partial-evaluation inlining:
@@ -355,6 +358,7 @@ pub(super) fn inline_callee_partial_eval(
             let mut mem_cache = HashMap::default();
             let mut esc = *caller_escape;
             let mut callee_aborted_unreachable = false;
+            let mut cur_out_bb = out_bb;
             for &cv in &callee.blocks[cbb.index()].insts {
                 let rec = callee.inst(cv);
                 if rec.is_dead() {
@@ -369,20 +373,22 @@ pub(super) fn inline_callee_partial_eval(
                     }
                 }
                 if rec.op == Opcode::Call
-                    && recurse_depth == 0
-                    && let Some(sub_val) = try_inline_tiny_leaf_call(
+                    && recurse_depth < 2
+                    && let Some((next_bb, sub_val)) = try_inline_tiny_leaf_call(
                         callee,
                         out,
-                        out_bb,
+                        cur_out_bb,
                         cv,
                         &cmap,
                         &mut ty_cache,
                         &mut local_gvn,
                         &mut esc,
                         callees,
+                        recurse_depth + 1,
                         stats,
                     )
                 {
+                    cur_out_bb = next_bb;
                     mem_cache.clear();
                     cmap[cv.index()] = sub_val;
                     continue;
@@ -390,7 +396,7 @@ pub(super) fn inline_callee_partial_eval(
                 let nv = reduce_inlined_inst(
                     callee,
                     out,
-                    out_bb,
+                    cur_out_bb,
                     cv,
                     slot_base,
                     &alias_map,
@@ -404,6 +410,7 @@ pub(super) fn inline_callee_partial_eval(
                 out.mark_inst_escapes(nv, &mut esc);
                 cmap[cv.index()] = nv;
             }
+            let out_bb = cur_out_bb;
             *caller_escape = caller_escape.merge(esc);
             if callee_aborted_unreachable {
                 cgvn_by_block[cbb.index()] = Some(local_gvn);
@@ -825,10 +832,10 @@ pub(super) fn reduce_inlined_inst(
     nv
 }
 
-/// P1-2: 1-level direct in-place expansion for single-block tiny leaf calls (`<= 12` live insts,
-/// 0 calls, 0 loops — e.g. `<*const u8 as Pointer>::distance`) exposed during inlining so deep
-/// SIMD wrapper chains (`find_impl -> find_generic -> find_raw -> distance`) never stall on
-/// `max_forward_rounds` and leave behind a `vzeroupper + call`.
+/// P1-2 + Wave 1A: Up to 2-level direct in-place expansion for tiny leaf calls (`<= 24` live insts,
+/// `<= 2` blocks, 0 external calls, 0 loops — e.g. `<*const u8 as Pointer>::distance`) exposed
+/// during inlining so deep SIMD wrapper chains (`find_impl -> find_generic -> find_raw -> distance`)
+/// never stall on `max_forward_rounds` and leave behind a `vzeroupper + call`.
 #[allow(clippy::too_many_arguments)]
 fn try_inline_tiny_leaf_call(
     callee: &Function,
@@ -840,8 +847,9 @@ fn try_inline_tiny_leaf_call(
     gvn: &mut HashMap<GvnKey, ValueId>,
     esc: &mut EscapeState,
     callees: &dyn CalleeProvider,
+    next_depth: u8,
     stats: &mut ForwardStats,
-) -> Option<ValueId> {
+) -> Option<(BlockId, ValueId)> {
     let rec = callee.inst(cv);
     let cdecl = callee.callees.get(rec.aux as usize)?;
     if cdecl.atomic_kind.is_some()
@@ -852,12 +860,14 @@ fn try_inline_tiny_leaf_call(
         return None;
     }
     let summary = callees.get_summary(&cdecl.symbol)?;
+    let is_always = callees.is_always_inline(&cdecl.symbol);
+    let max_insts = if is_always { 24 } else { 16 };
     if summary.calls_external
         || !summary.atomic_or_leaf_dispatcher
         || summary.has_loops
         || summary.is_cold_heavy_slowpath
-        || summary.live_insts > 12
-        || summary.block_count != 1
+        || summary.live_insts > max_insts
+        || summary.block_count > 2
     {
         return None;
     }
@@ -867,10 +877,10 @@ fn try_inline_tiny_leaf_call(
         return None;
     }
     let sub_fn = callees.get_body(&cdecl.symbol)?;
-    if sub_fn.blocks.len() != 1
-        || !matches!(sub_fn.blocks[0].term, Terminator::Return(_))
-        || sub_fn.abi.c_variadic
-    {
+    if sub_fn.blocks.len() > 2 || sub_fn.abi.c_variadic {
+        return None;
+    }
+    if sub_fn.blocks.len() == 1 && !matches!(sub_fn.blocks[0].term, Terminator::Return(_)) {
         return None;
     }
     let sub_args: Vec<ValueId> = callee
@@ -891,13 +901,10 @@ fn try_inline_tiny_leaf_call(
         gvn,
         esc,
         callees,
-        1,
+        next_depth,
         stats,
     )?;
-    if end_bb != out_bb {
-        return None;
-    }
     stats.calls_inlined += 1;
-    Some(ret_val)
+    Some((end_bb, ret_val))
 }
 

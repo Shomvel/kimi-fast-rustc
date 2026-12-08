@@ -6,7 +6,7 @@ use super::*;
 pub(crate) fn peephole_phys_block(
     insts: &mut Vec<MInst>,
     r10_is_scratch: bool,
-    rbp_is_frame: bool,
+    frame_reg: Option<PReg>,
     spill_range: (i32, i32),
 ) {
     let is_scratch = |r: Reg| -> bool {
@@ -327,7 +327,7 @@ pub(crate) fn peephole_phys_block(
     // Wave F6b: Eliminate repeated identical `[rbp+disp]` reloads into scratch `R11` separated
     // strictly by `R11`-preserving vector ops (e.g. 8 consecutive `mov -0x60(%rbp), %r11; vmovdqu`
     // loads of `self.masks` in `SlimAVX2<4>::find` and `self` in `packedpair::Finder::find_impl`!).
-    if rbp_is_frame && out.len() >= 3 {
+    if frame_reg.is_some() && out.len() >= 3 {
         let mut r11_spill: Option<(i32, u8)> = None;
         let mut kept = Vec::with_capacity(out.len());
         for inst in out {
@@ -336,7 +336,7 @@ pub(crate) fn peephole_phys_block(
                     dst: Reg::Phys(PReg::R11),
                     mem,
                     bytes,
-                } if mem.base == Reg::Phys(PReg::Rbp)
+                } if frame_reg.is_some_and(|fr| mem.base == Reg::Phys(fr))
                     && mem.index.is_none()
                     && (bytes == 8 || bytes == 4) =>
                 {
@@ -382,21 +382,26 @@ pub(crate) fn peephole_phys_block(
     };
     let inval_mem_write =
         |wmem: MemOp, wbytes: u8, mc: &mut Vec<(MemOp, u8, PReg, bool)>| {
-            if rbp_is_frame && wmem.base == Reg::Phys(PReg::Rbp) && wmem.index.is_none() {
+            if let Some(fr) = frame_reg
+                && wmem.base == Reg::Phys(fr)
+                && wmem.index.is_none()
+            {
                 let w_lo = wmem.disp as i64;
                 let w_hi = w_lo + wbytes as i64;
                 mc.retain(|&(m, b, _, _)| {
-                    if m.base != Reg::Phys(PReg::Rbp) || m.index.is_some() {
+                    if m.base != Reg::Phys(fr) || m.index.is_some() {
                         return false;
                     }
                     let m_lo = m.disp as i64;
                     let m_hi = m_lo + b as i64;
                     !(w_lo < m_hi && m_lo < w_hi)
                 });
-            } else if rbp_is_frame && spill_range.0 < spill_range.1 {
-                // Regalloc spill slots never escape and never alias non-RBP heap/sret stores!
+            } else if let Some(fr) = frame_reg
+                && spill_range.0 < spill_range.1
+            {
+                // Regalloc spill slots never escape and never alias non-frame heap/sret stores!
                 mc.retain(|&(m, _, _, _)| {
-                    m.base == Reg::Phys(PReg::Rbp)
+                    m.base == Reg::Phys(fr)
                         && m.index.is_none()
                         && m.disp >= spill_range.0
                         && m.disp < spill_range.1
@@ -1098,7 +1103,7 @@ mod tests {
                 ret_regs: vec![PReg::Rax],
             },
         ];
-        peephole_phys_block(&mut insts, false, true, (0, 0));
+        peephole_phys_block(&mut insts, false, Some(PReg::Rbp), (0, 0));
         let mfunc = MFunc {
             symbol: "store4_load4_zext".into(),
             blocks: vec![MBlock {

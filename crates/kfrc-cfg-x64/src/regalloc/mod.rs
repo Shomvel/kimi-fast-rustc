@@ -1618,7 +1618,12 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
             );
             bi_idx += 1;
         }
-        peephole_phys_block(&mut out, r10_is_scratch, rbp_is_frame, spill_range);
+        peephole_phys_block(
+            &mut out,
+            r10_is_scratch,
+            rbp_is_frame.then_some(PReg::Rbp),
+            spill_range,
+        );
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,
@@ -1641,7 +1646,7 @@ fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
         if !spill_offsets.is_empty() {
             spill_offsets.sort_unstable();
             spill_offsets.dedup();
-            eliminate_dead_spill_stores(mfunc, &spill_offsets);
+            eliminate_dead_spill_stores(mfunc, PReg::Rbp, &spill_offsets);
         }
     }
     // Post-allocation physical tail merging & zero-frame `jmp ret -> ret` folding!
@@ -1655,7 +1660,7 @@ fn shift_mem_if_local(mem: &mut MemOp, shift: i32) {
     }
 }
 
-fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
+pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
     match inst {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset -= shift,
         MInst::Load { mem, .. }
