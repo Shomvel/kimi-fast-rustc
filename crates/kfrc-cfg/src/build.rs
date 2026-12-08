@@ -67,11 +67,11 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     );
     func.data_objects = body.data_objects.clone();
 
-    let usize_ty = func.types.table.intern(TypeShape::Int {
+    let usize_ty = func.types.intern_shape(TypeShape::Int {
         width: kfrc_body::IntegerWidth::Pointer,
         signed: false,
     });
-    let unit_ty = func.types.table.intern(TypeShape::Unit);
+    let unit_ty = func.types.intern_shape(TypeShape::Unit);
 
     // 1. Classify locals: only locals whose address is taken, dynamically indexed,
     //    indirect ABI, or compound aggregates that don't fit 1-2 word SSA need a StackSlot.
@@ -105,7 +105,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let mut param_domains: Vec<AliasDomain> = vec![AliasDomain::NONE; body.locals.len()];
 
     let sret_param = if has_sret {
-        let sret_ty = func.types.table.intern(TypeShape::PlaceAddress {
+        let sret_ty = func.types.intern_shape(TypeShape::PlaceAddress {
             pointee: return_ty,
         });
         let alias = AliasDomain::unique(unique_counter);
@@ -130,7 +130,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         let orig_mode = orig_abi.args.get(arg_i).copied().unwrap_or(PassMode::Direct);
         let param_idx = arg_i + usize::from(has_sret);
         let (param_ty, alias, fact, deref_bytes) = if orig_mode == PassMode::Indirect {
-            let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: ty });
+            let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: ty });
             let al = AliasDomain::unique(unique_counter);
             unique_counter += 1;
             let db = func
@@ -205,7 +205,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 continue;
             }
             let arg_ty = body.locals[local_idx].ty;
-            let addr_ty = func.types.table.intern(TypeShape::PlaceAddress {
+            let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
                 pointee: arg_ty,
             });
             let alias = func.slots[slot.index()].alias;
@@ -235,7 +235,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     );
                 }
             } else if matches!(orig_mode, PassMode::ScalarPair(_) | PassMode::Pair)
-                && let Some([f0, f1]) = func.types.abi_pairs.get(&arg_ty).copied()
+                && let Some([f0, f1]) = func.types.abi_pair(arg_ty)
             {
                 let w0 = func.append_inst(
                     entry_bb,
@@ -246,7 +246,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 let a0 = if f0.offset == 0 {
                     addr
                 } else {
-                    let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f0.ty });
+                    let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f0.ty });
                     func.append_inst(
                         entry_bb,
                         InstRec::new(Opcode::FieldAddr, alias, f0.offset as u32, addr.0, 0),
@@ -269,7 +269,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 let a1 = if f1.offset == 0 {
                     addr
                 } else {
-                    let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f1.ty });
+                    let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f1.ty });
                     func.append_inst(
                         entry_bb,
                         InstRec::new(Opcode::FieldAddr, alias, f1.offset as u32, addr.0, 0),
@@ -399,7 +399,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         let sz = func.types.size_align(return_ty).map_or(0, |sa| sa.size);
                         if sz > 0 {
                             let alias = func.slots[slot.index()].alias;
-                            let addr_ty = func.types.table.intern(TypeShape::PlaceAddress {
+                            let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
                                 pointee: return_ty,
                             });
                             let src_addr = func.append_inst(
@@ -428,7 +428,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     Some(sret_ptr)
                 } else if let Some(slot) = local_slots[0] {
                     let alias = func.slots[slot.index()].alias;
-                    let addr_ty = func.types.table.intern(TypeShape::PlaceAddress {
+                    let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
                         pointee: return_ty,
                     });
                     let addr = func.append_inst(
@@ -438,12 +438,12 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         ValueFact::NonNull,
                     );
                     if matches!(orig_abi.ret, PassMode::ScalarPair(_) | PassMode::Pair)
-                        && let Some([f0, f1]) = func.types.abi_pairs.get(&return_ty).copied()
+                        && let Some([f0, f1]) = func.types.abi_pair(return_ty)
                     {
                         let a0 = if f0.offset == 0 {
                             addr
                         } else {
-                            let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f0.ty });
+                            let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f0.ty });
                             func.append_inst(
                                 pt.src_cfg,
                                 InstRec::new(Opcode::FieldAddr, alias, f0.offset as u32, addr.0, 0),
@@ -460,7 +460,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         let a1 = if f1.offset == 0 {
                             addr
                         } else {
-                            let pty = func.types.table.intern(TypeShape::PlaceAddress { pointee: f1.ty });
+                            let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f1.ty });
                             func.append_inst(
                                 pt.src_cfg,
                                 InstRec::new(Opcode::FieldAddr, alias, f1.offset as u32, addr.0, 0),
@@ -815,7 +815,7 @@ fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
             | TypeShape::RawPointer { .. }
             | TypeShape::PlaceAddress { .. }
     ) || (matches!(types.shape(ty), TypeShape::Other { .. })
-        && !types.aggregates.contains_key(&ty)
+        && types.aggregate(ty).is_none()
         && types.size_align(ty).is_some_and(|sa| sa.size <= 8))
 }
 
@@ -851,7 +851,7 @@ fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
         | TypeShape::RawPointer { .. }
         | TypeShape::PlaceAddress { .. } => true,
         TypeShape::Other { .. } => {
-            !types.aggregates.contains_key(&ty)
+            types.aggregate(ty).is_none()
                 && !sem.is_enum(ty)
                 && types.size_align(ty).is_some_and(|sa| sa.size <= 8)
         }
@@ -864,7 +864,7 @@ fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
                 && types.size_align(elems[0]).is_none_or(|s| s.size <= 8)
                 && types.size_align(elems[1]).is_none_or(|s| s.size <= 8)
             {
-                if let Some(agg) = types.aggregates.get(&ty) {
+                if let Some(agg) = types.aggregate(ty) {
                     agg.fields.len() == 2 && agg.fields[0].offset == 0 && agg.fields[1].offset == 8
                 } else {
                     true
@@ -879,7 +879,7 @@ fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
                 if !sa_ok {
                     return false;
                 }
-                if let Some(el) = types.enums.get(&ty) {
+                if let Some(el) = types.enum_layout(ty) {
                     let tag_ok = matches!(el.encoding, TagEncoding::Direct { .. })
                         && el.tag.is_none_or(|t| {
                             t.offset == 0 && types.size_align(t.ty).is_some_and(|s| s.size == 8)
@@ -888,7 +888,7 @@ fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
                         return false;
                     }
                 }
-                if let Some(agg) = types.aggregates.get(&ty) {
+                if let Some(agg) = types.aggregate(ty) {
                     return agg.variants.iter().all(|vfields| {
                         vfields.is_empty()
                             || (vfields.len() == 1
@@ -1360,8 +1360,7 @@ impl<'a> BlockLowerCtx<'a> {
         let addr_ty = self
             .func
             .types
-            .table
-            .intern(TypeShape::PlaceAddress { pointee });
+            .intern_shape(TypeShape::PlaceAddress { pointee });
         self.func.append_inst(
             self.bb,
             InstRec::new(Opcode::FieldAddr, alias, offset as u32, base.0, 0),
@@ -1431,7 +1430,7 @@ impl<'a> BlockLowerCtx<'a> {
         variant: u32,
         alias: AliasDomain,
     ) {
-        let Some(el) = self.func.types.enums.get(&enum_ty).cloned() else {
+        let Some(el) = self.func.types.enum_layout(enum_ty).cloned() else {
             return;
         };
         let Some(tag) = el.tag else {
@@ -1476,7 +1475,7 @@ impl<'a> BlockLowerCtx<'a> {
         dst_ty: TyId,
         alias: AliasDomain,
     ) -> ValueId {
-        let Some(el) = self.func.types.enums.get(&enum_ty).cloned() else {
+        let Some(el) = self.func.types.enum_layout(enum_ty).cloned() else {
             let cid = self.func.add_const(ConstData::Scalar(0));
             return self.func.append_inst(
                 self.bb,
@@ -1561,15 +1560,15 @@ impl<'a> BlockLowerCtx<'a> {
                 };
                 let tag_sz = self.func.types.size_align(tag.ty).map_or(8, |sa| sa.size);
                 let tag_unsigned_ty = match tag_sz {
-                    1 => self.func.types.table.intern(TypeShape::Int {
+                    1 => self.func.types.intern_shape(TypeShape::Int {
                         width: kfrc_body::IntegerWidth::W8,
                         signed: false,
                     }),
-                    2 => self.func.types.table.intern(TypeShape::Int {
+                    2 => self.func.types.intern_shape(TypeShape::Int {
                         width: kfrc_body::IntegerWidth::W16,
                         signed: false,
                     }),
-                    4 => self.func.types.table.intern(TypeShape::Int {
+                    4 => self.func.types.intern_shape(TypeShape::Int {
                         width: kfrc_body::IntegerWidth::W32,
                         signed: false,
                     }),
@@ -1588,7 +1587,7 @@ impl<'a> BlockLowerCtx<'a> {
                     (1u64 << (tag_sz * 8)) - 1
                 };
                 let niche_start_masked = (*niche_start as u64) & tag_mask;
-                let bool_ty = self.func.types.table.intern(TypeShape::Bool);
+                let bool_ty = self.func.types.intern_shape(TypeShape::Bool);
                 let untagged_disc = self
                     .func
                     .types
@@ -1797,8 +1796,7 @@ impl<'a> BlockLowerCtx<'a> {
                 let addr_ty = self
                     .func
                     .types
-                    .table
-                    .intern(TypeShape::PlaceAddress { pointee: ty });
+                    .intern_shape(TypeShape::PlaceAddress { pointee: ty });
                 let tmp_addr = self.func.append_inst(
                     self.bb,
                     InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
@@ -1813,7 +1811,7 @@ impl<'a> BlockLowerCtx<'a> {
             {
                 if let Operand::Copy(p) | Operand::Move(p) = op
                     && self.can_place_address(*p)
-                    && let Some([f0, f1]) = self.func.types.abi_pairs.get(&ty).copied()
+                    && let Some([f0, f1]) = self.func.types.abi_pair(ty)
                 {
                     let (addr, alias) = self.place_address(*p)?;
                     let a0 = self.field_addr(addr, alias, f0.offset, f0.ty);
@@ -1856,7 +1854,7 @@ impl<'a> BlockLowerCtx<'a> {
         if matches!(orig_ret_mode, PassMode::ScalarPair(_) | PassMode::Pair)
             && !can_be_pure_ssa(&self.func.types, dst_ty)
             && self.can_place_address(destination)
-            && let Some([f0, f1]) = self.func.types.abi_pairs.get(&dst_ty).copied()
+            && let Some([f0, f1]) = self.func.types.abi_pair(dst_ty)
         {
             let (addr, alias) = self.place_address(destination)?;
             let w0 = self.func.append_inst(
@@ -2260,8 +2258,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 call_args.push(dst_addr);
                                 self.func
                                     .types
-                                    .table
-                                    .intern(TypeShape::PlaceAddress { pointee: dst_ty })
+                                    .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty })
                             } else {
                                 dst_ty
                             };
@@ -2377,8 +2374,7 @@ impl<'a> BlockLowerCtx<'a> {
                     call_args.push(dst_addr);
                     self.func
                         .types
-                        .table
-                        .intern(TypeShape::PlaceAddress { pointee: dst_ty })
+                        .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty })
                 } else {
                     dst_ty
                 };
@@ -2931,8 +2927,7 @@ impl<'a> BlockLowerCtx<'a> {
             let addr_ty = self
                 .func
                 .types
-                .table
-                .intern(TypeShape::PlaceAddress { pointee: ty });
+                .intern_shape(TypeShape::PlaceAddress { pointee: ty });
             let addr = self.func.append_inst(
                 self.bb,
                 InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
@@ -3080,8 +3075,7 @@ impl<'a> BlockLowerCtx<'a> {
                 let addr_ty = self
                     .func
                     .types
-                    .table
-                    .intern(TypeShape::PlaceAddress { pointee: cur_ty });
+                    .intern_shape(TypeShape::PlaceAddress { pointee: cur_ty });
                 let a = self.func.append_inst(
                     self.bb,
                     InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
@@ -3112,8 +3106,7 @@ impl<'a> BlockLowerCtx<'a> {
                     let p_ty = self
                         .func
                         .types
-                        .table
-                        .intern(TypeShape::PlaceAddress { pointee });
+                        .intern_shape(TypeShape::PlaceAddress { pointee });
                     let tp = self.func.append_inst(
                         self.bb,
                         InstRec::new(Opcode::SlicePtr, dom, 0, ptr.0, 0),
@@ -3164,8 +3157,7 @@ impl<'a> BlockLowerCtx<'a> {
                         let p_ty = self
                             .func
                             .types
-                            .table
-                            .intern(TypeShape::PlaceAddress { pointee: cur_ty });
+                            .intern_shape(TypeShape::PlaceAddress { pointee: cur_ty });
                         addr = self.func.append_inst(
                             self.bb,
                             InstRec::new(
@@ -3198,8 +3190,7 @@ impl<'a> BlockLowerCtx<'a> {
                     let addr_ty = self
                         .func
                         .types
-                        .table
-                        .intern(TypeShape::PlaceAddress { pointee: *fty });
+                        .intern_shape(TypeShape::PlaceAddress { pointee: *fty });
                     if offset != 0 {
                         addr = self.func.append_inst(
                             self.bb,
@@ -3227,8 +3218,7 @@ impl<'a> BlockLowerCtx<'a> {
                     let addr_ty = self
                         .func
                         .types
-                        .table
-                        .intern(TypeShape::PlaceAddress { pointee: elem_ty });
+                        .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                     addr = self.func.append_inst(
                         self.bb,
                         InstRec::new(Opcode::IndexAddr, alias, stride, addr.0, idx_val.0),
@@ -3254,8 +3244,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 let addr_ty = self
                                     .func
                                     .types
-                                    .table
-                                    .intern(TypeShape::PlaceAddress { pointee: elem_ty });
+                                    .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                                 addr = self.func.append_inst(
                                     self.bb,
                                     InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
@@ -3284,8 +3273,7 @@ impl<'a> BlockLowerCtx<'a> {
                             let addr_ty = self
                                 .func
                                 .types
-                                .table
-                                .intern(TypeShape::PlaceAddress { pointee: elem_ty });
+                                .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                             addr = self.func.append_inst(
                                 self.bb,
                                 InstRec::new(
@@ -3305,8 +3293,7 @@ impl<'a> BlockLowerCtx<'a> {
                             let addr_ty = self
                                 .func
                                 .types
-                                .table
-                                .intern(TypeShape::PlaceAddress { pointee: elem_ty });
+                                .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                             addr = self.func.append_inst(
                                 self.bb,
                                 InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
@@ -3331,7 +3318,7 @@ impl<'a> BlockLowerCtx<'a> {
                     let stride = self.func.types.size_align(elem_ty).map_or(8, |sa| sa.size);
                     let byte_off = (*from * stride) as u32;
                     if byte_off != 0 {
-                        let addr_ty = self.func.types.table.intern(TypeShape::PlaceAddress {
+                        let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress {
                             pointee: *result_ty,
                         });
                         addr = self.func.append_inst(
@@ -3523,8 +3510,7 @@ impl<'a> BlockLowerCtx<'a> {
         let pty = self
             .func
             .types
-            .table
-            .intern(TypeShape::PlaceAddress { pointee: ty });
+            .intern_shape(TypeShape::PlaceAddress { pointee: ty });
         let addr = self.func.append_inst(
             self.bb,
             InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
@@ -3536,7 +3522,7 @@ impl<'a> BlockLowerCtx<'a> {
     }
 
     fn field_byte_offset(&self, ty: TyId, variant: Option<u32>, field: u32) -> u64 {
-        if let Some(agg) = self.func.types.aggregates.get(&ty) {
+        if let Some(agg) = self.func.types.aggregate(ty) {
             if let Some(v) = variant {
                 if let Some(fields) = agg.variants.get(v as usize)
                     && let Some(fl) = fields.get(field as usize)

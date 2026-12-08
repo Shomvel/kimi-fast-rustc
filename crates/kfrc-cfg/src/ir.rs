@@ -17,7 +17,7 @@ use std::ops::Range;
 
 use kfrc_body::{
     BinaryOp, CastKind, DataObject, FloatIntrinsic, FunctionAbi, IntegerIntrinsic, RecordedTypes,
-    Simd128Op, TyId, TypeShape, UnaryOp,
+    Simd128Op, TyId, TypeOracle as _, TypeShape, UnaryOp,
 };
 
 use crate::alias::{AliasDomain, EscapeState};
@@ -653,7 +653,7 @@ impl Function {
         }
         for &pv in &self.param_values {
             if matches!(
-                self.types.table.shape(self.ty(pv)),
+                self.types.shape(self.ty(pv)),
                 TypeShape::Int { width, .. } if width.bits(64) == 128
             ) {
                 flags.set(FuncFlags::HAS_I128);
@@ -664,7 +664,7 @@ impl Function {
                 flags.set(FuncFlags::HAS_SWITCH);
             }
             for &pv in &block.params {
-                match self.types.table.shape(self.ty(pv)) {
+                match self.types.shape(self.ty(pv)) {
                     TypeShape::Int { width, .. } if width.bits(64) == 128 => {
                         flags.set(FuncFlags::HAS_I128);
                     }
@@ -700,7 +700,7 @@ impl Function {
                     | Opcode::VariantPayload => flags.set(FuncFlags::HAS_AGGREGATES),
                     _ => {}
                 }
-                match self.types.table.shape(self.ty(v)) {
+                match self.types.shape(self.ty(v)) {
                     TypeShape::Int { width, .. } if width.bits(64) == 128 => {
                         flags.set(FuncFlags::HAS_I128);
                     }
@@ -1247,7 +1247,7 @@ impl Function {
 
     /// Return the integer bit-width and signedness of a scalar `TyId`, if applicable.
     pub fn scalar_int_info(&self, ty: TyId) -> Option<(u8, bool)> {
-        match self.types.table.shape(ty) {
+        match self.types.shape(ty) {
             TypeShape::Bool => Some((1, false)),
             TypeShape::Char => Some((32, false)),
             TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),

@@ -1262,6 +1262,8 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                         // Invalidate active entries whose `mid` or `src` may be clobbered by `dst_v`.
                         let (w1, w2) = eff_dom(func, rec.alias, dst_v);
                         let dst_sid = dst_slot.map(|(s, _)| s);
+                        let dst_is_unescaped_local = dst_sid
+                            .is_some_and(|ds| ds.index() < n_slots && !slot_escaped[ds.index()]);
                         active.retain(|&(mid_slot, _), ac| {
                             if dst_v == ac.src_ptr
                                 || write_clobbers_slot(mid_slot, dst_sid, w1, w2, func, &slot_escaped)
@@ -1270,6 +1272,9 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                             }
                             if let Some(src_sid) = ac.src_slot {
                                 !write_clobbers_slot(src_sid, dst_sid, w1, w2, func, &slot_escaped)
+                            } else if dst_is_unescaped_local {
+                                // Writing an unescaped local stack slot cannot clobber any non-slot pointer!
+                                true
                             } else {
                                 !write_may_clobber_read(w1, ac.src_dom, global_esc)
                                     && !write_may_clobber_read(w2, ac.src_dom, global_esc)
@@ -1311,6 +1316,8 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                     let dst_v = ValueId(rec.a);
                     let (w1, w2) = eff_dom(func, rec.alias, dst_v);
                     let dst_sid = trace_slot_offset(func, dst_v).map(|(s, _)| s);
+                    let dst_is_unescaped_local = dst_sid
+                        .is_some_and(|ds| ds.index() < n_slots && !slot_escaped[ds.index()]);
                     if let Some(ds) = dst_sid {
                         last_full_write.remove(&ds);
                     }
@@ -1322,6 +1329,8 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                         }
                         if let Some(src_sid) = ac.src_slot {
                             !write_clobbers_slot(src_sid, dst_sid, w1, w2, func, &slot_escaped)
+                        } else if dst_is_unescaped_local {
+                            true
                         } else {
                             !write_may_clobber_read(w1, ac.src_dom, global_esc)
                                 && !write_may_clobber_read(w2, ac.src_dom, global_esc)
@@ -1418,6 +1427,8 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                         }
                         let (w1, w2) = eff_dom(func, rec.alias, dst_v);
                         let dst_sid = trace_slot_offset(func, dst_v).map(|(s, _)| s);
+                        let dst_is_unescaped_local = dst_sid
+                            .is_some_and(|ds| ds.index() < n_slots && !slot_escaped[ds.index()]);
                         active.retain(|&(mid_slot, _), ac| {
                             if dst_v == ac.src_ptr
                                 || write_clobbers_slot(mid_slot, dst_sid, w1, w2, func, &slot_escaped)
@@ -1426,6 +1437,8 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                             }
                             if let Some(src_sid) = ac.src_slot {
                                 !write_clobbers_slot(src_sid, dst_sid, w1, w2, func, &slot_escaped)
+                            } else if dst_is_unescaped_local {
+                                true
                             } else {
                                 !write_may_clobber_read(w1, ac.src_dom, global_esc)
                                     && !write_may_clobber_read(w2, ac.src_dom, global_esc)

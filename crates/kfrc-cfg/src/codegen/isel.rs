@@ -791,10 +791,46 @@ fn assign_colored_slot_offsets(
         });
     }
 
-    // Identify single-block unescaped vector/temp slots whose very first memory use in their
-    // sole block unconditionally overwrites the entire slot (provably dead at block exit even
-    // when the block is inside a loop!).
+    // Identify single-block unescaped vector/temp slots where every read inside the sole block
+    // is strictly preceded by a write to those same bytes in that block (provably dead at block
+    // exit even when the block is inside a loop, including multi-vector `[__m256i; 4]` temps!).
     let mut slot_dead_at_block_exit = vec![false; n_slots];
+    let write_chunk_mask = |off: u32, len: u32| -> Option<u64> {
+        if off % 4 != 0 || len == 0 || len % 4 != 0 {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        if end > 256 {
+            return None;
+        }
+        let lo = off / 4;
+        let hi = end / 4;
+        let bits = hi - lo;
+        let m = if bits == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << bits) - 1) << lo
+        };
+        Some(m)
+    };
+    let read_chunk_mask = |off: u32, len: u32| -> Option<u64> {
+        if len == 0 {
+            return Some(0);
+        }
+        let end = off.checked_add(len)?;
+        let lo = off / 4;
+        let hi = end.div_ceil(4);
+        if hi > 64 {
+            return None;
+        }
+        let bits = hi - lo;
+        let m = if bits == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << bits) - 1) << lo
+        };
+        Some(m)
+    };
     for si in 0..n_slots {
         if slot_addr_escaped[si]
             || func.slots[si].is_indirect_ret
@@ -806,6 +842,9 @@ fn assign_colored_slot_offsets(
         }
         let bb = rpo[slot_min[si]];
         let slot_sz = func.slots[si].size;
+        let mut written: u64 = 0;
+        let mut any_write = false;
+        let mut ok = slot_sz <= 256;
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -816,6 +855,7 @@ fn assign_colored_slot_offsets(
                 Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => continue,
                 Opcode::SimdWide => {
                     let (is_512, sop) = crate::ir::decode_simd_wide(rec.aux);
+                    let wbytes: u32 = if is_512 { 64 } else { 32 };
                     let args = func.extra_slice(rec.a, rec.b);
                     if !sop.is_bitmask() && args.len() >= 2 {
                         let dst_s = val_slot[args[0] as usize];
@@ -835,19 +875,67 @@ fn assign_colored_slot_offsets(
                         if !touched {
                             continue;
                         }
-                        let wbytes = if is_512 { 64 } else { 32 };
-                        if dst_s == Some((si, 0))
-                            && wbytes >= slot_sz
-                            && lhs_s.is_none_or(|(s, _)| s != si)
-                            && rhs_s.is_none_or(|(s, _)| s != si)
-                        {
-                            slot_dead_at_block_exit[si] = true;
+                        if !ok {
+                            if dst_s == Some((si, 0))
+                                && wbytes >= slot_sz
+                                && lhs_s.is_none_or(|(s, _)| s != si)
+                                && rhs_s.is_none_or(|(s, _)| s != si)
+                            {
+                                slot_dead_at_block_exit[si] = true;
+                            }
+                            break;
                         }
-                        break;
+                        if let Some((s, off)) = lhs_s
+                            && s == si
+                            && read_chunk_mask(off, wbytes)
+                                .is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = rhs_s
+                            && s == si
+                            && read_chunk_mask(off, wbytes)
+                                .is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = dst_s
+                            && s == si
+                        {
+                            if let Some(m) = write_chunk_mask(off, wbytes) {
+                                written |= m;
+                                any_write = true;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else if sop.is_bitmask() && !args.is_empty() {
+                        let src_s = val_slot[args[0] as usize];
+                        let other_touched = args[1..].iter().any(|&raw| {
+                            (raw as usize) < val_slot.len()
+                                && val_slot[raw as usize].is_some_and(|(s, _)| s == si)
+                        });
+                        if other_touched {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = src_s
+                            && s == si
+                            && (!ok
+                                || read_chunk_mask(off, wbytes)
+                                    .is_none_or(|m| (written & m) != m))
+                        {
+                            ok = false;
+                            break;
+                        }
                     } else if args.iter().any(|&raw| {
                         (raw as usize) < val_slot.len()
                             && val_slot[raw as usize].is_some_and(|(s, _)| s == si)
                     }) {
+                        ok = false;
                         break;
                     }
                 }
@@ -875,15 +963,76 @@ fn assign_colored_slot_offsets(
                                 }
                             }
                         };
-                        if dst_s == Some((si, 0))
-                            && src_s.is_none_or(|(s, _)| s != si)
-                            && const_cnt
-                                .and_then(|c| c.checked_mul(u64::from(rec.aux)))
-                                .is_some_and(|tot| tot >= u64::from(slot_sz))
-                        {
-                            slot_dead_at_block_exit[si] = true;
+                        let tot_u64 = const_cnt.and_then(|c| c.checked_mul(u64::from(rec.aux)));
+                        if !ok {
+                            if dst_s == Some((si, 0))
+                                && src_s.is_none_or(|(s, _)| s != si)
+                                && tot_u64.is_some_and(|tot| tot >= u64::from(slot_sz))
+                            {
+                                slot_dead_at_block_exit[si] = true;
+                            }
+                            break;
                         }
-                        break;
+                        let Some(tot) = tot_u64.and_then(|t| u32::try_from(t).ok()) else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some((s, off)) = src_s
+                            && s == si
+                            && read_chunk_mask(off, tot).is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = dst_s
+                            && s == si
+                        {
+                            if let Some(m) = write_chunk_mask(off, tot) {
+                                written |= m;
+                                any_write = true;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Opcode::Load => {
+                    if let Some((s, off)) = val_slot[rec.a as usize]
+                        && s == si
+                    {
+                        let lbytes = func
+                            .types
+                            .size_align(func.ty(v))
+                            .and_then(|sa| u32::try_from(sa.size).ok());
+                        if !ok
+                            || lbytes
+                                .and_then(|lb| read_chunk_mask(off, lb))
+                                .is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                Opcode::Store => {
+                    if let Some((s, off)) = val_slot[rec.a as usize]
+                        && s == si
+                    {
+                        let sbytes = func
+                            .types
+                            .size_align(func.ty(ValueId(rec.b)))
+                            .and_then(|sa| u32::try_from(sa.size).ok());
+                        if !ok {
+                            break;
+                        }
+                        if let Some(m) = sbytes.and_then(|sb| write_chunk_mask(off, sb)) {
+                            written |= m;
+                            any_write = true;
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
                 _ => {
@@ -897,10 +1046,14 @@ fn assign_colored_slot_offsets(
                         }
                     });
                     if touched {
+                        ok = false;
                         break;
                     }
                 }
             }
+        }
+        if ok && any_write {
+            slot_dead_at_block_exit[si] = true;
         }
     }
 
@@ -1005,7 +1158,7 @@ fn compute_loop_vec_plans(
     let mut block_to_plan: HashMap<BlockId, usize> = HashMap::default();
     let mut preheader_to_plan: HashMap<BlockId, usize> = HashMap::default();
     let n_slots = func.slots.len();
-    if n_slots == 0 || func.blocks.len() > 256 {
+    if n_slots == 0 || func.blocks.len() > 1024 {
         return (plans, block_to_plan, preheader_to_plan);
     }
 
@@ -3431,7 +3584,7 @@ impl<'a> IselCtx<'a> {
                     .unwrap_or(PassMode::Direct);
                 match mode {
                     PassMode::ScalarPair(p) => {
-                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(pv)).copied();
+                        let pair_tys = self.func.types.abi_pair(self.func.ty(pv));
                         if !p[0].is_float
                             && let Some(dst) = self.val_to_vreg[pv.index()]
                         {
@@ -6581,7 +6734,7 @@ impl<'a> IselCtx<'a> {
                                 is_f32: p[1].bits == 32,
                             });
                         }
-                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                        let pair_tys = self.func.types.abi_pair(self.func.ty(v));
                         if !p[0].is_float {
                             self.emit_canonicalize_scalar_abi_in_place(
                                 dst,
@@ -6628,7 +6781,7 @@ impl<'a> IselCtx<'a> {
                         match callee.abi.ret {
                             PassMode::ScalarPair(p) => {
                                 let pair_tys =
-                                    self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                                    self.func.types.abi_pair(self.func.ty(v));
                                 self.emit_canonicalize_scalar_abi_in_place(
                                     dst,
                                     p[0],
@@ -6746,7 +6899,7 @@ impl<'a> IselCtx<'a> {
                                 is_f32: p[1].bits == 32,
                             });
                         }
-                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                        let pair_tys = self.func.types.abi_pair(self.func.ty(v));
                         if !p[0].is_float {
                             self.emit_canonicalize_scalar_abi_in_place(
                                 dst,
@@ -6790,7 +6943,7 @@ impl<'a> IselCtx<'a> {
                         match ret_mode {
                             PassMode::ScalarPair(p) => {
                                 let pair_tys =
-                                    self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                                    self.func.types.abi_pair(self.func.ty(v));
                                 self.emit_canonicalize_scalar_abi_in_place(
                                     dst,
                                     p[0],
@@ -9013,6 +9166,21 @@ impl<'a> IselCtx<'a> {
             });
             return r;
         }
+        // External / non-slot pointer: check for immutable all-zero `.rodata` vector constant
+        // (e.g. `_mm256_setzero_si256()`) and emit zero-latency `vpxor reg, reg, reg` instead
+        // of `lea rodata(%rip), %r11; vmovdqu (%r11), %ymm`!
+        if self.is_zero_rodata_vec(addr, bytes as usize) {
+            out.push(MInst::SimdWideXmm {
+                op: Simd128Op::BitXor,
+                dst: fallback_reg,
+                lhs: fallback_reg,
+                rhs: fallback_reg,
+                rhs_mem: None,
+                is_512,
+                bitmask_dst: None,
+            });
+            return fallback_reg;
+        }
         // External / non-slot pointer: flush ONLY dirty escaped cached slots!
         self.flush_escaped_vec_slots(out, false);
         let mem = self.select_mem_op(addr, 0);
@@ -9022,6 +9190,77 @@ impl<'a> IselCtx<'a> {
             is_512,
         });
         fallback_reg
+    }
+
+    fn is_zero_rodata_vec(&self, mut addr: ValueId, req_bytes: usize) -> bool {
+        if self.func.data_objects.is_empty() {
+            return false;
+        }
+        let mut total_off = 0i64;
+        for _ in 0..8 {
+            if !addr.is_valid() || addr.index() >= self.func.insts.len() {
+                return false;
+            }
+            let rec = self.func.inst(addr);
+            match rec.op {
+                Opcode::Copy => addr = ValueId(rec.a),
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    addr = ValueId(rec.a);
+                }
+                Opcode::FieldAddr => {
+                    let Some(no) = total_off.checked_add(i64::from(rec.aux)) else {
+                        return false;
+                    };
+                    total_off = no;
+                    addr = ValueId(rec.a);
+                }
+                Opcode::SymbolAddr => {
+                    let Some(sym) = self.func.symbols.get(rec.aux as usize) else {
+                        return false;
+                    };
+                    return self.check_zero_rodata_sym(sym, total_off, req_bytes);
+                }
+                Opcode::Const => {
+                    if let Some(ConstData::SymbolAddress { symbol, addend }) =
+                        self.func.consts.get(rec.aux as usize)
+                        && let Some(sym) = self.func.symbols.get(symbol.index())
+                        && let Some(off) = total_off.checked_add(*addend)
+                    {
+                        return self.check_zero_rodata_sym(sym, off, req_bytes);
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn check_zero_rodata_sym(&self, sym: &str, byte_off: i64, req_bytes: usize) -> bool {
+        if byte_off < 0 {
+            return false;
+        }
+        let off = byte_off as usize;
+        let Some(obj) = self
+            .func
+            .data_objects
+            .iter()
+            .find(|o| o.symbol == sym && !o.writable && !o.thread_local)
+        else {
+            return false;
+        };
+        let Some(end) = off.checked_add(req_bytes) else {
+            return false;
+        };
+        if end > obj.bytes.len() || !obj.relocations.is_empty() {
+            return false;
+        }
+        obj.bytes[off..end].iter().all(|&b| b == 0)
     }
 
     fn lower_vec_wide_copy(
@@ -9037,14 +9276,43 @@ impl<'a> IselCtx<'a> {
         if self.slot_info_of(src_id).is_none()
             && let Some((dsi, dso)) = self.slot_info_of(dst_id)
         {
-            self.flush_escaped_vec_slots(out, false);
-            let mem = self.select_mem_op(src_id, 0);
+            let is_zero_const = self.is_zero_rodata_vec(src_id, bytes as usize);
+            let emit_load_or_zero = |isel: &mut Self, reg: u8, out: &mut Vec<MInst>| {
+                if is_zero_const {
+                    out.push(MInst::SimdWideXmm {
+                        op: Simd128Op::BitXor,
+                        dst: reg,
+                        lhs: reg,
+                        rhs: reg,
+                        rhs_mem: None,
+                        is_512,
+                        bitmask_dst: None,
+                    });
+                } else {
+                    isel.flush_escaped_vec_slots(out, false);
+                    let mem = isel.select_mem_op(src_id, 0);
+                    // If the immediately preceding inst was a dead zero-init (`vpxor reg, reg, reg`)
+                    // into the exact same register (e.g. `_mm256_setzero_si256()` right before
+                    // `_mm256_loadu_si256()`), drop that dead zero-init!
+                    if let Some(&MInst::SimdWideXmm {
+                        op: Simd128Op::BitXor,
+                        dst: pd,
+                        lhs: pl,
+                        rhs: pr,
+                        rhs_mem: None,
+                        ..
+                    }) = out.last()
+                        && pd == reg
+                        && pl == reg
+                        && pr == reg
+                    {
+                        out.pop();
+                    }
+                    out.push(MInst::LoadVecWide { reg, mem, is_512 });
+                }
+            };
             if let Some(pr) = self.pinned_vec_reg(dsi, dso, is_512) {
-                out.push(MInst::LoadVecWide {
-                    reg: pr,
-                    mem,
-                    is_512,
-                });
+                emit_load_or_zero(self, pr, out);
                 return;
             }
             if let Some(idx) = self
@@ -9053,11 +9321,7 @@ impl<'a> IselCtx<'a> {
                 .position(|e| e.slot_offset == dso && e.is_512 == is_512)
             {
                 let dr = self.vec_slots[idx].reg;
-                out.push(MInst::LoadVecWide {
-                    reg: dr,
-                    mem,
-                    is_512,
-                });
+                emit_load_or_zero(self, dr, out);
                 self.vec_lru = self.vec_lru.wrapping_add(1);
                 self.vec_slots[idx].dirty = true;
                 self.vec_slots[idx].lru = self.vec_lru;
@@ -9065,11 +9329,7 @@ impl<'a> IselCtx<'a> {
             }
             self.flush_overlapping_vec_slots(dso, bytes, out);
             let dr = self.alloc_vec_reg(255, 255, out);
-            out.push(MInst::LoadVecWide {
-                reg: dr,
-                mem,
-                is_512,
-            });
+            emit_load_or_zero(self, dr, out);
             self.vec_lru = self.vec_lru.wrapping_add(1);
             self.vec_slots.push(VecCacheEntry {
                 slot_id: dsi,
@@ -9167,10 +9427,54 @@ impl<'a> IselCtx<'a> {
         }
         if sop == Simd128Op::Splat8 && !is_512 && ops.len() >= 2 {
             let dst_addr = ValueId(ops[0]);
-            let src_reg = Reg::Virt(self.vreg_of(ValueId(ops[1])));
+            let val_v = ValueId(ops[1]);
+            let mut cur_val = val_v;
+            for _ in 0..4 {
+                let r = self.func.inst(cur_val);
+                match r.op {
+                    Opcode::Copy => cur_val = ValueId(r.a),
+                    Opcode::Cast
+                        if matches!(
+                            decode_cast(r.aux),
+                            CastKind::IntToInt | CastKind::Transmute
+                        ) =>
+                    {
+                        cur_val = ValueId(r.a);
+                    }
+                    _ => break,
+                }
+            }
+            let is_zero_splat = match self.func.fact(cur_val) {
+                ValueFact::Const(0) => true,
+                _ => {
+                    let r = self.func.inst(cur_val);
+                    r.op == Opcode::Const
+                        && matches!(self.func.consts.get(r.aux as usize), Some(ConstData::Scalar(0)))
+                }
+            };
+            let src_reg = if is_zero_splat {
+                Reg::Phys(PReg::Rax)
+            } else {
+                Reg::Virt(self.vreg_of(ValueId(ops[1])))
+            };
+            let emit_splat = |reg: u8, out: &mut Vec<MInst>| {
+                if is_zero_splat {
+                    out.push(MInst::SimdWideXmm {
+                        op: Simd128Op::BitXor,
+                        dst: reg,
+                        lhs: reg,
+                        rhs: reg,
+                        rhs_mem: None,
+                        is_512: false,
+                        bitmask_dst: None,
+                    });
+                } else {
+                    out.push(MInst::BroadcastVec256 { dst: reg, src: src_reg });
+                }
+            };
             if let Some((dsi, dso)) = self.slot_info_of(dst_addr) {
                 if let Some(pr) = self.pinned_vec_reg(dsi, dso, false) {
-                    out.push(MInst::BroadcastVec256 { dst: pr, src: src_reg });
+                    emit_splat(pr, out);
                     return;
                 }
                 if let Some(idx) = self
@@ -9179,7 +9483,7 @@ impl<'a> IselCtx<'a> {
                     .position(|e| e.slot_offset == dso && !e.is_512)
                 {
                     let dr = self.vec_slots[idx].reg;
-                    out.push(MInst::BroadcastVec256 { dst: dr, src: src_reg });
+                    emit_splat(dr, out);
                     self.vec_lru = self.vec_lru.wrapping_add(1);
                     self.vec_slots[idx].dirty = true;
                     self.vec_slots[idx].lru = self.vec_lru;
@@ -9187,7 +9491,7 @@ impl<'a> IselCtx<'a> {
                 }
                 self.flush_overlapping_vec_slots(dso, 32, out);
                 let dr = self.alloc_vec_reg(255, 255, out);
-                out.push(MInst::BroadcastVec256 { dst: dr, src: src_reg });
+                emit_splat(dr, out);
                 self.vec_lru = self.vec_lru.wrapping_add(1);
                 self.vec_slots.push(VecCacheEntry {
                     slot_id: dsi,
@@ -9199,7 +9503,7 @@ impl<'a> IselCtx<'a> {
                     lru: self.vec_lru,
                 });
             } else {
-                out.push(MInst::BroadcastVec256 { dst: 0, src: src_reg });
+                emit_splat(0, out);
                 let mem = self.select_mem_op(dst_addr, 0);
                 out.push(MInst::StoreVecWide {
                     mem,

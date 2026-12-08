@@ -655,9 +655,9 @@ pub fn fused_forward_reduce(
                         && summary.atomic_or_leaf_dispatcher
                         && !summary.has_loops
                         && !summary.is_cold_heavy_slowpath
-                        && summary.live_insts <= 10
-                        && summary.block_count <= 4
-                        && summary.residual_cold_cost <= 8;
+                        && summary.live_insts <= 20
+                        && summary.block_count <= 5
+                        && summary.residual_cold_cost <= 12;
                     let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
                         || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
                         || is_tiny_always_inline
@@ -1518,14 +1518,14 @@ fn known_discriminant_of(func: &Function, v: ValueId) -> Option<u64> {
     }
     if rec.op == Opcode::PackWords
         && let Some(tag_c) = const_scalar_of(func, ValueId(rec.a))
-        && let Some(el) = func.types.enums.get(&func.ty(cur))
+        && let Some(el) = func.types.enum_layout(func.ty(cur))
         && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
     {
         return Some(tag_c);
     }
     if let Some(c) = const_scalar_of(func, cur) {
         let cur_ty = func.ty(cur);
-        if let Some(el) = func.types.enums.get(&cur_ty) {
+        if let Some(el) = func.types.enum_layout(cur_ty) {
             return match &el.encoding {
                 kfrc_body::TagEncoding::Single { discriminant, .. } => Some(*discriminant as u64),
                 kfrc_body::TagEncoding::Direct { .. } => Some(c),
@@ -2728,7 +2728,7 @@ pub fn split_pair_block_params(func: &mut Function) -> bool {
         }
     }
 
-    let u64_ty = func.types.table.intern(kfrc_body::TypeShape::Int {
+    let u64_ty = func.types.intern_shape(kfrc_body::TypeShape::Int {
         width: kfrc_body::IntegerWidth::W64,
         signed: false,
     });
@@ -3724,11 +3724,11 @@ fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStat
                                             8,
                                             if is_f64 { chunk_ty } else { u64_ty },
                                         )),
-                                        16 if !func.types.vectors.contains_key(&chunk_ty)
+                                        16 if func.types.vector_layout(chunk_ty).is_none()
                                             && (matches!(
                                                 func.types.shape(chunk_ty),
                                                 TypeShape::Reference { .. }
-                                            ) || func.types.enums.contains_key(&chunk_ty)) =>
+                                            ) || func.types.enum_layout(chunk_ty).is_some()) =>
                                         {
                                             raw_plan.push((rel_o, 8, u64_ty));
                                             raw_plan.push((rel_o + 8, 8, u64_ty));
@@ -4717,7 +4717,7 @@ fn reduce_single_inst(
             }
             if out.inst(base).op == Opcode::PackWords
                 && let Some(tag_c) = const_scalar_of(out, ValueId(out.inst(base).a))
-                && let Some(el) = out.types.enums.get(&out.ty(base))
+                && let Some(el) = out.types.enum_layout(out.ty(base))
                 && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
             {
                 stats.variants_folded += 1;
@@ -4741,7 +4741,7 @@ fn reduce_single_inst(
             // Fold `Discriminant(Const(c))` (e.g. `Ordering::Acquire`, `Level::Info`, `None`)!
             if let Some(c) = const_scalar_of(out, base) {
                 let base_ty = out.ty(base);
-                let disc = if let Some(el) = out.types.enums.get(&base_ty) {
+                let disc = if let Some(el) = out.types.enum_layout(base_ty) {
                     match &el.encoding {
                         kfrc_body::TagEncoding::Single { discriminant, .. } => {
                             Some(crate::abi::normalize_disc_for_ty(out, ty, *discriminant))
@@ -4776,7 +4776,7 @@ fn reduce_single_inst(
             if base_is_nonnull {
                 let base_ty = out.ty(base);
                 if out.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
-                    && let Some(el) = out.types.enums.get(&base_ty)
+                    && let Some(el) = out.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
                     && let kfrc_body::TagEncoding::Niche {
                         untagged_variant,
@@ -4827,8 +4827,7 @@ fn reduce_single_inst(
                 let base_ty = out.ty(base);
                 let is_niche = out
                     .types
-                    .enums
-                    .get(&base_ty)
+                    .enum_layout(base_ty)
                     .is_some_and(|el| matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. }));
                 if is_niche
                     && rec.b == 0
@@ -6022,7 +6021,7 @@ fn reduce_single_inst(
                                 .scalar_int_info(out.ty(cached.val))
                                 .is_some_and(|(cb, _)| cb == bits)
                                 || (c_bytes == 1
-                                    && out.types.enums.contains_key(&out.ty(cached.val))
+                                    && out.types.enum_layout(out.ty(cached.val)).is_some()
                                     && !matches!(
                                         out.inst(cached.val).op,
                                         Opcode::MakeAggregate | Opcode::MakeVariant
@@ -7017,7 +7016,33 @@ fn inline_callee_partial_eval(
         return None;
     }
 
-    let mut ty_cache: Vec<Option<TyId>> = vec![None; callee.types.table.len()];
+    // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base!
+    let shared_base_len = if out.types.shares_base(&callee.types) {
+        out.types.base_len()
+    } else {
+        0
+    };
+    let mut ty_cache: Vec<Option<TyId>> = vec![
+        None;
+        if shared_base_len > 0 {
+            callee.types.overlay_len()
+        } else {
+            callee.types.total_len()
+        }
+    ];
+    // Propagate small read-only `.rodata` constants (<= 64B, no relocs, e.g. `_mm256_setzero_si256`
+    // / `_mm256_loadu_si256` zero vectors) from `callee` into `out` so downstream `try_fold_rodata_load`
+    // and `isel::is_zero_rodata_vec` (`vpxor` + dead zero-init pop) fire on inlined SIMD helpers!
+    for obj in &callee.data_objects {
+        if !obj.writable
+            && !obj.thread_local
+            && obj.relocations.is_empty()
+            && obj.bytes.len() <= 64
+            && !out.data_objects.iter().any(|o| o.symbol == obj.symbol)
+        {
+            out.data_objects.push(obj.clone());
+        }
+    }
 
     // Remap callee's local stack slots directly into the caller (including slot types!).
     // Clear `is_indirect_ret` because the inlined callee returns via SSA `cont_ret_param`
@@ -7313,7 +7338,16 @@ fn remap_ty(
     cache: &mut [Option<TyId>],
     ty: TyId,
 ) -> TyId {
-    let idx = ty.0 as usize;
+    let shared_base = out.types.shares_base(&callee.types);
+    let base_len = if shared_base {
+        out.types.base_len()
+    } else {
+        0
+    };
+    if shared_base && ty.0 < base_len {
+        return ty;
+    }
+    let idx = (ty.0 - base_len) as usize;
     if idx < cache.len()
         && let Some(mapped) = cache[idx]
     {
@@ -7359,8 +7393,8 @@ fn remap_ty(
         cache[idx] = Some(new_ty);
     }
     // Copy aggregate/enum facts when not already present in caller's type table.
-    if !out.types.aggregates.contains_key(&new_ty)
-        && let Some(agg) = callee.types.aggregates.get(&ty)
+    if out.types.aggregate(new_ty).is_none()
+        && let Some(agg) = callee.types.aggregate(ty)
     {
         let mapped_agg = AggregateLayout {
             fields: agg
@@ -7386,8 +7420,8 @@ fn remap_ty(
         };
         out.types.record_aggregate(new_ty, mapped_agg);
     }
-    if !out.types.enums.contains_key(&new_ty)
-        && let Some(el) = callee.types.enums.get(&ty)
+    if out.types.enum_layout(new_ty).is_none()
+        && let Some(el) = callee.types.enum_layout(ty)
     {
         let mut el_cloned = el.clone();
         if let Some(tag) = &mut el_cloned.tag {
@@ -8574,7 +8608,7 @@ fn fold_rodata_bytes(
         && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
         && let Some(len_val) = read_le(off + 8, 8)
     {
-        let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+        let u64_ty = out.types.intern_shape(kfrc_body::TypeShape::Int {
             width: kfrc_body::IntegerWidth::W64,
             signed: false,
         });
@@ -8595,7 +8629,7 @@ fn fold_rodata_bytes(
         return Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats));
     }
     if sa.size > 8 && sa.size <= 16 {
-        let w0 = if let Some(el) = out.types.enums.get(&ty)
+        let w0 = if let Some(el) = out.types.enum_layout(ty)
             && matches!(
                 el.encoding,
                 kfrc_body::TagEncoding::Direct { .. } | kfrc_body::TagEncoding::Niche { .. }
@@ -8608,14 +8642,14 @@ fn fold_rodata_bytes(
         } else if matches!(
             out.types.shape(ty),
             TypeShape::Adt { .. } | TypeShape::Tuple(_)
-        ) && !out.types.enums.contains_key(&ty) {
+        ) && out.types.enum_layout(ty).is_none() {
             read_le(off, 8)?
         } else {
             return None;
         };
         let rem = (sa.size as usize).saturating_sub(8);
         let w1 = if rem > 0 { read_le(off + 8, rem)? } else { 0 };
-        let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+        let u64_ty = out.types.intern_shape(kfrc_body::TypeShape::Int {
             width: kfrc_body::IntegerWidth::W64,
             signed: false,
         });

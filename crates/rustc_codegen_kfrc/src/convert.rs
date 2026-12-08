@@ -35,10 +35,14 @@ mod unsize_adt;
 
 /// Crate-lifetime cache shared across all `convert_instance_with_cache` calls in a CGU/crate.
 /// Eliminates redundant `tcx.layout_of`, `enum_description`, `inhabited_predicate`,
-/// `tcx.symbol_name`, `fn_abi_of_instance`, and `codegen_fn_attrs` queries across functions.
+/// `tcx.symbol_name`, `fn_abi_of_instance`, `codegen_fn_attrs`, and per-function `RecordedTypes`
+/// duplication across functions!
 pub struct ExtractCache<'tcx> {
     pub(in crate::convert) ty_records: HashMap<Ty<'tcx>, types::CachedTyRecord<'tcx>>,
     pub(in crate::convert) instances: HashMap<Instance<'tcx>, CachedInstanceMeta>,
+    /// Crate-wide shared `RecordedTypes` and `Ty -> TyId` map used by `convert_instance_shared_types`.
+    pub(in crate::convert) shared_types: RecordedTypes,
+    pub(in crate::convert) shared_ty_ids: HashMap<Ty<'tcx>, TyId>,
 }
 
 impl<'tcx> Default for ExtractCache<'tcx> {
@@ -46,6 +50,8 @@ impl<'tcx> Default for ExtractCache<'tcx> {
         Self {
             ty_records: HashMap::default(),
             instances: HashMap::default(),
+            shared_types: RecordedTypes::new(),
+            shared_ty_ids: HashMap::default(),
         }
     }
 }
@@ -58,6 +64,62 @@ pub(super) struct CachedInstanceMeta {
 }
 
 impl<'tcx> ExtractCache<'tcx> {
+    /// Extract the accumulated crate-wide `RecordedTypes` (pre-interning common `build_function`
+    /// primitives so per-function overlays stay empty in the common case).
+    pub fn take_shared_types(&mut self) -> RecordedTypes {
+        use kfrc_body::{IntegerWidth, SizeAlign, TypeShape};
+        for (shape, sa) in [
+            (
+                TypeShape::Int {
+                    width: IntegerWidth::Pointer,
+                    signed: false,
+                },
+                SizeAlign { size: 8, align: 8 },
+            ),
+            (TypeShape::Unit, SizeAlign { size: 0, align: 1 }),
+            (TypeShape::Bool, SizeAlign { size: 1, align: 1 }),
+            (
+                TypeShape::Int {
+                    width: IntegerWidth::W8,
+                    signed: false,
+                },
+                SizeAlign { size: 1, align: 1 },
+            ),
+            (
+                TypeShape::Int {
+                    width: IntegerWidth::W16,
+                    signed: false,
+                },
+                SizeAlign { size: 2, align: 2 },
+            ),
+            (
+                TypeShape::Int {
+                    width: IntegerWidth::W32,
+                    signed: false,
+                },
+                SizeAlign { size: 4, align: 4 },
+            ),
+            (
+                TypeShape::Int {
+                    width: IntegerWidth::W64,
+                    signed: false,
+                },
+                SizeAlign { size: 8, align: 8 },
+            ),
+            (
+                TypeShape::Int {
+                    width: IntegerWidth::W64,
+                    signed: true,
+                },
+                SizeAlign { size: 8, align: 8 },
+            ),
+        ] {
+            self.shared_types.intern(shape, Some(sa));
+        }
+        self.shared_ty_ids.clear();
+        std::mem::take(&mut self.shared_types)
+    }
+
     pub(super) fn instance_meta(
         &mut self,
         tcx: TyCtxt<'tcx>,
@@ -94,6 +156,31 @@ pub fn convert_instance_with_cache<'tcx>(
     symbol: String,
     is_cold: bool,
 ) -> Result<Body, String> {
+    convert_instance_inner(tcx, cache, instance, symbol, is_cold, false)
+}
+
+/// Wave C3-3: Convert one MIR instance directly into the crate-wide shared `RecordedTypes` owned
+/// by `cache` (O(1) `Ty -> TyId` lookup across functions, zero per-function `RecordedTypes`
+/// allocation!). Returned `Body.types` is an empty placeholder; caller attaches
+/// `RecordedTypes::with_base(Arc<RecordedTypes>)` once crate extraction completes.
+pub fn convert_instance_shared_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cache: &std::rc::Rc<std::cell::RefCell<ExtractCache<'tcx>>>,
+    instance: Instance<'tcx>,
+    symbol: String,
+    is_cold: bool,
+) -> Result<Body, String> {
+    convert_instance_inner(tcx, cache, instance, symbol, is_cold, true)
+}
+
+fn convert_instance_inner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cache: &std::rc::Rc<std::cell::RefCell<ExtractCache<'tcx>>>,
+    instance: Instance<'tcx>,
+    symbol: String,
+    is_cold: bool,
+    use_shared_types: bool,
+) -> Result<Body, String> {
     let mir = tcx.instance_mir(instance.def);
     let abi = {
         let mut c = cache.borrow_mut();
@@ -114,17 +201,26 @@ pub fn convert_instance_with_cache<'tcx>(
         }
     };
     let definition = crate::abi::definition_args(tcx, instance, mir)?;
+    let (init_types, init_ty_ids) = if use_shared_types {
+        let mut c = cache.borrow_mut();
+        (
+            std::mem::take(&mut c.shared_types),
+            std::mem::take(&mut c.shared_ty_ids),
+        )
+    } else {
+        (RecordedTypes::new(), HashMap::default())
+    };
     let mut converter = Converter {
         tcx,
         cache: std::rc::Rc::clone(cache),
         instance,
-        types: HashMap::default(),
+        types: init_ty_ids,
         constants: ConstantCx::new(tcx, symbol.clone()),
         caller_location: None,
         local_map: HashMap::default(),
         pending_blocks: Vec::new(),
         original_blocks: mir.basic_blocks.len(),
-        builder: BodyBuilder::new(symbol, abi, RecordedTypes::new()),
+        builder: BodyBuilder::new(symbol, abi, init_types),
     };
     converter.builder.set_cold(is_cold);
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
@@ -212,46 +308,56 @@ pub fn convert_instance_with_cache<'tcx>(
     } else {
         None
     };
-    for (index, block) in mir.basic_blocks.iter_enumerated() {
-        let is_reachable = if let Some(ref mr) = mono_reach {
-            mr.contains(index)
-        } else if let Some(ref sr) = simple_reach {
-            sr[index.as_usize()]
-        } else {
-            true
-        };
-        if !is_reachable {
-            converter
-                .builder
-                .finish_block(Terminator::Unreachable, block.is_cleanup);
-            continue;
+    let res: Result<(), String> = (|| {
+        for (index, block) in mir.basic_blocks.iter_enumerated() {
+            let is_reachable = if let Some(ref mr) = mono_reach {
+                mr.contains(index)
+            } else if let Some(ref sr) = simple_reach {
+                sr[index.as_usize()]
+            } else {
+                true
+            };
+            if !is_reachable {
+                converter
+                    .builder
+                    .finish_block(Terminator::Unreachable, block.is_cleanup);
+                continue;
+            }
+            for statement in &block.statements {
+                if let Some(statement) = converter.statement(statement)? {
+                    converter.builder.push_statement(statement);
+                }
+            }
+            let terminator = if matches!(
+                block.terminator().kind,
+                mir::TerminatorKind::SwitchInt { .. }
+            ) {
+                let mut successors = block.mono_successors(tcx, instance);
+                match (successors.next(), successors.next()) {
+                    (Some(target), None) => Terminator::Goto(kfrc_body::BlockId(target.as_u32())),
+                    _ => converter.terminator(block.terminator())?,
+                }
+            } else {
+                converter.terminator(block.terminator())?
+            };
+            converter.builder.finish_block(terminator, block.is_cleanup);
         }
-        for statement in &block.statements {
-            if let Some(statement) = converter.statement(statement)? {
+        for (statements, terminator) in std::mem::take(&mut converter.pending_blocks) {
+            for statement in statements {
                 converter.builder.push_statement(statement);
             }
+            converter.builder.finish_block(terminator, false);
         }
-        let terminator = if matches!(
-            block.terminator().kind,
-            mir::TerminatorKind::SwitchInt { .. }
-        ) {
-            let mut successors = block.mono_successors(tcx, instance);
-            match (successors.next(), successors.next()) {
-                (Some(target), None) => Terminator::Goto(kfrc_body::BlockId(target.as_u32())),
-                _ => converter.terminator(block.terminator())?,
-            }
-        } else {
-            converter.terminator(block.terminator())?
-        };
-        converter.builder.finish_block(terminator, block.is_cleanup);
+        Ok(())
+    })();
+    let mut body = converter.builder.finish();
+    if use_shared_types {
+        let mut c = cache.borrow_mut();
+        c.shared_types = std::mem::take(&mut body.types);
+        c.shared_ty_ids = converter.types;
     }
-    for (statements, terminator) in converter.pending_blocks {
-        for statement in statements {
-            converter.builder.push_statement(statement);
-        }
-        converter.builder.finish_block(terminator, false);
-    }
-    Ok(converter.builder.finish())
+    res?;
+    Ok(body)
 }
 
 struct Converter<'tcx> {

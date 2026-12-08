@@ -2557,6 +2557,38 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                     is_32,
                 });
             }
+            MInst::Mov32 { dst, src } => {
+                // Eliminate dead 32->64 sign-extension (`shl $32, r; sar $32, r`) right before
+                // `mov r32, r32` (which only reads the low 32 bits and zero-extends, e.g.
+                // `_mm256_movemask_epi8(v) as u32` in `memchr::packedpair`!).
+                if dst == src
+                    && out.len() >= 2
+                    && matches!(
+                        out[out.len() - 1],
+                        MInst::AluRI {
+                            op: AluOp::Sar,
+                            dst: d2,
+                            lhs: l2,
+                            imm: 32,
+                            is_32: false,
+                        } if d2 == src && l2 == src
+                    )
+                    && matches!(
+                        out[out.len() - 2],
+                        MInst::AluRI {
+                            op: AluOp::Shl,
+                            dst: d1,
+                            lhs: l1,
+                            imm: 32,
+                            is_32: false,
+                        } if d1 == src && l1 == src
+                    )
+                {
+                    out.pop();
+                    out.pop();
+                }
+                out.push(MInst::Mov32 { dst, src });
+            }
             // Fold `MovImm scratch, imm32; Store [mem], scratch` -> direct `StoreImm [mem], imm32`!
             MInst::Store { mem, src, bytes } => {
                 if is_scratch(src)
@@ -2630,6 +2662,44 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
             }
             other => out.push(other),
         }
+    }
+    // Wave F6b: Eliminate repeated identical `[rbp+disp]` reloads into scratch `R11` separated
+    // strictly by `R11`-preserving vector ops (e.g. 8 consecutive `mov -0x60(%rbp), %r11; vmovdqu`
+    // loads of `self.masks` in `SlimAVX2<4>::find` and `self` in `packedpair::Finder::find_impl`!).
+    if rbp_is_frame && out.len() >= 3 {
+        let mut r11_spill: Option<(i32, u8)> = None;
+        let mut kept = Vec::with_capacity(out.len());
+        for inst in out {
+            match inst {
+                MInst::Load {
+                    dst: Reg::Phys(PReg::R11),
+                    mem,
+                    bytes,
+                } if mem.base == Reg::Phys(PReg::Rbp)
+                    && mem.index.is_none()
+                    && (bytes == 8 || bytes == 4) =>
+                {
+                    if r11_spill == Some((mem.disp, bytes)) {
+                        continue;
+                    }
+                    r11_spill = Some((mem.disp, bytes));
+                    kept.push(inst);
+                }
+                MInst::LoadVecWide { .. }
+                | MInst::MovVecWide { .. }
+                | MInst::SimdWideXmm {
+                    bitmask_dst: None, ..
+                }
+                | MInst::BroadcastVec256 { .. } => {
+                    kept.push(inst);
+                }
+                _ => {
+                    r11_spill = None;
+                    kept.push(inst);
+                }
+            }
+        }
+        out = kept;
     }
 
     // Pass 1.5: Intra-block physical register constant & memory-load forwarding cache!

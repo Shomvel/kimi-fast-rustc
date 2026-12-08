@@ -598,6 +598,89 @@ fn run_alias_licm(
         if loop_rpo.is_empty() {
             loop_rpo.push(header);
         }
+        let loop_is_read_only = written_domains.is_empty() && !loop_has_call_or_fence;
+        // Record `(norm_base, off, load_sz)` pairs already loaded in blocks dominating `preheader`
+        // so identical loads inside a read-only loop are proven dereferenceable even outside `header`
+        // (e.g. `dfa.special.max` and `dfa.tt.table.ptr` in `regex_automata::dfa::find_fwd_imp`!).
+        let mut dom_deref_loads: HashSet<(ValueId, u32, u64)> = HashSet::default();
+        if loop_is_read_only {
+            let norm_ptr = |f: &Function, mut p: ValueId, mut off: u32| -> (ValueId, u32) {
+                for _ in 0..6 {
+                    if !p.is_valid() || p.index() >= f.insts.len() {
+                        break;
+                    }
+                    let pr = f.inst(p);
+                    match pr.op {
+                        Opcode::Copy => p = ValueId(pr.a),
+                        Opcode::Cast
+                            if crate::ir::decode_cast(pr.aux) == kfrc_body::CastKind::PtrToPtr =>
+                        {
+                            p = ValueId(pr.a);
+                        }
+                        Opcode::FieldAddr => {
+                            if let Some(no) = off.checked_add(pr.aux) {
+                                off = no;
+                                p = ValueId(pr.a);
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                (p, off)
+            };
+            for &db in &dom.rpo {
+                if !dom.dominates(db, preheader) {
+                    continue;
+                }
+                for &v in &func.blocks[db.index()].insts {
+                    let r = func.inst(v);
+                    if !r.is_dead() && r.op == Opcode::Load {
+                        if let Some(sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size) {
+                            let (bp, bo) = norm_ptr(func, ValueId(r.a), r.aux);
+                            dom_deref_loads.insert((bp, bo, sz));
+                        }
+                    }
+                }
+            }
+        }
+        let load_dom_deref = |f: &Function, v: ValueId| -> bool {
+            if dom_deref_loads.is_empty() {
+                return false;
+            }
+            let r = f.inst(v);
+            let Some(sz) = f.types.size_align(f.ty(v)).map(|sa| sa.size) else {
+                return false;
+            };
+            let mut p = ValueId(r.a);
+            let mut off = r.aux;
+            for _ in 0..6 {
+                if !p.is_valid() || p.index() >= f.insts.len() {
+                    break;
+                }
+                let pr = f.inst(p);
+                match pr.op {
+                    Opcode::Copy => p = ValueId(pr.a),
+                    Opcode::Cast
+                        if crate::ir::decode_cast(pr.aux) == kfrc_body::CastKind::PtrToPtr =>
+                    {
+                        p = ValueId(pr.a);
+                    }
+                    Opcode::FieldAddr => {
+                        if let Some(no) = off.checked_add(pr.aux) {
+                            off = no;
+                            p = ValueId(pr.a);
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            dom_deref_loads.contains(&(p, off, sz))
+        };
+
         let mut hoisted_set = HashSet::default();
         for _sweep in 0..3 {
             let mut sweep_hoisted = 0u32;
@@ -618,17 +701,24 @@ fn run_alias_licm(
                         !may_trap_pure || (is_header && preheader_is_uncond)
                     } else if rec.op == Opcode::Load
                         && ((is_header && preheader_is_uncond)
-                            || load_is_proven_deref_safe(func, v))
+                            || load_is_proven_deref_safe(func, v)
+                            || (loop_is_read_only && load_dom_deref(func, v)))
                     {
-                        // Only hoist Frozen/ReadOnlyConst or unescaped non-clobbered Unique/Local loads!
-                        let clobbered = written_domains
-                            .iter()
-                            .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
-                        !clobbered
-                            && (rec.alias.is_frozen_or_const()
-                                || (!loop_has_call_or_fence
-                                    && (rec.alias.is_local() || rec.alias.unique_index().is_some())
-                                    && !rec.alias.is_escaped(loop_escape)))
+                        // Hoist Frozen/ReadOnlyConst, unescaped non-clobbered Unique/Local,
+                        // or ANY loop-invariant Load inside a strictly read-only call-free loop!
+                        if loop_is_read_only {
+                            true
+                        } else {
+                            let clobbered = written_domains
+                                .iter()
+                                .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
+                            !clobbered
+                                && (rec.alias.is_frozen_or_const()
+                                    || (!loop_has_call_or_fence
+                                        && (rec.alias.is_local()
+                                            || rec.alias.unique_index().is_some())
+                                        && !rec.alias.is_escaped(loop_escape)))
+                        }
                     } else {
                         false
                     };
@@ -1349,6 +1439,7 @@ fn clone_inst_into_block(
         map.get(&ValueId(raw)).map_or(raw, |nv| nv.0)
     };
     let mut rec = func.inst(src_v);
+    rec.flags &= !crate::ir::inst_flags::DEAD;
     let ty = func.ty(src_v);
     let fact = func.fact(src_v);
     if rec.op.uses_extra_slice() {
@@ -1699,7 +1790,7 @@ fn run_guardless_simd_autovec(
             let is_8b_addr_or_u64 = |ty: kfrc_body::TyId| -> bool {
                 func.scalar_int_info(ty) == Some((64, false))
                     || (func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
-                        && !matches!(func.types.table.shape(ty), TypeShape::Float { .. }))
+                        && !matches!(func.types.shape(ty), TypeShape::Float { .. }))
             };
             let try_pair = |cand_next: ValueId, cand_lim: ValueId| -> Option<(usize, ValueId, u64)> {
                 if bb_defs.contains(&cand_lim) {
@@ -2655,7 +2746,7 @@ fn is_sized_scalar(func: &Function, ty: kfrc_body::TyId) -> bool {
         .is_some_and(|sa| matches!(sa.size, 1 | 2 | 4 | 8));
     sz_ok
         && matches!(
-            func.types.table.shape(ty),
+            func.types.shape(ty),
             TypeShape::Bool
                 | TypeShape::Char
                 | TypeShape::Int { .. }
@@ -2945,11 +3036,11 @@ fn run_loop_scalar_promote(
                             func.ty(v)
                         };
                         let is_float =
-                            matches!(func.types.table.shape(val_ty), TypeShape::Float { .. });
+                            matches!(func.types.shape(val_ty), TypeShape::Float { .. });
                         let is_scalar = func.scalar_int_info(val_ty).is_some_and(|(b, _)| b <= 64)
                             || is_float
                             || matches!(
-                                func.types.table.shape(val_ty),
+                                func.types.shape(val_ty),
                                 TypeShape::RawPointer { .. }
                                     | TypeShape::Reference { .. }
                                     | TypeShape::PlaceAddress { .. }
@@ -2978,7 +3069,7 @@ fn run_loop_scalar_promote(
                             .find(|c| c.root == root && c.offset == total_off)
                         {
                             let existing_is_float = matches!(
-                                func.types.table.shape(existing.ty),
+                                func.types.shape(existing.ty),
                                 TypeShape::Float { .. }
                             );
                             let same_repr = existing.ty == val_ty
@@ -4126,12 +4217,22 @@ fn run_const_trip_full_unroll(
             let mut cur_in: Vec<ValueId> = params.clone();
             let mut cur_entry_bb = header;
             let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
-            let skip_latch_cond = if top_tested { None } else { Some(cond) };
+            // Clone `cond` as well (post-loops DCE eliminates it immediately if unused) so any
+            // secondary use of `cond` in the spine or after the loop stays live and remapped.
+            let skip_latch_cond: Option<ValueId> = None;
 
             for iter in 0..trip_count {
                 let mut map: HashMap<ValueId, ValueId> = HashMap::default();
                 for (&p, &val) in params.iter().zip(&cur_in) {
                     map.insert(p, val);
+                }
+                if top_tested {
+                    // `header` is not in `cs.spine` for top-tested loops, so clone any pure
+                    // `header_live` instructions into `cur_entry_bb` before cloning the body!
+                    for &hv in &header_live {
+                        let cloned = clone_inst_into_block(func, cur_entry_bb, hv, &map);
+                        map.insert(hv, cloned);
+                    }
                 }
                 let (latch_bb, iter_map) =
                     clone_spine_iteration(func, &cs, cur_entry_bb, skip_latch_cond, map);
@@ -4160,6 +4261,21 @@ fn run_const_trip_full_unroll(
                 }
             }
 
+            // Build exit remap BEFORE marking `old_header_insts` dead (so `header_live` clones are live):
+            // - For top-tested loops, external uses of `header.params[i]` receive `cur_in[i]`,
+            //   and any `header_live` used after loop exit needs a final evaluation on `cur_in`!
+            // - For bottom-tested loops, external uses of body defs receive `last_map[v]`!
+            let mut exit_remap = last_map;
+            if top_tested {
+                for (&p, &final_v) in params.iter().zip(&cur_in) {
+                    exit_remap.insert(p, final_v);
+                }
+                for &hv in &header_live {
+                    let cloned = clone_inst_into_block(func, cur_entry_bb, hv, &exit_remap);
+                    exit_remap.insert(hv, cloned);
+                }
+            }
+
             // Mark original header & old spine instructions dead (old spine blocks become unreachable).
             for ov in old_header_insts {
                 func.insts[ov.index()].mark_dead();
@@ -4179,16 +4295,6 @@ fn run_const_trip_full_unroll(
                 }
                 func.blocks[cb.index()].insts.clear();
                 func.blocks[cb.index()].term = Terminator::Unreachable;
-            }
-
-            // Build exit remap:
-            // - For top-tested loops, external uses of `header.params[i]` receive `cur_in[i]`!
-            // - For bottom-tested loops, external uses of body defs receive `last_map[v]`!
-            let mut exit_remap = last_map;
-            if top_tested {
-                for (&p, &final_v) in params.iter().zip(&cur_in) {
-                    exit_remap.insert(p, final_v);
-                }
             }
             let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
             let new_exit_args = if exit_args_orig.is_empty() {
@@ -4465,13 +4571,12 @@ fn run_bounded_div_loop_unroll(
             let mut lcssa_hps: Vec<ValueId> = Vec::new();
             for (bi, blk) in func.blocks.iter().enumerate() {
                 let ob = BlockId(bi as u32);
-                if loop_blocks.contains(&ob)
-                    || (bi < dom.rpo_pos.len() && dom.rpo_pos[bi] == u32::MAX)
-                {
+                if loop_blocks.contains(&ob) {
                     continue;
                 }
                 let dom_by_exit = exit_sole_pred_is_header
                     && bi < dom.rpo_pos.len()
+                    && dom.rpo_pos[bi] != u32::MAX
                     && dom.dominates(exit_t.block, ob);
                 let mut check_op = |op: ValueId| {
                     if body_and_h_insts.contains(&op) {
@@ -4854,7 +4959,7 @@ fn run_runtime_unroll_4x(
         let is_8b_addr_or_u64 = |ty: kfrc_body::TyId| -> bool {
             func.scalar_int_info(ty) == Some((64, false))
                 || (func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
-                    && !matches!(func.types.table.shape(ty), TypeShape::Float { .. }))
+                    && !matches!(func.types.shape(ty), TypeShape::Float { .. }))
         };
         let lhs_v = ValueId(crec.a);
         let rhs_v = ValueId(crec.b);

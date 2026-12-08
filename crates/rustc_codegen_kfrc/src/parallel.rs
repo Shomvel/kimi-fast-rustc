@@ -23,7 +23,18 @@ impl<Token> Drop for FinishAdmission<Token> {
 pub(crate) fn thread_limit() -> Result<usize, String> {
     let limit = std::thread::available_parallelism().map_or(1, usize::from);
     match std::env::var("KFRC_CODEGEN_THREADS") {
-        Err(std::env::VarError::NotPresent) => Ok(limit),
+        Err(std::env::VarError::NotPresent) => {
+            // Avoid massive N*N thread oversubscription when Cargo runs many `rustc` processes
+            // concurrently under its jobserver (`CARGO_MAKEFLAGS` contains `--jobserver`).
+            let under_cargo_jobserver = std::env::var("CARGO_MAKEFLAGS")
+                .map(|v| v.contains("jobserver"))
+                .unwrap_or(false);
+            if under_cargo_jobserver && limit > 4 {
+                Ok((limit / 2).clamp(2, 4))
+            } else {
+                Ok(limit)
+            }
+        }
         Ok(value) => value
             .parse::<std::num::NonZeroUsize>()
             .map(|requested| requested.get().min(limit))

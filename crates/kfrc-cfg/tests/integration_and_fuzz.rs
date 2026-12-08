@@ -4099,3 +4099,218 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
         assert_eq!(eval_machine(&lowered.mfunc, &[0]).unwrap().0, 0, "Option<bool>::Some(true) (1) must compare not-equal to 2");
     }
 }
+
+#[test]
+fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
+    use kfrc_body::fx_hash::HashMap;
+    use kfrc_body::{CastKind, EnumLayout, FieldLayout, TagEncoding};
+    use kfrc_cfg::codegen::encode::encode_x86_64;
+    use kfrc_cfg::codegen::isel::{AluOp, MBlock, MFunc, MInst, PReg, Reg};
+    use kfrc_cfg::ir::{CallingConv, ValueId};
+    use kfrc_cfg::summary::FuncTier;
+    use std::sync::Arc;
+
+    let add_param = |f: &mut Function, ty: TyId| -> ValueId {
+        let idx = f.param_values.len() as u32;
+        let v = f.alloc_inst(
+            InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
+            ty,
+            ValueFact::Unknown,
+        );
+        f.param_values.push(v);
+        f.param_tys.push(ty);
+        v
+    };
+
+    // 1. Shared-base `Arc<RecordedTypes>` overlay: verify niche enum (`Option<&u8>`) lowering,
+    //    overlay `intern_shape` (no TyId collision with base!), and machine execution.
+    {
+        let mut base = RecordedTypes::new();
+        let u8_ty = base.intern(
+            TypeShape::Int { width: IntegerWidth::W8, signed: false },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        let u64_ty = base.intern(
+            TypeShape::Int { width: IntegerWidth::W64, signed: false },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let bool_ty = base.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let ptr_u8 = base.intern(
+            TypeShape::PlaceAddress { pointee: u8_ty },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let opt_ptr = base.intern(
+            TypeShape::Adt { name: "Option<&u8>".into() },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        base.enums.insert(
+            opt_ptr,
+            EnumLayout {
+                tag: Some(FieldLayout { ty: u64_ty, offset: 0 }),
+                encoding: TagEncoding::Niche {
+                    untagged_variant: 1,
+                    niche_variants: 0..=0,
+                    niche_start: 0,
+                },
+            },
+        );
+        base.record_semantic_enum(opt_ptr, vec![0, 1]);
+        base.record_aggregate(
+            opt_ptr,
+            AggregateLayout {
+                fields: vec![],
+                variants: vec![vec![], vec![FieldLayout { ty: ptr_u8, offset: 0 }]],
+            },
+        );
+        let base_arc = Arc::new(base);
+        let mut overlay = RecordedTypes::with_base(Arc::clone(&base_arc));
+        // Intern a new type in the overlay and verify it gets an ID >= base_len (no collision!)
+        let new_ty = overlay.intern_shape(TypeShape::PlaceAddress { pointee: u64_ty });
+        assert!(new_ty.0 >= overlay.base_len());
+        assert!(overlay.enum_layout(opt_ptr).is_some());
+
+        let mut f = Function::new(
+            "shared_base_niche_option",
+            FunctionAbi {
+                args: vec![PassMode::Direct, PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            u64_ty,
+            overlay,
+        );
+        let p_is_some = add_param(&mut f, bool_ty);
+        let p_val = add_param(&mut f, ptr_u8);
+        let bb0 = f.new_block();
+        let bb_some = f.new_block();
+        let bb_none = f.new_block();
+        let bb_join = f.new_block();
+        let opt_param = f.add_block_param(bb_join, opt_ptr);
+
+        f.blocks[bb0.index()].term = Terminator::Branch {
+            cond: p_is_some,
+            then_target: JumpTarget { block: bb_some, args: RangeU32::EMPTY },
+            else_target: JumpTarget { block: bb_none, args: RangeU32::EMPTY },
+        };
+        let (s_some, l_some) = f.push_extra(&[p_val.0]);
+        let v_some = f.append_inst(
+            bb_some,
+            InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, s_some, l_some),
+            opt_ptr,
+            ValueFact::KnownVariant(1),
+        );
+        let a_some = f.push_edge_args(&[v_some]);
+        f.blocks[bb_some.index()].term = Terminator::Goto(JumpTarget { block: bb_join, args: a_some });
+
+        let v_none = f.append_inst(
+            bb_none,
+            InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 0, 0, 0),
+            opt_ptr,
+            ValueFact::KnownVariant(0),
+        );
+        let a_none = f.push_edge_args(&[v_none]);
+        f.blocks[bb_none.index()].term = Terminator::Goto(JumpTarget { block: bb_join, args: a_none });
+
+        let disc = f.append_inst(
+            bb_join,
+            InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, opt_param.0, 0),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        let payload = f.append_inst(
+            bb_join,
+            InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 1, opt_param.0, 0),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        let out = f.append_inst(
+            bb_join,
+            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), disc.0, payload.0),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        f.blocks[bb_join.index()].term = Terminator::Return(Some(out));
+
+        let (mut opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
+        kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
+        let _ = kfrc_cfg::abi::lower_layout(&mut opt_f, &HashMap::default());
+        kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
+        let lowered = lower_to_x86_64(&opt_f);
+        assert_eq!(eval_machine(&lowered.mfunc, &[1, 41]).unwrap().0, 42);
+        assert_eq!(eval_machine(&lowered.mfunc, &[0, 41]).unwrap().0, 0);
+    }
+
+    // 2. `encode.rs` R11 aliasing regression: `AluRR(Sub)` / `AluOverflow(Sub)` / `ShrdImm` / `FloatToInt`
+    //    with `dst == rhs == R11` must never clobber `R11` with `mov r11, r11; mov r11, lhs; sub r11, r11`.
+    {
+        let mf = MFunc {
+            symbol: "r11_alias_encode_check".into(),
+            tier: FuncTier::FastScalar,
+            calling_conv: CallingConv::SysV,
+            blocks: vec![MBlock {
+                label: 0,
+                insts: vec![
+                    // Sub: dst=R11, lhs=Rsi, rhs=R11 -> must emit `neg r11; add r11, rsi` (49 F7 DB 49 01 F3)
+                    MInst::AluRR {
+                        op: AluOp::Sub,
+                        dst: Reg::Phys(PReg::R11),
+                        lhs: Reg::Phys(PReg::Rsi),
+                        rhs: Reg::Phys(PReg::R11),
+                        is_32: false,
+                    },
+                    MInst::AluOverflow {
+                        is_sub: true,
+                        signed: false,
+                        is_32: false,
+                        dst: Reg::Phys(PReg::R11),
+                        ovf: Reg::Phys(PReg::Rax),
+                        lhs: Reg::Phys(PReg::Rdi),
+                        rhs: Reg::Phys(PReg::R11),
+                    },
+                    MInst::ShrdImm {
+                        dst: Reg::Phys(PReg::R11),
+                        lo: Reg::Phys(PReg::Rdi),
+                        hi: Reg::Phys(PReg::R11),
+                        imm: 7,
+                    },
+                    MInst::FloatCastXmm {
+                        kind: CastKind::FloatToInt,
+                        src_bits: 64,
+                        src_signed: true,
+                        dst_bits: 64,
+                        dst_signed: false,
+                        dst: Reg::Phys(PReg::R11),
+                        src: Reg::Phys(PReg::Rax),
+                    },
+                    MInst::Ret { ret_regs: Vec::new() },
+                ],
+                is_cold: false,
+                loop_depth: 0,
+                is_diverging: false,
+            }],
+            vreg_count: 0,
+            remat_consts: HashMap::default(),
+            reg_hints: HashMap::default(),
+            local_frame_bytes: 0,
+            used_callee_saved: Vec::new(),
+            total_frame_bytes: 0,
+            has_calls: false,
+            rbp_as_gpr: false,
+        };
+        let enc = encode_x86_64(&mf);
+        // Must contain `neg r11` (49 F7 DB) + `add r11, rsi` (49 01 F3) and NOT `sub r11, r11` (4D 29 DB)!
+        assert!(
+            enc.bytes.windows(6).any(|w| w == [0x49, 0xF7, 0xDB, 0x49, 0x01, 0xF3]),
+            "expected zero-scratch `neg r11; add r11, rsi` for Sub(d=r11, l=rsi, r=r11)"
+        );
+        assert!(
+            !enc.bytes.windows(3).any(|w| w == [0x4D, 0x29, 0xDB]),
+            "must NOT emit self-cancelling `sub r11, r11`"
+        );
+        // Unsigned u64 FloatToInt must emit `btsq $63, %r11` (49 0F BA EB 3F) instead of clobbering R11!
+        assert!(
+            enc.bytes.windows(5).any(|w| w == [0x49, 0x0F, 0xBA, 0xEB, 0x3F]),
+            "expected `btsq $63, %r11` for unsigned u64 FloatToInt into R11"
+        );
+    }
+}

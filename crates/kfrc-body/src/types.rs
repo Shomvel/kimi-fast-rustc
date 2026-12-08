@@ -108,6 +108,10 @@ impl TypeTable {
         Self::default()
     }
 
+    pub fn lookup(&self, shape: &TypeShape) -> Option<TyId> {
+        self.index.get(shape).copied()
+    }
+
     pub fn intern(&mut self, shape: TypeShape) -> TyId {
         if let Some(id) = self.index.get(&shape) {
             return *id;

@@ -7,7 +7,7 @@
 //! shift instructions and directly uses the high word `hi`!).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape, UnaryOp};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle as _, TypeShape, UnaryOp};
 
 use crate::alias::AliasDomain;
 use crate::ir::{
@@ -242,7 +242,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                         // Narrowing `u128/i128 -> <=64-bit`: only depends on `lo`!
                         (Some((128, _)), Some((dbits, _))) if dbits <= 64 => {
                             if let Some(&(lo, _)) = pair_map.get(&src) {
-                                let res = if dbits == 64 && matches!(func.types.table.shape(ty), TypeShape::Int { width, .. } if width.bits(64) == 64) {
+                                let res = if dbits == 64 && matches!(func.types.shape(ty), TypeShape::Int { width, .. } if width.bits(64) == 64) {
                                     // Direct u64/i64 truncation: cast lo (or zero-cost Copy).
                                     let c = func.alloc_inst(
                                         InstRec::new(
