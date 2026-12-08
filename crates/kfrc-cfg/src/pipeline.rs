@@ -99,7 +99,7 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
                 Opcode::Call => {
                     f(&func.callees[rec.aux as usize].symbol);
                 }
-                Opcode::SymbolAddr => {
+                Opcode::SymbolAddr | Opcode::TlsAddr => {
                     if let Some(target) = func.symbols.get(rec.aux as usize) {
                         f(target);
                     }
@@ -307,7 +307,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         mut summaries,
         mut work_symbols,
         mut internal_symbols,
-        address_taken,
+        mut address_taken,
         mut no_inline_symbols,
         always_inline_symbols,
         hint_inline_symbols,
@@ -787,6 +787,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             shape_dedup += grp.wrappers.len().saturating_sub(1);
             for (wsym, wfn, desc_obj) in grp.wrappers {
                 if let Some(obj) = desc_obj {
+                    for r in &obj.relocations {
+                        address_taken.insert(r.target.clone());
+                    }
                     if harvested_data_syms.insert(obj.symbol.clone()) {
                         merged_data_objects.push(obj);
                     }
@@ -831,6 +834,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             if all_data.as_deref().is_none_or(|m| !m.contains_key(&obj.symbol))
                 && harvested_data_syms.insert(obj.symbol.clone())
             {
+                for r in &obj.relocations {
+                    address_taken.insert(r.target.clone());
+                }
                 merged_data_objects.push(obj.clone());
             }
         }
@@ -882,6 +888,13 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     if !icf_redirect.is_empty() {
         for enc in encoded_map.values_mut() {
             for reloc in &mut enc.relocations {
+                if let Some(canon) = icf_redirect.get(&reloc.target) {
+                    reloc.target = canon.clone();
+                }
+            }
+        }
+        for obj in &mut merged_data_objects {
+            for reloc in &mut obj.relocations {
                 if let Some(canon) = icf_redirect.get(&reloc.target) {
                     reloc.target = canon.clone();
                 }
