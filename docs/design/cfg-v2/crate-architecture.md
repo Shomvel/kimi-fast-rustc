@@ -67,7 +67,7 @@ flowchart TD
 | 铁律 | 实现方式 | 收益 |
 | :--- | :--- | :--- |
 | **`kfrc-cfg-regalloc` 零 IR / 零 ISA 依赖** | 仅依赖 `std`（可选仅依赖 `kfrc-body` 的 `FxHash`），不依赖 `kfrc-cfg-ir` 或 `kfrc-cfg-x64` | 任何 x64 改动不触发 9.7K 行 Wimmer 重编译；未来 `kfrc-cfg-arm64` 直接复用 |
-| **`kfrc-cfg-x64` 仅经校验封口门消费 `&LirFunction` 且零优化器依赖** | 不依赖 `kfrc-cfg-opt`；公开入口仅接受 `&LirFunction`（内部 `FunctionData` 私有，唯一构造门 `LirFunction::try_seal` 强过 `verify_lir`；原 `kfrc_cfg_ir::abi::{SYSV_ARG_REGS, SYSV_RET_REGS}` 迁入 `kfrc-cfg-x64` 消除反向依赖）。*注：因 `SirFunction`/`LirFunction`/16B `Opcode` 共享在 `kfrc-cfg-ir`，不宣称字面符号不可见，而是由“入口类型检查 + `try_seal` 校验门”双保险保证合法 L-IR 才能进入后端，验收以编译失败用例与非法 S-IR opcode 拒绝用例为准* | 杜绝误传 `&SirFunction`、杜绝绕过 `MachineLoweringPhase`、杜绝在 `isel` 出现高阶语义补丁 |
+| **`kfrc-cfg-x64` 仅经校验封口门消费 `&LirFunction` 且零优化器依赖** | 不依赖 `kfrc-cfg-opt`；公开入口仅接受 `&LirFunction`（内部 `FunctionData` 私有，唯一构造门 `LirFunction::try_seal` 强过 `verify_lir`；原 `kfrc_cfg_ir::abi::{SYSV_ARG_REGS, SYSV_RET_REGS}` 迁入 `kfrc-cfg-x64` 消除反向依赖）。*注：因 `SirFunction`/`LirFunction`/16B `Opcode` 共享在 `kfrc-cfg-ir`，不宣称字面符号不可见，而是由“入口类型检查 + `try_seal` 校验门”双保险保证合法 L-IR 才能进入后端，验收包括编译失败用例与 release 中编辑后重封口拒绝非法 opcode/边实参* | 杜绝误传 `&SirFunction`、杜绝绕过 `MachineLoweringPhase`、杜绝在 `isel` 出现高阶语义补丁 |
 | **`kfrc-cfg-opt` 与 `kfrc-cfg-x64` 完全解耦** | 两者互不依赖，处于 Cargo Tier 2 并行编译；**核心 6 个编译器 crate（`body`/`regalloc`/`ir`/`opt`/`x64`/`cfg`）严格维持零第三方依赖**（并行走 `ParExecutor` trait + `std::thread::scope`，位标志手写 `u16`；仅外围 ELF 发射 crate `kfrc-object` 保留 `object = "0.36"`） | 中端与后端开发构建并行化；核心链路零外部依赖拖慢冷编译；中端绝不会偷偷引入 x64 寄存器/帧假设 |
 | **`kfrc-cfg-ir` 零优化启发式、零全程序状态** | 把 `abi.rs` 移入 `kfrc-cfg-opt::lowering`，把 `compute_module_fnattrs`/`MergeFunctions`/`SafeICF` 从 `summary.rs` 移入 `kfrc-cfg::program` | `kfrc-cfg-ir` 从 11.6K 瘦身为核心 IR + Builder + Verifier + Interpreter，变更频率骤降 |
 | **`kfrc-cfg::program` 独占全程序符号图** | 所有跨函数/跨 crate 集合收口到 `ProgramGraph`（并停用 `kfrc-object` 无条件 ICF、以 `ProgramDataView` 取代 `Function::data_objects`），`rustc_codegen_kfrc` 只负责提供本地 `InMemCrateUnit` 与上游依赖清单 | 根治 18+ 散装集合同步漏改与双重 ICF 破坏函数指针身份，且无需多拆一层薄门面 crate |
@@ -77,13 +77,13 @@ flowchart TD
 
 ## 3. 各 Crate 内部模块结构明细
 
-### 3.1 `crates/kfrc-body`（保持稳定，仅增 `TypeShape::Simd`）
+### 3.1 `crates/kfrc-body`（新增 `TypeShape::Simd`，由 owner 导入类型）
 ```text
 crates/kfrc-body/src/
 ├── lib.rs
 ├── body.rs          # TypedBody, Rvalue, SimdOp (复用 73 变体, 修 imm-shift arity() == 1)
 ├── types.rs         # TypeTable, TypeShape::Simd { element: TyId, lanes: u16, nominal: Option<String> }
-├── oracle.rs        # TypeOracle, RecordedTypes (含 vectors, enums, aggregates)
+├── oracle.rs        # TypeOracle, RecordedTypes (私有 overlay；owner 负责发号、记录导入与查询)
 ├── scalar_range.rs  # ScalarRange 区间代数
 ├── code.rs          # EncodedFunction, DataObject, Relocation, SymbolBinding
 └── fx_hash.rs
@@ -100,7 +100,7 @@ crates/kfrc-cfg-ir/src/
 │   └── function.rs  # FunctionData、Block、Terminator、StackSlot、细粒度语义 mutator、
 │                    #   统一 for_each_term_operand / peel_copy_cast
 ├── stage.rs         # 零开销阶段封装: SirFunction(FunctionData) / LirFunction(FunctionData)
-│                    #   LirFunction::try_seal(data) 强制过 verify_lir(含 simd_legality 特征门禁), mutate_lir 受控闭环修改
+│                    #   LirFunction::try_seal(data) 强制过 verify_lir(含 simd_legality 特征门禁), 一般编辑消费封口，最后一个写者后重新 try_seal
 ├── target_features.rs # TargetFeatureSet (64-bit 位图 + 未知特征保序集合) 与 simd_legality 矩阵
 ├── simd.rs          # 3 个静态形态向量 op (VecUnary / VecBinOp / VecOp3, 统一 SimdOp::to_payload())
 ├── alias.rs         # AliasDomain + 统一指针基址偏移追踪 (trace_base_offset / trace_slot_offset / trace_indexed_offset)
@@ -110,7 +110,7 @@ crates/kfrc-cfg-ir/src/
 ├── build/           # 按职责拆出原 3.8K 行 build.rs (TypedBody → SirFunction 构建器)
 │   ├── mod.rs       # build_function 骨架、SSA 参数/块构造、返回值与错误类型
 │   ├── slots.rs     # can_be_pure_ssa、classify_slot_locals 与位图逃逸分析
-│   ├── place.rs     # place_address_with_meta、read_discriminant_from_addr 与投影读写
+│   ├── place.rs     # place_address_with_meta、read_discriminant_from_addr 与投影读写；维护 metadata 种类、元素步长与字节偏移（L48）
 │   ├── rvalue.rs    # lower_rvalue、聚合/枚举与一等 SSA Vec* 构造
 │   └── stmt.rs      # lower_statement、lower_terminator_prefix 与 lower_inline_asm
 ├── verify.rs        # verify_sir(&SirFunction) + verify_lir(&LirFunction)
@@ -139,7 +139,7 @@ crates/kfrc-cfg-opt/src/
 │   ├── block_param_opt.rs # 从原 2.2K 行 cfg_simplify.rs 拆出: 块参数窄化、常量比较折叠与冗余块参数消除
 │   ├── gvn.rs           # V8 ValueNumberingReducer (支配树作用域 GVN, 覆盖纯 VecUnary/VecBinOp/VecOp3)
 │   ├── load_elim.rs     # V8 LateLoadEliminationReducer (AliasDomain + 多前驱 MemCache)
-│   ├── dse.rs           # 收口 DSE 模块: 统一 dead_slot_dse (S-IR/L-IR 共用, 含 IndexAddr/Cast/CopyBytes/size=0) + 块内 straight_line_overwrite_dse
+│   ├── dse.rs           # 收口 DSE 模块: 统一 dead_slot_dse (S-IR/L-IR 共用, 含 IndexAddr/Cast/CopyBytes/显式退役槽) + 块内 straight_line_overwrite_dse
 │   ├── store_coalesce.rs# 相邻写合并: Copy-Pair (跨 Load) 与 Const/Splat/Endian (别名 Load flush), dse 后置 + Cleanup 后置
 │   ├── memcpy_opt.rs    # copy_fwd (新增 Opcode::Load 转发!) / sret_nrvo / narrow_inplace (退役 simd_wide_build_in_place)
 │   ├── switch_lut.rs    # 原 scalar_ext.rs 拆出: 晚段稠密 Switch 查表降级 (返回 Vec<DataObject>, 含 crate_id)
@@ -164,7 +164,7 @@ crates/kfrc-cfg-opt/src/
 │   ├── idiom.rs     # memcpy/memset 循环惯用法识别
 │   └── bump.rs      # 后增指针偏移重写 (原 loop_ext.rs 拆出, FxHashMap)
 └── lowering/        # 唯一单向边界: SirFunction → LirFunction (对标 V8 MachineLoweringPhase)
-    ├── mod.rs       # lower_sir_to_lir(SirFunction) -> LirFunction (零分配 &RecordedTypes, 去死 summaries 参数 + try_seal)
+    ├── mod.rs       # lower_sir_to_lir(SirFunction) -> Result<LirFunction, VerifyError> (零分配 &RecordedTypes, 去死 summaries 参数 + try_seal)
     ├── abi_lower.rs # MakeVariant/Field/UpdateField/MakeAggregate(含 Load 物化)/BoundsCheck(无符号切分)/HeapAlloc/3参HeapFree/Slice
     ├── legalize.rs  # i128 合法化 (配合 post_lir::lir_cleanup 死半字与轻量代数/常量折叠)
     ├── post_lir.rs  # 极简 3 步: 1) lir_cleanup (Copy/PackWords/2-way Switch/死半字+轻量代数折叠/共享 dead_slot_dse)
@@ -200,11 +200,11 @@ crates/kfrc-cfg-x64/src/
 │                    #   LoadFloat/StoreFloat, 拆分的 FloatCast*, MInlineAsm(含 xmm_clobber_mask)
 ├── isel/            # 纯指令选择 (净删 ~2,800 行手工向量缓存!)
 │   ├── mod.rs       # 含原 isel/xmm.rs:501-862 迁回的通用标量/ABI 辅助与 SYSV_ARG_REGS/SYSV_RET_REGS
-│   ├── slots.rs     # 仅保留栈槽着色 assign_colored_slot_offsets (~530 行, 含 max_local_slot_align) 与 Bank-1 死定义消除 (删 LoopVecPlan/LoopXmmPlan)
+│   ├── slots.rs     # 仅保留栈槽着色 assign_colored_slot_offsets (~530 行, 提供 max_local_slot_align；frame 另合入各调用对齐要求) 与 Bank-1 死定义消除 (删 LoopVecPlan/LoopXmmPlan)
 │   ├── block.rs     # 函数入口参数绑定与基本块选择驱动 (无 detour)
 │   ├── terminator.rs# 从原 1.8K 行 block.rs 拆出: 终结符 lowering、跳转表与 emit_edge_copies
 │   ├── inst.rs      # 从原 2.7K 行 inst.rs 瘦身: 纯标量算术/比较/位操作选择 (零高阶 S-IR 分支!)
-│   ├── call.rs      # 从原 inst.rs 拆出: Direct/Indirect/TailCall 与 SysV ABI 参数/返回 marshaling (含 PassMode::Vector(32/64) & >8 栈参)
+│   ├── call.rs      # 从原 inst.rs 拆出: Direct/Indirect/TailCall 共用 SysV CallLayout（参数/返回、变参 %al、宽栈参及其绝对对齐）
 │   ├── mem.rs       # 从原 inst.rs 拆出: Load/Store/Atomic 与 lower_copy_bytes (VReg 化)
 │   ├── inline_asm.rs# 从原 inst.rs 拆出: lower_inline_asm_inst (~350 行)
 │   ├── simd.rs      # 纯 VReg VecUnary/VecBinOp/VecOp3 + 单用 rhs_mem 融合
@@ -212,15 +212,15 @@ crates/kfrc-cfg-x64/src/
 ├── ra_bridge/       # 从原 3.3K 行 wimmer/bridge.rs 拆出 (对标 V8 LiveRangeConnector + GapResolver)
 │   ├── mod.rs       # 入口 allocate_registers_wimmer、RegEnv、RematKind、Bank 0/1 映射 (缓存 KFRC_DUMP_WIMMER)
 │   ├── pre_ra.rs    # normalize_cfg (临界边拆分 + 热冷 RPO)、fuse_add_carry_adc、expand_fixed_ops (含 InlineAsmRendered in/out)
-│   ├── ssa.rs       # 感知 Bank 0/1 的 construct_strict_ssa、compute_idom 与 emit_phys_parallel_copy
-│   ├── frame.rs     # RSP 向上 / RBP 向下 spill_disp + 动态帧重对齐 4 不变量 (外发栈参预留/lea rsp 恢复/max_align 对齐/仅负偏移重写)
+│   ├── ssa.rs       # construct_strict_ssa、compute_idom 与 emit_phys_parallel_copy（区分 ABI 入口值、显式 undef 和软 hint）
+│   ├── frame.rs     # RSP 向上 / RBP 向下 spill_disp + 动态帧重对齐 4 不变量 (外发栈参预留/lea rsp 恢复/按局部与出参共同要求对齐/仅负偏移重写)
 │   ├── gap_resolver.rs # Edit 展开: 强制非对齐 vmovdqu/vmovdqu64, 8B Float, Stack->Stack 拷贝, RematBase live R11 保护
 │   └── operands.rs  # 集中 MInst 操作数表: push_inst_operands (含非交换 SSE2/SHA-NI EarlyDef)、apply_inst_allocs、统一 visit/rewrite
 ├── post_ra/
 │   ├── mod.rs
 │   ├── peephole.rs  # 纯 GPR PReg(0..15) 窥孔优化 (同步 StoreFloat 失效 mem_cache)
-│   ├── post_cfg.rs  # 死溢出消除 (接入 LoadFloat/StoreFloat) + uses_wide_vec && func_allows_avx && !ret_is_wide_vec 尾声判断
-│   └── shrink_wrap.rs # !uses_wide_vec 且 max_local_slot_align <= 16
+│   ├── post_cfg.rs  # 死溢出消除 (接入 LoadFloat/StoreFloat)、尾合并后跨块 EFLAGS + uses_wide_vec && func_allows_avx && !ret_is_wide_vec 尾声判断
+│   └── shrink_wrap.rs # !uses_wide_vec 且 frame_align <= 16
 ├── codegen/         # 从原 2.8K 行 encode.rs 按指令域拆出 (保留 6 处 VEX/EVEX 多参签名不强套 struct)
 │   ├── mod.rs
 │   ├── encode.rs    # 帧序言/尾声、动态重对齐、分支松弛、跳转表与主分发循环

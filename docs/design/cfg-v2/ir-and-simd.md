@@ -28,7 +28,8 @@ pub enum TypeShape {
     },
 }
 ```
-辅助约束与 5 处 `TyId` / 前端联动改造点：
+`TyId`、布局与前端须共同维持以下约束：
+- **类型编号属于发号的 `RecordedTypes`（L47）**：[基线的 overlay](../../../crates/kfrc-body/src/oracle.rs#L406) 暴露本地表，绕过 owner 得到的 0 可能在 owner 中指向另一种类型。收起可变表和侧表；生产者经 owner intern、查询和导入。跨表导入递归 remap 子类型，并迁移布局、union、`MaybeUninit`、validity 等记录。仅同一共享 base 的公共前缀可原样复用编号；范围检查验证不了来源。owner 信息停在导入边界，无需扩宽 `InstRec`。
 - **严格区分 `is_vector` 与 `vec_width_bits`**：[oracle.rs:349-355](../../../crates/kfrc-body/src/oracle.rs#L349-L355) 的 `SemanticTypes::is_vector(ty)` 对所有 `BackendRepr::SimdVector`（含 64-bit `f16x4`/`i8x8`）均返回 `true`；而一等 SSA `TypeShape::Simd` 仅允许 `total_bits ∈ {128, 256, 512}`（其余非常规 `#[repr(simd)]` 仍走 `Adt` / 内存表示），`kfrc-cfg-ir` 提供统一查询 `func.vec_width_bits(ty) -> Option<u16>`（仅返回 `Some(128 | 256 | 512)`）；
 - **`rustc_codegen_kfrc` 128-bit SIMD 转换全量切换至 `TypeShape::Simd`（P0 漏项补全）**：当前 [x86.rs:793-795,995](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/x86.rs#L793-L795)、[lanes.rs:93-141](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/simd/lanes.rs#L93-L141)、[numeric.rs:178-198](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/simd/numeric.rs#L178-L198)、[masks.rs:84-88](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/simd/masks.rs#L84-L88)、[shuffle.rs:144-152](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/simd/shuffle.rs#L144-L152) 全部把 128-bit 向量先 `Transmute` 成 `tcx.types.u128`（`TypeShape::Int { W128 }`）再发 `Rvalue::Simd128`。在 `cfg v2` 按 `vec_width_bits(ty)` 区分 Bank 1 与 `legalize_i128` 后，所有这些生产者必须改为直接产出 `TypeShape::Simd`（或合成 `Vec128`），否则会被 `legalize_i128` 误拆成 GPR 对或被 `verify_sir` 拒绝；
 - **补齐 3 处嵌套 `element: TyId` 管道**：
@@ -36,6 +37,11 @@ pub enum TypeShape {
   2. [kfrc-body/src/oracle.rs:710-773](../../../crates/kfrc-body/src/oracle.rs#L710-L773) `RecordedTypes::describe` 与 `size_align` 回退须显式匹配 `TypeShape::Simd { element, .. }` 并经 `self.base` 解析 `element`（防止 `base.is_some()` 时索引错表 OOB panic）；
   3. [rustc_codegen_kfrc/src/convert/types.rs:212-278](../../../crates/rustc_codegen_kfrc/src/convert/types.rs#L212-L278) 须在 intern `TypeShape` 前先查询 `BackendRepr::SimdVector` 与 `size ∈ {16, 32, 64}`（SIMD 元素均为标量，无递归环）；
 - **与 `sroa.rs` / `LoadElimReducer` 位兼容协同**：由于 `__m256i`、`i8x32`、`u8x32` 保留了不同 `TyId`，[forward/sroa.rs:923-931, 1005-1015](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1005-L1015) 两处 `types_compatible` 与 [forward/reduce.rs:1422-1430](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L1422-L1430) `MemLocKey` 均须对**同总位宽的 `TypeShape::Simd`** 放行位兼容（bit-compatible）读写与转发，确保 `core::arch` 中跨 `transmute` 读写同一局部槽或内存地址的 AVX2 代码可被 SROA 与 `LoadElim` 完整优化。
+
+**值替换与地址投影的契约：**
+
+- **SSA 替换（L41）**：S-IR 的裸 `Copy`、边实参和返回值默认要求同一 owner 下的语义类型一致。寄存器 bank 只约束存放位置。窄化、扩展和不同语义类型间的位重解释必须显式；同宽 SIMD 转发可省内存往返，但须给结果目标类型并重算或丢弃失效的 facts。L-IR 搬运校验物理宽度、lane 形状与已承诺的高位扩展；函数对外的传参仍由 `FnAbi` 决定。编码和解码共享 opcode 专用的操作数位置，例如 [`Select` 的条件在 `aux`](../../../crates/kfrc-cfg-ir/src/ir.rs#L920)，避免读写双方都拿到合法却不同义的索引。
+- **Place 投影（L48）**：[地址构造](../../../crates/kfrc-cfg-ir/src/build.rs#L3299) 返回与 pointee 匹配的元数据种类，例如 `Thin`、`SliceLen(value)`、`VTable(value)`。嵌套解引用和子切片逐步传递或更新元数据；长度为零是合法值，缺失所需元数据则拒绝降级。元素下标按已知布局换算为字节偏移，检查步长和偏移能否装入 IR 字段；未知布局不得猜 1 或 8。ZST 的已知步长为 0，可取址 ZST 仍须满足引用的非空与对齐，不要求不同对象地址互异。
 
 ### 1.2 16B `InstRec` 下的 3 向量操作码精简设计（保持 `uses_extra_slice` 纯静态 + 单一 `SimdOp` 编码）
 
@@ -52,7 +58,7 @@ pub enum TypeShape {
 **操作码与 Arity 一致性约束（P1 审计补全）**：
 - 同步修正 [kfrc-body/src/body.rs:629](../../../crates/kfrc-body/src/body.rs#L629) `Simd128Op::arity()`：当前 `ShrU16Imm`/`Shl16Imm`/`ShrU32Imm`/`ShrU64Imm` 的 `arity()` 返回 **`2`**（与其 `is_unary_imm_shift()` 矛盾），须统一改为 **`1`** 并同步清理 `convert/calls.rs` 冗余哑参；`verify_sir` 仅需一行断言 `op.arity() == expected_arity(rec.op)` 即可保证 100% 一致；
 - **显式处理非对称宽度与跨 Bank 向量指令**：`VecUnary(Splat*)`（GPR→Vec）、`VecUnary(Bitmask*)`（Vec→GPR）、`VecBinOp(Shl32)`（`(Vec, GPR)→Vec`）；`VcvtPh2Ps` 与 `VcvtPs2Ph` 当前实现为 `Vec128→Vec128`（[body.rs:447](../../../crates/kfrc-body/src/body.rs#L447)，256-bit 走双 128-bit 拆分），若同时支持 256-bit 硬件形态，须分别按 `dst_ty`（`Vec128→Vec128` vs `Vec128→Vec256`）与 `src_ty`（`Vec128→Vec128` vs `Vec256→Vec128`）消歧。`verify_sir`、`isel/simd.rs` 与 `ra_bridge` 须分别按 `func.ty(op)` 与 `func.ty(dst)` 推导各操作数 `RegClass`，**绝不可假设输入输出宽度恒等**；
-- **机器表示合法性矩阵（`op × width × target_features`）与校验时机（P0 修正）**：逻辑上的 `Vec128`/`Vec256`/`Vec512` 并不保证目标 CPU 支持每条操作（例如 [numeric.rs:117-142, 170-189](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/simd/numeric.rs#L117-L142) 对宽运算已有白名单与 128-bit 分块回退，而 [encode.rs:2517-2542](../../../crates/kfrc-cfg-x64/src/encode.rs#L2517-L2542) 与 [encode.rs:2649](../../../crates/kfrc-cfg-x64/src/encode.rs#L2649) 对未支持的 512/256-bit 操作会直接 `unreachable!`）。由统一表驱动查询 `simd_legality(op, width_bits, effective_features)` 返回三态 **`Native` / `SplitToNarrower(128 | 256)` / `Reject`**（详见 [backend-wimmer-x64.md](backend-wimmer-x64.md) §2.4）。**关键时机约束**：[convert/calls.rs:202-306](../../../crates/rustc_codegen_kfrc/src/convert/calls.rs#L202-L306) 中 `httparse::match_header_value_char_32_avx` 等 `#[inline(always)]` helper 自身并无 `avx2` 属性，靠内联进 `#[target_feature(enable = "avx2")]` caller 继承特征；因此 **`verify_sir` 仅校验结构/arity/位宽合法性**，**`simd_legality(..., effective_features)` 特征硬门禁在内联之后的 `verify_lir`（面向实际待发射函数）强制拦截**，确保既不误杀 `httparse` helper，又绝不让非法 `(op, width, features)` 流入 `encode.rs`。
+- **机器表示合法性矩阵（`op × width × target_features`）与校验时机（P0 修正）**：逻辑上的 `Vec128`/`Vec256`/`Vec512` 并不保证目标 CPU 支持每条操作（例如 [numeric.rs:117-142, 170-189](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/simd/numeric.rs#L117-L142) 对宽运算已有白名单与 128-bit 分块回退，而 [encode.rs:2517-2542](../../../crates/kfrc-cfg-x64/src/encode.rs#L2517-L2542) 与 [encode.rs:2649](../../../crates/kfrc-cfg-x64/src/encode.rs#L2649) 对未支持的 512/256-bit 操作会直接 `unreachable!`）。由统一表驱动查询 `simd_legality(op, width_bits, effective_features)` 返回三态 **`Native` / `SplitToNarrower(128 | 256)` / `Reject`**（详见 [backend-wimmer-x64.md](backend-wimmer-x64.md) §2.4）。**关键时机约束**：[convert/calls.rs:202-306](../../../crates/rustc_codegen_kfrc/src/convert/calls.rs#L202-L306) 中 `httparse::match_header_value_char_32_avx` 等 `#[inline(always)]` helper 自身并无 `avx2` 属性，靠内联进 `#[target_feature(enable = "avx2")]` caller 继承特征；因此 **`verify_sir` 校验结构、语义类型、arity 与位宽**，**`simd_legality(..., effective_features)` 特征硬门禁在内联之后的 `verify_lir`（面向实际待发射函数）强制拦截**，确保既不误杀 `httparse` helper，又绝不让非法 `(op, width, features)` 流入 `encode.rs`。
 
 **未初始化 / 全零宽向量常量**：
 - 现状 `ConstData` 仅有 `Scalar(u128) | ZeroSized | SymbolAddress`，且 `build.rs:1462-1473` 与 `sroa.rs:1210-1219` 对未初始化纯 SSA 局部槽发 `Const(Scalar(0))` + `ValueFact::Const(0)`。
@@ -102,7 +108,7 @@ pub enum TypeShape {
 ### 2.1 编译期类型隔离、`InstTable` 封装与跨 Crate 密封构造协议
 
 **审计修复（P0 + 细粒度审查 Dim 2.4/4.1）**：
-1. `SirFunction` / `LirFunction` 定义在 `kfrc-cfg-ir`，而 `lower_sir_to_lir` 位于外部 crate `kfrc-cfg-opt::lowering`，Rust 的 `pub(crate)` 不能跨 crate 构造 `LirFunction`；同时 `post_lir` 与 `kfrc-cfg::program`（`MergeFunctions`/`FastPathSplit`）还需要可变修改 `LirFunction`；
+1. `SirFunction` / `LirFunction` 定义在 `kfrc-cfg-ir`，而 `lower_sir_to_lir` 位于外部 crate `kfrc-cfg-opt::lowering`，Rust 的 `pub(crate)` 不能跨 crate 构造 `LirFunction`；同时 `post_lir` 与 `kfrc-cfg::program`（`MergeFunctions`/`FastPathSplit`）还需要可编辑的 L-IR 数据；
 2. 现 [ir.rs:581-587](../../../crates/kfrc-cfg-ir/src/ir.rs#L581-L587) 直接把三条平行数组 `pub insts`/`pub tys`/`pub facts` 与 `pub stage: IrStage` 暴露为 `pub` 字段，易破坏长度对齐与阶段不变量。
 
 **正确设计（零开销 Newtype + `InstTable` SoA 封装 + 校验封口门）**：
@@ -123,25 +129,23 @@ impl Deref for SirFunction { type Target = FunctionData; ... }
 impl Deref for LirFunction { type Target = FunctionData; ... }
 
 impl LirFunction {
-    /// 唯一跨 Crate 构造门：内部强制通过 `verify_lir`（release 可经 `seal_verified` +
-    /// `debug_assert!(verify_lir(&data).is_ok())`），绝不允许未降级 S-IR 绕过。
+    /// release 与 debug 共用；失败不产生可交给 isel 的 LirFunction。
     pub fn try_seal(data: FunctionData) -> Result<Self, VerifyError> {
         verify_lir_data(&data)?;
         Ok(Self(data))
     }
 
-    /// 供 `post_lir` / `MergeFunctions` / `FastPathSplit` 进行受控原地变更，
-    /// 闭包退出时在 `KFRC_VERIFY=1` 或 debug 模式下自动复验 `verify_lir`。
-    pub fn mutate_lir<R>(&mut self, f: impl FnOnce(&mut FunctionData) -> R) -> R { ... }
+    /// 一般编辑消费封口；可在同一份数据上连续编辑，再统一 try_seal。
+    pub fn into_unsealed(self) -> FunctionData { self.0 }
 }
 
 // 唯一公开降级入口：定义在 kfrc-cfg-opt::lowering（直接零分配查询 &RecordedTypes，移除生产未用的 summaries 参数；FunctionData 自 Stage 1 起携带 target_features: TargetFeatureSet 供 verify_lir 查表）
-pub fn lower_sir_to_lir(sir: SirFunction) -> LirFunction;
+pub fn lower_sir_to_lir(sir: SirFunction) -> Result<LirFunction, VerifyError>;
 ```
 
 - **类型隔离边界的诚实界定（审查修订）**：因为 `SirFunction`、`LirFunction` 与共享 16B `Opcode` 同处 `kfrc-cfg-ir`（避免为只读视图再拆一套重复 IR 存储 crate），`kfrc-cfg-x64` 在词法上仍可见 `kfrc_cfg_ir::SirFunction` 与共享 `Opcode` 枚举，**并不宣称字面上的符号不可见**。实际由类型系统与校验器共同强制的两条硬保证为：
   1. **编译期入口类型安全**：`kfrc-cfg-x64` 的所有公开入口仅接受 `&LirFunction`（绝不接受 `&SirFunction` 或裸 `&FunctionData`），且 `kfrc-cfg-x64` 不依赖 `kfrc-cfg-opt`；
-  2. **经校验的唯一封口门**：`LirFunction` 的内部 `FunctionData` 字段私有，只能通过 `LirFunction::try_seal`（强制经 `verify_lir_data` 拒绝一切高阶 S-IR 操作码）构造，并通过 `LirFunction::mutate_lir` 在 `debug`/`KFRC_VERIFY=1` 下闭环复验；
+  2. **经校验的唯一封口门（L49）**：`LirFunction` 不提供 `DerefMut` 或通用可变借用。任何能改 opcode、类型或边实参的编辑都须消费封口；最后一个写者结束后，`try_seal` 同时校验 L-IR 合法性、类型、支配与边实参，成功后才能交还后端。调试开关只增加中途检查。无需每次改写都全图校验。
   - *（可选增强权衡：若未来确有字面符号不可见需求，可将 `LirFunction` 只读视图单独抽成 `kfrc-cfg-lir`，使 `kfrc-cfg-x64` 彻底不依赖 `SirFunction`。）*
 - 原 [kfrc-cfg-x64/src/isel/mod.rs:20](../../../crates/kfrc-cfg-x64/src/isel/mod.rs#L20) 引用的 `SYSV_ARG_REGS` / `SYSV_RET_REGS` 随迁移归位 `kfrc-cfg-x64`，避免产生 `x64 -> opt` 反向依赖。
 
@@ -153,11 +157,13 @@ pub fn lower_sir_to_lir(sir: SirFunction) -> LirFunction;
 | **`Load` / `Store`（含 `Vec`）、`VecUnary` / `VecBinOp` / `VecOp3`** | ✅ | ✅ | 一等 SSA 向量贯穿 L1/L2，彻底废弃旧内存型 `SimdWide` 与 `Simd128` |
 | `MakeVariant` / `Discriminant` / `VariantPayload` / `Field` / `MakeSlice` / `SlicePtr` / `SliceLen` | ✅ | ❌ | 沿用现有 `abi.rs` 降级；**修正**：`MakeVariant` 不再遗留未降级的 `MakeAggregate`（并顺手修 [abi.rs:146-206](../../../crates/kfrc-cfg-ir/src/abi.rs#L146-L206) 16B Niche 枚举多拼 tag 字的既有 bug）；`VariantPayload`/`Field` 修复 32B/64B 截断，且对 `TypeShape::Simd` 子字段 `Field` 经临时槽 `Store` + `Load(slot + off)` 降级（禁发 `ExtractWord`） |
 | **`UpdateField`**（原计划遗漏！） | ✅ | ❌ | **新增降级**：此前在 `abi.rs` 与 `isel` 两边均缺失（静默丢弃！）；在 `abi_lower.rs` 按布局降级为 2-word `PackWords(ExtractWord, new_val)` 或 **`StackSlot` + `Store(base)` + 字段 `Store(off, new_val)` + 末尾 `Load(slot) -> ty` 物化 SSA 值** |
-| **`MakeAggregate`** | ✅ | ❌ | **按 rustc Layout / ABI 精确分类降级（含末尾 SSA 物化）**：**绝不能仅按非 ZST 字段个数决定 `PackWords`**（反例：`#[repr(C)] { a: u32, b: u32 }` 仅 8B、字段偏移 `0/4`，而 [isel/inst.rs:1058-1063](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L1058-L1063) 的 `PackWords` 会按两个 64-bit 机器字打包！）。沿用 [build.rs:834-880](../../../crates/kfrc-cfg-ir/src/build.rs#L834-L880) 布局判定：`size == 0` → `Const(ZeroSized)`；经确认的单标量 0 偏移全覆盖布局 → `Copy`；**仅当 rustc 布局确为 2-word `ScalarPair`（字段偏移精确为 `(0, 8)` 且各自匹配字宽）时才发 `PackWords`**；其余一切紧凑子字布局（如 `{ u32, u32 }`）、带填充布局及 `>=3` 字段聚合一律降为 **`StackSlot` + 精确偏移字段 `Store` + 末尾 `Load(slot_addr) -> dst_ty`（9..=16B 非 SIMD 为 `PackWords(Load(+0), Load(+8))`）物化原 SSA 值**（顺便修复现 [isel/inst.rs:2066-2097](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L2066-L2097) 仅按两字保留前两字段的问题） |
+| **`MakeAggregate`** | ✅ | ❌ | **按 rustc Layout / ABI 精确分类降级（含末尾 SSA 物化）**：**绝不能仅按非 ZST 字段个数决定 `PackWords`**（反例：`#[repr(C)] { a: u32, b: u32 }` 仅 8B、字段偏移 `0/4`，而 [isel/inst.rs:1058-1063](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L1058-L1063) 的 `PackWords` 会按两个 64-bit 机器字打包！）。沿用 [build.rs:834-880](../../../crates/kfrc-cfg-ir/src/build.rs#L834-L880) 布局判定：`size == 0` → `Const(ZeroSized)`；单标量 0 偏移全覆盖布局 → 经 L41 验证的搬运（语义类型不同时显式重解释）；**仅当 rustc 布局确为 2-word `ScalarPair`（字段偏移精确为 `(0, 8)` 且各自匹配字宽）时才发 `PackWords`**；其余一切紧凑子字布局（如 `{ u32, u32 }`）、带填充布局及 `>=3` 字段聚合一律降为 **`StackSlot` + 精确偏移字段 `Store` + 末尾 `Load(slot_addr) -> dst_ty`（9..=16B 非 SIMD 为 `PackWords(Load(+0), Load(+8))`）物化原 SSA 值**（顺便修复现 [isel/inst.rs:2066-2097](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L2066-L2097) 仅按两字保留前两字段的问题） |
 | **`BoundsCheck`** | ✅ | ❌ | **中块 CFG 切分降级**：拆为无符号 **`BinOp(Lt, idx, len)`（显式 `flags = inst_flags::NONE`）** + `Branch(cont_bb, shared_trap_bb)`（见 §2.3），同时根治当前 `isel/inst.rs:1047-1057` 只 `CmpRR` 漏发 trap 的现存 bug |
-| **`HeapAlloc` / `HeapFree`** | ✅ | ❌ | **保留完整 `Layout(size, align)` + 同步更新全部 7+ 处 S-IR 消费者（P0 审查修正）**：基线 [build.rs:2691-2711](../../../crates/kfrc-cfg-ir/src/build.rs#L2691-L2711) 遇到三参 `__rust_dealloc(ptr, size, align)`（注：目前 `build.rs:2198` 仅拦截 `Callee::Intrinsic`，真实 MIR 中为 `Callee::Function`）时丢弃了第 3 参数 `align`；且 [loops/mod.rs:216-232](../../../crates/kfrc-cfg-opt/src/loops/mod.rs#L216-L232) Perceus 复用未核验 `align`。**修复**：`HeapFree` 改为 `uses_extra_slice = true` 保存 `[ptr, size, align]`（**必须同步更新全部直接读 `rec.a`/`rec.b` 的消费者**：`ir.rs:208,915,977`、`dump.rs:174`、`summary.rs:259,1855,2089`、`forward/reduce.rs:2608`、`devirt.rs:450`、`loop_ext.rs:132,1151`、`scalar_ext.rs:88,1711,2015`、`module_opt.rs:209,1551`、以及“冻结”的 `loops/mod.rs:317` `run_heap_to_stack_elision` 与 `run_heapfwd`，并顺手修复 `run_heap_to_stack_elision:324` 派生 `FieldAddr`/`IndexAddr` 未入 `ptr_set` 与 `run_heapfwd:1604-1630` 跨块别名漏检两个既有 soundness bug！）；`abi_lower` 无损降级为三参 `Call(__rust_dealloc(ptr, size, align))` 与两参 `Call(__rust_alloc(size, align))`；Perceus 严格核验 `old_size == new_size && old_align == new_align` |
+| **`HeapAlloc` / `HeapFree`** | ✅ | ❌ | **保留完整 `Layout(size, align)` + 同步更新全部 7+ 处 S-IR 消费者（P0 审查修正）**：基线 [build.rs:2691-2711](../../../crates/kfrc-cfg-ir/src/build.rs#L2691-L2711) 遇到三参 `__rust_dealloc(ptr, size, align)`（注：目前 `build.rs:2198` 仅拦截 `Callee::Intrinsic`，真实 MIR 中为 `Callee::Function`）时丢弃了第 3 参数 `align`；且 [loops/mod.rs:216-232](../../../crates/kfrc-cfg-opt/src/loops/mod.rs#L216-L232) Perceus 复用未核验 `align`。**修复**：`HeapFree` 改为 `uses_extra_slice = true` 保存 `[ptr, size, align]`（**必须同步更新全部直接读 `rec.a`/`rec.b` 的消费者**：`ir.rs:208,915,977`、`dump.rs:174`、`summary.rs:259,1855,2089`、`forward/reduce.rs:2608`、`devirt.rs:450`、`loop_ext.rs:132,1151`、`scalar_ext.rs:88,1711,2015`、`module_opt.rs:209,1551`、以及“冻结”的 `loops/mod.rs:317` `run_heap_to_stack_elision` 与 `run_heapfwd`，并顺手修复 `run_heap_to_stack_elision:324` 派生 `FieldAddr`/`IndexAddr` 未入 `ptr_set` 与 `run_heapfwd:1604-1630` 跨块别名漏检两个既有 soundness bug！）；`abi_lower` 无损降级为三参 `Call(__rust_dealloc(ptr, size, align))` 与原分配入口的两参 `Call`（`__rust_alloc` 或 `__rust_alloc_zeroed`）；Perceus 严格核验 `old_size == new_size && old_align == new_align` |
 | `Escape` / `Assume` | ✅ | ❌ | **已在 [abi.rs:560-565](../../../crates/kfrc-cfg-ir/src/abi.rs#L560-L565) 擦除**；仅需删除 `isel/inst.rs:2126` 死分支并在 `verify_lir` 禁止残留 |
 | **`ExtractWord` / `PackWords`**（原计划矛盾修订！） | ⚠️ 受控 | ✅ | **现状审计**：当前有 5 处 S-IR 生产者（`build.rs` ScalarPair、`sroa.rs` 16B 对拆、`path_mem.rs` 16B 折叠、`autovec.rs`、`legalize.rs` i128）。**明确决策**：`legalize.rs` 迁入 `lowering/`，`autovec.rs` 改用 `Vec*`；`ExtractWord`/`PackWords` 仍允许作为低层标量对（ScalarPair）共享原语存在，但**绝不**用于替代 32B/64B 向量或高阶枚举，由 `verify_sir` 校验其仅用于 `<=16B` 标量对 |
+
+**分配的返回值与初始化（L46）**：上述两参分配调用须保留原入口。若从真实 MIR 拦截 `__rust_alloc` 或 `__rust_alloc_zeroed`，共同契约是「成功后独占，失败可返回空」；后者还保证成功时字节全零。builder 和 lattice 均不得从 opcode 或 `PINNED` 推出 `NonNull`。只在已证明成功的路径或有不失败契约的入口建立该 fact。S-IR 不能保留失败分支、初始化方式和对应符号时，就保留普通 `Call`。真实 MIR 接入及回归见 [Rust 语义 B2](rust-semantics.md)。
 
 ### 2.3 `BoundsCheck -> Branch + Trap` 的中块 CFG 切分协议
 
@@ -177,8 +183,8 @@ pub fn lower_sir_to_lir(sir: SirFunction) -> LirFunction;
   2. **`cleanup_layout_cfg`**：复用 `branch_elim` 的空块穿透与线性块合并（变更 CFG 后经 `AnalysisCache` 刷新 `loop_depth`）；
   3. **`fsched`**：`sink_constants`（**补齐 [abi.rs:811-812](../../../crates/kfrc-cfg-ir/src/abi.rs#L811-L812) 热到冷块跨循环深度下沉特例**，且在 `-O0`/`pre_optimized` 无条件运行）+ `sink_increments` + 列表调度（后两者受 `optimize && !env.is_disabled("fsched")` 门控；**将 `Vec*` 加入 [fsched.rs:82-138](../../../crates/kfrc-cfg-opt/src/fsched.rs#L82-L138) `is_pure_for_sched` 并移除误标的 `TlsAddr`**；**直接删除 [abi.rs:725-833](../../../crates/kfrc-cfg-ir/src/abi.rs#L725-L833) `sink_single_use_constants` 重复实现**）。
 
-经 `lower_sir_to_lir` → 3 步 `post_lir` 后的 `LirFunction` 依次流经：
-1. `kfrc-cfg::program` 模块级 L-IR 优化：`merge_parameterized_functions`（`ShapeKey`/`CanonView`）与 `run_module_fastpath`；
+降级与 3 步 `post_lir` 在第一次封口前完成，之后依次流经：
+1. `kfrc-cfg::program` 模块级 L-IR 优化：`merge_parameterized_functions`（`ShapeKey`/`CanonView`）与 `run_module_fastpath`；有写入的函数（含新合成函数）须在最后一次编辑后通过 `try_seal`，未修改的函数可沿用原封口；
 2. `kfrc-cfg-x64`：纯 `isel` → `Wimmer` → `post_ra` → `encode`。
 
 > **显式类型校验与历史暗桩补充**：`verify_sir`/`verify_lir` 需同步强化的 6 类显式 Bank/`TyId`/`Float`/`inst_flags` 不变量，以及 `remap_ty` 补拷 `unions`/`maybe_uninit`、`VariantPayload`/`Field` 偏移修复、`lattice.rs:787` `Bitmask*` 等按 Stage 索引的清雷项详见 [known-landmines.md](known-landmines.md)。

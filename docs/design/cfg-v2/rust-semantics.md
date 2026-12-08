@@ -30,7 +30,7 @@
 - **收益**：所有不含 `UnsafeCell` 的 `&self`（`&SlimAVX2<3>`、`&Parser`、`&DFA`、`&Config`、`&Vec<T>`、`&String`）自动获得 `AliasDomain::Frozen`，直接解锁 `LoadElimReducer` 跨调用复用与 `licm_bce` 循环不变量加载外提。
 - **Soundness 红线**：
   1. 含 `UnsafeCell`/`Cell`/`RefCell`/`Mutex`/`Atomic*` 的类型 `tcx.is_freeze == false`，必须保持 `AliasDomain::SHARED_UNKNOWN`；
-  2. **必须依赖 [known-landmines.md](known-landmines.md) L22 修复**（统一 `value_ptr_alias(v)`）：从 `&*mut T` 或 `&RefStruct` 加载出来的内部指针绝不可继承外层容器的 `Frozen` 域名！
+  2. **必须依赖 [known-landmines.md](known-landmines.md) L22、L42 的域查询**（容器取 `access_domain`，结果取 `pointer_origin`）：从 `&*mut T` 或 `&RefStruct` 加载出来的内部指针绝不可继承外层容器的 `Frozen` 域名！
 
 ### A2. 接通已提取零消费的 `inhabited_variants`、`scalar_validity` 与引用对齐 `KnownBits`
 1. **`inhabited_variants`（[oracle.rs:320](../../../crates/kfrc-body/src/oracle.rs#L320)）**：
@@ -51,11 +51,11 @@
 ### A4. `BinaryOp::Offset`（`inbounds`）与 `Unchecked` 算术（`nuw`/`nsw`/`exact`）推导
 1. **`BinaryOp::Offset`（Rust `ptr::add` / `ptr::sub` `inbounds` 契约）**：
    - 非空基址经 `Offset` 后仍保持 **`NonNull`**（喂入 `lattice.rs` 与 `PathFacts`）；
-   - 无回绕指针序推导：在 `PathFacts` / `InstSimplifyReducer` 中，当 `k > 0`（无符号正字节步长）时 `Offset(p, k) > p` 且 `Offset(p, k) != p`；当 `k >= 0` 时 `Offset(p, k) >= p`；`Offset(p, a) == Offset(p, b)` 化简为 `a == b`。直接优化 `slice::Iter`、`httparse`、`semver` 的指针区间循环。
+   - 指针序与相等消去使用实际字节位移。在同一基址且已证明 inbounds、不回绕时，正的字节位移才给出严格递增。对元素下标 `a`、`b`，仅当共同步长已知且非零、缩放不溢出时，才可把 `Offset(p, a) == Offset(p, b)` 化为 `a == b`。ZST 步长为零，`p.add(1) == p.add(2)`；未知布局不能假定步长。
 2. **`AddUnchecked` / `SubUnchecked` / `MulUnchecked` / `ShlUnchecked` / `ShrUnchecked` / `DivExact`**：
    - 在 `lattice.rs` 利用无溢出契约推导更紧区间（例如无符号 `AddUnchecked(x, c)` 保证 `result >= c` 且不回绕，`SubUnchecked(x, c)` 保证 `x >= c` 且 `result <= type_max - c`，`ShlUnchecked`/`ShrUnchecked` 保证移位量 `< bits`）；
    - 在 `InstSimplifyReducer` 消除被 `AddUnchecked` 支配的冗余溢出检查与 `ShlUnchecked` 冗余移位掩码；
-   - **Soundness 红线（防引入投机 UB）**：凡 LICM / `LoopRotate` / `BranchElim` 把 `Unchecked` / `Offset` 投机外提或复制到原控制流未必达的位置时，**必须先降级为普通 wrapping `Add`/`Sub`/`Mul`/`Shl`/`Shr`**，绝不引入原程序不存在的 UB！
+   - **Soundness 红线（防引入投机 UB）**：移到原本未必执行的位置前，须证明操作在新位置也合法，或有保留原执行路径结果的、总有定义的替代操作；否则留在原块。移除 `inbounds` 后不能继续沿用它的指针序 facts。`DivExact` 尤其不能仅去掉 `exact` 就外提：除数为零的未执行路径仍须受保护。
 
 ### A5. 保留 `StorageLive` / `StorageDead` 局部槽位生命周期
 - **表示**：不再在 [build.rs:2179](../../../crates/kfrc-cfg-ir/src/build.rs#L2179) 丢弃 MIR `StorageLive`/`StorageDead`，而是在 `SirFunction` 引入轻量无值操作码 `Opcode::StorageLive(slot)` / `Opcode::StorageDead(slot)`（0 寄存器开销、不产生运行期指令；在 `MachineLoweringPhase` 擦除前将每个未逃逸槽的存活基本块/区间摘要导出给后端 `isel/slots.rs`）。
@@ -79,7 +79,7 @@
    - 在 `build.rs` 对 `Field` / `FieldAddr` 解引用 `Iter<'a, T>`、`Chars<'a>`、`Parser<'a>`、`Box<T>` 字段时，赋予受作用域约束的 `Frozen`/`Unique` 域名（而非一律 `SHARED_UNKNOWN`），消除 `semver`/`httparse`/迭代器热循环中对 `&self.buf`、`&self.table` 的重复内存加载；
    - **Soundness 红线**：对 `!Unpin`（如 `Pin<Box<Future>>`）、自定义分配器 `Box<T, MyAlloc>`、含 `UnsafeCell` 字段以及经 `union`/`raw pointer` 构造的聚合一律回退 `SHARED_UNKNOWN`。
 2. **内联保留 callee 内部 `Unique`/`Frozen` 域名**：
-   - 改造 [forward/inline.rs:236](../../../crates/kfrc-cfg-opt/src/forward/inline.rs#L236)：当 callee 内部产生 `HeapAlloc` 等独立 `Unique` 域名且 caller `Unique` 编号仍有余量（`< MAX_TRACKED_UNIQUES`）时，为其在 caller 分配新的独立 `Unique` ID，而非直接降级为 `SHARED_UNKNOWN`；
+   - 改造 [forward/inline.rs:236](../../../crates/kfrc-cfg-opt/src/forward/inline.rs#L236)：内联实参先按 L42 查询其指针来源。当 callee 内部产生 `HeapAlloc` 等独立 `Unique` 域名且 caller `Unique` 编号仍有余量（`< MAX_TRACKED_UNIQUES`）时，为其在 caller 分配新的独立 `Unique` ID，而非直接降级为 `SHARED_UNKNOWN`；
    - 对跨内联边界映射的 `Frozen` 域名，严格将其只读有效性限定在**内联体的 entry-exit 支配区间**内（退出内联点后自动失效，绝不允许在调用者后续通过原 `&mut` 写入之后错误复用内联期间的 `Frozen` 缓存！）。
 3. **区分局部槽的 `ReadOnlyEscaped` 与写逃逸**：
    - 扩展 `EscapeState` 区分 `mut_escaped`（可变指针逃逸）与 `ro_escaped`（仅通过 `T: Freeze` 的不可变 `&local` 传给非写/只读参数或放进只读结构体）；
@@ -88,8 +88,8 @@
 ### B2. 激活真实 Rust MIR 的 `GlobalAlloc` 堆语义（让 `heap_opt` 真正命中生产代码）
 - **现状修通**：[build.rs:2198](../../../crates/kfrc-cfg-ir/src/build.rs#L2198) 当前仅拦截 `Callee::Intrinsic`，导致真实 Rust 1.94.1 MIR 中的 `Callee::Function` 调用（`alloc::alloc::__rust_alloc`、`__rust_alloc_zeroed`、`__rust_dealloc`）完全绕过了 `Opcode::HeapAlloc` / `HeapFree`。
 - **完整闭环**：
-  1. 在 `build.rs` 识别经 `rustc` lang-item / alloc 符号确认的 `__rust_alloc`、`__rust_alloc_zeroed`、`__rust_dealloc`（保持三参 `[ptr, size, align]` 完整保存，且保留 `AliasDomain::unique`）；
-  2. 依托 Rust `GlobalAlloc` 规范（“分配是否发生不属于程序可观察行为”，即使自定义 `#[global_allocator]` 也允许省略/合并），结合 Stage 3 已修复 soundness 的 `loops/heap_opt.rs`（`heap2stack` 派生指针追踪修复 + `heapfwd` 跨块别名修复 + Perceus `old_size == new_size && old_align == new_align` 精确匹配），真正兑现非逃逸临时 `Box`/`Vec` 堆转栈、死配对 `alloc+dealloc` 消除与循环内 Perceus 原地复用；
+  1. 由 rustc 的分配器身份辨认原入口。`__rust_alloc(size, align)` 和 `__rust_alloc_zeroed(size, align)` 都允许返回空；后者成功时整块为零，降低回调用时也须选择原符号。`Unique` 仅描述成功结果的来源。建图和 lattice 不得无条件写入 `NonNull`；只在成功边或已证明不失败的 API 上建立该 fact。`__rust_dealloc(ptr, size, align)` 保留三个参数。若 IR 或 heap 优化尚不能保留失败和初始化契约，保留普通调用（[L46](known-landmines.md#type-contracts)）。
+  2. 依托 Rust `GlobalAlloc` 规范（“分配是否发生不属于程序可观察行为”，即使自定义 `#[global_allocator]` 也允许省略/合并），结合 Stage 3 已修复 soundness 的 `loops/heap_opt.rs`（`heap2stack` 派生指针追踪修复 + `heapfwd` 跨块别名修复 + Perceus `old_size == new_size && old_align == new_align` 精确匹配，复用作 zeroed 分配时还须重新清零），在满足上述契约的路径上执行非逃逸临时 `Box`/`Vec` 堆转栈、死配对 `alloc+dealloc` 消除与循环内 Perceus 原地复用；
   3. 仅对编译期常量小尺寸（如 `<= 256B`、`align <= 64`）且经流敏感逃逸分析确认**零逃逸、非循环无界累积**的分配执行堆转栈，杜绝栈溢出风险。
 
 ---
@@ -103,7 +103,7 @@
 | **A1 `is_freeze`** | `&Cell<u64>` / `&RefCell<T>` / `&AtomicU64` / `&*mut u64`（容器内裸指针）修改后必须读到新值，绝不复旧 | `regex_automata`、`semver`、`httparse` `&self` 字段加载数下降 |
 | **A2 `validity`/`align`** | 有符号 `NonZeroI32(-1)` `transmute::<_, u32>` 不跳过 `Mov32`；`#[repr(packed)]` 字段不注入对齐低位零；`MaybeUninit<bool>` 不注入 `0..=1` | `semver`/`httparse` `Switch`/对齐/`char` 检查指令减少 |
 | **A3 `SliceLen`** | ZST 切片 `&[(); usize::MAX]`（`elem_size == 0` 必须保持 `Bottom`，绝不截断为 `isize::MAX`！） | 切片遍历循环溢出与重切 BCE 消除率提升 |
-| **A4 `Offset`/`Unchecked`** | 0 次迭代循环内的 `AddUnchecked`/`Offset` 外提至预头块必须先退化为 wrapping，不可对不执行路径触发 UB | `httparse` / `semver` / `slice::Iter` 热循环指令数下降 |
+| **A4 `Offset`/`Unchecked`** | ZST 的 `p.add(1)` 与 `p.add(2)` 相等；0 次迭代循环中的 `AddUnchecked`/`Offset` 不可因外提引入 UB | `httparse` / `semver` / `slice::Iter` 热循环指令数下降 |
 | **A5 `StorageLive`/`Dead`** | 槽指针逃逸后离开 `StorageDead` 范围前仍被间接访问时不提前复用槽位；跨分支非配对 `StorageLive` 保守回退 | `regex_automata::hybrid::find_fwd_imp` 栈帧字节数与死槽写下降 |
 | **B1 字段权限 & 内联域** | `Pin<Box<T>>`（`!Unpin`）与自定义 `Box<T, MyAlloc>` 不标 `Unique`；内联函数返回后调用者再写原 `&mut`，绝不越过退出点复用内联内 `Frozen` 缓存 | `semver::Parser<'a>`、`unicode-segmentation` 热循环重复 load 消除 |
-| **B2 `GlobalAlloc`** | 逃逸堆块、派生 `FieldAddr`/`IndexAddr` 逃逸、以及 `align` 不匹配（8B vs 64B）的 Perceus 复用均必须拒绝 | 临时 `Box`/短生命周期小 `Vec` 堆分配消除 |
+| **B2 `GlobalAlloc`** | 对确实保留的调用，注入返回空的 allocator，检查失败分支且不解引用；成功的 `alloc_zeroed` 逐字节为零（含复用旧脏块）；另拒绝派生指针逃逸和对齐不匹配的复用 | 临时 `Box`/短生命周期小 `Vec` 堆分配消除 |

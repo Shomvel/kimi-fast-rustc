@@ -59,8 +59,8 @@
 
 V8 非常严格地划分“高阶语义操作（如 JS/Wasm 结构体、数组越界检查、分配）”与“机器级操作（如词宽读写、显式条件分支 + trap、运行时调用）”：
 - **在 `MachineLoweringPhase` 之前**：优化器享受高阶语义（`MakeVariant`/`Discriminant`/`Field`/`BoundsCheck`/`AliasDomain`），能轻松做 BCE（边界检查消除）、Variant 穿透、Perceus 消除。
-- **在 `MachineLoweringPhase` 这一道唯一关口**：一次性把所有残余高阶操作（含 `UpdateField`、`MakeAggregate`、`BoundsCheck -> Branch + Trap`、`HeapAlloc/HeapFree -> Call`、`Escape/Assume`）降级为纯机器 SSA `LirFunction`，并立即过 `verify_lir`。
-- **在 `MachineLoweringPhase` 之后**：`kfrc-cfg-x64` 仅经校验封口门（`LirFunction::try_seal`）消费 `&LirFunction` 且不依赖 `kfrc-cfg-opt`，由入口类型检查与 `verify_lir` 共同保证高阶 S-IR 无法流入 `isel`。
+- **在 `MachineLoweringPhase` 这一道唯一关口**：一次性把所有残余高阶操作（含 `UpdateField`、`MakeAggregate`、`BoundsCheck -> Branch + Trap`、`HeapAlloc/HeapFree -> Call`、`Escape/Assume`）降级为纯机器 SSA `LirFunction`，完成 `post_lir` 后由 `try_seal` 校验。
+- **在 `MachineLoweringPhase` 之后**：`kfrc-cfg-x64` 仅经校验封口门（`LirFunction::try_seal`）消费 `&LirFunction` 且不依赖 `kfrc-cfg-opt`，后续模块优化对改写或新建的函数重新 `try_seal`，即使 release 关闭诊断开关也须通过。
 
 ### 2.3 模式三：V8 `InstructionSequence` + `GapResolver` 后端解耦
 

@@ -40,8 +40,8 @@ flowchart TD
     PRE --> OPT["kfrc-cfg-opt: Turboshaft CopyingPhase<br/>(InstSimplify + GVN + LoadElim + BranchElim + InliningReducer)"]
     OPT --> SROA2["Demand Post-Inline SROA + dse → store_coalesce"]
     SROA2 --> LOOP["LoopOptimizer (仅 HotLoop Tier: peel → Rotate → BCE/LICM → Promote → LoopSpineCloner 2入口展开/AutoVec)"]
-    LOOP --> LOWER["唯一单向边界: MachineLoweringPhase<br/>abi_lower + legalize_i128 → LirFunction::try_seal(含 simd_legality 特征门禁) → 3步 post_lir (含 fsched)"]
-    LOWER --> MODLIR["kfrc-cfg::program L-IR 模块优化<br/>(MergeFunctions + FastPathSplit + 增量注册合成符号)"]
+    LOOP --> LOWER["唯一单向边界: MachineLoweringPhase<br/>abi_lower + legalize_i128 → 3步 post_lir (含 fsched) → try_seal"]
+    LOWER --> MODLIR["kfrc-cfg::program L-IR 模块优化<br/>(MergeFunctions + FastPathSplit → 改写与新建函数重封口 + 注册合成符号)"]
     MODLIR --> ISEL["kfrc-cfg-x64::isel (纯指令选择: 仅消费 &LirFunction, 仅产 VReg + 固定 ABI 约束 + 安全 rhs_mem 融合)"]
     ISEL --> RA["kfrc-cfg-regalloc: Wimmer Multi-Bank Allocator<br/>(Int / Float / Vec128 / Vec256 / Vec512) + GapResolver"]
     RA --> POSTRA["kfrc-cfg-x64::post_ra & codegen<br/>(Peephole + DeadSpillDSE + PostCfg + ShrinkWrap + AVX门控 VEX/vzeroupper Encode)"]
@@ -53,13 +53,13 @@ flowchart TD
 
 ## 3. 核心架构决策（含代码库深度审计修订）
 
-1. **执行融合 ≠ 概念纠缠（V8 Turboshaft 原则）**：概念边界由 Cargo Crate 与 Rust 类型系统严格隔离（`LirFunction::try_seal` 校验构造门 + `mutate_lir` 受控修改），但中端执行依然合入**物理上一趟 RPO 双缓冲拷贝（`CopyingPhase`，含即时终结符折叠与活槽紧缩）**，100% 保留 16B `InstRec`、On-the-fly 部分求值内联、3-Tier 编译、RSP 固定帧、**核心 6 个编译器 crate 零第三方依赖**（`ParExecutor` + 手写位标志；仅 `kfrc-object` 保留 `object = "0.36"`）与 Route C `kfrc-server` + `LAZY_LIBS` 的 0.5×–0.75× LLVM 编译速度优势。
+1. **执行融合 ≠ 概念纠缠（V8 Turboshaft 原则）**：概念边界由 Cargo Crate 与 Rust 类型系统严格隔离（`LirFunction::try_seal` 校验构造门；一般编辑消费封口，release 也须在 isel 前重封口），但中端执行依然合入**物理上一趟 RPO 双缓冲拷贝（`CopyingPhase`，含即时终结符折叠与活槽紧缩）**，100% 保留 16B `InstRec`、On-the-fly 部分求值内联、3-Tier 编译、RSP 固定帧、**核心 6 个编译器 crate 零第三方依赖**（`ParExecutor` + 手写位标志；仅 `kfrc-object` 保留 `object = "0.36"`）与 Route C `kfrc-server` + `LAZY_LIBS` 的 0.5×–0.75× LLVM 编译速度优势。
 2. **先清零底层安全雷区（Stage 0 → Stage 1）**：在向 Wimmer 开放 Bank 1 之前，必须完成：
    - 补全 **3 段全量测试门禁**（纳入 `crates/rustc_codegen_kfrc/tests/*/run.sh` 端到端跨后端套组）；仅新拆 1 个叶 crate **`kfrc-cfg-regalloc`**（原有 `kfrc-cfg-{ir,opt,x64}` 与 `kfrc-cfg` 原位演进）；补齐根包与 `kfrc-object` 的 workspace lints 及 `kfrc-object` `#![forbid(unsafe_code)]`；
    - **前移 `TargetFeatureSet` 至 Stage 1**：先修 `rustc_codegen_kfrc/src/lib.rs:96-109` `target_config(sess)` 读取 `-C target-cpu`/`-C target-feature` 并清理 `x86.rs:210`/`shuffle.rs:116` 手写特征检查，将真实有效特征集挂到 `FunctionData` 供 `verify_lir` 合法性矩阵与 `InlinePolicy` 共用；
    - 修复 Wimmer 多宽度槽位全部隐患（`color_spill_slots` 含 L1235 回退 + `place_slots` 4 桶 `{1,2,4,8}`、`new_slot`、`pair_slots` `Vec<(u32,u32)>`、拆分 `has_vectors`、分宽 `bank1_scratch_slot[bucket]`、**非交换 2-address legacy SSE2 与 SHA-NI 标 `EarlyDef` 防止零 XMM scratch 下不可编码**）；
    - 同步清理热路径开销：删除 `regalloc/mod.rs:80` 每函数 `mfunc.clone()`、收编全仓 7 处散落 `std::env::var*`（含 `KFRC_DUMP_WIMMER`）、清零 `wimmer/regalloc.rs:1` / `wimmer/mod.rs:9,11` 的 `allow(dead_code)` 与 `FORGE_*` 开关；
-   - **区分私有溢出槽与可取址用户 `StackSlot`**：私有 spill 槽强制非对齐 `vmovdqu`/`vmovdqu64`；对 `align > 16` 可取址用户槽启用**动态帧重对齐（同时满足 4 条不变量：外发栈参预留区防动态移 `rsp`、callee-saved 置于 `and rsp` 前且尾声 `lea rsp, [rbp - cs_bytes]; pop cs; pop rbp`、`rsp_local_top` 按 `max_local_slot_align` 对齐、仅重写负偏移局部槽保留正偏移栈传入参）**；
+   - **区分私有溢出槽、可取址局部与 ABI 外发栈参**：私有 spill 槽强制非对齐 `vmovdqu`/`vmovdqu64`；当局部槽或任一调用的出参区要求超过 16B 对齐时启用**动态帧重对齐（同时满足 4 条不变量：外发栈参预留区防动态移 `rsp`、callee-saved 置于 `and rsp` 前且尾声 `lea rsp, [rbp - cs_bytes]; pop cs; pop rbp`、`rsp_local_top` 按 `frame_align` 对齐、仅重写负偏移局部槽保留正偏移栈传入参）**；
    - **外部宽向量服从 rustc SysV `FnAbi` + AVX 门控活跃感知 `vzeroupper`**：保留外部/间接调用 `PassMode::Vector { bytes: 32 | 64 }`（含 SysV `>8` 向量栈参与 `PassMode::IndirectOnStack`）；全部 `vzeroupper` 均门控 `uses_wide_vec && func_allows_avx` 并覆盖 `Call*` / **`TailCallDirect`** / `Ret`，严禁在活宽向量处清零高位或于 SHA-NI 前无声明 clobber 静默插 `vzeroupper`；
    - 补齐 `bridge.rs` RBP 向下偏移、`emergency_disp(Int)`、`RematBase` 活 `R11` 保护、`Stack -> Stack` 向量拷贝、8B `LoadFloat`/`StoreFloat`（全链路接入 `post_cfg` 死溢出与 `peephole` `mem_cache`）、`PReg(0..15)`/`XmmReg(0..15)` 分离与 `FloatCast*` 拆分；
    - 清零 `encode.rs` 全部 6 处隐式 `xmm0..2`/`xmm15` 踩踏（含 `CmpGtU8`/`CmpLtU8` `rhs_mem`）；落地完整 `op × width × target_features` 三态合法性矩阵（区分 AVX1 vs AVX2、256/512-bit `Pclmul*` 须 `vpclmulqdq`、`f16c`/`ssse3`/`sse4.1`、SHA-NI legacy 豁免、同时根除 L2517 512-bit 与 L2649 256-bit `unreachable!`，且特征门禁置于内联后的 `verify_lir` 避免误杀 `httparse` `#[inline(always)]` AVX2 helper）；
@@ -67,7 +67,7 @@ flowchart TD
 3. **倒置 Bank-1 切入顺序 + 7 项结构收敛（Stage 2a → Stage 6）**：
    - **Stage 2a（`Float` + `Simd128` → Wimmer Bank 1）**：零 IR 改动，迁回 `isel/xmm.rs:501-862`、扩展 `eliminate_dead_vreg_defs` 支持 Bank-1，净删 `xmm.rs:1-500` + `LoopXmmPlan`（~1,140 行）；
    - **Stage 2b（一等 SSA `Vec256`/`Vec512` + 双向宽向量 ABI 门禁）**：落地 `TypeShape::Simd`（含 `rustc_codegen_kfrc` 128-bit `u128` 迁移与 `element: TyId` 重映射）、3 个静态形态 `Vec*` 操作码、14 处前端/中端 `<=16B` 修复（含 `sroa.rs` 6 处阻断、`copy_fwd.rs` 新 `Load` 转发、`reduce.rs:1910` `Bitmask*`、`summary.rs` `Vec128` 拆桶），保留 `isel/slots.rs` 槽着色与 `isel/simd.rs` 标量辅助，净删 `LoopVecPlan`/`vec_slots`/`detour` ~1,660 行 + 旧线性扫描 ~3,830 行；
-   - **Stage 3–6 结构大整合与链接语义闭环**：`Sir`/`Lir` 隔离（补全 `MakeAggregate` 末尾 `Load` 物化、三参 `HeapFree` 全量 7+ 消费者及 `heap_opt` soundness 修复、`lir_cleanup` 轻量代数折叠、`fsched` 后移）、细粒度语义 mutator + 5 维 `AnalysisCache`（覆盖 `edge_args`/`extra`、移出 `loop_depth`/`escape_*`）、`dse → store_coalesce` + post-cleanup 保序、4→2 `LoopSpineCloner` + 独立多块 `peel.rs`、`ProgramGraph` 收口（**停用 `kfrc-object` 无条件 ICF 保住 `Safe ICF` 地址唯一性**、删 `Function::data_objects` 改 `ProgramDataView`、`STB_LOCAL` 入图前 alpha-rename、`fat_lazy` 方案 B 失效强检 + `-O0` 下游物化），将 46 个零散 Pass 收敛为 ~31 个正交组件。
+   - **Stage 3–6 结构大整合与链接语义闭环**：`Sir`/`Lir` 隔离（补全 `MakeAggregate` 末尾 `Load` 物化、三参 `HeapFree` 全量 7+ 消费者及 `heap_opt` soundness 修复、`lir_cleanup` 轻量代数折叠、`fsched` 后移）、细粒度语义 mutator + 5 维 `AnalysisCache`（覆盖 `edge_args`/`extra`、移出 `loop_depth`/`escape_*`）、`dse → store_coalesce` + post-cleanup 保序、4→2 `LoopSpineCloner` + 独立多块 `peel.rs`、`ProgramGraph` 收口（**停用 `kfrc-object` 无条件 ICF 保住 `Safe ICF` 地址唯一性**、删 `Function::data_objects` 改 `ProgramDataView`、全部引用可重写时对 `STB_LOCAL` 入图前 alpha-rename、`fat_lazy` 方案 B 失效强检 + `-O0` 下游物化），将 46 个零散 Pass 收敛为 ~31 个正交组件。
 
 ---
 
@@ -84,4 +84,5 @@ flowchart TD
 | [pass-by-pass-migration.md](pass-by-pass-migration.md) | **全量优化 Pass 逐个对标与 46→~31 整合手册**：对照 `82b2a3a` 全部 46 个 Pass，逐一给出合并去向、波次、`Vec*`/`AnalysisCache` 改造要点与迁移阶段 |
 | [migration-plan.md](migration-plan.md) | **现有代码迁移路线图与 9 维度细粒度审查整合**：逐文件映射表、`Stage 0 → Stage 6` 迁移步骤、9 维度审查增量清理项、明确不建议改动清单、静态守卫与四象限 Zen 4 门禁 |
 | [rust-semantics.md](rust-semantics.md) | **Rust 语义深度利用增强规范（Tier A + Tier B）**：`tcx.is_freeze` 解锁 `&Struct` `Frozen`、接通零消费的 `inhabited_variants`/`scalar_validity`/对齐 `KnownBits`、`SliceLen` 上界、`Offset`/`Unchecked`、`StorageLive`/`Dead`、结构体字段权限/内联域保留/`ReadOnlyEscaped` 与真实 `GlobalAlloc` 闭环 |
-| [known-landmines.md](known-landmines.md) | **隐式类型系统不变量与历史暗桩清雷附录**：`verify_sir`/`verify_lir` 6 类显式类型/Bank/标志位硬不变量，以及按 Stage 索引的 40 项源码实证现网 P0/P1 暗桩清雷表 |
+| [known-landmines.md](known-landmines.md) | **隐式类型系统不变量与历史暗桩清雷附录**：`verify_sir`/`verify_lir` 6 类显式类型/Bank/标志位硬不变量，L1–L40 基线清单、[L41–L53 类型契约](known-landmines.md#type-contracts)与 [Antigravity 历史回归](known-landmines.md#history-gates) |
+| [review-probes/README.md](review-probes/README.md) | 可复现的 v1 返回类型与 overlay 编号用例、Clang SysV 宽栈参及变参汇编对照 |
