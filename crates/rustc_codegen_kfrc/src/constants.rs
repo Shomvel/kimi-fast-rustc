@@ -177,7 +177,14 @@ impl<'tcx> ConstantCx<'tcx> {
         alloc_id: AllocId,
         builder: &mut BodyBuilder,
     ) -> Result<String, String> {
-        let symbol = format!(".Lkfrc_{}_alloc{}", self.namespace, alloc_id.0);
+        let crate_id = self
+            .tcx
+            .stable_crate_id(rustc_hir::def_id::LOCAL_CRATE)
+            .as_u64();
+        let symbol = format!(
+            ".Lkfrc_{crate_id:x}_{}_alloc{}",
+            self.namespace, alloc_id.0
+        );
         if self.emitted_allocs.insert(alloc_id) {
             let GlobalAlloc::Memory(allocation) = self.tcx.global_alloc(alloc_id) else {
                 return Err(format!("expected memory for constant {alloc_id:?}"));

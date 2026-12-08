@@ -28,6 +28,10 @@ impl Drop for ActiveCrateGuard {
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_cfg::build::build_function;
+use kfrc_cfg::cross_crate::{
+    CrossCrateStats, InMemCrateUnit, RuntimeRoutineSpec, WholeProgramLocalInput,
+    apply_inmem_thin_import, merge_whole_program_lto,
+};
 use kfrc_cfg::opt::OptConfig;
 use kfrc_cfg::summary::FunctionSummary;
 use kfrc_object::{ObjectFunction, SymbolBinding};
@@ -37,16 +41,9 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_session::config::{CrateType, OutputType};
 
 use crate::{
-    OngoingCodegen, OngoingModules, allocator, config, constants, convert, parallel, profile,
-    shell_entry,
+    OngoingCodegen, OngoingModules, allocator, config, constants, convert, inmem_lto, parallel,
+    profile, shell_entry,
 };
-
-enum RuntimeSpec {
-    Atomic(kfrc_cfg::runtime::AtomicOperation, u8, bool),
-    Volatile(kfrc_cfg::runtime::VolatileOperation, u8, bool),
-    VolatileCopy,
-    Clmul,
-}
 
 struct AsyncCfgJob {
     crate_name: String,
@@ -67,8 +64,9 @@ struct AsyncCfgJob {
     all_fns: Vec<(String, SymbolBinding)>,
     output_shards: Vec<(String, PathBuf)>,
     precomputed_entry: Option<(Option<String>, String, ObjectFunction)>,
-    runtime_specs: Vec<(String, RuntimeSpec)>,
+    runtime_specs: Vec<(String, RuntimeRoutineSpec)>,
     internal_symbols: HashSet<String>,
+    rust_private_symbols: HashSet<String>,
     discardable_symbols: HashSet<String>,
     no_inline_symbols: HashSet<String>,
     always_inline_symbols: HashSet<String>,
@@ -78,6 +76,7 @@ struct AsyncCfgJob {
     adapters: BTreeMap<String, crate::shell_entry::CompiledFunction>,
     all_data: HashMap<String, kfrc_body::DataObject>,
     data_order: Vec<String>,
+    inmem_plan: inmem_lto::InMemCratePlan,
 }
 
 pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
@@ -174,6 +173,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     ));
     let mut seen_symbols: HashSet<String> = HashSet::default();
     let mut internal_symbols = HashSet::default();
+    let mut rust_private_symbols = HashSet::default();
     let mut discardable_symbols = HashSet::default();
     let mut no_inline_symbols = HashSet::default();
     let mut always_inline_symbols = HashSet::default();
@@ -245,6 +245,11 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             adapters.insert(symbol, adapter);
                         } else {
                             let fn_attrs = tcx.codegen_fn_attrs(instance.def_id());
+                            if entry_symbol.as_deref() != Some(symbol.as_str())
+                                && inmem_lto::is_rust_private_attrs(fn_attrs)
+                            {
+                                rust_private_symbols.insert(symbol.clone());
+                            }
                             if !fn_attrs.target_features.is_empty() {
                                 let mut mask = 0u32;
                                 // x86-64 SysV baseline always includes SSE2 (`0`), and higher SIMD
@@ -341,6 +346,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 }
                 MonoItem::Static(def_id) => {
                     let symbol = tcx.symbol_name(Instance::mono(tcx, def_id)).name;
+                    if inmem_lto::is_rust_private_attrs(tcx.codegen_fn_attrs(def_id)) {
+                        rust_private_symbols.insert(symbol.to_owned());
+                    }
                     let binding = match (data.linkage, data.visibility) {
                         (rustc_hir::attrs::Linkage::Internal, _) => kfrc_body::DataBinding::Local,
                         (
@@ -404,7 +412,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     // Precompute `tcx`-dependent runtime symbols, entry wrapper, allocator, and crate info on the
     // main thread so the entire optimization, codegen, and object emission pipeline can run on a
     // background coordinator thread in parallel with `rustc`'s `.rmeta` encoding!
-    let mut runtime_specs: Vec<(String, RuntimeSpec)> = Vec::with_capacity(128);
+    let mut runtime_specs: Vec<(String, RuntimeRoutineSpec)> = Vec::with_capacity(128);
     for &operation in kfrc_cfg::runtime::AtomicOperation::ALL {
         for bits in [8u8, 16, 32, 64] {
             for signed in [false, true] {
@@ -413,7 +421,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                     continue;
                 }
                 let sym = crate::atomic::symbol(tcx, operation, bits, signed);
-                runtime_specs.push((sym, RuntimeSpec::Atomic(operation, bits, signed)));
+                runtime_specs.push((sym, RuntimeRoutineSpec::Atomic(operation, bits, signed)));
             }
         }
     }
@@ -421,12 +429,20 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         for bits in [8u8, 16, 32, 64] {
             for signed in [false, true] {
                 let sym = crate::volatile::symbol(tcx, operation, bits, signed);
-                runtime_specs.push((sym, RuntimeSpec::Volatile(operation, bits, signed)));
+                runtime_specs.push((sym, RuntimeRoutineSpec::Volatile(operation, bits, signed)));
             }
         }
     }
-    runtime_specs.push((crate::volatile::copy_symbol(tcx), RuntimeSpec::VolatileCopy));
-    runtime_specs.push((crate::volatile::clmul_symbol(tcx), RuntimeSpec::Clmul));
+    runtime_specs.push((
+        crate::volatile::copy_symbol(tcx),
+        RuntimeRoutineSpec::VolatileCopy,
+    ));
+    runtime_specs.push((
+        crate::volatile::clmul_symbol(tcx),
+        RuntimeRoutineSpec::Clmul,
+    ));
+
+    let inmem_plan = inmem_lto::plan_for_crate(tcx, optimize);
 
     let precomputed_entry = if tcx.crate_types().contains(&CrateType::Executable) {
         shell_entry::prepare_entry_wrapper(tcx)
@@ -469,6 +485,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         precomputed_entry,
         runtime_specs,
         internal_symbols,
+        rust_private_symbols,
         discardable_symbols,
         no_inline_symbols,
         always_inline_symbols,
@@ -478,6 +495,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         adapters,
         all_data,
         data_order,
+        inmem_plan,
     };
 
     let modules = {
@@ -534,17 +552,19 @@ fn finish_cfg_codegen(
         mut all_fns,
         output_shards,
         precomputed_entry,
-        runtime_specs,
+        mut runtime_specs,
         mut internal_symbols,
-        discardable_symbols,
+        mut rust_private_symbols,
+        mut discardable_symbols,
         no_inline_symbols,
         always_inline_symbols,
         hint_inline_symbols,
         target_feature_masks,
-        root_symbols,
+        mut root_symbols,
         mut adapters,
         mut all_data,
         mut data_order,
+        inmem_plan,
     } = job;
 
     // Conservatively treat symbols referenced in data relocations as address-taken.
@@ -616,28 +636,169 @@ fn finish_cfg_codegen(
     kfrc_cfg::summary::compute_module_fnattrs(&s_irs, &mut summaries);
     let t_build = phase_timings.then(std::time::Instant::now);
 
-    let pipeline_out = kfrc_cfg::pipeline::run_crate_pipeline(
-        kfrc_cfg::pipeline::CratePipelineInput {
-            s_irs,
-            summaries,
-            work_symbols,
+    // Collect symbols referenced inside `Opcode::InlineAsm` so they are pinned as address-taken
+    // and never internalized across crate boundaries.
+    let mut asm_symbols: HashSet<String> = HashSet::default();
+    for func in s_irs.values() {
+        for asm in &func.inline_asms {
+            for op in &asm.operands {
+                if let kfrc_cfg::ir::IrAsmOperand::SymFn(target)
+                | kfrc_cfg::ir::IrAsmOperand::SymStatic(target) = op
+                {
+                    asm_symbols.insert(target.clone());
+                    address_taken.insert(target.clone());
+                    rust_private_symbols.remove(target);
+                }
+            }
+        }
+    }
+
+    // Route C: Publish immutable post-`pre_opt_fast` S-IR unit for upstream `rlib` into RAM.
+    if let Some(rlib_path) = inmem_plan.publish_rlib {
+        let unit = Arc::new(InMemCrateUnit {
+            crate_name: crate_name.clone(),
+            crate_id: inmem_plan.crate_id,
+            rlib_path,
+            s_irs: s_irs.clone(),
+            summaries: summaries.clone(),
+            all_data: all_data.clone(),
+            data_order: data_order.clone(),
+            fn_bindings: all_fns
+                .iter()
+                .map(|(s, b)| (s.clone(), inmem_lto::to_cross_binding(*b)))
+                .collect(),
             internal_symbols: internal_symbols.clone(),
+            rust_private_symbols: rust_private_symbols.clone(),
+            discardable_symbols: discardable_symbols.clone(),
             address_taken: address_taken.clone(),
-            no_inline_symbols,
-            always_inline_symbols,
-            hint_inline_symbols,
-            target_feature_masks,
-            root_symbols: root_symbols.clone(),
-            adapter_targets,
-            data_reloc_targets,
-            optimize,
-            inline,
-            pre_opt,
-            enable_merge_functions: !output_shards.is_empty(),
-        },
-        Some(&all_data),
+            asm_symbols: asm_symbols.clone(),
+            no_inline_symbols: no_inline_symbols.clone(),
+            always_inline_symbols: always_inline_symbols.clone(),
+            hint_inline_symbols: hint_inline_symbols.clone(),
+            target_feature_masks: target_feature_masks.clone(),
+            runtime_specs: runtime_specs.clone(),
+            is_deferred_stub: inmem_plan.emit_deferred_stub,
+        });
+        inmem_lto::store().publish(unit);
+
+        if inmem_plan.emit_deferred_stub {
+            let modules = if let Some((name, path)) = output_shards.into_iter().next() {
+                vec![inmem_lto::emit_deferred_stub_object(
+                    inmem_plan.crate_id,
+                    name,
+                    path,
+                )?]
+            } else {
+                Vec::new()
+            };
+            drop(pool);
+            if let (Some(t0), Some(tc), Some(te), Some(tb)) =
+                (t_start, t_collect, t_extract, t_build)
+            {
+                let t_end = std::time::Instant::now();
+                let ms = |a: std::time::Instant, b: std::time::Instant| {
+                    b.duration_since(a).as_secs_f64() * 1000.0
+                };
+                eprintln!(
+                    "kfrc-cfg {crate_name} ({threads}T): DEFERRED_STUB fns={} | collect={:.1}ms extract={:.1}ms build={:.1}ms TOTAL={:.1}ms",
+                    s_irs.len(),
+                    ms(t0, tc),
+                    ms(tc, te),
+                    ms(te, tb),
+                    ms(t0, t_end),
+                );
+            }
+            return Ok((modules, Vec::new()));
+        }
+    }
+
+    let mut pipeline_input = kfrc_cfg::pipeline::CratePipelineInput {
+        s_irs,
+        summaries,
+        work_symbols,
+        internal_symbols: internal_symbols.clone(),
+        address_taken: address_taken.clone(),
+        no_inline_symbols,
+        always_inline_symbols,
+        hint_inline_symbols,
+        target_feature_masks,
+        root_symbols: root_symbols.clone(),
+        adapter_targets,
+        data_reloc_targets,
+        import_only_symbols: HashSet::default(),
+        freeze_private_statics: HashSet::default(),
+        freeze_pinned_statics: HashSet::default(),
+        optimize,
+        inline,
+        pre_opt,
+        enable_merge_functions: !output_shards.is_empty(),
+    };
+
+    // Route C: Apply either Whole-Program Fat LTO (for `bin`) or Thin-Import (for `rlib`/`thin`).
+    let mut xcrate_stats: Option<(&'static str, CrossCrateStats)> = None;
+    let mut deferred_fallback_deps: Vec<Arc<InMemCrateUnit>> = Vec::new();
+    if optimize && !inmem_plan.inmem_deps.is_empty() {
+        if inmem_plan.run_fat_lto {
+            let mut seen_rt: HashSet<String> =
+                runtime_specs.iter().map(|(s, _)| s.clone()).collect();
+            for dep in &inmem_plan.inmem_deps {
+                for (sym, spec) in &dep.runtime_specs {
+                    if seen_rt.insert(sym.clone()) {
+                        runtime_specs.push((sym.clone(), *spec));
+                    }
+                }
+            }
+            let local_in = WholeProgramLocalInput {
+                pipeline_input,
+                all_fns: all_fns
+                    .into_iter()
+                    .map(|(s, b)| (s, inmem_lto::to_cross_binding(b)))
+                    .collect(),
+                all_data,
+                data_order,
+                discardable_symbols,
+                asm_symbols,
+            };
+            let merged = merge_whole_program_lto(
+                local_in,
+                &inmem_plan.inmem_deps,
+                &inmem_plan.opaque_pins,
+            );
+            pipeline_input = merged.pipeline_input;
+            all_fns = merged
+                .all_fns
+                .into_iter()
+                .map(|(s, b)| (s, inmem_lto::from_cross_binding(b)))
+                .collect();
+            all_data = merged.all_data;
+            data_order = merged.data_order;
+            discardable_symbols = merged.discardable_symbols;
+            internal_symbols = pipeline_input.internal_symbols.clone();
+            root_symbols = pipeline_input.root_symbols.clone();
+            address_taken = pipeline_input.address_taken.clone();
+            xcrate_stats = Some(("fat", merged.stats));
+        } else if inmem_plan.mode.is_enabled() {
+            let st = apply_inmem_thin_import(&mut pipeline_input, &inmem_plan.inmem_deps);
+            xcrate_stats = Some(("thin", st));
+            if inmem_plan.fallback_obj_dir.is_some() {
+                for dep in &inmem_plan.inmem_deps {
+                    if dep.is_deferred_stub {
+                        deferred_fallback_deps.push(Arc::clone(dep));
+                    }
+                }
+            }
+        }
+    }
+
+    let pipeline_out = kfrc_cfg::pipeline::run_crate_pipeline(
+        pipeline_input,
+        Some(&mut all_data),
         &WorkPoolExecutor(&pool),
     )?;
+    if let Some((_, ref mut st)) = xcrate_stats {
+        st.frozen_statics += pipeline_out.frozen_statics;
+        st.atomic_loads_downgraded += pipeline_out.atomic_loads_downgraded;
+    }
 
     let mut encoded_map = pipeline_out.encoded_map;
     let total_inlined = pipeline_out.total_inlined;
@@ -671,18 +832,7 @@ fn finish_cfg_codegen(
                 && !encoded_map.contains_key(&sym)
                 && !adapters.contains_key(&sym)
             {
-                let func = match spec {
-                    RuntimeSpec::Atomic(operation, bits, signed) => {
-                        kfrc_cfg::runtime::lower_atomic_runtime(&sym, operation, bits, signed)
-                            .map_err(|e| format!("kfrc-cfg: atomic runtime {sym}: {e}"))?
-                    }
-                    RuntimeSpec::Volatile(operation, bits, signed) => {
-                        kfrc_cfg::runtime::lower_volatile_runtime(&sym, operation, bits, signed)
-                            .map_err(|e| format!("kfrc-cfg: volatile runtime {sym}: {e}"))?
-                    }
-                    RuntimeSpec::VolatileCopy => kfrc_cfg::runtime::lower_volatile_copy(&sym),
-                    RuntimeSpec::Clmul => kfrc_cfg::runtime::lower_clmul_u64(&sym),
-                };
+                let func = inmem_lto::lower_runtime_routine(&sym, spec)?;
                 encoded_map.insert(sym.clone(), func);
                 internal_symbols.insert(sym.clone());
                 all_fns.push((sym, SymbolBinding::Local));
@@ -955,6 +1105,15 @@ fn finish_cfg_codegen(
                 built_modules.push(res?);
             }
         }
+        if let Some(ref out_dir) = inmem_plan.fallback_obj_dir {
+            for dep in &deferred_fallback_deps {
+                built_modules.push(inmem_lto::materialize_deferred_unit(
+                    dep,
+                    out_dir,
+                    &WorkPoolExecutor(&pool),
+                )?);
+            }
+        }
         built_modules
     };
     drop(pool);
@@ -966,8 +1125,27 @@ fn finish_cfg_codegen(
         let ms = |a: std::time::Instant, b: std::time::Instant| {
             b.duration_since(a).as_secs_f64() * 1000.0
         };
+        let xcrate_tag = match xcrate_stats {
+            Some(("fat", ref s)) => format!(
+                " xcrate=fat(deps={},live={},pruned={},intern={},dedup={},frozen={})",
+                s.deps_used,
+                s.live_dep_fns,
+                s.pruned_dep_fns,
+                s.internalized_fns,
+                s.deduped_weak_fns,
+                s.frozen_statics
+            ),
+            Some(("thin", ref s)) => format!(
+                " xcrate=thin(deps={},sums={},bodies={},skip_local={})",
+                s.deps_used,
+                s.summaries_imported,
+                s.thin_bodies_imported,
+                s.thin_bodies_skipped_local_ref
+            ),
+            _ => String::new(),
+        };
         eprintln!(
-            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} inlined={total_inlined} shape_eq={shape_dedup} text={emitted_text_bytes}B | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
+            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} inlined={total_inlined} shape_eq={shape_dedup} text={emitted_text_bytes}B{xcrate_tag} | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
             ms(t0, tc),
             ms(tc, te),
             ms(te, tb),

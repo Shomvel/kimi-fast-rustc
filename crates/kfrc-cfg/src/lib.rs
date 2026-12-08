@@ -13,6 +13,7 @@ pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;
 pub use kfrc_cfg_x64::runtime;
 
+pub mod cross_crate;
 pub mod pipeline;
 
 /// Layout and calling-convention lowering with post-layout CFG cleanup wired to `kfrc-cfg-opt`.

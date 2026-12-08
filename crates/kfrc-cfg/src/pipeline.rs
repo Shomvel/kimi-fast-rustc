@@ -60,6 +60,15 @@ pub struct CratePipelineInput {
     pub adapter_targets: HashSet<String>,
     /// Data-object relocation targets (`data_sym -> target_syms`) for live-LIR reachability BFS.
     pub data_reloc_targets: HashMap<String, Vec<String>>,
+    /// Read-only cross-crate imported functions present in `s_irs` for inlining only
+    /// (never lowered, mutated by module passes, or emitted into the current crate's object).
+    pub import_only_symbols: HashSet<String>,
+    /// Whole-program LTO: Rust-private static symbols eligible for `freeze_unwritten_statics`
+    /// right after Phase 1.5 CGSCC inlining (empty when not in whole-program LTO).
+    pub freeze_private_statics: HashSet<String>,
+    /// Whole-program LTO: symbols pinned by `InlineAsm` or opaque `.rlib` boundaries
+    /// (excluded from `freeze_unwritten_statics`).
+    pub freeze_pinned_statics: HashSet<String>,
     pub optimize: bool,
     pub inline: bool,
     pub pre_opt: bool,
@@ -73,6 +82,8 @@ pub struct CratePipelineOutput {
     pub merged_data_objects: Vec<DataObject>,
     pub total_inlined: u32,
     pub shape_dedup: usize,
+    pub frozen_statics: usize,
+    pub atomic_loads_downgraded: usize,
 }
 
 /// Visit every symbol referenced by live instructions in `func`
@@ -288,7 +299,7 @@ fn compute_tarjan_sccs(adj: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
 /// parameterized MergeFunctions, x86-64 codegen, and Safe ICF pipeline.
 pub fn run_crate_pipeline<E: ParExecutor>(
     input: CratePipelineInput,
-    all_data: Option<&HashMap<String, DataObject>>,
+    mut all_data: Option<&mut HashMap<String, DataObject>>,
     exec: &E,
 ) -> Result<CratePipelineOutput, String> {
     let CratePipelineInput {
@@ -304,6 +315,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         root_symbols,
         adapter_targets,
         mut data_reloc_targets,
+        import_only_symbols,
+        freeze_private_statics,
+        freeze_pinned_statics,
         optimize,
         inline,
         pre_opt,
@@ -478,15 +492,36 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         }
     }
 
-    // Phase 1.75: Module-wide Devirtualization (`devirt` with `.rodata` vtables),
-    // Interprocedural Constant & Symbol Propagation (`ipcp`), and Caller Private-Slot
-    // Pointer Facts (`argfacts`) right before final Phase 2a optimization!
+    // Phase 1.75: Whole-program `freeze_unwritten_statics` (now that Phase 1.5 has inlined
+    // thin `core::sync::atomic` wrappers so static addresses flow directly into `AtomicCallKind::Load`),
+    // followed by module-wide Devirtualization (`devirt` with `.rodata` vtables), IPCP, and ArgFacts!
     let pass_env = crate::PassEnv::get();
+    let mut frozen_statics = 0usize;
+    let mut atomic_loads_downgraded = 0usize;
+    if optimize
+        && !freeze_private_statics.is_empty()
+        && let Some(data_map) = all_data.as_deref_mut()
+    {
+        let (f, d) = crate::cross_crate::freeze_unwritten_statics(
+            &mut s_irs,
+            data_map,
+            &freeze_private_statics,
+            &root_symbols,
+            &freeze_pinned_statics,
+            &HashSet::default(),
+        );
+        frozen_statics = f;
+        atomic_loads_downgraded = d;
+    }
+    let all_data_ref: Option<&HashMap<String, DataObject>> = all_data.as_deref();
     if optimize {
         let mut mod_opt_touched: HashSet<String> = HashSet::default();
         if !pass_env.is_disabled("devirt") {
             for (sym, func) in &mut s_irs {
-                let dv = crate::opt::devirt::run_devirt(func, all_data);
+                if import_only_symbols.contains(sym) {
+                    continue;
+                }
+                let dv = crate::opt::devirt::run_devirt(func, all_data_ref);
                 if dv.calls_devirtualized > 0
                     || dv.vtable_loads_folded > 0
                     || dv.uniform_params_replaced > 0
@@ -505,7 +540,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 if !pass_env.is_disabled("devirt")
                     && let Some(func) = s_irs.get_mut(&sym)
                 {
-                    let _ = crate::opt::devirt::run_devirt(func, all_data);
+                    let _ = crate::opt::devirt::run_devirt(func, all_data_ref);
                 }
                 mod_opt_touched.insert(sym);
             }
@@ -554,23 +589,32 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let mut queued: HashSet<String> = HashSet::default();
     if optimize {
         for sym in &root_symbols {
-            if s_irs.contains_key(sym) && queued.insert(sym.clone()) {
+            if s_irs.contains_key(sym)
+                && !import_only_symbols.contains(sym)
+                && queued.insert(sym.clone())
+            {
                 initial_syms.push(sym.clone());
             }
         }
         for sym in &address_taken {
-            if s_irs.contains_key(sym) && queued.insert(sym.clone()) {
+            if s_irs.contains_key(sym)
+                && !import_only_symbols.contains(sym)
+                && queued.insert(sym.clone())
+            {
                 initial_syms.push(sym.clone());
             }
         }
         for target in &adapter_targets {
-            if s_irs.contains_key(target) && queued.insert(target.clone()) {
+            if s_irs.contains_key(target)
+                && !import_only_symbols.contains(target)
+                && queued.insert(target.clone())
+            {
                 initial_syms.push(target.clone());
             }
         }
     } else {
         for sym in &work_symbols {
-            if queued.insert(sym.clone()) {
+            if !import_only_symbols.contains(sym) && queued.insert(sym.clone()) {
                 initial_syms.push(sym.clone());
             }
         }
@@ -666,7 +710,10 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             total_inlined += inlined;
             if optimize {
                 for_each_referenced_symbol(&lowered, |target| {
-                    if shared_irs.contains_key(target) && queued.insert(target.to_owned()) {
+                    if shared_irs.contains_key(target)
+                        && !import_only_symbols.contains(target)
+                        && queued.insert(target.to_owned())
+                    {
                         frontier.push((target.to_owned(), None));
                     }
                 });
@@ -781,7 +828,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     // attached to live functions so the backend emits them into the crate object.
     for (_, func) in &encode_list {
         for obj in &func.data_objects {
-            if all_data.is_none_or(|m| !m.contains_key(&obj.symbol))
+            if all_data.as_deref().is_none_or(|m| !m.contains_key(&obj.symbol))
                 && harvested_data_syms.insert(obj.symbol.clone())
             {
                 merged_data_objects.push(obj.clone());
@@ -848,5 +895,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         merged_data_objects,
         total_inlined,
         shape_dedup,
+        frozen_statics,
+        atomic_loads_downgraded,
     })
 }
