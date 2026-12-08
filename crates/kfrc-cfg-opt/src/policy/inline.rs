@@ -1,0 +1,667 @@
+//! `policy::InlinePolicy` — 3-stage disciplined inlining policy (`middle-end-reducers.md` §4):
+//!
+//! - **Stage A (Hard Safety Guardrails)**: strict ordered safety checks that NO numeric score
+//!   or attribute can override:
+//!   1. `TargetFeatureSet` subset boundary (strictly BEFORE `#[inline(always)]`!)
+//!   2. Explicit `#[inline(never)]` / `#[cold]` / `cold_preserve_most` / `protect_exported_sole_wrappers`
+//!   3. Direct & mutual recursion depth bound (`MAX_INLINE_DEPTH`)
+//!   4. ABI / signature match (`!c_variadic`, exact argument arity) — before mutating `out`!
+//!   5. Stack frame bytes (`<= 4096B`) & live `AliasDomain` slots (`<= 56`, with tiny `always_inline` exemption)
+//!   6. `InlineAsm` non-numeric local label protection (exported/address-taken: forbidden even once;
+//!      internal sole-call-site: at most once at depth 0)
+//!   7. Cross-crate `Local` `DataObject` `unnamed_address` identity guard (before mutating `out`!)
+//!   8. Forced SIMD helper override (`caller_has_target_feature && always_inline`, ONLY after #1–#7 pass)
+//! - **Stage B (Hot-Priority Prescan)**: O(N) callsite priority reservation so hot loops never
+//!   starve behind early ordinary calls; cold sites only allow zero-growth micro-callees (`<= 4`).
+//! - **Stage C (Continuous Projected-Size Cost Model)**:
+//!   `projected_insts = input_live_insts.saturating_add_signed(net_added_so_far)` eliminates the
+//!   RPO prefix blind-spot; smooth quadratic `l1i_penalty(projected_insts)` above 300 guards the
+//!   Zen 4 32 KB L1I cache without hard cliff thresholds.
+
+use kfrc_body::DataBinding;
+use kfrc_body::fx_hash::HashSet;
+use kfrc_cfg_ir::PassEnv;
+use kfrc_cfg_ir::ir::{DomTree, Function, Opcode, SlotId, ValueFact, ValueId};
+use kfrc_cfg_ir::summary::{FunctionSummary, LoopProfile};
+
+use crate::forward::CalleeProvider;
+
+/// Maximum recursive inlining depth (direct + nested tiny-leaf inlining).
+pub const MAX_INLINE_DEPTH: u8 = 2;
+/// Maximum combined live stack-slot bytes allowed after inlining.
+pub const MAX_INLINED_FRAME_BYTES: u32 = 4096;
+/// Maximum combined live stack slots allowed after inlining (leaves headroom below `MAX_TRACKED_LOCALS = 63`).
+pub const MAX_INLINED_LIVE_SLOTS: usize = 56;
+/// Exemption thresholds for tiny `#[inline(always)]` helpers (e.g. `_mm256_*` wrappers).
+pub const TINY_ALWAYS_INLINE_MAX_SLOTS: u16 = 2;
+pub const TINY_ALWAYS_INLINE_MAX_SLOT_BYTES: u32 = 64;
+
+/// Smooth quadratic L1I pressure multiplier (`middle-end-reducers.md` §4.3).
+///
+/// - `projected_insts <= 300` => `1.0` (no penalty)
+/// - `projected_insts > 300` => smooth quadratic ramp protecting Zen 4 32 KB L1I.
+#[inline]
+pub fn l1i_penalty(projected_insts: usize) -> f64 {
+    if projected_insts <= 300 {
+        1.0
+    } else {
+        let excess = (projected_insts - 300) as f64 / 300.0;
+        1.0 + 1.5 * excess * excess
+    }
+}
+
+/// Compute `projected_insts = input_live_insts + net_added_so_far` safely without underflow.
+#[inline]
+pub fn projected_insts(input_live_insts: usize, net_added_so_far: i32) -> usize {
+    input_live_insts.saturating_add_signed(net_added_so_far as isize)
+}
+
+/// Count real live instructions in `func` (excluding dead, `Copy`, `BlockParam`, `Assume`, `Escape`).
+pub fn count_real_live_insts(func: &Function) -> usize {
+    let mut n = 0usize;
+    for block in &func.blocks {
+        for &v in &block.insts {
+            let rec = func.inst(v);
+            if !rec.is_dead() && is_counted_inst(rec.op) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Whether `op` counts toward real code-size accounting (`projected_insts`).
+#[inline]
+pub fn is_counted_inst(op: Opcode) -> bool {
+    !matches!(
+        op,
+        Opcode::Copy | Opcode::BlockParam | Opcode::Assume | Opcode::Escape
+    )
+}
+
+/// Compute `(live_slot_count, live_slot_bytes)` excluding retired slots (L48: live addressable ZSTs count).
+pub fn live_slot_stats(func: &Function) -> (usize, u32) {
+    let mut count = 0usize;
+    let mut bytes = 0u32;
+    for (si, slot) in func.slots.iter().enumerate() {
+        if !func.is_slot_retired(SlotId(si as u32)) {
+            count += 1;
+            bytes = bytes.saturating_add(slot.size);
+        }
+    }
+    (count, bytes)
+}
+
+/// Explicit reason a callsite was rejected by `InlinePolicy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineRejectReason {
+    IncompatibleTargetFeatures,
+    ExplicitNoInlineOrCold,
+    RecursionOrDepthLimit,
+    AbiOrArityMismatch,
+    FrameOrSlotBudgetExceeded,
+    ExportedNamedAsmLabel,
+    DuplicateNamedAsmLabel,
+    AddressSensitiveLocalData,
+    ColdSlowpathBarrier,
+    LoopProfileDisallowed,
+    RepeatCapExceeded,
+    CallerHardCapExceeded,
+    CostExceedsBenefit,
+    CallerBudgetExhausted,
+}
+
+/// Decision returned by `InlinePolicy::evaluate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineDecision {
+    Inline {
+        is_free: bool,
+        is_sole: bool,
+        is_tf_always_inline: bool,
+        net_growth: u32,
+        effective_cost: u32,
+        effective_benefit: u32,
+    },
+    Reject(InlineRejectReason),
+}
+
+impl InlineDecision {
+    #[inline]
+    pub fn should_inline(self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
+/// Callsite context passed into `InlinePolicy::evaluate`.
+pub struct InlineSiteContext<'a> {
+    pub caller: &'a Function,
+    pub callee_sym: &'a str,
+    pub callee_fn: &'a Function,
+    pub summary: &'a FunctionSummary,
+    pub args: &'a [ValueId],
+    pub arg_const_mask: u8,
+    pub arg_slot_mask: u8,
+    pub arg_fn_mask: u8,
+    pub in_loop: bool,
+    pub in_cold: bool,
+    pub in_rare_arm: bool,
+    pub inline_depth: u8,
+    pub repeat_count: u32,
+    pub projected_insts: usize,
+    pub hot_growth_used: u32,
+    pub ord_growth_used: u32,
+    pub priority_approved: Option<bool>,
+    pub pruned_residual_preview: Option<u32>,
+}
+
+/// Stateless 3-stage `InlinePolicy` entrypoint.
+pub struct InlinePolicy;
+
+impl InlinePolicy {
+    /// Stage B: lightweight O(N) callsite priority prescan so hot loops (`loop_depth > 0`)
+    /// reserve growth budget ahead of ordinary non-loop calls. Cold blocks are skipped.
+    pub fn prescan_call_priorities(
+        input: &Function,
+        dom: &DomTree,
+        callees: &dyn CalleeProvider,
+        inline_cfg: &PassEnv,
+    ) -> Option<HashSet<u32>> {
+        let mut cands: Vec<(u64, u32, u32, bool)> = Vec::new(); // (priority, old_v, net_growth, in_loop)
+        for &old_bb in &dom.rpo {
+            let blk = &input.blocks[old_bb.index()];
+            if blk.is_cold {
+                continue;
+            }
+            let in_loop = blk.loop_depth > 0;
+            for &old_v in &blk.insts {
+                let rec = input.inst(old_v);
+                if rec.is_dead() || rec.op != Opcode::Call {
+                    continue;
+                }
+                let sym = &input.callees[rec.aux as usize].symbol;
+                if sym == &input.symbol
+                    || callees.is_no_inline(sym)
+                    || !callees.are_target_features_compatible(&input.symbol, sym)
+                {
+                    continue;
+                }
+                let Some(sum) = callees.get_summary(sym) else {
+                    continue;
+                };
+                if callees.is_sole_call_site(sym) {
+                    continue;
+                }
+                let raw_args = input.extra_slice(rec.a, rec.b);
+                let mut cmask = 0u8;
+                let mut smask = 0u8;
+                let mut fmask = 0u8;
+                for (ai, &raw) in raw_args.iter().take(8).enumerate() {
+                    let av = ValueId(raw);
+                    if matches!(
+                        input.fact(av),
+                        ValueFact::Const(_) | ValueFact::KnownVariant(_)
+                    ) {
+                        cmask |= 1u8 << ai;
+                    }
+                    let arec = input.inst(av);
+                    if arec.op == Opcode::SlotAddr || arec.alias.is_local() {
+                        smask |= 1u8 << ai;
+                    }
+                    if arec.op == Opcode::SymbolAddr {
+                        fmask |= 1u8 << ai;
+                    }
+                }
+                let (ng, sav) = sum.call_site_net_growth(cmask, smask, fmask, in_loop);
+                if ng == 0 {
+                    continue;
+                }
+                let temp_w: u64 = if in_loop {
+                    8u64 << blk.loop_depth.min(3)
+                } else {
+                    1
+                };
+                let attr_boost: u64 = if callees.is_always_inline(sym) {
+                    4
+                } else if callees.is_hint_inline(sym) {
+                    2
+                } else {
+                    1
+                };
+                let prio = (temp_w * attr_boost * u64::from(sav + 1) * 16) / u64::from(ng + 4);
+                cands.push((prio, old_v.0, ng, in_loop));
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut hot_used = 0u32;
+        let mut ord_used = 0u32;
+        let mut approved = HashSet::default();
+        for &(_, raw_v, ng, in_loop) in &cands {
+            if in_loop {
+                if hot_used + ng <= inline_cfg.inline_hot_total {
+                    hot_used += ng;
+                    approved.insert(raw_v);
+                }
+            } else if ord_used + ng <= inline_cfg.inline_ord_total {
+                ord_used += ng;
+                approved.insert(raw_v);
+            }
+        }
+        Some(approved)
+    }
+
+    /// Stage A hard safety guardrails only (also used by nested tiny-leaf inlining).
+    pub fn check_hard_guardrails(
+        caller: &Function,
+        callee_sym: &str,
+        callee_fn: &Function,
+        summary: &FunctionSummary,
+        args: &[ValueId],
+        inline_depth: u8,
+        repeat_count: u32,
+        callees: &dyn CalleeProvider,
+    ) -> Result<(), InlineRejectReason> {
+        // #1. Target feature subset boundary (strictly BEFORE `#[inline(always)]`!)
+        if !callees.are_target_features_compatible(&caller.symbol, callee_sym) {
+            return Err(InlineRejectReason::IncompatibleTargetFeatures);
+        }
+
+        // #2. Explicit no-inline / cold / preserve_most / exported sole wrapper protection
+        if callees.is_no_inline(callee_sym)
+            || callees.is_cold_preserve_most(callee_sym)
+            || callees.protect_exported_sole_wrappers(callee_sym)
+        {
+            return Err(InlineRejectReason::ExplicitNoInlineOrCold);
+        }
+
+        // #3. Direct & mutual recursion depth protection
+        if callee_sym == caller.symbol || inline_depth > MAX_INLINE_DEPTH {
+            return Err(InlineRejectReason::RecursionOrDepthLimit);
+        }
+
+        // #4. ABI / signature match (BEFORE any `out.slots` or `out.data_objects` mutation!)
+        if callee_fn.abi.c_variadic
+            || summary.c_variadic
+            || args.len() != callee_fn.param_values.len()
+        {
+            return Err(InlineRejectReason::AbiOrArityMismatch);
+        }
+
+        // #5. Stack frame bytes & live `AliasDomain` slot guardrail
+        let (caller_live_slots, caller_slot_bytes) = live_slot_stats(caller);
+        let is_always_inline = callees.is_always_inline(callee_sym);
+        let combined_bytes = caller_slot_bytes.saturating_add(summary.slot_bytes);
+        if combined_bytes > MAX_INLINED_FRAME_BYTES {
+            return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
+        }
+        let combined_slots = caller_live_slots.saturating_add(usize::from(summary.slot_count));
+        let tiny_always_exemption = is_always_inline
+            && summary.slot_count <= TINY_ALWAYS_INLINE_MAX_SLOTS
+            && summary.slot_bytes <= TINY_ALWAYS_INLINE_MAX_SLOT_BYTES;
+        if combined_slots > MAX_INLINED_LIVE_SLOTS && !tiny_always_exemption {
+            return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
+        }
+
+        // #6. `InlineAsm` non-numeric local label protection:
+        // - If callee is NOT internal (exported/address-taken/retained): FORBID even once!
+        // - If callee IS internal: allow ONLY on sole-call-site with repeat_count == 0 at depth 0.
+        if summary.has_non_numeric_asm_labels {
+            let is_sole = callees.is_sole_call_site(callee_sym);
+            let is_internal = callees.is_internal_callee(callee_sym) || is_sole;
+            if !is_internal {
+                return Err(InlineRejectReason::ExportedNamedAsmLabel);
+            }
+            if !is_sole || repeat_count > 0 || inline_depth > 0 {
+                return Err(InlineRejectReason::DuplicateNamedAsmLabel);
+            }
+        }
+
+        // #7. Cross-crate `Local` `DataObject` `unnamed_address` identity guard (BEFORE mutating `out`!)
+        for obj in &callee_fn.data_objects {
+            if caller.data_objects.iter().any(|o| o.symbol == obj.symbol) {
+                continue;
+            }
+            if obj.binding == DataBinding::Local
+                && (!obj.unnamed_address
+                    || obj.writable
+                    || obj.thread_local
+                    || obj.bytes.len() > 1024)
+            {
+                return Err(InlineRejectReason::AddressSensitiveLocalData);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Full 3-stage evaluation: Stage A guardrails -> #8 forced SIMD override -> Stage B/C cost model.
+    pub fn evaluate(
+        ctx: &InlineSiteContext<'_>,
+        callees: &dyn CalleeProvider,
+        inline_cfg: &PassEnv,
+    ) -> InlineDecision {
+        // Stage A (#1–#7): hard safety guardrails
+        if let Err(reason) = Self::check_hard_guardrails(
+            ctx.caller,
+            ctx.callee_sym,
+            ctx.callee_fn,
+            ctx.summary,
+            ctx.args,
+            ctx.inline_depth,
+            ctx.repeat_count,
+            callees,
+        ) {
+            return InlineDecision::Reject(reason);
+        }
+
+        let summary = ctx.summary;
+        let in_loop = ctx.in_loop;
+        let in_cold = ctx.in_cold;
+        let in_rare_arm = ctx.in_rare_arm;
+        let is_always_inline = callees.is_always_inline(ctx.callee_sym);
+        let is_hint_inline = callees.is_hint_inline(ctx.callee_sym);
+        let caller_has_tf = callees.caller_has_target_features(&ctx.caller.symbol);
+        let is_tf_always_inline = caller_has_tf && is_always_inline && !in_cold;
+        let is_sole = callees.is_sole_call_site(ctx.callee_sym);
+        let call_sites_total = callees.caller_count(ctx.callee_sym);
+        let is_drop_glue = ctx.callee_sym.contains("drop_in_place");
+
+        let (mut net_growth, savings) = summary.call_site_net_growth(
+            ctx.arg_const_mask,
+            ctx.arg_slot_mask,
+            ctx.arg_fn_mask,
+            in_loop,
+        );
+        if let Some(pruned_res) = ctx.pruned_residual_preview {
+            let pruned_growth = pruned_res.saturating_sub(savings);
+            if pruned_growth < net_growth {
+                net_growth = pruned_growth;
+            }
+        }
+
+        // Stage A #8: Forced override ONLY after #1–#7 all passed!
+        // `caller_has_target_feature && always_inline` SIMD helpers (e.g. `_mm256_*` wrappers).
+        if is_tf_always_inline && summary.live_insts <= 600 && ctx.projected_insts <= 4800 {
+            return InlineDecision::Inline {
+                is_free: true,
+                is_sole,
+                is_tf_always_inline: true,
+                net_growth,
+                effective_cost: net_growth,
+                effective_benefit: 600,
+            };
+        }
+
+        let is_tiny_always_inline = is_always_inline
+            && !summary.has_loops
+            && !summary.is_cold_heavy_slowpath
+            && if in_loop || caller_has_tf {
+                summary.live_insts <= 48 && summary.block_count <= 4
+            } else {
+                summary.live_insts <= 32
+                    && summary.block_count <= 4
+                    && summary.residual_cold_cost <= 12
+            };
+
+        // Cold/slow-path barrier
+        let slowpath_blocked = summary.is_cold_heavy_slowpath
+            && !in_cold
+            && !is_always_inline
+            && !(is_sole && ctx.projected_insts <= 80 && summary.live_insts <= 40);
+        if slowpath_blocked {
+            return InlineDecision::Reject(InlineRejectReason::ColdSlowpathBarrier);
+        }
+
+        let is_fast_exit_hint = in_loop
+            && !in_cold
+            && is_hint_inline
+            && !summary.is_cold_heavy_slowpath
+            && summary.residual_hot_cost <= 28
+            && summary.live_insts <= 96
+            && summary.block_count <= 20
+            && (summary.fast_exit.is_some() || summary.atomic_or_leaf_dispatcher);
+
+        let multi_caller_heavy = !is_sole
+            && !is_tf_always_inline
+            && !is_tiny_always_inline
+            && !is_fast_exit_hint
+            && call_sites_total >= 3
+            && (summary.has_loops
+                || summary.residual_hot_cost > if in_loop { 28 } else { 22 });
+
+        let loop_allowed = match summary.loop_profile {
+            LoopProfile::None => true,
+            LoopProfile::SingleSmallLoop {
+                body_insts,
+                is_simd,
+            } => {
+                if in_cold {
+                    false
+                } else if is_fast_exit_hint {
+                    true
+                } else if is_sole {
+                    ctx.projected_insts <= 600 || (in_loop && body_insts <= 32)
+                } else if in_loop {
+                    is_simd
+                        || body_insts <= 32
+                        || (is_hint_inline && body_insts <= 48 && summary.live_insts <= 80)
+                } else {
+                    (is_always_inline && (is_simd || body_insts <= 40)) || net_growth == 0
+                }
+            }
+            LoopProfile::MultiOrLargeLoop => {
+                !in_cold
+                    && (is_fast_exit_hint
+                        || (is_sole
+                            && ((in_loop
+                                && ctx.projected_insts <= 400
+                                && summary.live_insts <= 260)
+                                || (!in_loop
+                                    && ctx.projected_insts <= 100
+                                    && summary.live_insts <= 200)))
+                        || (is_always_inline && summary.live_insts <= 180))
+            }
+        };
+        if !loop_allowed {
+            return InlineDecision::Reject(InlineRejectReason::LoopProfileDisallowed);
+        }
+
+        let is_tiny_leaf = !summary.calls_external
+            && summary.atomic_or_leaf_dispatcher
+            && !summary.has_loops
+            && !summary.is_cold_heavy_slowpath
+            && if in_loop || caller_has_tf {
+                summary.live_insts <= 20
+                    && summary.block_count <= 5
+                    && summary.residual_cold_cost <= 12
+            } else {
+                summary.live_insts <= 10
+                    && summary.block_count <= 3
+                    && summary.residual_cold_cost <= 6
+            };
+
+        let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
+            || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
+            || is_tiny_always_inline
+            || is_tiny_leaf;
+
+        // Per-caller repeat cap
+        let repeat_max = if in_loop { 8 } else { 4 };
+        if !is_tiny_leaf
+            && ctx.repeat_count >= repeat_max
+            && summary.live_insts > 10
+            && net_growth > 2
+        {
+            return InlineDecision::Reject(InlineRejectReason::RepeatCapExceeded);
+        }
+
+        // Caller hard cap using `projected_insts` (eliminates prefix blind-spot!)
+        let caller_hard_cap = if caller_has_tf && is_tiny_leaf {
+            4800
+        } else if is_sole {
+            if in_loop { 1200 } else { 900 }
+        } else if is_free_site {
+            if in_loop || caller_has_tf { 2400 } else { 1200 }
+        } else if in_loop {
+            if caller_has_tf || is_always_inline {
+                2800
+            } else {
+                1600
+            }
+        } else {
+            900
+        };
+        if ctx.projected_insts > caller_hard_cap {
+            return InlineDecision::Reject(InlineRejectReason::CallerHardCapExceeded);
+        }
+
+        // Stage B cold-site rule: zero-growth micro-callees only (`<= 4`), never consume hot budget.
+        if in_cold {
+            let cold_ok = is_free_site
+                || (is_sole && summary.live_insts <= 16 && summary.block_count <= 3)
+                || net_growth <= 4;
+            return if cold_ok {
+                InlineDecision::Inline {
+                    is_free: true,
+                    is_sole,
+                    is_tf_always_inline: false,
+                    net_growth,
+                    effective_cost: net_growth,
+                    effective_benefit: 6,
+                }
+            } else {
+                InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit)
+            };
+        }
+
+        if is_free_site {
+            return InlineDecision::Inline {
+                is_free: true,
+                is_sole,
+                is_tf_always_inline: false,
+                net_growth,
+                effective_cost: net_growth,
+                effective_benefit: net_growth.max(4),
+            };
+        }
+
+        // Stage C: Continuous Projected-Size Cost Model
+        //   benefit = call_overhead + const_sroa_discount + loop_bonus + sole_bonus + attr_bonus
+        //   cost    = effective_hot_cost * l1i_penalty(projected_insts) + cold_penalty
+        let penalty = l1i_penalty(ctx.projected_insts);
+        let effective_hot_cost = ctx
+            .pruned_residual_preview
+            .map(|p| p.min(summary.residual_hot_cost))
+            .unwrap_or(summary.residual_hot_cost);
+        let cold_penalty = (summary.residual_cold_cost as f64) * 0.25;
+        let cost = (effective_hot_cost as f64) * penalty + cold_penalty;
+
+        let sret_bonus: f64 = if !in_loop
+            && summary.sret_bytes >= 16
+            && !summary.has_loops
+            && !summary.is_cold_heavy_slowpath
+            && call_sites_total <= 2
+            && summary.block_count <= 8
+        {
+            32.0
+        } else {
+            0.0
+        };
+
+        let mut benefit: f64 = if is_sole {
+            let sole_base = if in_loop {
+                260.0
+            } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
+                32.0
+            } else {
+                180.0
+            };
+            sole_base + (savings as f64)
+        } else if in_loop {
+            (inline_cfg.inline_hot as f64)
+                + (savings as f64)
+                + if is_always_inline {
+                    80.0
+                } else if is_hint_inline {
+                    32.0
+                } else {
+                    0.0
+                }
+        } else {
+            (inline_cfg.inline_ordinary as f64)
+                + (savings as f64)
+                + sret_bonus
+                + if is_always_inline {
+                    20.0
+                } else if is_hint_inline {
+                    6.0
+                } else {
+                    0.0
+                }
+        };
+
+        if !in_loop {
+            if in_rare_arm {
+                benefit = benefit.min(6.0 + (savings as f64));
+            }
+            if is_drop_glue && summary.live_insts > 14 {
+                benefit = benefit.min(6.0 + (savings as f64));
+            }
+        }
+        if multi_caller_heavy {
+            if in_loop {
+                if !is_always_inline && summary.has_loops {
+                    benefit = benefit.min(28.0 + (savings as f64));
+                }
+            } else {
+                let cap = if is_always_inline { 12.0 } else { 4.0 };
+                benefit = benefit.min(cap + (savings as f64));
+            }
+        }
+
+        // Sole-call-site total footprint bound (prevents huge callers from absorbing huge sole helpers)
+        if is_sole {
+            let sole_ok = ctx.projected_insts + (summary.live_insts as usize) <= 1400
+                && if in_loop {
+                    summary.live_insts <= 260 && summary.block_count <= 48
+                } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
+                    summary.live_insts <= 32 && summary.block_count <= 6
+                } else {
+                    summary.live_insts <= 180 && summary.block_count <= 36
+                };
+            if !sole_ok {
+                return InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit);
+            }
+        }
+
+        // Compare continuous cost vs benefit (projected_insts-scaled L1I penalty!)
+        if cost > benefit {
+            return InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit);
+        }
+
+        // Stage B budget check (non-sole, non-free sites)
+        if !is_sole {
+            let budget_ok = if ctx.priority_approved == Some(true) {
+                true
+            } else if in_loop {
+                ctx.hot_growth_used + net_growth <= inline_cfg.inline_hot_total
+            } else {
+                ctx.ord_growth_used + net_growth <= inline_cfg.inline_ord_total
+            };
+            if !budget_ok {
+                return InlineDecision::Reject(InlineRejectReason::CallerBudgetExhausted);
+            }
+        }
+
+        InlineDecision::Inline {
+            is_free: false,
+            is_sole,
+            is_tf_always_inline: false,
+            net_growth,
+            effective_cost: cost.round() as u32,
+            effective_benefit: benefit.round() as u32,
+        }
+    }
+}

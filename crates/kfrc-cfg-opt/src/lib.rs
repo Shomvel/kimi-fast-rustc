@@ -21,6 +21,7 @@ pub mod loops;
 pub mod lowering;
 pub mod memcpyopt;
 pub mod module_opt;
+pub mod policy;
 pub mod reducers;
 pub mod scalar_ext;
 pub mod slp;

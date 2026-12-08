@@ -43,8 +43,12 @@ use kfrc_cfg_ir::ir::{
     TrapKind, ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
 };
 use crate::lattice::LatticeResult;
+use crate::policy::inline::{
+    InlineDecision, InlinePolicy, InlineSiteContext, count_real_live_insts, is_counted_inst,
+    projected_insts,
+};
 use kfrc_cfg_ir::PassEnv;
-use kfrc_cfg_ir::summary::{FunctionSummary, LoopProfile};
+use kfrc_cfg_ir::summary::FunctionSummary;
 
 /// Program-level callee provider for on-the-fly partial-evaluation inlining.
 pub trait CalleeProvider {
@@ -80,6 +84,18 @@ pub trait CalleeProvider {
     /// Number of reachable call sites targeting `symbol` in the crate (1 if unknown).
     fn caller_count(&self, _symbol: &str) -> usize {
         1
+    }
+    /// True if `symbol` has internal (crate-local, non-exported, non-address-taken) linkage.
+    fn is_internal_callee(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// True if `symbol` carries a `cold_preserve_most` hint and must stay out-of-line.
+    fn is_cold_preserve_most(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// True if `symbol` is an exported sole-wrapper protected from being absorbed.
+    fn protect_exported_sole_wrappers(&self, _symbol: &str) -> bool {
+        false
     }
     /// Fast pre-check: true if `symbol` has a body available and is not forbidden from inlining.
     fn may_inline(&self, symbol: &str) -> bool {
@@ -151,6 +167,9 @@ impl CalleeProvider for MapCalleeProvider<'_> {
         self.caller_counts
             .and_then(|m| m.get(symbol).copied())
             .unwrap_or(1)
+    }
+    fn is_internal_callee(&self, symbol: &str) -> bool {
+        self.is_sole_call_site(symbol)
     }
 }
 
@@ -324,97 +343,19 @@ pub fn fused_forward_reduce(
         }
     }
     let mut inlined_per_callee: HashMap<String, u32> = HashMap::default();
-    // Intra-function callsite priority pre-pass: when a caller has multiple non-free direct
-    // calls, reserve shared hot/ordinary growth budgets in strict `Priority` order so hot-loop
-    // and high-SROA/const-discount calls never starve behind earlier ordinary calls!
+    // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
     let priority_budget_allowed: Option<kfrc_body::fx_hash::HashSet<u32>> = if enable_inline {
-        let mut cands: Vec<(u64, u32, u32, bool)> = Vec::new(); // (priority, old_v, net_growth, in_loop)
-        for &old_bb in &dom.rpo {
-            let blk = &input.blocks[old_bb.index()];
-            if blk.is_cold {
-                continue;
-            }
-            let in_loop = blk.loop_depth > 0;
-            for &old_v in &blk.insts {
-                let rec = input.inst(old_v);
-                if rec.is_dead() || rec.op != Opcode::Call {
-                    continue;
-                }
-                let sym = &input.callees[rec.aux as usize].symbol;
-                if sym == &out.symbol
-                    || callees.is_no_inline(sym)
-                    || !callees.are_target_features_compatible(&out.symbol, sym)
-                {
-                    continue;
-                }
-                let Some(sum) = callees.get_summary(sym) else {
-                    continue;
-                };
-                if callees.is_sole_call_site(sym) {
-                    continue;
-                }
-                let raw_args = input.extra_slice(rec.a, rec.b);
-                let mut cmask = 0u8;
-                let mut smask = 0u8;
-                let mut fmask = 0u8;
-                for (ai, &raw) in raw_args.iter().take(8).enumerate() {
-                    let av = ValueId(raw);
-                    if matches!(input.fact(av), ValueFact::Const(_) | ValueFact::KnownVariant(_)) {
-                        cmask |= 1u8 << ai;
-                    }
-                    let arec = input.inst(av);
-                    if arec.op == Opcode::SlotAddr || arec.alias.is_local() {
-                        smask |= 1u8 << ai;
-                    }
-                    if arec.op == Opcode::SymbolAddr {
-                        fmask |= 1u8 << ai;
-                    }
-                }
-                let (ng, sav) = sum.call_site_net_growth(cmask, smask, fmask, in_loop);
-                if ng == 0 {
-                    continue;
-                }
-                let temp_w: u64 = if in_loop {
-                    8u64 << blk.loop_depth.min(3)
-                } else {
-                    1
-                };
-                let attr_boost: u64 = if callees.is_always_inline(sym) {
-                    4
-                } else if callees.is_hint_inline(sym) {
-                    2
-                } else {
-                    1
-                };
-                let prio = (temp_w * attr_boost * u64::from(sav + 1) * 16) / u64::from(ng + 4);
-                cands.push((prio, old_v.0, ng, in_loop));
-            }
-        }
-        if cands.len() >= 2 {
-            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            let mut hot_used = 0u32;
-            let mut ord_used = 0u32;
-            let mut approved = kfrc_body::fx_hash::HashSet::default();
-            for &(_, raw_v, ng, in_loop) in &cands {
-                if in_loop {
-                    if hot_used + ng <= inline_cfg.inline_hot_total {
-                        hot_used += ng;
-                        approved.insert(raw_v);
-                    }
-                } else if ord_used + ng <= inline_cfg.inline_ord_total {
-                    ord_used += ng;
-                    approved.insert(raw_v);
-                }
-            }
-            Some(approved)
-        } else {
-            None
-        }
+        InlinePolicy::prescan_call_priorities(input, &dom, callees, inline_cfg)
     } else {
         None
     };
     let mut hot_growth_used = 0u32;
     let mut ord_growth_used = 0u32;
+    // Stage C exact projected-size accounting (`middle-end-reducers.md` §4.3):
+    // `projected_insts = input_live_insts.saturating_add_signed(net_added_so_far)`.
+    // Measured ONCE at the top-level RPO sweep (never double-counted inside recursive inlining).
+    let input_live_insts = count_real_live_insts(input);
+    let mut net_added_so_far: i32 = 0;
 
     for &old_bb in &dom.rpo {
         let Some(start_bb) = block_map[old_bb.index()] else {
@@ -425,6 +366,16 @@ pub fn fused_forward_reduce(
                 && dom.idom[old_bb.index()].is_valid()
                 && aborted_old_block[dom.idom[old_bb.index()].index()])
         {
+            // Deduct pruned dead-block real instructions so `projected_insts` reflects pruning!
+            let skipped = input.blocks[old_bb.index()]
+                .insts
+                .iter()
+                .filter(|&&v| {
+                    let r = input.inst(v);
+                    !r.is_dead() && is_counted_inst(r.op)
+                })
+                .count();
+            net_added_so_far = net_added_so_far.saturating_sub(skipped as i32);
             aborted_old_block[old_bb.index()] = true;
             out.blocks[start_bb.index()].params.clear();
             out.blocks[start_bb.index()].term = Terminator::Unreachable;
@@ -512,12 +463,14 @@ pub fn fused_forward_reduce(
         }
         let mut aborted_unreachable = false;
 
-        for &old_v in &input.blocks[old_bb.index()].insts {
+        for (inst_pos, &old_v) in input.blocks[old_bb.index()].insts.iter().enumerate() {
             let rec = input.inst(old_v);
             if rec.is_dead() {
                 continue;
             }
             let ty = input.ty(old_v);
+            let old_counted: i32 = i32::from(is_counted_inst(rec.op));
+            let before_out_len = out.num_insts();
 
             // 0. Statically false `Assume(0)` -> immediate `Unreachable`!
             //    Eliminates Rust `core::ub_checks::precondition_check` blocks when UB checks are off.
@@ -527,6 +480,14 @@ pub fn fused_forward_reduce(
                 if const_scalar_of(&out, cond) == Some(0)
                     || path_facts.known_bool_of(cond) == Some(false)
                 {
+                    let tail_skipped = input.blocks[old_bb.index()].insts[inst_pos + 1..]
+                        .iter()
+                        .filter(|&&v| {
+                            let r = input.inst(v);
+                            !r.is_dead() && is_counted_inst(r.op)
+                        })
+                        .count();
+                    net_added_so_far = net_added_so_far.saturating_sub(tail_skipped as i32);
                     aborted_unreachable = true;
                     stats.branches_folded += 1;
                     break;
@@ -543,12 +504,17 @@ pub fn fused_forward_reduce(
                 && out.scalar_int_info(ty).is_some()
             {
                 let new_v = emit_const_scalar(&mut out, cur_bb, c, ty, &mut gvn);
+                let emitted = out.insts()[before_out_len..]
+                    .iter()
+                    .filter(|r| !r.is_dead() && is_counted_inst(r.op))
+                    .count() as i32;
+                net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
                 val_map[old_v.index()] = new_v;
                 stats.constants_folded += 1;
                 continue;
             }
 
-            // 2. On-the-fly Partial-Evaluation Inlining (Issue #24 P0.3)!
+            // 2. On-the-fly Partial-Evaluation Inlining governed by 3-stage `policy::InlinePolicy`!
             //    Also devirtualizes `CallIndirect(SymbolAddr(sym), args)` on the fly so closures
             //    (e.g. `hashbrown` key-equality) inline in the VERY SAME pass!
             let direct_callee_sym: Option<(String, Vec<ValueId>)> = if !enable_inline {
@@ -578,381 +544,147 @@ pub fn fused_forward_reduce(
             } else {
                 None
             };
-            if let Some((callee_sym, args)) = direct_callee_sym {
-                if callee_sym != out.symbol
-                    && !callees.is_no_inline(&callee_sym)
-                    && callees.are_target_features_compatible(&out.symbol, &callee_sym)
-                    && let Some(callee_fn) = callees.get_body(&callee_sym)
+            if let Some((callee_sym, args)) = direct_callee_sym
+                && let Some(callee_fn) = callees.get_body(&callee_sym)
+            {
+                let mut arg_const_mask = 0u8;
+                let mut arg_slot_mask = 0u8;
+                let mut arg_fn_mask = 0u8;
+                for (ai, &a) in args.iter().take(8).enumerate() {
+                    let bit = 1u8 << ai;
+                    if matches!(
+                        out.fact(a),
+                        ValueFact::Const(_) | ValueFact::KnownVariant(_)
+                    ) {
+                        arg_const_mask |= bit;
+                    }
+                    if out.inst(a).op == Opcode::SlotAddr || out.value_ptr_alias(a).is_local() {
+                        arg_slot_mask |= bit;
+                    }
+                    if resolve_static_callee_symbol(&out, a).is_some() {
+                        arg_fn_mask |= bit;
+                    }
+                }
+                let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
+                let in_cold = input.blocks[old_bb.index()].is_cold;
+                let in_rare_arm = rare_blocks[old_bb.index()];
+                let owned_summary;
+                let summary = if let Some(s) = callees.get_summary(&callee_sym) {
+                    s
+                } else {
+                    owned_summary = FunctionSummary::compute(callee_fn);
+                    &owned_summary
+                };
+                let cur_projected = projected_insts(input_live_insts, net_added_so_far);
+                let repeat_count = inlined_per_callee.get(&callee_sym).copied().unwrap_or(0);
+                let priority_approved = priority_budget_allowed
+                    .as_ref()
+                    .map(|set| set.contains(&old_v.0));
+
+                // First evaluate without dry-run preview; if rejected purely by CostExceedsBenefit
+                // and arguments have constants/variants, run the lightweight dry-run preview!
+                let mut site_ctx = InlineSiteContext {
+                    caller: &out,
+                    callee_sym: &callee_sym,
+                    callee_fn,
+                    summary,
+                    args: &args,
+                    arg_const_mask,
+                    arg_slot_mask,
+                    arg_fn_mask,
+                    in_loop,
+                    in_cold,
+                    in_rare_arm,
+                    inline_depth: 0,
+                    repeat_count,
+                    projected_insts: cur_projected,
+                    hot_growth_used,
+                    ord_growth_used,
+                    priority_approved,
+                    pruned_residual_preview: None,
+                };
+                let mut decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
+                if matches!(
+                    decision,
+                    InlineDecision::Reject(
+                        crate::policy::inline::InlineRejectReason::CostExceedsBenefit
+                    )
+                ) && arg_const_mask != 0
+                    && let Some(pruned_res) =
+                        preview_const_pruned_residual_cost(callee_fn, &out, &args)
                 {
-                    let mut arg_const_mask = 0u8;
-                    let mut arg_slot_mask = 0u8;
-                    let mut arg_fn_mask = 0u8;
-                    for (ai, &a) in args.iter().take(8).enumerate() {
-                        let bit = 1u8 << ai;
-                        if matches!(
-                            out.fact(a),
-                            ValueFact::Const(_) | ValueFact::KnownVariant(_)
-                        ) {
-                            arg_const_mask |= bit;
-                        }
-                        if out.inst(a).op == Opcode::SlotAddr
-                            || out.value_ptr_alias(a).is_local()
-                        {
-                            arg_slot_mask |= bit;
-                        }
-                        if resolve_static_callee_symbol(&out, a).is_some() {
-                            arg_fn_mask |= bit;
-                        }
-                    }
-                    let has_const_or_variant = arg_const_mask != 0;
-                    let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
-                    let in_cold = input.blocks[old_bb.index()].is_cold;
-                    let in_rare_arm = rare_blocks[old_bb.index()];
-                    let is_drop_glue = callee_sym.contains("drop_in_place");
-                    let owned_summary;
-                    let summary = if let Some(s) = callees.get_summary(&callee_sym) {
-                        s
-                    } else {
-                        owned_summary = FunctionSummary::compute(callee_fn);
-                        &owned_summary
-                    };
+                    site_ctx.pruned_residual_preview = Some(pruned_res);
+                    decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
+                }
 
-                    let is_always_inline = callees.is_always_inline(&callee_sym);
-                    let is_hint_inline = callees.is_hint_inline(&callee_sym);
-                    let caller_has_tf = callees.caller_has_target_features(&out.symbol);
-                    let is_tf_always_inline = caller_has_tf && is_always_inline && !in_cold;
-                    let is_tiny_always_inline = is_always_inline
-                        && !summary.has_loops
-                        && !summary.is_cold_heavy_slowpath
-                        && if in_loop || caller_has_tf {
-                            summary.live_insts <= 48 && summary.block_count <= 4
-                        } else {
-                            summary.live_insts <= 32
-                                && summary.block_count <= 4
-                                && summary.residual_cold_cost <= 12
-                        };
-                    let is_sole = callees.is_sole_call_site(&callee_sym);
-                    let call_sites_total = callees.caller_count(&callee_sym);
-                    let (mut net_growth, _savings) = summary.call_site_net_growth(
-                        arg_const_mask,
-                        arg_slot_mask,
-                        arg_fn_mask,
-                        in_loop,
+                if inline_cfg.inline_stats {
+                    eprintln!(
+                        "inline_eval caller={} callee={} in_loop={} in_cold={} proj={} decision={:?}",
+                        out.symbol, callee_sym, in_loop, in_cold, cur_projected, decision
                     );
+                }
 
-                    // Stage S2: Cold/slow-path barrier — forbid absorbing cold-heavy slow paths
-                    // (`OnceLock`/`Arc`/`RawVec::grow_one`, panic/error formatters) across hot->cold boundaries!
-                    // Under Fat LTO, many cold error/init helpers become `is_sole`; keep them out-of-line
-                    // unless both caller and callee are tiny.
-                    let slowpath_blocked = summary.is_cold_heavy_slowpath
-                        && !in_cold
-                        && !is_always_inline
-                        && !(is_sole && out.num_insts() <= 80 && summary.live_insts <= 40);
-                    // Compact `#[inline]` loop helper called inside a hot loop
-                    // (e.g. `httparse::simd::swar::offsetnz` with `if block == 0 { return 8; }`
-                    // and a tiny `Iterator::next` byte loop whose expanded CFG has >6 blocks):
-                    // inlining eliminates per-iteration call overhead and exposes the early-exit fast path.
-                    let is_fast_exit_hint = in_loop
-                        && !in_cold
-                        && is_hint_inline
-                        && !summary.is_cold_heavy_slowpath
-                        && summary.residual_hot_cost <= 28
-                        && summary.live_insts <= 96
-                        && summary.block_count <= 20
-                        && (summary.fast_exit.is_some() || summary.atomic_or_leaf_dispatcher);
-                    // Stage S2: Multi-caller generic parser throttle (e.g. `bitflags` 10x `from_str_radix`,
-                    // `mime::parse`) — require heavy const-pruning when called at >= 3 sites!
-                    let multi_caller_heavy = !is_sole
-                        && !is_tf_always_inline
-                        && !is_tiny_always_inline
-                        && !is_fast_exit_hint
-                        && call_sites_total >= 3
-                        && (summary.has_loops
-                            || summary.residual_hot_cost > if in_loop { 28 } else { 22 });
-
-                    // Four-tier temperature & loop-profile `NetBenefitInliner` policy!
-                    let loop_allowed = !slowpath_blocked
-                        && match summary.loop_profile {
-                            LoopProfile::None => true,
-                            LoopProfile::SingleSmallLoop { body_insts, is_simd } => {
-                                if in_cold {
-                                    false
-                                } else if is_tf_always_inline || is_fast_exit_hint {
-                                    true
-                                } else if is_sole {
-                                    out.num_insts() <= 600 || (in_loop && body_insts <= 32)
-                                } else if in_loop {
-                                    is_simd
-                                        || body_insts <= 32
-                                        || (is_hint_inline
-                                            && body_insts <= 48
-                                            && summary.live_insts <= 80)
-                                } else {
-                                    (is_always_inline && (is_simd || body_insts <= 40))
-                                        || net_growth == 0
-                                }
-                            }
-                            LoopProfile::MultiOrLargeLoop => {
-                                !in_cold
-                                    && (is_fast_exit_hint
-                                        || (is_sole
-                                            && ((in_loop
-                                                && out.num_insts() <= 400
-                                                && summary.live_insts <= 260)
-                                                || (!in_loop
-                                                    && out.num_insts() <= 100
-                                                    && summary.live_insts <= 200)))
-                                        || (is_tf_always_inline && summary.live_insts <= 600)
-                                        || (is_always_inline && summary.live_insts <= 180))
-                            }
-                        };
-
-                    let mut site_threshold: u32 = if in_cold {
-                        6
-                    } else if is_sole {
-                        if in_loop { 260 } else { 180 }
-                    } else if is_tf_always_inline {
-                        600
-                    } else if is_tiny_always_inline {
-                        64
-                    } else if in_loop {
-                        inline_cfg.inline_hot
-                            + if is_always_inline {
-                                80
-                            } else if is_hint_inline {
-                                32
-                            } else {
-                                0
-                            }
-                    } else {
-                        inline_cfg.inline_ordinary
-                            + if is_always_inline {
-                                20
-                            } else if is_hint_inline {
-                                6
-                            } else {
-                                0
-                            }
-                            // Wave F1: Eliminating a >= 16B `sret` ABI stack round-trip at
-                            // rare call sites (e.g. `div_rem_1e16` in `itoa::u128::fmt`) removes
-                            // 24B+ stack writes/reads and enables full register allocation.
-                            + if summary.sret_bytes >= 16
-                                && !summary.has_loops
-                                && !summary.is_cold_heavy_slowpath
-                                && call_sites_total <= 2
-                                && summary.block_count <= 8
-                            {
-                                32
-                            } else {
-                                0
-                            }
-                    };
-                    // Wave 1A: Downgrade rare multi-way switch arms and non-tiny `drop_in_place`.
-                    if !in_loop && !is_tf_always_inline {
-                        if in_rare_arm {
-                            site_threshold = site_threshold.min(6);
-                        }
-                        if is_drop_glue && summary.live_insts > 14 {
-                            site_threshold = site_threshold.min(6);
-                        }
-                    }
-                    if multi_caller_heavy {
+                if let InlineDecision::Inline {
+                    is_free,
+                    is_sole,
+                    net_growth,
+                    ..
+                } = decision
+                    && let Some((cont_bb, ret_val)) = inline_callee_partial_eval(
+                        &mut out,
+                        cur_bb,
+                        callee_fn,
+                        &args,
+                        ty,
+                        &mut gvn,
+                        &mut cur_escape,
+                        callees,
+                        0,
+                        &mut stats,
+                    )
+                {
+                    let emitted = out.insts()[before_out_len..]
+                        .iter()
+                        .filter(|r| !r.is_dead() && is_counted_inst(r.op))
+                        .count() as i32;
+                    net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
+                    *inlined_per_callee.entry(callee_sym.clone()).or_insert(0) += 1;
+                    if !is_free && !is_sole && !in_cold {
                         if in_loop {
-                            if !is_always_inline && summary.has_loops {
-                                site_threshold = site_threshold.min(28);
-                            }
+                            hot_growth_used = hot_growth_used.saturating_add(net_growth);
                         } else {
-                            // Non-loop multi-caller heavy callee: only inline if const-pruning
-                            // collapses it down to near-zero growth!
-                            site_threshold = site_threshold.min(if is_always_inline { 12 } else { 4 });
+                            ord_growth_used = ord_growth_used.saturating_add(net_growth);
                         }
                     }
-
-                    // Lightweight zero-allocation Dry-Run preview in the grey zone
-                    // (`threshold < net_growth <= 2 * threshold`, or multi-caller const-specialized)!
-                    if loop_allowed
-                        && !is_sole
-                        && has_const_or_variant
-                        && net_growth > site_threshold
-                        && (net_growth <= site_threshold.saturating_mul(2)
-                            || (multi_caller_heavy && net_growth <= 64))
-                        && let Some(pruned_res) =
-                            preview_const_pruned_residual_cost(callee_fn, &out, &args)
-                    {
-                        let pruned_growth = pruned_res.saturating_sub(_savings);
-                        if pruned_growth < net_growth {
-                            net_growth = pruned_growth;
-                        }
+                    cur_bb = cont_bb;
+                    if gvn_by_block.len() < out.blocks.len() {
+                        gvn_by_block.resize_with(out.blocks.len(), HashMap::default);
                     }
-
-                    let is_tiny_leaf = !summary.calls_external
-                        && summary.atomic_or_leaf_dispatcher
-                        && !summary.has_loops
-                        && !summary.is_cold_heavy_slowpath
-                        && if in_loop || caller_has_tf {
-                            summary.live_insts <= 20
-                                && summary.block_count <= 5
-                                && summary.residual_cold_cost <= 12
-                        } else {
-                            summary.live_insts <= 10
-                                && summary.block_count <= 3
-                                && summary.residual_cold_cost <= 6
-                        };
-                    let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
-                        || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
-                        || is_tiny_always_inline
-                        || is_tiny_leaf;
-                    // Wave 1A: Per-caller repeat cap (`REPEAT_MAX`) prevents parser/state-machine
-                    // callers from expanding the same non-trivial helper across 10+ match arms.
-                    let repeat_count = inlined_per_callee.get(&callee_sym).copied().unwrap_or(0);
-                    let repeat_max = if in_loop { 8 } else { 4 };
-                    let repeat_blocked = !is_tf_always_inline
-                        && !is_tiny_leaf
-                        && repeat_count >= repeat_max
-                        && summary.live_insts > 10
-                        && net_growth > 2;
-                    // Wave 1A: Big-caller footprint gate (`BIG_CALLER`) stops already-large
-                    // functions from absorbing unspecialized shared helpers outside loops.
-                    let big_caller_blocked = !in_loop
-                        && !is_tf_always_inline
-                        && !is_tiny_leaf
-                        && out.num_insts() >= 450
-                        && net_growth > 4;
-                    let caller_hard_cap = if is_tf_always_inline
-                        || (caller_has_tf && is_tiny_leaf)
-                    {
-                        4800
-                    } else if is_sole {
-                        if in_loop { 1200 } else { 900 }
-                    } else if is_free_site {
-                        if in_loop || caller_has_tf { 2400 } else { 1200 }
-                    } else if in_loop {
-                        if caller_has_tf || is_always_inline {
-                            2800
-                        } else {
-                            1600
-                        }
+                    if summary.may_write_memory {
+                        mem_cache.retain(|_, cached| {
+                            cached.domain.is_frozen_or_const()
+                                || (!cached.domain.is_escaped(cur_escape)
+                                    && (cached.domain.is_local()
+                                        || cached.domain.unique_index().is_some())
+                                    && !args
+                                        .iter()
+                                        .any(|&a| out.value_ptr_alias(a) == cached.domain))
+                        });
                     } else {
-                        600
-                    };
-
-                    let budget_ok = if is_free_site || is_sole || is_tf_always_inline {
-                        true
-                    } else if in_cold {
-                        true
-                    } else if let Some(ref approved) = priority_budget_allowed {
-                        // Prefer priority-reserved sites, while also allowing newly exposed or
-                        // grey-zone-discounted sites if shared budget remains!
-                        approved.contains(&old_v.0)
-                            || (if in_loop {
-                                hot_growth_used + net_growth <= inline_cfg.inline_hot_total
-                            } else {
-                                ord_growth_used + net_growth <= inline_cfg.inline_ord_total
-                            })
-                    } else if in_loop {
-                        hot_growth_used + net_growth <= inline_cfg.inline_hot_total
-                    } else {
-                        ord_growth_used + net_growth <= inline_cfg.inline_ord_total
-                    };
-
-                    let profitable = loop_allowed
-                        && !repeat_blocked
-                        && !big_caller_blocked
-                        && out.num_insts() <= caller_hard_cap
-                        && if is_free_site {
-                            true
-                        } else if in_cold {
-                            (is_sole && summary.live_insts <= 16 && summary.block_count <= 3)
-                                || net_growth <= 4
-                        } else if is_sole {
-                            out.num_insts() + (summary.live_insts as usize) <= 1400
-                                && if in_loop {
-                                    summary.live_insts <= 260
-                                        && summary.block_count <= 48
-                                        && (out.num_insts() <= 600
-                                            || (summary.live_insts <= 64 && !summary.has_loops))
-                                } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
-                                    summary.live_insts <= 32 && summary.block_count <= 6
-                                } else {
-                                    (out.num_insts() <= 100
-                                        && summary.live_insts <= 180
-                                        && summary.block_count <= 36)
-                                        || (out.num_insts() <= 500
-                                            && summary.live_insts <= 80
-                                            && summary.block_count <= 18)
-                                        || (summary.live_insts <= 32 && summary.block_count <= 8)
-                                }
-                        } else {
-                            net_growth <= site_threshold && budget_ok
-                        };
-                    if inline_cfg.inline_stats {
-                        eprintln!(
-                            "inline_eval caller={} callee={} in_loop={} in_cold={} sole={} ng={} thresh={} ok={}",
-                            out.symbol,
-                            callee_sym,
-                            in_loop,
-                            in_cold,
-                            is_sole,
-                            net_growth,
-                            site_threshold,
-                            profitable
-                        );
+                        mem_cache.retain(|_, cached| {
+                            !write_may_clobber_read(
+                                AliasDomain::SHARED_UNKNOWN,
+                                cached.domain,
+                                cur_escape,
+                            )
+                        });
                     }
-                    if profitable
-                        && let Some((cont_bb, ret_val)) = inline_callee_partial_eval(
-                            &mut out,
-                            cur_bb,
-                            callee_fn,
-                            &args,
-                            ty,
-                            &mut gvn,
-                            &mut cur_escape,
-                            callees,
-                            0,
-                            &mut stats,
-                        )
-                    {
-                        *inlined_per_callee.entry(callee_sym.clone()).or_insert(0) += 1;
-                        if !is_free_site && !is_sole && !in_cold {
-                            if in_loop {
-                                hot_growth_used = hot_growth_used.saturating_add(net_growth);
-                            } else {
-                                ord_growth_used = ord_growth_used.saturating_add(net_growth);
-                            }
-                        }
-                        cur_bb = cont_bb;
-                        // Resize gvn_by_block if inlining added new blocks.
-                        if gvn_by_block.len() < out.blocks.len() {
-                            gvn_by_block.resize_with(out.blocks.len(), HashMap::default);
-                        }
-                        if summary.may_write_memory {
-                            // Asymmetric Opt #1: Never drop `Frozen`/`ReadOnlyConst` or unescaped
-                            // non-argument `Local`/`Unique` loads across inlined calls!
-                            mem_cache.retain(|_, cached| {
-                                cached.domain.is_frozen_or_const()
-                                    || (!cached.domain.is_escaped(cur_escape)
-                                        && (cached.domain.is_local()
-                                            || cached.domain.unique_index().is_some())
-                                        && !args
-                                            .iter()
-                                            .any(|&a| out.value_ptr_alias(a) == cached.domain))
-                            });
-                        } else {
-                            mem_cache.retain(|_, cached| {
-                                !write_may_clobber_read(
-                                    AliasDomain::SHARED_UNKNOWN,
-                                    cached.domain,
-                                    cur_escape,
-                                )
-                            });
-                        }
-                        val_map[old_v.index()] = ret_val;
-                        if rec.op == Opcode::CallIndirect {
-                            stats.calls_devirtualized += 1;
-                        }
-                        stats.calls_inlined += 1;
-                        continue;
+                    val_map[old_v.index()] = ret_val;
+                    if rec.op == Opcode::CallIndirect {
+                        stats.calls_devirtualized += 1;
                     }
+                    stats.calls_inlined += 1;
+                    continue;
                 }
             }
 
@@ -972,6 +704,11 @@ pub fn fused_forward_reduce(
                 callees,
                 &mut stats,
             );
+            let emitted = out.insts()[before_out_len..]
+                .iter()
+                .filter(|r| !r.is_dead() && is_counted_inst(r.op))
+                .count() as i32;
+            net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
             let nocapture_mask = if new_v.index() < out.num_insts()
                 && out.inst(new_v).op == Opcode::Call
             {

@@ -179,24 +179,32 @@ pub(super) fn inline_callee_partial_eval(
 ) -> Option<(BlockId, ValueId)> {
     let callee_dom = DomTree::build(callee);
     let rpo = &callee_dom.rpo;
-    if rpo.is_empty() {
+    if rpo.is_empty() || callee.abi.c_variadic || args.len() != callee.param_values.len() {
         return None;
+    }
+
+    // Pre-validate every `callee.data_objects` entry BEFORE mutating `out.data_objects` or
+    // `out.slots` so a rejected callsite NEVER leaves half-written state in `out`!
+    for obj in &callee.data_objects {
+        if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
+            continue;
+        }
+        if obj.binding == kfrc_body::DataBinding::Local
+            && (!obj.unnamed_address
+                || obj.writable
+                || obj.thread_local
+                || obj.bytes.len() > 1024)
+        {
+            return None;
+        }
     }
 
     // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base;
     // otherwise `import_ty` caches and migrates all 14 RecordedTypes side tables atomically (L14 + L47).
     let mut ty_cache: HashMap<TyId, TyId> = HashMap::default();
-    // Propagate immutable non-TLS `.rodata` constants (<= 1024B) from `callee` into `out`
-    // ONLY when `unnamed_address` holds (or non-Local linkage, `program-graph.md` §4):
-    // duplicating a named `!unnamed_address` Local static would break pointer identity (`&up_X`)!
     for obj in &callee.data_objects {
         if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
             continue;
-        }
-        let is_local = obj.binding == kfrc_body::DataBinding::Local;
-        if is_local && !obj.unnamed_address {
-            // Address-sensitive local static cannot be cloned into another unit.
-            return None;
         }
         if !obj.writable && !obj.thread_local && obj.bytes.len() <= 1024 {
             out.data_objects.push(obj.clone());
@@ -793,7 +801,19 @@ fn try_inline_tiny_leaf_call(
         .iter()
         .map(|&raw| resolve_val(cmap, ValueId(raw)))
         .collect();
-    if sub_args.len() != sub_fn.param_values.len() {
+    // Enforce full Stage A hard safety guardrails on nested tiny-leaf inlining as well!
+    if crate::policy::inline::InlinePolicy::check_hard_guardrails(
+        out,
+        &cdecl.symbol,
+        sub_fn,
+        summary,
+        &sub_args,
+        next_depth,
+        0,
+        callees,
+    )
+    .is_err()
+    {
         return None;
     }
     let mapped_ret_ty = remap_ty(callee, out, ty_cache, callee.ty(cv));

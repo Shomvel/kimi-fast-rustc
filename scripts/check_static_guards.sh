@@ -161,4 +161,19 @@ if [ "$stage" -ge 5 ]; then
     echo "GUARD OK: core 6 compiler crates have zero third-party dependencies"
 fi
 
+if [ "$stage" -ge 6 ]; then
+    # Stage 6 guards: standalone policy::InlinePolicy present, forward/mod.rs uses InlinePolicy
+    # with zero legacy site_threshold/big_caller_blocked inline heuristics.
+    if [ -f crates/kfrc-cfg-opt/src/policy/mod.rs ] \
+        && [ -f crates/kfrc-cfg-opt/src/policy/inline.rs ] \
+        && grep -q 'InlinePolicy::evaluate' crates/kfrc-cfg-opt/src/forward/mod.rs; then
+        echo "GUARD OK: standalone policy::InlinePolicy wired into forward/mod.rs"
+    else
+        echo "GUARD FAIL: policy::InlinePolicy missing or not wired into forward/mod.rs" >&2
+        fail=1
+    fi
+    check_absent "zero legacy site_threshold/big_caller_blocked in forward/mod.rs" \
+        'site_threshold|big_caller_blocked' crates/kfrc-cfg-opt/src/forward/mod.rs
+fi
+
 exit "$fail"

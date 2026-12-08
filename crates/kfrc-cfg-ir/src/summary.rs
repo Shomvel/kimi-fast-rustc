@@ -168,6 +168,15 @@ pub struct FunctionSummary {
     pub nocapture_mask: u64,
     /// True if the function cannot trap, panic, or call an unwinding function.
     pub nounwind: bool,
+    /// Number of live (non-retired) local stack slots (L48: live addressable ZSTs count).
+    pub slot_count: u16,
+    /// Total byte size of live (non-retired) local stack slots.
+    pub slot_bytes: u32,
+    /// True if this function uses C variadic ABI (`...`).
+    pub c_variadic: bool,
+    /// True if any live `InlineAsm` template defines a non-numeric local label (e.g. `.Lfoo:`),
+    /// which would cause assembler duplicate-symbol errors if duplicated in the same `.o`.
+    pub has_non_numeric_asm_labels: bool,
     /// Deterministic structural hash of this summary for F14 dependency keys.
     pub fingerprint: u64,
 }
@@ -753,6 +762,16 @@ impl FunctionSummary {
             }
         }
 
+        let mut live_slot_count = 0u32;
+        let mut live_slot_bytes = 0u32;
+        for (si, slot) in func.slots.iter().enumerate() {
+            if !func.is_slot_retired(crate::ir::SlotId(si as u32)) {
+                live_slot_count = live_slot_count.saturating_add(1);
+                live_slot_bytes = live_slot_bytes.saturating_add(slot.size);
+            }
+        }
+        let has_non_numeric_asm_labels = func_has_non_numeric_asm_labels(func);
+
         let is_cold_heavy_slowpath = (cold_insts > 0 && hot_insts == 0)
             || (residual_cold_cost >= 24 && residual_cold_cost > residual_hot_cost.saturating_mul(2))
             || (residual_cold_cost >= 48 && live_insts > 40);
@@ -793,6 +812,10 @@ impl FunctionSummary {
             no_write,
             nocapture_mask,
             nounwind: !may_trap && !calls_external,
+            slot_count: live_slot_count.min(u16::MAX as u32) as u16,
+            slot_bytes: live_slot_bytes,
+            c_variadic: func.abi.c_variadic,
+            has_non_numeric_asm_labels,
             fingerprint: 0,
         };
         let mut h = FxHasher::default();
@@ -808,6 +831,44 @@ impl FunctionSummary {
         self.hash(&mut h);
         self.fingerprint = h.finish();
     }
+}
+
+/// Detect whether any `InlineAsm` template in `func` defines a non-numeric assembly label
+/// (e.g. `.Lfoo:`, `skip_loop:`, `my_sym:`), which cannot be safely duplicated within the
+/// same object file. Purely numeric GAS directional labels (`1:`, `2:`) are allowed.
+pub fn func_has_non_numeric_asm_labels(func: &Function) -> bool {
+    for asm in &func.inline_asms {
+        let mut combined = String::new();
+        for piece in &asm.template {
+            if let kfrc_body::AsmTemplatePiece::Str(s) = piece {
+                combined.push_str(s);
+            } else {
+                combined.push(' ');
+            }
+        }
+        for stmt in combined.split(['\n', ';']) {
+            let trimmed = stmt.trim_start();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+            {
+                continue;
+            }
+            if let Some(colon) = trimmed.find(':') {
+                let label = &trimmed[..colon];
+                if !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+                    && !label.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
