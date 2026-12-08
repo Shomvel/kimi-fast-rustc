@@ -120,6 +120,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     //    When `orig_abi.ret == PassMode::Indirect`, prepend hidden `sret_ptr` as param 0 (`%rdi`).
     let mut unique_counter = 0u32;
     let mut frozen_counter = 0u32;
+    let mut field_unique_domains: HashMap<(u32, u32), AliasDomain> = HashMap::default();
     let mut initial_ssa_env: Vec<Option<ValueId>> = vec![None; body.locals.len()];
 
     let sret_param = if has_sret {
@@ -369,6 +370,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             local_slots: &local_slots,
             env: &mut env,
             unique_counter: &mut unique_counter,
+            frozen_counter: &mut frozen_counter,
+            field_unique_domains: &mut field_unique_domains,
             usize_ty,
             unit_ty,
         };
@@ -559,6 +562,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         local_slots: &local_slots,
                         env: &mut env,
                         unique_counter: &mut unique_counter,
+                        frozen_counter: &mut frozen_counter,
+                        field_unique_domains: &mut field_unique_domains,
                         usize_ty,
                         unit_ty,
                     };
@@ -676,6 +681,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         local_slots: &local_slots,
                         env: &mut env,
                         unique_counter: &mut unique_counter,
+                        frozen_counter: &mut frozen_counter,
+                        field_unique_domains: &mut field_unique_domains,
                         usize_ty,
                         unit_ty,
                     };
@@ -794,38 +801,69 @@ fn assign_param_alias(
 }
 
 fn is_guaranteed_freeze(func: &Function, ty: TyId) -> bool {
+    func.is_type_guaranteed_freeze(ty)
+}
+
+fn is_unsigned_scalar_ty(func: &Function, ty: TyId, depth: u8) -> bool {
     match func.types.shape(ty) {
-        TypeShape::Bool
+        TypeShape::Int { signed: false, .. }
+        | TypeShape::Bool
         | TypeShape::Char
-        | TypeShape::Int { .. }
-        | TypeShape::Float { .. }
-        | TypeShape::Unit
-        | TypeShape::Str
         | TypeShape::Reference { .. }
         | TypeShape::RawPointer { .. } => true,
-        TypeShape::Array { element, .. }
-        | TypeShape::Slice { element }
-        | TypeShape::Simd { element, .. } => is_guaranteed_freeze(func, *element),
-        TypeShape::Tuple(elems) => elems.iter().all(|&e| is_guaranteed_freeze(func, e)),
+        TypeShape::Int { signed: true, .. } | TypeShape::Float { .. } => false,
+        _ if depth > 0 => {
+            if let Some(layout) = func.types.aggregate(ty)
+                && let Some(sa) = func.types.size_align(ty)
+            {
+                let mut non_zst = layout.fields.iter().filter(|f| {
+                    func.types
+                        .size_align(f.ty)
+                        .is_some_and(|fsa| fsa.size > 0)
+                });
+                if let (Some(f0), None) = (non_zst.next(), non_zst.next())
+                    && f0.offset == 0
+                    && func.types.size_align(f0.ty).map(|s| s.size) == Some(sa.size)
+                {
+                    return is_unsigned_scalar_ty(func, f0.ty, depth - 1);
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
 
+/// Derive parameter `ValueFact` from producer-certified `RecordedTypes::scalar_valid_range`
+/// (`rust-semantics.md` §A2 + L19: signed narrow NonZero/enums emit ONLY `NonNull`, NEVER
+/// `UnsignedRange`; `MaybeUninit`/`union` returns `Unknown`).
 fn param_fact(func: &Function, ty: TyId) -> ValueFact {
+    if matches!(func.types.shape(ty), TypeShape::Float { .. }) || func.types.is_union(ty) {
+        return ValueFact::Unknown;
+    }
+    if let Some(vr) = func.types.scalar_valid_range(ty)
+        && vr.bits() <= 64
+        && vr.start() <= vr.end()
+    {
+        if is_unsigned_scalar_ty(func, ty, 4) {
+            return ValueFact::UnsignedRange {
+                min: vr.start() as u64,
+                max: vr.end() as u64,
+            };
+        }
+        // L19: Signed narrow types (e.g. NonZeroI32) sign-extend in 64-bit regs:
+        // emit NonNull ONLY when 0 is strictly excluded, NEVER UnsignedRange!
+        if vr.start() >= 1 {
+            return ValueFact::NonNull;
+        }
+    }
     match func.types.shape(ty) {
         TypeShape::Reference { .. } => ValueFact::NonNull,
         TypeShape::Bool => ValueFact::UnsignedRange { min: 0, max: 1 },
-        TypeShape::Adt { name } => {
-            if name.starts_with("core::ptr::non_null::NonNull<")
-                || name.starts_with("alloc::boxed::Box<")
-                || name.starts_with("core::num::nonzero::NonZero<")
-                || name.starts_with("core::num::NonZero")
-            {
-                ValueFact::NonNull
-            } else {
-                ValueFact::Unknown
-            }
-        }
+        TypeShape::Char => ValueFact::UnsignedRange {
+            min: 0,
+            max: 0x10_FFFF,
+        },
         _ => ValueFact::Unknown,
     }
 }
@@ -884,6 +922,8 @@ struct BlockLowerCtx<'a> {
     pub(super) local_slots: &'a [Option<SlotId>],
     pub(super) env: &'a mut [Option<ValueId>],
     pub(super) unique_counter: &'a mut u32,
+    pub(super) frozen_counter: &'a mut u32,
+    pub(super) field_unique_domains: &'a mut HashMap<(u32, u32), AliasDomain>,
     pub(super) usize_ty: TyId,
     pub(super) unit_ty: TyId,
 }

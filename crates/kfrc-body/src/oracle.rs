@@ -408,6 +408,17 @@ pub trait TypeOracle {
 
 /// A self-contained oracle: shapes plus the layout answers recorded by the
 /// producer. Bodies built by the converter carry one of these.
+/// Producer-certified borrow/ownership permission for a struct field (`rust-semantics.md` §B1).
+///
+/// Only emitted for non-union struct fields whose Rust type contract guarantees
+/// immutability (`&T` with `T: Freeze`) or unique ownership (`&mut T` / `Box<T, Global>` with `T: Unpin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FieldPerm {
+    None,
+    Frozen,
+    Unique,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RecordedTypes {
     /// Optional read-only crate-wide base table (`TyId(0 .. base_len)`).
@@ -436,6 +447,10 @@ pub struct RecordedTypes {
     semantic_discriminants: HashMap<TyId, Vec<u128>>,
     semantic_inhabited_variants: HashMap<TyId, Vec<u32>>,
     scalar_validity: HashMap<TyId, ScalarValidity>,
+    /// Producer-certified `T: Freeze` (contains no `UnsafeCell` / interior mutability).
+    freeze_types: HashSet<TyId>,
+    /// Producer-certified struct field borrow permissions (`FieldPerm::Frozen` / `Unique`).
+    field_permissions: HashMap<TyId, Vec<FieldPerm>>,
 }
 
 impl RecordedTypes {
@@ -613,6 +628,54 @@ impl RecordedTypes {
 
     pub fn record_ordering(&mut self, ty: TyId) {
         self.ordering.insert(ty);
+    }
+
+    pub fn record_freeze(&mut self, ty: TyId) {
+        self.freeze_types.insert(ty);
+    }
+
+    #[inline]
+    pub fn is_freeze(&self, ty: TyId) -> bool {
+        if let Some(base) = self.base_for(ty)
+            && base.freeze_types.contains(&ty)
+        {
+            return true;
+        }
+        self.freeze_types.contains(&ty)
+    }
+
+    pub fn record_field_permissions(&mut self, ty: TyId, perms: Vec<FieldPerm>) {
+        if !self.is_union(ty) && perms.iter().any(|&p| p != FieldPerm::None) {
+            self.field_permissions.insert(ty, perms);
+        }
+    }
+
+    #[inline]
+    pub fn field_perm(&self, ty: TyId, field_idx: usize) -> FieldPerm {
+        if self.is_union(ty) {
+            return FieldPerm::None;
+        }
+        if let Some(base) = self.base_for(ty)
+            && let Some(perms) = base.field_permissions.get(&ty)
+        {
+            return perms.get(field_idx).copied().unwrap_or(FieldPerm::None);
+        }
+        self.field_permissions
+            .get(&ty)
+            .and_then(|perms| perms.get(field_idx).copied())
+            .unwrap_or(FieldPerm::None)
+    }
+
+    pub fn field_permissions(&self, ty: TyId) -> Option<&[FieldPerm]> {
+        if self.is_union(ty) {
+            return None;
+        }
+        if let Some(base) = self.base_for(ty)
+            && let Some(perms) = base.field_permissions.get(&ty)
+        {
+            return Some(perms.as_slice());
+        }
+        self.field_permissions.get(&ty).map(Vec::as_slice)
     }
 
     pub fn record_vector(&mut self, ty: TyId, layout: VectorLayout) {
@@ -800,6 +863,8 @@ impl RecordedTypes {
             && !src.semantic_discriminants.contains_key(&ty)
             && !src.semantic_inhabited_variants.contains_key(&ty)
             && !src.scalar_validity.contains_key(&ty)
+            && !src.freeze_types.contains(&ty)
+            && !src.field_permissions.contains_key(&ty)
         {
             return dst_ty;
         }
@@ -827,6 +892,14 @@ impl RecordedTypes {
         }
         if src.semantic().is_ordering(ty) && !self.semantic().is_ordering(dst_ty) {
             self.record_ordering(dst_ty);
+        }
+        if src.is_freeze(ty) && !self.is_freeze(dst_ty) {
+            self.record_freeze(dst_ty);
+        }
+        if let Some(perms) = src.field_permissions(ty)
+            && self.field_permissions(dst_ty).is_none()
+        {
+            self.record_field_permissions(dst_ty, perms.to_vec());
         }
         if let Some(vec_l) = src.vector_layout(ty)
             && self.vector_layout(dst_ty).is_none()

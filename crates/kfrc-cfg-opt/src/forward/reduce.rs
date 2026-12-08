@@ -1271,6 +1271,70 @@ pub(super) fn reduce_single_inst(
                     _ => {}
                 }
             }
+            // A4 (`rust-semantics.md`):
+            // - `Offset(p, 0) -> p`
+            // - `Eq/Ne(Offset(p, a), Offset(p, b)) -> Eq/Ne(a, b)` ONLY when both have identical base `p`
+            //   and known NON-ZERO element stride (`elem_size > 0`, NEVER for ZST `elem_size == 0`!)
+            // - `ShlUnchecked(x, s & (bits - 1))` / `ShrUnchecked(x, s & (bits - 1))` -> strip mask
+            if op == BinaryOp::Offset && const_scalar_of(out, r) == Some(0) {
+                stats.constants_folded += 1;
+                return l;
+            }
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                let lrec = out.inst(l);
+                let rrec = out.inst(r);
+                if lrec.op == Opcode::BinOp
+                    && rrec.op == Opcode::BinOp
+                    && decode_binop(lrec.aux) == BinaryOp::Offset
+                    && decode_binop(rrec.aux) == BinaryOp::Offset
+                    && lrec.a == rrec.a
+                    && out.ty(ValueId(lrec.b)) == out.ty(ValueId(rrec.b))
+                {
+                    let base_ty = out.ty(ValueId(lrec.a));
+                    let elem_size = match out.types.shape(base_ty) {
+                        TypeShape::RawPointer { pointee, .. }
+                        | TypeShape::Reference { pointee, .. }
+                        | TypeShape::PlaceAddress { pointee } => {
+                            out.types.size_align(*pointee).map(|sa| sa.size)
+                        }
+                        _ => None,
+                    };
+                    // STRICT ZST GUARD: For ZST (`elem_size == 0`), `p.add(1) == p.add(2)` is true;
+                    // NEVER fold to `1 == 2`!
+                    if elem_size.is_some_and(|sz| sz > 0) {
+                        let cmp_rec = InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(op),
+                            lrec.b,
+                            rrec.b,
+                        );
+                        stats.constants_folded += 1;
+                        return emit_gvn_inst(out, bb, cmp_rec, ty, fact, gvn, stats);
+                    }
+                }
+            }
+            if matches!(op, BinaryOp::ShlUnchecked | BinaryOp::ShrUnchecked)
+                && let Some((bits, _)) = out.scalar_int_info(ty)
+                && bits.is_power_of_two()
+            {
+                let rrec = out.inst(r);
+                if rrec.op == Opcode::BinOp
+                    && decode_binop(rrec.aux) == BinaryOp::BitAnd
+                    && const_scalar_of(out, ValueId(rrec.b)) == Some(u64::from(bits - 1))
+                {
+                    let mut nrec = InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(op),
+                        l.0,
+                        rrec.a,
+                    );
+                    nrec.flags = rec.flags;
+                    stats.constants_folded += 1;
+                    return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                }
+            }
             // Modular cancellation identities (100% sound in two's-complement integer arithmetic!):
             // `(x + y) - x -> y`, `(y + x) - x -> y`, `x - (x - y) -> y`, `(x - y) + y -> x`!
             // Directly folds `SliceLen(&buf[i..i + 32]) = (i + 32) - i -> 32`, crushing chunk BCE!

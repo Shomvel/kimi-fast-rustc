@@ -69,7 +69,9 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
             | Opcode::Const
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::SlotAddr => {}
+            | Opcode::SlotAddr
+            | Opcode::StorageLive
+            | Opcode::StorageDead => {}
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp

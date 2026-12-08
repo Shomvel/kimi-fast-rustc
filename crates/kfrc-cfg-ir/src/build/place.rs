@@ -525,7 +525,9 @@ impl<'a> BlockLowerCtx<'a> {
             };
 
         let mut active_variant: Option<u32> = None;
-        for elem in &proj[start_idx..] {
+        let mut pending_field_perm = kfrc_body::FieldPerm::None;
+        let mut pending_field_key: Option<(u32, u32)> = None;
+        for (step, elem) in proj[start_idx..].iter().enumerate() {
             match elem {
                 ProjectionElem::Deref => {
                     let ptr_val = self.func.append_inst(
@@ -534,6 +536,31 @@ impl<'a> BlockLowerCtx<'a> {
                         cur_ty,
                         ValueFact::Unknown,
                     );
+                    // B1 (`rust-semantics.md`): Apply producer-certified `FieldPerm` when
+                    // dereferencing a struct's `&T` (`T: Freeze`) or `&mut T`/`Box<T, Global>` (`T: Unpin`).
+                    let deref_alias = match pending_field_perm {
+                        kfrc_body::FieldPerm::Frozen => {
+                            let id = *self.frozen_counter;
+                            *self.frozen_counter = self.frozen_counter.saturating_add(1);
+                            AliasDomain::frozen(id)
+                        }
+                        kfrc_body::FieldPerm::Unique if !alias.is_shared_unknown() => {
+                            if let Some(fkey) = pending_field_key {
+                                // Share ONE deterministic `Unique` ID per `(local, field)` so repeated
+                                // dereferences of `*self.boxed_field` properly alias each other!
+                                *self.field_unique_domains.entry(fkey).or_insert_with(|| {
+                                    let id = *self.unique_counter;
+                                    *self.unique_counter = self.unique_counter.saturating_add(1);
+                                    AliasDomain::unique(id)
+                                })
+                            } else {
+                                AliasDomain::SHARED_UNKNOWN
+                            }
+                        }
+                        _ => AliasDomain::SHARED_UNKNOWN,
+                    };
+                    pending_field_perm = kfrc_body::FieldPerm::None;
+                    pending_field_key = None;
                     let is_wide = self
                         .func
                         .types
@@ -552,13 +579,7 @@ impl<'a> BlockLowerCtx<'a> {
                             .intern_shape(TypeShape::PlaceAddress { pointee: cur_ty });
                         addr = self.func.append_inst(
                             self.bb,
-                            InstRec::new(
-                                Opcode::SlicePtr,
-                                AliasDomain::SHARED_UNKNOWN,
-                                0,
-                                ptr_val.0,
-                                0,
-                            ),
+                            InstRec::new(Opcode::SlicePtr, deref_alias, 0, ptr_val.0, 0),
                             p_ty,
                             ValueFact::NonNull,
                         );
@@ -573,13 +594,27 @@ impl<'a> BlockLowerCtx<'a> {
                         addr = ptr_val;
                         meta = PlaceMeta::Thin;
                     }
-                    alias = AliasDomain::SHARED_UNKNOWN;
+                    alias = deref_alias;
                 }
                 ProjectionElem::Downcast(v) => {
                     active_variant = Some(v.0);
+                    pending_field_perm = kfrc_body::FieldPerm::None;
+                    pending_field_key = None;
                 }
                 ProjectionElem::Field(f, fty) => {
-                    let offset = self.field_byte_offset(cur_ty, active_variant.take(), f.0);
+                    let var = active_variant.take();
+                    if var.is_none() && !self.func.types.is_union(cur_ty) {
+                        pending_field_perm = self.func.types.field_perm(cur_ty, f.0 as usize);
+                        pending_field_key = if step == 0 {
+                            Some((place.local.0, f.0))
+                        } else {
+                            None
+                        };
+                    } else {
+                        pending_field_perm = kfrc_body::FieldPerm::None;
+                        pending_field_key = None;
+                    }
+                    let offset = self.field_byte_offset(cur_ty, var, f.0);
                     let addr_ty = self
                         .func
                         .types

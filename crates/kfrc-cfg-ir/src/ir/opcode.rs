@@ -101,6 +101,10 @@ pub enum Opcode {
     HeapAlloc = 40,
     /// Semantic heap deallocation (`a` = ptr, `b` = size).
     HeapFree = 41,
+    /// S-IR local stack slot lifetime start (`aux` = `SlotId`, `rust-semantics.md` §A5).
+    StorageLive = 47,
+    /// S-IR local stack slot lifetime end (`aux` = `SlotId`, `rust-semantics.md` §A5).
+    StorageDead = 48,
 
     // --- Calls ---
     /// Direct call to `CalleeId(aux)`, arguments in `extra[a..a+b]`.
@@ -160,6 +164,8 @@ impl Opcode {
                 | Self::Assume
                 | Self::HeapAlloc
                 | Self::HeapFree
+                | Self::StorageLive
+                | Self::StorageDead
                 | Self::Call
                 | Self::CallIndirect
                 | Self::InlineAsm
@@ -201,6 +207,8 @@ impl Opcode {
                 | Self::BoundsCheck
                 | Self::HeapAlloc
                 | Self::HeapFree
+                | Self::StorageLive
+                | Self::StorageDead
                 | Self::Escape
                 | Self::Assume
         )

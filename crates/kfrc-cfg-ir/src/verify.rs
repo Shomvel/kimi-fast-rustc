@@ -427,7 +427,9 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                         format!("ConstId {} out of bounds ({})", rec.aux, func.consts.len()),
                     ));
                 }
-                Opcode::SlotAddr if (rec.aux as usize) >= func.slots.len() => {
+                Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead
+                    if (rec.aux as usize) >= func.slots.len() =>
+                {
                     return Err(err(
                         Some(bb),
                         Some(v),

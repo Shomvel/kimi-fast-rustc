@@ -1351,13 +1351,22 @@ pub fn compact_live_slots(func: &mut Function) {
             continue;
         }
         let mut changed = false;
-        if rec.op == Opcode::SlotAddr
-            && (rec.aux as usize) < old_to_new.len()
-            && let Some(new_i) = old_to_new[rec.aux as usize]
-            && rec.aux != new_i
+        if matches!(
+            rec.op,
+            Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead
+        ) && (rec.aux as usize) < old_to_new.len()
         {
-            rec.aux = new_i;
-            changed = true;
+            match old_to_new[rec.aux as usize] {
+                Some(new_i) if rec.aux != new_i => {
+                    rec.aux = new_i;
+                    changed = true;
+                }
+                None if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) => {
+                    rec.mark_dead();
+                    changed = true;
+                }
+                _ => {}
+            }
         }
         if let Some(old_loc) = rec.alias.local_index()
             && (old_loc as usize) < old_to_new.len()

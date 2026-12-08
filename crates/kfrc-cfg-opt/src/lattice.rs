@@ -236,10 +236,51 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
             },
             _ => LatticeVal::Bottom,
         };
-        vals[p.index()] = if matches!(fact_lv, LatticeVal::Bottom) {
-            type_lv
-        } else {
-            fact_lv
+        vals[p.index()] = match (type_lv, fact_lv) {
+            (t, LatticeVal::Bottom) => t,
+            (LatticeVal::Bottom, f) => f,
+            (
+                LatticeVal::Known {
+                    known_zero: tz,
+                    known_one: to,
+                    umin: tmin,
+                    umax: tmax,
+                    variant_mask: tvm,
+                    non_null: tnn,
+                },
+                LatticeVal::Known {
+                    known_zero: fz,
+                    known_one: fo,
+                    umin: fmin,
+                    umax: fmax,
+                    variant_mask: fvm,
+                    non_null: fnn,
+                },
+            ) => {
+                // Intersect (meet) producer type knowledge (e.g. alignment `known_zero` on `&u64`)
+                // with side-column `ValueFact` without losing either!
+                let kz = tz | fz;
+                let ko = to | fo;
+                if (kz & ko) != 0 {
+                    fact_lv
+                } else {
+                    let umin = tmin.max(fmin);
+                    let umax = tmax.min(fmax);
+                    if umin <= umax {
+                        LatticeVal::Known {
+                            known_zero: kz,
+                            known_one: ko,
+                            umin,
+                            umax,
+                            variant_mask: if fvm != 0 { fvm } else { tvm },
+                            non_null: tnn || fnn || umin > 0,
+                        }
+                    } else {
+                        fact_lv
+                    }
+                }
+            }
+            (_, f) => f,
         };
     }
 
@@ -389,7 +430,37 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                             );
                         }
                     } else if dv != LatticeVal::Top {
-                        for &(_, t) in cases {
+                        // A2 (`rust-semantics.md`): Prune unreachable enum `Switch` arms using
+                        // producer-certified `inhabited_variants` (e.g. `Result<T, Infallible>`).
+                        let inhabited_discs: Option<Vec<u64>> = {
+                            let drec = func.inst(*discriminant);
+                            if drec.op == Opcode::Discriminant {
+                                let base_ty = func.ty(ValueId(drec.a));
+                                let disc_ty = func.ty(*discriminant);
+                                func.types.semantic().inhabited_variants(base_ty).map(|vs| {
+                                    vs.iter()
+                                        .map(|&vi| {
+                                            let disc = func
+                                                .types
+                                                .semantic()
+                                                .discriminant(base_ty, vi)
+                                                .unwrap_or(u128::from(vi));
+                                            kfrc_cfg_ir::abi::normalize_disc_for_ty(
+                                                func, disc_ty, disc,
+                                            )
+                                        })
+                                        .collect()
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        for &(k, t) in cases {
+                            if let Some(ref inh) = inhabited_discs
+                                && !inh.contains(&k)
+                            {
+                                continue;
+                            }
                             propagate_edge(
                                 t.block,
                                 func.edge_arg_slice(t.args),
@@ -398,13 +469,21 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                                 &mut changed,
                             );
                         }
-                        propagate_edge(
-                            otherwise.block,
-                            func.edge_arg_slice(otherwise.args),
-                            &mut reachable,
-                            &mut vals,
-                            &mut changed,
-                        );
+                        let otherwise_reachable = match inhabited_discs {
+                            Some(ref inh) => {
+                                inh.iter().any(|d| !cases.iter().any(|&(k, _)| k == *d))
+                            }
+                            None => true,
+                        };
+                        if otherwise_reachable {
+                            propagate_edge(
+                                otherwise.block,
+                                func.edge_arg_slice(otherwise.args),
+                                &mut reachable,
+                                &mut vals,
+                                &mut changed,
+                            );
+                        }
                     }
                 }
                 Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
@@ -473,6 +552,26 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
         Opcode::Copy => vals[rec.a as usize],
         Opcode::MakeVariant => LatticeVal::variant(rec.aux),
         Opcode::Discriminant => {
+            // A2 (`rust-semantics.md`): Fold `Discriminant` immediately when `inhabited_variants`
+            // has <= 1 inhabited variant (e.g. `Result<T, Infallible>`, `Option<Infallible>`).
+            let base_ty = func.ty(ValueId(rec.a));
+            let dst_ty = func.ty(v);
+            if let Some(inh) = func.types.semantic().inhabited_variants(base_ty) {
+                if inh.is_empty() {
+                    return LatticeVal::Top;
+                }
+                if inh.len() == 1 {
+                    let only_v = inh[0];
+                    let disc = func
+                        .types
+                        .semantic()
+                        .discriminant(base_ty, only_v)
+                        .unwrap_or(u128::from(only_v));
+                    return LatticeVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
+                        func, dst_ty, disc,
+                    ));
+                }
+            }
             let src = vals[rec.a as usize];
             if let Some(var) = src.as_single_variant() {
                 let disc = func
@@ -574,14 +673,24 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 let fields = func.extra_slice(brec.a, brec.b);
                 vals[fields[1] as usize]
             } else {
-                // Static array length from type shape (`[T; N]` or `&[T; N]`)!
-                match func.types.shape(func.ty(ValueId(rec.a))) {
-                    TypeShape::Array { length, .. } => LatticeVal::constant(*length),
+                // Static array length from type shape (`[T; N]` or `&[T; N]`), or A3 non-ZST
+                // Rust slice upper bound `0..=isize::MAX / elem_size` (STRICTLY excluding ZST `&[()]`!).
+                let slice_shape = match func.types.shape(func.ty(ValueId(rec.a))) {
+                    TypeShape::Array { length, .. } => return LatticeVal::constant(*length),
                     TypeShape::Reference { pointee, .. }
-                    | TypeShape::RawPointer { pointee, .. } => {
-                        if let TypeShape::Array { length, .. } = func.types.shape(*pointee) {
-                            LatticeVal::constant(*length)
+                    | TypeShape::RawPointer { pointee, .. } => func.types.shape(*pointee),
+                    other => other,
+                };
+                match slice_shape {
+                    TypeShape::Array { length, .. } => LatticeVal::constant(*length),
+                    TypeShape::Str => LatticeVal::range(0, i64::MAX as u64),
+                    TypeShape::Slice { element } => {
+                        if let Some(sa) = func.types.size_align(*element)
+                            && sa.size > 0
+                        {
+                            LatticeVal::range(0, (i64::MAX as u64) / sa.size)
                         } else {
+                            // ZST slice (`elem_size == 0`, e.g. `&[()]`) may legally have length up to `usize::MAX`!
                             LatticeVal::Bottom
                         }
                     }
@@ -589,11 +698,49 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 }
             }
         }
+        Opcode::SlicePtr => {
+            let src_ty = func.ty(ValueId(rec.a));
+            if matches!(func.types.shape(src_ty), TypeShape::Reference { .. }) {
+                let align_mask = guaranteed_ref_align_mask(func, src_ty);
+                LatticeVal::Known {
+                    known_zero: align_mask,
+                    known_one: 0,
+                    umin: (align_mask + 1).max(1),
+                    umax: !align_mask,
+                    variant_mask: 0,
+                    non_null: true,
+                }
+            } else {
+                LatticeVal::Bottom
+            }
+        }
         Opcode::BinOp => {
             let l = vals[rec.a as usize];
             let r = vals[rec.b as usize];
             if l == LatticeVal::Top || r == LatticeVal::Top {
                 return LatticeVal::Top;
+            }
+            let op = decode_binop(rec.aux);
+            // A4 (`rust-semantics.md`): Rust `BinaryOp::Offset` (`inbounds` ptr::add/sub)
+            // preserves `NonNull` when its base pointer is `NonNull`.
+            if op == BinaryOp::Offset {
+                if matches!(
+                    l,
+                    LatticeVal::Known {
+                        non_null: true,
+                        ..
+                    } | LatticeVal::Known { umin: 1.., .. }
+                ) {
+                    return LatticeVal::Known {
+                        known_zero: 0,
+                        known_one: 0,
+                        umin: 1,
+                        umax: u64::MAX,
+                        variant_mask: 0,
+                        non_null: true,
+                    };
+                }
+                return LatticeVal::Bottom;
             }
             let lhs_ty = func.ty(ValueId(rec.a));
             let Some((bits, ty_signed)) = func.scalar_int_info(lhs_ty) else {
@@ -603,7 +750,6 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 return LatticeVal::Bottom;
             }
             let signed = rec.is_signed() || ty_signed;
-            let op = decode_binop(rec.aux);
             if let (Some(lc), Some(rc)) = (l.as_const(), r.as_const())
                 && let Ok(res) = kfrc_cfg_ir::eval::eval_binop_typed(op, lc, rc, bits, signed)
             {
@@ -670,13 +816,38 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                     if let Some(xc) = x.as_const() {
                         return LatticeVal::constant(xc & mask);
                     }
-                    let (_, _, xmin, xmax) = unpack_bits_range(x);
+                    let (xz, xo, xmin, xmax) = unpack_bits_range(x);
+                    let kz = (xz & mask) | !mask;
+                    let ko = xo & mask;
                     if xmax <= mask {
-                        // Widening or lossless unsigned cast (e.g. `char as usize`, `u8 as usize`)
-                        // preserves the exact tight range `[xmin, xmax]`!
-                        return LatticeVal::range(xmin, xmax);
+                        // Widening or lossless unsigned cast (e.g. `char as usize`, `u8 as usize`,
+                        // `&u64 as usize`) preserves both `[xmin, xmax]` AND `known_zero`/`known_one`!
+                        let LatticeVal::Known {
+                            known_zero: rz,
+                            known_one: ro,
+                            non_null,
+                            ..
+                        } = LatticeVal::range(xmin, xmax)
+                        else {
+                            unreachable!()
+                        };
+                        return LatticeVal::Known {
+                            known_zero: kz | rz,
+                            known_one: ko | ro,
+                            umin: xmin.max(ko),
+                            umax: xmax.min(!kz),
+                            variant_mask: 0,
+                            non_null: non_null || xmin > 0 || ko != 0,
+                        };
                     }
-                    return LatticeVal::range(0, mask);
+                    return LatticeVal::Known {
+                        known_zero: kz,
+                        known_one: ko,
+                        umin: ko,
+                        umax: mask & !kz,
+                        variant_mask: 0,
+                        non_null: ko != 0,
+                    };
                 }
             }
             let ckind = decode_cast(rec.aux);
@@ -689,25 +860,30 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 if !matches!(ty_lv, LatticeVal::Bottom) {
                     return ty_lv;
                 }
-                if matches!(
+                let is_unsigned_dst = is_unsigned_valid_range_ty(func, func.ty(v), 4);
+                let (xz, xo, _, _) = unpack_bits_range(x);
+                let src_non_null = matches!(
                     x,
                     LatticeVal::Known {
                         non_null: true,
                         ..
                     } | LatticeVal::Known { umin: 1.., .. }
-                ) {
-                    let umin = if is_unsigned_valid_range_ty(func, func.ty(v), 4) {
-                        1
+                );
+                if src_non_null || (is_unsigned_dst && (xz != 0 || xo != 0)) {
+                    let umin = if is_unsigned_dst && src_non_null {
+                        1u64.max(xo)
+                    } else if is_unsigned_dst {
+                        xo
                     } else {
                         0
                     };
                     return LatticeVal::Known {
-                        known_zero: 0,
-                        known_one: 0,
+                        known_zero: if is_unsigned_dst { xz } else { 0 },
+                        known_one: if is_unsigned_dst { xo } else { 0 },
                         umin,
-                        umax: u64::MAX,
+                        umax: if is_unsigned_dst { !xz } else { u64::MAX },
                         variant_mask: 0,
-                        non_null: true,
+                        non_null: src_non_null,
                     };
                 }
             }
@@ -861,7 +1037,28 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 vals[rec.a as usize].join(vals[rec.b as usize])
             }
         }
-        Opcode::SlotAddr | Opcode::TlsAddr => LatticeVal::Known {
+        Opcode::SlotAddr => {
+            // A2 (`rust-semantics.md`): Stack slot alignment (`>= 2`, power of two) guarantees
+            // low `align - 1` bits are known zero!
+            let align = func
+                .slots
+                .get(rec.aux as usize)
+                .map_or(1u64, |s| u64::from(s.align));
+            let align_mask = if align >= 2 && align.is_power_of_two() {
+                align - 1
+            } else {
+                0
+            };
+            LatticeVal::Known {
+                known_zero: align_mask,
+                known_one: 0,
+                umin: (align_mask + 1).max(1),
+                umax: !align_mask,
+                variant_mask: 0,
+                non_null: true,
+            }
+        }
+        Opcode::TlsAddr => LatticeVal::Known {
             known_zero: 0,
             known_one: 0,
             umin: 1,
@@ -964,7 +1161,7 @@ fn eval_binop_abstract(
                 non_null: known_one != 0,
             }
         }
-        BinaryOp::Add | BinaryOp::AddUnchecked if !signed => {
+        BinaryOp::Add if !signed => {
             if let (Some(min), Some(max)) = (lmin.checked_add(rmin), lmax.checked_add(rmax))
                 && max <= type_max
             {
@@ -973,10 +1170,28 @@ fn eval_binop_abstract(
                 narrow_default()
             }
         }
-        BinaryOp::Sub | BinaryOp::SubUnchecked if !signed && lmin >= rmax && lmax <= type_max => {
+        BinaryOp::AddUnchecked if !signed => {
+            // A4 (`rust-semantics.md`): `AddUnchecked` guarantees no unsigned overflow (`nuw`):
+            // `result >= lmin + rmin` and `result <= min(type_max, lmax + rmax)`.
+            let min = lmin.saturating_add(rmin).min(type_max);
+            let max = lmax.saturating_add(rmax).min(type_max);
+            if min <= max {
+                LatticeVal::range(min, max)
+            } else {
+                narrow_default()
+            }
+        }
+        BinaryOp::Sub if !signed && lmin >= rmax && lmax <= type_max => {
             LatticeVal::range(lmin - rmax, lmax - rmin)
         }
-        BinaryOp::Mul | BinaryOp::MulUnchecked if !signed => {
+        BinaryOp::SubUnchecked if !signed => {
+            // A4 (`rust-semantics.md`): `SubUnchecked` guarantees no unsigned underflow (`l >= r`):
+            // `result <= min(type_max, lmax) - rmin`.
+            let max = lmax.min(type_max).saturating_sub(rmin);
+            let min = lmin.saturating_sub(rmax).min(max);
+            LatticeVal::range(min, max)
+        }
+        BinaryOp::Mul if !signed => {
             if let (Some(min), Some(max)) = (lmin.checked_mul(rmin), lmax.checked_mul(rmax))
                 && max <= type_max
             {
@@ -985,14 +1200,63 @@ fn eval_binop_abstract(
                 narrow_default()
             }
         }
-        BinaryOp::Shr | BinaryOp::ShrUnchecked if !signed && rmax < u64::from(bits) && lmax <= type_max => {
+        BinaryOp::MulUnchecked if !signed => {
+            // A4 (`rust-semantics.md`): `MulUnchecked` guarantees no unsigned overflow (`nuw`).
+            let min = lmin.saturating_mul(rmin).min(type_max);
+            let max = lmax.saturating_mul(rmax).min(type_max);
+            if min <= max {
+                LatticeVal::range(min, max)
+            } else {
+                narrow_default()
+            }
+        }
+        BinaryOp::Shr if !signed && rmax < u64::from(bits) && lmax <= type_max => {
             // Unsigned right shift: `[lmin >> rmax, lmax >> rmin]`!
             // Proves `(c as usize) >> 13 <= 135` for `char`, eliminating table bounds checks!
             LatticeVal::range(lmin >> rmax, lmax >> rmin)
         }
-        BinaryOp::Shl | BinaryOp::ShlUnchecked if !signed && rmax < u64::from(bits) => {
+        BinaryOp::ShrUnchecked if !signed => {
+            // A4 (`rust-semantics.md`): `ShrUnchecked` guarantees shift amount `< bits`.
+            let max_shift = u64::from(bits).saturating_sub(1);
+            let eff_rmax = rmax.min(max_shift);
+            let eff_rmin = rmin.min(eff_rmax);
+            LatticeVal::range(
+                lmin.min(type_max) >> eff_rmax,
+                lmax.min(type_max) >> eff_rmin,
+            )
+        }
+        BinaryOp::Shl if !signed && rmax < u64::from(bits) => {
             if rmin == rmax && lmax <= (type_max >> rmin) {
                 LatticeVal::range(lmin << rmin, lmax << rmin)
+            } else {
+                narrow_default()
+            }
+        }
+        BinaryOp::ShlUnchecked if !signed => {
+            // A4 (`rust-semantics.md`): `ShlUnchecked` guarantees shift amount `< bits` (`low bits == 0`).
+            let max_shift = u64::from(bits).saturating_sub(1);
+            if rmin == rmax && rmin <= max_shift {
+                let shift = rmin as u32;
+                let low_zero = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
+                let known_zero = low_zero | (!type_max);
+                let umin = if lmin <= (type_max >> shift) {
+                    lmin << shift
+                } else {
+                    0
+                };
+                let umax = if lmax <= (type_max >> shift) {
+                    (lmax << shift) & type_max
+                } else {
+                    type_max & !low_zero
+                };
+                LatticeVal::Known {
+                    known_zero,
+                    known_one: if umin == umax { umin } else { 0 },
+                    umin: umin.min(umax),
+                    umax,
+                    variant_mask: 0,
+                    non_null: umin > 0 && umin <= umax,
+                }
             } else {
                 narrow_default()
             }
@@ -1091,10 +1355,42 @@ fn is_unsigned_valid_range_ty(func: &Function, ty: kfrc_body::TyId, depth: u8) -
     }
 }
 
+/// A2 (`rust-semantics.md`): Guaranteed alignment low-bit zero mask (`align - 1`) for safe
+/// Rust references `&T` / `&mut T` (and `&[T]` element alignment).
+/// NEVER emitted for raw pointers (`*const T` / `*mut T`) or packed fields!
+fn guaranteed_ref_align_mask(func: &Function, ty: kfrc_body::TyId) -> u64 {
+    let TypeShape::Reference { pointee, .. } = func.types.shape(ty) else {
+        return 0;
+    };
+    let align = match func.types.shape(*pointee) {
+        TypeShape::Slice { element } => func.types.size_align(*element).map_or(1, |sa| sa.align),
+        TypeShape::Str => 1,
+        _ => func.types.size_align(*pointee).map_or(1, |sa| sa.align),
+    };
+    if align >= 2 && align.is_power_of_two() {
+        align - 1
+    } else {
+        0
+    }
+}
+
 /// Derive a sound initial `LatticeVal` from Rust's static type & producer-certified `ScalarValidRange`.
 fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
     if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
         return LatticeVal::Bottom;
+    }
+    if matches!(func.types.shape(ty), TypeShape::Reference { .. })
+        && func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
+    {
+        let align_mask = guaranteed_ref_align_mask(func, ty);
+        return LatticeVal::Known {
+            known_zero: align_mask,
+            known_one: 0,
+            umin: (align_mask + 1).max(1),
+            umax: !align_mask,
+            variant_mask: 0,
+            non_null: true,
+        };
     }
     if let Some(vr) = func.types.scalar_valid_range(ty)
         && vr.bits() <= 64

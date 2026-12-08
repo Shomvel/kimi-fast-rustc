@@ -398,6 +398,8 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                 | Opcode::SlicePtr
                 | Opcode::SliceLen
                 | Opcode::SlotAddr
+                | Opcode::StorageLive
+                | Opcode::StorageDead
                 | Opcode::FieldAddr
                 | Opcode::IndexAddr
                 | Opcode::Load
@@ -486,7 +488,14 @@ impl FunctionSummary {
                 }
                 live_insts += 1;
                 // Don't charge zero-cost `Copy` or identity `Cast`s against machine hot-inst budgets.
-                let is_free = matches!(rec.op, Opcode::Copy | Opcode::Assume | Opcode::Escape)
+                let is_free = matches!(
+                    rec.op,
+                    Opcode::Copy
+                        | Opcode::Assume
+                        | Opcode::Escape
+                        | Opcode::StorageLive
+                        | Opcode::StorageDead
+                )
                     || (rec.op == Opcode::Cast
                         && matches!(
                             crate::ir::decode_cast(rec.aux),
@@ -496,6 +505,8 @@ impl FunctionSummary {
                     Opcode::Copy
                     | Opcode::Assume
                     | Opcode::Escape
+                    | Opcode::StorageLive
+                    | Opcode::StorageDead
                     | Opcode::PackWords
                     | Opcode::ExtractWord
                     | Opcode::MakeSlice

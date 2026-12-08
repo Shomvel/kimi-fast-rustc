@@ -101,7 +101,7 @@ if [ "$stage" -ge 3 ]; then
         echo "GUARD OK: kfrc-cfg-x64 has zero kfrc-cfg-opt dependency"
     fi
     check_absent "zero IrStage enum/field remnants" 'enum IrStage|pub stage:[[:space:]]*IrStage|IrStage::' crates/kfrc-cfg*/src/ crates/rustc_codegen_kfrc/src/
-    check_absent "isel/inst.rs zero S-IR-only opcode lowering branches" 'Opcode::(BoundsCheck|MakeAggregate|MakeVariant|Discriminant|VariantPayload|Field|UpdateField|MakeSlice|SlicePtr|SliceLen|HeapAlloc|HeapFree|Assume|Escape)\b' crates/kfrc-cfg-x64/src/isel/inst.rs
+    check_absent "isel/inst.rs zero S-IR-only opcode lowering branches" 'Opcode::(BoundsCheck|MakeAggregate|MakeVariant|Discriminant|VariantPayload|Field|UpdateField|MakeSlice|SlicePtr|SliceLen|HeapAlloc|HeapFree|StorageLive|StorageDead|Assume|Escape)\b' crates/kfrc-cfg-x64/src/isel/inst.rs
     check_absent "abi_lower.rs zero TrackedQueryOracle usage" 'TrackedQueryOracle::new|oracle:[[:space:]]*&TrackedQueryOracle' crates/kfrc-cfg-opt/src/lowering/abi_lower.rs
     check_absent "kfrc-cfg-ir/src/abi.rs zero layout lowering / cleanup remnants" 'pub fn (lower_layout|sink_single_use_constants|eliminate_dead_local_slot_stores)\b' crates/kfrc-cfg-ir/src/abi.rs
     if grep -qE 'pub fn lower_to_x86_64\([^)]*&LirFunction' crates/kfrc-cfg-x64/src/lib.rs \

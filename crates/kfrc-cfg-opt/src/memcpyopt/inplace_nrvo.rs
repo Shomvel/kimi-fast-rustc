@@ -533,16 +533,18 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
     for bi in 0..func.blocks.len() {
         let insts = &func.blocks[bi].insts;
         let mut store_cnt = 0u32;
+        let mut has_storage_dead = false;
         for &v in insts {
             let r = func.inst(v);
-            if !r.is_dead() && r.op == Opcode::Store {
-                store_cnt += 1;
-                if store_cnt >= 2 {
-                    break;
+            if !r.is_dead() {
+                if r.op == Opcode::Store {
+                    store_cnt += 1;
+                } else if r.op == Opcode::StorageDead {
+                    has_storage_dead = true;
                 }
             }
         }
-        if store_cnt < 2 {
+        if store_cnt == 0 || (store_cnt < 2 && !has_storage_dead) {
             continue;
         }
         let escape_out = func.blocks[bi].escape_out;
@@ -617,7 +619,33 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                 Opcode::BinOp if decode_binop(rec.aux).may_trap() => {
                     pending.retain(|ps| ps.alias.is_local() && !ps.alias.is_escaped(escape_out));
                 }
-                Opcode::Const
+                Opcode::StorageDead => {
+                    // A5 (`rust-semantics.md`): When an unescaped local stack slot's lifetime ends
+                    // at `StorageDead(slot)`, all pending unread stores to that slot are dead!
+                    let slot_idx = rec.aux;
+                    let dom = AliasDomain::local(slot_idx);
+                    if !dom.is_escaped(escape_out)
+                        && !func
+                            .slots
+                            .get(slot_idx as usize)
+                            .is_some_and(|s| s.is_indirect_ret)
+                    {
+                        pending.retain(|ps| {
+                            let same_slot = {
+                                let br = func.inst(ps.base_ptr);
+                                br.op == Opcode::SlotAddr && br.aux == slot_idx
+                            };
+                            if same_slot {
+                                dead_stores.push(ps.inst_v);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
+                Opcode::StorageLive
+                | Opcode::Const
                 | Opcode::Copy
                 | Opcode::SymbolAddr
                 | Opcode::TlsAddr

@@ -328,7 +328,13 @@ pub(super) fn assign_colored_slot_offsets(
             if slot_escaped[si] || slot_min[si] == usize::MAX {
                 continue;
             }
-            if slot_min[si] == slot_max[si] && slot_written_before_read[si] {
+            if slot_min[si] == slot_max[si]
+                && (slot_written_before_read[si]
+                    || func
+                        .slot_single_block_lifetime
+                        .get(si)
+                        .is_some_and(Option::is_some))
+            {
                 continue;
             }
             loop {
@@ -352,7 +358,8 @@ pub(super) fn assign_colored_slot_offsets(
         }
     }
 
-    let mut placed: Vec<(usize, usize, u32, u32)> = Vec::new();
+    // Each placed entry: (rpo_min, rpo_max, optional verified single-block (blk, start_rank, end_rank), lo, hi).
+    let mut placed: Vec<(usize, usize, Option<(u32, u32, u32)>, u32, u32)> = Vec::new();
     // L48: Skip explicitly retired slots, while keeping live addressable ZST slots
     // (size == 0, e.g. `#[repr(align(64))] struct Zst;`) so their stack address is
     // non-null and satisfies their full alignment requirement!
@@ -380,20 +387,38 @@ pub(super) fn assign_colored_slot_offsets(
         let align = slot.align.max(8);
         max_local_slot_align = max_local_slot_align.max(align);
         let size = align_up(slot.size.max(8), align);
-        let (s_min, s_max) =
-            if slot_escaped[si] || slot.is_indirect_ret || slot_min[si] == usize::MAX {
-                (0, n_rpo)
-            } else {
-                (slot_min[si], slot_max[si])
-            };
+        let is_unbounded =
+            slot_escaped[si] || slot.is_indirect_ret || slot_min[si] == usize::MAX;
+        let (s_min, s_max) = if is_unbounded {
+            (0, n_rpo)
+        } else {
+            (slot_min[si], slot_max[si])
+        };
+        // A5 (`rust-semantics.md`): Only trust `slot_single_block_lifetime` when `isel/slots.rs`
+        // also independently confirms the slot is unescaped and confined to one block!
+        let s_intra = if !is_unbounded && s_min == s_max {
+            func.slot_single_block_lifetime.get(si).copied().flatten()
+        } else {
+            None
+        };
 
         let mut cand = 0u32;
         loop {
             cand = align_up(cand, align);
             let cand_end = cand + size;
             let mut conflict_end = None;
-            for &(p_min, p_max, p_lo, p_hi) in &placed {
-                let time_overlap = s_min <= p_max && p_min <= s_max;
+            for &(p_min, p_max, p_intra, p_lo, p_hi) in &placed {
+                let block_overlap = s_min <= p_max && p_min <= s_max;
+                let time_overlap = if !block_overlap {
+                    false
+                } else if let (Some((sb, sl, sd)), Some((pb, pl, pd))) = (s_intra, p_intra)
+                    && sb == pb
+                {
+                    // Disjoint verified `[StorageLive, StorageDead]` intervals in the same block!
+                    sl <= pd && pl <= sd
+                } else {
+                    true
+                };
                 let space_overlap = cand < p_hi && p_lo < cand_end;
                 if time_overlap && space_overlap {
                     conflict_end = Some(conflict_end.map_or(p_hi, |prev: u32| prev.max(p_hi)));
@@ -402,7 +427,7 @@ pub(super) fn assign_colored_slot_offsets(
             if let Some(next) = conflict_end {
                 cand = next;
             } else {
-                placed.push((s_min, s_max, cand, cand_end));
+                placed.push((s_min, s_max, s_intra, cand, cand_end));
                 *local_frame_bytes = (*local_frame_bytes).max(cand_end);
                 slot_offsets[si] = -(cand_end as i32);
                 break;

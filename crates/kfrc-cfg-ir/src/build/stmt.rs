@@ -373,7 +373,40 @@ impl<'a> BlockLowerCtx<'a> {
                     self.write_discriminant_to_addr(addr, ty, variant.0, alias);
                 }
             }
-            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+            StatementKind::StorageLive(local) => {
+                // A5 (`rust-semantics.md`): preserve local slot lifetime markers in S-IR.
+                if let Some(slot) = self.local_slots[local.index()] {
+                    self.func.append_inst(
+                        self.bb,
+                        InstRec::new(
+                            Opcode::StorageLive,
+                            AliasDomain::local(slot.0),
+                            slot.0,
+                            0,
+                            0,
+                        ),
+                        self.unit_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+            }
+            StatementKind::StorageDead(local) => {
+                if let Some(slot) = self.local_slots[local.index()] {
+                    self.func.append_inst(
+                        self.bb,
+                        InstRec::new(
+                            Opcode::StorageDead,
+                            AliasDomain::local(slot.0),
+                            slot.0,
+                            0,
+                            0,
+                        ),
+                        self.unit_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+            }
+            StatementKind::Nop => {}
         }
         Ok(())
     }
@@ -431,6 +464,43 @@ impl<'a> BlockLowerCtx<'a> {
                             return Ok(());
                         }
                         ConstantKind::Function(Callee::Function { symbol, abi }) => {
+                            // B2 (`rust-semantics.md` + L46): Recognize real Rust MIR `GlobalAlloc`
+                            // `Callee::Function` calls (`__rust_alloc`, `__rust_alloc_zeroed`,
+                            // `__rust_dealloc`) directly as semantic `HeapAlloc`/`HeapFree`,
+                            // preserving fallible `ValueFact::Unknown`, zeroed flag `aux = 1`,
+                            // and all 3 `__rust_dealloc(ptr, size, align)` arguments!
+                            if (symbol == "__rust_alloc" || symbol == "__rust_alloc_zeroed")
+                                && args.len() == 2
+                                && abi.ret == PassMode::Direct
+                            {
+                                let sz = self.lower_operand(&args[0])?;
+                                let al = self.lower_operand(&args[1])?;
+                                let dom = AliasDomain::unique(*self.unique_counter);
+                                *self.unique_counter = self.unique_counter.saturating_add(1);
+                                let is_zeroed = u32::from(symbol == "__rust_alloc_zeroed");
+                                let res = self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::HeapAlloc, dom, is_zeroed, sz.0, al.0),
+                                    dst_ty,
+                                    ValueFact::Unknown,
+                                );
+                                self.write_place(*destination, res)?;
+                                return Ok(());
+                            }
+                            if symbol == "__rust_dealloc" && args.len() == 3 {
+                                let ptr = self.lower_operand(&args[0])?;
+                                let sz = self.lower_operand(&args[1])?;
+                                let al = self.lower_operand(&args[2])?;
+                                let dom = self.func.ptr_access_alias(ptr);
+                                let (s, l) = self.func.push_extra(&[ptr.0, sz.0, al.0]);
+                                self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::HeapFree, dom, 0, s, l),
+                                    self.unit_ty,
+                                    ValueFact::Unknown,
+                                );
+                                return Ok(());
+                            }
                             let orig_abi = abi.clone();
                             let norm_abi = normalize_abi(&orig_abi);
                             let mut call_args = Vec::with_capacity(

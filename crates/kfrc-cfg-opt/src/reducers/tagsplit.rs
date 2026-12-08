@@ -186,7 +186,9 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     | Opcode::Const
                     | Opcode::SymbolAddr
                     | Opcode::TlsAddr
-                    | Opcode::SlotAddr => {}
+                    | Opcode::SlotAddr
+                    | Opcode::StorageLive
+                    | Opcode::StorageDead => {}
                     Opcode::Copy
                     | Opcode::Opaque
                     | Opcode::UnaryOp

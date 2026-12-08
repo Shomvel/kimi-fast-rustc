@@ -273,16 +273,21 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
     for (bi, block) in func.blocks.iter().enumerate() {
         for &v in &block.insts {
             let rec = func.inst(v);
-            // L46: Skip `aux == 1` (`__rust_alloc_zeroed`) unless zero-initialized.
+            // L46 + B2 (`rust-semantics.md`): Skip `aux == 1` (`__rust_alloc_zeroed`) unless
+            // zero-initialized, and cap heap-to-stack promotion to small constant sizes (`<= 256B`)
+            // and valid alignments (`<= 64`, power of two) to prevent stack overflow!
             if !rec.is_dead()
                 && rec.op == Opcode::HeapAlloc
                 && rec.aux == 0
                 && let (Some(sz), Some(al)) =
                     (const_u64(func, ValueId(rec.a)), const_u64(func, ValueId(rec.b)))
                 && sz > 0
-                && sz <= 4096
+                && sz <= 256
+                && al >= 1
+                && al <= 64
+                && al.is_power_of_two()
             {
-                allocs.push((BlockId(bi as u32), v, sz as u32, (al as u32).max(1)));
+                allocs.push((BlockId(bi as u32), v, sz as u32, al as u32));
             }
         }
     }

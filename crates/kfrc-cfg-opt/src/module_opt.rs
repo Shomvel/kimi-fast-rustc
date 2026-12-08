@@ -177,6 +177,8 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::BlockParam
             | Opcode::Const
             | Opcode::SlotAddr
+            | Opcode::StorageLive
+            | Opcode::StorageDead
             | Opcode::SymbolAddr
             | Opcode::TlsAddr => {}
             Opcode::Copy
@@ -1526,6 +1528,8 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::BlockParam
                 | Opcode::Const
                 | Opcode::SlotAddr
+                | Opcode::StorageLive
+                | Opcode::StorageDead
                 | Opcode::SymbolAddr
                 | Opcode::TlsAddr => rec,
                 Opcode::Copy

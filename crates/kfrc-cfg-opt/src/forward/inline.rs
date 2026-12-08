@@ -236,7 +236,9 @@ pub(super) fn inline_callee_partial_eval(
     // Remap every callee AliasDomain into the caller's namespace!
     // - `Local(k)` -> `Local(slot_base + k)`
     // - `Unique(u)` / `Frozen(f)` belonging to `callee.param_values[i]` -> `out.value_ptr_alias(args[i])`
-    // - Any other `Unique`/`Frozen` (e.g. internal `HeapAlloc`) -> `SHARED_UNKNOWN`
+    // - B1 (`rust-semantics.md`): Any OTHER callee internal `Unique(u)` (e.g. callee `HeapAlloc`)
+    //   allocates a fresh distinct `Unique` ID in `out` while `< MAX_TRACKED_UNIQUES` rather than
+    //   downgrading to `SHARED_UNKNOWN`!
     let mut alias_map = [AliasDomain::SHARED_UNKNOWN; 256];
     alias_map[AliasDomain::NONE.0 as usize] = AliasDomain::NONE;
     alias_map[AliasDomain::READONLY_CONST.0 as usize] = AliasDomain::READONLY_CONST;
@@ -244,6 +246,7 @@ pub(super) fn inline_callee_partial_eval(
     for k in 0..AliasDomain::MAX_TRACKED_LOCALS {
         alias_map[AliasDomain::local(k).0 as usize] = AliasDomain::local(slot_base + k);
     }
+    let mut param_bound_domains = [false; 256];
     for (i, &cp) in callee.param_values.iter().enumerate() {
         let c_dom = callee.inst(cp).alias;
         // L42: Use `value_ptr_alias`, NEVER raw `inst().alias`, so a pointer loaded
@@ -252,6 +255,7 @@ pub(super) fn inline_callee_partial_eval(
         if c_dom.unique_index().is_some()
             || (c_dom.is_frozen_or_const() && c_dom != AliasDomain::READONLY_CONST)
         {
+            param_bound_domains[c_dom.0 as usize] = true;
             alias_map[c_dom.0 as usize] = if a_dom.is_none() {
                 AliasDomain::SHARED_UNKNOWN
             } else {
@@ -260,6 +264,26 @@ pub(super) fn inline_callee_partial_eval(
         } else if a_dom.is_local() || a_dom.unique_index().is_some() {
             // Argument passed to an untagged/raw/shared callee param escapes its caller domain.
             caller_escape.mark_escaped(a_dom);
+        }
+    }
+    // Find next unused `Unique` ID in caller so callee internal `Unique` domains stay distinct!
+    let mut next_caller_unique: u32 = 0;
+    for r in out.insts() {
+        if !r.is_dead()
+            && let Some(u) = r.alias.unique_index()
+        {
+            next_caller_unique = next_caller_unique.max(u32::from(u) + 1);
+        }
+    }
+    for r in callee.insts() {
+        if !r.is_dead()
+            && r.alias.unique_index().is_some()
+            && !param_bound_domains[r.alias.0 as usize]
+            && alias_map[r.alias.0 as usize].is_shared_unknown()
+            && next_caller_unique < AliasDomain::MAX_TRACKED_UNIQUES
+        {
+            alias_map[r.alias.0 as usize] = AliasDomain::unique(next_caller_unique);
+            next_caller_unique += 1;
         }
     }
 
@@ -585,6 +609,16 @@ pub(super) fn reduce_inlined_inst(
                 InstRec::new(Opcode::SlotAddr, alias, new_slot, 0, 0),
                 mapped_ty,
                 ValueFact::NonNull,
+            );
+        }
+        Opcode::StorageLive | Opcode::StorageDead => {
+            let new_slot = slot_base + rec.aux;
+            let alias = AliasDomain::local(new_slot);
+            return out.append_inst(
+                bb,
+                InstRec::new(rec.op, alias, new_slot, 0, 0),
+                mapped_ty,
+                ValueFact::Unknown,
             );
         }
         Opcode::Const => {

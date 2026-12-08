@@ -649,7 +649,9 @@ fn eval_with_memory(
                     let align = get(ValueId(rec.b), &vals)?.as_u64()? as usize;
                     EvalValue::Scalar(mem.alloc(size, align))
                 }
-                Opcode::HeapFree | Opcode::Escape => EvalValue::Unit,
+                Opcode::HeapFree | Opcode::Escape | Opcode::StorageLive | Opcode::StorageDead => {
+                    EvalValue::Unit
+                }
                 Opcode::Call => {
                     stats.calls_executed += 1;
                     let callee_name = &func.callees[rec.aux as usize].symbol;

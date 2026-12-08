@@ -134,7 +134,9 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         | Opcode::CallIndirect
         | Opcode::InlineAsm
         | Opcode::HeapAlloc
-        | Opcode::HeapFree => false,
+        | Opcode::HeapFree
+        | Opcode::StorageLive
+        | Opcode::StorageDead => false,
     }
 }
 

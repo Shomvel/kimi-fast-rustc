@@ -425,6 +425,8 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::BlockParam
                 | Opcode::Const
                 | Opcode::SlotAddr
+                | Opcode::StorageLive
+                | Opcode::StorageDead
                 | Opcode::SymbolAddr
                 | Opcode::TlsAddr => rec,
                 Opcode::Copy

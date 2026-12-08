@@ -83,6 +83,8 @@ pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: Val
         | Opcode::BlockParam
         | Opcode::Const
         | Opcode::SlotAddr
+        | Opcode::StorageLive
+        | Opcode::StorageDead
         | Opcode::SymbolAddr
         | Opcode::TlsAddr => {}
         Opcode::Copy

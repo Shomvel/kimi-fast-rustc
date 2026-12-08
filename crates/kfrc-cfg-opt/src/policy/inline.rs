@@ -75,7 +75,12 @@ pub fn count_real_live_insts(func: &Function) -> usize {
 pub fn is_counted_inst(op: Opcode) -> bool {
     !matches!(
         op,
-        Opcode::Copy | Opcode::BlockParam | Opcode::Assume | Opcode::Escape
+        Opcode::Copy
+            | Opcode::BlockParam
+            | Opcode::Assume
+            | Opcode::Escape
+            | Opcode::StorageLive
+            | Opcode::StorageDead
     )
 }
 

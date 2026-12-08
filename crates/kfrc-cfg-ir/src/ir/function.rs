@@ -329,6 +329,10 @@ pub struct Function {
     /// unresolved weak references with zero addend may evaluate to null (0), so `SymbolAddr`
     /// and `ConstData::SymbolAddress { addend: 0 }` must NOT be treated as `NonNull`.
     pub weak_extern_symbols: kfrc_body::fx_hash::HashSet<String>,
+    /// Verified single-block lifetime `(block_idx, start_inst_pos, end_inst_pos)` extracted
+    /// from paired `StorageLive`/`StorageDead` markers on unescaped slots before L-IR lowering
+    /// (`rust-semantics.md` §A5). `None` conservatively falls back to full dataflow liveness.
+    pub slot_single_block_lifetime: Vec<Option<(u32, u32, u32)>>,
 }
 
 /// 16-bit function feature flags computed in one O(N) linear scan (inspired by `forge-opt`
@@ -405,6 +409,7 @@ impl Function {
             heap_epoch: 0,
             retired_slots: Vec::new(),
             weak_extern_symbols: kfrc_body::fx_hash::HashSet::default(),
+            slot_single_block_lifetime: Vec::new(),
         }
     }
 
@@ -797,7 +802,9 @@ impl Function {
             | Opcode::Const
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::SlotAddr => {}
+            | Opcode::SlotAddr
+            | Opcode::StorageLive
+            | Opcode::StorageDead => {}
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp
@@ -860,7 +867,9 @@ impl Function {
             | Opcode::Const
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::SlotAddr => return,
+            | Opcode::SlotAddr
+            | Opcode::StorageLive
+            | Opcode::StorageDead => return,
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp
@@ -1241,7 +1250,12 @@ impl Function {
             Opcode::Call => {
                 for (ai, &raw) in self.extra_slice(rec.a, rec.b).iter().enumerate() {
                     if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
-                        esc.mark_escaped(alias_of(raw));
+                        let dom = alias_of(raw);
+                        if dom.is_local() && self.is_freeze_shared_ref_val(ValueId(raw)) {
+                            esc.mark_ro_escaped(dom);
+                        } else {
+                            esc.mark_escaped(dom);
+                        }
                     }
                 }
             }
@@ -1317,7 +1331,49 @@ impl Function {
             | Opcode::BoundsCheck
             | Opcode::Assume
             | Opcode::HeapAlloc
-            | Opcode::HeapFree => {}
+            | Opcode::HeapFree
+            | Opcode::StorageLive
+            | Opcode::StorageDead => {}
+        }
+    }
+
+    /// True if `v` has type `&T` where `T: Freeze` (guaranteed immutable shared borrow,
+    /// eligible for `EscapeState::mark_ro_escaped`, `rust-semantics.md` §B1).
+    pub fn is_freeze_shared_ref_val(&self, v: ValueId) -> bool {
+        if !v.is_valid() || v.index() >= self.num_insts() {
+            return false;
+        }
+        let ty = self.ty(v);
+        if let TypeShape::Reference {
+            mutability: kfrc_body::Mutability::Not,
+            pointee,
+        } = self.types.shape(ty)
+        {
+            self.is_type_guaranteed_freeze(*pointee)
+        } else {
+            false
+        }
+    }
+
+    /// True if `ty` is proven `Freeze` (via `RecordedTypes::is_freeze` or structural primitives).
+    pub fn is_type_guaranteed_freeze(&self, ty: TyId) -> bool {
+        if self.types.is_freeze(ty) {
+            return true;
+        }
+        match self.types.shape(ty) {
+            TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::Int { .. }
+            | TypeShape::Float { .. }
+            | TypeShape::Unit
+            | TypeShape::Str
+            | TypeShape::Reference { .. }
+            | TypeShape::RawPointer { .. } => true,
+            TypeShape::Array { element, .. }
+            | TypeShape::Slice { element }
+            | TypeShape::Simd { element, .. } => self.is_type_guaranteed_freeze(*element),
+            TypeShape::Tuple(elems) => elems.iter().all(|&e| self.is_type_guaranteed_freeze(e)),
+            _ => false,
         }
     }
 

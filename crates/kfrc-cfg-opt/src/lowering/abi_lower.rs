@@ -503,7 +503,171 @@ fn lower_field_extract_at_offset(
 
 /// Lower all S-IR-only opcodes in `func` in place using `&RecordedTypes` directly
 /// (zero `TrackedQueryOracle` / `RefCell<QueryDeps>` allocation).
+/// A5 (`rust-semantics.md`): Extract verified single-block `(block_idx, live_rank, dead_rank)`
+/// lifetimes for unescaped slots with well-formed paired `StorageLive`/`StorageDead` markers
+/// BEFORE erasing them during S-IR -> L-IR lowering.
+/// Any slot with escaped address, unpaired/cross-block markers, or accesses outside `[live, dead]`
+/// conservatively gets `None` (full-function fallback).
+fn extract_storage_lifetimes(func: &mut Function) {
+    let n_slots = func.slots.len();
+    func.slot_single_block_lifetime = vec![None; n_slots];
+    if n_slots == 0 {
+        return;
+    }
+    let mut has_any_marker = false;
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let r = func.inst(v);
+            if !r.is_dead() && matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) {
+                has_any_marker = true;
+                break;
+            }
+        }
+        if has_any_marker {
+            break;
+        }
+    }
+    if !has_any_marker {
+        return;
+    }
+
+    // Track `SlotAddr`-derived values so we verify every use stays inside `[live_pos, dead_pos]`.
+    let mut val_slot: Vec<Option<usize>> = vec![None; func.num_insts()];
+    let mut block_has_bounds_check = vec![false; func.blocks.len()];
+    let mut live_loc: Vec<Option<(usize, u32)>> = vec![None; n_slots];
+    let mut dead_loc: Vec<Option<(usize, u32)>> = vec![None; n_slots];
+    let mut invalid = vec![false; n_slots];
+
+    for (si, slot) in func.slots.iter().enumerate() {
+        if slot.is_indirect_ret || func.is_slot_retired(kfrc_cfg_ir::ir::SlotId(si as u32)) {
+            invalid[si] = true;
+        }
+    }
+    for blk in &func.blocks {
+        for si in 0..n_slots {
+            if AliasDomain::local(si as u32).is_escaped(blk.escape_out) {
+                invalid[si] = true;
+            }
+        }
+    }
+
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        for (pos, &v) in blk.insts.iter().enumerate() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::BoundsCheck => {
+                    block_has_bounds_check[bi] = true;
+                }
+                Opcode::StorageLive => {
+                    let si = rec.aux as usize;
+                    if si < n_slots {
+                        if live_loc[si].is_some() {
+                            invalid[si] = true;
+                        } else {
+                            live_loc[si] = Some((bi, pos as u32));
+                        }
+                    }
+                }
+                Opcode::StorageDead => {
+                    let si = rec.aux as usize;
+                    if si < n_slots {
+                        if dead_loc[si].is_some() {
+                            invalid[si] = true;
+                        } else {
+                            dead_loc[si] = Some((bi, pos as u32));
+                        }
+                    }
+                }
+                Opcode::SlotAddr => {
+                    let si = rec.aux as usize;
+                    if si < n_slots {
+                        val_slot[v.index()] = Some(si);
+                    }
+                }
+                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                    if let Some(si) = val_slot[rec.a as usize] {
+                        val_slot[v.index()] = Some(si);
+                    }
+                }
+                Opcode::Cast
+                    if kfrc_cfg_ir::ir::decode_cast(rec.aux) == CastKind::PtrToPtr =>
+                {
+                    if let Some(si) = val_slot[rec.a as usize] {
+                        val_slot[v.index()] = Some(si);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Validate that every reference to a candidate slot happens strictly within `(bi, live..=dead)`.
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        for (pos, &v) in blk.insts.iter().enumerate() {
+            let rec = func.inst(v);
+            if rec.is_dead() || matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) {
+                continue;
+            }
+            let pos = pos as u32;
+            let mut check_si = |si: usize| {
+                if invalid[si] {
+                    return;
+                }
+                match (live_loc[si], dead_loc[si]) {
+                    (Some((lb, lp)), Some((db, dp)))
+                        if lb == db && lb == bi && lp < dp && pos >= lp && pos <= dp => {}
+                    _ => invalid[si] = true,
+                }
+            };
+            if rec.op == Opcode::SlotAddr && (rec.aux as usize) < n_slots {
+                check_si(rec.aux as usize);
+            }
+            func.for_each_operand(v, |op| {
+                if op.is_valid()
+                    && op.index() < val_slot.len()
+                    && let Some(si) = val_slot[op.index()]
+                {
+                    check_si(si);
+                }
+            });
+        }
+        if let Terminator::Return(Some(rv)) = blk.term
+            && rv.is_valid()
+            && rv.index() < val_slot.len()
+            && let Some(si) = val_slot[rv.index()]
+        {
+            invalid[si] = true;
+        }
+        blk.term.for_each_target(|t| {
+            for &arg in func.edge_arg_slice(t.args) {
+                if arg.is_valid()
+                    && arg.index() < val_slot.len()
+                    && let Some(si) = val_slot[arg.index()]
+                {
+                    invalid[si] = true;
+                }
+            }
+        });
+    }
+
+    for si in 0..n_slots {
+        if !invalid[si]
+            && let (Some((lb, lp)), Some((db, dp))) = (live_loc[si], dead_loc[si])
+            && lb == db
+            && lp < dp
+            && !block_has_bounds_check[lb]
+        {
+            func.slot_single_block_lifetime[si] = Some((lb as u32, lp, dp));
+        }
+    }
+}
+
 pub fn lower_abi_and_semantics(func: &mut Function) {
+    // A5: Extract verified single-block `StorageLive`/`StorageDead` slot lifetimes before erasing.
+    extract_storage_lifetimes(func);
     let u64_ty = func.types.intern_shape(TypeShape::Int {
         width: IntegerWidth::W64,
         signed: false,
@@ -1667,8 +1831,11 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     new_insts.push(v);
                 }
 
-                Opcode::Assume | Opcode::Escape => {
-                    // Semantic proof / escape markers already consumed by S-IR passes; erase.
+                Opcode::Assume
+                | Opcode::Escape
+                | Opcode::StorageLive
+                | Opcode::StorageDead => {
+                    // Semantic proof / escape / slot-lifetime markers already consumed by S-IR passes; erase.
                     func.inst_mut(v).mark_dead();
                 }
 

@@ -352,8 +352,17 @@ pub(super) fn run_alias_licm(
                     if rec.is_dead() {
                         continue;
                     }
-                    let may_trap_pure =
-                        rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap();
+                    let may_trap_pure = rec.op == Opcode::BinOp
+                        && (decode_binop(rec.aux).may_trap()
+                            || matches!(
+                                decode_binop(rec.aux),
+                                BinaryOp::AddUnchecked
+                                    | BinaryOp::SubUnchecked
+                                    | BinaryOp::MulUnchecked
+                                    | BinaryOp::ShlUnchecked
+                                    | BinaryOp::ShrUnchecked
+                                    | BinaryOp::Offset
+                            ));
                     let header_safe = is_header && preheader_is_uncond && !header_seen_barrier;
                     let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
                         !may_trap_pure || header_safe

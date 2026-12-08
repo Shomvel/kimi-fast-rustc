@@ -105,9 +105,27 @@ impl AliasDomain {
         self.0 == Self::SHARED_UNKNOWN.0
     }
 
-    /// Returns whether this domain is still unescaped under `escape`.
+    /// Returns whether this domain has escaped (either mutably or read-only) under `escape`.
+    /// Conservative for store elimination (DSE) and slot liveness: a read-only escaped local
+    /// must still preserve prior stores visible to readers.
     #[inline]
     pub const fn is_escaped(self, escape: EscapeState) -> bool {
+        if let Some(idx) = self.local_index() {
+            ((escape.locals | escape.ro_locals) & (1u64 << idx)) != 0
+        } else if self.0 == Self::LOCAL_OVERFLOW.0 {
+            escape.local_overflow
+        } else if let Some(idx) = self.unique_index() {
+            (escape.uniques & (1u64 << idx)) != 0
+        } else {
+            self.is_shared_unknown()
+        }
+    }
+
+    /// Returns whether a mutable or unknown alias to this domain has escaped (`rust-semantics.md` §B1).
+    /// A `Local(k)` that only escaped via immutable `&T` (`T: Freeze`) is in `ro_locals` and NOT
+    /// in `locals`, so external `SHARED_UNKNOWN` writes cannot clobber loads from `Local(k)`.
+    #[inline]
+    pub const fn is_mut_escaped(self, escape: EscapeState) -> bool {
         if let Some(idx) = self.local_index() {
             (escape.locals & (1u64 << idx)) != 0
         } else if self.0 == Self::LOCAL_OVERFLOW.0 {
@@ -151,8 +169,10 @@ impl fmt::Display for AliasDomain {
 /// Join is bitwise OR (`merge`), forming a finite monotone lattice of height <= 127.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EscapeState {
-    /// Bit `i` is set if `Local(i)` has escaped on some reaching path.
+    /// Bit `i` is set if `Local(i)` has escaped mutably or to an unknown/non-Freeze alias.
     pub locals: u64,
+    /// Bit `i` is set if `Local(i)` has escaped ONLY via immutable `&T` (`T: Freeze`, `ReadOnlyEscaped`).
+    pub ro_locals: u64,
     /// Bit `i` is set if `Unique(i)` has escaped on some reaching path.
     pub uniques: u64,
     /// True if any overflow local slot (`>= 63`) has escaped.
@@ -162,6 +182,7 @@ pub struct EscapeState {
 impl EscapeState {
     pub const EMPTY: Self = Self {
         locals: 0,
+        ro_locals: 0,
         uniques: 0,
         local_overflow: false,
     };
@@ -177,10 +198,25 @@ impl EscapeState {
         }
     }
 
+    /// Record a read-only (`&T` where `T: Freeze`) escape of `Local(i)` (`rust-semantics.md` §B1):
+    /// blocks DSE from deleting writes visible to readers, while allowing LoadElim & LICM
+    /// to know external writes cannot mutate `Local(i)`.
+    #[inline]
+    pub const fn mark_ro_escaped(&mut self, domain: AliasDomain) {
+        if let Some(i) = domain.local_index() {
+            self.ro_locals |= 1u64 << i;
+        } else if domain.0 == AliasDomain::LOCAL_OVERFLOW.0 {
+            self.local_overflow = true;
+        } else if let Some(i) = domain.unique_index() {
+            self.uniques |= 1u64 << i;
+        }
+    }
+
     #[inline]
     pub const fn merge(self, other: Self) -> Self {
         Self {
             locals: self.locals | other.locals,
+            ro_locals: self.ro_locals | other.ro_locals,
             uniques: self.uniques | other.uniques,
             local_overflow: self.local_overflow || other.local_overflow,
         }
@@ -237,6 +273,14 @@ pub const fn write_may_clobber_read(
     }
     // Read-only domains can never be legally written through any valid alias.
     if reader.is_frozen_or_const() || writer.is_frozen_or_const() {
+        return false;
+    }
+    if writer.0 == reader.0 {
+        return true;
+    }
+    // B1 (`ReadOnlyEscaped`): a `Local(k)` that only escaped via `&T` (`T: Freeze`) has
+    // no escaped mutable alias, so no distinct writer (including `SHARED_UNKNOWN`) can clobber it!
+    if reader.is_local() && !reader.is_mut_escaped(escape) {
         return false;
     }
     may_alias(writer, reader, escape)
