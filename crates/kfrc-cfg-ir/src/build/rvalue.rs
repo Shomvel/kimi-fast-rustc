@@ -91,15 +91,11 @@ impl<'a> BlockLowerCtx<'a> {
                 }
                 let (addr, meta, alias) = self.place_address_with_meta(*place)?;
                 if is_fat_dst {
-                    let meta_val = meta.unwrap_or_else(|| {
-                        let cid = self.func.add_const(ConstData::Scalar(0));
-                        self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                            self.usize_ty,
-                            ValueFact::Const(0),
-                        )
-                    });
+                    let meta_val = meta.value().ok_or_else(|| {
+                        BuildError::new(format!(
+                            "L48: fat Ref to {dst_ty:?} missing pointer metadata"
+                        ))
+                    })?;
                     return Ok(self.func.append_inst(
                         self.bb,
                         InstRec::new(Opcode::MakeSlice, alias, 0, addr.0, meta_val.0),
@@ -149,15 +145,11 @@ impl<'a> BlockLowerCtx<'a> {
                     );
                 }
                 if is_fat_dst {
-                    let meta_val = meta.unwrap_or_else(|| {
-                        let cid = self.func.add_const(ConstData::Scalar(0));
-                        self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                            self.usize_ty,
-                            ValueFact::Const(0),
-                        )
-                    });
+                    let meta_val = meta.value().ok_or_else(|| {
+                        BuildError::new(format!(
+                            "L48: fat RawPointer to {dst_ty:?} missing pointer metadata"
+                        ))
+                    })?;
                     return Ok(self.func.append_inst(
                         self.bb,
                         InstRec::new(
@@ -215,6 +207,22 @@ impl<'a> BlockLowerCtx<'a> {
                 ))
             }
             Rvalue::Cast(kind, op, target_ty) => {
+                // Stage 2b #1: Transmuting a non-SSA place (e.g. `[u8; 32]`) into a pure-SSA
+                // `TypeShape::Simd` loads the vector directly from the source place address.
+                if *kind == CastKind::Transmute
+                    && can_be_pure_ssa(&self.func.types, *target_ty)
+                    && let Operand::Copy(p) | Operand::Move(p) = op
+                    && !can_be_pure_ssa(&self.func.types, self.place_ty(*p))
+                    && self.can_place_address(*p)
+                {
+                    let (src_addr, src_alias) = self.place_address(*p)?;
+                    return Ok(self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Load, src_alias, 0, src_addr.0, 0),
+                        *target_ty,
+                        ValueFact::Unknown,
+                    ));
+                }
                 let v = self.lower_operand(op)?;
                 let mut rec = InstRec::new(
                     Opcode::Cast,
@@ -231,6 +239,88 @@ impl<'a> BlockLowerCtx<'a> {
                     .append_inst(self.bb, rec, *target_ty, ValueFact::Unknown))
             }
             Rvalue::Aggregate(kind, ops) => {
+                // Stage 2b #1: Pure-SSA `TypeShape::Simd` construction (`_mm*_set1_*` uniform
+                // splat -> `ConstData::VecZero` / `VecUnary(Splat*)`; non-uniform -> temp slot + Load).
+                if let Some(vec_bits) = self.func.vec_width_bits(dst_ty) {
+                    if !ops.is_empty() && ops[1..].iter().all(|o| o == &ops[0]) {
+                        if let Operand::Constant(cid) = &ops[0]
+                            && matches!(self.body.constant(*cid).kind, ConstantKind::Scalar(0))
+                        {
+                            let c = self.func.add_const(ConstData::VecZero);
+                            return Ok(self.func.append_inst(
+                                self.bb,
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                                dst_ty,
+                                ValueFact::Unknown,
+                            ));
+                        }
+                        let elem_ty = self.operand_ty(&ops[0]);
+                        let elem_sz = self
+                            .func
+                            .types
+                            .size_align(elem_ty)
+                            .map_or(0, |sa| sa.size);
+                        let splat_op = match elem_sz {
+                            1 => Some(kfrc_body::SimdOp::Splat8),
+                            2 => Some(kfrc_body::SimdOp::Splat16),
+                            4 => Some(kfrc_body::SimdOp::Splat32),
+                            8 => Some(kfrc_body::SimdOp::Splat64),
+                            _ => None,
+                        };
+                        if let Some(sop) = splat_op {
+                            let elem_val = self.lower_operand(&ops[0])?;
+                            return Ok(self.func.append_inst(
+                                self.bb,
+                                InstRec::new(
+                                    Opcode::VecUnary,
+                                    AliasDomain::NONE,
+                                    crate::ir::encode_simd_op(sop),
+                                    elem_val.0,
+                                    0,
+                                ),
+                                dst_ty,
+                                ValueFact::Unknown,
+                            ));
+                        }
+                    }
+                    // Non-uniform SIMD literal (e.g. `_mm256_setr_epi8`): materialize lanes into
+                    // a temp slot and emit one aligned vector `Load`.
+                    let vec_bytes = u32::from(vec_bits / 8);
+                    let slot_idx = self.func.slots.len() as u32;
+                    let alias = AliasDomain::local(slot_idx);
+                    let slot = self.func.add_slot(StackSlotDecl {
+                        ty: dst_ty,
+                        size: vec_bytes,
+                        align: vec_bytes,
+                        alias,
+                        is_indirect_ret: false,
+                    });
+                    let pty = self
+                        .func
+                        .types
+                        .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty });
+                    let dst_addr = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                        pty,
+                        ValueFact::NonNull,
+                    );
+                    let lane_stride = ops
+                        .first()
+                        .and_then(|o| self.func.types.size_align(self.operand_ty(o)))
+                        .map_or(1, |sa| sa.size);
+                    for (i, op) in ops.iter().enumerate() {
+                        let fty = self.operand_ty(op);
+                        let faddr = self.field_addr(dst_addr, alias, (i as u64) * lane_stride, fty);
+                        self.store_operand_to_addr(op, faddr, fty, alias)?;
+                    }
+                    return Ok(self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Load, alias, 0, dst_addr.0, 0),
+                        dst_ty,
+                        ValueFact::Unknown,
+                    ));
+                }
                 let mut vals = Vec::with_capacity(ops.len());
                 for o in ops {
                     vals.push(self.lower_operand(o)?.0);
@@ -280,6 +370,42 @@ impl<'a> BlockLowerCtx<'a> {
                 }
             }
             Rvalue::Repeat(op, count) => {
+                if self.func.vec_width_bits(dst_ty).is_some() {
+                    if let Operand::Constant(cid) = op
+                        && matches!(self.body.constant(*cid).kind, ConstantKind::Scalar(0))
+                    {
+                        let c = self.func.add_const(ConstData::VecZero);
+                        return Ok(self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                            dst_ty,
+                            ValueFact::Unknown,
+                        ));
+                    }
+                    let elem_ty = self.operand_ty(op);
+                    let elem_sz = self.func.types.size_align(elem_ty).map_or(0, |sa| sa.size);
+                    if let Some(sop) = match elem_sz {
+                        1 => Some(kfrc_body::SimdOp::Splat8),
+                        2 => Some(kfrc_body::SimdOp::Splat16),
+                        4 => Some(kfrc_body::SimdOp::Splat32),
+                        8 => Some(kfrc_body::SimdOp::Splat64),
+                        _ => None,
+                    } {
+                        let elem = self.lower_operand(op)?;
+                        return Ok(self.func.append_inst(
+                            self.bb,
+                            InstRec::new(
+                                Opcode::VecUnary,
+                                AliasDomain::NONE,
+                                crate::ir::encode_simd_op(sop),
+                                elem.0,
+                                0,
+                            ),
+                            dst_ty,
+                            ValueFact::Unknown,
+                        ));
+                    }
+                }
                 let elem = self.lower_operand(op)?;
                 let vals = vec![elem.0; *count as usize];
                 let (start, len) = self.func.push_extra(&vals);
@@ -320,7 +446,7 @@ impl<'a> BlockLowerCtx<'a> {
                 // (handles `*slice`, `*(*self).slice`, `(*slice)[from..to]`, etc.)!
                 if self.can_place_address(*place) {
                     let (_, meta, _) = self.place_address_with_meta(*place)?;
-                    if let Some(m) = meta {
+                    if let Some(m) = meta.value() {
                         return Ok(m);
                     }
                 }
@@ -351,40 +477,97 @@ impl<'a> BlockLowerCtx<'a> {
                     ValueFact::Unknown,
                 ))
             }
-            Rvalue::Simd128(op, ops) => {
-                let mut vals = Vec::with_capacity(ops.len());
-                for o in ops {
-                    vals.push(self.lower_operand(o)?.0);
-                }
-                let (start, len) = self.func.push_extra(&vals);
-                Ok(self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Simd128, AliasDomain::NONE, op.to_payload(), start, len),
-                    dst_ty,
-                    ValueFact::Unknown,
-                ))
+            Rvalue::Simd128(op, ops) => self.lower_simd_value_op(*op, 128, ops, dst_ty),
+            Rvalue::SimdWide { bits, op, args } => {
+                self.lower_simd_value_op(*op, *bits, args, dst_ty)
             }
-            Rvalue::SimdWide { bits, op, args } if op.is_bitmask() && args.len() == 1 => {
-                let (src_addr, src_alias) = self.operand_address(&args[0])?;
-                let (start, len) = self.func.push_extra(&[src_addr.0]);
-                Ok(self.func.append_inst(
-                    self.bb,
-                    InstRec::new(
-                        Opcode::SimdWide,
-                        src_alias,
-                        crate::ir::encode_simd_wide(*bits == 512, *op),
-                        start,
-                        len,
-                    ),
-                    dst_ty,
-                    ValueFact::Unknown,
-                ))
-            }
-            Rvalue::SimdWide { bits, .. } => Err(BuildError::new(format!(
-                "non-bitmask SimdWide({bits}) requires addressable destination"
-            ))),
             Rvalue::Unsupported(name) => Err(BuildError::new(format!("unsupported rvalue `{name}`"))),
         }
+    }
+
+    fn lower_simd_value_op(
+        &mut self,
+        op: kfrc_body::SimdOp,
+        bits: u16,
+        ops: &[Operand],
+        dst_ty: TyId,
+    ) -> Result<ValueId, BuildError> {
+        let arity = op.arity() as usize;
+        if ops.len() < arity {
+            return Err(BuildError::new(format!(
+                "SimdOp {op:?} requires {arity} operands, got {}",
+                ops.len()
+            )));
+        }
+        let mut vals = Vec::with_capacity(arity);
+        let is_splat = matches!(
+            op,
+            kfrc_body::Simd128Op::Splat8
+                | kfrc_body::Simd128Op::Splat16
+                | kfrc_body::Simd128Op::Splat32
+                | kfrc_body::Simd128Op::Splat64
+        );
+        for o in ops.iter().take(arity) {
+            let v = if !is_splat
+                && let Operand::Copy(p) | Operand::Move(p) = o
+                && !can_be_pure_ssa(&self.func.types, self.place_ty(*p))
+                && self.can_place_address(*p)
+            {
+                let (addr, alias) = self.place_address(*p)?;
+                let u8_ty = self.func.types.intern(
+                    TypeShape::Int {
+                        width: kfrc_body::IntegerWidth::W8,
+                        signed: false,
+                    },
+                    Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+                );
+                let vec_ty = self.func.intern_simd_ty(u8_ty, bits / 8);
+                self.func.append_inst(
+                    self.bb,
+                    InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
+                    vec_ty,
+                    ValueFact::Unknown,
+                )
+            } else {
+                self.lower_operand(o)?
+            };
+            vals.push(v);
+        }
+        let res_ty = if op.is_bitmask() || self.func.vec_width_bits(dst_ty).is_some() {
+            dst_ty
+        } else {
+            let u8_ty = self.func.types.intern(
+                TypeShape::Int {
+                    width: kfrc_body::IntegerWidth::W8,
+                    signed: false,
+                },
+                Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+            );
+            self.func.intern_simd_ty(u8_ty, bits / 8)
+        };
+        let payload = crate::ir::encode_simd_op(op);
+        let rec = match arity {
+            1 => InstRec::new(Opcode::VecUnary, AliasDomain::NONE, payload, vals[0].0, 0),
+            2 => InstRec::new(
+                Opcode::VecBinOp,
+                AliasDomain::NONE,
+                payload,
+                vals[0].0,
+                vals[1].0,
+            ),
+            3 => {
+                let (start, len) = self.func.push_extra(&[vals[0].0, vals[1].0, vals[2].0]);
+                InstRec::new(Opcode::VecOp3, AliasDomain::NONE, payload, start, len)
+            }
+            n => {
+                return Err(BuildError::new(format!(
+                    "unsupported SimdOp arity {n} for {op:?}"
+                )));
+            }
+        };
+        Ok(self
+            .func
+            .append_inst(self.bb, rec, res_ty, ValueFact::Unknown))
     }
 
     pub(super) fn lower_operand(&mut self, op: &Operand) -> Result<ValueId, BuildError> {

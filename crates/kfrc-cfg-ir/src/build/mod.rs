@@ -126,6 +126,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         let sret_ty = func.types.intern_shape(TypeShape::PlaceAddress {
             pointee: return_ty,
         });
+        func.return_ty = sret_ty;
         let alias = AliasDomain::unique(unique_counter);
         unique_counter += 1;
         let rec = InstRec::new(Opcode::Param, alias, 0, 0, 0);
@@ -147,32 +148,35 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         let ty = body.locals[local_idx].ty;
         let orig_mode = orig_abi.args.get(arg_i).copied().unwrap_or(PassMode::Direct);
         let param_idx = arg_i + usize::from(has_sret);
-        let (param_ty, alias, fact, deref_bytes) = if orig_mode == PassMode::Indirect {
-            let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: ty });
-            let al = AliasDomain::unique(unique_counter);
-            unique_counter += 1;
-            let db = func
-                .types
-                .size_align(ty)
-                .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32);
-            (pty, al, ValueFact::NonNull, db)
-        } else {
-            let al = assign_param_alias(&func, ty, &mut unique_counter, &mut frozen_counter);
-            let db = match func.types.shape(ty) {
-                TypeShape::Reference { pointee, .. } => func
+        let (param_ty, alias, fact, deref_bytes) =
+            if matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
+                let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: ty });
+                let al = AliasDomain::unique(unique_counter);
+                unique_counter += 1;
+                let db = func
                     .types
-                    .size_align(*pointee)
-                    .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32),
-                _ => 0,
+                    .size_align(ty)
+                    .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32);
+                (pty, al, ValueFact::NonNull, db)
+            } else {
+                let al = assign_param_alias(&func, ty, &mut unique_counter, &mut frozen_counter);
+                let db = match func.types.shape(ty) {
+                    TypeShape::Reference { pointee, .. } => func
+                        .types
+                        .size_align(*pointee)
+                        .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32),
+                    _ => 0,
+                };
+                (ty, al, param_fact(&func, ty), db)
             };
-            (ty, al, param_fact(&func, ty), db)
-        };
         let rec = InstRec::new(Opcode::Param, alias, param_idx as u32, 0, 0);
         let val = func.alloc_inst(rec, param_ty, fact);
         func.param_values.push(val);
         func.param_tys.push(param_ty);
         func.deref_args.push(deref_bytes);
-        if local_slots[local_idx].is_none() {
+        if local_slots[local_idx].is_none()
+            && !matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack)
+        {
             initial_ssa_env[local_idx] = Some(val);
         }
     }
@@ -217,15 +221,16 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         }
     }
 
-    // Store initial slot arguments in entry block (bb0).
+    // Store initial slot arguments (and load Indirect/IndirectOnStack pure-SSA vector args) in entry block (bb0).
     let entry_bb = mir_to_cfg[0].unwrap();
     for arg_i in 0..body.arg_count {
         let local_idx = arg_i + 1;
+        let orig_mode = orig_abi.args.get(arg_i).copied().unwrap_or(PassMode::Direct);
+        if orig_mode == PassMode::Ignore {
+            continue;
+        }
+        let pval = func.param_values[arg_i + usize::from(has_sret)];
         if let Some(slot) = local_slots[local_idx] {
-            let orig_mode = orig_abi.args.get(arg_i).copied().unwrap_or(PassMode::Direct);
-            if orig_mode == PassMode::Ignore {
-                continue;
-            }
             let arg_ty = body.locals[local_idx].ty;
             let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
                 pointee: arg_ty,
@@ -237,8 +242,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 addr_ty,
                 ValueFact::NonNull,
             );
-            let pval = func.param_values[arg_i + usize::from(has_sret)];
-            if orig_mode == PassMode::Indirect {
+            if matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
                 let sz = func.types.size_align(arg_ty).map_or(0, |sa| sa.size);
                 if sz > 0 {
                     let cid = func.add_const(ConstData::Scalar(u128::from(sz)));
@@ -313,6 +317,18 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     ValueFact::Unknown,
                 );
             }
+        } else if matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
+            // Pure-SSA `TypeShape::Simd` passed by hidden pointer (`Indirect` / `IndirectOnStack`):
+            // load directly into a Bank-1 SSA value without an intermediate stack slot!
+            let arg_ty = body.locals[local_idx].ty;
+            let src_alias = func.ptr_access_alias(pval);
+            let loaded = func.append_inst(
+                entry_bb,
+                InstRec::new(Opcode::Load, src_alias, 0, pval.0, 0),
+                arg_ty,
+                ValueFact::Unknown,
+            );
+            initial_ssa_env[local_idx] = Some(loaded);
         }
     }
 
@@ -445,6 +461,17 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                                 ValueFact::Unknown,
                             );
                         }
+                    } else {
+                        // Pure-SSA `TypeShape::Simd` returned via `sret`: direct vector `Store`!
+                        let val = env[0]
+                            .unwrap_or_else(|| emit_undef_or_zero(&mut func, pt.src_cfg, return_ty));
+                        let dst_alias = func.ptr_access_alias(sret_ptr);
+                        func.append_inst(
+                            pt.src_cfg,
+                            InstRec::new(Opcode::Store, dst_alias, 0, sret_ptr.0, val.0),
+                            unit_ty,
+                            ValueFact::Unknown,
+                        );
                     }
                     Some(sret_ptr)
                 } else if let Some(slot) = local_slots[0] {
@@ -776,9 +803,9 @@ fn is_guaranteed_freeze(func: &Function, ty: TyId) -> bool {
         | TypeShape::Str
         | TypeShape::Reference { .. }
         | TypeShape::RawPointer { .. } => true,
-        TypeShape::Array { element, .. } | TypeShape::Slice { element } => {
-            is_guaranteed_freeze(func, *element)
-        }
+        TypeShape::Array { element, .. }
+        | TypeShape::Slice { element }
+        | TypeShape::Simd { element, .. } => is_guaranteed_freeze(func, *element),
         TypeShape::Tuple(elems) => elems.iter().all(|&e| is_guaranteed_freeze(func, e)),
         _ => false,
     }
@@ -829,6 +856,15 @@ fn normalize_abi(orig: &FunctionAbi) -> FunctionAbi {
 
 
 fn emit_undef_or_zero(func: &mut Function, bb: BlockId, ty: TyId) -> ValueId {
+    if func.vec_width_bits(ty).is_some() {
+        let c = func.add_const(ConstData::VecZero);
+        return func.append_inst(
+            bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            ty,
+            ValueFact::Unknown,
+        );
+    }
     let c = match func.types.shape(ty) {
         TypeShape::Unit | TypeShape::Never => func.add_const(ConstData::ZeroSized),
         _ => func.add_const(ConstData::Scalar(0)),

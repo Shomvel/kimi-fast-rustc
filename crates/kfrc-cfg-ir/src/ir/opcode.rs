@@ -1,4 +1,4 @@
-use kfrc_body::{BinaryOp, CastKind, FloatIntrinsic, Simd128Op, UnaryOp};
+use kfrc_body::{BinaryOp, CastKind, FloatIntrinsic, SimdOp, UnaryOp};
 
 use crate::alias::AliasDomain;
 
@@ -47,13 +47,16 @@ pub enum Opcode {
     Select = 15,
     /// Floating-point intrinsic (`aux` = encoded `FloatIntrinsic`, `a`/`b` = extra range).
     FloatIntrinsic = 16,
-    /// 128-bit integer SIMD op (`aux` = `Simd128Op::to_payload()`, `a`/`b` = extra range).
-    Simd128 = 17,
-    /// Native 256-bit (AVX2 `ymm`) or 512-bit (AVX-512 `zmm`) integer SIMD op:
-    /// `aux` = `encode_simd_wide(is_512, op)`.
-    /// - Vector-producing ops (`!op.is_bitmask()`): `extra[a..a+3] = [dst_addr, lhs_addr, rhs_addr]`.
-    /// - Bitmask ops (`op.is_bitmask()`): `extra[a..a+1] = [src_addr]`, returns scalar `u32`.
-    SimdWide = 18,
+    /// 1-operand pure SSA SIMD vector op (`aux` = `SimdOp::to_payload()`, `a` = src, `b` = 0).
+    /// Covers `Splat8..64`, `Bitmask8..64`, `ShrU*Imm`, `Shl16Imm`, `AesImc`, `AesKeygenAssist`,
+    /// `VcvtPh2Ps`, `VcvtPs2Ph`.
+    VecUnary = 17,
+    /// 2-operand pure SSA SIMD vector op (`aux` = `SimdOp::to_payload()`, `a` = lhs, `b` = rhs).
+    /// Covers bitwise/arithmetic/cmp/min/max/shuffle/pclmul/aes/pack/perm2x128/shl32.
+    VecBinOp = 18,
+    /// 3-operand pure SSA SIMD vector op (`aux` = `SimdOp::to_payload()`, `extra[a..a+3]`).
+    /// Covers `Sha256Rnds2(cdgh, abef, wk)`.
+    VecOp3 = 19,
 
     // --- First-class Rust semantic values (eliminated before machine codegen) ---
     /// Construct a product/tuple/struct/array value (`a` = extra_start, `b` = field_count).
@@ -125,6 +128,9 @@ impl Opcode {
                 | Self::UnaryOp
                 | Self::Cast
                 | Self::Select
+                | Self::VecUnary
+                | Self::VecBinOp
+                | Self::VecOp3
                 | Self::MakeAggregate
                 | Self::Field
                 | Self::UpdateField
@@ -149,7 +155,6 @@ impl Opcode {
             Self::Opaque
                 | Self::Store
                 | Self::CopyBytes
-                | Self::SimdWide
                 | Self::Escape
                 | Self::BoundsCheck
                 | Self::Assume
@@ -167,8 +172,7 @@ impl Opcode {
             self,
             Self::IntIntrinsic
                 | Self::FloatIntrinsic
-                | Self::Simd128
-                | Self::SimdWide
+                | Self::VecOp3
                 | Self::MakeAggregate
                 | Self::MakeVariant
                 | Self::CopyBytes
@@ -396,26 +400,22 @@ pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
 }
 
 #[inline]
-pub fn encode_simd128(op: Simd128Op) -> u32 {
+pub fn encode_simd_op(op: SimdOp) -> u32 {
     op.to_payload()
 }
 
-pub fn decode_simd128(raw: u32) -> Simd128Op {
-    Simd128Op::from_payload(raw)
-        .unwrap_or_else(|| unreachable!("invalid encoded Simd128Op payload {raw}"))
+pub fn decode_simd_op(raw: u32) -> SimdOp {
+    SimdOp::from_payload(raw)
+        .unwrap_or_else(|| unreachable!("invalid encoded SimdOp payload {raw}"))
 }
 
 #[inline]
-pub fn encode_simd_wide(is_512: bool, op: Simd128Op) -> u32 {
-    (u32::from(is_512) << 16) | (op.to_payload() & 0xFFFF)
+pub fn encode_simd128(op: SimdOp) -> u32 {
+    encode_simd_op(op)
 }
 
 #[inline]
-pub fn decode_simd_wide(raw: u32) -> (bool, Simd128Op) {
-    let is_512 = (raw >> 16) != 0;
-    let payload = raw & 0xFFFF;
-    let op = Simd128Op::from_payload(payload)
-        .unwrap_or_else(|| unreachable!("invalid encoded SimdWide payload {payload}"));
-    (is_512, op)
+pub fn decode_simd128(raw: u32) -> SimdOp {
+    decode_simd_op(raw)
 }
 

@@ -487,7 +487,139 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
         v
     };
     let use_dynamic_realign = mfunc.max_local_slot_align > 16;
+    let frame_stack_align = mfunc.max_local_slot_align.max(16);
     let mut max_outgoing_bytes = 0u32;
+    let vreg_classes = &mfunc.vreg_classes;
+    let emit_xmm_ret_move = |dst_x: XmmOperand, px: XmmOperand, out: &mut Vec<MInst>| {
+        if dst_x == px {
+            return;
+        }
+        let cls = match dst_x {
+            XmmOperand::Virt(v) => vreg_classes
+                .get(v.0 as usize)
+                .copied()
+                .unwrap_or(RegClass::Vec128),
+            XmmOperand::Phys(_) => RegClass::Vec128,
+        };
+        match cls {
+            RegClass::Vec256 => out.push(MInst::MovVecWide {
+                dst: dst_x,
+                src: px,
+                is_512: false,
+            }),
+            RegClass::Vec512 => out.push(MInst::MovVecWide {
+                dst: dst_x,
+                src: px,
+                is_512: true,
+            }),
+            _ => out.push(MInst::MovXmm {
+                dst: dst_x,
+                src: px,
+            }),
+        }
+    };
+    let emit_stack_args = |args: &[Reg],
+                           stack_args: Vec<CallStackArg>,
+                           alloc_v: &mut dyn FnMut() -> VReg,
+                           max_outgoing_bytes: &mut u32,
+                           out: &mut Vec<MInst>|
+     -> i32 {
+        let mut end_off: u32 = 0;
+        for sa in &stack_args {
+            let item_end = match *sa {
+                CallStackArg::Gpr { offset, .. } => offset + 8,
+                CallStackArg::Vec { offset, bytes, .. } => offset + u32::from(bytes),
+                CallStackArg::ByVal { offset, bytes, .. } => offset + bytes,
+            };
+            end_off = end_off.max(item_end);
+        }
+        let mut all_stack = stack_args;
+        if args.len() > SYSV_ARG_REGS.len() {
+            let mut off = align_up(end_off, 8);
+            for &a in &args[SYSV_ARG_REGS.len()..] {
+                all_stack.push(CallStackArg::Gpr {
+                    val: a,
+                    offset: off,
+                });
+                off += 8;
+            }
+            end_off = end_off.max(off);
+        }
+        let stack_alloc = align_up(end_off, frame_stack_align) as i32;
+        if stack_alloc > 0 {
+            if use_dynamic_realign {
+                // Invariant 2: static outgoing stack-arg reservation at [rsp + 0 ..],
+                // never adjust rsp dynamically mid-function!
+                *max_outgoing_bytes = (*max_outgoing_bytes).max(stack_alloc as u32);
+            } else {
+                out.push(MInst::AluRI {
+                    op: AluOp::Sub,
+                    dst: Reg::Phys(PReg::Rsp),
+                    lhs: Reg::Phys(PReg::Rsp),
+                    imm: stack_alloc,
+                    is_32: false,
+                });
+            }
+            for sa in all_stack {
+                match sa {
+                    CallStackArg::Gpr { val, offset } => {
+                        out.push(MInst::Store {
+                            mem: MemOp::base_disp(Reg::Phys(PReg::Rsp), offset as i32),
+                            src: val,
+                            bytes: 8,
+                        });
+                    }
+                    CallStackArg::Vec { val, offset, bytes } => {
+                        let mem = MemOp::base_disp(Reg::Phys(PReg::Rsp), offset as i32);
+                        if bytes <= 16 {
+                            out.push(MInst::StoreXmm128 { mem, xmm: val });
+                        } else {
+                            out.push(MInst::StoreVecWide {
+                                mem,
+                                reg: val,
+                                is_512: bytes >= 64,
+                            });
+                        }
+                    }
+                    CallStackArg::ByVal {
+                        src_ptr,
+                        offset,
+                        bytes,
+                    } => {
+                        let mut copied = 0u32;
+                        while copied < bytes {
+                            let rem = bytes - copied;
+                            let step = if rem >= 8 {
+                                8u32
+                            } else if rem >= 4 {
+                                4
+                            } else if rem >= 2 {
+                                2
+                            } else {
+                                1
+                            };
+                            let tmp = Reg::Virt(alloc_v());
+                            out.push(MInst::Load {
+                                dst: tmp,
+                                mem: MemOp::base_disp(src_ptr, copied as i32),
+                                bytes: step as u8,
+                            });
+                            out.push(MInst::Store {
+                                mem: MemOp::base_disp(
+                                    Reg::Phys(PReg::Rsp),
+                                    (offset + copied) as i32,
+                                ),
+                                src: tmp,
+                                bytes: step as u8,
+                            });
+                            copied += step;
+                        }
+                    }
+                }
+            }
+        }
+        stack_alloc
+    };
 
     for blk in &mut mfunc.blocks {
         let old = std::mem::take(&mut blk.insts);
@@ -520,37 +652,13 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     has_wide_vec_arg,
                     varargs_al,
                 } => {
-                    let mut all_stack: Vec<Reg> = Vec::with_capacity(
-                        args.len().saturating_sub(SYSV_ARG_REGS.len()) + stack_args.len(),
+                    let stack_alloc = emit_stack_args(
+                        &args,
+                        stack_args,
+                        &mut alloc_v,
+                        &mut max_outgoing_bytes,
+                        &mut out,
                     );
-                    if args.len() > SYSV_ARG_REGS.len() {
-                        all_stack.extend_from_slice(&args[SYSV_ARG_REGS.len()..]);
-                    }
-                    all_stack.extend_from_slice(&stack_args);
-                    let n_stack_args = all_stack.len();
-                    let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
-                    if stack_alloc > 0 {
-                        if use_dynamic_realign {
-                            // Invariant 2: static outgoing stack-arg reservation at [rsp + 0 ..],
-                            // never adjust rsp dynamically mid-function!
-                            max_outgoing_bytes = max_outgoing_bytes.max(stack_alloc as u32);
-                        } else {
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sub,
-                                dst: Reg::Phys(PReg::Rsp),
-                                lhs: Reg::Phys(PReg::Rsp),
-                                imm: stack_alloc,
-                                is_32: false,
-                            });
-                        }
-                        for (si, &a) in all_stack.iter().enumerate() {
-                            out.push(MInst::Store {
-                                mem: MemOp::base_disp(Reg::Phys(PReg::Rsp), (si * 8) as i32),
-                                src: a,
-                                bytes: 8,
-                            });
-                        }
-                    }
                     let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
                     for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
                         let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
@@ -617,10 +725,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         }
                     }
                     for (x_idx, dst_x) in xmm_rets {
-                        let px = XmmOperand::Phys(XmmReg(x_idx));
-                        if dst_x != px {
-                            out.push(MInst::MovXmm { dst: dst_x, src: px });
-                        }
+                        emit_xmm_ret_move(dst_x, XmmOperand::Phys(XmmReg(x_idx)), &mut out);
                     }
                 }
                 MInst::CallIndirect {
@@ -634,35 +739,13 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     has_wide_vec_arg,
                     varargs_al,
                 } => {
-                    let mut all_stack: Vec<Reg> = Vec::with_capacity(
-                        args.len().saturating_sub(SYSV_ARG_REGS.len()) + stack_args.len(),
+                    let stack_alloc = emit_stack_args(
+                        &args,
+                        stack_args,
+                        &mut alloc_v,
+                        &mut max_outgoing_bytes,
+                        &mut out,
                     );
-                    if args.len() > SYSV_ARG_REGS.len() {
-                        all_stack.extend_from_slice(&args[SYSV_ARG_REGS.len()..]);
-                    }
-                    all_stack.extend_from_slice(&stack_args);
-                    let n_stack_args = all_stack.len();
-                    let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
-                    if stack_alloc > 0 {
-                        if use_dynamic_realign {
-                            max_outgoing_bytes = max_outgoing_bytes.max(stack_alloc as u32);
-                        } else {
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sub,
-                                dst: Reg::Phys(PReg::Rsp),
-                                lhs: Reg::Phys(PReg::Rsp),
-                                imm: stack_alloc,
-                                is_32: false,
-                            });
-                        }
-                        for (si, &a) in all_stack.iter().enumerate() {
-                            out.push(MInst::Store {
-                                mem: MemOp::base_disp(Reg::Phys(PReg::Rsp), (si * 8) as i32),
-                                src: a,
-                                bytes: 8,
-                            });
-                        }
-                    }
                     let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
                     for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
                         let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
@@ -735,10 +818,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         }
                     }
                     for (x_idx, dst_x) in xmm_rets {
-                        let px = XmmOperand::Phys(XmmReg(x_idx));
-                        if dst_x != px {
-                            out.push(MInst::MovXmm { dst: dst_x, src: px });
-                        }
+                        emit_xmm_ret_move(dst_x, XmmOperand::Phys(XmmReg(x_idx)), &mut out);
                     }
                 }
                 MInst::TailCallDirect {
@@ -974,10 +1054,18 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                                     is_f32,
                                 });
                             }
-                            MAsmXmmIn::FromXmm { xmm, src } => {
+                            MAsmXmmIn::FromXmm { xmm, src, bytes } => {
                                 let dst = XmmOperand::Phys(XmmReg(xmm));
                                 if src != dst {
-                                    out.push(MInst::MovXmm { dst, src });
+                                    if bytes >= 32 {
+                                        out.push(MInst::MovVecWide {
+                                            dst,
+                                            src,
+                                            is_512: bytes >= 64,
+                                        });
+                                    } else {
+                                        out.push(MInst::MovXmm { dst, src });
+                                    }
                                 }
                             }
                             MAsmXmmIn::FromSlot {
@@ -999,7 +1087,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                                     });
                                 } else {
                                     out.push(MInst::LoadVecWide {
-                                        reg: xmm,
+                                        reg: XmmOperand::Phys(XmmReg(xmm)),
                                         mem,
                                         is_512: bytes >= 64,
                                     });
@@ -1051,7 +1139,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         } else {
                             out.push(MInst::StoreVecWide {
                                 mem,
-                                reg: xmm_out.xmm,
+                                reg: XmmOperand::Phys(XmmReg(xmm_out.xmm)),
                                 is_512: xmm_out.bytes >= 64,
                             });
                         }
@@ -1067,7 +1155,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
         mfunc.vreg_classes.resize(next_vreg as usize, RegClass::Int);
     }
     mfunc.dynamic_realign_outgoing_bytes = if use_dynamic_realign {
-        align_up(max_outgoing_bytes, 16)
+        align_up(max_outgoing_bytes, frame_stack_align)
     } else {
         0
     };

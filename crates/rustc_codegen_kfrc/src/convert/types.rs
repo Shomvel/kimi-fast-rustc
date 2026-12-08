@@ -209,59 +209,6 @@ impl<'tcx> Converter<'tcx> {
         if let Some(id) = self.types.get(&ty) {
             return *id;
         }
-        let shape = match ty.kind() {
-            ty::Bool => TypeShape::Bool,
-            ty::Char => TypeShape::Char,
-            ty::Int(int) => TypeShape::Int {
-                width: integer_width(int.bit_width()),
-                signed: true,
-            },
-            ty::Uint(uint) => TypeShape::Int {
-                width: integer_width(uint.bit_width()),
-                signed: false,
-            },
-            ty::Float(float) => TypeShape::Float {
-                bits: float.bit_width() as u8,
-            },
-            ty::Tuple(elements) if elements.is_empty() => TypeShape::Unit,
-            ty::Tuple(elements) => {
-                TypeShape::Tuple(elements.iter().map(|element| self.ty(element)).collect())
-            }
-            ty::Array(element, length) => TypeShape::Array {
-                element: self.ty(*element),
-                length: length.try_to_target_usize(self.tcx).unwrap_or_else(|| {
-                    self.tcx.dcx().fatal(format!(
-                        "kfrc: array type `{ty}` has no monomorphic target length"
-                    ))
-                }),
-            },
-            ty::Slice(element) => TypeShape::Slice {
-                element: self.ty(*element),
-            },
-            ty::Str => TypeShape::Str,
-            ty::Never => TypeShape::Never,
-            ty::Ref(_, pointee, mutability) => TypeShape::Reference {
-                mutability: convert_mutability(*mutability),
-                pointee: self.ty(*pointee),
-            },
-            ty::RawPtr(pointee, mutability) => TypeShape::RawPointer {
-                mutability: convert_mutability(*mutability),
-                pointee: self.ty(*pointee),
-            },
-            ty::Adt(..) | ty::Closure(..) => TypeShape::Adt {
-                name: crate::type_identity::name(self.tcx, ty),
-            },
-            ty::FnPtr(..) => TypeShape::RawPointer {
-                mutability: Mutability::Not,
-                pointee: self.ty(self.tcx.types.unit),
-            },
-            ty::FnDef(..) => TypeShape::FunctionItem {
-                name: crate::type_identity::name(self.tcx, ty),
-            },
-            _ => TypeShape::Other {
-                name: crate::type_identity::name(self.tcx, ty),
-            },
-        };
         let rec = {
             let mut cache = self.cache.borrow_mut();
             if let Some(existing) = cache.ty_records.get(&ty) {
@@ -270,6 +217,71 @@ impl<'tcx> Converter<'tcx> {
                 let computed = compute_ty_record(self.tcx, ty);
                 cache.ty_records.insert(ty, computed.clone());
                 computed
+            }
+        };
+        let shape = if let Some((elem_ty, lanes)) = rec.vector
+            && rec.layout.is_some_and(|l| matches!(l.size, 16 | 32 | 64))
+            && let Ok(lanes16) = u16::try_from(lanes)
+        {
+            let element = self.ty(elem_ty);
+            TypeShape::Simd {
+                element,
+                lanes: lanes16,
+                nominal: Some(crate::type_identity::name(self.tcx, ty)),
+            }
+        } else {
+            match ty.kind() {
+                ty::Bool => TypeShape::Bool,
+                ty::Char => TypeShape::Char,
+                ty::Int(int) => TypeShape::Int {
+                    width: integer_width(int.bit_width()),
+                    signed: true,
+                },
+                ty::Uint(uint) => TypeShape::Int {
+                    width: integer_width(uint.bit_width()),
+                    signed: false,
+                },
+                ty::Float(float) => TypeShape::Float {
+                    bits: float.bit_width() as u8,
+                },
+                ty::Tuple(elements) if elements.is_empty() => TypeShape::Unit,
+                ty::Tuple(elements) => {
+                    TypeShape::Tuple(elements.iter().map(|element| self.ty(element)).collect())
+                }
+                ty::Array(element, length) => TypeShape::Array {
+                    element: self.ty(*element),
+                    length: length.try_to_target_usize(self.tcx).unwrap_or_else(|| {
+                        self.tcx.dcx().fatal(format!(
+                            "kfrc: array type `{ty}` has no monomorphic target length"
+                        ))
+                    }),
+                },
+                ty::Slice(element) => TypeShape::Slice {
+                    element: self.ty(*element),
+                },
+                ty::Str => TypeShape::Str,
+                ty::Never => TypeShape::Never,
+                ty::Ref(_, pointee, mutability) => TypeShape::Reference {
+                    mutability: convert_mutability(*mutability),
+                    pointee: self.ty(*pointee),
+                },
+                ty::RawPtr(pointee, mutability) => TypeShape::RawPointer {
+                    mutability: convert_mutability(*mutability),
+                    pointee: self.ty(*pointee),
+                },
+                ty::Adt(..) | ty::Closure(..) => TypeShape::Adt {
+                    name: crate::type_identity::name(self.tcx, ty),
+                },
+                ty::FnPtr(..) => TypeShape::RawPointer {
+                    mutability: Mutability::Not,
+                    pointee: self.ty(self.tcx.types.unit),
+                },
+                ty::FnDef(..) => TypeShape::FunctionItem {
+                    name: crate::type_identity::name(self.tcx, ty),
+                },
+                _ => TypeShape::Other {
+                    name: crate::type_identity::name(self.tcx, ty),
+                },
             }
         };
         let id = self.builder.types().intern(shape, rec.layout);

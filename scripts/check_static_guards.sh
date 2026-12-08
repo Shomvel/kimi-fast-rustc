@@ -87,6 +87,10 @@ if [ "$stage" -ge 2 ]; then
         echo "GUARD OK: legacy regalloc/rewrite.rs deleted"
     fi
     check_absent "zero LoopXmmPlan remnants in kfrc-cfg-x64" 'LoopXmmPlan|compute_loop_xmm_plans|val_to_xmm|xmm_owner' crates/kfrc-cfg-x64/src/
+    # Stage 2b guards: Opcode::SimdWide/Simd128, LoopVecPlan, vec_slots, run_simd_wide_build_in_place, BroadcastVec256 deleted
+    check_absent "zero Opcode::SimdWide/Simd128 remnants" 'Opcode::(SimdWide|Simd128)\b' crates/kfrc-cfg*/src/
+    check_absent "zero LoopVecPlan/vec_slots/BroadcastVec256 remnants" 'LoopVecPlan|compute_loop_vec_plans|vec_slots|loop_wb_tramps|BroadcastVec256|val_to_vec128_vreg' crates/kfrc-cfg-x64/src/
+    check_absent "zero run_simd_wide_build_in_place remnants" 'run_simd_wide_build_in_place' crates/kfrc-cfg-opt/src/
 fi
 
 if [ "$stage" -ge 3 ]; then

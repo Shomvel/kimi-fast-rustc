@@ -427,7 +427,8 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::Load
                 | Opcode::Escape
                 | Opcode::Assume
-                | Opcode::ExtractWord => InstRec {
+                | Opcode::ExtractWord
+                | Opcode::VecUnary => InstRec {
                     a: map_val(ValueId(rec.a), &vmap).0,
                     ..rec
                 },
@@ -440,7 +441,8 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::BoundsCheck
                 | Opcode::HeapAlloc
                 | Opcode::HeapFree
-                | Opcode::PackWords => InstRec {
+                | Opcode::PackWords
+                | Opcode::VecBinOp => InstRec {
                     a: map_val(ValueId(rec.a), &vmap).0,
                     b: map_val(ValueId(rec.b), &vmap).0,
                     ..rec
@@ -459,8 +461,7 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::CopyBytes
                 | Opcode::IntIntrinsic
                 | Opcode::FloatIntrinsic
-                | Opcode::Simd128
-                | Opcode::SimdWide => {
+                | Opcode::VecOp3 => {
                     let mapped: Vec<u32> = func
                         .extra_slice(rec.a, rec.b)
                         .iter()

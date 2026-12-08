@@ -83,7 +83,8 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
             | Opcode::Load
             | Opcode::Escape
             | Opcode::Assume
-            | Opcode::ExtractWord => {
+            | Opcode::ExtractWord
+            | Opcode::VecUnary => {
                 if rec.a == old_v.0 {
                     rec.a = new_v.0;
                     func.insts[v_idx] = rec;
@@ -98,7 +99,8 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
             | Opcode::HeapFree
-            | Opcode::PackWords => {
+            | Opcode::PackWords
+            | Opcode::VecBinOp => {
                 let mut ch = false;
                 if rec.a == old_v.0 {
                     rec.a = new_v.0;
@@ -132,8 +134,7 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
             }
             Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
-            | Opcode::Simd128
-            | Opcode::SimdWide
+            | Opcode::VecOp3
             | Opcode::MakeAggregate
             | Opcode::MakeVariant
             | Opcode::CopyBytes

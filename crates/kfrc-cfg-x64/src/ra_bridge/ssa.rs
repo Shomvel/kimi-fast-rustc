@@ -13,6 +13,45 @@ enum EntryUndefInit {
     XmmZero(VReg),
 }
 
+#[inline]
+fn bank1_mov(cls: RegClass, dst: XmmOperand, src: XmmOperand) -> MInst {
+    match cls {
+        RegClass::Vec256 => MInst::MovVecWide {
+            dst,
+            src,
+            is_512: false,
+        },
+        RegClass::Vec512 => MInst::MovVecWide {
+            dst,
+            src,
+            is_512: true,
+        },
+        _ => MInst::MovXmm { dst, src },
+    }
+}
+
+#[inline]
+fn bank1_zero(cls: RegClass, dst: XmmOperand) -> MInst {
+    match cls {
+        RegClass::Vec256 => MInst::ZeroVecWide { dst, is_512: false },
+        RegClass::Vec512 => MInst::ZeroVecWide { dst, is_512: true },
+        _ => MInst::ZeroXmm { dst },
+    }
+}
+
+#[inline]
+fn max_bank1_class(classes: &[RegClass]) -> RegClass {
+    let mut best = RegClass::Vec128;
+    for &c in classes {
+        match c {
+            RegClass::Vec512 => return RegClass::Vec512,
+            RegClass::Vec256 => best = RegClass::Vec256,
+            _ => {}
+        }
+    }
+    best
+}
+
 fn visit_any_vreg_uses(inst: &MInst, mut f: impl FnMut(VReg)) {
     visit_inst_uses(inst, |r| {
         if let Reg::Virt(v) = r {
@@ -187,9 +226,14 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                 match inst {
                     MInst::ParallelCopy(pairs) => emit_phys_parallel_copy(&pairs, &mut out),
                     MInst::ParallelCopyXmm(pairs) => {
-                        emit_phys_parallel_copy_xmm(&pairs, &mut out, &mut || {
-                            alloc_typed_v(RegClass::Vec128, &mut next_vreg, &mut vreg_classes)
-                        });
+                        let phys_cls = max_bank1_class(&vreg_classes);
+                        emit_phys_parallel_copy_xmm(
+                            &pairs,
+                            &mut vreg_classes,
+                            &mut next_vreg,
+                            phys_cls,
+                            &mut out,
+                        );
                     }
                     other => out.push(other),
                 }
@@ -475,10 +519,11 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                                 let idx = self.var_to_idx[dv.0 as usize];
                                 let cls = self.vreg_classes[dv.0 as usize];
                                 let fresh = self.alloc_v(cls);
-                                out.push(MInst::MovXmm {
-                                    dst: XmmOperand::Virt(fresh),
-                                    src: XmmOperand::Phys(sp),
-                                });
+                                out.push(bank1_mov(
+                                    cls,
+                                    XmmOperand::Virt(fresh),
+                                    XmmOperand::Phys(sp),
+                                ));
                                 if idx != usize::MAX {
                                     self.stacks[idx].push(fresh);
                                     pushed.push(idx);
@@ -490,9 +535,14 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                         }
                     }
                     if !phys_moves.is_empty() {
-                        emit_phys_parallel_copy_xmm(&phys_moves, &mut out, &mut || {
-                            self.alloc_v(RegClass::Vec128)
-                        });
+                        let phys_cls = max_bank1_class(self.vreg_classes);
+                        emit_phys_parallel_copy_xmm(
+                            &phys_moves,
+                            self.vreg_classes,
+                            self.next_vreg,
+                            phys_cls,
+                            &mut out,
+                        );
                     }
                     continue;
                 }
@@ -593,13 +643,14 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                     dst: Reg::Virt(v),
                     imm: 0,
                 },
-                EntryUndefInit::XmmPhys(xr, v) => MInst::MovXmm {
-                    dst: XmmOperand::Virt(v),
-                    src: XmmOperand::Phys(xr),
-                },
-                EntryUndefInit::XmmZero(v) => MInst::ZeroXmm {
-                    dst: XmmOperand::Virt(v),
-                },
+                EntryUndefInit::XmmPhys(xr, v) => {
+                    let cls = vreg_classes[v.0 as usize];
+                    bank1_mov(cls, XmmOperand::Virt(v), XmmOperand::Phys(xr))
+                }
+                EntryUndefInit::XmmZero(v) => {
+                    let cls = vreg_classes[v.0 as usize];
+                    bank1_zero(cls, XmmOperand::Virt(v))
+                }
             })
             .collect();
         prefix.append(&mut mfunc.blocks[0].insts);
@@ -658,17 +709,25 @@ fn emit_phys_parallel_copy(pairs: &[(Reg, Reg)], out: &mut Vec<MInst>) {
 
 fn emit_phys_parallel_copy_xmm(
     pairs: &[(XmmOperand, XmmOperand)],
+    vreg_classes: &mut Vec<RegClass>,
+    next_vreg: &mut u32,
+    phys_cls: RegClass,
     out: &mut Vec<MInst>,
-    alloc_tmp: &mut impl FnMut() -> VReg,
 ) {
     let mut phys_to_phys: Vec<(XmmReg, XmmReg)> = Vec::new();
-    let mut virt_to_phys: Vec<(XmmReg, VReg)> = Vec::new();
+    let mut virt_to_phys: Vec<(XmmReg, VReg, RegClass)> = Vec::new();
     for &(d, s) in pairs {
         match (d, s) {
             (XmmOperand::Phys(dp), XmmOperand::Phys(sp)) if dp != sp => {
                 phys_to_phys.push((dp, sp))
             }
-            (XmmOperand::Phys(dp), XmmOperand::Virt(sv)) => virt_to_phys.push((dp, sv)),
+            (XmmOperand::Phys(dp), XmmOperand::Virt(sv)) => {
+                let cls = vreg_classes
+                    .get(sv.0 as usize)
+                    .copied()
+                    .unwrap_or(RegClass::Vec128);
+                virt_to_phys.push((dp, sv, cls));
+            }
             _ => {}
         }
     }
@@ -678,36 +737,42 @@ fn emit_phys_parallel_copy_xmm(
             .position(|&(d, _)| !phys_to_phys.iter().any(|&(_, s)| s == d))
         {
             let (d, s) = phys_to_phys.swap_remove(pos);
-            out.push(MInst::MovXmm {
-                dst: XmmOperand::Phys(d),
-                src: XmmOperand::Phys(s),
-            });
+            out.push(bank1_mov(
+                phys_cls,
+                XmmOperand::Phys(d),
+                XmmOperand::Phys(s),
+            ));
         } else {
             // Break phys->phys cycle cleanly with a fresh Bank-1 VReg (zero hardcoded scratch!).
             let (d, s) = phys_to_phys.swap_remove(0);
-            let tmp = alloc_tmp();
-            out.push(MInst::MovXmm {
-                dst: XmmOperand::Virt(tmp),
-                src: XmmOperand::Phys(d),
-            });
-            out.push(MInst::MovXmm {
-                dst: XmmOperand::Phys(d),
-                src: XmmOperand::Phys(s),
-            });
+            let tmp = VReg(*next_vreg);
+            *next_vreg += 1;
+            vreg_classes.push(phys_cls);
+            out.push(bank1_mov(
+                phys_cls,
+                XmmOperand::Virt(tmp),
+                XmmOperand::Phys(d),
+            ));
+            out.push(bank1_mov(
+                phys_cls,
+                XmmOperand::Phys(d),
+                XmmOperand::Phys(s),
+            ));
             for (pd, ps) in &mut phys_to_phys {
                 if *ps == d {
-                    virt_to_phys.push((*pd, tmp));
+                    virt_to_phys.push((*pd, tmp, phys_cls));
                     *ps = *pd; // mark handled
                 }
             }
             phys_to_phys.retain(|&(pd, ps)| pd != ps);
         }
     }
-    for (dp, sv) in virt_to_phys {
-        out.push(MInst::MovXmm {
-            dst: XmmOperand::Phys(dp),
-            src: XmmOperand::Virt(sv),
-        });
+    for (dp, sv, cls) in virt_to_phys {
+        out.push(bank1_mov(
+            cls,
+            XmmOperand::Phys(dp),
+            XmmOperand::Virt(sv),
+        ));
     }
 }
 

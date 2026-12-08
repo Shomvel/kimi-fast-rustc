@@ -34,7 +34,7 @@ use self::sroa::*;
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    AggregateLayout, BinaryOp, CastKind, FieldLayout, TyId, TypeOracle, TypeShape, UnaryOp,
+    BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp,
 };
 
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, write_may_clobber_read};
@@ -192,6 +192,7 @@ struct GvnKey {
     aux: u32,
     a: u32,
     b: u32,
+    c: u32,
     ty: u32,
 }
 
@@ -1515,6 +1516,7 @@ fn emit_const_scalar(
         aux: rec.aux,
         a: 0,
         b: 0,
+        c: 0,
         ty: ty.0,
     };
     if let Some(&existing) = gvn.get(&key) {
@@ -1540,6 +1542,7 @@ fn emit_gvn_inst(
         aux: rec.aux,
         a: rec.a,
         b: rec.b,
+        c: 0,
         ty: ty.0,
     };
     if let Some(&existing) = gvn.get(&key) {

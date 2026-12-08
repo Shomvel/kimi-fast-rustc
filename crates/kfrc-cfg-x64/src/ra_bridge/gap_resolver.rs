@@ -25,15 +25,15 @@ pub(super) fn emit_gap_edits(
                             }
                             RegClass::Vec256 => {
                                 out.push(MInst::MovVecWide {
-                                    dst: dx,
-                                    src: sx,
+                                    dst: XmmOperand::Phys(XmmReg(dx)),
+                                    src: XmmOperand::Phys(XmmReg(sx)),
                                     is_512: false,
                                 });
                             }
                             RegClass::Vec512 => {
                                 out.push(MInst::MovVecWide {
-                                    dst: dx,
-                                    src: sx,
+                                    dst: XmmOperand::Phys(XmmReg(dx)),
+                                    src: XmmOperand::Phys(XmmReg(sx)),
                                     is_512: true,
                                 });
                             }
@@ -44,6 +44,18 @@ pub(super) fn emit_gap_edits(
                 (Loc::Remat(v), Loc::Reg(d)) => {
                     let dx = from_wxmm(d);
                     match remat_info[v as usize] {
+                        RematKind::VecZero(RegClass::Vec256) => {
+                            out.push(MInst::ZeroVecWide {
+                                dst: XmmOperand::Phys(XmmReg(dx)),
+                                is_512: false,
+                            });
+                        }
+                        RematKind::VecZero(RegClass::Vec512) => {
+                            out.push(MInst::ZeroVecWide {
+                                dst: XmmOperand::Phys(XmmReg(dx)),
+                                is_512: true,
+                            });
+                        }
                         RematKind::VecZero(_) => {
                             out.push(MInst::ZeroXmm {
                                 dst: XmmOperand::Phys(XmmReg(dx)),
@@ -85,12 +97,12 @@ pub(super) fn emit_gap_edits(
                             mem,
                         }),
                         RegClass::Vec256 => out.push(MInst::LoadVecWide {
-                            reg: dx,
+                            reg: XmmOperand::Phys(XmmReg(dx)),
                             mem,
                             is_512: false,
                         }),
                         RegClass::Vec512 => out.push(MInst::LoadVecWide {
-                            reg: dx,
+                            reg: XmmOperand::Phys(XmmReg(dx)),
                             mem,
                             is_512: true,
                         }),
@@ -111,12 +123,12 @@ pub(super) fn emit_gap_edits(
                             mem,
                         }),
                         RegClass::Vec256 => out.push(MInst::StoreVecWide {
-                            reg: sx,
+                            reg: XmmOperand::Phys(XmmReg(sx)),
                             mem,
                             is_512: false,
                         }),
                         RegClass::Vec512 => out.push(MInst::StoreVecWide {
-                            reg: sx,
+                            reg: XmmOperand::Phys(XmmReg(sx)),
                             mem,
                             is_512: true,
                         }),

@@ -5,6 +5,7 @@ impl<'a> IselCtx<'a> {
         &mut self,
         v: ValueId,
         fused_load: Option<(ValueId, bool)>,
+        fused_vec_load: Option<(ValueId, bool)>,
         out: &mut Vec<MInst>,
     ) {
         let rec = self.func.inst(v);
@@ -38,7 +39,7 @@ impl<'a> IselCtx<'a> {
                                 });
                             }
                         }
-                        ConstData::ZeroSized => {
+                        ConstData::ZeroSized | ConstData::VecZero => {
                             out.push(MInst::ZeroXmm {
                                 dst: XmmOperand::Virt(dst),
                             });
@@ -60,13 +61,23 @@ impl<'a> IselCtx<'a> {
                     }
                     return;
                 }
-                if self.is_vec128_val(v) {
-                    let dst_x = self.vec128_vreg_of(v);
+                if let Some(cls) = self.vec_class_of_ty(self.func.ty(v)) {
+                    let dst_x = self.vreg_of(v);
                     match &self.func.consts[rec.aux as usize] {
-                        ConstData::Scalar(0) | ConstData::ZeroSized => {
-                            out.push(MInst::ZeroXmm {
-                                dst: XmmOperand::Virt(dst_x),
-                            });
+                        ConstData::VecZero | ConstData::Scalar(0) | ConstData::ZeroSized => {
+                            match cls {
+                                RegClass::Vec256 => out.push(MInst::ZeroVecWide {
+                                    dst: XmmOperand::Virt(dst_x),
+                                    is_512: false,
+                                }),
+                                RegClass::Vec512 => out.push(MInst::ZeroVecWide {
+                                    dst: XmmOperand::Virt(dst_x),
+                                    is_512: true,
+                                }),
+                                _ => out.push(MInst::ZeroXmm {
+                                    dst: XmmOperand::Virt(dst_x),
+                                }),
+                            }
                         }
                         ConstData::Scalar(c) => {
                             let lo_g = self.alloc_vreg();
@@ -137,7 +148,7 @@ impl<'a> IselCtx<'a> {
                             });
                         }
                     }
-                    ConstData::ZeroSized => {
+                    ConstData::ZeroSized | ConstData::VecZero => {
                         self.remat_consts.insert(dst, 0);
                         out.push(MInst::MovImm {
                             dst: Reg::Virt(dst),
@@ -261,18 +272,36 @@ impl<'a> IselCtx<'a> {
                     }
                     return;
                 }
-                // Bank-1 128-bit SIMD destinations (`Copy`/`Opaque`/`Transmute`).
-                if self.is_vec128_val(v) {
-                    let sx = self.ensure_vec128_vreg(src_id, out);
-                    if self.val_to_vec128_vreg[v.index()].is_none() {
-                        self.val_to_vec128_vreg[v.index()] = Some(sx);
+                // Bank-1 128/256/512-bit SIMD destinations (`Copy`/`Opaque`/`Transmute`).
+                if let Some(cls) = self.vec_class_of_ty(self.func.ty(v)) {
+                    let bits = match cls {
+                        RegClass::Vec512 => 512,
+                        RegClass::Vec256 => 256,
+                        _ => 128,
+                    };
+                    let sx = self.ensure_vec_vreg(src_id, bits, out);
+                    let src_same_class = self.vreg_classes[sx.0 as usize] == cls;
+                    if self.val_to_vreg[v.index()].is_none() && src_same_class {
+                        self.val_to_vreg[v.index()] = Some(sx);
                     } else {
-                        let dx = self.vec128_vreg_of(v);
+                        let dx = self.vreg_of(v);
                         if dx != sx {
-                            out.push(MInst::MovXmm {
-                                dst: XmmOperand::Virt(dx),
-                                src: XmmOperand::Virt(sx),
-                            });
+                            match cls {
+                                RegClass::Vec256 => out.push(MInst::MovVecWide {
+                                    dst: XmmOperand::Virt(dx),
+                                    src: XmmOperand::Virt(sx),
+                                    is_512: false,
+                                }),
+                                RegClass::Vec512 => out.push(MInst::MovVecWide {
+                                    dst: XmmOperand::Virt(dx),
+                                    src: XmmOperand::Virt(sx),
+                                    is_512: true,
+                                }),
+                                _ => out.push(MInst::MovXmm {
+                                    dst: XmmOperand::Virt(dx),
+                                    src: XmmOperand::Virt(sx),
+                                }),
+                            }
                         }
                     }
                     return;
@@ -449,7 +478,7 @@ impl<'a> IselCtx<'a> {
                     });
                 } else {
                     let src_has_hi = self.val_to_vreg_hi[rec.a as usize].is_some()
-                        || self.val_to_vec128_vreg[rec.a as usize].is_some();
+                        || self.vec_class_of_ty(self.func.ty(src_id)) == Some(RegClass::Vec128);
                     if self.val_to_vreg[v.index()].is_none() {
                         // Zero-copy VReg aliasing: no `mov` instruction emitted!
                         self.val_to_vreg[v.index()] = Some(src);
@@ -902,51 +931,8 @@ impl<'a> IselCtx<'a> {
                     });
                     return;
                 }
-                if self.is_vec128_val(v) {
-                    let dst_x = self.vec128_vreg_of(v);
-                    let t_lo = self.ensure_gpr_vreg(t_id, out);
-                    let t_hi = self.ensure_gpr_hi_vreg(t_id, out);
-                    let e_lo = self.ensure_gpr_vreg(e_id, out);
-                    let e_hi = self.ensure_gpr_hi_vreg(e_id, out);
-                    let sel_lo = self.alloc_vreg();
-                    let sel_hi = self.alloc_vreg();
-                    out.push(MInst::CmpRI {
-                        lhs: Reg::Virt(c),
-                        imm: 0,
-                        is_32: is_32_cmp,
-                    });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(sel_lo),
-                        cc: CondCode::Ne,
-                        src: Reg::Virt(t_lo),
-                        fallback: Reg::Virt(e_lo),
-                        is_32: false,
-                    });
-                    out.push(MInst::CmpRI {
-                        lhs: Reg::Virt(c),
-                        imm: 0,
-                        is_32: is_32_cmp,
-                    });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(sel_hi),
-                        cc: CondCode::Ne,
-                        src: Reg::Virt(t_hi),
-                        fallback: Reg::Virt(e_hi),
-                        is_32: false,
-                    });
-                    let lo_x = self.alloc_xmm_vreg(RegClass::Vec128);
-                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
-                    out.push(MInst::MovToXmm {
-                        xmm: XmmOperand::Virt(lo_x),
-                        src: Reg::Virt(sel_lo),
-                        is_f32: false,
-                    });
-                    out.push(MInst::MovHiToXmm {
-                        dst: XmmOperand::Virt(dst_x),
-                        lo: XmmOperand::Virt(lo_x),
-                        src: Reg::Virt(sel_hi),
-                        tmp: XmmOperand::Virt(tmp_x),
-                    });
+                if let Some(cls) = self.vec_class_of_ty(self.func.ty(v)) {
+                    self.lower_vec_select(v, cls, c, is_32_cmp, t_id, e_id, out);
                     return;
                 }
                 let dst = self.vreg_of(v);
@@ -973,8 +959,8 @@ impl<'a> IselCtx<'a> {
                 });
                 if self.val_to_vreg_hi[rec.a as usize].is_some()
                     || self.val_to_vreg_hi[rec.b as usize].is_some()
-                    || self.val_to_vec128_vreg[rec.a as usize].is_some()
-                    || self.val_to_vec128_vreg[rec.b as usize].is_some()
+                    || self.vec_class_of_ty(self.func.ty(t_id)) == Some(RegClass::Vec128)
+                    || self.vec_class_of_ty(self.func.ty(e_id)) == Some(RegClass::Vec128)
                 {
                     let t_hi = self.ensure_gpr_hi_vreg(t_id, out);
                     let e_hi = self.ensure_gpr_hi_vreg(e_id, out);
@@ -1093,9 +1079,16 @@ impl<'a> IselCtx<'a> {
             }
             Opcode::ExtractWord => {
                 let src_id = ValueId(rec.a);
-                if rec.aux == 0 && self.is_vec128_val(v) {
-                    let sx = self.ensure_vec128_vreg(src_id, out);
-                    self.val_to_vec128_vreg[v.index()] = Some(sx);
+                if rec.aux == 0
+                    && let Some(cls) = self.vec_class_of_ty(self.func.ty(v))
+                {
+                    let bits = match cls {
+                        RegClass::Vec512 => 512,
+                        RegClass::Vec256 => 256,
+                        _ => 128,
+                    };
+                    let sx = self.ensure_vec_vreg(src_id, bits, out);
+                    self.val_to_vreg[v.index()] = Some(sx);
                     return;
                 }
                 let chosen_gpr = if rec.aux == 1 {
@@ -1131,7 +1124,7 @@ impl<'a> IselCtx<'a> {
                 if rec.aux == 0
                     && dst_is_pair
                     && (self.val_to_vreg_hi[src_id.index()].is_some()
-                        || self.val_to_vec128_vreg[src_id.index()].is_some())
+                        || self.vec_class_of_ty(self.func.ty(src_id)) == Some(RegClass::Vec128))
                 {
                     let s_hi = self.ensure_gpr_hi_vreg(src_id, out);
                     if let Some(d_hi) = self.val_to_vreg_hi[v.index()] {
@@ -1326,103 +1319,8 @@ impl<'a> IselCtx<'a> {
                     }
                 }
             }
-            Opcode::SimdWide => {
-                self.lower_simd_wide(v, out);
-            }
-            Opcode::Simd128 => {
-                let sop = decode_simd128(rec.aux);
-                let ops = self.func.extra_slice(rec.a, rec.b).to_vec();
-                let a_id = ValueId(ops[0]);
-                let b_id_opt = ops.get(1).map(|&r| ValueId(r));
-                if sop.splat_bits().is_some() && self.const_i32(a_id) == Some(0) {
-                    let dst_x = self.vec128_vreg_of(v);
-                    out.push(MInst::ZeroXmm {
-                        dst: XmmOperand::Virt(dst_x),
-                    });
-                } else if sop.is_bitmask() {
-                    let lhs_x = self.ensure_vec128_vreg(a_id, out);
-                    let dst_g = self.vreg_of(v);
-                    let tmp1 = (sop == Simd128Op::Bitmask16)
-                        .then(|| XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128)));
-                    out.push(MInst::Simd128Xmm {
-                        op: sop,
-                        dst: XmmOperand::Virt(lhs_x),
-                        lhs: XmmOperand::Virt(lhs_x),
-                        rhs: XmmOperand::Virt(lhs_x),
-                        bitmask_dst: Some(Reg::Virt(dst_g)),
-                        tmp1,
-                        tmp2: None,
-                        aux_xmm0: None,
-                    });
-                } else {
-                    let dst_x = self.vec128_vreg_of(v);
-                    let lhs_x = if sop.splat_bits().is_some() {
-                        let a_g = self.ensure_gpr_vreg(a_id, out);
-                        let lx = self.alloc_xmm_vreg(RegClass::Vec128);
-                        out.push(MInst::MovToXmm {
-                            xmm: XmmOperand::Virt(lx),
-                            src: Reg::Virt(a_g),
-                            is_f32: false,
-                        });
-                        lx
-                    } else {
-                        self.ensure_vec128_vreg(a_id, out)
-                    };
-                    let rhs_x = if let Some(b_id) = b_id_opt {
-                        if sop.is_shift_i32() {
-                            let b_g = self.ensure_gpr_vreg(b_id, out);
-                            let rx = self.alloc_xmm_vreg(RegClass::Vec128);
-                            out.push(MInst::MovToXmm {
-                                xmm: XmmOperand::Virt(rx),
-                                src: Reg::Virt(b_g),
-                                is_f32: true,
-                            });
-                            rx
-                        } else {
-                            self.ensure_vec128_vreg(b_id, out)
-                        }
-                    } else {
-                        lhs_x
-                    };
-                    let aux_xmm0 = if sop == Simd128Op::Sha256Rnds2 && ops.len() >= 3 {
-                        Some(XmmOperand::Virt(
-                            self.ensure_vec128_vreg(ValueId(ops[2]), out),
-                        ))
-                    } else {
-                        None
-                    };
-                    let (tmp1, tmp2) = match sop {
-                        Simd128Op::CmpEq64
-                        | Simd128Op::CmpLtS8
-                        | Simd128Op::CmpLtS16
-                        | Simd128Op::CmpLtS32 => (
-                            Some(XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128))),
-                            None,
-                        ),
-                        Simd128Op::CmpGtU8
-                        | Simd128Op::CmpGtU16
-                        | Simd128Op::CmpGtU32
-                        | Simd128Op::CmpLtU8
-                        | Simd128Op::CmpLtU16
-                        | Simd128Op::CmpLtU32
-                        | Simd128Op::MinS8
-                        | Simd128Op::MaxS8 => (
-                            Some(XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128))),
-                            Some(XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128))),
-                        ),
-                        _ => (None, None),
-                    };
-                    out.push(MInst::Simd128Xmm {
-                        op: sop,
-                        dst: XmmOperand::Virt(dst_x),
-                        lhs: XmmOperand::Virt(lhs_x),
-                        rhs: XmmOperand::Virt(rhs_x),
-                        bitmask_dst: None,
-                        tmp1,
-                        tmp2,
-                        aux_xmm0,
-                    });
-                }
+            Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
+                self.lower_vec_op(v, rec, fused_vec_load, out);
             }
             Opcode::Call => self.lower_call_inst(v, rec, out),
             Opcode::CallIndirect => self.lower_call_indirect_inst(v, rec, out),
@@ -1444,9 +1342,14 @@ impl<'a> IselCtx<'a> {
                     .collect();
                 if non_zst.len() == 1 {
                     let f0 = non_zst[0];
-                    if self.is_vec128_val(v) {
-                        let sx = self.ensure_vec128_vreg(f0, out);
-                        self.val_to_vec128_vreg[v.index()] = Some(sx);
+                    if let Some(cls) = self.vec_class_of_ty(self.func.ty(v)) {
+                        let bits = match cls {
+                            RegClass::Vec512 => 512,
+                            RegClass::Vec256 => 256,
+                            _ => 128,
+                        };
+                        let sx = self.ensure_vec_vreg(f0, bits, out);
+                        self.val_to_vreg[v.index()] = Some(sx);
                     } else if let Some(is_f32) = self.float_bits_of_ty(self.func.ty(v)) {
                         let sf = self.ensure_float_vreg(f0, is_f32, out);
                         self.val_to_vreg[v.index()] = Some(sf);
@@ -1454,7 +1357,7 @@ impl<'a> IselCtx<'a> {
                         let lo = self.ensure_gpr_vreg(f0, out);
                         self.val_to_vreg[v.index()] = Some(lo);
                         if self.val_to_vreg_hi[f0.index()].is_some()
-                            || self.val_to_vec128_vreg[f0.index()].is_some()
+                            || self.vec_class_of_ty(self.func.ty(f0)) == Some(RegClass::Vec128)
                         {
                             let hi = self.ensure_gpr_hi_vreg(f0, out);
                             self.val_to_vreg_hi[v.index()] = Some(hi);

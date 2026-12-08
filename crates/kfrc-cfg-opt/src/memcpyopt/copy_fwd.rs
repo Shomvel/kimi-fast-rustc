@@ -88,7 +88,6 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         mark_esc(ValueId(raw), &val_slot, &mut slot_escaped);
                     }
                 }
-                Opcode::SimdWide => {}
                 _ => {
                     func.for_each_operand(v, |op| mark_esc(op, &val_slot, &mut slot_escaped));
                 }
@@ -171,7 +170,25 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
             }
             match rec.op {
                 Opcode::Load => {
-                    if let Some((sid, _)) = trace_slot_offset(func, ValueId(rec.a)) {
+                    // Stage 2b: Forward `Load` (including 16/32/64B SIMD vectors) reading a
+                    // sub-range of an active `CopyBytes(mid_slot, src, N)` directly to `src + delta`!
+                    let src_v = ValueId(rec.a);
+                    let req_bytes = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v)));
+                    if req_bytes > 0
+                        && let Some((ss_sid, base_off)) = trace_slot_offset(func, src_v)
+                        && let Some(load_off) = base_off.checked_add(u64::from(rec.aux))
+                        && let Some((ac, delta)) =
+                            lookup_subslice(&active, ss_sid, load_off, req_bytes)
+                    {
+                        if let Ok(delta32) = u32::try_from(delta) {
+                            func.insts[v.index()].a = ac.src_ptr.0;
+                            func.insts[v.index()].aux = delta32;
+                            func.insts[v.index()].alias = ac.src_dom;
+                            stats.copies_forwarded += 1;
+                        }
+                    }
+                    let eff_ptr = ValueId(func.inst(v).a);
+                    if let Some((sid, _)) = trace_slot_offset(func, eff_ptr) {
                         last_full_write.remove(&sid);
                     }
                 }
@@ -308,117 +325,6 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         }
                     });
                 }
-                Opcode::SimdWide => {
-                    let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                    let expected_bytes = if is_512 { 64u64 } else { 32u64 };
-                    if sop.is_bitmask() {
-                        if rec.b >= 1 {
-                            let src_v = ValueId(func.extra[rec.a as usize]);
-                            if let Some((ss_sid, ss_off)) = trace_slot_offset(func, src_v)
-                                && let Some((ac, delta)) =
-                                    lookup_subslice(&active, ss_sid, ss_off, expected_bytes)
-                            {
-                                let new_src = if delta == 0 {
-                                    ac.src_ptr
-                                } else {
-                                    let src_ty = func.ty(src_v);
-                                    let fa_id = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::FieldAddr,
-                                            ac.src_dom,
-                                            delta as u32,
-                                            ac.src_ptr.0,
-                                            0,
-                                        ),
-                                        src_ty,
-                                        ValueFact::Unknown,
-                                    );
-                                    new_insts.push(fa_id);
-                                    fa_id
-                                };
-                                func.extra[rec.a as usize] = new_src.0;
-                                stats.copies_forwarded += 1;
-                            }
-                            if let Some((ss, _)) =
-                                trace_slot_offset(func, ValueId(func.extra[rec.a as usize]))
-                            {
-                                last_full_write.remove(&ss);
-                            }
-                        }
-                    } else if rec.b >= 2 {
-                        // Forward `lhs` and `rhs` memory inputs (exact or sub-slice, e.g.
-                        // `Mask<__m256i>` array copy in `aho_corasick::SlimAVX2`) BEFORE invalidating `dst`!
-                        if sop.splat_bits().is_none() && rec.b >= 3 {
-                            for arg_idx in 1..=2usize {
-                                let op_v = ValueId(func.extra[rec.a as usize + arg_idx]);
-                                if let Some((ss_sid, ss_off)) = trace_slot_offset(func, op_v)
-                                    && let Some((ac, delta)) =
-                                        lookup_subslice(&active, ss_sid, ss_off, expected_bytes)
-                                {
-                                    let new_src = if delta == 0 {
-                                        ac.src_ptr
-                                    } else {
-                                        let op_ty = func.ty(op_v);
-                                        let fa_id = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::FieldAddr,
-                                                ac.src_dom,
-                                                delta as u32,
-                                                ac.src_ptr.0,
-                                                0,
-                                            ),
-                                            op_ty,
-                                            ValueFact::Unknown,
-                                        );
-                                        new_insts.push(fa_id);
-                                        fa_id
-                                    };
-                                    func.extra[rec.a as usize + arg_idx] = new_src.0;
-                                    stats.copies_forwarded += 1;
-                                }
-                                if let Some((ss, _)) = trace_slot_offset(
-                                    func,
-                                    ValueId(func.extra[rec.a as usize + arg_idx]),
-                                ) {
-                                    last_full_write.remove(&ss);
-                                }
-                            }
-                        }
-                        let dst_v = ValueId(func.extra[rec.a as usize]);
-                        let dst_slot_off = trace_slot_offset(func, dst_v);
-                        if let Some((dsid, 0)) = dst_slot_off
-                            && dsid.index() < n_slots
-                            && !slot_escaped[dsid.index()]
-                            && expected_bytes >= u64::from(func.slots[dsid.index()].size)
-                        {
-                            if let Some(prev_w) = last_full_write.insert(dsid, v) {
-                                func.insts[prev_w.index()].mark_dead();
-                                stats.dead_slot_writes_removed += 1;
-                            }
-                        } else if let Some((dsid, _)) = dst_slot_off {
-                            last_full_write.remove(&dsid);
-                        }
-                        let (w1, w2) = eff_dom(func, rec.alias, dst_v);
-                        let dst_sid = trace_slot_offset(func, dst_v).map(|(s, _)| s);
-                        let dst_is_unescaped_local = dst_sid
-                            .is_some_and(|ds| ds.index() < n_slots && !slot_escaped[ds.index()]);
-                        active.retain(|&(mid_slot, _), ac| {
-                            if dst_v == ac.src_ptr
-                                || write_clobbers_slot(mid_slot, dst_sid, w1, w2, func, &slot_escaped)
-                            {
-                                return false;
-                            }
-                            if let Some(src_sid) = ac.src_slot {
-                                !write_clobbers_slot(src_sid, dst_sid, w1, w2, func, &slot_escaped)
-                            } else if dst_is_unescaped_local {
-                                true
-                            } else {
-                                !write_may_clobber_read(w1, ac.src_dom, global_esc)
-                                    && !write_may_clobber_read(w2, ac.src_dom, global_esc)
-                            }
-                        });
-                    }
-                }
                 Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
                     active.retain(|&(mid_slot, _), ac| {
                         let mid_clobbered = write_clobbers_slot(
@@ -543,20 +449,6 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
                             }
                         }
                     }
-                    Opcode::SimdWide => {
-                        let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                        let args = func.extra_slice(rec.a, rec.b);
-                        if !sop.is_bitmask() && args.len() >= 2 {
-                            // `args[0]` is dst (write-only); remaining args are read.
-                            for &raw in &args[1..] {
-                                mark(ValueId(raw), &val_slot, &mut slot_used);
-                            }
-                        } else {
-                            for &raw in args {
-                                mark(ValueId(raw), &val_slot, &mut slot_used);
-                            }
-                        }
-                    }
                     _ => {
                         func.for_each_operand(v, |op| mark(op, &val_slot, &mut slot_used));
                     }
@@ -581,15 +473,6 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
                     Opcode::CopyBytes => {
                         let args = func.extra_slice(rec.a, rec.b);
                         args.len() >= 3
-                            && (args[0] as usize) < val_slot.len()
-                            && val_slot[args[0] as usize]
-                                .is_some_and(|sid| !slot_used[sid.index()])
-                    }
-                    Opcode::SimdWide => {
-                        let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                        let args = func.extra_slice(rec.a, rec.b);
-                        !sop.is_bitmask()
-                            && args.len() == 3
                             && (args[0] as usize) < val_slot.len()
                             && val_slot[args[0] as usize]
                                 .is_some_and(|sid| !slot_used[sid.index()])

@@ -44,22 +44,30 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             found
         })
     });
-    let uses_wide_vec = mfunc.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
+    let uses_wide_vec = mfunc.ret_is_wide_vec
+        || mfunc.vreg_classes.iter().any(|c| {
             matches!(
-                i,
-                MInst::LoadVecWide { .. }
-                    | MInst::BroadcastVec256 { .. }
-                    | MInst::StoreVecWide { .. }
-                    | MInst::MovVecWide { .. }
-                    | MInst::SimdWideXmm { .. }
-            ) || matches!(
-                i,
-                MInst::InlineAsmRendered(asm)
-                    if asm.rendered.contains("ymm") || asm.rendered.contains("zmm")
+                c,
+                kfrc_cfg_regalloc::RegClass::Vec256 | kfrc_cfg_regalloc::RegClass::Vec512
             )
         })
-    });
+        || mfunc.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    MInst::ZeroVecWide { .. }
+                        | MInst::LoadVecWide { .. }
+                        | MInst::BroadcastVecWide { .. }
+                        | MInst::StoreVecWide { .. }
+                        | MInst::MovVecWide { .. }
+                        | MInst::SimdWideXmm { .. }
+                ) || matches!(
+                    i,
+                    MInst::InlineAsmRendered(asm)
+                        if asm.rendered.contains("ymm") || asm.rendered.contains("zmm")
+                )
+            })
+        });
     let use_vex_128 = uses_wide_vec && mfunc.func_allows_avx;
     let emit_vzeroupper = uses_wide_vec && mfunc.func_allows_avx;
     let use_dynamic_realign = mfunc.max_local_slot_align > 16;
@@ -243,7 +251,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         | MInst::StoreXmm128 { .. }
                         | MInst::SimdWideXmm { .. }
                         | MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVec256 { .. }
+                        | MInst::BroadcastVecWide { .. }
                 )
             });
             Some(
@@ -1712,38 +1720,65 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         emit_mem_op(&mut bytes, false, &[0x0F, 0x7F], x, *mem);
                     }
                 }
-                MInst::BroadcastVec256 { dst, src } => {
-                    // VEX.128.66.0F.W0 6E /r: vmovd xmm_dst, src32
-                    emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6E, *dst, 0, phys(*src) as u8);
-                    // VEX.256.66.0F38.W0 78 /r: vpbroadcastb ymm_dst, xmm_dst
-                    emit_vex_rr(&mut bytes, 2, 1, 0, 1, 0x78, *dst, 0, *dst);
+                MInst::ZeroVecWide { dst, is_512: _ } => {
+                    // VEX.128.66.0F.WIG EF /r: `vpxor xmm_d, xmm_d, xmm_d` architecturally zeroes
+                    // all 256/512 bits of `ymm_d`/`zmm_d` (`d < 16`) with 0-latency rename!
+                    let d = dst.to_phys().0;
+                    emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0xEF, d, d, d);
+                }
+                MInst::BroadcastVecWide {
+                    dst,
+                    src,
+                    elem_bytes,
+                    is_512,
+                } => {
+                    let d = dst.to_phys().0;
+                    // VEX.128.66.0F.W0/W1 6E /r: `vmovd`/`vmovq xmm_d, src`
+                    let w = u8::from(*elem_bytes == 8);
+                    emit_vex_rr(&mut bytes, 1, 1, w, 0, 0x6E, d, 0, phys(*src) as u8);
+                    let opcode = match *elem_bytes {
+                        1 => 0x78u8, // vpbroadcastb
+                        2 => 0x79u8, // vpbroadcastw
+                        4 => 0x58u8, // vpbroadcastd
+                        8 => 0x59u8, // vpbroadcastq
+                        other => panic!("unsupported BroadcastVecWide elem_bytes {other}"),
+                    };
+                    if *is_512 {
+                        emit_evex512_rr(&mut bytes, 2, 1, 0, opcode, d, 0, d);
+                    } else {
+                        emit_vex_rr(&mut bytes, 2, 1, 0, 1, opcode, d, 0, d);
+                    }
                 }
                 MInst::LoadVecWide { reg, mem, is_512 } => {
+                    let r = reg.to_phys().0;
                     if *is_512 {
                         // EVEX.512.F3.0F.W1 6F /r: vmovdqu64 zmm, [mem]
-                        emit_evex512_mem(&mut bytes, 1, 2, 1, 0x6F, *reg, 0, *mem);
+                        emit_evex512_mem(&mut bytes, 1, 2, 1, 0x6F, r, 0, *mem);
                     } else {
                         // VEX.256.F3.0F.WIG 6F /r: vmovdqu ymm, [mem]
-                        emit_vex_mem(&mut bytes, 1, 2, 0, 1, 0x6F, *reg, 0, *mem);
+                        emit_vex_mem(&mut bytes, 1, 2, 0, 1, 0x6F, r, 0, *mem);
                     }
                 }
                 MInst::StoreVecWide { mem, reg, is_512 } => {
+                    let r = reg.to_phys().0;
                     if *is_512 {
                         // EVEX.512.F3.0F.W1 7F /r: vmovdqu64 [mem], zmm
-                        emit_evex512_mem(&mut bytes, 1, 2, 1, 0x7F, *reg, 0, *mem);
+                        emit_evex512_mem(&mut bytes, 1, 2, 1, 0x7F, r, 0, *mem);
                     } else {
                         // VEX.256.F3.0F.WIG 7F /r: vmovdqu [mem], ymm
-                        emit_vex_mem(&mut bytes, 1, 2, 0, 1, 0x7F, *reg, 0, *mem);
+                        emit_vex_mem(&mut bytes, 1, 2, 0, 1, 0x7F, r, 0, *mem);
                     }
                 }
                 MInst::MovVecWide { dst, src, is_512 } => {
-                    if *dst != *src {
+                    let d = dst.to_phys().0;
+                    let s = src.to_phys().0;
+                    if d != s {
                         if *is_512 {
                             // EVEX.512.66.0F.W1 6F /r: vmovdqa64 zmm, zmm
-                            emit_evex512_rr(&mut bytes, 1, 1, 1, 0x6F, *dst, 0, *src);
+                            emit_evex512_rr(&mut bytes, 1, 1, 1, 0x6F, d, 0, s);
                         } else {
                             // VEX.256.66.0F.WIG 6F /r: vmovdqa ymm, ymm
-                            emit_vex_rr(&mut bytes, 1, 1, 0, 1, 0x6F, *dst, 0, *src);
+                            emit_vex_rr(&mut bytes, 1, 1, 0, 1, 0x6F, d, 0, s);
                         }
                     }
                 }
@@ -1755,16 +1790,18 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     rhs_mem,
                     is_512,
                     bitmask_dst,
+                    tmp,
                 } => {
                     emit_simd_wide_xmm(
                         &mut bytes,
                         *op,
-                        *dst,
-                        *lhs,
-                        *rhs,
+                        dst.to_phys().0,
+                        lhs.to_phys().0,
+                        rhs.to_phys().0,
                         *rhs_mem,
                         *is_512,
                         bitmask_dst.map(phys),
+                        tmp.map(|t| t.to_phys().0),
                     );
                 }
                 MInst::FloatBinOpXmm {

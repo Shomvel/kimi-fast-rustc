@@ -188,8 +188,9 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::FloatUnaryXmm { .. }
             | MInst::Simd128Xmm { .. }
             | MInst::ParallelCopyXmm(_)
+            | MInst::ZeroVecWide { .. }
             | MInst::MovVecWide { .. }
-            | MInst::BroadcastVec256 { .. }
+            | MInst::BroadcastVecWide { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }
             | MInst::Trap => {}
             MInst::InlineAsm { .. } | MInst::InlineAsmRendered(_) => {
@@ -294,18 +295,24 @@ pub(crate) fn eliminate_dead_spill_stores(
 pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     let needs_ret_vzeroupper = mfunc.func_allows_avx
         && !mfunc.ret_is_wide_vec
-        && mfunc.blocks.iter().any(|b| {
+        && (mfunc.vreg_classes.iter().any(|c| {
+            matches!(
+                c,
+                kfrc_cfg_regalloc::RegClass::Vec256 | kfrc_cfg_regalloc::RegClass::Vec512
+            )
+        }) || mfunc.blocks.iter().any(|b| {
             b.insts.iter().any(|i| {
                 matches!(
                     i,
-                    MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVec256 { .. }
+                    MInst::ZeroVecWide { .. }
+                        | MInst::LoadVecWide { .. }
+                        | MInst::BroadcastVecWide { .. }
                         | MInst::StoreVecWide { .. }
                         | MInst::MovVecWide { .. }
                         | MInst::SimdWideXmm { .. }
                 )
             })
-        });
+        }));
     let zero_epilogue = mfunc.total_frame_bytes == 0
         && mfunc.used_callee_saved.is_empty()
         && !mfunc.has_calls
@@ -697,18 +704,24 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
     let has_frame = mfunc.total_frame_bytes > 0 || mfunc.max_local_slot_align > 16;
     let needs_ret_vzeroupper = mfunc.func_allows_avx
         && !mfunc.ret_is_wide_vec
-        && mfunc.blocks.iter().any(|b| {
+        && (mfunc.vreg_classes.iter().any(|c| {
+            matches!(
+                c,
+                kfrc_cfg_regalloc::RegClass::Vec256 | kfrc_cfg_regalloc::RegClass::Vec512
+            )
+        }) || mfunc.blocks.iter().any(|b| {
             b.insts.iter().any(|i| {
                 matches!(
                     i,
-                    MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVec256 { .. }
+                    MInst::ZeroVecWide { .. }
+                        | MInst::LoadVecWide { .. }
+                        | MInst::BroadcastVecWide { .. }
                         | MInst::StoreVecWide { .. }
                         | MInst::MovVecWide { .. }
                         | MInst::SimdWideXmm { .. }
                 )
             })
-        });
+        }));
     let epilogue_bytes = 1
         + mfunc.used_callee_saved.len() * 2
         + usize::from(needs_ret_vzeroupper) * 3

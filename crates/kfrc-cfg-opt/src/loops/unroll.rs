@@ -53,7 +53,6 @@ pub(super) fn run_tiny_self_loop_unroll(
                    
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
-                    | Opcode::SimdWide
             )
         });
         if !all_unrollable {
@@ -404,7 +403,6 @@ pub(super) fn collect_cold_trap_spine(
                    
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
-                    | Opcode::SimdWide
             ) {
                 return None;
             }
@@ -1488,17 +1486,20 @@ pub(super) fn run_runtime_unroll_4x(
                         kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                     ))
         };
-        let has_simd128 = live_insts
-            .iter()
-            .any(|&v| func.inst(v).op == Opcode::Simd128);
+        let has_simd = live_insts.iter().any(|&v| {
+            matches!(
+                func.inst(v).op,
+                Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3
+            )
+        });
         let non_noop_len = live_insts
             .iter()
             .filter(|&&v| !is_zero_cost_noop(v))
             .count();
-        let unroll_factor: u64 = if has_simd128 { 2 } else { 4 };
+        let unroll_factor: u64 = if has_simd { 2 } else { 4 };
         if live_insts.is_empty()
-            || (has_simd128 && (non_noop_len > 18 || live_insts.len() > 48))
-            || (!has_simd128 && live_insts.len() > 22)
+            || (has_simd && (non_noop_len > 18 || live_insts.len() > 48))
+            || (!has_simd && live_insts.len() > 22)
         {
             continue;
         }
@@ -1508,7 +1509,7 @@ pub(super) fn run_runtime_unroll_4x(
         let has_mem_op = live_insts
             .iter()
             .any(|&v| matches!(func.inst(v).op, Opcode::Load | Opcode::Store));
-        if !has_mem_op && !has_simd128 && stats.scalars_promoted == 0 && live_insts.len() < 8 {
+        if !has_mem_op && !has_simd && stats.scalars_promoted == 0 && live_insts.len() < 8 {
             continue;
         }
         let all_unrollable = live_insts.iter().all(|&v| {
@@ -1522,7 +1523,6 @@ pub(super) fn run_runtime_unroll_4x(
                    
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
-                    | Opcode::SimdWide
                     | Opcode::BoundsCheck
             )
         });

@@ -192,7 +192,8 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::Load
             | Opcode::Escape
             | Opcode::Assume
-            | Opcode::ExtractWord => {
+            | Opcode::ExtractWord
+            | Opcode::VecUnary => {
                 if ValueId(rec.a) == from {
                     func.insts[vi].a = to.0;
                     changed = true;
@@ -207,7 +208,8 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
             | Opcode::HeapFree
-            | Opcode::PackWords => {
+            | Opcode::PackWords
+            | Opcode::VecBinOp => {
                 if ValueId(rec.a) == from {
                     func.insts[vi].a = to.0;
                     changed = true;
@@ -239,8 +241,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::CopyBytes
             | Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
-            | Opcode::Simd128
-            | Opcode::SimdWide => {
+            | Opcode::VecOp3 => {
                 let s = rec.a as usize;
                 let l = rec.b as usize;
                 for raw in &mut func.extra[s..s + l] {
@@ -1072,7 +1073,10 @@ pub fn run_module_argfacts(
 // 3. `fastpath`: Frameless Leaf Fastpath + Sibling Tail-Call `.slow` Split
 // ============================================================================
 
-fn needs_frame_inst(func: &Function, r: InstRec) -> bool {
+fn needs_frame_inst(func: &Function, v: ValueId, r: InstRec) -> bool {
+    if func.vec_width_bits(func.ty(v)).is_some_and(|b| b >= 256) {
+        return true;
+    }
     match r.op {
         Opcode::Call => func
             .callees
@@ -1083,8 +1087,7 @@ fn needs_frame_inst(func: &Function, r: InstRec) -> bool {
         | Opcode::HeapAlloc
         | Opcode::HeapFree
         | Opcode::TlsAddr
-        | Opcode::SlotAddr
-        | Opcode::SimdWide => true,
+        | Opcode::SlotAddr => true,
         _ => false,
     }
 }
@@ -1107,12 +1110,15 @@ fn is_remat_op(op: Opcode) -> bool {
 /// Classify a live-in / block-param type into SysV GPR PassMode + GPR register count.
 fn classify_sysv_gpr_arg(func: &Function, ty: kfrc_body::TyId) -> Option<(PassMode, usize)> {
     let sa = func.types.size_align(ty)?;
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
+    if matches!(func.types.shape(ty), TypeShape::Float { .. })
+        || func.vec_width_bits(ty).is_some()
+        || func.types.semantic().is_vector(ty)
+    {
         return None;
     }
     if (1..=8).contains(&sa.size) {
         Some((PassMode::Direct, 1))
-    } else if sa.size == 16 && !func.types.semantic().is_vector(ty) {
+    } else if sa.size == 16 {
         // 16B scalar pair (`&str`, `&[T]`, `Option<u64>`, `(usize, bool)`): 2 GPRs in SysV.
         Some((PassMode::Pair, 2))
     } else {
@@ -1157,7 +1163,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
             if r.is_dead() {
                 continue;
             }
-            if needs_frame_inst(func, r) {
+            if needs_frame_inst(func, v, r) {
                 block_needs_frame = true;
                 any_frame_op = true;
             }
@@ -1537,7 +1543,8 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::Load
                 | Opcode::Escape
                 | Opcode::Assume
-                | Opcode::ExtractWord => InstRec {
+                | Opcode::ExtractWord
+                | Opcode::VecUnary => InstRec {
                     a: mv(ValueId(rec.a), &vmap).0,
                     ..rec
                 },
@@ -1550,7 +1557,8 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::BoundsCheck
                 | Opcode::HeapAlloc
                 | Opcode::HeapFree
-                | Opcode::PackWords => InstRec {
+                | Opcode::PackWords
+                | Opcode::VecBinOp => InstRec {
                     a: mv(ValueId(rec.a), &vmap).0,
                     b: mv(ValueId(rec.b), &vmap).0,
                     ..rec
@@ -1569,8 +1577,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::CopyBytes
                 | Opcode::IntIntrinsic
                 | Opcode::FloatIntrinsic
-                | Opcode::Simd128
-                | Opcode::SimdWide => {
+                | Opcode::VecOp3 => {
                     let mapped: Vec<u32> = func
                         .extra_slice(rec.a, rec.b)
                         .iter()

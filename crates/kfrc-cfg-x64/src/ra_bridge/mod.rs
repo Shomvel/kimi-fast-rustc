@@ -19,7 +19,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_cfg_ir::abi::SYSV_ARG_REGS;
 
 use crate::isel::{AluOp, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, align_up};
-use crate::mir::{MAsmXmmIn, XmmOperand, XmmReg};
+use crate::mir::{CallStackArg, MAsmXmmIn, XmmOperand, XmmReg};
 use crate::regalloc::{
     RegAllocStats, eliminate_dead_spill_stores, peephole_phys_block, post_alloc_cfg_cleanup,
     shift_local_rbp_offsets,
@@ -286,18 +286,24 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     let div_clobber_id = ra.add_clobber_set(div_clobber_set());
     // Compute exact `use_vex_128` matching `encode.rs` so `push_inst_operands` knows whether
     // non-commutative 128-bit SSE2 ops need `EarlyDef` (`!use_vex_128`) or have 3-operand VEX.
-    let uses_wide_vec = mfunc.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i,
-                MInst::LoadVecWide { .. }
-                    | MInst::StoreVecWide { .. }
-                    | MInst::MovVecWide { .. }
-                    | MInst::BroadcastVec256 { .. }
-                    | MInst::SimdWideXmm { .. }
-            )
-        })
-    });
+    let uses_wide_vec = mfunc.ret_is_wide_vec
+        || mfunc
+            .vreg_classes
+            .iter()
+            .any(|c| matches!(c, RegClass::Vec256 | RegClass::Vec512))
+        || mfunc.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    MInst::ZeroVecWide { .. }
+                        | MInst::LoadVecWide { .. }
+                        | MInst::StoreVecWide { .. }
+                        | MInst::MovVecWide { .. }
+                        | MInst::BroadcastVecWide { .. }
+                        | MInst::SimdWideXmm { .. }
+                )
+            })
+        });
     let use_vex_128 = uses_wide_vec && mfunc.func_allows_avx;
 
     for bi in 0..n_blocks {
@@ -338,7 +344,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                 MInst::SlotAddr {
                     dst: Reg::Virt(v),
                     slot_offset,
-                } => {
+                } if !use_dynamic_realign || *slot_offset < 0 => {
                     ra.remat[v.0 as usize] = true;
                     remat_info[v.0 as usize] = RematKind::Slot(*slot_offset);
                 }
@@ -366,6 +372,10 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                 }
                 MInst::ZeroXmm {
                     dst: XmmOperand::Virt(v),
+                }
+                | MInst::ZeroVecWide {
+                    dst: XmmOperand::Virt(v),
+                    ..
                 } => {
                     ra.remat[v.0 as usize] = true;
                     remat_info[v.0 as usize] = RematKind::VecZero(ra.vreg_class[v.0 as usize]);
@@ -630,6 +640,10 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
             //   `[rsp + rsp_local_top + off]`, leaving positive `[rbp + 16 + ...]` incoming args untouched.
             // - When `can_use_rsp_frame`: pre-RA local `[rbp - off]` operands were handed to Wimmer
             //   as `PReg::Rsp`, so they arrive here as `mem.base == PReg::Rsp && disp < 0`.
+            // Record whether `SlotAddr` started non-negative (incoming RBP-relative arg) BEFORE
+            // `rewrite_neg_rbp_to_rsp` turns negative local offsets into non-negative RSP offsets!
+            let orig_slot_was_pos =
+                matches!(inst, MInst::SlotAddr { slot_offset, .. } if slot_offset >= 0);
             if use_dynamic_realign {
                 rewrite_neg_rbp_to_rsp(&mut inst, rsp_local_top);
             } else if can_use_rsp_frame {
@@ -643,8 +657,8 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
             }
             // Lower `SlotAddr` to `Lea [frame_reg + off]` (matches `eval_machine` & `peephole_phys_block`).
             if let MInst::SlotAddr { dst, slot_offset } = inst {
-                let base_reg = if use_dynamic_realign && slot_offset >= 0 {
-                    // Positive SlotAddr (if ever produced) refers to incoming RBP-relative stack args.
+                let base_reg = if use_dynamic_realign && orig_slot_was_pos {
+                    // Positive pre-rewrite SlotAddr refers to incoming RBP-relative stack args.
                     PReg::Rbp
                 } else {
                     frame_reg
@@ -654,10 +668,14 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                     mem: MemOp::base_disp(Reg::Phys(base_reg), slot_offset),
                 };
             }
-            // Elide trivial no-op `Mov { dst == src }`.
-            if let MInst::Mov { dst, src } = inst
-                && dst == src
-            {
+            // Elide trivial no-op register moves (`dst == src`).
+            if matches!(
+                inst,
+                MInst::Mov { dst, src } if dst == src
+            ) || matches!(
+                inst,
+                MInst::MovXmm { dst, src } | MInst::MovVecWide { dst, src, .. } if dst == src
+            ) {
                 continue;
             }
             out.push(inst);

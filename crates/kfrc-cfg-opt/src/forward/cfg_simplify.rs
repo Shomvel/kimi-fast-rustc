@@ -14,16 +14,6 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
             && t.block.index() != bi
             && blk.insts.iter().all(|&v| func.inst(v).is_dead())
         {
-            // Preserve dedicated `Goto` preheaders of `Simd128`/`SimdWide` loops so `LoopXmmPlan`
-            // and `LoopVecPlan` keep vector register pinning across the loop header!
-            if func.blocks[t.block.index()].loop_depth > blk.loop_depth
-                && func.blocks[t.block.index()].insts.iter().any(|&v| {
-                    !func.inst(v).is_dead()
-                        && matches!(func.inst(v).op, Opcode::Simd128 | Opcode::SimdWide)
-                })
-            {
-                continue;
-            }
             let t_args = func.edge_arg_slice(t.args);
             // Every BlockParam of `mid` must ONLY be used inside `mid`'s `Goto` edge args
             // (never directly read in a dominated successor, which would lose dominance after threading!).

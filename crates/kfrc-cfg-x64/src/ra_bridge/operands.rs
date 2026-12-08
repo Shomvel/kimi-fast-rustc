@@ -387,25 +387,27 @@ pub(super) fn push_inst_operands(
             use_mem!(mem);
             (0, NO_CLOBBER)
         }
-        // Transitional Stage 2a physical Bank-1 constraints on legacy 5 VecWide MInsts
-        // (until Stage 2b virtualizes them!).
+        MInst::ZeroVecWide { dst, .. } => {
+            def_x!(*dst);
+            (0, NO_CLOBBER)
+        }
         MInst::LoadVecWide { reg, mem, .. } => {
-            def_x!(XmmOperand::phys(*reg));
+            def_x!(*reg);
             use_mem!(mem);
             (0, NO_CLOBBER)
         }
         MInst::StoreVecWide { mem, reg, .. } => {
             use_mem!(mem);
-            use_x!(XmmOperand::phys(*reg));
+            use_x!(*reg);
             (0, NO_CLOBBER)
         }
         MInst::MovVecWide { dst, src, .. } => {
-            def_x!(XmmOperand::phys(*dst));
-            use_x!(XmmOperand::phys(*src));
-            (0, NO_CLOBBER)
+            def_x!(*dst);
+            use_x!(*src);
+            (INST_IS_MOVE, NO_CLOBBER)
         }
-        MInst::BroadcastVec256 { dst, src } => {
-            def_x!(XmmOperand::phys(*dst));
+        MInst::BroadcastVecWide { dst, src, .. } => {
+            def_x!(*dst);
             use_r!(*src);
             (0, NO_CLOBBER)
         }
@@ -416,18 +418,34 @@ pub(super) fn push_inst_operands(
             rhs,
             rhs_mem,
             bitmask_dst,
+            tmp,
             ..
         } => {
-            if let Some(d) = bitmask_dst {
-                def!(*d);
+            if op.is_bitmask() {
+                if let Some(d) = bitmask_dst {
+                    def!(*d);
+                }
+                use_x!(*lhs);
+            } else if op.is_unary() {
+                def_x!(*dst);
+                use_x!(*lhs);
             } else {
-                def_x!(XmmOperand::phys(*dst));
-            }
-            use_x!(XmmOperand::phys(*lhs));
-            if let Some(mem) = rhs_mem {
-                use_mem!(mem);
-            } else if !op.is_unary() && !op.is_bitmask() {
-                use_x!(XmmOperand::phys(*rhs));
+                // When an EarlyDef `tmp` scratch is present (e.g. `CmpGtU8`/`CmpLtU8`),
+                // `dst` must ALSO be `EarlyDef` so Wimmer enforces `dst != tmp`!
+                if tmp.is_some() {
+                    early_def_x!(*dst);
+                } else {
+                    def_x!(*dst);
+                }
+                use_x!(*lhs);
+                if let Some(mem) = rhs_mem {
+                    use_mem!(mem);
+                } else {
+                    use_x!(*rhs);
+                }
+                if let Some(t) = tmp {
+                    early_def_x!(*t);
+                }
             }
             (0, NO_CLOBBER)
         }
@@ -879,38 +897,58 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
         MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => {
             take_mem!(mem);
         }
-        MInst::LoadVecWide { mem, .. } => {
-            skip_op!();
+        MInst::ZeroVecWide { dst, .. } => {
+            take_x!(dst);
+        }
+        MInst::LoadVecWide { reg, mem, .. } => {
+            take_x!(reg);
             take_mem!(mem);
         }
-        MInst::StoreVecWide { mem, .. } => {
+        MInst::StoreVecWide { mem, reg, .. } => {
             take_mem!(mem);
-            skip_op!();
+            take_x!(reg);
         }
-        MInst::MovVecWide { .. } => {
-            skip_op!();
-            skip_op!();
+        MInst::MovVecWide { dst, src, .. } => {
+            take_x!(dst);
+            take_x!(src);
         }
-        MInst::BroadcastVec256 { src, .. } => {
-            skip_op!();
+        MInst::BroadcastVecWide { dst, src, .. } => {
+            take_x!(dst);
             take!(src);
         }
         MInst::SimdWideXmm {
             op,
+            dst,
+            lhs,
+            rhs,
             rhs_mem,
             bitmask_dst,
+            tmp,
             ..
         } => {
-            if let Some(d) = bitmask_dst {
-                take!(d);
+            if op.is_bitmask() {
+                if let Some(d) = bitmask_dst {
+                    take!(d);
+                }
+                take_x!(lhs);
+                *dst = *lhs;
+                *rhs = *lhs;
+            } else if op.is_unary() {
+                take_x!(dst);
+                take_x!(lhs);
+                *rhs = *lhs;
             } else {
-                skip_op!();
-            }
-            skip_op!(); // lhs
-            if let Some(mem) = rhs_mem {
-                take_mem!(mem);
-            } else if !op.is_unary() && !op.is_bitmask() {
-                skip_op!(); // rhs
+                take_x!(dst);
+                take_x!(lhs);
+                if let Some(mem) = rhs_mem {
+                    take_mem!(mem);
+                    *rhs = *lhs;
+                } else {
+                    take_x!(rhs);
+                }
+                if let Some(t) = tmp {
+                    take_x!(t);
+                }
             }
         }
         MInst::CmpRR { lhs, rhs, .. } => {
@@ -1101,7 +1139,7 @@ pub(super) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::MovToXmm { src, .. }
         | MInst::MovHiToXmm { src, .. }
         | MInst::IntToFloatXmm { src, .. }
-        | MInst::BroadcastVec256 { src, .. } => f(src),
+        | MInst::BroadcastVecWide { src, .. } => f(src),
         MInst::RotateCl { src, cnt, .. } => {
             f(src);
             f(cnt);
@@ -1158,15 +1196,41 @@ pub(super) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
                 mem_f!(mem);
             }
         }
-        MInst::CallDirect { args, .. } | MInst::TailCallDirect { args, .. } => {
+        MInst::CallDirect {
+            args, stack_args, ..
+        } => {
+            for a in args {
+                f(a);
+            }
+            for sa in stack_args {
+                match sa {
+                    CallStackArg::Gpr { val, .. } => f(val),
+                    CallStackArg::ByVal { src_ptr, .. } => f(src_ptr),
+                    CallStackArg::Vec { .. } => {}
+                }
+            }
+        }
+        MInst::TailCallDirect { args, .. } => {
             for a in args {
                 f(a);
             }
         }
-        MInst::CallIndirect { target, args, .. } => {
+        MInst::CallIndirect {
+            target,
+            args,
+            stack_args,
+            ..
+        } => {
             f(target);
             for a in args {
                 f(a);
+            }
+            for sa in stack_args {
+                match sa {
+                    CallStackArg::Gpr { val, .. } => f(val),
+                    CallStackArg::ByVal { src_ptr, .. } => f(src_ptr),
+                    CallStackArg::Vec { .. } => {}
+                }
             }
         }
         MInst::InlineAsm { inputs, .. } => {
@@ -1305,9 +1369,40 @@ pub(super) fn rewrite_inst_uses_xmm(inst: &mut MInst, mut f: impl FnMut(&mut Xmm
                 f(a0);
             }
         }
-        MInst::CallDirect { xmm_args, .. }
-        | MInst::CallIndirect { xmm_args, .. }
-        | MInst::TailCallDirect { xmm_args, .. } => {
+        MInst::StoreVecWide { reg, .. } => f(reg),
+        MInst::MovVecWide { src, .. } => f(src),
+        MInst::SimdWideXmm {
+            op,
+            lhs,
+            rhs,
+            rhs_mem,
+            ..
+        } => {
+            f(lhs);
+            if !op.is_unary() && !op.is_bitmask() && rhs_mem.is_none() {
+                f(rhs);
+            }
+        }
+        MInst::CallDirect {
+            xmm_args,
+            stack_args,
+            ..
+        }
+        | MInst::CallIndirect {
+            xmm_args,
+            stack_args,
+            ..
+        } => {
+            for (_, x) in xmm_args {
+                f(x);
+            }
+            for sa in stack_args {
+                if let CallStackArg::Vec { val, .. } = sa {
+                    f(val);
+                }
+            }
+        }
+        MInst::TailCallDirect { xmm_args, .. } => {
             for (_, x) in xmm_args {
                 f(x);
             }
@@ -1331,13 +1426,17 @@ pub(super) fn rewrite_inst_uses_xmm(inst: &mut MInst, mut f: impl FnMut(&mut Xmm
 pub(super) fn rewrite_inst_defs_xmm(inst: &mut MInst, mut f: impl FnMut(&mut XmmOperand)) {
     match inst {
         MInst::ZeroXmm { dst }
+        | MInst::ZeroVecWide { dst, .. }
         | MInst::MovXmm { dst, .. }
+        | MInst::MovVecWide { dst, .. }
+        | MInst::BroadcastVecWide { dst, .. }
         | MInst::LoadFloat { dst, .. }
         | MInst::FloatBinOpXmm { dst, .. }
         | MInst::FloatToFloatXmm { dst, .. }
         | MInst::IntToFloatXmm { dst, .. }
         | MInst::FloatUnaryXmm { dst, .. } => f(dst),
         MInst::MovToXmm { xmm, .. } | MInst::LoadXmm128 { xmm, .. } => f(xmm),
+        MInst::LoadVecWide { reg, .. } => f(reg),
         MInst::MovHiToXmm { dst, tmp, .. } => {
             f(dst);
             f(tmp);
@@ -1370,6 +1469,14 @@ pub(super) fn rewrite_inst_defs_xmm(inst: &mut MInst, mut f: impl FnMut(&mut Xmm
             }
             if let Some(t2) = tmp2 {
                 f(t2);
+            }
+        }
+        MInst::SimdWideXmm { op, dst, tmp, .. } => {
+            if !op.is_bitmask() {
+                f(dst);
+            }
+            if let Some(t) = tmp {
+                f(t);
             }
         }
         MInst::CallDirect { xmm_rets, .. } | MInst::CallIndirect { xmm_rets, .. } => {

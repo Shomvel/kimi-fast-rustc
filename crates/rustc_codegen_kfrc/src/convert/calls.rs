@@ -245,7 +245,7 @@ impl<'tcx> Converter<'tcx> {
                             Rvalue::SimdWide {
                                 bits: 256,
                                 op,
-                                args: vec![converted[0], converted[0]],
+                                args: vec![converted[0]],
                             },
                         ));
                         return Ok(Terminator::Goto(cont_bb));

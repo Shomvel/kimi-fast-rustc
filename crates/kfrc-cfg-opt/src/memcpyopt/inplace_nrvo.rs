@@ -1,186 +1,5 @@
 use super::*;
 
-/// Pass 1.5: Build-in-Place for `Opcode::SimdWide`:
-/// If `SimdWide(dst = tmp_slot, lhs, rhs)` is immediately followed (with no intervening
-/// memory/side-effecting instructions) by `CopyBytes(final_dst, tmp_slot, 32 | 64)`, and
-/// `tmp_slot` is an unescaped local slot with NO other uses anywhere in the function, and
-/// `final_dst` is defined before `SimdWide`, rewrite `SimdWide`'s `dst` directly to `final_dst`
-/// and eliminate `CopyBytes`! (Safe even if `final_dst == lhs || final_dst == rhs` because
-/// VEX/EVEX 3-operand ops read both inputs before writing `dst`!)
-pub(super) fn run_simd_wide_build_in_place(func: &mut Function, stats: &mut MemcpyOptStats) {
-    if !func.compute_flags().has(FuncFlags::HAS_SIMD) || func.slots.is_empty() {
-        return;
-    }
-    let n_slots = func.slots.len();
-    let mut slot_use_count = vec![0u32; n_slots];
-    let mut slot_bad = vec![false; n_slots];
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; func.insts.len()];
-    for block in &func.blocks {
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some((SlotId(rec.aux), 0)),
-                Opcode::Copy => {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::FieldAddr => {
-                    if (rec.a as usize) < val_slot.len()
-                        && let Some((sid, off)) = val_slot[rec.a as usize]
-                        && let Some(no) = off.checked_add(u64::from(rec.aux))
-                    {
-                        val_slot[v.index()] = Some((sid, no));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let touch = |v: ValueId,
-                 val_slot: &[Option<(SlotId, u64)>],
-                 counts: &mut [u32],
-                 bad: &mut [bool],
-                 is_bad: bool| {
-        if v.is_valid()
-            && v.index() < val_slot.len()
-            && let Some((sid, off)) = val_slot[v.index()]
-        {
-            counts[sid.index()] = counts[sid.index()].saturating_add(1);
-            if is_bad || off != 0 {
-                bad[sid.index()] = true;
-            }
-        }
-    };
-    for block in &func.blocks {
-        match &block.term {
-            Terminator::Return(Some(rv)) => touch(*rv, &val_slot, &mut slot_use_count, &mut slot_bad, true),
-            Terminator::Branch { cond, .. } => touch(*cond, &val_slot, &mut slot_use_count, &mut slot_bad, true),
-            Terminator::Switch { discriminant, .. } => touch(*discriminant, &val_slot, &mut slot_use_count, &mut slot_bad, true),
-            _ => {}
-        }
-        block.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                touch(a, &val_slot, &mut slot_use_count, &mut slot_bad, true);
-            }
-        });
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => {}
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {}
-                Opcode::SimdWide => {
-                    let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                    let args = func.extra_slice(rec.a, rec.b);
-                    if !sop.is_bitmask() && args.len() == 3 {
-                        touch(ValueId(args[0]), &val_slot, &mut slot_use_count, &mut slot_bad, false);
-                        touch(ValueId(args[1]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                        touch(ValueId(args[2]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                    } else {
-                        for &raw in args {
-                            touch(ValueId(raw), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                        }
-                    }
-                }
-                Opcode::CopyBytes => {
-                    let args = func.extra_slice(rec.a, rec.b);
-                    if args.len() >= 3 {
-                        touch(ValueId(args[0]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                        touch(ValueId(args[1]), &val_slot, &mut slot_use_count, &mut slot_bad, false);
-                        touch(ValueId(args[2]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                    }
-                }
-                _ => {
-                    func.for_each_operand(v, |op| {
-                        touch(op, &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                    });
-                }
-            }
-        }
-    }
-
-    // Track instruction positions within each block to verify `final_dst` dominates `SimdWide`.
-    let mut def_in_block: HashMap<ValueId, (BlockId, usize)> = HashMap::default();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for (ii, &v) in block.insts.iter().enumerate() {
-            def_in_block.insert(v, (BlockId(bi as u32), ii));
-        }
-    }
-
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId(bi as u32);
-        let insts = func.blocks[bi].insts.clone();
-        for i in 0..insts.len() {
-            let sv = insts[i];
-            let srec = func.inst(sv);
-            if srec.is_dead() || srec.op != Opcode::SimdWide {
-                continue;
-            }
-            let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(srec.aux);
-            if sop.is_bitmask() || srec.b != 3 {
-                continue;
-            }
-            let expected_bytes = if is_512 { 64u64 } else { 32u64 };
-            let tmp_v = ValueId(func.extra[srec.a as usize]);
-            let Some((tmp_sid, 0)) = val_slot[tmp_v.index()] else {
-                continue;
-            };
-            if slot_bad[tmp_sid.index()] || slot_use_count[tmp_sid.index()] != 2 {
-                continue;
-            }
-            // Scan forward in the same block until the matching `CopyBytes` (only skipping pure
-            // non-side-effecting instructions like `Const` / `SlotAddr` / `FieldAddr`).
-            for j in (i + 1)..insts.len() {
-                let cv = insts[j];
-                let crec = func.inst(cv);
-                if crec.is_dead() {
-                    continue;
-                }
-                if crec.op == Opcode::CopyBytes {
-                    let cargs = func.extra_slice(crec.a, crec.b);
-                    if cargs.len() >= 3
-                        && const_copy_bytes(func, crec) == Some(expected_bytes)
-                        && val_slot[cargs[1] as usize] == Some((tmp_sid, 0))
-                    {
-                        let final_dst = ValueId(cargs[0]);
-                        let defined_after = matches!(
-                            def_in_block.get(&final_dst),
-                            Some(&(dbb, dpos)) if dbb == bb && dpos >= i
-                        );
-                        if !defined_after && val_slot[final_dst.index()] != Some((tmp_sid, 0)) {
-                            // Rewrite `SimdWide` destination directly to `final_dst`!
-                            func.extra[srec.a as usize] = final_dst.0;
-                            let new_alias = if !crec.alias.is_none() {
-                                crec.alias
-                            } else {
-                                func.ptr_access_alias(final_dst)
-                            };
-                            func.insts[sv.index()].alias = new_alias;
-                            func.insts[cv.index()].mark_dead();
-                            stats.narrow_or_inplace_copies += 1;
-                        }
-                    }
-                    break;
-                }
-                if crec.op.has_side_effects() || crec.op == Opcode::Load {
-                    break;
-                }
-            }
-        }
-    }
-}
-
 /// Pass 2: Unified Build-in-Place + Slot Merging + Narrow Copies.
 ///
 /// Tracks every local `StackSlot` across the entire function. If a slot `s`:
@@ -301,7 +120,9 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                         } else if let (Some(off), Some(sz)) = (
                             base_off.checked_add(u64::from(rec.aux)),
                             func.types.size_align(func.ty(ValueId(rec.b))).map(|sa| sa.size),
-                        ) && matches!(sz, 1 | 2 | 4 | 8)
+                        ) && (matches!(sz, 1 | 2 | 4 | 8)
+                            || (func.vec_width_bits(func.ty(ValueId(rec.b))).is_some()
+                                && matches!(sz, 16 | 32 | 64)))
                         {
                             ss.write_block = Some(bb);
                             ss.stores.push(SlotStore {
@@ -816,11 +637,13 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                 | Opcode::SliceLen
                 | Opcode::PackWords
                 | Opcode::ExtractWord
-                | Opcode::Simd128
+                | Opcode::VecUnary
+                | Opcode::VecBinOp
+                | Opcode::VecOp3
                 | Opcode::Assume
                 | Opcode::Escape => {}
                 _ => {
-                    // `Call`, `CallIndirect`, `CopyBytes`, `Fence`, `Atomic*`, `HeapFree`, `SimdWide`
+                    // `Call`, `CallIndirect`, `CopyBytes`, `Fence`, `Atomic*`, `HeapFree`
                     pending.clear();
                 }
             }

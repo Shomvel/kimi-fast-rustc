@@ -38,6 +38,9 @@ pub(super) fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
     if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() {
         return false;
     }
+    if crate::ir::Function::vec_width_bits_in(types, ty).is_some() {
+        return true;
+    }
     if let Some(sa) = types.size_align(ty) {
         if sa.size == 0 {
             return true;
@@ -121,11 +124,18 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
             needs[li] = true;
         }
     }
-    if body.abi.ret == PassMode::Indirect && !needs.is_empty() {
+    if body.abi.ret == PassMode::Indirect
+        && !needs.is_empty()
+        && crate::ir::Function::vec_width_bits_in(&body.types, body.locals[0].ty).is_none()
+    {
         needs[0] = true;
     }
     for (arg_i, mode) in body.abi.args.iter().enumerate() {
-        if *mode == PassMode::Indirect && arg_i + 1 < needs.len() {
+        if matches!(*mode, PassMode::Indirect | PassMode::IndirectOnStack)
+            && arg_i + 1 < needs.len()
+            && crate::ir::Function::vec_width_bits_in(&body.types, body.locals[arg_i + 1].ty)
+                .is_none()
+        {
             needs[arg_i + 1] = true;
         }
     }
@@ -239,16 +249,30 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
                 {
                     if abi.ret == PassMode::Indirect {
                         let dproj = body.projection(destination.projection);
-                        if !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
+                        let is_pure_vec = dproj.is_empty()
+                            && crate::ir::Function::vec_width_bits_in(
+                                &body.types,
+                                body.locals[destination.local.index()].ty,
+                            )
+                            .is_some();
+                        if !is_pure_vec && !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
                             needs[destination.local.index()] = true;
                         }
                     }
                     for (i, a) in args.iter().enumerate() {
-                        if abi.args.get(i) == Some(&PassMode::Indirect)
-                            && let Operand::Copy(p) | Operand::Move(p) = a
+                        if matches!(
+                            abi.args.get(i),
+                            Some(PassMode::Indirect | PassMode::IndirectOnStack)
+                        ) && let Operand::Copy(p) | Operand::Move(p) = a
                         {
                             let pproj = body.projection(p.projection);
-                            if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                            let is_pure_vec = pproj.is_empty()
+                                && crate::ir::Function::vec_width_bits_in(
+                                    &body.types,
+                                    body.locals[p.local.index()].ty,
+                                )
+                                .is_some();
+                            if !is_pure_vec && !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
                                 needs[p.local.index()] = true;
                             }
                         }
@@ -269,16 +293,30 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
                 check_place_write(body, *destination, &mut needs);
                 if abi.ret == PassMode::Indirect {
                     let dproj = body.projection(destination.projection);
-                    if !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
+                    let is_pure_vec = dproj.is_empty()
+                        && crate::ir::Function::vec_width_bits_in(
+                            &body.types,
+                            body.locals[destination.local.index()].ty,
+                        )
+                        .is_some();
+                    if !is_pure_vec && !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
                         needs[destination.local.index()] = true;
                     }
                 }
                 for (i, a) in args.iter().enumerate() {
-                    if abi.args.get(i) == Some(&PassMode::Indirect)
-                        && let Operand::Copy(p) | Operand::Move(p) = a
+                    if matches!(
+                        abi.args.get(i),
+                        Some(PassMode::Indirect | PassMode::IndirectOnStack)
+                    ) && let Operand::Copy(p) | Operand::Move(p) = a
                     {
                         let pproj = body.projection(p.projection);
-                        if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
+                        let is_pure_vec = pproj.is_empty()
+                            && crate::ir::Function::vec_width_bits_in(
+                                &body.types,
+                                body.locals[p.local.index()].ty,
+                            )
+                            .is_some();
+                        if !is_pure_vec && !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
                             needs[p.local.index()] = true;
                         }
                     }
@@ -287,18 +325,22 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
             BodyTerm::Assert { condition, .. } => check_operand(body, condition, &mut needs),
             BodyTerm::Drop { place, .. } => check_place_read(body, *place, &mut needs),
             BodyTerm::InlineAsm(asm) => {
+                let needs_asm_slot = |ty: TyId| -> bool {
+                    body.types.size_align(ty).is_some_and(|l| l.size > 8)
+                        && !matches!(
+                            body.types.shape(ty),
+                            TypeShape::Int {
+                                width: kfrc_body::IntegerWidth::W128,
+                                ..
+                            }
+                        )
+                        && crate::ir::Function::vec_width_bits_in(&body.types, ty).is_none()
+                };
                 for op in &asm.operands {
                     match op {
                         kfrc_body::AsmOperand::In { val, ty, .. } => {
                             check_operand(body, val, &mut needs);
-                            if body.types.size_align(*ty).is_some_and(|l| l.size > 8)
-                                && !matches!(
-                                    body.types.shape(*ty),
-                                    TypeShape::Int {
-                                        width: kfrc_body::IntegerWidth::W128,
-                                        ..
-                                    }
-                                )
+                            if needs_asm_slot(*ty)
                                 && let Operand::Copy(p) | Operand::Move(p) = val
                             {
                                 let pproj = body.projection(p.projection);
@@ -313,16 +355,7 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
                             ..
                         } => {
                             check_place_write(body, *p, &mut needs);
-                            if ty.is_some_and(|t| {
-                                body.types.size_align(t).is_some_and(|l| l.size > 8)
-                                    && !matches!(
-                                        body.types.shape(t),
-                                        TypeShape::Int {
-                                            width: kfrc_body::IntegerWidth::W128,
-                                            ..
-                                        }
-                                    )
-                            }) {
+                            if ty.is_some_and(&needs_asm_slot) {
                                 let pproj = body.projection(p.projection);
                                 if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
                                     needs[p.local.index()] = true;
@@ -337,14 +370,7 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
                             ..
                         } => {
                             check_operand(body, in_val, &mut needs);
-                            if body.types.size_align(*in_ty).is_some_and(|l| l.size > 8)
-                                && !matches!(
-                                    body.types.shape(*in_ty),
-                                    TypeShape::Int {
-                                        width: kfrc_body::IntegerWidth::W128,
-                                        ..
-                                    }
-                                )
+                            if needs_asm_slot(*in_ty)
                                 && let Operand::Copy(p) | Operand::Move(p) = in_val
                             {
                                 let pproj = body.projection(p.projection);
@@ -354,16 +380,7 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
                             }
                             if let Some(p) = out_place {
                                 check_place_write(body, *p, &mut needs);
-                                if out_ty.is_some_and(|t| {
-                                    body.types.size_align(t).is_some_and(|l| l.size > 8)
-                                        && !matches!(
-                                            body.types.shape(t),
-                                            TypeShape::Int {
-                                                width: kfrc_body::IntegerWidth::W128,
-                                                ..
-                                            }
-                                        )
-                                }) {
+                                if out_ty.is_some_and(&needs_asm_slot) {
                                     let pproj = body.projection(p.projection);
                                     if !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
                                         needs[p.local.index()] = true;

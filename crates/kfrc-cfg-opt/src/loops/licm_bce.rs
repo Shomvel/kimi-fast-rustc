@@ -158,12 +158,6 @@ pub(super) fn run_alias_licm(
                     Opcode::Store | Opcode::CopyBytes => {
                         written_domains.push(rec.alias);
                     }
-                    Opcode::SimdWide => {
-                        let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                        if !sop.is_bitmask() {
-                            written_domains.push(rec.alias);
-                        }
-                    }
                     Opcode::Call => {
                         let cdecl = &func.callees[rec.aux as usize];
                         let is_no_write = cdecl.atomic_kind.is_none()

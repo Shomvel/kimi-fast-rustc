@@ -25,10 +25,13 @@ pub(super) fn reduce_single_inst(
     match rec.op {
         Opcode::Copy => {
             let src = resolve_val(val_map, ValueId(rec.a));
-            // L6: Never silently strip a cross-bank `Float <-> Int` Copy; emit explicit Transmute!
+            // L6 + Stage 2b: Never silently strip cross-bank (`Float <-> Int`, `Vec* <-> Int`,
+            // or mismatched vector width) Copy; emit explicit Transmute!
             let dst_is_float = matches!(out.types.shape(ty), TypeShape::Float { .. });
             let src_is_float = matches!(out.types.shape(out.ty(src)), TypeShape::Float { .. });
-            if dst_is_float != src_is_float {
+            let dst_vec = out.vec_width_bits(ty);
+            let src_vec = out.vec_width_bits(out.ty(src));
+            if dst_is_float != src_is_float || dst_vec != src_vec {
                 let nrec = InstRec::new(
                     Opcode::Cast,
                     AliasDomain::NONE,
@@ -60,6 +63,29 @@ pub(super) fn reduce_single_inst(
                 } else {
                     emit_const_scalar(out, bb, c as u64, ty, gvn)
                 }
+            } else if matches!(data, ConstData::VecZero) {
+                let key = GvnKey {
+                    op: Opcode::Const as u8,
+                    flags: 0xFF,
+                    aux: u32::MAX,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    ty: ty.0,
+                };
+                if let Some(&existing) = gvn.get(&key) {
+                    stats.gvn_hits += 1;
+                    return existing;
+                }
+                let cid = out.add_const(ConstData::VecZero);
+                let v = out.append_inst(
+                    bb,
+                    InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
+                    ty,
+                    ValueFact::Unknown,
+                );
+                gvn.insert(key, v);
+                v
             } else {
                 let is_sym_addr = matches!(data, ConstData::SymbolAddress { .. });
                 let cid = out.add_const(data);
@@ -70,6 +96,7 @@ pub(super) fn reduce_single_inst(
                         aux: cid.0,
                         a: 0,
                         b: 0,
+                        c: 0,
                         ty: ty.0,
                     };
                     if let Some(&existing) = gvn.get(&key) {
@@ -1452,6 +1479,29 @@ pub(super) fn reduce_single_inst(
                 stats.loads_forwarded += 1;
                 return cached.val;
             }
+            // Stage 2b: Same-width Bank-1 `TypeShape::Simd` bit-compatible forwarding
+            // (e.g. store `__m256i`, load `i8x32` at the exact same `(norm_base, norm_off)`).
+            if let Some(bits) = out.vec_width_bits(ty) {
+                if let Some(cval) = mem_cache.iter().find_map(|(ckey, cached)| {
+                    (ckey.base == norm_base
+                        && ckey.offset == norm_off
+                        && out.vec_width_bits(out.ty(cached.val)) == Some(bits))
+                    .then_some(cached.val)
+                }) {
+                    stats.loads_forwarded += 1;
+                    if out.ty(cval) == ty {
+                        return cval;
+                    }
+                    let nrec = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                        cval.0,
+                        0,
+                    );
+                    return emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats);
+                }
+            }
             // Sub-word & width-combining load forwarding (little-endian x86-64):
             // 1) Extract narrow scalar (`1/2/4`B) from wider cached constant OR non-constant scalar
             //    store at the same normalized base (with zero-cost unpacking of `lo32 | (hi32 << 32)`!).
@@ -1854,18 +1904,13 @@ pub(super) fn reduce_single_inst(
             )
         }
 
-        Opcode::Simd128 => {
-            let mut mapped: Vec<u32> = input
-                .extra_slice(rec.a, rec.b)
-                .iter()
-                .map(|&raw| resolve_val(val_map, ValueId(raw)).0)
-                .collect();
-            let sop = kfrc_cfg_ir::ir::decode_simd128(rec.aux);
-            // Algebraic fold: `Bitmask8(CmpLtS8(x, 0))` / `Bitmask8(CmpGtS8(0, x))` -> `Bitmask8(x)`!
-            // Both produce 0xFF iff bit 7 (MSB) of each byte lane is set, which is literally what
-            // `pmovmskb` (`Bitmask8`) already extracts directly!
-            if sop == kfrc_body::Simd128Op::Bitmask8 && mapped.len() == 1 {
-                let mut cur = ValueId(mapped[0]);
+        Opcode::VecUnary => {
+            let mut src = resolve_val(val_map, ValueId(rec.a));
+            let sop = kfrc_cfg_ir::ir::decode_simd_op(rec.aux);
+            // Algebraic fold (all widths 128/256/512): `Bitmask8(CmpLtS8(x, 0))` /
+            // `Bitmask8(CmpGtS8(0, x))` -> `Bitmask8(x)`!
+            if sop == kfrc_body::Simd128Op::Bitmask8 {
+                let mut cur = src;
                 for _ in 0..4 {
                     let cr = out.inst(cur);
                     if cr.op == Opcode::Copy
@@ -1880,6 +1925,76 @@ pub(super) fn reduce_single_inst(
                         break;
                     }
                 }
+                let is_zero_rodata_ptr = |f: &Function, mut addr: ValueId, req_bytes: usize| -> bool {
+                    let mut total_off: i64 = 0;
+                    for _ in 0..6 {
+                        if !addr.is_valid() || addr.index() >= f.insts.len() {
+                            return false;
+                        }
+                        let r = f.inst(addr);
+                        match r.op {
+                            Opcode::Copy => addr = ValueId(r.a),
+                            Opcode::Cast
+                                if matches!(
+                                    decode_cast(r.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                ) =>
+                            {
+                                addr = ValueId(r.a);
+                            }
+                            Opcode::FieldAddr => {
+                                total_off = total_off.saturating_add(i64::from(r.aux));
+                                addr = ValueId(r.a);
+                            }
+                            Opcode::SymbolAddr => {
+                                let Some(sym) = f.symbols.get(r.aux as usize) else {
+                                    return false;
+                                };
+                                if total_off < 0 {
+                                    return false;
+                                }
+                                let off = total_off as usize;
+                                return f.data_objects.iter().any(|o| {
+                                    o.symbol == *sym
+                                        && !o.writable
+                                        && !o.thread_local
+                                        && o.relocations.is_empty()
+                                        && off.checked_add(req_bytes).is_some_and(|end| {
+                                            end <= o.bytes.len()
+                                                && o.bytes[off..end].iter().all(|&b| b == 0)
+                                        })
+                                });
+                            }
+                            Opcode::Const => {
+                                let Some(&ConstData::SymbolAddress { symbol, addend }) =
+                                    f.consts.get(r.aux as usize)
+                                else {
+                                    return false;
+                                };
+                                let Some(sym) = f.symbols.get(symbol.index()) else {
+                                    return false;
+                                };
+                                let off_i64 = total_off.saturating_add(addend);
+                                if off_i64 < 0 {
+                                    return false;
+                                }
+                                let off = off_i64 as usize;
+                                return f.data_objects.iter().any(|o| {
+                                    o.symbol == *sym
+                                        && !o.writable
+                                        && !o.thread_local
+                                        && o.relocations.is_empty()
+                                        && off.checked_add(req_bytes).is_some_and(|end| {
+                                            end <= o.bytes.len()
+                                                && o.bytes[off..end].iter().all(|&b| b == 0)
+                                        })
+                                });
+                            }
+                            _ => return false,
+                        }
+                    }
+                    false
+                };
                 let is_zero_vec = |out: &Function, mut v: ValueId| -> bool {
                     for _ in 0..4 {
                         let vr = out.inst(v);
@@ -1896,20 +2011,31 @@ pub(super) fn reduce_single_inst(
                             Opcode::Const => {
                                 return matches!(
                                     out.consts.get(vr.aux as usize),
-                                    Some(ConstData::Scalar(0))
+                                    Some(ConstData::VecZero | ConstData::Scalar(0))
                                 );
                             }
                             Opcode::PackWords => {
                                 return const_scalar_of(out, ValueId(vr.a)) == Some(0)
                                     && const_scalar_of(out, ValueId(vr.b)) == Some(0);
                             }
-                            Opcode::Simd128 => {
-                                let inner = kfrc_cfg_ir::ir::decode_simd128(vr.aux);
+                            Opcode::VecUnary => {
+                                let inner = kfrc_cfg_ir::ir::decode_simd_op(vr.aux);
                                 if inner.splat_bits().is_some() {
-                                    let ops = out.extra_slice(vr.a, vr.b);
-                                    return ops
-                                        .first()
-                                        .is_some_and(|&r| const_scalar_of(out, ValueId(r)) == Some(0));
+                                    return const_scalar_of(out, ValueId(vr.a)) == Some(0);
+                                }
+                                return false;
+                            }
+                            Opcode::VecBinOp => {
+                                let inner = kfrc_cfg_ir::ir::decode_simd_op(vr.aux);
+                                return inner == kfrc_body::Simd128Op::BitXor && vr.a == vr.b;
+                            }
+                            Opcode::Load => {
+                                if let Some(bits) = out.vec_width_bits(out.ty(v)) {
+                                    return is_zero_rodata_ptr(
+                                        out,
+                                        ValueId(vr.a),
+                                        usize::from(bits / 8),
+                                    );
                                 }
                                 return false;
                             }
@@ -1919,45 +2045,95 @@ pub(super) fn reduce_single_inst(
                     false
                 };
                 let cr = out.inst(cur);
-                if cr.op == Opcode::Simd128 {
-                    let inner_op = kfrc_cfg_ir::ir::decode_simd128(cr.aux);
-                    let cops = out.extra_slice(cr.a, cr.b);
-                    if cops.len() == 2 {
-                        if inner_op == kfrc_body::Simd128Op::CmpLtS8
-                            && is_zero_vec(out, ValueId(cops[1]))
-                        {
-                            mapped[0] = cops[0];
-                            stats.constants_folded += 1;
-                        } else if inner_op == kfrc_body::Simd128Op::CmpGtS8
-                            && is_zero_vec(out, ValueId(cops[0]))
-                        {
-                            mapped[0] = cops[1];
-                            stats.constants_folded += 1;
-                        }
+                if cr.op == Opcode::VecBinOp {
+                    let inner_op = kfrc_cfg_ir::ir::decode_simd_op(cr.aux);
+                    if inner_op == kfrc_body::Simd128Op::CmpLtS8
+                        && is_zero_vec(out, ValueId(cr.b))
+                    {
+                        src = ValueId(cr.a);
+                        stats.constants_folded += 1;
+                    } else if inner_op == kfrc_body::Simd128Op::CmpGtS8
+                        && is_zero_vec(out, ValueId(cr.a))
+                    {
+                        src = ValueId(cr.b);
+                        stats.constants_folded += 1;
                     }
                 }
             }
+            // #4 + L13: Derive Bitmask* upper bound from source vector width (`128/256/512 / lane_bits`)!
+            let src_bits = out.vec_width_bits(out.ty(src)).unwrap_or(128);
+            let mask_max = |lane_bits: u16| -> u64 {
+                let lanes = src_bits / lane_bits;
+                if lanes >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << lanes) - 1
+                }
+            };
             let out_fact = match sop {
-                kfrc_body::Simd128Op::Bitmask8 => ValueFact::UnsignedRange { min: 0, max: 0xFFFF },
-                kfrc_body::Simd128Op::Bitmask16 => ValueFact::UnsignedRange { min: 0, max: 0xFF },
-                kfrc_body::Simd128Op::Bitmask32 => ValueFact::UnsignedRange { min: 0, max: 0xF },
-                kfrc_body::Simd128Op::Bitmask64 => ValueFact::UnsignedRange { min: 0, max: 0x3 },
+                kfrc_body::Simd128Op::Bitmask8 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(8),
+                },
+                kfrc_body::Simd128Op::Bitmask16 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(16),
+                },
+                kfrc_body::Simd128Op::Bitmask32 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(32),
+                },
+                kfrc_body::Simd128Op::Bitmask64 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(64),
+                },
                 _ => fact,
             };
-            let (start, len) = out.push_extra(&mapped);
-            out.append_inst(
+            let nrec = InstRec::new(Opcode::VecUnary, AliasDomain::NONE, rec.aux, src.0, 0);
+            emit_gvn_inst(out, bb, nrec, ty, out_fact, gvn, stats)
+        }
+
+        Opcode::VecBinOp => {
+            let lhs = resolve_val(val_map, ValueId(rec.a));
+            let rhs = resolve_val(val_map, ValueId(rec.b));
+            let nrec = InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, rec.aux, lhs.0, rhs.0);
+            emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats)
+        }
+
+        Opcode::VecOp3 => {
+            let ops = input.extra_slice(rec.a, rec.b);
+            let a = resolve_val(val_map, ValueId(ops[0]));
+            let b = resolve_val(val_map, ValueId(ops[1]));
+            let c = resolve_val(val_map, ValueId(ops[2]));
+            let key = GvnKey {
+                op: Opcode::VecOp3 as u8,
+                flags: 0,
+                aux: rec.aux,
+                a: a.0,
+                b: b.0,
+                c: c.0,
+                ty: ty.0,
+            };
+            if let Some(&existing) = gvn.get(&key) {
+                stats.gvn_hits += 1;
+                return existing;
+            }
+            let (start, len) = out.push_extra(&[a.0, b.0, c.0]);
+            let id = out.append_inst(
                 bb,
-                InstRec::new(Opcode::Simd128, AliasDomain::NONE, rec.aux, start, len),
+                InstRec::new(Opcode::VecOp3, AliasDomain::NONE, rec.aux, start, len),
                 ty,
-                out_fact,
-            )
+                fact,
+            );
+            gvn.insert(key, id);
+            id
         }
 
         // --- Generic remapping for all remaining ops ---
         _ => {
             let mut nrec = rec;
             if rec.op.uses_extra_slice() {
-                let mut mapped: Vec<u32> = input
+                let mapped: Vec<u32> = input
                     .extra_slice(rec.a, rec.b)
                     .iter()
                     .map(|&raw| resolve_val(val_map, ValueId(raw)).0)
@@ -2204,323 +2380,9 @@ pub(super) fn reduce_single_inst(
                             stats.constants_folded += 1;
                         }
                     }
-                } else if rec.op == Opcode::SimdWide {
-                    let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                    // P0-2: Fold 256/512-bit `Bitmask8(CmpGtS8(0, x))` / `Bitmask8(CmpLtS8(x, 0))` -> `Bitmask8(x)`!
-                    // For all 256 `i8` values: `(0 >s x)` iff `(x <s 0)` iff `(x & 0x80) != 0` — exact MSB identity!
-                    if sop == kfrc_body::Simd128Op::Bitmask8 && mapped.len() == 1 {
-                        let resolve_local_slot = |f: &Function, mut v: ValueId| -> Option<u32> {
-                            for _ in 0..6 {
-                                if !v.is_valid() || v.index() >= f.insts.len() {
-                                    return None;
-                                }
-                                let r = f.inst(v);
-                                match r.op {
-                                    Opcode::SlotAddr => return Some(r.aux),
-                                    Opcode::Copy => v = ValueId(r.a),
-                                    Opcode::Cast
-                                        if matches!(
-                                            decode_cast(r.aux),
-                                            CastKind::PtrToPtr | CastKind::Transmute
-                                        ) =>
-                                    {
-                                        v = ValueId(r.a);
-                                    }
-                                    Opcode::FieldAddr if r.aux == 0 => v = ValueId(r.a),
-                                    _ => return None,
-                                }
-                            }
-                            None
-                        };
-                        let is_zero_rodata_ptr = |f: &Function, mut addr: ValueId, req_bytes: usize| -> bool {
-                            let mut total_off: i64 = 0;
-                            for _ in 0..6 {
-                                if !addr.is_valid() || addr.index() >= f.insts.len() {
-                                    return false;
-                                }
-                                let r = f.inst(addr);
-                                match r.op {
-                                    Opcode::Copy => addr = ValueId(r.a),
-                                    Opcode::Cast
-                                        if matches!(
-                                            decode_cast(r.aux),
-                                            CastKind::PtrToPtr | CastKind::Transmute
-                                        ) =>
-                                    {
-                                        addr = ValueId(r.a);
-                                    }
-                                    Opcode::FieldAddr => {
-                                        total_off = total_off.saturating_add(i64::from(r.aux));
-                                        addr = ValueId(r.a);
-                                    }
-                                    Opcode::SymbolAddr => {
-                                        let Some(sym) = f.symbols.get(r.aux as usize) else {
-                                            return false;
-                                        };
-                                        if total_off < 0 {
-                                            return false;
-                                        }
-                                        let off = total_off as usize;
-                                        return f.data_objects.iter().any(|o| {
-                                            o.symbol == *sym
-                                                && !o.writable
-                                                && !o.thread_local
-                                                && o.relocations.is_empty()
-                                                && off.checked_add(req_bytes).is_some_and(|end| {
-                                                    end <= o.bytes.len()
-                                                        && o.bytes[off..end].iter().all(|&b| b == 0)
-                                                })
-                                        });
-                                    }
-                                    Opcode::Const => {
-                                        let Some(&ConstData::SymbolAddress { symbol, addend }) =
-                                            f.consts.get(r.aux as usize)
-                                        else {
-                                            return false;
-                                        };
-                                        let Some(sym) = f.symbols.get(symbol.index()) else {
-                                            return false;
-                                        };
-                                        let off_i64 = total_off.saturating_add(addend);
-                                        if off_i64 < 0 {
-                                            return false;
-                                        }
-                                        let off = off_i64 as usize;
-                                        return f.data_objects.iter().any(|o| {
-                                            o.symbol == *sym
-                                                && !o.writable
-                                                && !o.thread_local
-                                                && o.relocations.is_empty()
-                                                && off.checked_add(req_bytes).is_some_and(|end| {
-                                                    end <= o.bytes.len()
-                                                        && o.bytes[off..end].iter().all(|&b| b == 0)
-                                                })
-                                        });
-                                    }
-                                    _ => return false,
-                                }
-                            }
-                            false
-                        };
-                        let req_bytes = if is_512 { 64usize } else { 32usize };
-                        let is_zero_wide_at = |f: &Function, bb_insts: &[ValueId], before_idx: usize, ptr_v: ValueId| -> bool {
-                            if is_zero_rodata_ptr(f, ptr_v, req_bytes) {
-                                return true;
-                            }
-                            let Some(z_slot) = resolve_local_slot(f, ptr_v) else {
-                                return false;
-                            };
-                            if f.slots.get(z_slot as usize).is_none_or(|s| s.size != req_bytes as u32) {
-                                return false;
-                            }
-                            let mut steps = 0usize;
-                            for &pv in bb_insts[..before_idx].iter().rev() {
-                                steps += 1;
-                                if steps > 24 {
-                                    break;
-                                }
-                                let pr = f.inst(pv);
-                                if pr.is_dead() {
-                                    continue;
-                                }
-                                match pr.op {
-                                    Opcode::SimdWide => {
-                                        let (p512, psop) = kfrc_cfg_ir::ir::decode_simd_wide(pr.aux);
-                                        if psop.is_bitmask() {
-                                            continue;
-                                        }
-                                        let pops = f.extra_slice(pr.a, pr.b);
-                                        if let Some(&pdst) = pops.first()
-                                            && resolve_local_slot(f, ValueId(pdst)) == Some(z_slot)
-                                        {
-                                            if p512 != is_512 {
-                                                return false;
-                                            }
-                                            if psop.splat_bits().is_some() && pops.len() >= 2 {
-                                                return const_scalar_of(f, ValueId(pops[1])) == Some(0);
-                                            }
-                                            if psop == kfrc_body::Simd128Op::BitXor
-                                                && pops.len() >= 3
-                                                && pops[1] == pops[2]
-                                            {
-                                                return true;
-                                            }
-                                            return false;
-                                        }
-                                    }
-                                    Opcode::CopyBytes => {
-                                        let pops = f.extra_slice(pr.a, pr.b);
-                                        if pops.len() >= 3
-                                            && resolve_local_slot(f, ValueId(pops[0])) == Some(z_slot)
-                                        {
-                                            let c_ok = const_scalar_of(f, ValueId(pops[2]))
-                                                .and_then(|c| c.checked_mul(u64::from(pr.aux)))
-                                                == Some(req_bytes as u64);
-                                            return c_ok && is_zero_rodata_ptr(f, ValueId(pops[1]), req_bytes);
-                                        }
-                                    }
-                                    Opcode::Store => {
-                                        if resolve_local_slot(f, ValueId(pr.a)) == Some(z_slot) {
-                                            return false;
-                                        }
-                                    }
-                                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
-                                        return false;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            false
-                        };
-                        if let Some(cmp_slot) = resolve_local_slot(out, ValueId(mapped[0]))
-                            && out
-                                .slots
-                                .get(cmp_slot as usize)
-                                .is_some_and(|s| s.size == req_bytes as u32)
-                        {
-                            let bb_insts = &out.blocks[bb.index()].insts;
-                            let mut found_replacement: Option<u32> = None;
-                            let mut steps = 0usize;
-                            for (rev_off, &pv) in bb_insts.iter().enumerate().rev() {
-                                steps += 1;
-                                if steps > 24 {
-                                    break;
-                                }
-                                let pr = out.inst(pv);
-                                if pr.is_dead() {
-                                    continue;
-                                }
-                                match pr.op {
-                                    Opcode::SimdWide => {
-                                        let (p512, psop) = kfrc_cfg_ir::ir::decode_simd_wide(pr.aux);
-                                        if psop.is_bitmask() {
-                                            continue;
-                                        }
-                                        let pops = out.extra_slice(pr.a, pr.b);
-                                        if let Some(&pdst) = pops.first()
-                                            && resolve_local_slot(out, ValueId(pdst)) == Some(cmp_slot)
-                                        {
-                                            if p512 == is_512 && pops.len() == 3 {
-                                                let cand_x = if psop == kfrc_body::Simd128Op::CmpGtS8
-                                                    && is_zero_wide_at(out, bb_insts, rev_off, ValueId(pops[1]))
-                                                {
-                                                    Some(pops[2])
-                                                } else if psop == kfrc_body::Simd128Op::CmpLtS8
-                                                    && is_zero_wide_at(out, bb_insts, rev_off, ValueId(pops[2]))
-                                                {
-                                                    Some(pops[1])
-                                                } else {
-                                                    None
-                                                };
-                                                if let Some(x_raw) = cand_x {
-                                                    // Verify `x_raw` was not clobbered between `rev_off` and now.
-                                                    let x_slot = resolve_local_slot(out, ValueId(x_raw));
-                                                    let x_safe = bb_insts[rev_off + 1..].iter().all(|&mv| {
-                                                        let mr = out.inst(mv);
-                                                        if mr.is_dead() {
-                                                            return true;
-                                                        }
-                                                        match mr.op {
-                                                            Opcode::SimdWide => {
-                                                                let (_, msop) =
-                                                                    kfrc_cfg_ir::ir::decode_simd_wide(mr.aux);
-                                                                if msop.is_bitmask() {
-                                                                    return true;
-                                                                }
-                                                                let mops = out.extra_slice(mr.a, mr.b);
-                                                                match (x_slot, mops.first().and_then(|&d| resolve_local_slot(out, ValueId(d)))) {
-                                                                    (Some(xs), Some(ds)) => xs != ds,
-                                                                    _ => false,
-                                                                }
-                                                            }
-                                                            Opcode::CopyBytes => {
-                                                                let mops = out.extra_slice(mr.a, mr.b);
-                                                                match (x_slot, mops.first().and_then(|&d| resolve_local_slot(out, ValueId(d)))) {
-                                                                    (Some(xs), Some(ds)) => xs != ds,
-                                                                    _ => false,
-                                                                }
-                                                            }
-                                                            Opcode::Store => {
-                                                                match (x_slot, resolve_local_slot(out, ValueId(mr.a))) {
-                                                                    (Some(xs), Some(ds)) => xs != ds,
-                                                                    _ => false,
-                                                                }
-                                                            }
-                                                            Opcode::Call
-                                                            | Opcode::CallIndirect
-                                                            | Opcode::InlineAsm => false,
-                                                            _ => true,
-                                                        }
-                                                    });
-                                                    if x_safe {
-                                                        found_replacement = Some(x_raw);
-                                                    }
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    Opcode::CopyBytes => {
-                                        let pops = out.extra_slice(pr.a, pr.b);
-                                        if pops.first().and_then(|&d| resolve_local_slot(out, ValueId(d)))
-                                            == Some(cmp_slot)
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Opcode::Store => {
-                                        if resolve_local_slot(out, ValueId(pr.a)) == Some(cmp_slot) {
-                                            break;
-                                        }
-                                    }
-                                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
-                                        break;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(x_raw) = found_replacement {
-                                mapped[0] = x_raw;
-                                let (new_start, new_len) = out.push_extra(&mapped);
-                                nrec.a = new_start;
-                                nrec.b = new_len;
-                                stats.constants_folded += 1;
-                            }
-                        }
-                    }
-                    if !sop.is_bitmask() {
-                        let dst_dom = mapped
-                            .first()
-                            .map(|&r| out.ptr_access_alias(ValueId(r)))
-                            .unwrap_or(AliasDomain::SHARED_UNKNOWN);
-                        let w_dom = if rec.alias.is_none() {
-                            AliasDomain::SHARED_UNKNOWN
-                        } else {
-                            rec.alias
-                        };
-                        mem_cache.retain(|_, cached| {
-                            !write_may_clobber_read(w_dom, cached.domain, *cur_escape)
-                                && (dst_dom.is_none()
-                                    || !write_may_clobber_read(
-                                        dst_dom,
-                                        cached.domain,
-                                        *cur_escape,
-                                    ))
-                        });
-                    }
                 }
                 let out_fact = if rec.op == Opcode::MakeVariant {
                     ValueFact::KnownVariant(rec.aux)
-                } else if rec.op == Opcode::SimdWide {
-                    let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                    if sop == kfrc_body::Simd128Op::Bitmask8 && !is_512 {
-                        ValueFact::UnsignedRange {
-                            min: 0,
-                            max: u64::from(u32::MAX),
-                        }
-                    } else {
-                        fact
-                    }
                 } else if rec.op == Opcode::Call && fact == ValueFact::Unknown {
                     let csym = &out.callees[nrec.aux as usize].symbol;
                     callees
@@ -2571,13 +2433,21 @@ pub(super) fn reduce_single_inst(
                         let mut cur = base;
                         for _ in 0..6 {
                             let crec = out.inst(cur);
-                            if crec.op == Opcode::Copy
-                                || (crec.op == Opcode::Cast
-                                    && matches!(
-                                        decode_cast(crec.aux),
-                                        CastKind::PtrToPtr | CastKind::Transmute
-                                    ))
+                            if crec.op == Opcode::Copy {
+                                if out.vec_width_bits(out.ty(ValueId(crec.a))).is_some() {
+                                    break;
+                                }
+                                cur = ValueId(crec.a);
+                            } else if crec.op == Opcode::Cast
+                                && matches!(
+                                    decode_cast(crec.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                )
                             {
+                                // Stage 2b: Never strip Transmute onto a Bank-1 `Vec*` for GPR ExtractWord!
+                                if out.vec_width_bits(out.ty(ValueId(crec.a))).is_some() {
+                                    break;
+                                }
                                 cur = ValueId(crec.a);
                             } else {
                                 break;

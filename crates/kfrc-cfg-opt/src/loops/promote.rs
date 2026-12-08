@@ -166,7 +166,7 @@ pub(super) fn run_loop_scalar_promote(
                     Opcode::BoundsCheck => {
                         loop_has_trap_or_call = true;
                     }
-                    Opcode::CopyBytes | Opcode::SimdWide => {
+                    Opcode::CopyBytes => {
                         bad_domains.insert(rec.alias);
                         for &raw in func.extra_slice(rec.a, rec.b) {
                             if (raw as usize) < func.insts.len() {
@@ -200,8 +200,10 @@ pub(super) fn run_loop_scalar_promote(
                         };
                         let is_float =
                             matches!(func.types.shape(val_ty), TypeShape::Float { .. });
+                        let vec_bits = func.vec_width_bits(val_ty);
                         let is_scalar = func.scalar_int_info(val_ty).is_some_and(|(b, _)| b <= 64)
                             || is_float
+                            || vec_bits.is_some()
                             || matches!(
                                 func.types.shape(val_ty),
                                 TypeShape::RawPointer { .. }
@@ -215,8 +217,10 @@ pub(super) fn run_loop_scalar_promote(
                             bad_domains.insert(dom_tag);
                             continue;
                         };
+                        let sz_ok = matches!(sz, 1 | 2 | 4 | 8)
+                            || (vec_bits.is_some() && matches!(sz, 16 | 32 | 64));
                         if !is_scalar
-                            || !matches!(sz, 1 | 2 | 4 | 8)
+                            || !sz_ok
                             || u32::try_from(total_off).is_err()
                             || root.index() >= def_block.len()
                             || !def_block[root.index()].is_valid()
@@ -235,10 +239,14 @@ pub(super) fn run_loop_scalar_promote(
                                 func.types.shape(existing.ty),
                                 TypeShape::Float { .. }
                             );
+                            let existing_vec = func.vec_width_bits(existing.ty);
                             let same_repr = existing.ty == val_ty
+                                || (vec_bits.is_some() && existing_vec == vec_bits)
                                 || (existing.size == sz
                                     && !is_float
                                     && !existing_is_float
+                                    && vec_bits.is_none()
+                                    && existing_vec.is_none()
                                     && (sz == 8
                                         || func.scalar_int_info(existing.ty)
                                             == func.scalar_int_info(val_ty)));

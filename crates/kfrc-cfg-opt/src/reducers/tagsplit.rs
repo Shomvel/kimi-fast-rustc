@@ -200,7 +200,8 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     | Opcode::Load
                     | Opcode::Escape
                     | Opcode::Assume
-                    | Opcode::ExtractWord => {
+                    | Opcode::ExtractWord
+                    | Opcode::VecUnary => {
                         rec.a = remap(ValueId(rec.a), &vmap).0;
                     }
                     Opcode::BinOp
@@ -212,7 +213,8 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     | Opcode::BoundsCheck
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
-                    | Opcode::PackWords => {
+                    | Opcode::PackWords
+                    | Opcode::VecBinOp => {
                         rec.a = remap(ValueId(rec.a), &vmap).0;
                         rec.b = remap(ValueId(rec.b), &vmap).0;
                     }
@@ -223,8 +225,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     }
                     Opcode::IntIntrinsic
                     | Opcode::FloatIntrinsic
-                    | Opcode::Simd128
-                    | Opcode::SimdWide
+                    | Opcode::VecOp3
                     | Opcode::MakeAggregate
                     | Opcode::MakeVariant
                     | Opcode::CopyBytes

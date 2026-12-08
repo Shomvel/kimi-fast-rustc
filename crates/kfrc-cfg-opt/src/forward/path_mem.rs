@@ -786,6 +786,11 @@ pub(super) fn fold_rodata_bytes(
     if byte_off < 0 {
         return None;
     }
+    // L16 + Stage 2b: Never fold Bank-1 SIMD vectors into scalar PackWords; keep vector
+    // `.rodata` loads as `Load(SymbolAddr)` (`AliasDomain::ReadOnlyConst` -> LICM hoists them).
+    if out.vec_width_bits(ty).is_some() || out.types.semantic().is_vector(ty) {
+        return None;
+    }
     let off = byte_off as usize;
 
     enum RodataFold {
@@ -883,21 +888,14 @@ pub(super) fn fold_rodata_bytes(
                 });
             }
             if sa.size > 8 && sa.size <= 16 {
-                let w0 = if let Some(el) = out.types.enum_layout(ty)
-                    && matches!(
-                        el.encoding,
-                        kfrc_body::TagEncoding::Direct { .. }
-                            | kfrc_body::TagEncoding::Niche { .. }
-                    )
-                    && let Some(tag_field) = el.tag
-                    && tag_field.offset == 0
-                {
-                    let tag_sz = out.types.size_align(tag_field.ty)?.size as usize;
-                    read_le(off, tag_sz)?
-                } else if matches!(
-                    out.types.shape(ty),
-                    TypeShape::Adt { .. } | TypeShape::Tuple(_)
-                ) && !out.types.enum_layout(ty).is_some()
+                // L16: Always read the full 8-byte low word (`w0`) for 9..=16B enums so payload
+                // bytes packed in bytes `1..8` alongside a 1/2/4-byte tag are never zeroed!
+                let w0 = if (out.types.enum_layout(ty).is_some()
+                    || matches!(
+                        out.types.shape(ty),
+                        TypeShape::Adt { .. } | TypeShape::Tuple(_)
+                    ))
+                    && !matches!(out.types.shape(ty), TypeShape::Simd { .. })
                 {
                     read_le(off, 8)?
                 } else {

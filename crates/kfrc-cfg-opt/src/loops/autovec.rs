@@ -62,7 +62,7 @@ pub(super) fn analyze_guardless_vectorizable_loops(
 /// Wave E4.1: Guardless SSE2 128-bit Loop Auto-Vectorization (`psadbw` byte-sum reductions
 /// and guardless `Unique`/`Frozen` contiguous elementwise maps).
 ///
-/// Transforms hot single-block `do-while` loops into a 16-byte/iter `Opcode::Simd128` vector
+/// Transforms hot single-block `do-while` loops into a 16-byte/iter `VecBinOp` vector
 /// loop with a dedicated `Goto` preheader (so `LoopXmmPlan` automatically pins vector
 /// accumulators & splats in `xmm8..=xmm15`!) and falls through to the original scalar tail
 /// loop for the remaining `< lanes` elements. Zero runtime alias guards are emitted because
@@ -93,13 +93,11 @@ pub(super) fn run_guardless_simd_autovec(
         TypeShape::Bool,
         Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
     );
-    // 16-byte SIMD vector type (non-`u128` so `legalize_i128` never splits `LoadXmm128`/`StoreXmm128`!).
-    let vec16_ty = func.types.intern(
-        TypeShape::Array {
-            element: u8_ty,
-            length: 16,
-        },
-        Some(kfrc_body::SizeAlign { size: 16, align: 1 }),
+    // 16-byte Bank-1 SIMD vector type (`TypeShape::Simd`, u8x16).
+    let vec16_ty = func.intern_simd_ty(u8_ty, 16);
+    let pair_u64_ty = func.types.intern(
+        TypeShape::Tuple(vec![u64_ty, u64_ty]),
+        Some(kfrc_body::SizeAlign { size: 16, align: 8 }),
     );
 
     for _pass in 0..4 {
@@ -179,8 +177,9 @@ pub(super) fn run_guardless_simd_autovec(
                        
                         | Opcode::SlotAddr
                         | Opcode::CopyBytes
-                        | Opcode::Simd128
-                        | Opcode::SimdWide
+                        | Opcode::VecUnary
+                        | Opcode::VecBinOp
+                        | Opcode::VecOp3
                         | Opcode::BoundsCheck
                 )
             });
@@ -443,24 +442,11 @@ pub(super) fn run_guardless_simd_autovec(
                     let iv0 = pre_init_args[iv_idx];
                     let acc0 = pre_init_args[acc_idx];
 
-                    // `vec_pre_bb`: build `zero_v = Simd128(Splat64, 0)` and jump to `vec_bb(iv0, zero_v)`.
-                    let zcid = func.add_const(ConstData::Scalar(0));
-                    let zero_s = func.append_inst(
-                        vec_pre_bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
-                        u64_ty,
-                        ValueFact::Const(0),
-                    );
-                    let (zs, zl) = func.push_extra(&[zero_s.0]);
+                    // `vec_pre_bb`: build `zero_v = Const(VecZero)` and jump to `vec_bb(iv0, zero_v)`.
+                    let zcid = func.add_const(ConstData::VecZero);
                     let zero_v = func.append_inst(
                         vec_pre_bb,
-                        InstRec::new(
-                            Opcode::Simd128,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd128(kfrc_body::Simd128Op::Splat64),
-                            zs,
-                            zl,
-                        ),
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
                         vec16_ty,
                         ValueFact::Unknown,
                     );
@@ -488,28 +474,26 @@ pub(super) fn run_guardless_simd_autovec(
                         vec16_ty,
                         ValueFact::Unknown,
                     );
-                    let (ps, pl) = func.push_extra(&[chunk.0, zero_v.0]);
                     let psad = func.append_inst(
                         vec_bb,
                         InstRec::new(
-                            Opcode::Simd128,
+                            Opcode::VecBinOp,
                             AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd128(kfrc_body::Simd128Op::PsadBw),
-                            ps,
-                            pl,
+                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::PsadBw),
+                            chunk.0,
+                            zero_v.0,
                         ),
                         vec16_ty,
                         ValueFact::Unknown,
                     );
-                    let (as_, al) = func.push_extra(&[v_acc.0, psad.0]);
                     let v_acc_next = func.append_inst(
                         vec_bb,
                         InstRec::new(
-                            Opcode::Simd128,
+                            Opcode::VecBinOp,
                             AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd128(kfrc_body::Simd128Op::Add64),
-                            as_,
-                            al,
+                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Add64),
+                            v_acc.0,
+                            psad.0,
                         ),
                         vec16_ty,
                         ValueFact::Unknown,
@@ -593,15 +577,27 @@ pub(super) fn run_guardless_simd_autovec(
                     // `vec_exit_bb(fin_iv, fin_vacc)`: horizontal sum + tail check.
                     let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
                     let fin_vacc = func.add_block_param(vec_exit_bb, vec16_ty);
+                    let fin_pair = func.append_inst(
+                        vec_exit_bb,
+                        InstRec::new(
+                            Opcode::Cast,
+                            AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
+                            fin_vacc.0,
+                            0,
+                        ),
+                        pair_u64_ty,
+                        ValueFact::Unknown,
+                    );
                     let lo64 = func.append_inst(
                         vec_exit_bb,
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, fin_vacc.0, 0),
+                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, fin_pair.0, 0),
                         acc_ty,
                         ValueFact::Unknown,
                     );
                     let hi64 = func.append_inst(
                         vec_exit_bb,
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, fin_vacc.0, 0),
+                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, fin_pair.0, 0),
                         acc_ty,
                         ValueFact::Unknown,
                     );
@@ -887,39 +883,33 @@ pub(super) fn run_guardless_simd_autovec(
                 func.blocks[vec_exit_bb.index()].loop_depth = outer_depth;
 
                 let splat_a = match op_a {
-                    MapOperand::InvScalar(sv) => {
-                        let (s, l) = func.push_extra(&[sv.0]);
-                        Some(func.append_inst(
-                            vec_pre_bb,
-                            InstRec::new(
-                                Opcode::Simd128,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_simd128(splat_op),
-                                s,
-                                l,
-                            ),
-                            vec16_ty,
-                            ValueFact::Unknown,
-                        ))
-                    }
+                    MapOperand::InvScalar(sv) => Some(func.append_inst(
+                        vec_pre_bb,
+                        InstRec::new(
+                            Opcode::VecUnary,
+                            AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_simd_op(splat_op),
+                            sv.0,
+                            0,
+                        ),
+                        vec16_ty,
+                        ValueFact::Unknown,
+                    )),
                     _ => None,
                 };
                 let splat_b = match op_b {
-                    MapOperand::InvScalar(sv) => {
-                        let (s, l) = func.push_extra(&[sv.0]);
-                        Some(func.append_inst(
-                            vec_pre_bb,
-                            InstRec::new(
-                                Opcode::Simd128,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_simd128(splat_op),
-                                s,
-                                l,
-                            ),
-                            vec16_ty,
-                            ValueFact::Unknown,
-                        ))
-                    }
+                    MapOperand::InvScalar(sv) => Some(func.append_inst(
+                        vec_pre_bb,
+                        InstRec::new(
+                            Opcode::VecUnary,
+                            AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_simd_op(splat_op),
+                            sv.0,
+                            0,
+                        ),
+                        vec16_ty,
+                        ValueFact::Unknown,
+                    )),
                     _ => None,
                 };
                 let vpre_args = func.push_edge_args(&[iv0]);
@@ -963,15 +953,14 @@ pub(super) fn run_guardless_simd_autovec(
                     }
                     MapOperand::InvScalar(_) => splat_b.unwrap(),
                 };
-                let (vs, vl) = func.push_extra(&[va.0, vb.0]);
                 let vres = func.append_inst(
                     vec_bb,
                     InstRec::new(
-                        Opcode::Simd128,
+                        Opcode::VecBinOp,
                         AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_simd128(simd_op),
-                        vs,
-                        vl,
+                        kfrc_cfg_ir::ir::encode_simd_op(simd_op),
+                        va.0,
+                        vb.0,
                     ),
                     vec16_ty,
                     ValueFact::Unknown,

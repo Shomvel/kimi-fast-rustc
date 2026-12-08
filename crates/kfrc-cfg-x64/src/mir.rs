@@ -203,10 +203,29 @@ pub enum AluOp {
 pub enum MAsmXmmIn {
     /// Load 32/64-bit scalar GPR into low lane of `xmm`.
     FromGpr { xmm: u8, src: Reg, is_f32: bool },
-    /// Move a Bank-1 `XmmOperand` (Float/Vec128) into physical `xmm`.
-    FromXmm { xmm: u8, src: XmmOperand },
-    /// Load 128-bit or 256-bit vector from `[rbp - slot_offset]` into `xmm`/`ymm`.
+    /// Move a Bank-1 `XmmOperand` (Float/Vec128/Vec256/Vec512) into physical `xmm`/`ymm`/`zmm`.
+    FromXmm { xmm: u8, src: XmmOperand, bytes: u8 },
+    /// Load 128-bit, 256-bit, or 512-bit vector from `[rbp - slot_offset]` into `xmm`/`ymm`/`zmm`.
     FromSlot { xmm: u8, slot_offset: i32, bytes: u8 },
+}
+
+/// Stack-passed call argument placed at `[rsp + offset]` before `call`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallStackArg {
+    /// 8-byte scalar/GPR stack argument at `[rsp + offset]`.
+    Gpr { val: Reg, offset: u32 },
+    /// 16/32/64-byte naturally aligned Bank-1 vector stack argument at `[rsp + offset]`.
+    Vec {
+        val: XmmOperand,
+        offset: u32,
+        bytes: u8,
+    },
+    /// `PassMode::IndirectOnStack` aggregate copied from `src_ptr` into `[rsp + offset]`.
+    ByVal {
+        src_ptr: Reg,
+        offset: u32,
+        bytes: u32,
+    },
 }
 
 /// XMM/YMM output target for `MInst::InlineAsm`.
@@ -306,8 +325,8 @@ pub enum MInst {
     CallDirect {
         symbol: String,
         args: Vec<Reg>,
-        /// Overflow 8-byte stack arguments placed at `[rsp + si*8]` (both >6 GPR and >8 XMM args).
-        stack_args: Vec<Reg>,
+        /// Overflow/stack-passed call arguments placed at `[rsp + offset]` (>6 GPR, >8 XMM/YMM/ZMM, `IndirectOnStack`).
+        stack_args: Vec<CallStackArg>,
         ret: Option<Reg>,
         ret2: Option<Reg>,
         /// Bank-1 XMM argument pairs `(phys_xmm_idx, src_operand)` (SysV `xmm0..7` or libm `xmm0..2`).
@@ -332,8 +351,8 @@ pub enum MInst {
     CallIndirect {
         target: Reg,
         args: Vec<Reg>,
-        /// Overflow 8-byte stack arguments placed at `[rsp + si*8]` (both >6 GPR and >8 XMM args).
-        stack_args: Vec<Reg>,
+        /// Overflow/stack-passed call arguments placed at `[rsp + offset]` (>6 GPR, >8 XMM/YMM/ZMM, `IndirectOnStack`).
+        stack_args: Vec<CallStackArg>,
         ret: Option<Reg>,
         ret2: Option<Reg>,
         /// Bank-1 XMM argument pairs `(phys_xmm_idx, src_operand)` (`xmm0..7`).
@@ -458,25 +477,46 @@ pub enum MInst {
         tmp2: Option<XmmOperand>,
         aux_xmm0: Option<XmmOperand>,
     },
+    /// Zero a 256-bit (`ymm`) / 512-bit (`zmm`) vector register (`vpxor xmm_dst, xmm_dst, xmm_dst`).
+    ZeroVecWide { dst: XmmOperand, is_512: bool },
     /// Native 256-bit (AVX2 `ymm`) / 512-bit (AVX-512 `zmm`) unaligned memory load.
-    LoadVecWide { reg: u8, mem: MemOp, is_512: bool },
-    /// AVX2 `vmovd xmm_dst, src32; vpbroadcastb ymm_dst, xmm_dst` (zero-STLF 256-bit byte splat).
-    BroadcastVec256 { dst: u8, src: Reg },
+    LoadVecWide {
+        reg: XmmOperand,
+        mem: MemOp,
+        is_512: bool,
+    },
+    /// Broadcast a 1/2/4/8-byte scalar GPR lane into a 256-bit (`ymm`) or 512-bit (`zmm`) vector.
+    BroadcastVecWide {
+        dst: XmmOperand,
+        src: Reg,
+        elem_bytes: u8,
+        is_512: bool,
+    },
     /// Native 256-bit (AVX2 `ymm`) / 512-bit (AVX-512 `zmm`) unaligned memory store.
-    StoreVecWide { mem: MemOp, reg: u8, is_512: bool },
+    StoreVecWide {
+        mem: MemOp,
+        reg: XmmOperand,
+        is_512: bool,
+    },
     /// Native 256-bit / 512-bit vector register-to-register move (`vmovdqa`/`vmovdqa64`).
-    MovVecWide { dst: u8, src: u8, is_512: bool },
+    MovVecWide {
+        dst: XmmOperand,
+        src: XmmOperand,
+        is_512: bool,
+    },
     /// Native 3-operand VEX (256-bit `ymm`) / EVEX (512-bit `zmm`) SIMD operation.
     /// When `rhs_mem` is `Some(mem)`, encodes the reg-mem form (`op dst, lhs, [mem]`),
     /// eliminating an intermediate `LoadVecWide` and freeing a scratch vector register!
+    /// Explicit `EarlyDef` `tmp` eliminates implicit `ymm0`/`ymm1` clobbers in `CmpGtU8`/`CmpLtU8`.
     SimdWideXmm {
         op: Simd128Op,
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
+        dst: XmmOperand,
+        lhs: XmmOperand,
+        rhs: XmmOperand,
         rhs_mem: Option<MemOp>,
         is_512: bool,
         bitmask_dst: Option<Reg>,
+        tmp: Option<XmmOperand>,
     },
     /// In-place assembled x86-64 inline assembly block (Issue #29 Part 1.2).
     InlineAsm {
@@ -543,6 +583,7 @@ impl MInst {
             | Self::FloatToIntXmm { .. }
             | Self::FloatUnaryXmm { .. }
             | Self::Simd128Xmm { .. }
+            | Self::ZeroVecWide { .. }
             | Self::MovVecWide { .. }
             | Self::ParallelCopyXmm(_)
             | Self::Jmp { .. }
@@ -560,7 +601,7 @@ impl MInst {
             | Self::BitOp { src, .. }
             | Self::Bswap { src, .. }
             | Self::RotateImm { src, .. }
-            | Self::BroadcastVec256 { src, .. } => f(*src),
+            | Self::BroadcastVecWide { src, .. } => f(*src),
             Self::RotateCl { src, cnt, .. } => {
                 f(*src);
                 f(*cnt);
@@ -618,8 +659,12 @@ impl MInst {
                 for &a in args {
                     f(a);
                 }
-                for &a in stack_args {
-                    f(a);
+                for sa in stack_args {
+                    match *sa {
+                        CallStackArg::Gpr { val, .. } => f(val),
+                        CallStackArg::ByVal { src_ptr, .. } => f(src_ptr),
+                        CallStackArg::Vec { .. } => {}
+                    }
                 }
             }
             Self::TailCallDirect { args, .. } => {
@@ -637,8 +682,12 @@ impl MInst {
                 for &a in args {
                     f(a);
                 }
-                for &a in stack_args {
-                    f(a);
+                for sa in stack_args {
+                    match *sa {
+                        CallStackArg::Gpr { val, .. } => f(val),
+                        CallStackArg::ByVal { src_ptr, .. } => f(src_ptr),
+                        CallStackArg::Vec { .. } => {}
+                    }
                 }
             }
             Self::InlineAsm { inputs, .. } => {
@@ -764,8 +813,9 @@ impl MInst {
             | Self::StoreFloat { .. }
             | Self::LoadXmm128 { .. }
             | Self::StoreXmm128 { .. }
+            | Self::ZeroVecWide { .. }
             | Self::LoadVecWide { .. }
-            | Self::BroadcastVec256 { .. }
+            | Self::BroadcastVecWide { .. }
             | Self::StoreVecWide { .. }
             | Self::MovVecWide { .. }
             | Self::FloatBinOpXmm { .. }
@@ -813,9 +863,40 @@ impl MInst {
                     f(*a0);
                 }
             }
-            Self::CallDirect { xmm_args, .. }
-            | Self::CallIndirect { xmm_args, .. }
-            | Self::TailCallDirect { xmm_args, .. } => {
+            Self::StoreVecWide { reg, .. } => f(*reg),
+            Self::MovVecWide { src, .. } => f(*src),
+            Self::SimdWideXmm {
+                op,
+                lhs,
+                rhs,
+                rhs_mem,
+                ..
+            } => {
+                f(*lhs);
+                if !op.is_unary() && !op.is_bitmask() && rhs_mem.is_none() {
+                    f(*rhs);
+                }
+            }
+            Self::CallDirect {
+                xmm_args,
+                stack_args,
+                ..
+            }
+            | Self::CallIndirect {
+                xmm_args,
+                stack_args,
+                ..
+            } => {
+                for &(_, x) in xmm_args {
+                    f(x);
+                }
+                for sa in stack_args {
+                    if let CallStackArg::Vec { val, .. } = *sa {
+                        f(val);
+                    }
+                }
+            }
+            Self::TailCallDirect { xmm_args, .. } => {
                 for &(_, x) in xmm_args {
                     f(x);
                 }
@@ -845,13 +926,17 @@ impl MInst {
     pub fn for_each_def_xmm(&self, mut f: impl FnMut(XmmOperand)) {
         match self {
             Self::ZeroXmm { dst }
+            | Self::ZeroVecWide { dst, .. }
             | Self::MovXmm { dst, .. }
+            | Self::MovVecWide { dst, .. }
+            | Self::BroadcastVecWide { dst, .. }
             | Self::LoadFloat { dst, .. }
             | Self::FloatBinOpXmm { dst, .. }
             | Self::FloatToFloatXmm { dst, .. }
             | Self::IntToFloatXmm { dst, .. }
             | Self::FloatUnaryXmm { dst, .. } => f(*dst),
             Self::MovToXmm { xmm, .. } | Self::LoadXmm128 { xmm, .. } => f(*xmm),
+            Self::LoadVecWide { reg, .. } => f(*reg),
             Self::MovHiToXmm { dst, tmp, .. } => {
                 f(*dst);
                 f(*tmp);
@@ -884,6 +969,16 @@ impl MInst {
                 }
                 if let Some(t2) = tmp2 {
                     f(*t2);
+                }
+            }
+            Self::SimdWideXmm {
+                op, dst, tmp, ..
+            } => {
+                if !op.is_bitmask() {
+                    f(*dst);
+                }
+                if let Some(t) = tmp {
+                    f(*t);
                 }
             }
             Self::CallDirect { xmm_rets, .. } | Self::CallIndirect { xmm_rets, .. } => {

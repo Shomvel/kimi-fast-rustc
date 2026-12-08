@@ -183,20 +183,9 @@ pub(super) fn inline_callee_partial_eval(
         return None;
     }
 
-    // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base!
-    let shared_base_len = if out.types.shares_base(&callee.types) {
-        out.types.base_len()
-    } else {
-        0
-    };
-    let mut ty_cache: Vec<Option<TyId>> = vec![
-        None;
-        if shared_base_len > 0 {
-            callee.types.overlay_len()
-        } else {
-            callee.types.total_len()
-        }
-    ];
+    // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base;
+    // otherwise `import_ty` caches and migrates all 14 RecordedTypes side tables atomically (L14 + L47).
+    let mut ty_cache: HashMap<TyId, TyId> = HashMap::default();
     // Propagate immutable non-TLS `.rodata` constants (<= 1024B, including relocated
     // `core::panic::Location` / filename strings / small lookup tables) from `callee` into `out`
     // so `try_fold_rodata_load`, `isel::is_zero_rodata_vec`, and cross-crate Thin-Import work
@@ -423,7 +412,7 @@ pub(super) fn inline_callee_partial_eval(
             let mut ensure_block =
                 |out: &mut Function,
                  cmap: &mut [ValueId],
-                 ty_cache: &mut [Option<TyId>],
+                 ty_cache: &mut HashMap<TyId, TyId>,
                  target_cbb: BlockId|
                  -> BlockId {
                     if let Some(existing) = cblock_map[target_cbb.index()] {
@@ -549,106 +538,10 @@ pub(super) fn inline_callee_partial_eval(
 pub(super) fn remap_ty(
     callee: &Function,
     out: &mut Function,
-    cache: &mut [Option<TyId>],
+    cache: &mut HashMap<TyId, TyId>,
     ty: TyId,
 ) -> TyId {
-    let shared_base = out.types.shares_base(&callee.types);
-    let base_len = if shared_base {
-        out.types.base_len()
-    } else {
-        0
-    };
-    if shared_base && ty.0 < base_len {
-        return ty;
-    }
-    let idx = (ty.0 - base_len) as usize;
-    if idx < cache.len()
-        && let Some(mapped) = cache[idx]
-    {
-        return mapped;
-    }
-    let shape = match callee.types.shape(ty) {
-        TypeShape::Tuple(elems) => {
-            let mapped = elems
-                .iter()
-                .map(|&e| remap_ty(callee, out, cache, e))
-                .collect();
-            TypeShape::Tuple(mapped)
-        }
-        TypeShape::Array { element, length } => TypeShape::Array {
-            element: remap_ty(callee, out, cache, *element),
-            length: *length,
-        },
-        TypeShape::Slice { element } => TypeShape::Slice {
-            element: remap_ty(callee, out, cache, *element),
-        },
-        TypeShape::Reference {
-            mutability,
-            pointee,
-        } => TypeShape::Reference {
-            mutability: *mutability,
-            pointee: remap_ty(callee, out, cache, *pointee),
-        },
-        TypeShape::RawPointer {
-            mutability,
-            pointee,
-        } => TypeShape::RawPointer {
-            mutability: *mutability,
-            pointee: remap_ty(callee, out, cache, *pointee),
-        },
-        TypeShape::PlaceAddress { pointee } => TypeShape::PlaceAddress {
-            pointee: remap_ty(callee, out, cache, *pointee),
-        },
-        other => other.clone(),
-    };
-    let layout = callee.types.size_align(ty);
-    let new_ty = out.types.intern(shape, layout);
-    if idx < cache.len() {
-        cache[idx] = Some(new_ty);
-    }
-    // Copy aggregate/enum facts when not already present in caller's type table.
-    if !out.types.aggregate(new_ty).is_some()
-        && let Some(agg) = callee.types.aggregate(ty)
-    {
-        let mapped_agg = AggregateLayout {
-            fields: agg
-                .fields
-                .iter()
-                .map(|fl| FieldLayout {
-                    ty: remap_ty(callee, out, cache, fl.ty),
-                    offset: fl.offset,
-                })
-                .collect(),
-            variants: agg
-                .variants
-                .iter()
-                .map(|vf| {
-                    vf.iter()
-                        .map(|fl| FieldLayout {
-                            ty: remap_ty(callee, out, cache, fl.ty),
-                            offset: fl.offset,
-                        })
-                        .collect()
-                })
-                .collect(),
-        };
-        out.types.record_aggregate(new_ty, mapped_agg);
-    }
-    if !out.types.enum_layout(new_ty).is_some()
-        && let Some(el) = callee.types.enum_layout(ty)
-    {
-        let mut el_cloned = el.clone();
-        if let Some(tag) = &mut el_cloned.tag {
-            tag.ty = remap_ty(callee, out, cache, tag.ty);
-        }
-        out.types.enums.insert(new_ty, el_cloned);
-    }
-    if out.types.semantic_discriminants(new_ty).is_none()
-        && let Some(discs) = callee.types.semantic_discriminants(ty)
-    {
-        out.types.record_semantic_enum(new_ty, discs.to_vec());
-    }
-    new_ty
+    out.types.import_ty(&callee.types, ty, cache)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -660,7 +553,7 @@ pub(super) fn reduce_inlined_inst(
     slot_base: u32,
     alias_map: &[AliasDomain; 256],
     cmap: &[ValueId],
-    ty_cache: &mut [Option<TyId>],
+    ty_cache: &mut HashMap<TyId, TyId>,
     gvn: &mut HashMap<GvnKey, ValueId>,
     mem_cache: &mut HashMap<MemLocKey, CachedMemVal>,
     esc: &mut EscapeState,
@@ -696,6 +589,10 @@ pub(super) fn reduce_inlined_inst(
                     }
                 }
                 ConstData::ZeroSized => ConstData::ZeroSized,
+                ConstData::VecZero => {
+                    is_wide_scalar = true;
+                    ConstData::VecZero
+                }
                 ConstData::SymbolAddress { symbol, addend } => {
                     let new_sym = out.intern_symbol(&callee.symbols[symbol.index()]);
                     ConstData::SymbolAddress {
@@ -742,7 +639,7 @@ pub(super) fn reduce_inlined_inst(
                 callee.fact(cv),
             );
         }
-        Opcode::FloatIntrinsic | Opcode::Simd128 => {
+        Opcode::FloatIntrinsic | Opcode::VecOp3 => {
             let mapped_ops: Vec<u32> = callee
                 .extra_slice(rec.a, rec.b)
                 .iter()
@@ -845,7 +742,7 @@ fn try_inline_tiny_leaf_call(
     out_bb: BlockId,
     cv: ValueId,
     cmap: &[ValueId],
-    ty_cache: &mut [Option<TyId>],
+    ty_cache: &mut HashMap<TyId, TyId>,
     gvn: &mut HashMap<GvnKey, ValueId>,
     esc: &mut EscapeState,
     callees: &dyn CalleeProvider,

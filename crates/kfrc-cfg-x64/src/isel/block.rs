@@ -18,12 +18,14 @@ impl<'a> IselCtx<'a> {
             let mut reg_entries: Vec<(Reg, Reg)> = Vec::new();
             let mut xmm_entries: Vec<(XmmOperand, XmmOperand)> = Vec::new();
             let mut xmm_to_gpr_entries: Vec<(VReg, VReg, bool)> = Vec::new();
+            let mut xmm_vec128_to_gpr_entries: Vec<(VReg, VReg, VReg)> = Vec::new();
             let mut stack_gpr_entries: Vec<(VReg, i32)> = Vec::new();
             let mut stack_float_entries: Vec<(VReg, i32, bool)> = Vec::new();
-            let mut stack_vec128_entries: Vec<(VReg, i32)> = Vec::new();
+            let mut stack_vec_entries: Vec<(VReg, i32, u8)> = Vec::new();
+            let mut stack_byval_entries: Vec<(VReg, i32)> = Vec::new();
             let mut abi_reg_idx = 0usize;
             let mut abi_xmm_idx = 0u8;
-            let mut stack_slot_idx = 0i32;
+            let mut stack_off = 0u32;
             for (i, &pv) in self.func.param_values.iter().enumerate() {
                 let mode = self
                     .func
@@ -45,22 +47,58 @@ impl<'a> IselCtx<'a> {
                         }
                         continue;
                     }
-                    PassMode::Vector { bytes: 16 } => {
+                    PassMode::IndirectOnStack => {
+                        let (size, align) = self.indirect_on_stack_layout(self.func.ty(pv));
+                        stack_off = align_up(stack_off, align);
+                        if live {
+                            let dst = self.vreg_of(pv);
+                            stack_byval_entries.push((dst, 16 + stack_off as i32));
+                        }
+                        stack_off += align_up(size, 8);
+                    }
+                    PassMode::Vector { bytes } => {
+                        let is_native_vec =
+                            self.vec_class_of_ty(self.func.ty(pv)).is_some() || bytes != 16;
                         if abi_xmm_idx < 8 {
                             if live {
-                                let dst_x = self.vec128_vreg_of(pv);
-                                xmm_entries.push((
-                                    XmmOperand::Virt(dst_x),
-                                    XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                ));
+                                if is_native_vec {
+                                    let dst_x = self.vreg_of(pv);
+                                    xmm_entries.push((
+                                        XmmOperand::Virt(dst_x),
+                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                    ));
+                                } else {
+                                    let lo = self.vreg_of(pv);
+                                    let hi = self.val_to_vreg_hi[pv.index()].unwrap_or_else(|| {
+                                        let h = self.alloc_vreg();
+                                        self.val_to_vreg_hi[pv.index()] = Some(h);
+                                        h
+                                    });
+                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                                    xmm_entries.push((
+                                        XmmOperand::Virt(tmp_x),
+                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
+                                    ));
+                                    xmm_vec128_to_gpr_entries.push((lo, hi, tmp_x));
+                                }
                             }
                             abi_xmm_idx += 1;
                         } else {
+                            let align = u32::from(bytes).max(16);
+                            stack_off = align_up(stack_off, align);
                             if live {
-                                let dst_x = self.vec128_vreg_of(pv);
-                                stack_vec128_entries.push((dst_x, 16 + stack_slot_idx * 8));
+                                if is_native_vec {
+                                    let dst_x = self.vreg_of(pv);
+                                    stack_vec_entries.push((dst_x, 16 + stack_off as i32, bytes));
+                                } else {
+                                    let lo = self.vreg_of(pv);
+                                    stack_gpr_entries.push((lo, 16 + stack_off as i32));
+                                    if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
+                                        stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
+                                    }
+                                }
                             }
-                            stack_slot_idx += 2;
+                            stack_off += u32::from(bytes);
                         }
                     }
                     PassMode::Cast(cast) => {
@@ -124,17 +162,19 @@ impl<'a> IselCtx<'a> {
                             }
                         } else {
                             if cast.lanes[0].is_some() {
+                                stack_off = align_up(stack_off, 8);
                                 if live {
                                     let dst = self.vreg_of(pv);
-                                    stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                    stack_gpr_entries.push((dst, 16 + stack_off as i32));
                                 }
-                                stack_slot_idx += 1;
+                                stack_off += 8;
                             }
                             if cast.lanes[1].is_some() {
+                                stack_off = align_up(stack_off, 8);
                                 if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + stack_slot_idx * 8));
+                                    stack_gpr_entries.push((hi, 16 + stack_off as i32));
                                 }
-                                stack_slot_idx += 1;
+                                stack_off += 8;
                             }
                         }
                     }
@@ -162,19 +202,20 @@ impl<'a> IselCtx<'a> {
                             }
                             abi_xmm_idx += 1;
                         } else {
+                            stack_off = align_up(stack_off, 8);
                             if live {
                                 let dst = self.vreg_of(pv);
                                 if self.is_float_val(pv) {
                                     stack_float_entries.push((
                                         dst,
-                                        16 + stack_slot_idx * 8,
+                                        16 + stack_off as i32,
                                         bits == 32,
                                     ));
                                 } else {
-                                    stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                    stack_gpr_entries.push((dst, 16 + stack_off as i32));
                                 }
                             }
-                            stack_slot_idx += 1;
+                            stack_off += 8;
                         }
                     }
                     PassMode::ScalarPair(p) => {
@@ -226,14 +267,15 @@ impl<'a> IselCtx<'a> {
                                 abi_reg_idx += 1;
                             }
                         } else {
+                            stack_off = align_up(stack_off, 8);
                             if live {
                                 let dst = self.vreg_of(pv);
-                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
                                 if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + (stack_slot_idx + 1) * 8));
+                                    stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
                                 }
                             }
-                            stack_slot_idx += 2;
+                            stack_off += 16;
                         }
                     }
                     PassMode::Pair
@@ -258,14 +300,15 @@ impl<'a> IselCtx<'a> {
                             }
                             abi_reg_idx += 2;
                         } else {
+                            stack_off = align_up(stack_off, 8);
                             if live {
                                 let dst = self.vreg_of(pv);
-                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
                                 if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + (stack_slot_idx + 1) * 8));
+                                    stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
                                 }
                             }
-                            stack_slot_idx += 2;
+                            stack_off += 16;
                         }
                     }
                     PassMode::Direct if self.is_128_int(self.func.ty(pv)).is_some() => {
@@ -285,29 +328,32 @@ impl<'a> IselCtx<'a> {
                             }
                             abi_reg_idx += 2;
                         } else {
+                            stack_off = align_up(stack_off, 8);
                             if live {
                                 let dst = self.vreg_of(pv);
-                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
+                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
                                 if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + (stack_slot_idx + 1) * 8));
+                                    stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
                                 }
                             }
-                            stack_slot_idx += 2;
+                            stack_off += 16;
                         }
                     }
                     _ => {
-                        if live {
-                            let dst = self.vreg_of(pv);
-                            if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                                reg_entries.push((Reg::Virt(dst), Reg::Phys(PReg::from_u8(pr))));
-                            } else {
-                                stack_gpr_entries.push((dst, 16 + stack_slot_idx * 8));
-                            }
-                        }
                         if abi_reg_idx < SYSV_ARG_REGS.len() {
+                            if live {
+                                let dst = self.vreg_of(pv);
+                                let pr = SYSV_ARG_REGS[abi_reg_idx];
+                                reg_entries.push((Reg::Virt(dst), Reg::Phys(PReg::from_u8(pr))));
+                            }
                             abi_reg_idx += 1;
                         } else {
-                            stack_slot_idx += 1;
+                            stack_off = align_up(stack_off, 8);
+                            if live {
+                                let dst = self.vreg_of(pv);
+                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
+                            }
+                            stack_off += 8;
                         }
                     }
                 }
@@ -325,6 +371,19 @@ impl<'a> IselCtx<'a> {
                     is_f32,
                 });
             }
+            for (lo, hi, tmp_x) in xmm_vec128_to_gpr_entries {
+                let scratch = self.alloc_xmm_vreg(RegClass::Vec128);
+                out.push(MInst::MovFromXmm {
+                    dst: Reg::Virt(lo),
+                    xmm: XmmOperand::Virt(tmp_x),
+                    is_f32: false,
+                });
+                out.push(MInst::MovHiFromXmm {
+                    dst: Reg::Virt(hi),
+                    xmm: XmmOperand::Virt(tmp_x),
+                    tmp: XmmOperand::Virt(scratch),
+                });
+            }
             for (dst, disp) in stack_gpr_entries {
                 out.push(MInst::Load {
                     dst: Reg::Virt(dst),
@@ -339,9 +398,24 @@ impl<'a> IselCtx<'a> {
                     is_f32,
                 });
             }
-            for (dst, disp) in stack_vec128_entries {
-                out.push(MInst::LoadXmm128 {
-                    xmm: XmmOperand::Virt(dst),
+            for (dst, disp, bytes) in stack_vec_entries {
+                let mem = MemOp::base_disp(Reg::Phys(PReg::Rbp), disp);
+                if bytes <= 16 {
+                    out.push(MInst::LoadXmm128 {
+                        xmm: XmmOperand::Virt(dst),
+                        mem,
+                    });
+                } else {
+                    out.push(MInst::LoadVecWide {
+                        reg: XmmOperand::Virt(dst),
+                        mem,
+                        is_512: bytes >= 64,
+                    });
+                }
+            }
+            for (dst, disp) in stack_byval_entries {
+                out.push(MInst::Lea {
+                    dst: Reg::Virt(dst),
                     mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
                 });
             }
@@ -483,8 +557,7 @@ impl<'a> IselCtx<'a> {
             let rec = self.func.inst(v);
             if !rec.is_dead()
                 && rec.op == Opcode::Select
-                && !self.is_float_val(v)
-                && !self.is_vec128_val(v)
+                && !self.is_bank1_val(v)
                 && self
                     .func
                     .types
@@ -682,32 +755,83 @@ impl<'a> IselCtx<'a> {
             }
         }
 
-        let skipped_test_and = fused_test_and.map(|t| t.0);
-        self.cur_block_is_cold = block.is_cold;
-        self.cur_loop_vec_plan = self.block_to_vec_plan.get(&bb).copied();
-        self.vec_slots.clear();
-        self.vec_slot_last_use.clear();
-        if self.uses_avx2 || self.uses_avx512 {
-            for (pos, &v) in block.insts.iter().enumerate() {
-                let rec = self.func.inst(v);
-                if rec.is_dead() {
-                    continue;
+        // Detect safe same-block `Load + VecBinOp(256/512) -> SimdWideXmm { rhs_mem }` fusion:
+        // ONLY when the Load is in the same block, single-use, exact matching width, and has ZERO
+        // intervening memory-writing/effectful instructions between the Load and the VecBinOp!
+        let mut fused_vec_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
+        for (pi, &v) in block.insts.iter().enumerate() {
+            let rec = self.func.inst(v);
+            if rec.is_dead() || rec.op != Opcode::VecBinOp {
+                continue;
+            }
+            let width_bits = self.func.vec_width_bits(self.func.ty(v)).unwrap_or(0);
+            if width_bits != 256 && width_bits != 512 {
+                continue;
+            }
+            let sop = decode_simd128(rec.aux);
+            if sop.is_unary()
+                || sop.is_bitmask()
+                || matches!(
+                    sop,
+                    Simd128Op::CmpLtS8
+                        | Simd128Op::CmpLtS16
+                        | Simd128Op::CmpLtS32
+                        | Simd128Op::CmpLtU8
+                        | Simd128Op::CmpGtU8
+                )
+            {
+                continue;
+            }
+            let lhs_id = ValueId(rec.a);
+            let rhs_id = ValueId(rec.b);
+            let can_fuse_vec = |cand: ValueId, skipped: &HashMap<ValueId, ()>| -> bool {
+                let lrec = self.func.inst(cand);
+                if lrec.is_dead()
+                    || lrec.op != Opcode::Load
+                    || lrec.uses != 1
+                    || skipped.contains_key(&cand)
+                    || self.func.vec_width_bits(self.func.ty(cand)) != Some(width_bits)
+                {
+                    return false;
                 }
-                self.func.for_each_operand(v, |op| {
-                    if let Some((si, _)) = self.slot_info_of(op)
-                        && self
-                            .slot_dead_at_block_exit
-                            .get(si)
-                            .copied()
-                            .unwrap_or(false)
-                    {
-                        self.vec_slot_last_use.insert(si, pos);
-                    }
-                });
+                if let Some(&lpos) = inst_pos.get(&cand)
+                    && lpos < pi
+                    && !has_mem_write_between(lpos, pi)
+                {
+                    return true;
+                }
+                false
+            };
+            let is_comm = matches!(
+                sop,
+                Simd128Op::BitAnd
+                    | Simd128Op::BitOr
+                    | Simd128Op::BitXor
+                    | Simd128Op::Add8
+                    | Simd128Op::Add16
+                    | Simd128Op::Add32
+                    | Simd128Op::Add64
+                    | Simd128Op::CmpEq8
+                    | Simd128Op::CmpEq16
+                    | Simd128Op::CmpEq32
+                    | Simd128Op::CmpEq64
+                    | Simd128Op::MinU8
+                    | Simd128Op::MaxU8
+                    | Simd128Op::MinS8
+                    | Simd128Op::MaxS8
+            );
+            if can_fuse_vec(rhs_id, &skipped_loads) {
+                fused_vec_loads.insert(v, (rhs_id, false));
+                skipped_loads.insert(rhs_id, ());
+            } else if is_comm && can_fuse_vec(lhs_id, &skipped_loads) {
+                fused_vec_loads.insert(v, (lhs_id, true));
+                skipped_loads.insert(lhs_id, ());
             }
         }
-        for (pos, &v) in block.insts.iter().enumerate() {
-            self.cur_inst_pos = pos;
+
+        let skipped_test_and = fused_test_and.map(|t| t.0);
+        self.cur_block_is_cold = block.is_cold;
+        for &v in &block.insts {
             let rec = self.func.inst(v);
             if rec.is_dead()
                 || Some(v) == fused_cmp_val
@@ -718,94 +842,17 @@ impl<'a> IselCtx<'a> {
             {
                 continue;
             }
-            if !self.vec_slots.is_empty() {
-                match rec.op {
-                    Opcode::SimdWide
-                    | Opcode::CopyBytes
-                    | Opcode::Const
-                    | Opcode::SlotAddr
-                    | Opcode::FieldAddr
-                    | Opcode::IndexAddr
-                    | Opcode::Copy
-                    | Opcode::BinOp
-                    | Opcode::UnaryOp
-                    | Opcode::Cast
-                    | Opcode::Select
-                    | Opcode::IntIntrinsic
-                    | Opcode::SymbolAddr
-                    | Opcode::TlsAddr
-                    | Opcode::Assume
-                    | Opcode::BoundsCheck => {}
-                    Opcode::Load => {
-                        if let Some((_, so)) = self.slot_info_of(ValueId(rec.a)) {
-                            let bytes = kfrc_cfg_ir::summary::mem_access_bytes(self.func, self.func.ty(v))
-                                .max(1) as i32;
-                            self.flush_overlapping_vec_slots(so + rec.aux as i32, bytes, &mut out);
-                        } else {
-                            self.flush_escaped_vec_slots(&mut out, false);
-                        }
-                    }
-                    Opcode::Store => {
-                        if let Some((_, so)) = self.slot_info_of(ValueId(rec.a)) {
-                            let bytes = kfrc_cfg_ir::summary::mem_access_bytes(
-                                self.func,
-                                self.func.ty(ValueId(rec.b)),
-                            )
-                            .max(1) as i32;
-                            self.flush_overlapping_vec_slots(so + rec.aux as i32, bytes, &mut out);
-                        } else {
-                            self.flush_escaped_vec_slots(&mut out, true);
-                        }
-                    }
-                    _ => {
-                        self.flush_all_vec_slots(&mut out);
-                    }
-                }
-            }
             if let Some(&cmp_v) = fused_select_cmps.get(&v) {
                 self.lower_fused_select(v, cmp_v, fused_cmp_loads.get(&cmp_v).copied(), &mut out);
                 continue;
             }
-            self.lower_inst(v, fused_cmp_loads.get(&v).copied(), &mut out);
+            self.lower_inst(
+                v,
+                fused_cmp_loads.get(&v).copied(),
+                fused_vec_loads.get(&v).copied(),
+                &mut out,
+            );
         }
-        self.flush_vec_slots_at_exit(&mut out);
-
-        // If `bb` is the preheader of a loop-resident `YMM`/`ZMM` plan, preload all pinned
-        // loop vector slots & RO loop-invariant vectors into `ymm/zmm8..=15` ONCE before
-        // entering the loop header!
-        if let Some(&pi) = self.preheader_to_vec_plan.get(&bb) {
-            let slots = self.loop_vec_plans[pi].slots.clone();
-            let ro_loads = self.loop_vec_plans[pi].ro_loads.clone();
-            for s in slots {
-                out.push(MInst::LoadVecWide {
-                    reg: s.reg,
-                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
-                    is_512: s.is_512,
-                });
-            }
-            for ro in ro_loads {
-                let mem = self.select_mem_op(ro.base, ro.byte_off);
-                out.push(MInst::LoadVecWide {
-                    reg: ro.reg,
-                    mem,
-                    is_512: ro.is_512,
-                });
-            }
-        }
-        // Disable fallthrough to an exit block when `bb` is inside a loop-resident vector plan
-        // with written pinned slots so the exit edge routes cleanly through the writeback block!
-        let cur_plan_needs_wb = self
-            .cur_loop_vec_plan
-            .is_some_and(|pi| self.loop_vec_plans[pi].has_written);
-        let fallthrough = if let Some(pi) = self.cur_loop_vec_plan
-            && cur_plan_needs_wb
-            && fallthrough.is_some_and(|fb| !self.loop_vec_plans[pi].hot_blocks.contains(&fb))
-        {
-            None
-        } else {
-            fallthrough
-        };
-        let extra_start = self.extra_blocks.len();
 
         if let Some(tv) = tail_call_inst {
             let trec = self.func.inst(tv);
@@ -853,8 +900,6 @@ impl<'a> IselCtx<'a> {
                 fused_cmp_loads: &fused_cmp_loads,
                 fused_test_and,
                 suppress_trap_after_diverge_call,
-                cur_plan_needs_wb,
-                extra_start,
             },
             out,
         )

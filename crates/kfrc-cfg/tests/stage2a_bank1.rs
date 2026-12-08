@@ -916,10 +916,18 @@ fn test_stage2a_bank1_simd128_loop_stays_in_xmm() {
         },
         Some(SizeAlign { size: 8, align: 8 }),
     );
-    let u128_ty = types.intern(
+    let u8_ty = types.intern(
         TypeShape::Int {
-            width: IntegerWidth::W128,
+            width: IntegerWidth::W8,
             signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let vec128_ty = types.intern(
+        TypeShape::Simd {
+            element: u8_ty,
+            lanes: 16,
+            nominal: None,
         },
         Some(SizeAlign { size: 16, align: 16 }),
     );
@@ -941,16 +949,16 @@ fn test_stage2a_bank1_simd128_loop_stays_in_xmm() {
     );
     let p_init = f.alloc_inst(
         InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0),
-        u128_ty,
+        vec128_ty,
         ValueFact::Unknown,
     );
     let p_step = f.alloc_inst(
         InstRec::new(Opcode::Param, AliasDomain::NONE, 2, 0, 0),
-        u128_ty,
+        vec128_ty,
         ValueFact::Unknown,
     );
     f.param_values = vec![p_n, p_init, p_step];
-    f.param_tys = vec![u64_ty, u128_ty, u128_ty];
+    f.param_tys = vec![u64_ty, vec128_ty, vec128_ty];
 
     let bb0 = f.new_block();
     let bb_hdr = f.new_block();
@@ -971,7 +979,7 @@ fn test_stage2a_bank1_simd128_loop_stays_in_xmm() {
     });
 
     let bp_i = f.add_block_param(bb_hdr, u64_ty);
-    let bp_acc = f.add_block_param(bb_hdr, u128_ty);
+    let bp_acc = f.add_block_param(bb_hdr, vec128_ty);
     let cond = f.append_inst(
         bb_hdr,
         InstRec::new(
@@ -1015,17 +1023,16 @@ fn test_stage2a_bank1_simd128_loop_stays_in_xmm() {
         u64_ty,
         ValueFact::Unknown,
     );
-    let add_args = f.push_extra(&[bp_acc.0, p_step.0]);
     let next_acc = f.append_inst(
         bb_body,
         InstRec::new(
-            Opcode::Simd128,
+            Opcode::VecBinOp,
             AliasDomain::NONE,
             encode_simd128(Simd128Op::Add8),
-            add_args.0,
-            add_args.1,
+            bp_acc.0,
+            p_step.0,
         ),
-        u128_ty,
+        vec128_ty,
         ValueFact::Unknown,
     );
     let back_args = f.push_edge_args(&[next_i, next_acc]);
@@ -1034,15 +1041,14 @@ fn test_stage2a_bank1_simd128_loop_stays_in_xmm() {
         args: back_args,
     });
 
-    let bm_args = f.push_extra(&[bp_acc.0]);
     let bm = f.append_inst(
         bb_exit,
         InstRec::new(
-            Opcode::Simd128,
+            Opcode::VecUnary,
             AliasDomain::NONE,
             encode_simd128(Simd128Op::Bitmask8),
-            bm_args.0,
-            bm_args.1,
+            bp_acc.0,
+            0,
         ),
         u64_ty,
         ValueFact::Unknown,

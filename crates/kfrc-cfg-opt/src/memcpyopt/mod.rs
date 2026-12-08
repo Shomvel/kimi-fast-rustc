@@ -21,7 +21,7 @@ mod store_merge;
 pub use self::inplace_nrvo::run_straight_line_overwrite_dse;
 pub use self::store_merge::run_store_merge;
 use self::copy_fwd::{run_copy_forwarding, run_dead_slot_write_dse};
-use self::inplace_nrvo::{run_narrow_and_inplace_copies, run_simd_wide_build_in_place, run_sret_nrvo};
+use self::inplace_nrvo::{run_narrow_and_inplace_copies, run_sret_nrvo};
 use self::store_merge::run_splat_store_coalesce;
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
@@ -60,7 +60,6 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
         run_copy_forwarding(func, &mut stats);
         run_dead_slot_write_dse(func, &mut stats);
         run_sret_nrvo(func, &mut stats);
-        run_simd_wide_build_in_place(func, &mut stats);
         run_narrow_and_inplace_copies(func, &mut stats);
         run_dead_slot_write_dse(func, &mut stats);
     } else if !func.slots.is_empty() {

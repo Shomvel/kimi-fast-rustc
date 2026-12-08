@@ -303,12 +303,6 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                         local_writes = true;
                     }
                 }
-                Opcode::SimdWide => {
-                    let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
-                    if !sop.is_bitmask() && !rec.alias.is_local() {
-                        local_writes = true;
-                    }
-                }
                 Opcode::HeapAlloc | Opcode::HeapFree => {
                     local_writes = true;
                 }
@@ -370,10 +364,17 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                 Opcode::Escape => {
                     local_captured |= origin_of(&param_origin, rec.a);
                 }
-                Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::Simd128 => {
+                Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::VecOp3 => {
                     for &raw in func.extra_slice(rec.a, rec.b) {
                         local_captured |= origin_of(&param_origin, raw);
                     }
+                }
+                Opcode::VecUnary => {
+                    local_captured |= origin_of(&param_origin, rec.a);
+                }
+                Opcode::VecBinOp => {
+                    local_captured |=
+                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
                 }
                 Opcode::Param
                 | Opcode::BlockParam
@@ -526,7 +527,7 @@ impl FunctionSummary {
                         kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem => 3,
                         _ => 1,
                     },
-                    Opcode::Simd128 | Opcode::SimdWide => 1,
+                    Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => 1,
                     _ => 1,
                 };
                 if block.is_cold {
@@ -543,7 +544,7 @@ impl FunctionSummary {
                         if !is_free {
                             loop_body_insts += 1;
                         }
-                        if matches!(rec.op, Opcode::Simd128 | Opcode::SimdWide) {
+                        if matches!(rec.op, Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3) {
                             loop_has_simd = true;
                         }
                     }
@@ -1250,7 +1251,10 @@ impl ShapeKey {
                 if let Some(sa) = func.types.size_align(func.ty(pv)) {
                     feed!(sa);
                 }
-                if let Some((bits, signed)) = func.scalar_int_info(func.ty(pv)) {
+                if let Some(bits) = func.vec_width_bits(func.ty(pv)) {
+                    feed!(3u8);
+                    feed!(bits);
+                } else if let Some((bits, signed)) = func.scalar_int_info(func.ty(pv)) {
                     feed!(1u8);
                     feed!(bits);
                     feed!(signed);
@@ -1361,7 +1365,10 @@ impl ShapeKey {
                 if let Some(sa) = func.types.size_align(func.ty(v)) {
                     feed!(sa);
                 }
-                if let Some((bits, signed)) = func.scalar_int_info(func.ty(v)) {
+                if let Some(bits) = func.vec_width_bits(func.ty(v)) {
+                    feed!(3u8);
+                    feed!(bits);
+                } else if let Some((bits, signed)) = func.scalar_int_info(func.ty(v)) {
                     feed!(1u8);
                     feed!(bits);
                     feed!(signed);
@@ -1577,6 +1584,9 @@ impl CodeCache {
 /// Exact byte width that `isel.rs` loads or stores for `ty` (shared single source of truth
 /// for both ISel and parameterized function merging).
 pub fn mem_access_bytes(func: &Function, ty: TyId) -> u32 {
+    if let Some(bits) = func.vec_width_bits(ty) {
+        return u32::from(bits / 8);
+    }
     let sa = func.types.size_align(ty).map_or(8, |s| s.size);
     if sa == 0 {
         0
@@ -1640,7 +1650,10 @@ impl<'a> CanonView<'a> {
         let mut abi_arg_regs = 0usize;
         for (i, _) in func.param_values.iter().enumerate() {
             match func.abi.args.get(i).copied().unwrap_or(PassMode::Direct) {
-                PassMode::Ignore => {}
+                PassMode::Ignore
+                | PassMode::Vector { .. }
+                | PassMode::IndirectOnStack => {}
+                PassMode::DirectScalar(s) if s.is_float => {}
                 PassMode::Pair | PassMode::ScalarPair(_) => abi_arg_regs += 2,
                 _ => abi_arg_regs += 1,
             }
@@ -1722,8 +1735,11 @@ impl<'a> CanonView<'a> {
 
     fn hole_val(&self, v: crate::ir::ValueId) -> Option<HoleValue> {
         let rec = self.func.inst(v);
-        // L7: Float constants require XMM ABI (`DirectScalar { is_float: true }`), not GPR holes.
-        if matches!(self.func.types.shape(self.func.ty(v)), TypeShape::Float { .. }) {
+        let ty = self.func.ty(v);
+        // L7 + Stage 2b: Float and SIMD vector constants live in Bank 1 (XMM/YMM/ZMM), not GPR holes.
+        if matches!(self.func.types.shape(ty), TypeShape::Float { .. })
+            || self.func.vec_width_bits(ty).is_some()
+        {
             return None;
         }
         match rec.op {
@@ -1733,7 +1749,7 @@ impl<'a> CanonView<'a> {
                     self.func.symbols[symbol.index()].clone(),
                     *addend,
                 )),
-                crate::ir::ConstData::ZeroSized => None,
+                crate::ir::ConstData::ZeroSized | crate::ir::ConstData::VecZero => None,
             },
             Opcode::SymbolAddr => Some(HoleValue::Symbol(
                 self.func.symbols[rec.aux as usize].clone(),
@@ -1743,18 +1759,26 @@ impl<'a> CanonView<'a> {
     }
 
     fn word_class(&self, ty: TyId) -> u8 {
+        if let Some(bits) = self.func.vec_width_bits(ty) {
+            return match bits {
+                128 => 3,
+                256 => 4,
+                512 => 5,
+                _ => 8,
+            };
+        }
         // L7: Distinguish Float32/Float64 from 1-word integers!
         match self.func.types.shape(ty) {
-            TypeShape::Float { bits: 32 } => return 5,
-            TypeShape::Float { bits: 64 } => return 6,
+            TypeShape::Float { bits: 32 } => return 6,
+            TypeShape::Float { bits: 64 } => return 7,
             _ => {}
         }
         match self.func.types.size_align(ty).map(|sa| sa.size) {
             Some(0) => 0,
             Some(1..=8) => 1,
             Some(9..=16) => 2,
-            Some(_) => 3,
-            None => 4,
+            Some(_) => 8,
+            None => 9,
         }
     }
 
@@ -1855,6 +1879,9 @@ impl<'a> CanonView<'a> {
                 // e.g. `f64 -> i64` and `f64 -> u64` are NEVER merged into one helper!
                 let src_ty = f.ty(crate::ir::ValueId(rec.a));
                 let encode_ty_sig = |t: TyId| -> u32 {
+                    if let Some(bits) = f.vec_width_bits(t) {
+                        return 0xC000 | u32::from(bits);
+                    }
                     match f.types.shape(t) {
                         TypeShape::Float { bits } => 0x8000 | u32::from(*bits),
                         TypeShape::Bool => 0x4001,
@@ -1874,12 +1901,27 @@ impl<'a> CanonView<'a> {
                 let sig_a = ((rec.aux & 0xFF) << 16) | (src_sig & 0xFFFF);
                 (wc, sig_a, dst_sig)
             }
-            Opcode::Call => {
+            Opcode::VecUnary | Opcode::VecBinOp => {
+                let src_w = f
+                    .vec_width_bits(f.ty(crate::ir::ValueId(rec.a)))
+                    .map_or(0, u32::from);
+                (wc, src_w, rec.aux)
+            }
+            Opcode::VecOp3 => {
+                let src_w = f
+                    .extra_slice(rec.a, rec.b)
+                    .first()
+                    .and_then(|&id| f.vec_width_bits(f.ty(crate::ir::ValueId(id))))
+                    .map_or(0, u32::from);
+                (wc, src_w, rec.aux)
+            }
+            Opcode::Call | Opcode::CallIndirect => {
                 let is_pair = f
                     .types
                     .size_align(ty)
-                    .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
-                (wc, u32::from(is_pair), 0)
+                    .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
+                    && f.vec_width_bits(ty).is_none();
+                (wc, u32::from(is_pair), f.vec_width_bits(ty).map_or(0, u32::from))
             }
             _ => (wc, 0, 0),
         }
@@ -1915,11 +1957,12 @@ impl<'a> CanonView<'a> {
                             crate::ir::ConstData::Scalar(_) => 1,
                             crate::ir::ConstData::SymbolAddress { .. } => 2,
                             crate::ir::ConstData::ZeroSized => 3,
+                            crate::ir::ConstData::VecZero => 4,
                         };
                         tag.hash(&mut h);
                     }
                     Opcode::SymbolAddr => {
-                        4u8.hash(&mut h);
+                        5u8.hash(&mut h);
                     }
                     Opcode::SlotAddr => {
                         let cs = self.slot_map.get(rec.aux as usize).copied().unwrap_or(u32::MAX);
@@ -1986,7 +2029,8 @@ impl<'a> CanonView<'a> {
                     | Opcode::Store
                     | Opcode::BoundsCheck
                     | Opcode::HeapAlloc
-                    | Opcode::HeapFree => {
+                    | Opcode::HeapFree
+                    | Opcode::VecBinOp => {
                         rec.aux.hash(&mut h);
                         self.id_map[rec.a as usize].hash(&mut h);
                         self.id_map[rec.b as usize].hash(&mut h);
@@ -1999,7 +2043,8 @@ impl<'a> CanonView<'a> {
                     | Opcode::Load
                     | Opcode::ExtractWord
                     | Opcode::Assume
-                    | Opcode::Escape => {
+                    | Opcode::Escape
+                    | Opcode::VecUnary => {
                         rec.aux.hash(&mut h);
                         self.id_map[rec.a as usize].hash(&mut h);
                     }
@@ -2115,7 +2160,48 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 Opcode::Const | Opcode::SymbolAddr => {
                     let ha = a.hole_val(va);
                     let hb = b.hole_val(vb);
-                    if ha != hb {
+                    if ha.is_none() && hb.is_none() {
+                        // Non-hole constants (e.g., Float/VecZero/ZeroSized): must match identically.
+                        let same = match ra.op {
+                            Opcode::Const => {
+                                match (&fa.consts[ra.aux as usize], &fb.consts[rb.aux as usize]) {
+                                    (
+                                        crate::ir::ConstData::Scalar(x),
+                                        crate::ir::ConstData::Scalar(y),
+                                    ) => x == y,
+                                    (
+                                        crate::ir::ConstData::ZeroSized,
+                                        crate::ir::ConstData::ZeroSized,
+                                    )
+                                    | (
+                                        crate::ir::ConstData::VecZero,
+                                        crate::ir::ConstData::VecZero,
+                                    ) => true,
+                                    (
+                                        crate::ir::ConstData::SymbolAddress {
+                                            symbol: sa,
+                                            addend: aa,
+                                        },
+                                        crate::ir::ConstData::SymbolAddress {
+                                            symbol: sb,
+                                            addend: ab,
+                                        },
+                                    ) => {
+                                        aa == ab
+                                            && fa.symbols[sa.index()] == fb.symbols[sb.index()]
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            Opcode::SymbolAddr => {
+                                fa.symbols[ra.aux as usize] == fb.symbols[rb.aux as usize]
+                            }
+                            _ => false,
+                        };
+                        if !same {
+                            return None;
+                        }
+                    } else if ha != hb {
                         let (Some(hv_a), Some(hv_b)) = (ha, hb) else {
                             return None;
                         };
@@ -2221,7 +2307,8 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 | Opcode::Store
                 | Opcode::BoundsCheck
                 | Opcode::HeapAlloc
-                | Opcode::HeapFree => {
+                | Opcode::HeapFree
+                | Opcode::VecBinOp => {
                     if ra.aux != rb.aux
                         || a.id_map[ra.a as usize] != b.id_map[rb.a as usize]
                         || a.id_map[ra.b as usize] != b.id_map[rb.b as usize]
@@ -2237,7 +2324,8 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 | Opcode::Load
                 | Opcode::ExtractWord
                 | Opcode::Assume
-                | Opcode::Escape => {
+                | Opcode::Escape
+                | Opcode::VecUnary => {
                     if ra.aux != rb.aux || a.id_map[ra.a as usize] != b.id_map[rb.a as usize] {
                         return None;
                     }

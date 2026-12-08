@@ -1,17 +1,21 @@
 use super::*;
 
-/// Return `(byte_size, is_signed, is_float)` if `ty` fits in one scalar/pointer register.
-/// L6: Separates `is_float` so `u64`/`f64` (`u32`/`f32`) are NEVER forwarded with bare `Copy`!
-pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool, bool)> {
+/// Return `(byte_size, is_signed, bank_tag)` if `ty` fits in one scalar/pointer/vector register.
+/// `bank_tag`: `0` = GPR / 16B scalar pair, `1` = Float (Bank 1), `2` = SIMD Vector (Bank 1, 16/32/64B).
+/// L6 + Stage 2b: Separates `bank_tag` so `u64`/`f64`/`Vec128`/`Vec256`/`Vec512` NEVER cross-alias!
+pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool, u8)> {
+    if let Some(bits) = func.vec_width_bits(ty) {
+        return Some((u32::from(bits / 8), false, 2));
+    }
     if let TypeShape::Float { bits } = func.types.shape(ty) {
         return match *bits {
-            32 => Some((4, false, true)),
-            64 => Some((8, false, true)),
+            32 => Some((4, false, 1)),
+            64 => Some((8, false, 1)),
             _ => None,
         };
     }
     if let Some((bits, signed)) = func.scalar_int_info(ty) {
-        return Some((bits.div_ceil(8).clamp(1, 8) as u32, signed, false));
+        return Some((bits.div_ceil(8).clamp(1, 8) as u32, signed, 0));
     }
     if matches!(
         func.types.shape(ty),
@@ -21,7 +25,7 @@ pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool,
     ) && let Some(sa) = func.types.size_align(ty)
         && sa.size <= 8
     {
-        return Some((sa.size.max(1) as u32, false, false));
+        return Some((sa.size.max(1) as u32, false, 0));
     }
     // Single-register transparent wrappers (`MaybeUninit<usize>`, `ManuallyDrop<T>`,
     // `NonZero<usize>`, `NonNull<T>`) AND 2-word register-pair values (`&[T]`, `&str`,
@@ -29,9 +33,119 @@ pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool,
     if let Some(sa) = func.types.size_align(ty)
         && (matches!(sa.size, 1 | 2 | 4 | 8) || (sa.size > 8 && sa.size <= 16))
     {
-        return Some((sa.size as u32, false, false));
+        return Some((sa.size as u32, false, 0));
     }
     None
+}
+
+/// Returns `true` iff `ty` is a `TypeShape::Simd` or a pure aggregate (struct/tuple/array)
+/// composed exclusively of `TypeShape::Simd` (16/32/64B) elements — e.g. `SlimAVX2<3>`'s
+/// 192B `[Mask<__m256i>; 3]` or 96B `(__m256i, __m256i, __m256i)`!
+fn is_pure_simd_agg(func: &Function, ty: TyId, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    if func.vec_width_bits(ty).is_some() {
+        return true;
+    }
+    match func.types.shape(ty) {
+        TypeShape::Array { element, length } => {
+            *length > 0 && *length <= 16 && is_pure_simd_agg(func, *element, depth + 1)
+        }
+        TypeShape::Tuple(elems) => {
+            !elems.is_empty()
+                && elems.len() <= 16
+                && elems.iter().all(|&e| is_pure_simd_agg(func, e, depth + 1))
+        }
+        TypeShape::Adt { .. } => {
+            if func.types.semantic().is_enum(ty) || func.types.semantic().is_union(ty) {
+                return false;
+            }
+            func.types.aggregate(ty).is_some_and(|agg| {
+                !agg.fields.is_empty()
+                    && agg.fields.len() <= 16
+                    && agg
+                        .fields
+                        .iter()
+                        .all(|f| is_pure_simd_agg(func, f.ty, depth + 1))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Extract flat `(byte_offset, byte_size, simd_ty)` leaves of a pure-SIMD aggregate type.
+fn collect_pure_simd_leaves(
+    func: &Function,
+    ty: TyId,
+    base_off: u32,
+    depth: u8,
+    out: &mut Vec<(u32, u32, TyId)>,
+) -> bool {
+    if depth > 6 || out.len() > 16 {
+        return false;
+    }
+    if let Some(bits) = func.vec_width_bits(ty) {
+        out.push((base_off, u32::from(bits / 8), ty));
+        return true;
+    }
+    match func.types.shape(ty) {
+        TypeShape::Array { element, length } => {
+            let Some(esa) = func.types.size_align(*element) else {
+                return false;
+            };
+            if *length == 0 || *length > 16 || esa.size == 0 {
+                return false;
+            }
+            for i in 0..*length {
+                let Some(off) = base_off.checked_add((i * esa.size) as u32) else {
+                    return false;
+                };
+                if !collect_pure_simd_leaves(func, *element, off, depth + 1, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        TypeShape::Tuple(elems) => {
+            let Some(agg) = func.types.aggregate(ty) else {
+                return false;
+            };
+            if agg.fields.len() != elems.len() || elems.is_empty() || elems.len() > 16 {
+                return false;
+            }
+            for fl in &agg.fields {
+                let Some(off) = base_off.checked_add(fl.offset as u32) else {
+                    return false;
+                };
+                if !collect_pure_simd_leaves(func, fl.ty, off, depth + 1, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        TypeShape::Adt { .. } => {
+            if func.types.semantic().is_enum(ty) || func.types.semantic().is_union(ty) {
+                return false;
+            }
+            let Some(agg) = func.types.aggregate(ty) else {
+                return false;
+            };
+            if agg.fields.is_empty() || agg.fields.len() > 16 {
+                return false;
+            }
+            for fl in &agg.fields {
+                let Some(off) = base_off.checked_add(fl.offset as u32) else {
+                    return false;
+                };
+                if !collect_pure_simd_leaves(func, fl.ty, off, depth + 1, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Full Field-Level SROA + CopyBytes/Pair Splitting + Multi-Store SSA Mem2Reg + Dead-Slot DSE
@@ -148,26 +262,39 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             exact_slot_off[v.index()] = Some((si, off));
                         }
                     }
+                    Opcode::IndexAddr => {
+                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                            && let Some(idx) = const_scalar_of(func, ValueId(rec.b))
+                            && let Some(delta) = idx.checked_mul(u64::from(rec.aux))
+                            && let Ok(delta32) = u32::try_from(delta)
+                            && let Some(off) = base_off.checked_add(delta32)
+                        {
+                            exact_slot_off[v.index()] = Some((si, off));
+                        }
+                    }
                     _ => {}
                 }
             }
         }
 
-        // Collect observed `(off, sz, ty)` scalar/pair accesses per slot AND track which slots
-        // are escaped / `is_indirect_ret` / oversized (`> 32B`) so we NEVER wastefully split
+        // Collect observed `(off, sz, ty)` scalar/pair/vector accesses per slot AND track which slots
+        // are escaped / `is_indirect_ret` / oversized so we NEVER wastefully split
         // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
+        // Stage 2b #5: Allow pure-SIMD aggregate slots up to 256B (e.g. `SlimAVX2<3>` 192B/96B)!
         let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
+        let slot_is_pure_simd_agg: Vec<bool> = func
+            .slots
+            .iter()
+            .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
+            .collect();
         let mut slot_non_promotable: Vec<bool> = func
             .slots
             .iter()
-            .map(|s| s.is_indirect_ret || s.size == 0 || s.size > 64)
+            .enumerate()
+            .map(|(si, s)| {
+                s.is_indirect_ret || s.size == 0 || (s.size > 64 && !slot_is_pure_simd_agg[si])
+            })
             .collect();
-        let mut slot_is_wide_vec: Vec<bool> = func
-            .slots
-            .iter()
-            .map(|s| s.size >= 32 && func.types.semantic().is_vector(s.ty))
-            .collect();
-        let mut has_simd_wide = false;
         for &bb in &rpo {
             let blk = &func.blocks[bb.index()];
             if let Terminator::Return(Some(rv)) = blk.term
@@ -189,6 +316,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                 }
                 match rec.op {
                     Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
+                    Opcode::IndexAddr if exact_slot_off[v.index()].is_some() => {}
                     Opcode::Cast
                         if matches!(
                             decode_cast(rec.aux),
@@ -203,7 +331,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         {
                             let ty = func.ty(v);
                             let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                            if matches!(sz, 1 | 2 | 4 | 8 | 16)
+                            if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64)
                                 && !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz)
                             {
                                 slot_acc[si].push((off, sz, ty));
@@ -219,24 +347,12 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         {
                             let ty = func.ty(ValueId(rec.b));
                             let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                            if matches!(sz, 1 | 2 | 4 | 8 | 16)
+                            if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64)
                                 && !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz)
                             {
                                 slot_acc[si].push((off, sz, ty));
                             }
                         }
-                    }
-                    Opcode::SimdWide => {
-                        has_simd_wide = true;
-                        func.for_each_operand(v, |op| {
-                            if op.is_valid()
-                                && op.index() < exact_slot_off.len()
-                                && let Some((si, _)) = exact_slot_off[op.index()]
-                            {
-                                slot_non_promotable[si] = true;
-                                slot_is_wide_vec[si] = true;
-                            }
-                        });
                     }
                     _ => {
                         func.for_each_operand(v, |op| {
@@ -317,7 +433,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     let val_id = ValueId(rec.b);
                     let val_ty = func.ty(val_id);
                     let val_op = func.inst(val_id).op;
-                    if single_reg_layout(func, val_ty) == Some((16, false, false))
+                    if single_reg_layout(func, val_ty) == Some((16, false, 0))
                         && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
                         && slot_acc[si]
                             .iter()
@@ -358,7 +474,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     && let Some(off) = base_off.checked_add(rec.aux)
                 {
                     let load_ty = func.ty(v);
-                    if single_reg_layout(func, load_ty) == Some((16, false, false))
+                    if single_reg_layout(func, load_ty) == Some((16, false, 0))
                         && slot_acc[si]
                             .iter()
                             .any(|&(o, s, _)| s <= 8 && o < off + 16 && o + s > off)
@@ -396,7 +512,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         .and_then(|c| c.checked_mul(u64::from(rec.aux)));
                     if let Some(total_u64) = total_opt
                         && total_u64 >= 1
-                        && total_u64 <= 64
+                        && total_u64 <= 256
                     {
                         let total = total_u64 as u32;
                         let dst_slot = exact_slot_off[dst.index()];
@@ -405,9 +521,45 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             dst_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
                         let src_promotable =
                             src_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
-                        let any_promotable = if total <= 32 {
+                        let gather = |slot_opt: Option<(usize, u32)>| -> Vec<(u32, u32, TyId)> {
+                            let mut out = Vec::new();
+                            if let Some((si, base)) = slot_opt {
+                                for &(o, s, ty) in &slot_acc[si] {
+                                    if o >= base && o.saturating_add(s) <= base + total {
+                                        let rel = o - base;
+                                        if !out.iter().any(|&(ro, rs, _)| ro == rel && rs == s) {
+                                            out.push((rel, s, ty));
+                                        }
+                                    }
+                                }
+                                if out.is_empty() && base == 0 && slot_is_pure_simd_agg[si] {
+                                    let mut leaves = Vec::new();
+                                    if collect_pure_simd_leaves(func, func.slots[si].ty, 0, 0, &mut leaves)
+                                        && leaves.iter().all(|&(o, s, _)| o.saturating_add(s) <= total)
+                                    {
+                                        out = leaves;
+                                    }
+                                }
+                            }
+                            out
+                        };
+                        let src_rel = gather(src_slot);
+                        let dst_rel = gather(dst_slot);
+                        let pure_simd_only = |v: &[(u32, u32, TyId)]| -> bool {
+                            !v.is_empty()
+                                && v.len() <= 16
+                                && v.iter().all(|&(_, s, ty)| {
+                                    func.vec_width_bits(ty).is_some() && matches!(s, 16 | 32 | 64)
+                                })
+                                && v.iter().map(|&(_, s, _)| s).sum::<u32>() == total
+                        };
+                        let is_pure_simd_copy = (dst_promotable || src_promotable)
+                            && (pure_simd_only(&src_rel) || pure_simd_only(&dst_rel));
+                        let any_promotable = if is_pure_simd_copy {
+                            true
+                        } else if total <= 32 {
                             dst_promotable || src_promotable
-                        } else {
+                        } else if total <= 64 {
                             // For 33..=64B structs (e.g. `ChunksExact` = 40B, `Split` = 40B,
                             // `Version` = 48B), split when BOTH sides are unescaped promotable
                             // local slots and either `<= 48B` or multi-field (`>= 2` accessed
@@ -416,76 +568,48 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                 && src_promotable
                                 && (total <= 48
                                     || src_slot.is_some_and(|(si, _)| slot_acc[si].len() >= 2))
+                        } else {
+                            false
                         };
-                        let is_wide_vec_slot = (total == 32 || total == 64)
-                            && (dst_slot.is_some_and(|(si, _)| slot_is_wide_vec[si])
-                                || src_slot.is_some_and(|(si, _)| slot_is_wide_vec[si]));
-                        if any_promotable && !is_wide_vec_slot {
-                            let gather = |slot_opt: Option<(usize, u32)>| -> Vec<(u32, u32, TyId)> {
-                                let mut out = Vec::new();
-                                if let Some((si, base)) = slot_opt {
-                                    for &(o, s, ty) in &slot_acc[si] {
-                                        if o >= base && o.saturating_add(s) <= base + total {
-                                            let rel = o - base;
-                                            if !out.iter().any(|&(ro, rs, _)| ro == rel && rs == s) {
-                                                out.push((rel, s, ty));
-                                            }
+                        if any_promotable {
+                            let plan_seeds: Option<Vec<(u32, u32, TyId)>> = match (!src_rel.is_empty(), !dst_rel.is_empty()) {
+                                (true, true) => {
+                                    let mut union = src_rel.clone();
+                                    for &(ro, rs, ty) in &dst_rel {
+                                        if !union
+                                            .iter()
+                                            .any(|&(uo, us, _)| uo == ro && us == rs)
+                                        {
+                                            union.push((ro, rs, ty));
                                         }
                                     }
-                                }
-                                out
-                            };
-                            let src_rel = gather(src_slot);
-                            let dst_rel = gather(dst_slot);
-                            // Never split an opaque 32B/64B copy inside an AVX2/AVX-512 function
-                            // into 4×/8× 8-byte scalar loads/stores (causes Zen/Intel 20-cycle STLF
-                            // stalls and blocks `memcpyopt`'s `SimdWide` build-in-place!).
-                            let opaque_wide_vec = (total == 32 || total == 64)
-                                && has_simd_wide
-                                && src_rel.is_empty()
-                                && dst_rel.is_empty();
-                            let plan_seeds: Option<Vec<(u32, u32, TyId)>> = if opaque_wide_vec {
-                                None
-                            } else {
-                                match (!src_rel.is_empty(), !dst_rel.is_empty()) {
-                                    (true, true) => {
-                                        let mut union = src_rel.clone();
-                                        for &(ro, rs, ty) in &dst_rel {
-                                            if !union
-                                                .iter()
-                                                .any(|&(uo, us, _)| uo == ro && us == rs)
-                                            {
-                                                union.push((ro, rs, ty));
-                                            }
-                                        }
-                                        if is_disjoint(&union) {
-                                            Some(union)
-                                        } else if is_disjoint(&src_rel) && is_disjoint(&dst_rel) {
-                                            if dst_rel.len() > src_rel.len() {
-                                                Some(dst_rel)
-                                            } else {
-                                                Some(src_rel)
-                                            }
-                                        } else if is_disjoint(&src_rel) {
-                                            Some(src_rel)
-                                        } else if is_disjoint(&dst_rel) {
+                                    if is_disjoint(&union) {
+                                        Some(union)
+                                    } else if is_disjoint(&src_rel) && is_disjoint(&dst_rel) {
+                                        if dst_rel.len() > src_rel.len() {
                                             Some(dst_rel)
                                         } else {
-                                            None
+                                            Some(src_rel)
                                         }
+                                    } else if is_disjoint(&src_rel) {
+                                        Some(src_rel)
+                                    } else if is_disjoint(&dst_rel) {
+                                        Some(dst_rel)
+                                    } else {
+                                        None
                                     }
-                                    (true, false) if is_disjoint(&src_rel) => Some(src_rel),
-                                    (false, true) if is_disjoint(&dst_rel) => Some(dst_rel),
-                                    (false, false)
-                                        if !guided_only
-                                            && src_slot.is_some()
-                                            && dst_slot.is_some()
-                                            && total <= 32 =>
-                                    {
-                                        Some(Vec::new())
-                                    }
-                                    _ => None,
                                 }
+                                (true, false) if is_disjoint(&src_rel) => Some(src_rel),
+                                (false, true) if is_disjoint(&dst_rel) => Some(dst_rel),
+                                (false, false)
+                                    if !guided_only
+                                        && src_slot.is_some()
+                                        && dst_slot.is_some()
+                                        && total <= 32 =>
+                                {
+                                    Some(Vec::new())
+                                }
+                                _ => None,
                             };
 
                             if let Some(seeds) = plan_seeds {
@@ -501,11 +625,15 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                 // where one variant has `bool`/`&T` at the same offset another
                                 // variant has a raw pointer or integer!). Always copy chunks using
                                 // raw validity-free types (`u8`/`u16`/`u32`/`u64`, preserving only
-                                // `f32`/`f64`) so sub-word forwarding NEVER masks `ptr & 1` via
-                                // `bool` or injects `NonNull` onto nullable/arbitrary enum bytes!
+                                // `f32`/`f64` and Bank-1 `TypeShape::Simd`) so sub-word forwarding
+                                // NEVER masks `ptr & 1` via `bool` or splits SIMD vectors!
                                 let mut raw_plan: Vec<(u32, u32, TyId)> =
                                     Vec::with_capacity(plan.len() + 2);
                                 for &(rel_o, sz, chunk_ty) in &plan {
+                                    if func.vec_width_bits(chunk_ty).is_some() {
+                                        raw_plan.push((rel_o, sz, chunk_ty));
+                                        continue;
+                                    }
                                     let is_f32 = matches!(
                                         func.types.shape(chunk_ty),
                                         TypeShape::Float { bits: 32 }
@@ -655,6 +783,14 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 }
                 Opcode::IndexAddr => {
                     any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
+                        && let Some(idx) = const_scalar_of(func, ValueId(rec.b))
+                        && let Some(delta) = idx.checked_mul(u64::from(rec.aux))
+                        && let Ok(delta32) = u32::try_from(delta)
+                        && let Some(off) = base_off.checked_add(delta32)
+                    {
+                        exact_slot_off[v.index()] = Some((si, off));
+                    }
                 }
                 _ => {}
             }
@@ -729,7 +865,9 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         && func.types.size_align(func.ty(v)).map(|s| s.size)
                             == func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size) => {}
                 Opcode::IndexAddr => {
-                    if let Some(si) = any_slot_ptr[rec.a as usize] {
+                    if exact_slot_off[v.index()].is_none()
+                        && let Some(si) = any_slot_ptr[rec.a as usize]
+                    {
                         ineligible[si] = true;
                     }
                 }
@@ -934,7 +1072,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                             || (is_fat_ptr_16(slot_ty) && is_fat_ptr_16(ty))
                             || matches!(
                                 (slot_layout, single_reg_layout(func, ty)),
-                                (Some(l1), Some(l2)) if l1.0 <= 8 && l1 == l2
+                                (Some(l1), Some(l2)) if (l1.0 <= 8 || l1.2 == 2) && l1 == l2
                             )
                     });
                     let dom_all = compat
@@ -1016,11 +1154,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     return true;
                 }
                 if let (Some(l1), Some(l2)) = (slot_layout, single_reg_layout(func, ty)) {
-                    // For 2-word (> 8B) non-fat-ptr types, require exact `ty == slot_ty` so
-                    // enum/struct word layouts never alias mismatched types; for 1-word (<= 8B)
-                    // types, require exact `(size, signed)` so signed `i32` (sign-extended)
-                    // never aliases unsigned `u32` (zero-extended)!
-                    l1.0 <= 8 && l1 == l2
+                    // Same-width Bank-1 `TypeShape::Simd` vectors (`l1.2 == 2`) are bit-compatible;
+                    // for 2-word (> 8B) non-vector non-fat-ptr types require exact `ty == slot_ty`;
+                    // for 1-word (<= 8B) types require exact `(size, signed, bank_tag)`.
+                    (l1.0 <= 8 || l1.2 == 2) && l1 == l2
                 } else {
                     false
                 }
@@ -1151,7 +1288,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             });
             let can_fill_undef = !has_field_escapes
                 && !has_cold_escapes
-                && matches!(slot_layout, Some((1 | 2 | 4 | 8, _, _)))
+                && matches!(
+                    slot_layout,
+                    Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
+                )
                 && live_in_count <= 3
                 && !live_in_hits_loop_header
                 && !live_in[0];
@@ -1169,12 +1309,12 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             // local slot path with `Const(0)`, NEVER give the join `BlockParam` a narrow-validity
             // type (`bool` / `&T` / `NonNull` / `char`) or its `type_value_fact`!
             // Widen to the neutral raw integer type of the same `(size, signed)` instead,
-            // while preserving `TypeShape::Float` in Bank 1 (L6).
+            // while preserving `TypeShape::Float` and `TypeShape::Simd` in Bank 1 (L6 / Stage 2b).
             let (phi_ty, bp_fact) = if all_same_ty {
                 (slot_ty, type_value_fact(func, slot_ty))
-            } else if let Some((_, _, true)) = slot_layout {
+            } else if let Some((_, _, 1 | 2)) = slot_layout {
                 (slot_ty, ValueFact::Unknown)
-            } else if let Some((sz, signed, false)) = slot_layout {
+            } else if let Some((sz, signed, 0)) = slot_layout {
                 let signed = if needs_undef_zero { false } else { signed };
                 let neutral = match sz {
                     1 => func.types.intern(
@@ -1220,11 +1360,16 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             };
             let undef_zero: Option<ValueId> = if needs_undef_zero {
                 let cid = func.consts.len() as u32;
-                func.consts.push(ConstData::Scalar(0));
+                let (cdata, cfact) = if func.vec_width_bits(phi_ty).is_some() {
+                    (ConstData::VecZero, ValueFact::Unknown)
+                } else {
+                    (ConstData::Scalar(0), ValueFact::Const(0))
+                };
+                func.consts.push(cdata);
                 let zv = func.alloc_inst(
                     InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
                     phi_ty,
-                    ValueFact::Const(0),
+                    cfact,
                 );
                 func.blocks[0].insts.insert(0, zv);
                 Some(zv)

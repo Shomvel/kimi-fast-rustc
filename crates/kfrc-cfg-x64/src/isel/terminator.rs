@@ -5,8 +5,6 @@ pub(super) struct TermLowerCtx<'b> {
     pub(super) fused_cmp_loads: &'b HashMap<ValueId, (ValueId, bool)>,
     pub(super) fused_test_and: Option<(ValueId, ValueId, i32, bool, CondCode)>,
     pub(super) suppress_trap_after_diverge_call: bool,
-    pub(super) cur_plan_needs_wb: bool,
-    pub(super) extra_start: usize,
 }
 
 impl<'a> IselCtx<'a> {
@@ -23,8 +21,6 @@ impl<'a> IselCtx<'a> {
             fused_cmp_loads,
             fused_test_and,
             suppress_trap_after_diverge_call,
-            cur_plan_needs_wb,
-            extra_start,
         } = tctx;
         // Lower terminator with fallthrough jump elimination & parallel edge copies.
         match &block.term {
@@ -412,8 +408,8 @@ impl<'a> IselCtx<'a> {
                     let mut ret_copies: Vec<(Reg, Reg)> = Vec::new();
                     let mut ret_xmm_copies: Vec<(XmmOperand, XmmOperand)> = Vec::new();
                     match self.func.abi.ret {
-                        PassMode::Vector { bytes: 16 } => {
-                            let xv = self.ensure_vec128_vreg(*rv, &mut out);
+                        PassMode::Vector { bytes } => {
+                            let xv = self.ensure_vec_vreg(*rv, u16::from(bytes) * 8, &mut out);
                             ret_xmm_copies.push((
                                 XmmOperand::Phys(XmmReg(0)),
                                 XmmOperand::Virt(xv),
@@ -525,7 +521,7 @@ impl<'a> IselCtx<'a> {
                             ret_copies.push((Reg::Phys(r0), Reg::Virt(lo)));
 
                             if self.val_to_vreg_hi[rv.index()].is_some()
-                                || self.val_to_vec128_vreg[rv.index()].is_some()
+                                || self.vec_class_of_ty(self.func.ty(*rv)) == Some(RegClass::Vec128)
                             {
                                 let hi = self.ensure_gpr_hi_vreg(*rv, &mut out);
                                 let r1 = PReg::from_u8(SYSV_RET_REGS[1]);
@@ -549,162 +545,6 @@ impl<'a> IselCtx<'a> {
                     out.push(MInst::Trap);
                 }
             }
-        }
-
-        // Route any exit edges leaving a loop-resident vector plan with written pinned slots
-        // through a shared `StoreVecWide` writeback trampoline!
-        if let Some(pi) = self.cur_loop_vec_plan
-            && cur_plan_needs_wb
-        {
-            let hot_blocks = self.loop_vec_plans[pi].hot_blocks.clone();
-            let written_slots: Vec<LoopVecSlot> = self.loop_vec_plans[pi]
-                .slots
-                .iter()
-                .copied()
-                .filter(|s| s.written)
-                .collect();
-            let mut extra_tail = self.extra_blocks.split_off(extra_start);
-            let n_orig_blocks = self.func.blocks.len() as u32;
-            let mut rewrite_targets = |insts: &mut [MInst], extra_out: &mut Vec<MBlock>| {
-                let mut rewrite_one = |tgt: &mut u32| {
-                    if *tgt < n_orig_blocks && !hot_blocks.contains(&BlockId(*tgt)) {
-                        let orig = *tgt;
-                        let orig_blk = &self.func.blocks[orig as usize];
-                        // Unescaped local SIMD stack slots are dead on cold diverging aborts/traps.
-                        if orig_blk.is_cold
-                            && matches!(
-                                orig_blk.term,
-                                Terminator::Trap { .. } | Terminator::Unreachable
-                            )
-                        {
-                            return;
-                        }
-                        if let Some(&wb_lbl) = self.loop_wb_tramps.get(&(pi, orig)) {
-                            *tgt = wb_lbl;
-                        } else {
-                            let wb_lbl = self.alloc_synth_label();
-                            self.loop_wb_tramps.insert((pi, orig), wb_lbl);
-                            let mut wb_insts = Vec::with_capacity(written_slots.len() + 1);
-                            for s in &written_slots {
-                                wb_insts.push(MInst::StoreVecWide {
-                                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
-                                    reg: s.reg,
-                                    is_512: s.is_512,
-                                });
-                            }
-                            wb_insts.push(MInst::Jmp { target: orig });
-                            extra_out.push(MBlock {
-                                label: wb_lbl,
-                                loop_depth: orig_blk.loop_depth,
-                                is_cold: orig_blk.is_cold,
-                                is_diverging: false,
-                                insts: wb_insts,
-                            });
-                            *tgt = wb_lbl;
-                        }
-                    }
-                };
-                for inst in insts.iter_mut() {
-                    match inst {
-                        MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
-                        MInst::JumpTable { targets, .. } => {
-                            for target in targets.iter_mut() {
-                                rewrite_one(target);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            };
-            let mut new_tramps = Vec::new();
-            rewrite_targets(&mut out, &mut new_tramps);
-            for eb in &mut extra_tail {
-                rewrite_targets(&mut eb.insts, &mut new_tramps);
-            }
-            self.extra_blocks.extend(extra_tail);
-            // Append loop writeback trampolines to `tail_blocks` (placed after ALL ordered blocks)
-            // so they NEVER break fallthrough between `bb` and `ordered_blocks[pos + 1]`!
-            self.tail_blocks.extend(new_tramps);
-        }
-
-        // P0-1: Route any re-entry edge from a non-plan block (e.g. cold call detour inside the
-        // loop) back into a `LoopVecPlan`'s `hot_blocks` through a reload trampoline restoring
-        // all pinned local slots and RO loop-invariant vectors!
-        if self.cur_loop_vec_plan.is_none()
-            && !self.preheader_to_vec_plan.contains_key(&bb)
-            && !self.block_to_vec_plan.is_empty()
-        {
-            let mut extra_tail = self.extra_blocks.split_off(extra_start);
-            let n_orig_blocks = self.func.blocks.len() as u32;
-            let mut new_tramps = Vec::new();
-            let mut rewrite_one = |tgt: &mut u32| {
-                if *tgt < n_orig_blocks
-                    && let Some(&target_pi) = self.block_to_vec_plan.get(&BlockId(*tgt))
-                {
-                    let orig = *tgt;
-                    if let Some(&rl_lbl) = self.loop_vec_reload_tramps.get(&(target_pi, orig)) {
-                        *tgt = rl_lbl;
-                    } else {
-                        let rl_lbl = self.alloc_synth_label();
-                        self.loop_vec_reload_tramps.insert((target_pi, orig), rl_lbl);
-                        let slots = self.loop_vec_plans[target_pi].slots.clone();
-                        let ro_loads = self.loop_vec_plans[target_pi].ro_loads.clone();
-                        let mut rl_insts =
-                            Vec::with_capacity(slots.len() + ro_loads.len() + 1);
-                        for s in slots {
-                            rl_insts.push(MInst::LoadVecWide {
-                                reg: s.reg,
-                                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
-                                is_512: s.is_512,
-                            });
-                        }
-                        for ro in ro_loads {
-                            let mem = self.select_mem_op(ro.base, ro.byte_off);
-                            rl_insts.push(MInst::LoadVecWide {
-                                reg: ro.reg,
-                                mem,
-                                is_512: ro.is_512,
-                            });
-                        }
-                        rl_insts.push(MInst::Jmp { target: orig });
-                        let orig_blk = &self.func.blocks[orig as usize];
-                        new_tramps.push(MBlock {
-                            label: rl_lbl,
-                            loop_depth: orig_blk.loop_depth,
-                            is_cold: true,
-                            is_diverging: false,
-                            insts: rl_insts,
-                        });
-                        *tgt = rl_lbl;
-                    }
-                }
-            };
-            for inst in out.iter_mut() {
-                match inst {
-                    MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
-                    MInst::JumpTable { targets, .. } => {
-                        for target in targets.iter_mut() {
-                            rewrite_one(target);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for eb in &mut extra_tail {
-                for inst in eb.insts.iter_mut() {
-                    match inst {
-                        MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
-                        MInst::JumpTable { targets, .. } => {
-                            for target in targets.iter_mut() {
-                                rewrite_one(target);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            self.extra_blocks.extend(extra_tail);
-            self.tail_blocks.extend(new_tramps);
         }
 
         MBlock {
@@ -737,9 +577,14 @@ impl<'a> IselCtx<'a> {
                 }
                 continue;
             }
-            if self.is_vec128_val(dst_p) {
-                let d = self.vec128_vreg_of(dst_p);
-                let s = self.ensure_vec128_vreg(src_v, out);
+            if let Some(cls) = self.vec_class_of_ty(self.func.ty(dst_p)) {
+                let d = self.vreg_of(dst_p);
+                let bits = match cls {
+                    RegClass::Vec512 => 512,
+                    RegClass::Vec256 => 256,
+                    _ => 128,
+                };
+                let s = self.ensure_vec_vreg(src_v, bits, out);
                 if d != s {
                     xmm_copies.push((XmmOperand::Virt(d), XmmOperand::Virt(s)));
                 }

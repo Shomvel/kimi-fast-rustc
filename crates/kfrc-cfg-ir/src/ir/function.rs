@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use kfrc_body::{
     AsmOptions, AsmRegSpec, AsmTemplatePiece, CastKind, DataObject, FunctionAbi, IntegerIntrinsic,
-    RecordedTypes, TyId, TypeShape,
+    RecordedTypes, TyId, TypeOracle, TypeShape,
 };
 
 use crate::alias::{AliasDomain, EscapeState};
@@ -56,6 +56,8 @@ pub enum CallingConv {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConstData {
     Scalar(u128),
+    /// All-zero first-class SSA SIMD vector (`Vec128` / `Vec256` / `Vec512`); width from `func.ty(v)`.
+    VecZero,
     ZeroSized,
     SymbolAddress { symbol: SymbolId, addend: i64 },
 }
@@ -410,7 +412,9 @@ impl Function {
                 }
                 match rec.op {
                     Opcode::CopyBytes => flags.set(FuncFlags::HAS_COPY_BYTES),
-                    Opcode::Simd128 | Opcode::SimdWide => flags.set(FuncFlags::HAS_SIMD),
+                    Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
+                        flags.set(FuncFlags::HAS_SIMD)
+                    }
                     Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
                     Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
                     Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
@@ -601,6 +605,7 @@ impl Function {
             | Opcode::Opaque
             | Opcode::UnaryOp
             | Opcode::Cast
+            | Opcode::VecUnary
             | Opcode::Field
             | Opcode::Discriminant
             | Opcode::VariantPayload
@@ -615,6 +620,7 @@ impl Function {
             }
             Opcode::BinOp
             | Opcode::CheckedBinOp
+            | Opcode::VecBinOp
             | Opcode::UpdateField
             | Opcode::MakeSlice
             | Opcode::IndexAddr
@@ -633,8 +639,7 @@ impl Function {
             }
             Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
-            | Opcode::Simd128
-            | Opcode::SimdWide
+            | Opcode::VecOp3
             | Opcode::MakeAggregate
             | Opcode::MakeVariant
             | Opcode::CopyBytes
@@ -663,6 +668,7 @@ impl Function {
             | Opcode::Opaque
             | Opcode::UnaryOp
             | Opcode::Cast
+            | Opcode::VecUnary
             | Opcode::Field
             | Opcode::Discriminant
             | Opcode::VariantPayload
@@ -677,6 +683,7 @@ impl Function {
             }
             Opcode::BinOp
             | Opcode::CheckedBinOp
+            | Opcode::VecBinOp
             | Opcode::UpdateField
             | Opcode::MakeSlice
             | Opcode::IndexAddr
@@ -695,8 +702,7 @@ impl Function {
             }
             Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
-            | Opcode::Simd128
-            | Opcode::SimdWide
+            | Opcode::VecOp3
             | Opcode::MakeAggregate
             | Opcode::MakeVariant
             | Opcode::CopyBytes
@@ -974,10 +980,7 @@ impl Function {
         let idx = v.index();
         if idx < self.insts.len() {
             let r = self.insts[idx];
-            if matches!(
-                r.op,
-                Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::SimdWide
-            ) {
+            if matches!(r.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes) {
                 AliasDomain::NONE
             } else {
                 r.alias
@@ -1075,7 +1078,7 @@ impl Function {
                     esc.mark_escaped(e_dom);
                 }
             }
-            Opcode::BinOp | Opcode::CheckedBinOp => {
+            Opcode::BinOp | Opcode::CheckedBinOp | Opcode::VecBinOp => {
                 let a_dom = alias_of(rec.a);
                 let b_dom = alias_of(rec.b);
                 if rec.alias != a_dom {
@@ -1085,13 +1088,13 @@ impl Function {
                     esc.mark_escaped(b_dom);
                 }
             }
-            Opcode::UnaryOp => {
+            Opcode::UnaryOp | Opcode::VecUnary => {
                 let a_dom = alias_of(rec.a);
                 if rec.alias != a_dom {
                     esc.mark_escaped(a_dom);
                 }
             }
-            Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::Simd128 => {
+            Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::VecOp3 => {
                 for &raw in self.extra_slice(rec.a, rec.b) {
                     let dom = alias_of(raw);
                     if rec.alias != dom {
@@ -1107,7 +1110,6 @@ impl Function {
             | Opcode::SlotAddr
             | Opcode::Load
             | Opcode::CopyBytes
-            | Opcode::SimdWide
             | Opcode::Field
             | Opcode::Discriminant
             | Opcode::VariantPayload
@@ -1142,11 +1144,64 @@ impl Function {
         });
     }
 
-    /// Return the integer bit-width and signedness of a scalar `TyId`, if applicable.
     /// Scalar integer/pointer width in bits and signedness, if `ty` is a scalar integer/pointer.
     pub fn scalar_int_info(&self, ty: TyId) -> Option<(u8, bool)> {
         scalar_int_info_in(&self.types, ty)
     }
+
+    /// Return `Some(128 | 256 | 512)` iff `ty` is a first-class SSA `TypeShape::Simd` vector.
+    /// Non-standard `#[repr(simd)]` widths (e.g. 64-bit `i8x8`) return `None`.
+    #[inline]
+    pub fn vec_width_bits(&self, ty: TyId) -> Option<u16> {
+        vec_width_bits_in(&self.types, ty)
+    }
+
+    #[inline]
+    pub fn vec_width_bits_in(types: &RecordedTypes, ty: TyId) -> Option<u16> {
+        vec_width_bits_in(types, ty)
+    }
+
+    /// Intern a synthetic (non-nominal) `TypeShape::Simd` vector type (e.g. for `autovec`/`slp`).
+    pub fn intern_simd_ty(&mut self, element: TyId, lanes: u16) -> TyId {
+        let layout = self.types.size_align(element).and_then(|sa| {
+            let size = sa.size.checked_mul(u64::from(lanes))?;
+            let align = size.next_power_of_two().clamp(1, 64);
+            Some(kfrc_body::SizeAlign { size, align })
+        });
+        let ty = self.types.intern(
+            TypeShape::Simd {
+                element,
+                lanes,
+                nominal: None,
+            },
+            layout,
+        );
+        self.types.record_vector(
+            ty,
+            kfrc_body::VectorLayout {
+                element,
+                lanes: u32::from(lanes),
+            },
+        );
+        ty
+    }
+}
+
+/// Return `Some(128 | 256 | 512)` iff `ty` is a first-class SSA `TypeShape::Simd` vector.
+pub fn vec_width_bits_in(types: &RecordedTypes, ty: TyId) -> Option<u16> {
+    if let TypeShape::Simd { element, lanes, .. } = types.shape(ty) {
+        let elem_bits = match types.shape(*element) {
+            TypeShape::Int { width, .. } => u16::from(width.bits(64)),
+            TypeShape::Float { bits } => u16::from(*bits),
+            TypeShape::Bool => 8,
+            _ => (types.size_align(*element)?.size * 8) as u16,
+        };
+        let total = elem_bits.checked_mul(*lanes)?;
+        if matches!(total, 128 | 256 | 512) {
+            return Some(total);
+        }
+    }
+    None
 }
 
 /// Scalar integer/pointer width in bits and signedness from a `RecordedTypes` table.

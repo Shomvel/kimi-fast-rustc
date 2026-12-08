@@ -346,12 +346,13 @@ pub(crate) fn peephole_phys_block(
                     r11_spill = Some((mem.disp, bytes));
                     kept.push(inst);
                 }
-                MInst::LoadVecWide { .. }
+                MInst::ZeroVecWide { .. }
+                | MInst::LoadVecWide { .. }
                 | MInst::MovVecWide { .. }
                 | MInst::SimdWideXmm {
                     bitmask_dst: None, ..
                 }
-                | MInst::BroadcastVec256 { .. } => {
+                | MInst::BroadcastVecWide { .. } => {
                     kept.push(inst);
                 }
                 _ => {

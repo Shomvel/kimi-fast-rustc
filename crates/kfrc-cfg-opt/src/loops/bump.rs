@@ -98,7 +98,8 @@ pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: Val
         | Opcode::Load
         | Opcode::Escape
         | Opcode::Assume
-        | Opcode::ExtractWord => {
+        | Opcode::ExtractWord
+        | Opcode::VecUnary => {
             if ValueId(rec.a) == from {
                 func.insts[inst.index()].a = to.0;
                 changed = true;
@@ -113,7 +114,8 @@ pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: Val
         | Opcode::BoundsCheck
         | Opcode::HeapAlloc
         | Opcode::HeapFree
-        | Opcode::PackWords => {
+        | Opcode::PackWords
+        | Opcode::VecBinOp => {
             if ValueId(rec.a) == from {
                 func.insts[inst.index()].a = to.0;
                 changed = true;
@@ -145,8 +147,7 @@ pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: Val
         | Opcode::CopyBytes
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
-        | Opcode::Simd128
-        | Opcode::SimdWide => {
+        | Opcode::VecOp3 => {
             let start = rec.a as usize;
             let len = rec.b as usize;
             for raw in &mut func.extra[start..start + len] {

@@ -104,7 +104,9 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         | Opcode::TlsAddr
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
-        | Opcode::Simd128
+        | Opcode::VecUnary
+        | Opcode::VecBinOp
+        | Opcode::VecOp3
         | Opcode::ExtractWord
         | Opcode::PackWords => true,
         Opcode::BinOp => {
@@ -132,8 +134,7 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         | Opcode::CallIndirect
         | Opcode::InlineAsm
         | Opcode::HeapAlloc
-        | Opcode::HeapFree
-        | Opcode::SimdWide => false,
+        | Opcode::HeapFree => false,
     }
 }
 

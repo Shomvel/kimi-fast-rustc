@@ -128,47 +128,66 @@ impl<'a> IselCtx<'a> {
                     });
                     return;
                 }
-                let sa_size = self.func.types.size_align(ty).map_or(8, |sa| sa.size);
-                if sa_size == 16 && self.is_vec128_val(v) {
-                    let dst_x = self.vec128_vreg_of(v);
-                    if !self.ptr_is_narrow_written_slot(ValueId(rec.a)) {
-                        out.push(MInst::LoadXmm128 {
-                            xmm: XmmOperand::Virt(dst_x),
-                            mem,
-                        });
-                    } else {
-                        // Avoid STLF stall on narrow-written slots: load two 8B halves into GPR
-                        // and pack into Bank-1 `Vec128`.
-                        let lo_g = self.alloc_vreg();
-                        let hi_g = self.alloc_vreg();
-                        out.push(MInst::Load {
-                            dst: Reg::Virt(lo_g),
-                            mem,
-                            bytes: 8,
-                        });
-                        let mut mem_hi = mem;
-                        mem_hi.disp = mem.disp.wrapping_add(8);
-                        out.push(MInst::Load {
-                            dst: Reg::Virt(hi_g),
-                            mem: mem_hi,
-                            bytes: 8,
-                        });
-                        let lo_x = self.alloc_xmm_vreg(RegClass::Vec128);
-                        let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
-                        out.push(MInst::MovToXmm {
-                            xmm: XmmOperand::Virt(lo_x),
-                            src: Reg::Virt(lo_g),
-                            is_f32: false,
-                        });
-                        out.push(MInst::MovHiToXmm {
-                            dst: XmmOperand::Virt(dst_x),
-                            lo: XmmOperand::Virt(lo_x),
-                            src: Reg::Virt(hi_g),
-                            tmp: XmmOperand::Virt(tmp_x),
-                        });
+                if let Some(cls) = self.vec_class_of_ty(ty) {
+                    let dst_x = self.vreg_of(v);
+                    match cls {
+                        RegClass::Vec128 => {
+                            if !self.ptr_is_narrow_written_slot(ValueId(rec.a)) {
+                                out.push(MInst::LoadXmm128 {
+                                    xmm: XmmOperand::Virt(dst_x),
+                                    mem,
+                                });
+                            } else {
+                                // Avoid STLF stall on narrow-written slots: load two 8B halves into GPR
+                                // and pack into Bank-1 `Vec128`.
+                                let lo_g = self.alloc_vreg();
+                                let hi_g = self.alloc_vreg();
+                                out.push(MInst::Load {
+                                    dst: Reg::Virt(lo_g),
+                                    mem,
+                                    bytes: 8,
+                                });
+                                let mut mem_hi = mem;
+                                mem_hi.disp = mem.disp.wrapping_add(8);
+                                out.push(MInst::Load {
+                                    dst: Reg::Virt(hi_g),
+                                    mem: mem_hi,
+                                    bytes: 8,
+                                });
+                                let lo_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                                let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                                out.push(MInst::MovToXmm {
+                                    xmm: XmmOperand::Virt(lo_x),
+                                    src: Reg::Virt(lo_g),
+                                    is_f32: false,
+                                });
+                                out.push(MInst::MovHiToXmm {
+                                    dst: XmmOperand::Virt(dst_x),
+                                    lo: XmmOperand::Virt(lo_x),
+                                    src: Reg::Virt(hi_g),
+                                    tmp: XmmOperand::Virt(tmp_x),
+                                });
+                            }
+                        }
+                        RegClass::Vec256 => {
+                            out.push(MInst::LoadVecWide {
+                                reg: XmmOperand::Virt(dst_x),
+                                mem,
+                                is_512: false,
+                            });
+                        }
+                        RegClass::Vec512 => {
+                            out.push(MInst::LoadVecWide {
+                                reg: XmmOperand::Virt(dst_x),
+                                mem,
+                                is_512: true,
+                            });
+                        }
+                        _ => unreachable!(),
                     }
                     return;
                 }
+                let sa_size = self.func.types.size_align(ty).map_or(8, |sa| sa.size);
                 let dst = self.vreg_of(v);
                 if sa_size == 0 {
                     self.remat_consts.insert(dst, 0);
@@ -230,17 +249,29 @@ impl<'a> IselCtx<'a> {
                     });
                     return;
                 }
-                let sa_size = self.func.types.size_align(val_ty).map_or(8, |sa| sa.size);
-                if sa_size == 0 {
+                if let Some(cls) = self.vec_class_of_ty(val_ty) {
+                    let src_x = self.vreg_of(val_id);
+                    match cls {
+                        RegClass::Vec128 => out.push(MInst::StoreXmm128 {
+                            mem,
+                            xmm: XmmOperand::Virt(src_x),
+                        }),
+                        RegClass::Vec256 => out.push(MInst::StoreVecWide {
+                            mem,
+                            reg: XmmOperand::Virt(src_x),
+                            is_512: false,
+                        }),
+                        RegClass::Vec512 => out.push(MInst::StoreVecWide {
+                            mem,
+                            reg: XmmOperand::Virt(src_x),
+                            is_512: true,
+                        }),
+                        _ => unreachable!(),
+                    }
                     return;
                 }
-                if sa_size == 16
-                    && let Some(src_x) = self.val_to_vec128_vreg[val_id.index()]
-                {
-                    out.push(MInst::StoreXmm128 {
-                        mem,
-                        xmm: XmmOperand::Virt(src_x),
-                    });
+                let sa_size = self.func.types.size_align(val_ty).map_or(8, |sa| sa.size);
+                if sa_size == 0 {
                     return;
                 }
                 if sa_size > 8 && sa_size <= 16 {
@@ -307,16 +338,42 @@ impl<'a> IselCtx<'a> {
             }
             let inline_limit = if self.cur_block_is_cold { 16 } else { 64 };
             if total <= inline_limit {
-                // Fast native YMM/ZMM vector copy (with zero-memory slot cache hit!) in functions
-                // that already enable AVX2/AVX-512!
-                if (total == 64 && self.uses_avx512)
-                    || (total == 32 && (self.uses_avx2 || self.uses_avx512))
-                {
-                    self.lower_vec_wide_copy(dst_id, src_id, total == 64, out);
+                let has_simd = self.has_simd;
+                let allows_avx2 = self
+                    .func
+                    .target_features
+                    .has(kfrc_cfg_ir::TargetFeatureSet::AVX2);
+                let allows_avx512f = self
+                    .func
+                    .target_features
+                    .has(kfrc_cfg_ir::TargetFeatureSet::AVX512F);
+                if has_simd && total == 64 && allows_avx512f {
+                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec512);
+                    out.push(MInst::LoadVecWide {
+                        reg: XmmOperand::Virt(tmp_x),
+                        mem: self.select_mem_op(src_id, 0),
+                        is_512: true,
+                    });
+                    out.push(MInst::StoreVecWide {
+                        mem: self.select_mem_op(dst_id, 0),
+                        reg: XmmOperand::Virt(tmp_x),
+                        is_512: true,
+                    });
                     return;
                 }
-                if !self.vec_slots.is_empty() {
-                    self.flush_all_vec_slots(out);
+                if has_simd && total == 32 && (allows_avx2 || allows_avx512f) {
+                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec256);
+                    out.push(MInst::LoadVecWide {
+                        reg: XmmOperand::Virt(tmp_x),
+                        mem: self.select_mem_op(src_id, 0),
+                        is_512: false,
+                    });
+                    out.push(MInst::StoreVecWide {
+                        mem: self.select_mem_op(dst_id, 0),
+                        reg: XmmOperand::Virt(tmp_x),
+                        is_512: false,
+                    });
+                    return;
                 }
                 // Inline constant copies up to 64B in hot/normal blocks (covers `Vec`, `String`,
                 // `&[T]`, `Result`, `__m256i`, `__m512i` without `call memcpy@plt` overhead and
@@ -373,7 +430,6 @@ impl<'a> IselCtx<'a> {
                 return;
             }
         }
-        self.flush_all_vec_slots(out);
         let cnt = self.vreg_of(cnt_id);
         let total_v = if elem_sz == 1 {
             cnt

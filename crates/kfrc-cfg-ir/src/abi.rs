@@ -75,6 +75,15 @@ pub fn lower_layout_with_cleanup(
         width: kfrc_body::IntegerWidth::W64,
         signed: false,
     });
+    let unit_ty = func.types.intern_shape(TypeShape::Unit);
+    let u8_ty = func.types.intern_shape(TypeShape::Int {
+        width: kfrc_body::IntegerWidth::W8,
+        signed: false,
+    });
+    let raw_ptr_u8_ty = func.types.intern_shape(TypeShape::RawPointer {
+        pointee: u8_ty,
+        mutability: kfrc_body::Mutability::Mut,
+    });
     // Move `func.types` out (O(1), zero clone) so `oracle` can borrow it while we mutate `func`.
     let types_snapshot = std::mem::take(&mut func.types);
     let oracle = TrackedQueryOracle::new(&types_snapshot, summaries);
@@ -505,7 +514,8 @@ pub fn lower_layout_with_cleanup(
                     let dst_is_pair = oracle
                         .size_align(dst_ty)
                         .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
-                    if is_single && dst_is_pair && off == 0 {
+                    let dst_is_vec = crate::ir::Function::vec_width_bits_in(&types_snapshot, dst_ty).is_some();
+                    if is_single && (dst_is_pair || dst_is_vec) && off == 0 {
                         let alias = func.value_ptr_alias(src);
                         func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
                     } else {
@@ -541,15 +551,63 @@ pub fn lower_layout_with_cleanup(
                 }
 
                 Opcode::Field => {
-                    let src_ty = func.ty(ValueId(rec.a));
+                    let src = ValueId(rec.a);
+                    let src_ty = func.ty(src);
                     let dst_ty = func.ty(v);
                     let off = oracle.field_offset(src_ty, None, rec.aux);
                     let dst_is_pair = oracle
                         .size_align(dst_ty)
                         .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
-                    if dst_is_pair && off == 0 {
-                        let alias = func.value_ptr_alias(ValueId(rec.a));
+                    let src_vec_bits =
+                        crate::ir::Function::vec_width_bits_in(&types_snapshot, src_ty);
+                    let dst_vec_bits =
+                        crate::ir::Function::vec_width_bits_in(&types_snapshot, dst_ty);
+                    if (dst_is_pair || dst_vec_bits.is_some())
+                        && off == 0
+                        && (src_vec_bits.is_none() || src_vec_bits == dst_vec_bits)
+                    {
+                        let alias = func.value_ptr_alias(src);
                         func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, rec.a, 0);
+                    } else if let Some(bits) = src_vec_bits {
+                        // Stage 2b: Sub-field extraction on a Bank-1 `TypeShape::Simd` (e.g.
+                        // `u64x4.2`) must never become GPR `ExtractWord`. Spill to a typed local
+                        // slot and load the lane at byte offset `off`.
+                        let bytes = u32::from(bits / 8);
+                        let lane_off = match types_snapshot.shape(src_ty) {
+                            TypeShape::Simd { element, .. } => {
+                                let elem_sz = oracle.size_align(*element).map_or(8, |sa| sa.size);
+                                u64::from(rec.aux).saturating_mul(elem_sz)
+                            }
+                            _ => off,
+                        };
+                        let slot_idx = func.slots.len() as u32;
+                        let slot_alias = AliasDomain::local(slot_idx);
+                        let slot = func.add_slot(crate::ir::StackSlotDecl {
+                            ty: src_ty,
+                            size: bytes,
+                            align: bytes,
+                            alias: slot_alias,
+                            is_indirect_ret: false,
+                        });
+                        let addr_v = func.alloc_inst(
+                            InstRec::new(Opcode::SlotAddr, slot_alias, slot.0, 0, 0),
+                            raw_ptr_u8_ty,
+                            ValueFact::NonNull,
+                        );
+                        let st_v = func.alloc_inst(
+                            InstRec::new(Opcode::Store, slot_alias, 0, addr_v.0, src.0),
+                            unit_ty,
+                            ValueFact::Unknown,
+                        );
+                        new_insts.push(addr_v);
+                        new_insts.push(st_v);
+                        func.insts[v.index()] = InstRec::new(
+                            Opcode::Load,
+                            slot_alias,
+                            lane_off as u32,
+                            addr_v.0,
+                            0,
+                        );
                     } else {
                         func.insts[v.index()] =
                             InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, rec.aux, rec.a, 0);
@@ -597,12 +655,15 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
             match rec.op {
                 Opcode::Copy => {
                     let root = alias_map[rec.a as usize];
-                    // L6: Never collapse cross-bank `Float <-> Int` copies.
-                    let dst_is_float =
-                        matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. });
-                    let src_is_float =
-                        matches!(func.types.shape(func.ty(root)), TypeShape::Float { .. });
-                    if dst_is_float == src_is_float {
+                    // L6 + Stage 2b: Never collapse cross-bank (`Float <-> Int` or `Vec* <-> Int`
+                    // or mismatched vector width) copies.
+                    let dst_ty = func.ty(v);
+                    let src_ty = func.ty(root);
+                    let dst_is_float = matches!(func.types.shape(dst_ty), TypeShape::Float { .. });
+                    let src_is_float = matches!(func.types.shape(src_ty), TypeShape::Float { .. });
+                    let dst_vec = func.vec_width_bits(dst_ty);
+                    let src_vec = func.vec_width_bits(src_ty);
+                    if dst_is_float == src_is_float && dst_vec == src_vec {
                         alias_map[v.index()] = root;
                     }
                 }
@@ -610,25 +671,29 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
                     let src = alias_map[rec.a as usize];
                     let srec = func.inst(src);
                     if srec.op == Opcode::PackWords {
-                        let dst_is_pair = func
-                            .types
-                            .size_align(func.ty(v))
-                            .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
+                        let dst_ty = func.ty(v);
+                        let dst_vec = func.vec_width_bits(dst_ty);
+                        let dst_is_pair = dst_vec.is_none()
+                            && func
+                                .types
+                                .size_align(dst_ty)
+                                .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
                         let dst_is_float =
-                            matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. });
-                        if rec.aux == 0 && dst_is_pair {
+                            matches!(func.types.shape(dst_ty), TypeShape::Float { .. });
+                        if rec.aux == 0 && dst_is_pair && func.vec_width_bits(func.ty(src)).is_none() {
                             alias_map[v.index()] = src;
-                        } else {
+                        } else if dst_vec.is_none() {
                             let chosen = if rec.aux == 0 {
                                 alias_map[srec.a as usize]
                             } else {
                                 alias_map[srec.b as usize]
                             };
-                            let chosen_is_float = matches!(
-                                func.types.shape(func.ty(chosen)),
-                                TypeShape::Float { .. }
-                            );
-                            if dst_is_float == chosen_is_float {
+                            let chosen_ty = func.ty(chosen);
+                            let chosen_is_float =
+                                matches!(func.types.shape(chosen_ty), TypeShape::Float { .. });
+                            if dst_is_float == chosen_is_float
+                                && func.vec_width_bits(chosen_ty).is_none()
+                            {
                                 alias_map[v.index()] = chosen;
                             }
                         }

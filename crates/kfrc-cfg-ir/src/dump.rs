@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use kfrc_body::TypeOracle as _;
 
 use crate::ir::{
-    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast, decode_unop,
+    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast,
+    decode_simd_op, decode_unop,
 };
 
 pub fn dump_function(func: &Function) -> String {
@@ -71,6 +72,9 @@ pub fn dump_function(func: &Function) -> String {
                     ConstData::Scalar(c) => {
                         let _ = write!(out, "const {c}");
                     }
+                    ConstData::VecZero => {
+                        let _ = write!(out, "const vec_zero");
+                    }
                     ConstData::ZeroSized => {
                         let _ = write!(out, "const zst");
                     }
@@ -104,6 +108,29 @@ pub fn dump_function(func: &Function) -> String {
                 }
                 Opcode::Select => {
                     let _ = write!(out, "select v{}, v{}, v{}", rec.aux, rec.a, rec.b);
+                }
+                Opcode::VecUnary => {
+                    let _ = write!(out, "vec_unary.{:?} v{}", decode_simd_op(rec.aux), rec.a);
+                }
+                Opcode::VecBinOp => {
+                    let _ = write!(
+                        out,
+                        "vec_binop.{:?} v{}, v{}",
+                        decode_simd_op(rec.aux),
+                        rec.a,
+                        rec.b
+                    );
+                }
+                Opcode::VecOp3 => {
+                    let ops = func.extra_slice(rec.a, rec.b);
+                    let _ = write!(out, "vec_op3.{:?}(", decode_simd_op(rec.aux));
+                    for (i, &op) in ops.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "v{op}");
+                    }
+                    out.push(')');
                 }
                 Opcode::MakeAggregate => {
                     let _ = write!(out, "make_agg(");

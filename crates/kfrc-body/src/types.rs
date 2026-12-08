@@ -54,6 +54,15 @@ pub enum TypeShape {
     Float {
         bits: u8,
     },
+    /// First-class SSA SIMD vector type (`128 / 256 / 512`-bit).
+    /// - Synthetic internal SIMD (e.g., `autovec` / `slp`) uses `nominal: None`.
+    /// - Rust `#[repr(simd)]` ADTs (`__m128i`, `__m256i`, `__m512i`, user `#[repr(simd)]`)
+    ///   carry `nominal: Some(name)` so distinct nominal types never collide in `TypeTable`!
+    Simd {
+        element: TyId,
+        lanes: u16,
+        nominal: Option<String>,
+    },
     /// `()` and other zero-element tuples.
     Unit,
     Never,
@@ -158,6 +167,17 @@ impl fmt::Display for TypeDisplay<'_> {
                 }
             }
             TypeShape::Float { bits } => write!(formatter, "f{bits}"),
+            TypeShape::Simd {
+                element,
+                lanes,
+                nominal,
+            } => {
+                if let Some(name) = nominal {
+                    write!(formatter, "{name}")
+                } else {
+                    write!(formatter, "simd<{}x{lanes}>", self.table.display(*element))
+                }
+            }
             TypeShape::Unit => formatter.write_str("()"),
             TypeShape::Never => formatter.write_str("!"),
             TypeShape::Tuple(elements) => {

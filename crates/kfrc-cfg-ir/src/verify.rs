@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use kfrc_body::{PassMode, TyId, TypeOracle, TypeShape};
+use kfrc_body::{PassMode, SimdOp, TyId, TypeOracle, TypeShape};
 
 use crate::ir::{BlockId, DomTree, Function, Opcode, Terminator, ValueId};
 
@@ -23,6 +23,22 @@ fn check_scalar_value_compat(
     }
     let d = func.types.shape(dst_ty);
     let s = func.types.shape(src_ty);
+    let d_vec = func.vec_width_bits(dst_ty);
+    let s_vec = func.vec_width_bits(src_ty);
+    if d_vec.is_some() || s_vec.is_some() {
+        if d_vec != s_vec {
+            return Err(VerifyError {
+                block: Some(block),
+                value: Some(value),
+                message: format!(
+                    "{ctx} vector bank/width mismatch: expected `{}`, got `{}` without explicit Cast",
+                    func.types.describe(dst_ty),
+                    func.types.describe(src_ty),
+                ),
+            });
+        }
+        return Ok(());
+    }
     let incompat = match (d, s) {
         (TypeShape::Float { bits: db }, TypeShape::Float { bits: sb }) => db != sb,
         (
@@ -261,6 +277,41 @@ fn verify_function_with_dom(func: &Function) -> Result<DomTree, VerifyError> {
                 let src = ValueId(rec.a);
                 check_use(bb, pos, src)?;
                 check_scalar_value_compat(func, func.ty(v), func.ty(src), "Copy", bb, v)?;
+            }
+            if matches!(rec.op, Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3) {
+                let Some(sop) = SimdOp::from_payload(rec.aux) else {
+                    return Err(VerifyError {
+                        block: Some(bb),
+                        value: Some(v),
+                        message: format!("invalid SimdOp payload {:#x}", rec.aux),
+                    });
+                };
+                let expected = match rec.op {
+                    Opcode::VecUnary => 1,
+                    Opcode::VecBinOp => 2,
+                    Opcode::VecOp3 => 3,
+                    _ => unreachable!(),
+                };
+                if sop.arity() != expected {
+                    return Err(VerifyError {
+                        block: Some(bb),
+                        value: Some(v),
+                        message: format!(
+                            "{:?} has SimdOp {:?} with arity {}, expected {}",
+                            rec.op,
+                            sop,
+                            sop.arity(),
+                            expected
+                        ),
+                    });
+                }
+                if rec.op == Opcode::VecOp3 && rec.b != 3 {
+                    return Err(VerifyError {
+                        block: Some(bb),
+                        value: Some(v),
+                        message: format!("VecOp3 requires extra slice len == 3, got {}", rec.b),
+                    });
+                }
             }
             let mut err = None;
             func.for_each_operand(v, |op| {

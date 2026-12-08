@@ -188,12 +188,23 @@ impl<'a> IselCtx<'a> {
         let mut gpr_ret2: Option<Reg> = None;
         let mut xmm_rets: Vec<(u8, XmmOperand)> = Vec::new();
         let mut post_xmm_to_gpr: Vec<(VReg, VReg, bool)> = Vec::new();
+        let mut post_vec128_to_gpr: Vec<(VReg, VReg, VReg)> = Vec::new();
         let mut post_canon: Vec<(VReg, Option<ScalarAbi>, Option<kfrc_body::TyId>)> = Vec::new();
 
         match ret_mode {
-            PassMode::Vector { bytes: 16 } => {
-                let dst_x = self.vec128_vreg_of(v);
-                xmm_rets.push((0, XmmOperand::Virt(dst_x)));
+            PassMode::Vector { bytes } => {
+                if self.vec_class_of_ty(self.func.ty(v)).is_some() || bytes != 16 {
+                    let dst_x = self.vreg_of(v);
+                    xmm_rets.push((0, XmmOperand::Virt(dst_x)));
+                } else {
+                    // Legacy non-`TypeShape::Simd` 16B return passed via `Vector { bytes: 16 }`.
+                    let lo = self.vreg_of(v);
+                    let hi = self.alloc_vreg();
+                    self.val_to_vreg_hi[v.index()] = Some(hi);
+                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                    xmm_rets.push((0, XmmOperand::Virt(tmp_x)));
+                    post_vec128_to_gpr.push((lo, hi, tmp_x));
+                }
             }
             PassMode::DirectScalar(ScalarAbi {
                 is_float: true,
@@ -356,6 +367,19 @@ impl<'a> IselCtx<'a> {
                 dst: Reg::Virt(dst_g),
                 xmm: XmmOperand::Virt(tmp_f),
                 is_f32,
+            });
+        }
+        for (lo, hi, tmp_x) in post_vec128_to_gpr {
+            let scratch = self.alloc_xmm_vreg(RegClass::Vec128);
+            out.push(MInst::MovFromXmm {
+                dst: Reg::Virt(lo),
+                xmm: XmmOperand::Virt(tmp_x),
+                is_f32: false,
+            });
+            out.push(MInst::MovHiFromXmm {
+                dst: Reg::Virt(hi),
+                xmm: XmmOperand::Virt(tmp_x),
+                tmp: XmmOperand::Virt(scratch),
             });
         }
         for (reg, scalar_opt, ty_opt) in post_canon {

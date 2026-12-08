@@ -129,10 +129,11 @@ impl<'tcx> Converter<'tcx> {
                                 };
                                 indices[i as usize] == expected
                             }) {
+                                let vec128_id = self.simd_vec128_ty_id();
                                 let hi_c = self.simd_read_chunks_128(hi_arg, input, 1);
                                 let lo_c = self.simd_read_chunks_128(lo_arg, input, 1);
-                                let res = self.intrinsic_temp(
-                                    self.tcx.types.u128,
+                                let res = self.intrinsic_temp_id(
+                                    vec128_id,
                                     Rvalue::Simd128(
                                         kfrc_body::Simd128Op::Palignr(s as u8),
                                         vec![hi_c[0], lo_c[0]],

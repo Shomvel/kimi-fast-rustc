@@ -4,11 +4,11 @@
 //!
 //! Seeds from contiguous 16-byte runs of scalar stores in a single block (`16x u8`, `8x u16`,
 //! `4x u32`, `2x u64`) sharing a base pointer and consecutive byte offsets `off + k*W`.
-//! Grows isomorphic expression trees bottom-up into 128-bit `Opcode::Simd128` operations:
-//! - Consecutive loads -> single 16-byte `Opcode::Load` (`u128`)
-//! - Identical scalar across all lanes -> `Simd128(Splat8/16/32/64)`
+//! Grows isomorphic expression trees bottom-up into 128-bit `VecUnary`/`VecBinOp` operations:
+//! - Consecutive loads -> single 16-byte `Opcode::Load` (`TypeShape::Simd`)
+//! - Identical scalar across all lanes -> `VecUnary(Splat8/16/32/64)`
 //! - All scalar constants -> packed 128-bit `ConstData::Scalar(u128)`
-//! - Isomorphic integer `BinOp` (`Add`/`Sub`/`BitAnd`/`BitOr`/`BitXor`) -> `Opcode::Simd128`
+//! - Isomorphic integer `BinOp` (`Add`/`Sub`/`BitAnd`/`BitOr`/`BitXor`) -> `VecBinOp`
 //!
 //! Strict alias/memory-window safety and a profitability cost model ensure SLP only fires
 //! when vectorization is 100% sound and strictly reduces instruction count.
@@ -186,9 +186,11 @@ fn is_mem_write_or_barrier(op: Opcode) -> bool {
             | Opcode::Escape
             | Opcode::Call
             | Opcode::CallIndirect
+            | Opcode::InlineAsm
+            | Opcode::Opaque
+            | Opcode::BoundsCheck
             | Opcode::HeapAlloc
             | Opcode::HeapFree
-            | Opcode::SimdWide
     )
 }
 
@@ -411,8 +413,8 @@ fn emit_tree(
     emitted: &mut Vec<ValueId>,
 ) -> ValueId {
     match node {
-        SlpNode::Const(raw) => {
-            let cid = func.add_const(ConstData::Scalar(*raw));
+        SlpNode::Const(0) => {
+            let cid = func.add_const(ConstData::VecZero);
             let v = func.alloc_inst(
                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                 vec16_ty,
@@ -421,15 +423,43 @@ fn emit_tree(
             emitted.push(v);
             v
         }
-        SlpNode::Splat(scalar) => {
-            let (es, el) = func.push_extra(&[scalar.0]);
+        SlpNode::Const(raw) => {
+            let u128_ty = func.types.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W128,
+                    signed: false,
+                },
+                Some(SizeAlign { size: 16, align: 16 }),
+            );
+            let cid = func.add_const(ConstData::Scalar(*raw));
+            let cv = func.alloc_inst(
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                u128_ty,
+                ValueFact::Unknown,
+            );
             let v = func.alloc_inst(
                 InstRec::new(
-                    Opcode::Simd128,
+                    Opcode::Cast,
+                    AliasDomain::NONE,
+                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                    cv.0,
+                    0,
+                ),
+                vec16_ty,
+                ValueFact::Unknown,
+            );
+            emitted.push(cv);
+            emitted.push(v);
+            v
+        }
+        SlpNode::Splat(scalar) => {
+            let v = func.alloc_inst(
+                InstRec::new(
+                    Opcode::VecUnary,
                     AliasDomain::NONE,
                     encode_simd128(splat_op_for(elem_bytes)),
-                    es,
-                    el,
+                    scalar.0,
+                    0,
                 ),
                 vec16_ty,
                 ValueFact::Unknown,
@@ -454,14 +484,13 @@ fn emit_tree(
         SlpNode::BinOp { simd_op, lhs, rhs } => {
             let lv = emit_tree(func, lhs, elem_bytes, vec16_ty, emitted);
             let rv = emit_tree(func, rhs, elem_bytes, vec16_ty, emitted);
-            let (es, el) = func.push_extra(&[lv.0, rv.0]);
             let v = func.alloc_inst(
                 InstRec::new(
-                    Opcode::Simd128,
+                    Opcode::VecBinOp,
                     AliasDomain::NONE,
                     encode_simd128(*simd_op),
-                    es,
-                    el,
+                    lv.0,
+                    rv.0,
                 ),
                 vec16_ty,
                 ValueFact::Unknown,
@@ -472,14 +501,15 @@ fn emit_tree(
     }
 }
 
-fn intern_u128(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
+fn intern_vec16(func: &mut Function) -> kfrc_body::TyId {
+    let u8_ty = func.types.intern(
         TypeShape::Int {
-            width: IntegerWidth::W128,
+            width: IntegerWidth::W8,
             signed: false,
         },
-        Some(SizeAlign { size: 16, align: 16 }),
-    )
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    func.intern_simd_ty(u8_ty, 16)
 }
 
 #[derive(Clone, Copy)]
@@ -632,7 +662,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         };
 
         let elem_bytes = win[0].elem_bytes;
-        let vec16_ty = intern_u128(func);
+        let vec16_ty = intern_vec16(func);
         let mut emitted = Vec::new();
         let vec_val = emit_tree(func, &tree, elem_bytes, vec16_ty, &mut emitted);
         let mut combined_alias = win[0].alias;
@@ -786,8 +816,8 @@ mod tests {
         assert_eq!(st.store_packs_vectorized, 1);
         verify_function(&f).unwrap();
         assert!(
-            f.insts.iter().any(|r| !r.is_dead() && r.op == Opcode::Simd128),
-            "SLP must emit Simd128 Add32"
+            f.insts.iter().any(|r| !r.is_dead() && r.op == Opcode::VecBinOp),
+            "SLP must emit VecBinOp Add32"
         );
 
         let empty = HashMap::default();

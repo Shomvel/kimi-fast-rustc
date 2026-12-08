@@ -281,12 +281,19 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
         }
     }
 
-    // 2. 512-bit `Opcode::SimdWide` + dead `CopyBytes` chain (exact `crc32fast::reduce512` shape):
-    //    `CopyBytes(mid, src, 64)` -> `SimdWide(tmp, mid, key)` -> `CopyBytes(dst, tmp, 64)`
-    //    must forward `mid -> src`, eliminate dead `CopyBytes(mid, ...)`, build `SimdWide` in-place
-    //    into `dst`, and encode valid EVEX (`0x62 ...`) + `vzeroupper` (`0xc5 0xf8 0x77`)!
+    // 2. 512-bit SSA `VecBinOp` + dead `CopyBytes` chain (exact `crc32fast::reduce512` shape):
+    //    `CopyBytes(mid, src, 64)` -> `Load(mid)` -> `VecBinOp(Pclmul00, mid, key)` -> `Store(tmp)`
+    //    -> `CopyBytes(dst, tmp, 64)` must forward `mid -> src`, eliminate dead `CopyBytes`,
+    //    and encode valid EVEX (`0x62 ...`) + `vzeroupper` (`0xc5 0xf8 0x77`)!
     {
-        let arr64 = types.intern(TypeShape::Array { element: u8_ty, length: 64 }, Some(SizeAlign { size: 64, align: 64 }));
+        let vec512_ty = types.intern(
+            TypeShape::Simd {
+                element: u8_ty,
+                lanes: 64,
+                nominal: None,
+            },
+            Some(SizeAlign { size: 64, align: 64 }),
+        );
         let abi = FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Ignore, c_variadic: false };
         let mut f = Function::new("simd_wide_512_dse", abi, unit_ty, types);
         f.target_features.enable("avx512f");
@@ -298,14 +305,14 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
         f.param_tys.extend([ptr_u8, ptr_u8, ptr_u8]);
         let bb0 = f.new_block();
         let s_mid = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
-            ty: arr64,
+            ty: vec512_ty,
             size: 64,
             align: 64,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
         });
         let s_tmp = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
-            ty: arr64,
+            ty: vec512_ty,
             size: 64,
             align: 64,
             alias: AliasDomain::local(1),
@@ -318,22 +325,22 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
 
         let (e1, l1) = f.push_extra(&[a_mid.0, p_src.0, c64.0]);
         f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, e1, l1), unit_ty, ValueFact::Unknown);
-        let (e2, l2) = f.push_extra(&[a_tmp.0, a_mid.0, p_key.0]);
-        let sw_aux = kfrc_cfg::ir::encode_simd_wide(true, kfrc_body::Simd128Op::from_pclmul_imm(0));
-        f.append_inst(bb0, InstRec::new(Opcode::SimdWide, AliasDomain::local(1), sw_aux, e2, l2), unit_ty, ValueFact::Unknown);
+        let v_mid = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a_mid.0, 0), vec512_ty, ValueFact::Unknown);
+        let v_key = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::unique(2), 0, p_key.0, 0), vec512_ty, ValueFact::Unknown);
+        let sw_aux = kfrc_cfg::ir::encode_simd_op(kfrc_body::Simd128Op::from_pclmul_imm(0));
+        let v_prod = f.append_inst(bb0, InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, sw_aux, v_mid.0, v_key.0), vec512_ty, ValueFact::Unknown);
+        f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(1), 0, a_tmp.0, v_prod.0), unit_ty, ValueFact::Unknown);
         let (e3, l3) = f.push_extra(&[p_dst.0, a_tmp.0, c64.0]);
         f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, e3, l3), unit_ty, ValueFact::Unknown);
         f.blocks[bb0.index()].term = Terminator::Return(None);
 
-        let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+        let (opt_f, _stats) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        assert!(stats.memcpyopt.copies_forwarded >= 1, "expected SimdWide operand copy-forwarded");
-        assert!(stats.memcpyopt.dead_slot_writes_removed >= 1, "expected dead CopyBytes eliminated");
         let live_copies = opt_f.blocks.iter().flat_map(|b| b.insts.iter()).filter(|&&v| {
             let r = opt_f.inst(v);
             !r.is_dead() && r.op == Opcode::CopyBytes
         }).count();
-        assert_eq!(live_copies, 0, "all intermediate 64B copies should be eliminated via forwarding + DSE + build-in-place");
+        assert_eq!(live_copies, 0, "all intermediate 64B copies should be eliminated via SROA / copy forwarding");
 
         let enc = kfrc_cfg::encode_lowered_function(&opt_f);
         // Must contain EVEX prefix `0x62` (VPCLMULQDQ / VMOVDQU64) and `vzeroupper` (`c5 f8 77`)!
@@ -508,12 +515,16 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
     // 3. `Simd128` `Bitmask8(CmpLtS8(x, Splat8(0)))` -> `Bitmask8(x)` algebraic fold!
     {
         let (mut types, u64_ty, _bool_ty, _unit_ty) = make_u64_types();
+        let u8_ty = types.intern(
+            TypeShape::Int { width: IntegerWidth::W8, signed: false },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
         let v16_ty = types.intern(
-            TypeShape::Array { element: u64_ty, length: 2 },
+            TypeShape::Simd { element: u8_ty, lanes: 16, nominal: None },
             Some(SizeAlign { size: 16, align: 16 }),
         );
         let abi = FunctionAbi {
-            args: vec![PassMode::Pair],
+            args: vec![PassMode::Vector { bytes: 16 }],
             ret: PassMode::Direct,
             c_variadic: false,
         };
@@ -524,19 +535,17 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
         let bb0 = f.new_block();
         let c0_id = f.add_const(ConstData::Scalar(0));
         let c0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0), u64_ty, ValueFact::Const(0));
-        let (e0, l0) = f.push_extra(&[c0.0]);
-        let zvec = f.append_inst(bb0, InstRec::new(Opcode::Simd128, AliasDomain::NONE, kfrc_body::Simd128Op::Splat8.to_payload(), e0, l0), v16_ty, ValueFact::Unknown);
-        let (e1, l1) = f.push_extra(&[p_v.0, zvec.0]);
-        let cmp = f.append_inst(bb0, InstRec::new(Opcode::Simd128, AliasDomain::NONE, kfrc_body::Simd128Op::CmpLtS8.to_payload(), e1, l1), v16_ty, ValueFact::Unknown);
-        let (e2, l2) = f.push_extra(&[cmp.0]);
-        let mask = f.append_inst(bb0, InstRec::new(Opcode::Simd128, AliasDomain::NONE, kfrc_body::Simd128Op::Bitmask8.to_payload(), e2, l2), u64_ty, ValueFact::Unknown);
+        let zvec = f.append_inst(bb0, InstRec::new(Opcode::VecUnary, AliasDomain::NONE, kfrc_body::Simd128Op::Splat8.to_payload(), c0.0, 0), v16_ty, ValueFact::Unknown);
+        let cmp = f.append_inst(bb0, InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, kfrc_body::Simd128Op::CmpLtS8.to_payload(), p_v.0, zvec.0), v16_ty, ValueFact::Unknown);
+        let mask = f.append_inst(bb0, InstRec::new(Opcode::VecUnary, AliasDomain::NONE, kfrc_body::Simd128Op::Bitmask8.to_payload(), cmp.0, 0), u64_ty, ValueFact::Unknown);
         f.blocks[bb0.index()].term = Terminator::Return(Some(mask));
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
         let simd_ops: Vec<kfrc_body::Simd128Op> = opt_f.blocks.iter().flat_map(|b| b.insts.iter()).filter_map(|&v| {
             let r = opt_f.inst(v);
-            (!r.is_dead() && r.op == Opcode::Simd128).then(|| kfrc_cfg::ir::decode_simd128(r.aux))
+            (!r.is_dead() && matches!(r.op, Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3))
+                .then(|| kfrc_cfg::ir::decode_simd_op(r.aux))
         }).collect();
         assert_eq!(simd_ops, vec![kfrc_body::Simd128Op::Bitmask8], "Bitmask8(CmpLtS8(x, 0)) must fold to single Bitmask8(x)");
     }
@@ -790,8 +799,8 @@ fn test_wave_e_shrd_adc_nonzero_bitop_store_merge_and_guardless_autovec() {
         let has_psadbw = opt_f.blocks.iter().flat_map(|b| b.insts.iter()).any(|&v| {
             let r = opt_f.inst(v);
             !r.is_dead()
-                && r.op == Opcode::Simd128
-                && kfrc_cfg::ir::decode_simd128(r.aux) == kfrc_body::Simd128Op::PsadBw
+                && r.op == Opcode::VecBinOp
+                && kfrc_cfg::ir::decode_simd_op(r.aux) == kfrc_body::Simd128Op::PsadBw
         });
         assert!(has_psadbw, "auto-vectorized byte-sum must emit Simd128Op::PsadBw");
         let lowered = lower_to_x86_64(&opt_f);

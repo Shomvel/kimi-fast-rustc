@@ -434,7 +434,8 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
             | Opcode::FieldAddr
             | Opcode::Load
             | Opcode::Assume
-            | Opcode::ExtractWord => {
+            | Opcode::ExtractWord
+            | Opcode::VecUnary => {
                 if ValueId(rec.a) == from {
                     func.insts[vi].a = to.0;
                 }
@@ -448,7 +449,8 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
             | Opcode::HeapFree
-            | Opcode::PackWords => {
+            | Opcode::PackWords
+            | Opcode::VecBinOp => {
                 if ValueId(rec.a) == from {
                     func.insts[vi].a = to.0;
                 }
@@ -475,8 +477,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
             | Opcode::CopyBytes
             | Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
-            | Opcode::Simd128
-            | Opcode::SimdWide => {
+            | Opcode::VecOp3 => {
                 let s = rec.a as usize;
                 let l = rec.b as usize;
                 for raw in &mut func.extra[s..s + l] {

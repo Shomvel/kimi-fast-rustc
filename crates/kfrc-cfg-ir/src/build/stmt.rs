@@ -5,9 +5,10 @@ impl<'a> BlockLowerCtx<'a> {
         let ty = self.operand_ty(op);
         match orig_mode {
             PassMode::Ignore => Ok(emit_undef_or_zero(self.func, self.bb, ty)),
-            PassMode::Indirect => {
-                // SysV/Rust `PassMode::Indirect` passes a pointer to a caller-owned temporary copy
-                // so callees (including LLVM-compiled stdlib) may freely mutate the buffer in place.
+            PassMode::Indirect | PassMode::IndirectOnStack => {
+                // SysV/Rust `PassMode::Indirect` / `IndirectOnStack` passes a pointer to a
+                // caller-owned temporary copy (for `IndirectOnStack`, x64 ISel copies the bytes
+                // into the outgoing stack arg area).
                 let sa = self
                     .func
                     .types
@@ -25,7 +26,6 @@ impl<'a> BlockLowerCtx<'a> {
                 let addr_ty = self
                     .func
                     .types
-                    
                     .intern_shape(TypeShape::PlaceAddress { pointee: ty });
                 let tmp_addr = self.func.append_inst(
                     self.bb,
@@ -129,48 +129,6 @@ impl<'a> BlockLowerCtx<'a> {
                         | Rvalue::Cast(kfrc_body::CastKind::Transmute, op, _) => {
                             let (dst_addr, dst_alias) = self.place_address(*place)?;
                             self.store_operand_to_addr(op, dst_addr, dst_ty, dst_alias)?;
-                            return Ok(());
-                        }
-                        Rvalue::SimdWide { bits, op, args }
-                            if *bits == 256 && *op == kfrc_body::Simd128Op::Splat8 && args.len() == 1 =>
-                        {
-                            let (dst_addr, dst_alias) = self.place_address(*place)?;
-                            let scalar_val = self.lower_operand(&args[0])?;
-                            let (start, len) =
-                                self.func.push_extra(&[dst_addr.0, scalar_val.0]);
-                            self.func.append_inst(
-                                self.bb,
-                                InstRec::new(
-                                    Opcode::SimdWide,
-                                    dst_alias,
-                                    crate::ir::encode_simd_wide(false, *op),
-                                    start,
-                                    len,
-                                ),
-                                self.unit_ty,
-                                ValueFact::Unknown,
-                            );
-                            return Ok(());
-                        }
-                        Rvalue::SimdWide { bits, op, args } if !op.is_bitmask() && args.len() == 2 => {
-                            let (dst_addr, dst_alias) = self.place_address(*place)?;
-                            let (lhs_addr, _) = self.operand_address(&args[0])?;
-                            let (rhs_addr, _) = self.operand_address(&args[1])?;
-                            let (start, len) = self
-                                .func
-                                .push_extra(&[dst_addr.0, lhs_addr.0, rhs_addr.0]);
-                            self.func.append_inst(
-                                self.bb,
-                                InstRec::new(
-                                    Opcode::SimdWide,
-                                    dst_alias,
-                                    crate::ir::encode_simd_wide(*bits == 512, *op),
-                                    start,
-                                    len,
-                                ),
-                                self.unit_ty,
-                                ValueFact::Unknown,
-                            );
                             return Ok(());
                         }
                         Rvalue::Aggregate(kind, ops) => {
@@ -478,12 +436,40 @@ impl<'a> BlockLowerCtx<'a> {
                             let mut call_args = Vec::with_capacity(
                                 args.len() + usize::from(orig_abi.ret == PassMode::Indirect),
                             );
+                            let mut temp_sret: Option<(ValueId, AliasDomain)> = None;
                             let call_ret_ty = if orig_abi.ret == PassMode::Indirect {
-                                let (dst_addr, _) = self.place_address(*destination)?;
+                                let dst_addr = if self.can_place_address(*destination) {
+                                    self.place_address(*destination)?.0
+                                } else {
+                                    let sa = self
+                                        .func
+                                        .types
+                                        .size_align(dst_ty)
+                                        .unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
+                                    let slot_idx = self.func.slots.len() as u32;
+                                    let alias = AliasDomain::local(slot_idx);
+                                    let slot = self.func.add_slot(StackSlotDecl {
+                                        ty: dst_ty,
+                                        size: sa.size as u32,
+                                        align: sa.align.max(1) as u32,
+                                        alias,
+                                        is_indirect_ret: false,
+                                    });
+                                    let pty = self.func.types.intern_shape(
+                                        TypeShape::PlaceAddress { pointee: dst_ty },
+                                    );
+                                    let a = self.func.append_inst(
+                                        self.bb,
+                                        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                                        pty,
+                                        ValueFact::NonNull,
+                                    );
+                                    temp_sret = Some((a, alias));
+                                    a
+                                };
                                 call_args.push(dst_addr);
                                 self.func
                                     .types
-                                    
                                     .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty })
                             } else {
                                 dst_ty
@@ -516,7 +502,17 @@ impl<'a> BlockLowerCtx<'a> {
                                 call_ret_ty,
                                 ValueFact::Unknown,
                             );
-                            self.store_abi_call_result(res, *destination, orig_abi.ret)?;
+                            if let Some((addr, alias)) = temp_sret {
+                                let loaded = self.func.append_inst(
+                                    self.bb,
+                                    InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
+                                    dst_ty,
+                                    ValueFact::Unknown,
+                                );
+                                self.write_place(*destination, loaded)?;
+                            } else {
+                                self.store_abi_call_result(res, *destination, orig_abi.ret)?;
+                            }
                             return Ok(());
                         }
                         ConstantKind::Function(Callee::RuntimeComparison(cmp)) => {
@@ -595,12 +591,41 @@ impl<'a> BlockLowerCtx<'a> {
                 let mut call_args = Vec::with_capacity(
                     args.len() + usize::from(orig_abi.ret == PassMode::Indirect),
                 );
+                let mut temp_sret: Option<(ValueId, AliasDomain)> = None;
                 let call_ret_ty = if orig_abi.ret == PassMode::Indirect {
-                    let (dst_addr, _) = self.place_address(*destination)?;
+                    let dst_addr = if self.can_place_address(*destination) {
+                        self.place_address(*destination)?.0
+                    } else {
+                        let sa = self
+                            .func
+                            .types
+                            .size_align(dst_ty)
+                            .unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
+                        let slot_idx = self.func.slots.len() as u32;
+                        let alias = AliasDomain::local(slot_idx);
+                        let slot = self.func.add_slot(StackSlotDecl {
+                            ty: dst_ty,
+                            size: sa.size as u32,
+                            align: sa.align.max(1) as u32,
+                            alias,
+                            is_indirect_ret: false,
+                        });
+                        let pty = self
+                            .func
+                            .types
+                            .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty });
+                        let a = self.func.append_inst(
+                            self.bb,
+                            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                            pty,
+                            ValueFact::NonNull,
+                        );
+                        temp_sret = Some((a, alias));
+                        a
+                    };
                     call_args.push(dst_addr);
                     self.func
                         .types
-                        
                         .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty })
                 } else {
                     dst_ty
@@ -627,7 +652,17 @@ impl<'a> BlockLowerCtx<'a> {
                     call_ret_ty,
                     ValueFact::Unknown,
                 );
-                self.store_abi_call_result(res, *destination, orig_abi.ret)?;
+                if let Some((addr, alias)) = temp_sret {
+                    let loaded = self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
+                        dst_ty,
+                        ValueFact::Unknown,
+                    );
+                    self.write_place(*destination, loaded)?;
+                } else {
+                    self.store_abi_call_result(res, *destination, orig_abi.ret)?;
+                }
             }
             BodyTerm::InlineAsm(asm) => {
                 self.lower_inline_asm(asm)?;
@@ -648,14 +683,14 @@ impl<'a> BlockLowerCtx<'a> {
                 .size_align(ty)
                 .map_or(8, |l| l.size.clamp(1, 64) as u8);
             let is_float = matches!(func.types.shape(ty), TypeShape::Float { .. });
-            let is_128_int = matches!(
+            let is_ssa_wide = matches!(
                 func.types.shape(ty),
                 TypeShape::Int {
                     width: kfrc_body::IntegerWidth::W128,
                     ..
                 }
-            );
-            (bytes, is_float, is_128_int)
+            ) || func.vec_width_bits(ty).is_some();
+            (bytes, is_float, is_ssa_wide)
         };
 
         let lower_asm_in = |this: &mut Self,
@@ -663,7 +698,7 @@ impl<'a> BlockLowerCtx<'a> {
                             val: &Operand,
                             ty: TyId|
          -> Result<(u16, u8, bool, bool), BuildError> {
-            let (bytes, is_float, is_128_int) = ty_info(this.func, ty);
+            let (bytes, is_float, is_ssa_wide) = ty_info(this.func, ty);
             let idx = extra_vals.len() as u16;
             if bytes <= 8 {
                 let v = this.lower_operand(val)?;
@@ -672,7 +707,7 @@ impl<'a> BlockLowerCtx<'a> {
             } else {
                 let slot_id = this.func.slots.len() as u32;
                 let alias = AliasDomain::local(slot_id);
-                let align = u32::from(bytes).clamp(8, 32);
+                let align = u32::from(bytes).clamp(8, 64);
                 this.func.add_slot(StackSlotDecl {
                     ty,
                     size: u32::from(bytes),
@@ -690,7 +725,7 @@ impl<'a> BlockLowerCtx<'a> {
                     pty,
                     ValueFact::NonNull,
                 );
-                if is_128_int {
+                if is_ssa_wide {
                     let v = this.lower_operand(val)?;
                     this.func.append_inst(
                         this.bb,
@@ -734,11 +769,11 @@ impl<'a> BlockLowerCtx<'a> {
                                  ty: Option<TyId>|
          -> (Option<u16>, u8, bool) {
             if let (Some(p), Some(out_ty)) = (place, ty) {
-                let (bytes, is_float, is_128_int) = ty_info(this.func, out_ty);
+                let (bytes, is_float, is_ssa_wide) = ty_info(this.func, out_ty);
                 let slot_id = this.func.slots.len() as u32;
                 let alias = AliasDomain::local(slot_id);
                 let slot_size = u32::from(bytes).max(8);
-                let align = u32::from(bytes).clamp(8, 32);
+                let align = u32::from(bytes).clamp(8, 64);
                 this.func.add_slot(StackSlotDecl {
                     ty: out_ty,
                     size: slot_size,
@@ -758,7 +793,7 @@ impl<'a> BlockLowerCtx<'a> {
                 );
                 let idx = extra_vals.len() as u16;
                 extra_vals.push(slot_addr.0);
-                pending_outs.push((p, out_ty, slot_addr, alias, bytes, is_128_int));
+                pending_outs.push((p, out_ty, slot_addr, alias, bytes, is_ssa_wide));
                 (Some(idx), bytes, is_float)
             } else {
                 (None, 8, false)

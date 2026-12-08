@@ -19,7 +19,6 @@ impl<'a> IselCtx<'a> {
         use kfrc_body::{AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece};
         use kfrc_cfg_ir::ir::IrAsmOperand;
 
-        self.flush_all_vec_slots(out);
         self.has_calls = true;
 
         let asm = self.func.inline_asms[rec.aux as usize].clone();
@@ -215,16 +214,12 @@ impl<'a> IselCtx<'a> {
                                     slot_offset: off,
                                     bytes: *bytes,
                                 });
-                            } else if self.is_float_val(v_id) {
-                                let fv = self.vreg_of(v_id);
-                                in_xmms.push(MAsmXmmIn::FromXmm {
-                                    xmm,
-                                    src: XmmOperand::Virt(fv),
-                                });
-                            } else if let Some(xv) = self.val_to_vec128_vreg[v_id.index()] {
+                            } else if self.is_bank1_val(v_id) {
+                                let xv = self.vreg_of(v_id);
                                 in_xmms.push(MAsmXmmIn::FromXmm {
                                     xmm,
                                     src: XmmOperand::Virt(xv),
+                                    bytes: *bytes,
                                 });
                             } else {
                                 let vr = self.ensure_gpr_vreg(v_id, out);
@@ -286,16 +281,12 @@ impl<'a> IselCtx<'a> {
                                     slot_offset: off,
                                     bytes: *in_bytes,
                                 });
-                            } else if self.is_float_val(in_v) {
-                                let fv = self.vreg_of(in_v);
-                                in_xmms.push(MAsmXmmIn::FromXmm {
-                                    xmm,
-                                    src: XmmOperand::Virt(fv),
-                                });
-                            } else if let Some(xv) = self.val_to_vec128_vreg[in_v.index()] {
+                            } else if self.is_bank1_val(in_v) {
+                                let xv = self.vreg_of(in_v);
                                 in_xmms.push(MAsmXmmIn::FromXmm {
                                     xmm,
                                     src: XmmOperand::Virt(xv),
+                                    bytes: *in_bytes,
                                 });
                             } else {
                                 let vr = self.ensure_gpr_vreg(in_v, out);

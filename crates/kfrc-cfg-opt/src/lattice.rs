@@ -453,6 +453,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 }
             }
             ConstData::ZeroSized => LatticeVal::constant(0),
+            ConstData::VecZero => LatticeVal::Bottom,
             ConstData::SymbolAddress { .. } => LatticeVal::Known {
                 known_zero: 0,
                 known_one: 0,
@@ -792,13 +793,28 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 base_lv
             }
         }
-        Opcode::Simd128 => match kfrc_cfg_ir::ir::decode_simd128(rec.aux) {
-            kfrc_body::Simd128Op::Bitmask8 => LatticeVal::range(0, 0xFFFF),
-            kfrc_body::Simd128Op::Bitmask16 => LatticeVal::range(0, 0xFF),
-            kfrc_body::Simd128Op::Bitmask32 => LatticeVal::range(0, 0xF),
-            kfrc_body::Simd128Op::Bitmask64 => LatticeVal::range(0, 0x3),
-            _ => LatticeVal::Bottom,
-        },
+        Opcode::VecUnary => {
+            // L13 + Stage 2b: Derive exact Bitmask upper bound from source vector width
+            // (`128/256/512 / lane_bits`) rather than hardcoding 128-bit!
+            let src_bits = func
+                .vec_width_bits(func.ty(ValueId(rec.a)))
+                .unwrap_or(128);
+            let mask_max = |lane_bits: u16| -> u64 {
+                let lanes = src_bits / lane_bits;
+                if lanes >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << lanes) - 1
+                }
+            };
+            match kfrc_cfg_ir::ir::decode_simd_op(rec.aux) {
+                kfrc_body::Simd128Op::Bitmask8 => LatticeVal::range(0, mask_max(8)),
+                kfrc_body::Simd128Op::Bitmask16 => LatticeVal::range(0, mask_max(16)),
+                kfrc_body::Simd128Op::Bitmask32 => LatticeVal::range(0, mask_max(32)),
+                kfrc_body::Simd128Op::Bitmask64 => LatticeVal::range(0, mask_max(64)),
+                _ => LatticeVal::Bottom,
+            }
+        }
         Opcode::ExtractWord => {
             if rec.aux == 0
                 && matches!(

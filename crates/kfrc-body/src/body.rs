@@ -366,6 +366,9 @@ impl FloatIntrinsic {
 
 /// 128-bit integer SIMD operations operating on `u128` bit representations
 /// (lowered directly to native SSE2/XMM instructions in the backend).
+/// Unified SIMD operation enum (alias `SimdOp` used by `cfg v2` 3-opcode `VecUnary`/`VecBinOp`/`VecOp3`).
+pub type SimdOp = Simd128Op;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Simd128Op {
     BitAnd,
@@ -636,6 +639,10 @@ impl Simd128Op {
             | Self::Splat16
             | Self::Splat32
             | Self::Splat64
+            | Self::ShrU16Imm(_)
+            | Self::Shl16Imm(_)
+            | Self::ShrU32Imm(_)
+            | Self::ShrU64Imm(_)
             | Self::AesImc
             | Self::AesKeygenAssist(_)
             | Self::VcvtPh2Ps

@@ -458,6 +458,7 @@ pub(super) fn emit_simd_wide_xmm(
     rhs_mem: Option<MemOp>,
     is_512: bool,
     bitmask_dst: Option<PReg>,
+    tmp: Option<u8>,
 ) {
     if is_512 {
         let mut emit_512 = |mmm: u8, pp: u8, w: u8, opcode: u8| {
@@ -545,31 +546,31 @@ pub(super) fn emit_simd_wide_xmm(
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x66, dst, rhs, lhs);
         }
         Simd128Op::CmpGtU8 => {
-            // Pure-VEX unsigned `lhs > rhs`: `!(max_u8(lhs, rhs) == rhs)` using scratch `ymm0`
-            // (never aliases `rhs` in `{1, 2..15}` or `dst` in `2..15`!).
-            debug_assert!(dst != 0 && (rhs_mem.is_some() || rhs != 0));
+            // Pure-VEX unsigned `lhs > rhs`: `!(max_u8(lhs, rhs) == rhs)` using explicit EarlyDef `tmp`.
+            let t = tmp.expect("CmpGtU8 requires explicit EarlyDef tmp register");
+            debug_assert!(t != dst && t != lhs && (rhs_mem.is_some() || t != rhs));
             if let Some(mem) = rhs_mem {
-                emit_vex_mem(bytes, 1, 1, 0, 1, 0xDE, 0, lhs, mem);
-                emit_vex_mem(bytes, 1, 1, 0, 1, 0x74, 0, 0, mem);
+                emit_vex_mem(bytes, 1, 1, 0, 1, 0xDE, t, lhs, mem);
+                emit_vex_mem(bytes, 1, 1, 0, 1, 0x74, t, t, mem);
             } else {
-                emit_vex_rr(bytes, 1, 1, 0, 1, 0xDE, 0, lhs, rhs);
-                emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, 0, 0, rhs);
+                emit_vex_rr(bytes, 1, 1, 0, 1, 0xDE, t, lhs, rhs);
+                emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, t, t, rhs);
             }
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, dst, dst, dst);
-            emit_vex_rr(bytes, 1, 1, 0, 1, 0xEF, dst, dst, 0);
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0xEF, dst, dst, t);
         }
         Simd128Op::CmpLtU8 => {
             assert!(
                 rhs_mem.is_none(),
                 "CmpLtU8 cannot fuse rhs_mem directly into vpmaxub(rhs, lhs)"
             );
-            // Pure-VEX unsigned `lhs < rhs`: `!(max_u8(rhs, lhs) == lhs)` using scratch `ymm1`
-            // (never aliases `lhs` in `{0, 2..15}` or `dst` in `2..15`!).
-            debug_assert!(lhs != 1 && dst != 1);
-            emit_vex_rr(bytes, 1, 1, 0, 1, 0xDE, 1, rhs, lhs);
-            emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, 1, 1, lhs);
+            // Pure-VEX unsigned `lhs < rhs`: `!(max_u8(rhs, lhs) == lhs)` using explicit EarlyDef `tmp`.
+            let t = tmp.expect("CmpLtU8 requires explicit EarlyDef tmp register");
+            debug_assert!(t != lhs && t != rhs && t != dst);
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0xDE, t, rhs, lhs);
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, t, t, lhs);
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, dst, dst, dst);
-            emit_vex_rr(bytes, 1, 1, 0, 1, 0xEF, dst, dst, 1);
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0xEF, dst, dst, t);
         }
         Simd128Op::MinU8 => emit_256(1, 1, 0, 1, 0xDA),
         Simd128Op::MaxU8 => emit_256(1, 1, 0, 1, 0xDE),

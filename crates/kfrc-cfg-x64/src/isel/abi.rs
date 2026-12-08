@@ -6,10 +6,10 @@ use super::*;
 pub(super) struct ExpandedCallArgs {
     /// Register-passed GPR arguments (`<= 6`, mapped to `rdi, rsi, rdx, rcx, r8, r9`).
     pub(super) gpr_args: Vec<Reg>,
-    /// Register-passed Bank-1 XMM arguments (`<= 8`, mapped to `xmm0..xmm7`).
+    /// Register-passed Bank-1 XMM/YMM/ZMM arguments (`<= 8`, mapped to `xmm0..xmm7`).
     pub(super) xmm_args: Vec<(u8, XmmOperand)>,
-    /// Overflow 8-byte stack arguments placed at `[rsp + si*8]` in argument order.
-    pub(super) stack_args: Vec<Reg>,
+    /// Overflow / stack-only call arguments placed at `[rsp + offset]` in argument order.
+    pub(super) stack_args: Vec<CallStackArg>,
     /// Count of XMM registers used (`0..=8`), for SysV C variadic `%al`.
     pub(super) xmm_used: u8,
 }
@@ -44,19 +44,56 @@ impl<'a> IselCtx<'a> {
     }
 
     #[inline]
-    pub(super) fn is_vec128_val(&self, v: ValueId) -> bool {
-        self.vec128_vals.contains(&v)
+    pub(super) fn vec_class_of_ty(&self, ty: kfrc_body::TyId) -> Option<RegClass> {
+        match self.func.vec_width_bits(ty) {
+            Some(128) => Some(RegClass::Vec128),
+            Some(256) => Some(RegClass::Vec256),
+            Some(512) => Some(RegClass::Vec512),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_vec_val(&self, v: ValueId) -> bool {
+        self.vec_class_of_ty(self.func.ty(v)).is_some()
+    }
+
+    #[inline]
+    pub(super) fn is_bank1_val(&self, v: ValueId) -> bool {
+        self.is_float_val(v) || self.is_vec_val(v)
+    }
+
+    pub(super) fn indirect_on_stack_layout(&self, ptr_ty: kfrc_body::TyId) -> (u32, u32) {
+        let pointee = match self.func.types.shape(ptr_ty) {
+            TypeShape::PlaceAddress { pointee }
+            | TypeShape::RawPointer { pointee, .. }
+            | TypeShape::Reference { pointee, .. } => Some(*pointee),
+            _ => None,
+        };
+        if let Some(pty) = pointee
+            && let Some(sa) = self.func.types.size_align(pty)
+        {
+            return (
+                sa.size.min(u64::from(u32::MAX)) as u32,
+                (sa.align as u32).max(8),
+            );
+        }
+        (8, 8)
     }
 
     /// Return (or allocate) the primary `VReg` for IR value `v`:
-    /// - `TypeShape::Float` gets a Bank-1 `RegClass::Float` VReg.
-    /// - All other scalar/pointer/GPR values get a Bank-0 `RegClass::Int` VReg.
+    /// - `TypeShape::Float` -> Bank-1 `RegClass::Float`.
+    /// - `TypeShape::Simd` (128/256/512-bit) -> Bank-1 `Vec128`/`Vec256`/`Vec512`.
+    /// - All other scalar/pointer/GPR values -> Bank-0 `RegClass::Int`.
     pub(super) fn vreg_of(&mut self, v: ValueId) -> VReg {
         if let Some(existing) = self.val_to_vreg[v.index()] {
             return existing;
         }
-        let vr = if self.is_float_val(v) {
+        let ty = self.func.ty(v);
+        let vr = if self.float_bits_of_ty(ty).is_some() {
             self.alloc_xmm_vreg(RegClass::Float)
+        } else if let Some(cls) = self.vec_class_of_ty(ty) {
+            self.alloc_xmm_vreg(cls)
         } else {
             self.alloc_vreg()
         };
@@ -64,44 +101,22 @@ impl<'a> IselCtx<'a> {
         vr
     }
 
-    /// Return (or allocate) the Bank-1 `RegClass::Vec128` VReg for a 128-bit SIMD IR value.
-    pub(super) fn vec128_vreg_of(&mut self, v: ValueId) -> VReg {
-        if let Some(existing) = self.val_to_vec128_vreg[v.index()] {
-            return existing;
-        }
-        let vr = self.alloc_xmm_vreg(RegClass::Vec128);
-        self.val_to_vec128_vreg[v.index()] = Some(vr);
-        vr
-    }
-
     /// Ensure `v`'s low 64 bits are available in a Bank-0 `RegClass::Int` GPR VReg,
-    /// inserting an explicit `MovFromXmm` if `v` lives in Bank 1 (`Float` or `Vec128`).
+    /// inserting an explicit `MovFromXmm` if `v` lives in Bank 1 (`Float` or `Vec*`).
     pub(super) fn ensure_gpr_vreg(&mut self, v: ValueId, out: &mut Vec<MInst>) -> VReg {
-        if let Some(vec_vr) = self.val_to_vec128_vreg[v.index()] {
-            if let Some(existing_gpr) = self.val_to_vreg[v.index()]
-                && self.vreg_classes[existing_gpr.0 as usize] == RegClass::Int
-            {
-                return existing_gpr;
-            }
-            let g = self.alloc_vreg();
-            out.push(MInst::MovFromXmm {
-                dst: Reg::Virt(g),
-                xmm: XmmOperand::Virt(vec_vr),
-                is_f32: false,
-            });
-            return g;
+        let vr = self.vreg_of(v);
+        let cls = self.vreg_classes[vr.0 as usize];
+        if cls == RegClass::Int {
+            return vr;
         }
-        if let Some(is_f32) = self.float_bits_of_ty(self.func.ty(v)) {
-            let f_vr = self.vreg_of(v);
-            let g = self.alloc_vreg();
-            out.push(MInst::MovFromXmm {
-                dst: Reg::Virt(g),
-                xmm: XmmOperand::Virt(f_vr),
-                is_f32,
-            });
-            return g;
-        }
-        self.vreg_of(v)
+        let is_f32 = self.float_bits_of_ty(self.func.ty(v)).unwrap_or(false);
+        let g = self.alloc_vreg();
+        out.push(MInst::MovFromXmm {
+            dst: Reg::Virt(g),
+            xmm: XmmOperand::Virt(vr),
+            is_f32,
+        });
+        g
     }
 
     /// Ensure `v`'s high 64 bits are available in a Bank-0 `RegClass::Int` GPR VReg,
@@ -110,12 +125,14 @@ impl<'a> IselCtx<'a> {
         if let Some(hi) = self.val_to_vreg_hi[v.index()] {
             return hi;
         }
-        if let Some(vec_vr) = self.val_to_vec128_vreg[v.index()] {
+        if let Some(vr) = self.val_to_vreg[v.index()]
+            && self.vreg_classes[vr.0 as usize] == RegClass::Vec128
+        {
             let g = self.alloc_vreg();
             let tmp = self.alloc_xmm_vreg(RegClass::Vec128);
             out.push(MInst::MovHiFromXmm {
                 dst: Reg::Virt(g),
-                xmm: XmmOperand::Virt(vec_vr),
+                xmm: XmmOperand::Virt(vr),
                 tmp: XmmOperand::Virt(tmp),
             });
             return g;
@@ -150,27 +167,52 @@ impl<'a> IselCtx<'a> {
         f_vr
     }
 
-    /// Ensure `v` is available in a Bank-1 `RegClass::Vec128` VReg, packing from GPR `(lo, hi)`
-    /// via `MovToXmm` + `MovHiToXmm` (or `ZeroXmm` for constant zero) if not already in Bank 1.
-    pub(super) fn ensure_vec128_vreg(&mut self, v: ValueId, out: &mut Vec<MInst>) -> VReg {
-        if let Some(vec_vr) = self.val_to_vec128_vreg[v.index()] {
-            return vec_vr;
+    /// Ensure `v` is available in a Bank-1 vector VReg of width `bits` (`128 | 256 | 512`),
+    /// packing from Bank-0 GPR `(lo, hi)` for 128-bit `u128`/pair inputs or emitting zero.
+    pub(super) fn ensure_vec_vreg(
+        &mut self,
+        v: ValueId,
+        bits: u16,
+        out: &mut Vec<MInst>,
+    ) -> VReg {
+        if self.vec_class_of_ty(self.func.ty(v)).is_some() {
+            return self.vreg_of(v);
         }
+        if let Some(vr) = self.val_to_vreg[v.index()]
+            && self.vreg_classes[vr.0 as usize].is_bank1()
+        {
+            return vr;
+        }
+        let cls = match bits {
+            512 => RegClass::Vec512,
+            256 => RegClass::Vec256,
+            _ => RegClass::Vec128,
+        };
         let rec = self.func.inst(v);
         if rec.op == Opcode::Const
             && matches!(
                 self.func.consts.get(rec.aux as usize),
-                Some(ConstData::Scalar(0) | ConstData::ZeroSized)
+                Some(ConstData::VecZero | ConstData::Scalar(0) | ConstData::ZeroSized)
             )
         {
-            let z = self.alloc_xmm_vreg(RegClass::Vec128);
-            out.push(MInst::ZeroXmm {
-                dst: XmmOperand::Virt(z),
-            });
+            let z = self.alloc_xmm_vreg(cls);
+            match cls {
+                RegClass::Vec256 => out.push(MInst::ZeroVecWide {
+                    dst: XmmOperand::Virt(z),
+                    is_512: false,
+                }),
+                RegClass::Vec512 => out.push(MInst::ZeroVecWide {
+                    dst: XmmOperand::Virt(z),
+                    is_512: true,
+                }),
+                _ => out.push(MInst::ZeroXmm {
+                    dst: XmmOperand::Virt(z),
+                }),
+            }
             return z;
         }
         let lo_g = self.ensure_gpr_vreg(v, out);
-        let lo_x = self.alloc_xmm_vreg(RegClass::Vec128);
+        let lo_x = self.alloc_xmm_vreg(cls);
         out.push(MInst::MovToXmm {
             xmm: XmmOperand::Virt(lo_x),
             src: Reg::Virt(lo_g),
@@ -182,7 +224,7 @@ impl<'a> IselCtx<'a> {
                 .types
                 .size_align(self.func.ty(v))
                 .is_some_and(|sa| sa.size > 8);
-        if has_hi {
+        if bits == 128 && has_hi {
             let hi_g = self.ensure_gpr_hi_vreg(v, out);
             let dst = self.alloc_xmm_vreg(RegClass::Vec128);
             let tmp = self.alloc_xmm_vreg(RegClass::Vec128);
@@ -419,8 +461,9 @@ impl<'a> IselCtx<'a> {
     }
 
     /// Expand outgoing call arguments per SysV AMD64 psABI §3.2.3:
-    /// - Keeps GPR register args (`<= 6`), Bank-1 XMM register args (`<= 8`), and overflow
-    ///   `stack_args` strictly separated so `>8` floats never steal `%rdi..%r9` (L17 #2).
+    /// - Keeps GPR register args (`<= 6`), Bank-1 XMM/YMM/ZMM register args (`<= 8`), and
+    ///   aligned `CallStackArg`s strictly separated so `>8` vectors/floats never steal `%rdi..%r9`.
+    /// - Propagates >16B stack-arg alignment to `self.max_local_slot_align` (L44).
     /// - Enforces the all-or-nothing rule for 2-lane `ScalarPair` / `Cast` / `Pair` / 128-bit ints.
     pub(super) fn expand_call_args_abi(
         &mut self,
@@ -430,8 +473,18 @@ impl<'a> IselCtx<'a> {
     ) -> ExpandedCallArgs {
         let mut gpr_args = Vec::with_capacity(SYSV_ARG_REGS.len());
         let mut xmm_args: Vec<(u8, XmmOperand)> = Vec::new();
-        let mut stack_args: Vec<Reg> = Vec::new();
+        let mut stack_args: Vec<CallStackArg> = Vec::new();
         let mut xmm_idx = 0u8;
+        let mut stack_off = 0u32;
+
+        let push_stack_gpr = |stack_args: &mut Vec<CallStackArg>, stack_off: &mut u32, val: Reg| {
+            *stack_off = align_up(*stack_off, 8);
+            stack_args.push(CallStackArg::Gpr {
+                val,
+                offset: *stack_off,
+            });
+            *stack_off += 8;
+        };
 
         for (i, &raw) in raw_args.iter().enumerate() {
             let av = ValueId(raw);
@@ -458,20 +511,40 @@ impl<'a> IselCtx<'a> {
                         xmm_idx += 1;
                     } else {
                         let g = self.ensure_gpr_vreg(av, out);
-                        stack_args.push(Reg::Virt(g));
+                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(g));
                     }
                 }
-                Some(PassMode::Vector { bytes: 16 }) => {
+                Some(PassMode::Vector { bytes }) => {
+                    let bits = u16::from(bytes) * 8;
+                    let xv = self.ensure_vec_vreg(av, bits, out);
                     if xmm_idx < 8 {
-                        let xv = self.ensure_vec128_vreg(av, out);
                         xmm_args.push((xmm_idx, XmmOperand::Virt(xv)));
                         xmm_idx += 1;
                     } else {
-                        let lo = self.ensure_gpr_vreg(av, out);
-                        let hi = self.ensure_gpr_hi_vreg(av, out);
-                        stack_args.push(Reg::Virt(lo));
-                        stack_args.push(Reg::Virt(hi));
+                        let align = u32::from(bytes).max(16);
+                        stack_off = align_up(stack_off, align);
+                        self.max_local_slot_align = self.max_local_slot_align.max(align);
+                        stack_args.push(CallStackArg::Vec {
+                            val: XmmOperand::Virt(xv),
+                            offset: stack_off,
+                            bytes,
+                        });
+                        stack_off += u32::from(bytes);
                     }
+                }
+                Some(PassMode::IndirectOnStack) => {
+                    let (size, align) = self.indirect_on_stack_layout(self.func.ty(av));
+                    stack_off = align_up(stack_off, align);
+                    self.max_local_slot_align = self.max_local_slot_align.max(align);
+                    let ptr_g = self.ensure_gpr_vreg(av, out);
+                    if size > 0 {
+                        stack_args.push(CallStackArg::ByVal {
+                            src_ptr: Reg::Virt(ptr_g),
+                            offset: stack_off,
+                            bytes: size,
+                        });
+                    }
+                    stack_off += align_up(size, 8);
                 }
                 Some(PassMode::Cast(cast)) => {
                     let mut need_gpr = 0usize;
@@ -514,11 +587,11 @@ impl<'a> IselCtx<'a> {
                     } else {
                         if cast.lanes[0].is_some() {
                             let lo = self.ensure_gpr_vreg(av, out);
-                            stack_args.push(Reg::Virt(lo));
+                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
                         }
                         if cast.lanes[1].is_some() {
                             let hi = self.ensure_gpr_hi_vreg(av, out);
-                            stack_args.push(Reg::Virt(hi));
+                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
                         }
                     }
                 }
@@ -554,10 +627,10 @@ impl<'a> IselCtx<'a> {
                     } else {
                         let lo = self.ensure_gpr_vreg(av, out);
                         let reg0 = self.maybe_extend_outgoing_scalar(lo, p[0], out);
-                        stack_args.push(reg0);
+                        push_stack_gpr(&mut stack_args, &mut stack_off, reg0);
                         let hi = self.ensure_gpr_hi_vreg(av, out);
                         let reg1 = self.maybe_extend_outgoing_scalar(hi, p[1], out);
-                        stack_args.push(reg1);
+                        push_stack_gpr(&mut stack_args, &mut stack_off, reg1);
                     }
                 }
                 Some(PassMode::Direct) if self.is_128_int(self.func.ty(av)).is_some() => {
@@ -567,8 +640,8 @@ impl<'a> IselCtx<'a> {
                         gpr_args.push(Reg::Virt(lo));
                         gpr_args.push(Reg::Virt(hi));
                     } else {
-                        stack_args.push(Reg::Virt(lo));
-                        stack_args.push(Reg::Virt(hi));
+                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
+                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
                     }
                 }
                 Some(PassMode::Direct) => {
@@ -576,7 +649,7 @@ impl<'a> IselCtx<'a> {
                     if gpr_args.len() < SYSV_ARG_REGS.len() {
                         gpr_args.push(Reg::Virt(g));
                     } else {
-                        stack_args.push(Reg::Virt(g));
+                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(g));
                     }
                 }
                 Some(PassMode::DirectScalar(
@@ -591,7 +664,7 @@ impl<'a> IselCtx<'a> {
                     if gpr_args.len() < SYSV_ARG_REGS.len() {
                         gpr_args.push(reg);
                     } else {
-                        stack_args.push(reg);
+                        push_stack_gpr(&mut stack_args, &mut stack_off, reg);
                     }
                 }
                 Some(PassMode::Pair)
@@ -606,8 +679,8 @@ impl<'a> IselCtx<'a> {
                         gpr_args.push(Reg::Virt(lo));
                         gpr_args.push(Reg::Virt(hi));
                     } else {
-                        stack_args.push(Reg::Virt(lo));
-                        stack_args.push(Reg::Virt(hi));
+                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
+                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
                     }
                 }
                 _ => {
@@ -618,20 +691,20 @@ impl<'a> IselCtx<'a> {
                         .size_align(self.func.ty(av))
                         .is_none_or(|sa| sa.size > 8)
                         && (self.val_to_vreg_hi[av.index()].is_some()
-                            || self.val_to_vec128_vreg[av.index()].is_some());
+                            || self.vec_class_of_ty(self.func.ty(av)) == Some(RegClass::Vec128));
                     if is_pair {
                         let hi = self.ensure_gpr_hi_vreg(av, out);
                         if gpr_args.len() + 2 <= SYSV_ARG_REGS.len() {
                             gpr_args.push(Reg::Virt(lo));
                             gpr_args.push(Reg::Virt(hi));
                         } else {
-                            stack_args.push(Reg::Virt(lo));
-                            stack_args.push(Reg::Virt(hi));
+                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
+                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
                         }
                     } else if gpr_args.len() < SYSV_ARG_REGS.len() {
                         gpr_args.push(Reg::Virt(lo));
                     } else {
-                        stack_args.push(Reg::Virt(lo));
+                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
                     }
                 }
             }

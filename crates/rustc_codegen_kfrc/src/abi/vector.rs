@@ -7,7 +7,8 @@ use rustc_target::callconv::{ArgAttribute, ArgExtension, CastTarget};
 pub(super) fn direct(bytes: u64) -> Result<PassMode, String> {
     match bytes {
         16 => Ok(PassMode::Vector { bytes: 16 }),
-        32 | 64 => Ok(PassMode::Indirect),
+        32 => Ok(PassMode::Vector { bytes: 32 }),
+        64 => Ok(PassMode::Vector { bytes: 64 }),
         _ => Err(format!(
             "direct SIMD ABI has {bytes} bytes (supported: 16, 32, 64)"
         )),
@@ -29,9 +30,8 @@ pub(super) fn cast(
         return Ok(None);
     }
     // SysV can classify a one-field wrapper as SSE/SSEUP and select one
-    // vector register through Cast instead of Direct. Preserve that register
-    // for 16-byte XMM vectors, and transport wider 32/64-byte internal vectors
-    // indirectly.
+    // vector register through Cast instead of Direct. Preserve rustc's exact
+    // 16/32/64-byte vector register ABI so cross-backend LLVM <-> kfrc calls match.
     let mut registers = cast.prefix.iter().flatten().copied().collect::<Vec<_>>();
     if cast.rest.total != Size::ZERO {
         if cast.rest.total != cast.rest.unit.size {
@@ -50,7 +50,8 @@ pub(super) fn cast(
     }
     match (size, registers[0].size.bytes()) {
         (16, 16) => Ok(Some(PassMode::Vector { bytes: 16 })),
-        (32, 32) | (64, 64) => Ok(Some(PassMode::Indirect)),
+        (32, 32) => Ok(Some(PassMode::Vector { bytes: 32 })),
+        (64, 64) => Ok(Some(PassMode::Vector { bytes: 64 })),
         _ => Err(format!(
             "SIMD Cast ABI has unsupported size {size} / register width {}",
             registers[0].size.bytes()
