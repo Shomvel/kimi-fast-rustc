@@ -614,12 +614,12 @@ pub(super) fn refine_path_facts_from_edge(
         } => {
             if then_target.block == dst_old && else_target.block != dst_old {
                 let c = resolve_val(val_map, *cond);
-                if c.is_valid() && c.index() < out.insts.len() {
+                if c.is_valid() && c.index() < out.num_insts() {
                     facts.record_true(out, c);
                 }
             } else if else_target.block == dst_old && then_target.block != dst_old {
                 let c = resolve_val(val_map, *cond);
-                if c.is_valid() && c.index() < out.insts.len() {
+                if c.is_valid() && c.index() < out.num_insts() {
                     facts.record_false(out, c);
                 }
             }
@@ -636,13 +636,13 @@ pub(super) fn refine_path_facts_from_edge(
                 .collect();
             if matching.len() == 1 && otherwise.block != dst_old {
                 let d = resolve_val(val_map, *discriminant);
-                if d.is_valid() && d.index() < out.insts.len() {
+                if d.is_valid() && d.index() < out.num_insts() {
                     facts.record_const(d, matching[0]);
                 }
             } else if matching.is_empty() && otherwise.block == dst_old {
                 // On the `otherwise` edge of a `Switch`, `d` is provably NOT equal to any case key!
                 let d = resolve_val(val_map, *discriminant);
-                if d.is_valid() && d.index() < out.insts.len() {
+                if d.is_valid() && d.index() < out.num_insts() {
                     for &(k, _) in cases {
                         facts.record_not_const(d, k);
                     }
@@ -658,7 +658,7 @@ pub(super) fn refine_path_facts_from_edge(
 /// `Option::None`, `Result::Err(0)`, `size_hint` constants) directly into `Const` / `PackWords`!
 pub(super) fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off: u32) -> (ValueId, u32) {
     for _ in 0..8 {
-        if !addr.is_valid() || addr.index() >= out.insts.len() {
+        if !addr.is_valid() || addr.index() >= out.num_insts() {
             break;
         }
         let rec = out.inst(addr);

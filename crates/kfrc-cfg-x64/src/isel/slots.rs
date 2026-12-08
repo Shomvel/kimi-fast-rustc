@@ -16,7 +16,7 @@ pub(super) fn assign_colored_slot_offsets(
     }
 
     // Track which slot(s) each SSA value derives from via `SlotAddr`/`Copy`/`PtrToPtr`/`FieldAddr`.
-    let mut val_slot: Vec<Option<(usize, u32)>> = vec![None; func.insts.len()];
+    let mut val_slot: Vec<Option<(usize, u32)>> = vec![None; func.num_insts()];
     let mut slot_min = vec![usize::MAX; n_slots];
     let mut slot_max = vec![0usize; n_slots];
     let mut slot_addr_escaped = vec![false; n_slots];
@@ -420,7 +420,7 @@ pub(super) fn assign_colored_slot_offsets(
 /// `LoadXmm128` avoids store-to-load forwarding (STLF) stalls on narrow-written slots.
 pub(super) fn compute_narrow_written_slots(func: &Function) -> HashSet<usize> {
     let mut narrow = HashSet::default();
-    let mut val_slot: Vec<Option<usize>> = vec![None; func.insts.len()];
+    let mut val_slot: Vec<Option<usize>> = vec![None; func.num_insts()];
     let rpo = func.compute_rpo();
     for &bb in &rpo {
         for &v in &func.blocks[bb.index()].insts {

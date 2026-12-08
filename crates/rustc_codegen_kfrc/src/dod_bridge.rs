@@ -78,16 +78,20 @@ pub(crate) fn apply_dod_hints(func: &mut Function, hints: &DodFunctionHints) {
     }
     if hints.param_non_null_mask != 0 || hints.param_non_zero_mask != 0 {
         for (pi, &pv) in func.param_values.iter().take(64).enumerate() {
-            let idx = pv.index();
-            if idx < func.facts.len() && matches!(func.facts[idx], kfrc_cfg::ir::ValueFact::Unknown)
+            if pv.index() < func.inst_table.len()
+                && matches!(func.inst_table.fact(pv), kfrc_cfg::ir::ValueFact::Unknown)
             {
                 if (hints.param_non_null_mask & (1u64 << pi)) != 0 {
-                    func.facts[idx] = kfrc_cfg::ir::ValueFact::NonNull;
+                    func.inst_table
+                        .set_fact(pv, kfrc_cfg::ir::ValueFact::NonNull);
                 } else if (hints.param_non_zero_mask & (1u64 << pi)) != 0 {
-                    func.facts[idx] = kfrc_cfg::ir::ValueFact::UnsignedRange {
-                        min: 1,
-                        max: u64::MAX,
-                    };
+                    func.inst_table.set_fact(
+                        pv,
+                        kfrc_cfg::ir::ValueFact::UnsignedRange {
+                            min: 1,
+                            max: u64::MAX,
+                        },
+                    );
                 }
             }
         }

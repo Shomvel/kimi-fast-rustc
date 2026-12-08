@@ -440,7 +440,6 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::Store
                 | Opcode::BoundsCheck
                 | Opcode::HeapAlloc
-                | Opcode::HeapFree
                 | Opcode::PackWords
                 | Opcode::VecBinOp => InstRec {
                     a: map_val(ValueId(rec.a), &vmap).0,
@@ -459,6 +458,7 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::CallIndirect
                 | Opcode::InlineAsm
                 | Opcode::CopyBytes
+                | Opcode::HeapFree
                 | Opcode::IntIntrinsic
                 | Opcode::FloatIntrinsic
                 | Opcode::VecOp3 => {

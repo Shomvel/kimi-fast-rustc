@@ -176,7 +176,7 @@ pub(super) fn run_tiny_self_loop_unroll(
 /// Helper: peel `Copy` / `Cast(PtrToPtr | Transmute)` to find the underlying SSA value.
 pub(super) fn peel_ptr_copy(func: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..4 {
-        if !v.is_valid() || v.index() >= func.insts.len() {
+        if !v.is_valid() || v.index() >= func.num_insts() {
             break;
         }
         let r = func.inst(v);
@@ -557,7 +557,7 @@ pub(super) fn run_const_trip_full_unroll(
         let resolve_single_pred_val = |func: &Function, mut v: ValueId| -> ValueId {
             for _ in 0..6 {
                 v = peel_ptr_copy(func, v);
-                if !v.is_valid() || v.index() >= func.insts.len() {
+                if !v.is_valid() || v.index() >= func.num_insts() {
                     break;
                 }
                 if func.inst(v).op == Opcode::BlockParam {
@@ -918,12 +918,12 @@ pub(super) fn run_const_trip_full_unroll(
 
             // Mark original header & old spine instructions dead (old spine blocks become unreachable).
             for ov in old_header_insts {
-                func.insts[ov.index()].mark_dead();
+                func.insts_mut()[ov.index()].mark_dead();
             }
             for &sb in &cs.spine {
                 if sb != header {
                     for &ov in &func.blocks[sb.index()].insts {
-                        func.insts[ov.index()].mark_dead();
+                        func.inst_table.get_mut(ov).mark_dead();
                     }
                     func.blocks[sb.index()].insts.clear();
                     func.blocks[sb.index()].term = Terminator::Unreachable;
@@ -931,7 +931,7 @@ pub(super) fn run_const_trip_full_unroll(
             }
             for &(_, cb, _) in &cs.side_exits {
                 for &ov in &func.blocks[cb.index()].insts {
-                    func.insts[ov.index()].mark_dead();
+                    func.inst_table.get_mut(ov).mark_dead();
                 }
                 func.blocks[cb.index()].insts.clear();
                 func.blocks[cb.index()].term = Terminator::Unreachable;
@@ -1249,7 +1249,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                 let mut new_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
                 for &hp in &lcssa_hps {
                     let ep = func.add_block_param(exit_t.block, func.ty(hp));
-                    func.facts[ep.index()] = func.fact(hp);
+                    func.facts_mut()[ep.index()] = func.fact(hp);
                     lcssa_map.insert(hp, ep);
                     new_exit_args.push(hp);
                 }
@@ -1358,18 +1358,18 @@ pub(super) fn run_bounded_div_loop_unroll(
 
             // Clean up original loop blocks (all now unreachable).
             for ov in old_header_insts {
-                func.insts[ov.index()].mark_dead();
+                func.insts_mut()[ov.index()].mark_dead();
             }
             for &sb in &cs.spine {
                 for &ov in &func.blocks[sb.index()].insts {
-                    func.insts[ov.index()].mark_dead();
+                    func.inst_table.get_mut(ov).mark_dead();
                 }
                 func.blocks[sb.index()].insts.clear();
                 func.blocks[sb.index()].term = Terminator::Unreachable;
             }
             for &(_, cb, _) in &cs.side_exits {
                 for &ov in &func.blocks[cb.index()].insts {
-                    func.insts[ov.index()].mark_dead();
+                    func.inst_table.get_mut(ov).mark_dead();
                 }
                 func.blocks[cb.index()].insts.clear();
                 func.blocks[cb.index()].term = Terminator::Unreachable;
@@ -1904,10 +1904,10 @@ pub(super) fn run_runtime_unroll_4x(
                             acc_ty,
                             ValueFact::Unknown,
                         );
-                        func.insts[a1.index()].mark_dead();
-                        func.insts[a2.index()].mark_dead();
-                        func.insts[a3.index()].mark_dead();
-                        func.insts[a4.index()].mark_dead();
+                        func.insts_mut()[a1.index()].mark_dead();
+                        func.insts_mut()[a2.index()].mark_dead();
+                        func.insts_mut()[a3.index()].mark_dead();
+                        func.insts_mut()[a4.index()].mark_dead();
                         cur_in[pi] = a4_new;
                         for v_mut in last_map.values_mut() {
                             if *v_mut == a4 {

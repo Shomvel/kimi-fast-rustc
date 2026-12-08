@@ -459,9 +459,15 @@ fn test_div_rem_crosses_div_soundness_and_rem_exhaustive_switch() {
     let v0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
     let v3 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c3.0, 0, 0), u64_ty, ValueFact::Const(3));
     // Compute `rem = x % 3`, then `quot = x / p_div` (where `v3` and `rem` both stay live across `div`!).
-    let rem = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Rem), p_x.0, v3.0), u64_ty, ValueFact::Unknown);
-    let quot = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), p_x.0, p_div.0), u64_ty, ValueFact::Unknown);
-    let quot3 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), p_x.0, v3.0), u64_ty, ValueFact::Unknown);
+    let mut rem_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Rem), p_x.0, v3.0);
+    rem_rec.flags |= kfrc_cfg::ir::inst_flags::PINNED;
+    let rem = f.append_inst(bb0, rem_rec, u64_ty, ValueFact::Unknown);
+    let mut quot_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), p_x.0, p_div.0);
+    quot_rec.flags |= kfrc_cfg::ir::inst_flags::PINNED;
+    let quot = f.append_inst(bb0, quot_rec, u64_ty, ValueFact::Unknown);
+    let mut quot3_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), p_x.0, v3.0);
+    quot3_rec.flags |= kfrc_cfg::ir::inst_flags::PINNED;
+    let quot3 = f.append_inst(bb0, quot3_rec, u64_ty, ValueFact::Unknown);
     let sum_q = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), quot.0, quot3.0), u64_ty, ValueFact::Unknown);
     let is_nz = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Ne), rem.0, v0.0), bool_ty, ValueFact::Unknown);
     f.blocks[bb0.index()].term = Terminator::Branch {
@@ -499,7 +505,7 @@ fn test_div_rem_crosses_div_soundness_and_rem_exhaustive_switch() {
         "exhaustive Switch on x % 3 != 0 should eliminate Trap arm"
     );
 
-    let lowered = lower_to_x86_64(&opt_f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
 
     let empty = HashMap::default();
     for x in [0u64, 1, 2, 3, 7, 14, 99, 1000] {
@@ -587,7 +593,7 @@ fn test_path_facts_not_eq_shr_bce_and_ordering_cmp_lowering() {
         "Shr upper-bound PathFacts should eliminate bounds check trap"
     );
 
-    let lowered = lower_to_x86_64(&opt_f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
     // Leaf function with 0 local frame & 0 spills should omit `%rbp` frame!
     assert_eq!(lowered.mfunc.total_frame_bytes, 0);
 
@@ -692,7 +698,7 @@ fn test_const_join_cmp_folding_and_backedge_coalescing() {
     let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
     verify_function(&opt_f).unwrap();
 
-    let lowered = lower_to_x86_64(&opt_f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
 
     let empty = HashMap::default();
     for n in [0u64, 3, 5, 6, 10, 20] {
@@ -755,7 +761,7 @@ fn test_p1_narrow_u8_wrapping_add_not_mis_folded() {
     verify_function(&f).unwrap();
     let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
     verify_function(&opt_f).unwrap();
-    let lowered = lower_to_x86_64(&opt_f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
 
     let empty = HashMap::default();
     for x in [0u64, 1, 127, 254, 255] {
@@ -947,7 +953,7 @@ fn test_wave1_memcpyopt_copy_chain_narrow_copy_and_devirt() {
     let (opt_caller, cstats) = optimize_function(caller, &provider, OptConfig::default());
     verify_function_strict(&opt_caller).unwrap();
     assert!(cstats.forward.calls_inlined >= 1, "devirtualized CallIndirect must inline pure_helper!");
-    let lowered = lower_to_x86_64(&opt_caller);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_caller.clone())).unwrap());
     assert_eq!(eval_machine(&lowered.mfunc, &[35]).unwrap().0, 42);
 }
 
@@ -1001,7 +1007,7 @@ fn test_wave2_mem_replace_copy_forwarding_soundness_and_promote_runroll() {
         verify_function_strict(&opt_f).unwrap();
         let res = eval_function(&opt_f, &[EvalValue::Scalar(42)], &empty).unwrap().value.as_u64().unwrap();
         assert_eq!(res, 42, "mem::replace must return original value 42, NOT overwritten None sentinel!");
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         assert_eq!(eval_machine(&lowered.mfunc, &[42]).unwrap().0, 42);
     }
 
@@ -1155,7 +1161,7 @@ fn test_wave_f_rotate_overflow_algebra_endian_and_decrement_unroll() {
         f.blocks[bb0.index()].term = Terminator::Return(Some(r2));
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         let has_rot_imm = lowered
             .mfunc
             .blocks
@@ -1242,7 +1248,7 @@ fn test_wave_f_rotate_overflow_algebra_endian_and_decrement_unroll() {
         f.blocks[bb0.index()].term = Terminator::Return(Some(sel));
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         let has_alu_ovf = lowered
             .mfunc
             .blocks
@@ -1381,7 +1387,7 @@ fn test_wave_f_rotate_overflow_algebra_endian_and_decrement_unroll() {
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
         assert_eq!(stats.idioms.endian_stores_combined, 1, "4-byte BE store must combine");
         assert_eq!(stats.idioms.endian_loads_combined, 1, "4-byte LE load must combine");
-        let _lowered = lower_to_x86_64(&opt_f);
+        let _lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         for (x, src_val) in [(0u32, 0x1122_3344u32), (0x1234_5678, 0xdead_beef), (0x0102_0304, 0xfeed_face)] {
             let mut mem = Memory::new();
             let dst_addr = mem.alloc(4, 4);
@@ -1457,7 +1463,7 @@ fn test_wave_f_rotate_overflow_algebra_endian_and_decrement_unroll() {
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
         assert!(stats.loops.loops_unrolled >= 1, "decrementing (1..4).rev() loop must fully unroll");
         assert!(!opt_f.has_loops, "unrolled decrementing loop must leave 0 loops");
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         for x in [0u64, 10, 100] {
             let want = x + 3 + 2 + 1;
             let got_mc = eval_machine(&lowered.mfunc, &[x]).unwrap().0;
@@ -1547,7 +1553,7 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
         f.blocks[bb_slow.index()].term = Terminator::Return(Some(sum));
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         assert!(
             lowered.encoded.align <= 16,
             "tiny non-loop scalar functions should use compact <=16B alignment, got {}",
@@ -1597,7 +1603,7 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
         let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
         assert!(stats.idioms.demanded_bits_simplified >= 2, "DemandedBits must eliminate dead BitOr(y<<8) and redundant & 0xff");
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         for &(x, y) in &[(0x1234_5678u64, 0xdead_beefu64), (0xff, 0x11), (0x00, 0xffff)] {
             let want = x & 0xff;
             let got_mc = eval_machine(&lowered.mfunc, &[x, y]).unwrap().0;
@@ -1804,7 +1810,7 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
         kfrc_cfg::verify::verify_function_strict(&opt_caller).unwrap();
         let has_call = opt_caller.blocks.iter().flat_map(|b| b.insts.iter()).any(|&v| !opt_caller.inst(v).is_dead() && opt_caller.inst(v).op == Opcode::Call);
         assert!(!has_call, "FastExitRule must statically elide non-inlined call when len=3 != 8");
-        let lowered = lower_to_x86_64(&opt_caller);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_caller.clone())).unwrap());
         assert_eq!(eval_machine(&lowered.mfunc, &[0x1000]).unwrap().0, 0);
     }
 }
@@ -1903,7 +1909,7 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         assert_eq!(eval_machine(&lowered.mfunc, &[1_000_000_000]).unwrap().0, 0x0100);
         assert_eq!(eval_machine(&lowered.mfunc, &[42]).unwrap().0, 0x0101);
         for blk in &lowered.mfunc.blocks {
@@ -2004,7 +2010,7 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         let heap_ptr = 0x0000_5555_5560_12a0u64;
         assert_eq!(
             eval_machine(&lowered.mfunc, &[0, heap_ptr]).unwrap().0,
@@ -2076,7 +2082,7 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         assert_eq!(eval_machine(&lowered.mfunc, &[1]).unwrap().0, 1, "Option<bool>::None (2) must compare equal to 2");
         assert_eq!(eval_machine(&lowered.mfunc, &[0]).unwrap().0, 0, "Option<bool>::Some(true) (1) must compare not-equal to 2");
     }
@@ -2164,7 +2170,7 @@ fn test_p0_p1_ripgrep_perf_optimizations() {
             types,
         );
         let p_ref = f.add_param(ref_u64, ValueFact::NonNull, 8);
-        f.insts[p_ref.index()].alias = AliasDomain::frozen(0);
+        f.insts_mut()[p_ref.index()].alias = AliasDomain::frozen(0);
         let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
         let callee_id = f.add_callee(kfrc_cfg::ir::CalleeDecl {
             symbol: "opaque_side_effect".into(),
@@ -2291,7 +2297,7 @@ fn test_p0_p1_ripgrep_perf_optimizations() {
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         let has_nz_bitop = lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(i, MInst::BitOp { kind: BitCountKind::TrailingZeros, nonzero: true, .. })
         });
@@ -2340,7 +2346,7 @@ fn test_p0_p1_ripgrep_perf_optimizations() {
         );
         f.target_features.enable("avx2");
         let p_buf = f.add_param(ptr_vec, ValueFact::NonNull, 32);
-        f.insts[p_buf.index()].alias = AliasDomain::frozen(0);
+        f.insts_mut()[p_buf.index()].alias = AliasDomain::frozen(0);
         let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
         let s_acc = f.add_slot(StackSlotDecl {
             ty: vec_ty,
@@ -2402,7 +2408,7 @@ fn test_p0_p1_ripgrep_perf_optimizations() {
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         // SROA + LICM + Wimmer live-range splitting must keep the 256-bit accumulator in a YMM
         // register in the hot header (zero hot-path stack reloads/spills despite the cold call!).
         let has_wide_xor = lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|i| {

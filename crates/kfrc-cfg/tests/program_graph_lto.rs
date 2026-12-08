@@ -148,7 +148,7 @@ fn test_p1_atomic_identity_and_acquire_load_barrier() {
     let s2 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), s1.0, x2.0), u64_ty, ValueFact::Unknown);
     f.blocks[bb0.index()].term = Terminator::Return(Some(s2));
 
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     let mut saw_user_call = false;
     let mut atomic_loads = 0usize;
     for blk in &lowered.mfunc.blocks {
@@ -408,7 +408,7 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
     let body = bb.finish();
     let built = kfrc_cfg::build::build_function(&body).unwrap();
     let alloc_domains: Vec<AliasDomain> = built
-        .insts
+        .insts()
         .iter()
         .filter(|r| !r.is_dead() && r.op == Opcode::HeapAlloc)
         .map(|r| r.alias)

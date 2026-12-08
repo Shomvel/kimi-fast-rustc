@@ -243,9 +243,11 @@ impl<'a> Walk<'a> {
                 self.targets(ValueId(rec.a))
             }
             // Trace fat-pointer (`&dyn Trait` / `(data, vtable)`) extraction through `PackWords`,
-            // `MakeAggregate`, and `MakeSlice`!
+            // `MakeAggregate`, and `MakeSlice` (L15: never confuse logical `Field` index with
+            // physical `ExtractWord` word index!).
             Opcode::ExtractWord | Opcode::Field => {
                 let idx = rec.aux as usize;
+                let is_field = rec.op == Opcode::Field;
                 let mut src = ValueId(rec.a);
                 for _ in 0..4 {
                     let sr = self.func.inst(src);
@@ -263,16 +265,58 @@ impl<'a> Walk<'a> {
                 }
                 let sr = self.func.inst(src);
                 match sr.op {
-                    Opcode::PackWords | Opcode::MakeSlice if idx == 0 => {
-                        self.targets(ValueId(sr.a))
-                    }
-                    Opcode::PackWords | Opcode::MakeSlice if idx == 1 => {
-                        self.targets(ValueId(sr.b))
+                    Opcode::PackWords | Opcode::MakeSlice => {
+                        let word = if !is_field {
+                            Some(idx)
+                        } else {
+                            let off = kfrc_cfg_ir::abi::field_byte_offset_in(
+                                &self.func.types,
+                                self.func.ty(ValueId(rec.a)),
+                                None,
+                                rec.aux,
+                            );
+                            match off {
+                                Some(0) => Some(0),
+                                Some(8) => Some(1),
+                                None => Some(idx),
+                                _ => None,
+                            }
+                        };
+                        match word {
+                            Some(0) => self.targets(ValueId(sr.a)),
+                            Some(1) => self.targets(ValueId(sr.b)),
+                            _ => None,
+                        }
                     }
                     Opcode::MakeAggregate => {
                         let fields = self.func.extra_slice(sr.a, sr.b);
-                        let &raw = fields.get(idx)?;
-                        self.targets(ValueId(raw))
+                        if is_field {
+                            let &raw = fields.get(idx)?;
+                            self.targets(ValueId(raw))
+                        } else {
+                            let target_off = (idx as u64) * 8;
+                            let agg_ty = self.func.ty(src);
+                            let has_layout = self.func.types.aggregate(agg_ty).is_some();
+                            if !has_layout {
+                                let &raw = fields.get(idx)?;
+                                self.targets(ValueId(raw))
+                            } else {
+                                let mut matched = None;
+                                for (fi, &raw) in fields.iter().enumerate() {
+                                    if kfrc_cfg_ir::abi::field_byte_offset_in(
+                                        &self.func.types,
+                                        agg_ty,
+                                        None,
+                                        fi as u32,
+                                    ) == Some(target_off)
+                                    {
+                                        matched = Some(ValueId(raw));
+                                        break;
+                                    }
+                                }
+                                self.targets(matched?)
+                            }
+                        }
                     }
                     _ => None,
                 }
@@ -409,131 +453,9 @@ impl<'a> Walk<'a> {
 }
 
 fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
-    for vi in 0..func.insts.len() {
-        let rec = func.insts[vi];
-        if rec.is_dead() {
-            continue;
-        }
-        match rec.op {
-            Opcode::Param
-            | Opcode::BlockParam
-            | Opcode::Const
-            | Opcode::SlotAddr
-            | Opcode::SymbolAddr
-            | Opcode::TlsAddr
-            | Opcode::Escape => {}
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::UnaryOp
-            | Opcode::Cast
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::Assume
-            | Opcode::ExtractWord
-            | Opcode::VecUnary => {
-                if ValueId(rec.a) == from {
-                    func.insts[vi].a = to.0;
-                }
-            }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::HeapFree
-            | Opcode::PackWords
-            | Opcode::VecBinOp => {
-                if ValueId(rec.a) == from {
-                    func.insts[vi].a = to.0;
-                }
-                if ValueId(rec.b) == from {
-                    func.insts[vi].b = to.0;
-                }
-            }
-            Opcode::Select => {
-                if ValueId(rec.aux) == from {
-                    func.insts[vi].aux = to.0;
-                }
-                if ValueId(rec.a) == from {
-                    func.insts[vi].a = to.0;
-                }
-                if ValueId(rec.b) == from {
-                    func.insts[vi].b = to.0;
-                }
-            }
-            Opcode::MakeAggregate
-            | Opcode::MakeVariant
-            | Opcode::Call
-            | Opcode::CallIndirect
-            | Opcode::InlineAsm
-            | Opcode::CopyBytes
-            | Opcode::IntIntrinsic
-            | Opcode::FloatIntrinsic
-            | Opcode::VecOp3 => {
-                let s = rec.a as usize;
-                let l = rec.b as usize;
-                for raw in &mut func.extra[s..s + l] {
-                    if ValueId(*raw) == from {
-                        *raw = to.0;
-                    }
-                }
-            }
-        }
-    }
-    for bi in 0..func.blocks.len() {
-        let mut term = func.blocks[bi].term.clone();
-        let rw = |edge_args: &mut [ValueId], range: kfrc_cfg_ir::ir::RangeU32| {
-            let s = range.start as usize;
-            let l = range.len as usize;
-            for a in &mut edge_args[s..s + l] {
-                if *a == from {
-                    *a = to;
-                }
-            }
-        };
-        match &mut term {
-            Terminator::Goto(t) => rw(&mut func.edge_args, t.args),
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                if *cond == from {
-                    *cond = to;
-                }
-                rw(&mut func.edge_args, then_target.args);
-                rw(&mut func.edge_args, else_target.args);
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                if *discriminant == from {
-                    *discriminant = to;
-                }
-                for (_, t) in cases.iter_mut() {
-                    rw(&mut func.edge_args, t.args);
-                }
-                rw(&mut func.edge_args, otherwise.args);
-            }
-            Terminator::Return(Some(v)) => {
-                if *v == from {
-                    *v = to;
-                }
-            }
-            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        func.blocks[bi].term = term;
-    }
+    // L29: Delegate to `Function::remap_all_operands` so `Escape`, 3-arg `HeapFree`,
+    // and every extra-slice/terminator operand stay 100% in sync!
+    func.remap_all_operands(|op| if op == from { to } else { op });
 }
 
 /// Run intra-function devirtualization + uniform vtable load folding.
@@ -659,7 +581,7 @@ pub fn run_devirt(
         } else {
             func.push_extra(&args)
         };
-        func.insts[v.index()] = InstRec::new(Opcode::Call, rec.alias, cid.0, es, el);
+        func.insts_mut()[v.index()] = InstRec::new(Opcode::Call, rec.alias, cid.0, es, el);
         stats.calls_devirtualized += 1;
     }
 
@@ -698,7 +620,7 @@ pub fn run_devirt(
         };
         if let Some(pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == v) {
             func.blocks[bb.index()].insts[pos] = replacement;
-            func.insts[v.index()].mark_dead();
+            func.insts_mut()[v.index()].mark_dead();
             replace_all_uses(func, v, replacement);
             stats.vtable_loads_folded += 1;
         }
@@ -839,6 +761,6 @@ mod tests {
         assert_eq!(st.calls_devirtualized, 1);
         assert_eq!(st.vtable_loads_folded, 1);
         assert!(f.callees.iter().any(|c| c.symbol == "impl_method"));
-        assert!(f.insts.iter().all(|r| r.is_dead() || r.op != Opcode::CallIndirect));
+        assert!(f.insts().iter().all(|r| r.is_dead() || r.op != Opcode::CallIndirect));
     }
 }

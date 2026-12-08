@@ -58,8 +58,8 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
     if old_v == new_v {
         return;
     }
-    for v_idx in 0..func.insts.len() {
-        let mut rec = func.insts[v_idx];
+    for v_idx in 0..func.num_insts() {
+        let mut rec = func.insts()[v_idx];
         if rec.is_dead() {
             continue;
         }
@@ -87,7 +87,7 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
             | Opcode::VecUnary => {
                 if rec.a == old_v.0 {
                     rec.a = new_v.0;
-                    func.insts[v_idx] = rec;
+                    func.insts_mut()[v_idx] = rec;
                 }
             }
             Opcode::BinOp
@@ -98,7 +98,6 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
             | Opcode::Store
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
-            | Opcode::HeapFree
             | Opcode::PackWords
             | Opcode::VecBinOp => {
                 let mut ch = false;
@@ -111,7 +110,7 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
                     ch = true;
                 }
                 if ch {
-                    func.insts[v_idx] = rec;
+                    func.insts_mut()[v_idx] = rec;
                 }
             }
             Opcode::Select => {
@@ -129,7 +128,7 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
                     ch = true;
                 }
                 if ch {
-                    func.insts[v_idx] = rec;
+                    func.insts_mut()[v_idx] = rec;
                 }
             }
             Opcode::IntIntrinsic
@@ -138,6 +137,7 @@ pub(crate) fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v:
             | Opcode::MakeAggregate
             | Opcode::MakeVariant
             | Opcode::CopyBytes
+            | Opcode::HeapFree
             | Opcode::Call
             | Opcode::CallIndirect
             | Opcode::InlineAsm => {
@@ -426,7 +426,8 @@ mod tests {
         let (es, el) = f.push_extra(&[p_heap.0, p_src.0, c8.0]);
         f.append_inst(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, es, el), u64_ty, ValueFact::Unknown);
         let loaded = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p_heap.0, 0), u64_ty, ValueFact::Unknown);
-        f.append_inst(bb0, InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, 0, p_heap.0, c8.0), u64_ty, ValueFact::Unknown);
+        let (fs, fl) = f.push_extra(&[p_heap.0, c8.0, c8.0]);
+        f.append_inst(bb0, InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, 0, fs, fl), u64_ty, ValueFact::Unknown);
         f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
         f.recompute_uses();
         verify_function(&f).unwrap();
@@ -436,7 +437,7 @@ mod tests {
         let empty = HashMap::default();
         let r = eval_function(&f, &[], &empty).unwrap();
         assert_eq!(r.value, EvalValue::Scalar(0xCAFE_BABE));
-        assert!(f.insts.iter().all(|r| r.is_dead() || r.op != Opcode::HeapAlloc));
+        assert!(f.insts().iter().all(|r| r.is_dead() || r.op != Opcode::HeapAlloc));
     }
 
     #[test]

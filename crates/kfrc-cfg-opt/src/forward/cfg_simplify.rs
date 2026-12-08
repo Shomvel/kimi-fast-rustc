@@ -268,7 +268,7 @@ pub(super) fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: Valu
     let sub = |v: ValueId| if v == old_v { new_v } else { v };
     let insts = func.blocks[bb.index()].insts.clone();
     for v in insts {
-        if !func.insts[v.index()].is_dead() {
+        if !func.insts()[v.index()].is_dead() {
             func.remap_inst_operands(v, sub);
         }
     }
@@ -294,7 +294,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
         // Precompute which reachable blocks use each `BlockParam` or live inst of non-entry blocks.
         let mut use_blocks: HashMap<ValueId, Vec<BlockId>> = HashMap::default();
         let mut has_any_param = false;
-        let mut tracked_val = vec![false; func.insts.len()];
+        let mut tracked_val = vec![false; func.num_insts()];
         for &bb in &dom.rpo {
             if bb != BlockId(0) {
                 for &p in &func.blocks[bb.index()].params {
@@ -1055,8 +1055,8 @@ pub fn merge_linear_blocks(func: &mut Function) {
 
             for (bp, arg) in dst_params.into_iter().zip(args) {
                 let alias = func.value_ptr_alias(arg);
-                func.insts[bp.index()] = InstRec::new(Opcode::Copy, alias, 0, arg.0, 0);
-                func.facts[bp.index()] = func.fact(arg);
+                func.insts_mut()[bp.index()] = InstRec::new(Opcode::Copy, alias, 0, arg.0, 0);
+                func.facts_mut()[bp.index()] = func.fact(arg);
                 func.blocks[bb.index()].insts.push(bp);
             }
             func.blocks[bb.index()].insts.extend(dst_insts);
@@ -1157,7 +1157,7 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
 /// `Enumerate::next` in `httparse::parse_headers_iter_uninit`) and enables `lea`/IV opts.
 pub(super) fn downgrade_dead_overflow_binops(func: &mut Function, stats: &mut ForwardStats) {
     let rpo = func.compute_rpo();
-    let n_insts = func.insts.len();
+    let n_insts = func.num_insts();
     let mut is_cand = vec![false; n_insts];
     let mut any_cand = false;
     for &bb in &rpo {
@@ -1287,11 +1287,11 @@ pub(super) fn downgrade_dead_overflow_binops(func: &mut Function, stats: &mut Fo
         if rec.is_signed() {
             new_rec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
         }
-        func.insts[vi] = new_rec;
-        func.tys[vi] = scalar_ty;
-        func.facts[vi] = ValueFact::Unknown;
+        func.insts_mut()[vi] = new_rec;
+        func.set_ty(ValueId(vi as u32), scalar_ty);
+        func.facts_mut()[vi] = ValueFact::Unknown;
         for u in users {
-            func.insts[u.index()] = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, vi as u32, 0);
+            func.insts_mut()[u.index()] = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, vi as u32, 0);
             stats.constants_folded += 1;
         }
     }
@@ -1308,7 +1308,7 @@ pub(super) fn downgrade_dead_overflow_binops(func: &mut Function, stats: &mut Fo
 pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut ForwardStats) {
     fn strip_copies(func: &Function, mut v: ValueId) -> ValueId {
         for _ in 0..4 {
-            if !v.is_valid() || v.index() >= func.insts.len() {
+            if !v.is_valid() || v.index() >= func.num_insts() {
                 break;
             }
             let r = func.inst(v);

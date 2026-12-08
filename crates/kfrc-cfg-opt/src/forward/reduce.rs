@@ -1508,7 +1508,7 @@ pub(super) fn reduce_single_inst(
             // 2) Combine two contiguous cached 4-byte scalar stores into an 8-byte load
             //    (`zext(lo32) | (zext(hi32) << 32)`), eliminating 20-cycle STLF stalls on `[u32; 4]`
             //    copies (e.g. `adler2::U32X4`)!
-            if let Some((bits, is_signed)) = out.scalar_int_info(ty)
+            if let Some((bits, _is_signed)) = out.scalar_int_info(ty)
                 && bits <= 64
             {
                 let load_bytes = bits.div_ceil(8) as u32;
@@ -1620,16 +1620,13 @@ pub(super) fn reduce_single_inst(
                                 if out.ty(picked) == ty {
                                     return picked;
                                 }
-                                let mut crec = InstRec::new(
+                                let crec = InstRec::new(
                                     Opcode::Cast,
                                     AliasDomain::NONE,
                                     kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
                                     picked.0,
                                     0,
                                 );
-                                if is_signed {
-                                    crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                                }
                                 return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
                             }
                         }
@@ -1667,16 +1664,13 @@ pub(super) fn reduce_single_inst(
                         );
                         emit_gvn_inst(out, bb, srec, u64_ty, ValueFact::Unknown, gvn, stats)
                     };
-                    let mut crec = InstRec::new(
+                    let crec = InstRec::new(
                         Opcode::Cast,
                         AliasDomain::NONE,
                         kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
                         shifted.0,
                         0,
                     );
-                    if is_signed {
-                        crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                    }
                     stats.loads_forwarded += 1;
                     return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
                 }
@@ -1928,7 +1922,7 @@ pub(super) fn reduce_single_inst(
                 let is_zero_rodata_ptr = |f: &Function, mut addr: ValueId, req_bytes: usize| -> bool {
                     let mut total_off: i64 = 0;
                     for _ in 0..6 {
-                        if !addr.is_valid() || addr.index() >= f.insts.len() {
+                        if !addr.is_valid() || addr.index() >= f.num_insts() {
                             return false;
                         }
                         let r = f.inst(addr);
@@ -2321,6 +2315,14 @@ pub(super) fn reduce_single_inst(
                                     *cur_escape,
                                 ))
                     });
+                } else if rec.op == Opcode::HeapFree {
+                    mem_cache.retain(|_, cached| {
+                        !write_may_clobber_read(
+                            AliasDomain::SHARED_UNKNOWN,
+                            cached.domain,
+                            *cur_escape,
+                        )
+                    });
                 } else if rec.op == Opcode::IntIntrinsic {
                     // P1-2: Propagate `PathFacts` (`x != 0`) and `ValueFact` non-zero proofs to
                     // `TrailingZeros` / `LeadingZeros` (`zero_poison = true` -> single `bsf`/`bsr`,
@@ -2470,10 +2472,26 @@ pub(super) fn reduce_single_inst(
                             && crec.b == 2
                             && rec.aux <= 1
                         {
+                            // L15: Map `ExtractWord(word_idx)` to a `MakeAggregate` field ONLY
+                            // when the recorded layout confirms exact byte offsets `(0, 8)`.
+                            let agg_ty = out.ty(cur);
+                            let off0 = kfrc_cfg_ir::abi::field_byte_offset_in(
+                                &out.types, agg_ty, None, 0,
+                            );
+                            let off1 = kfrc_cfg_ir::abi::field_byte_offset_in(
+                                &out.types, agg_ty, None, 1,
+                            );
                             let fs = out.extra_slice(crec.a, crec.b);
                             let f0_sz = out.types.size_align(out.ty(ValueId(fs[0]))).map(|s| s.size);
-                            if f0_sz == Some(8) {
-                                let chosen = ValueId(fs[rec.aux as usize]);
+                            let chosen_opt = match (off0, off1) {
+                                (Some(0), Some(8)) => Some(ValueId(fs[rec.aux as usize])),
+                                (Some(8), Some(0)) => Some(ValueId(fs[1 - rec.aux as usize])),
+                                (None, None) if f0_sz == Some(8) => {
+                                    Some(ValueId(fs[rec.aux as usize]))
+                                }
+                                _ => None,
+                            };
+                            if let Some(chosen) = chosen_opt {
                                 let chosen_is_float = matches!(
                                     out.types.shape(out.ty(chosen)),
                                     TypeShape::Float { .. }
@@ -2518,7 +2536,6 @@ pub(super) fn reduce_single_inst(
                     | Opcode::UpdateField
                     | Opcode::MakeSlice
                     | Opcode::HeapAlloc
-                    | Opcode::HeapFree
                     | Opcode::PackWords => {
                         nrec.a = resolve_val(val_map, ValueId(rec.a)).0;
                         nrec.b = resolve_val(val_map, ValueId(rec.b)).0;

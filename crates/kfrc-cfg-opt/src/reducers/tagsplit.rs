@@ -212,7 +212,6 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     | Opcode::Store
                     | Opcode::BoundsCheck
                     | Opcode::HeapAlloc
-                    | Opcode::HeapFree
                     | Opcode::PackWords
                     | Opcode::VecBinOp => {
                         rec.a = remap(ValueId(rec.a), &vmap).0;
@@ -229,6 +228,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     | Opcode::MakeAggregate
                     | Opcode::MakeVariant
                     | Opcode::CopyBytes
+                    | Opcode::HeapFree
                     | Opcode::Call
                     | Opcode::CallIndirect
                     | Opcode::InlineAsm => {

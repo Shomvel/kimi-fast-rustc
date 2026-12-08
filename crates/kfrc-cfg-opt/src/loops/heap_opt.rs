@@ -10,7 +10,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
     let dom = DomTree::build(func);
 
     // Map each ValueId to its owning block and position.
-    let mut val_loc: Vec<(BlockId, usize)> = vec![(BlockId::NONE, 0); func.insts.len()];
+    let mut val_loc: Vec<(BlockId, usize)> = vec![(BlockId::NONE, 0); func.num_insts()];
     for (bi, blk) in func.blocks.iter().enumerate() {
         for &p in &blk.params {
             val_loc[p.index()] = (BlockId(bi as u32), 0);
@@ -42,49 +42,6 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
         let mut free_idx: Option<(usize, ValueId)> = None;
         let mut read_users: Vec<(usize, ValueId)> = Vec::new();
         let mut safe = true;
-
-        // Ensure `alloc_v` is not used outside `alloc_bb`.
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            if bi == alloc_bb.index() {
-                continue;
-            }
-            for &v in &blk.insts {
-                if func.inst(v).is_dead() {
-                    continue;
-                }
-                func.for_each_operand(v, |op| {
-                    if op == alloc_v {
-                        safe = false;
-                    }
-                });
-            }
-            blk.term.for_each_target(|t| {
-                if func.edge_arg_slice(t.args).contains(&alloc_v) {
-                    safe = false;
-                }
-            });
-            match blk.term {
-                Terminator::Return(Some(rv)) if rv == alloc_v => safe = false,
-                Terminator::Branch { cond, .. } if cond == alloc_v => safe = false,
-                Terminator::Switch { discriminant, .. } if discriminant == alloc_v => safe = false,
-                _ => {}
-            }
-        }
-        if !safe {
-            continue;
-        }
-        // Also check `alloc_bb`'s terminator does not escape `derived`.
-        let mut term_uses_derived = false;
-        func.blocks[alloc_bb.index()].term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                if derived.contains(&a) {
-                    term_uses_derived = true;
-                }
-            }
-        });
-        if term_uses_derived {
-            continue;
-        }
 
         let mut src_modified_after_copy = false;
         for (ii, &v) in blk_insts.iter().enumerate().skip(alloc_pos + 1) {
@@ -130,7 +87,10 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                         }
                     }
                     Opcode::Load => {
-                        if copy_idx.is_some() && !src_modified_after_copy && derived.contains(&ValueId(rec.a)) {
+                        if copy_idx.is_some()
+                            && !src_modified_after_copy
+                            && derived.contains(&ValueId(rec.a))
+                        {
                             read_users.push((ii, v));
                         } else {
                             safe = false;
@@ -150,7 +110,11 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                         }
                     }
                     Opcode::HeapFree => {
-                        if derived.contains(&ValueId(rec.a)) && free_idx.is_none() {
+                        let args = func.extra_slice(rec.a, rec.b);
+                        if !args.is_empty()
+                            && derived.contains(&ValueId(args[0]))
+                            && free_idx.is_none()
+                        {
                             free_idx = Some((ii, v));
                         } else {
                             safe = false;
@@ -170,6 +134,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                         | Opcode::CopyBytes
                         | Opcode::Call
                         | Opcode::CallIndirect
+                        | Opcode::InlineAsm
                         | Opcode::HeapFree
                 )
             {
@@ -178,40 +143,64 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
             }
         }
 
-        // Re-check terminator against final `derived` set.
         if !safe || copy_idx.is_none() || free_idx.is_none() {
             continue;
         }
-        let mut escapes_term = false;
-        func.blocks[alloc_bb.index()].term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                if derived.contains(&a) {
-                    escapes_term = true;
+        // Soundness fix: verify NO value in the complete `derived` set (not just `alloc_v`)
+        // is used in any other block or in `alloc_bb`'s terminator!
+        let mut escapes_cross_block = false;
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            if bi != alloc_bb.index() {
+                for &v in &blk.insts {
+                    if func.inst(v).is_dead() {
+                        continue;
+                    }
+                    func.for_each_operand(v, |op| {
+                        if derived.contains(&op) {
+                            escapes_cross_block = true;
+                        }
+                    });
                 }
             }
-        });
-        match func.blocks[alloc_bb.index()].term {
-            Terminator::Return(Some(rv)) if derived.contains(&rv) => escapes_term = true,
-            Terminator::Branch { cond, .. } if derived.contains(&cond) => escapes_term = true,
-            Terminator::Switch { discriminant, .. } if derived.contains(&discriminant) => {
-                escapes_term = true;
+            blk.term.for_each_target(|t| {
+                for &a in func.edge_arg_slice(t.args) {
+                    if derived.contains(&a) {
+                        escapes_cross_block = true;
+                    }
+                }
+            });
+            match blk.term {
+                Terminator::Return(Some(rv)) if derived.contains(&rv) => {
+                    escapes_cross_block = true;
+                }
+                Terminator::Branch { cond, .. } if derived.contains(&cond) => {
+                    escapes_cross_block = true;
+                }
+                Terminator::Switch { discriminant, .. } if derived.contains(&discriminant) => {
+                    escapes_cross_block = true;
+                }
+                _ => {}
             }
-            _ => {}
+            if escapes_cross_block {
+                break;
+            }
         }
-        if escapes_term {
+        if escapes_cross_block {
             continue;
         }
 
         let (_, copy_v, src_v) = copy_idx.unwrap();
         let (_, free_v) = free_idx.unwrap();
+        let src_alias = func.ptr_access_alias(src_v);
         // Rewrite all read users of `derived` to `src_v`, then kill `copy_v`, `free_v`, `alloc_v`.
         for (_, rv) in read_users {
-            let mut rec = func.insts[rv.index()];
+            let mut rec = func.inst(rv);
             match rec.op {
                 Opcode::Load => {
                     if derived.contains(&ValueId(rec.a)) {
                         rec.a = src_v.0;
-                        func.insts[rv.index()] = rec;
+                        rec.alias = src_alias;
+                        *func.inst_mut(rv) = rec;
                     }
                 }
                 Opcode::Call => {
@@ -226,12 +215,12 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                 _ => {}
             }
         }
-        func.insts[copy_v.index()].mark_dead();
-        func.insts[free_v.index()].mark_dead();
-        func.insts[alloc_v.index()].mark_dead();
+        func.inst_mut(copy_v).mark_dead();
+        func.inst_mut(free_v).mark_dead();
+        func.inst_mut(alloc_v).mark_dead();
         for &dv in &derived {
             if dv != alloc_v {
-                func.insts[dv.index()].mark_dead();
+                func.inst_mut(dv).mark_dead();
             }
         }
         forwarded += 1;

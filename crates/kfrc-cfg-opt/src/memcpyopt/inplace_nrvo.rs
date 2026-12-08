@@ -36,7 +36,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
     }
 
     // 1. Identify all ValueIds derived purely from each SlotId (plus constant offset).
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; func.insts.len()];
+    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; func.num_insts()];
     for block in &func.blocks {
         for &v in &block.insts {
             let rec = func.inst(v);
@@ -244,7 +244,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
         let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
         for v in old_insts {
             if dead_stores.contains(&v) {
-                func.insts[v.index()].mark_dead();
+                func.insts_mut()[v.index()].mark_dead();
                 stats.dead_slot_writes_removed += 1;
                 continue;
             }
@@ -262,7 +262,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                 if stores.iter().any(|st| u32::try_from(st.offset).is_err()) {
                     continue;
                 }
-                func.insts[v.index()].mark_dead();
+                func.insts_mut()[v.index()].mark_dead();
                 for st in stores {
                     let off_u32 = st.offset as u32;
                     // Store directly at `dst_v + off_u32` (no FieldAddr needed for small offsets,
@@ -301,8 +301,8 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
         return;
     }
 
-    let mut sret_off: Vec<Option<u64>> = vec![None; func.insts.len()];
-    let mut slot_off: Vec<Option<(usize, u64)>> = vec![None; func.insts.len()];
+    let mut sret_off: Vec<Option<u64>> = vec![None; func.num_insts()];
+    let mut slot_off: Vec<Option<(usize, u64)>> = vec![None; func.num_insts()];
     sret_off[sret_p.index()] = Some(0);
     for block in &func.blocks {
         for &v in &block.insts {
@@ -447,16 +447,16 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
 
     let old_dom = func.slots[target_si].alias;
     let new_dom = AliasDomain::unique(0);
-    func.insts[copy_v.index()].mark_dead();
+    func.insts_mut()[copy_v.index()].mark_dead();
     for block in &func.blocks {
         for &v in &block.insts {
-            let rec = &mut func.insts[v.index()];
+            let rec = func.inst_table.get_mut(v);
             if rec.is_dead() {
                 continue;
             }
             if rec.op == Opcode::SlotAddr && rec.aux as usize == target_si {
                 *rec = InstRec::new(Opcode::Copy, new_dom, 0, sret_p.0, 0);
-                func.facts[v.index()] = ValueFact::NonNull;
+                func.inst_table.set_fact(v, ValueFact::NonNull);
             } else if rec.alias == old_dom {
                 rec.alias = new_dom;
             }
@@ -484,7 +484,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
     let trace_base_off = |f: &Function, mut v: ValueId| -> Option<(ValueId, u64)> {
         let mut off = 0u64;
         for _ in 0..8 {
-            if !v.is_valid() || v.index() >= f.insts.len() {
+            if !v.is_valid() || v.index() >= f.num_insts() {
                 break;
             }
             let r = f.inst(v);
@@ -649,7 +649,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
             }
         }
         for dv in dead_stores {
-            func.insts[dv.index()].mark_dead();
+            func.insts_mut()[dv.index()].mark_dead();
             removed += 1;
         }
     }

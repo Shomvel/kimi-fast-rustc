@@ -231,7 +231,6 @@ pub fn fused_forward_reduce(
         input.return_ty,
         std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
-    out.stage = input.stage;
     out.calling_conv = input.calling_conv;
     out.slots = std::mem::take(&mut input.slots);
     out.symbols = std::mem::take(&mut input.symbols);
@@ -244,7 +243,7 @@ pub fn fused_forward_reduce(
     let input = &input;
 
     // Map old ValueId -> new ValueId in `out`.
-    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.insts.len()];
+    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.num_insts()];
     for (i, &old_p) in input.param_values.iter().enumerate() {
         let rec = input.inst(old_p);
         let ty = input.ty(old_p);
@@ -269,7 +268,7 @@ pub fn fused_forward_reduce(
         block_map[old_bb.index()] = Some(new_bb);
         for &old_bp in &input.blocks[old_bb.index()].params {
             let new_bp = out.add_block_param(new_bb, input.ty(old_bp));
-            out.facts[new_bp.index()] = input.fact(old_bp);
+            out.facts_mut()[new_bp.index()] = input.fact(old_bp);
             val_map[old_bp.index()] = new_bp;
         }
     }
@@ -630,7 +629,7 @@ pub fn fused_forward_reduce(
                     let slowpath_blocked = summary.is_cold_heavy_slowpath
                         && !in_cold
                         && !is_always_inline
-                        && !(is_sole && out.insts.len() <= 80 && summary.live_insts <= 40);
+                        && !(is_sole && out.num_insts() <= 80 && summary.live_insts <= 40);
                     // Compact `#[inline]` loop helper called inside a hot loop
                     // (e.g. `httparse::simd::swar::offsetnz` with `if block == 0 { return 8; }`
                     // and a tiny `Iterator::next` byte loop whose expanded CFG has >6 blocks):
@@ -663,7 +662,7 @@ pub fn fused_forward_reduce(
                                 } else if is_tf_always_inline || is_fast_exit_hint {
                                     true
                                 } else if is_sole {
-                                    out.insts.len() <= 600 || (in_loop && body_insts <= 32)
+                                    out.num_insts() <= 600 || (in_loop && body_insts <= 32)
                                 } else if in_loop {
                                     is_simd
                                         || body_insts <= 32
@@ -680,10 +679,10 @@ pub fn fused_forward_reduce(
                                     && (is_fast_exit_hint
                                         || (is_sole
                                             && ((in_loop
-                                                && out.insts.len() <= 400
+                                                && out.num_insts() <= 400
                                                 && summary.live_insts <= 260)
                                                 || (!in_loop
-                                                    && out.insts.len() <= 100
+                                                    && out.num_insts() <= 100
                                                     && summary.live_insts <= 200)))
                                         || (is_tf_always_inline && summary.live_insts <= 600)
                                         || (is_always_inline && summary.live_insts <= 180))
@@ -799,7 +798,7 @@ pub fn fused_forward_reduce(
                     let big_caller_blocked = !in_loop
                         && !is_tf_always_inline
                         && !is_tiny_leaf
-                        && out.insts.len() >= 450
+                        && out.num_insts() >= 450
                         && net_growth > 4;
                     let caller_hard_cap = if is_tf_always_inline
                         || (caller_has_tf && is_tiny_leaf)
@@ -841,26 +840,26 @@ pub fn fused_forward_reduce(
                     let profitable = loop_allowed
                         && !repeat_blocked
                         && !big_caller_blocked
-                        && out.insts.len() <= caller_hard_cap
+                        && out.num_insts() <= caller_hard_cap
                         && if is_free_site {
                             true
                         } else if in_cold {
                             (is_sole && summary.live_insts <= 16 && summary.block_count <= 3)
                                 || net_growth <= 4
                         } else if is_sole {
-                            out.insts.len() + (summary.live_insts as usize) <= 1400
+                            out.num_insts() + (summary.live_insts as usize) <= 1400
                                 && if in_loop {
                                     summary.live_insts <= 260
                                         && summary.block_count <= 48
-                                        && (out.insts.len() <= 600
+                                        && (out.num_insts() <= 600
                                             || (summary.live_insts <= 64 && !summary.has_loops))
                                 } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
                                     summary.live_insts <= 32 && summary.block_count <= 6
                                 } else {
-                                    (out.insts.len() <= 100
+                                    (out.num_insts() <= 100
                                         && summary.live_insts <= 180
                                         && summary.block_count <= 36)
-                                        || (out.insts.len() <= 500
+                                        || (out.num_insts() <= 500
                                             && summary.live_insts <= 80
                                             && summary.block_count <= 18)
                                         || (summary.live_insts <= 32 && summary.block_count <= 8)
@@ -955,7 +954,7 @@ pub fn fused_forward_reduce(
                 callees,
                 &mut stats,
             );
-            let nocapture_mask = if new_v.index() < out.insts.len()
+            let nocapture_mask = if new_v.index() < out.num_insts()
                 && out.inst(new_v).op == Opcode::Call
             {
                 let cid = out.inst(new_v).aux as usize;
@@ -1365,13 +1364,13 @@ pub fn fused_forward_reduce(
                 && rec.op != Opcode::Param
                 && rec.op != Opcode::BlockParam
             {
-                out.insts[v.index()].mark_dead();
+                out.insts_mut()[v.index()].mark_dead();
                 // Decrement operand refcounts so cascading dead chains vanish in ONE sweep!
                 let mut ops = Vec::new();
                 out.for_each_operand(v, |op| ops.push(op));
                 for op in ops {
-                    if op.is_valid() && op.index() < out.insts.len() {
-                        out.insts[op.index()].dec_use();
+                    if op.is_valid() && op.index() < out.num_insts() {
+                        out.insts_mut()[op.index()].dec_use();
                     }
                 }
                 stats.dead_insts_removed += 1;
@@ -1482,7 +1481,7 @@ fn resolve_val(map: &[ValueId], v: ValueId) -> ValueId {
 }
 
 fn is_zero_or_one_val(func: &Function, v: ValueId) -> bool {
-    if !v.is_valid() || v.index() >= func.insts.len() {
+    if !v.is_valid() || v.index() >= func.num_insts() {
         return false;
     }
     if matches!(func.types.shape(func.ty(v)), TypeShape::Bool) {
@@ -1575,7 +1574,7 @@ fn is_commutative(op: BinaryOp) -> bool {
 /// `Opcode::SymbolAddr` or `ConstData::SymbolAddress { addend: 0 }` (through `Copy` / `Cast`).
 fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<String> {
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.insts.len() {
+        if !v.is_valid() || v.index() >= func.num_insts() {
             return None;
         }
         let rec = func.inst(v);
@@ -1633,7 +1632,7 @@ fn eval_fast_exit_proven(
             return Some(v);
         };
         for _ in 0..4 {
-            if !v.is_valid() || v.index() >= out.insts.len() {
+            if !v.is_valid() || v.index() >= out.num_insts() {
                 return None;
             }
             let r = out.inst(v);

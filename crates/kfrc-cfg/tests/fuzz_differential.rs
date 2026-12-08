@@ -124,7 +124,7 @@ fn test_structured_differential_fuzzer_100_random_programs() {
         verify_function(&opt_f).unwrap();
         let _ = kfrc_cfg::abi::lower_layout(&mut opt_f, &HashMap::default());
         verify_function(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
 
         // Verify valid ELF encoding for every single fuzzed program!
         let elf = write_object(&[ObjectFunction {
@@ -315,7 +315,9 @@ fn test_p0_progen_differential_fuzzer_loops_slots_copies_u128_and_machine() {
                     let cd = f.add_const(ConstData::Scalar(u128::from(d)));
                     let vd = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, cd.0, 0, 0), u32_ty, ValueFact::Const(d));
                     let op = if next_rng() & 1 == 0 { BinaryOp::Rem } else { BinaryOp::Div };
-                    let q32 = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), x32.0, vd.0), u32_ty, ValueFact::Unknown);
+                    let mut q32_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), x32.0, vd.0);
+                    q32_rec.flags |= kfrc_cfg::ir::inst_flags::PINNED;
+                    let q32 = f.append_inst(bb_loop, q32_rec, u32_ty, ValueFact::Unknown);
                     let q64 = f.append_inst(bb_loop, InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), q32.0, 0), u64_ty, ValueFact::Unknown);
                     cur = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitXor), cur.0, q64.0), u64_ty, ValueFact::Unknown);
                 }
@@ -330,7 +332,9 @@ fn test_p0_progen_differential_fuzzer_loops_slots_copies_u128_and_machine() {
                     let cd = f.add_const(ConstData::Scalar(u128::from(d)));
                     let vd = f.append_inst(bb_loop, InstRec::new(Opcode::Const, AliasDomain::NONE, cd.0, 0, 0), u64_ty, ValueFact::Const(d));
                     let op = if next_rng() & 1 == 0 { BinaryOp::Rem } else { BinaryOp::Div };
-                    let q = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), cur.0, vd.0), u64_ty, ValueFact::Unknown);
+                    let mut q_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), cur.0, vd.0);
+                    q_rec.flags |= kfrc_cfg::ir::inst_flags::PINNED;
+                    let q = f.append_inst(bb_loop, q_rec, u64_ty, ValueFact::Unknown);
                     cur = f.append_inst(bb_loop, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), cur.0, q.0), u64_ty, ValueFact::Unknown);
                 }
             }
@@ -379,7 +383,7 @@ fn test_p0_progen_differential_fuzzer_loops_slots_copies_u128_and_machine() {
         let unopt = f.clone();
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
         verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
 
         for &(a, b, c) in &[(0u64, 1u64, 0u64), (42, 0x9e37_79b9, 5), (u64::MAX, 1234567, 11)] {
             let r_unopt = eval_function(&unopt, &[EvalValue::Scalar(a), EvalValue::Scalar(b), EvalValue::Scalar(c)], &empty)

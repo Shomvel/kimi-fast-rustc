@@ -24,7 +24,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
 
     let n_slots = func.slots.len();
     let rpo = func.compute_rpo();
-    let mut val_slot: Vec<Option<SlotId>> = vec![None; func.insts.len()];
+    let mut val_slot: Vec<Option<SlotId>> = vec![None; func.num_insts()];
     let mut slot_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
     for &bb in &rpo {
         for &v in &func.blocks[bb.index()].insts {
@@ -101,7 +101,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         } else {
             rec_alias
         };
-        let d2 = if ptr_v.is_valid() && ptr_v.index() < f.insts.len() {
+        let d2 = if ptr_v.is_valid() && ptr_v.index() < f.num_insts() {
             f.ptr_access_alias(ptr_v)
         } else {
             AliasDomain::SHARED_UNKNOWN
@@ -181,9 +181,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             lookup_subslice(&active, ss_sid, load_off, req_bytes)
                     {
                         if let Ok(delta32) = u32::try_from(delta) {
-                            func.insts[v.index()].a = ac.src_ptr.0;
-                            func.insts[v.index()].aux = delta32;
-                            func.insts[v.index()].alias = ac.src_dom;
+                            func.insts_mut()[v.index()].a = ac.src_ptr.0;
+                            func.insts_mut()[v.index()].aux = delta32;
+                            func.insts_mut()[v.index()].alias = ac.src_dom;
                             stats.copies_forwarded += 1;
                         }
                     }
@@ -246,7 +246,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             && eff_src_slot != Some(dsid)
                         {
                             if let Some(prev_w) = last_full_write.insert(dsid, v) {
-                                func.insts[prev_w.index()].mark_dead();
+                                func.insts_mut()[prev_w.index()].mark_dead();
                                 stats.dead_slot_writes_removed += 1;
                             }
                         } else if let Some((dsid, _)) = dst_slot {
@@ -370,12 +370,20 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
 /// NEVER read, passed to a call, returned, edge-passed, or dynamically indexed anywhere
 /// in the function. Runs to a fixpoint (up to 6 rounds) so entire dead copy chains collapse!
 pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOptStats) {
+    stats.dead_slot_writes_removed += run_dead_slot_dse(func);
+}
+
+/// Unified dead-local-slot DSE shared by S-IR `memcpyopt` and L-IR `post_lir::lir_cleanup`.
+/// Eliminates `Store` and `CopyBytes` targeting local stack slots that are never read,
+/// copied from, or escaped (including through `FieldAddr`/`IndexAddr`/`Cast(PtrToPtr)`
+/// and `AliasDomain::Local`), and retires unread non-`is_indirect_ret` slots.
+pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
     let n_slots = func.slots.len();
     if n_slots == 0 {
-        return;
+        return 0;
     }
     let rpo = func.compute_rpo();
-    let mut val_slot: Vec<Option<SlotId>> = vec![None; func.insts.len()];
+    let mut val_slot: Vec<Option<SlotId>> = vec![None; func.num_insts()];
     for &bb in &rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
@@ -383,8 +391,10 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
                 continue;
             }
             match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some(SlotId(rec.aux)),
-                Opcode::Copy | Opcode::FieldAddr => {
+                Opcode::SlotAddr if (rec.aux as usize) < n_slots => {
+                    val_slot[v.index()] = Some(SlotId(rec.aux));
+                }
+                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
                     if (rec.a as usize) < val_slot.len() {
                         val_slot[v.index()] = val_slot[rec.a as usize];
                     }
@@ -399,6 +409,8 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
         }
     }
 
+    let mut total_removed = 0u32;
+    let mut final_slot_used = vec![true; n_slots];
     for _iter in 0..6 {
         let mut slot_used: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
         let mark = |v: ValueId, val_slot: &[Option<SlotId>], used: &mut [bool]| {
@@ -431,7 +443,7 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
                     continue;
                 }
                 match rec.op {
-                    Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => {}
+                    Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {}
                     Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {}
                     Opcode::Store => {
                         // Writing to `rec.a` does not read it; storing the address `rec.b` escapes it.
@@ -451,6 +463,11 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
                     }
                     _ => {
                         func.for_each_operand(v, |op| mark(op, &val_slot, &mut slot_used));
+                        if let Some(id) = rec.alias.local_index()
+                            && (id as usize) < n_slots
+                        {
+                            slot_used[id as usize] = true;
+                        }
                     }
                 }
             }
@@ -480,15 +497,22 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
                     _ => false,
                 };
                 if dead_dst {
-                    func.insts[v.index()].mark_dead();
+                    func.inst_table.get_mut(v).mark_dead();
                     removed_this_round += 1;
                 }
             }
         }
-        stats.dead_slot_writes_removed += removed_this_round;
+        total_removed += removed_this_round;
+        final_slot_used = slot_used;
         if removed_this_round == 0 {
             break;
         }
     }
+    for (si, &alive) in final_slot_used.iter().enumerate() {
+        if !alive {
+            func.slots[si].size = 0;
+        }
+    }
+    total_removed
 }
 

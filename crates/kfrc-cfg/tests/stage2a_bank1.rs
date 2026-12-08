@@ -128,7 +128,7 @@ fn test_stage2a_l6_float_sroa_preserves_float_type_and_transmute() {
 
     let opt = optimize_function(f, &NoCallees, OptConfig::default()).0;
     verify_function(&opt).expect("L6 optimized IR must verify");
-    let lowered = lower_to_x86_64(&opt);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt.clone())).unwrap());
     let has_mov_from_xmm = lowered.mfunc.blocks.iter().any(|b| {
         b.insts
             .iter()
@@ -298,7 +298,7 @@ fn test_stage2a_l8_l9_float_transmute_neg_abs_copysign() {
     f.blocks[bb0.index()].term = Terminator::Return(Some(out_bits));
 
     verify_function(&f).unwrap();
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     let a = 3.5f64.to_bits();
     let b = (-2.0f64).to_bits();
     // copysign(abs(-3.5), -2.0) + (-2.0) = -3.5 + -2.0 = -5.5
@@ -400,7 +400,7 @@ fn test_stage2a_l10_float_select_bank_safe() {
     );
     f.blocks[bb0.index()].term = Terminator::Return(Some(bits));
 
-    let mf_pre = select_instructions(&f);
+    let mf_pre = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
     for blk in &mf_pre.blocks {
         for inst in &blk.insts {
             if let MInst::CMov {
@@ -415,7 +415,7 @@ fn test_stage2a_l10_float_select_bank_safe() {
             }
         }
     }
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     assert_eq!(
         eval_machine(&lowered.mfunc, &[1, 1.25f64.to_bits(), (-7.5f64).to_bits()])
             .unwrap()
@@ -622,7 +622,7 @@ fn test_stage2a_l11_float_loop_and_zero_const_and_load_store() {
     );
     f.blocks[bb_exit.index()].term = Terminator::Return(Some(ret_bits));
 
-    let mf_pre = select_instructions(&f);
+    let mf_pre = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
     assert!(
         mf_pre.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, MInst::ZeroXmm { .. }))),
         "L11: 0.0 float constant must emit ZeroXmm"
@@ -643,7 +643,7 @@ fn test_stage2a_l11_float_loop_and_zero_const_and_load_store() {
         );
     }
 
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     let res = eval_machine(&lowered.mfunc, &[10, 0.5f64.to_bits()]).unwrap().0;
     assert_eq!(f64::from_bits(res), 5.0);
 }
@@ -705,7 +705,7 @@ fn test_stage2a_l17_overflow_floats_indirect_cast_and_tco_ret_guard() {
     );
     f.blocks[bb0.index()].term = Terminator::Return(Some(call_v));
 
-    let mf_pre = select_instructions(&f);
+    let mf_pre = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
     let call_inst = mf_pre.blocks[0]
         .insts
         .iter()
@@ -724,7 +724,7 @@ fn test_stage2a_l17_overflow_floats_indirect_cast_and_tco_ret_guard() {
         (1, 1, 8),
         "L17 #2: 9 floats + 1 GPR must produce 1 gpr_arg, 1 stack_arg (9th float), 8 xmm_args"
     );
-    let _ = lower_to_x86_64(&f);
+    let _ = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
 
     // 2. CallIndirect with PassMode::Cast float return must populate xmm_rets!
     let mut f2 = Function::new(
@@ -778,7 +778,7 @@ fn test_stage2a_l17_overflow_floats_indirect_cast_and_tco_ret_guard() {
         ValueFact::Unknown,
     );
     f2.blocks[bb0.index()].term = Terminator::Return(Some(ind_v));
-    let mf2 = select_instructions(&f2);
+    let mf2 = select_instructions(&kfrc_cfg::LirFunction::try_seal(f2.clone()).unwrap());
     assert!(
         mf2.blocks[0].insts.iter().any(|i| matches!(
             i,
@@ -786,7 +786,7 @@ fn test_stage2a_l17_overflow_floats_indirect_cast_and_tco_ret_guard() {
         )),
         "L17 #1: CallIndirect with Cast(float) return must populate xmm_rets"
     );
-    let _ = lower_to_x86_64(&f2);
+    let _ = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f2.clone())).unwrap());
 
     // 3. L17 #4: can_sibling_tco must reject TCO when callee.abi.ret != func.abi.ret!
     let mut f3 = Function::new(
@@ -825,7 +825,7 @@ fn test_stage2a_l17_overflow_floats_indirect_cast_and_tco_ret_guard() {
         ValueFact::Unknown,
     );
     f3.blocks[bb0.index()].term = Terminator::Return(Some(cv));
-    let mf3 = select_instructions(&f3);
+    let mf3 = select_instructions(&kfrc_cfg::LirFunction::try_seal(f3.clone()).unwrap());
     assert!(
         mf3.blocks[0]
             .insts
@@ -885,7 +885,9 @@ fn test_stage2a_l53_trap_after_may_return_vs_never_call() {
         f
     };
 
-    let mf_may_return = select_instructions(&build("l53_may_return", unit_ty));
+    let mf_may_return = select_instructions(
+        &kfrc_cfg::LirFunction::try_seal(build("l53_may_return", unit_ty)).unwrap(),
+    );
     assert!(
         mf_may_return.blocks[0]
             .insts
@@ -894,7 +896,9 @@ fn test_stage2a_l53_trap_after_may_return_vs_never_call() {
         "L53: Call(Unit); Trap MUST retain MInst::Trap"
     );
 
-    let mf_never = select_instructions(&build("l53_never", never_ty));
+    let mf_never = select_instructions(
+        &kfrc_cfg::LirFunction::try_seal(build("l53_never", never_ty)).unwrap(),
+    );
     assert!(
         mf_never.blocks[0]
             .insts
@@ -1055,7 +1059,7 @@ fn test_stage2a_bank1_simd128_loop_stays_in_xmm() {
     );
     f.blocks[bb_exit.index()].term = Terminator::Return(Some(bm));
 
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     for blk in &lowered.mfunc.blocks {
         for inst in &blk.insts {
             assert!(
@@ -1071,7 +1075,7 @@ fn test_stage2a_bank1_simd128_loop_stays_in_xmm() {
         }
     }
     // Check that `entry_bindings_xmm` captured both `Vector { bytes: 16 }` params in `xmm0`, `xmm1`.
-    let mf_pre = select_instructions(&f);
+    let mf_pre = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
     assert!(
         mf_pre.entry_bindings_xmm.values().any(|&x| x == XmmReg(0))
             && mf_pre.entry_bindings_xmm.values().any(|&x| x == XmmReg(1)),

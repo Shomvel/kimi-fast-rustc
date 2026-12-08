@@ -213,7 +213,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
     for iter in 0..4 {
         let guided_only = iter < 3;
         let rpo = func.compute_rpo();
-        let n_insts = func.insts.len();
+        let n_insts = func.num_insts();
         let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; n_insts];
         for &bb in &rpo {
             for &v in &func.blocks[bb.index()].insts {
@@ -459,7 +459,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             u64_ty,
                             ValueFact::Unknown,
                         );
-                        func.insts[v.index()].mark_dead();
+                        func.inst_table.get_mut(v).mark_dead();
                         new_insts.push(w0);
                         new_insts.push(w1);
                         new_insts.push(s0);
@@ -489,7 +489,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             u64_ty,
                             ValueFact::Unknown,
                         );
-                        func.insts[v.index()] =
+                        func.insts_mut()[v.index()] =
                             InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0);
                         new_insts.push(w0);
                         new_insts.push(w1);
@@ -687,7 +687,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                     );
                                     new_insts.push(sv);
                                 }
-                                func.insts[v.index()].mark_dead();
+                                func.inst_table.get_mut(v).mark_dead();
                                 stats.dead_insts_removed += 1;
                                 block_modified = true;
                                 iter_changed = true;
@@ -726,8 +726,8 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     let mut promoted_any = false;
 
     // Track exact `(slot_idx, const_byte_off)` through `SlotAddr`, `Copy`, `PtrToPtr`, and `FieldAddr`!
-    let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; func.insts.len()];
-    let mut any_slot_ptr: Vec<Option<usize>> = vec![None; func.insts.len()];
+    let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; func.num_insts()];
+    let mut any_slot_ptr: Vec<Option<usize>> = vec![None; func.num_insts()];
     for &bb in &dom.rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
@@ -951,7 +951,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         // Case 0: Unescaped dead slot (0 loads across all offsets!) -> kill all stores & zero slot!
         if loads_of_slot[si].is_empty() && !has_field_escapes && !has_cold_escapes {
             for &(_, s_inst, _, _, _, _) in &stores_of_slot[si] {
-                func.insts[s_inst.index()].mark_dead();
+                func.insts_mut()[s_inst.index()].mark_dead();
                 stats.dead_insts_removed += 1;
             }
             func.slots[si].size = 0;
@@ -1095,9 +1095,9 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         let s_alias = func.slots[si].alias;
                         for &(_, l_inst, _) in &hot_loads {
                             let alias = func.value_ptr_alias(stored_val);
-                            func.insts[l_inst.index()] =
+                            func.insts_mut()[l_inst.index()] =
                                 InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
-                            func.facts[l_inst.index()] = func.fact(stored_val);
+                            func.facts_mut()[l_inst.index()] = func.fact(stored_val);
                             stats.loads_forwarded += 1;
                         }
                         for &cb in c_entries {
@@ -1117,7 +1117,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                             new_insts.extend_from_slice(&func.blocks[cb.index()].insts);
                             func.blocks[cb.index()].insts = new_insts;
                         }
-                        func.insts[s_inst.index()].mark_dead();
+                        func.insts_mut()[s_inst.index()].mark_dead();
                         promoted_any = true;
                     }
                 }
@@ -1126,7 +1126,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
 
             if floads.is_empty() {
                 for &(_, s_inst, _, _) in &fstores {
-                    func.insts[s_inst.index()].mark_dead();
+                    func.insts_mut()[s_inst.index()].mark_dead();
                     stats.dead_insts_removed += 1;
                 }
                 continue;
@@ -1178,12 +1178,12 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 if all_dominated {
                     for &(_, l_inst, _) in &floads {
                         let alias = func.value_ptr_alias(stored_val);
-                        func.insts[l_inst.index()] =
+                        func.insts_mut()[l_inst.index()] =
                             InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
-                        func.facts[l_inst.index()] = func.fact(stored_val);
+                        func.facts_mut()[l_inst.index()] = func.fact(stored_val);
                         stats.loads_forwarded += 1;
                     }
-                    func.insts[s_inst.index()].mark_dead();
+                    func.insts_mut()[s_inst.index()].mark_dead();
                     promoted_any = true;
                     continue;
                 }
@@ -1384,7 +1384,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 if bb != BlockId(0) && live_in[bb.index()] {
                     let bp = func.add_block_param(bb, phi_ty);
                     if bp_fact != ValueFact::Unknown {
-                        func.facts[bp.index()] = bp_fact;
+                        func.facts_mut()[bp.index()] = bp_fact;
                     }
                     entry_val[bb.index()] = Some(bp);
                 }
@@ -1446,12 +1446,12 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 for v in insts {
                     if let Some(&sv) = store_set.get(&v) {
                         cur = Some(sv);
-                        func.insts[v.index()].mark_dead();
+                        func.inst_table.get_mut(v).mark_dead();
                     } else if load_set.contains_key(&v) {
                         let src = cur.or(undef_zero).expect("verified load has reaching def");
                         let alias = func.value_ptr_alias(src);
-                        func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
-                        func.facts[v.index()] = func.fact(src);
+                        func.insts_mut()[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
+                        func.facts_mut()[v.index()] = func.fact(src);
                         stats.loads_forwarded += 1;
                         promoted_any = true;
                     }
@@ -1474,7 +1474,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 && let Some(si) = any_slot_ptr[rec.a as usize]
                 && func.slots[si].size == 0
             {
-                func.insts[v.index()].mark_dead();
+                func.inst_table.get_mut(v).mark_dead();
             }
         }
     }

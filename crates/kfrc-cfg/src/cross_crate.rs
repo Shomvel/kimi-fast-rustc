@@ -780,7 +780,7 @@ pub fn freeze_unwritten_statics(
     let mut disqualified: HashSet<String> = HashSet::default();
     for func in s_irs.values() {
         // Track which SSA values directly hold the address of a candidate static.
-        let mut val_sym: Vec<Option<&str>> = vec![None; func.insts.len()];
+        let mut val_sym: Vec<Option<&str>> = vec![None; func.num_insts()];
         let mut any_cand_in_fn = false;
 
         // Propagate static-address provenance to fixpoint (handles arbitrary block order).
@@ -953,7 +953,7 @@ pub fn freeze_unwritten_statics(
     // frozen `DataObject`s to `func.data_objects` so `path_mem.rs` folds reads to constants!
     let mut downgraded = 0usize;
     for func in s_irs.values_mut() {
-        let mut val_frozen: Vec<Option<String>> = vec![None; func.insts.len()];
+        let mut val_frozen: Vec<Option<String>> = vec![None; func.num_insts()];
         let mut touched_syms: HashSet<String> = HashSet::default();
         loop {
             let mut changed = false;
@@ -1028,7 +1028,7 @@ pub fn freeze_unwritten_statics(
                 if rec.op == Opcode::Load
                     && val_frozen.get(rec.a as usize).is_some_and(Option::is_some)
                 {
-                    func.insts[v.index()].alias = AliasDomain::READONLY_CONST;
+                    func.insts_mut()[v.index()].alias = AliasDomain::READONLY_CONST;
                 } else if rec.op == Opcode::Call
                     && matches!(
                         func.callees.get(rec.aux as usize).and_then(|c| c.atomic_kind),
@@ -1041,14 +1041,14 @@ pub fn freeze_unwritten_statics(
                             .get(args[0] as usize)
                             .is_some_and(Option::is_some)
                     {
-                        func.insts[v.index()] = InstRec::new(
+                        func.insts_mut()[v.index()] = InstRec::new(
                             Opcode::Load,
                             AliasDomain::READONLY_CONST,
                             0,
                             args[0],
                             0,
                         );
-                        func.facts[v.index()] = ValueFact::Unknown;
+                        func.facts_mut()[v.index()] = ValueFact::Unknown;
                         downgraded += 1;
                     }
                 }
@@ -1590,7 +1590,9 @@ mod tests {
             &crate::opt::forward::NoCallees,
             crate::opt::OptConfig::default(),
         );
-        let enc = crate::encode_lowered_function(&opt_reader);
+        let lir_reader = crate::opt::lowering::lower_sir_to_lir(crate::SirFunction::new(opt_reader))
+            .expect("reader should lower to LirFunction");
+        let enc = crate::encode_lowered_function(&lir_reader);
         assert!(
             enc.relocations.is_empty(),
             "expected frozen atomic static load to fold to constant 123, got relocs: {:?}",

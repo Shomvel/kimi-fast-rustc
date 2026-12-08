@@ -1059,17 +1059,6 @@ impl<'a> IselCtx<'a> {
             }
             Opcode::Load => self.lower_load_inst(v, rec, out),
             Opcode::Store => self.lower_store_inst(rec, out),
-            Opcode::BoundsCheck => {
-                // If not eliminated by Phase 2 Semantic BCE, lower to `cmp idx, len; jae trap`!
-                // Here we emit an inline comparison; a cold trap guard is guaranteed safe.
-                let idx = self.vreg_of(ValueId(rec.a));
-                let len = self.vreg_of(ValueId(rec.b));
-                out.push(MInst::CmpRR {
-                    lhs: Reg::Virt(idx),
-                    rhs: Reg::Virt(len),
-                    is_32: false,
-                });
-            }
             Opcode::PackWords => {
                 // L12: Pack two scalar words (converting Bank-1 floats into Bank-0 GPR bits).
                 let lo = self.ensure_gpr_vreg(ValueId(rec.a), out);
@@ -1327,89 +1316,14 @@ impl<'a> IselCtx<'a> {
             Opcode::InlineAsm => {
                 self.lower_inline_asm_inst(rec, out);
             }
-            Opcode::MakeAggregate => {
-                let slice = self.func.extra_slice(rec.a, rec.b).to_vec();
-                let non_zst: Vec<ValueId> = slice
-                    .iter()
-                    .copied()
-                    .map(ValueId)
-                    .filter(|&fv| {
-                        self.func
-                            .types
-                            .size_align(self.func.ty(fv))
-                            .is_none_or(|sa| sa.size > 0)
-                    })
-                    .collect();
-                if non_zst.len() == 1 {
-                    let f0 = non_zst[0];
-                    if let Some(cls) = self.vec_class_of_ty(self.func.ty(v)) {
-                        let bits = match cls {
-                            RegClass::Vec512 => 512,
-                            RegClass::Vec256 => 256,
-                            _ => 128,
-                        };
-                        let sx = self.ensure_vec_vreg(f0, bits, out);
-                        self.val_to_vreg[v.index()] = Some(sx);
-                    } else if let Some(is_f32) = self.float_bits_of_ty(self.func.ty(v)) {
-                        let sf = self.ensure_float_vreg(f0, is_f32, out);
-                        self.val_to_vreg[v.index()] = Some(sf);
-                    } else {
-                        let lo = self.ensure_gpr_vreg(f0, out);
-                        self.val_to_vreg[v.index()] = Some(lo);
-                        if self.val_to_vreg_hi[f0.index()].is_some()
-                            || self.vec_class_of_ty(self.func.ty(f0)) == Some(RegClass::Vec128)
-                        {
-                            let hi = self.ensure_gpr_hi_vreg(f0, out);
-                            self.val_to_vreg_hi[v.index()] = Some(hi);
-                        }
-                    }
-                } else {
-                    if let Some(&f0) = non_zst.first() {
-                        let lo = self.ensure_gpr_vreg(f0, out);
-                        self.val_to_vreg[v.index()] = Some(lo);
-                    }
-                    if let Some(&f1) = non_zst.get(1) {
-                        let hi = self.ensure_gpr_vreg(f1, out);
-                        self.val_to_vreg_hi[v.index()] = Some(hi);
-                    }
-                }
+            Opcode::Param | Opcode::BlockParam => {}
+            op if op.is_sir_only() => {
+                unreachable!(
+                    "S-IR-only opcode {op:?} must be lowered before x86-64 isel (function `{}`)",
+                    self.func.symbol
+                );
             }
-            Opcode::HeapAlloc => {
-                self.has_calls = true;
-                let sz = Reg::Virt(self.vreg_of(ValueId(rec.a)));
-                let al = Reg::Virt(self.vreg_of(ValueId(rec.b)));
-                let dst = self.vreg_of(v);
-                self.reg_hints.insert(dst, PReg::Rax);
-                out.push(MInst::CallDirect {
-                    symbol: "__rust_alloc".to_owned(),
-                    args: vec![sz, al],
-                    stack_args: Vec::new(),
-                    ret: Some(Reg::Virt(dst)),
-                    ret2: None,
-                    xmm_args: Vec::new(),
-                    xmm_rets: Vec::new(),
-                    has_wide_vec_arg: false,
-                    varargs_al: None,
-                });
-            }
-            Opcode::HeapFree => {
-                self.has_calls = true;
-                let ptr = Reg::Virt(self.vreg_of(ValueId(rec.a)));
-                let sz = Reg::Virt(self.vreg_of(ValueId(rec.b)));
-                out.push(MInst::CallDirect {
-                    symbol: "__rust_dealloc".to_owned(),
-                    args: vec![ptr, sz],
-                    stack_args: Vec::new(),
-                    ret: None,
-                    ret2: None,
-                    xmm_args: Vec::new(),
-                    xmm_rets: Vec::new(),
-                    has_wide_vec_arg: false,
-                    varargs_al: None,
-                });
-            }
-            Opcode::Escape | Opcode::Assume => {}
-            _ => {}
+            _ => unreachable!("unexpected opcode {:?} in x86-64 isel", rec.op),
         }
     }
 

@@ -694,8 +694,6 @@ impl<'a> IselCtx<'a> {
                             | Opcode::CallIndirect
                             | Opcode::InlineAsm
                             | Opcode::CopyBytes
-                            | Opcode::HeapAlloc
-                            | Opcode::HeapFree
                     )
             })
         };

@@ -101,7 +101,7 @@ pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: Val
         | Opcode::ExtractWord
         | Opcode::VecUnary => {
             if ValueId(rec.a) == from {
-                func.insts[inst.index()].a = to.0;
+                func.insts_mut()[inst.index()].a = to.0;
                 changed = true;
             }
         }
@@ -113,29 +113,28 @@ pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: Val
         | Opcode::Store
         | Opcode::BoundsCheck
         | Opcode::HeapAlloc
-        | Opcode::HeapFree
         | Opcode::PackWords
         | Opcode::VecBinOp => {
             if ValueId(rec.a) == from {
-                func.insts[inst.index()].a = to.0;
+                func.insts_mut()[inst.index()].a = to.0;
                 changed = true;
             }
             if ValueId(rec.b) == from {
-                func.insts[inst.index()].b = to.0;
+                func.insts_mut()[inst.index()].b = to.0;
                 changed = true;
             }
         }
         Opcode::Select => {
             if ValueId(rec.aux) == from {
-                func.insts[inst.index()].aux = to.0;
+                func.insts_mut()[inst.index()].aux = to.0;
                 changed = true;
             }
             if ValueId(rec.a) == from {
-                func.insts[inst.index()].a = to.0;
+                func.insts_mut()[inst.index()].a = to.0;
                 changed = true;
             }
             if ValueId(rec.b) == from {
-                func.insts[inst.index()].b = to.0;
+                func.insts_mut()[inst.index()].b = to.0;
                 changed = true;
             }
         }
@@ -145,6 +144,7 @@ pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: Val
         | Opcode::CallIndirect
         | Opcode::InlineAsm
         | Opcode::CopyBytes
+        | Opcode::HeapFree
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
         | Opcode::VecOp3 => {
@@ -398,7 +398,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
         }
 
         // Map every inst -> (block, position).
-        let mut inst_loc: Vec<Option<(BlockId, usize)>> = vec![None; func.insts.len()];
+        let mut inst_loc: Vec<Option<(BlockId, usize)>> = vec![None; func.num_insts()];
         for &bb in &dom.rpo {
             for (pos, &v) in func.blocks[bb.index()].insts.iter().enumerate() {
                 inst_loc[v.index()] = Some((bb, pos));
@@ -542,8 +542,8 @@ pub fn run_bump(func: &mut Function) -> u32 {
                 let old_aux = urec.aux;
                 let new_off = i64::from(old_aux) - c;
                 if let Ok(uoff) = u32::try_from(new_off) {
-                    func.insts[u.index()].a = n.0;
-                    func.insts[u.index()].aux = uoff;
+                    func.insts_mut()[u.index()].a = n.0;
+                    func.insts_mut()[u.index()].aux = uoff;
                 } else if urec.op == Opcode::FieldAddr {
                     // Rewrite `FieldAddr(p, off)` with `off < c` in-place into `BinOp(Sub, n, c - off)`!
                     let delta = (-new_off) as u64;
@@ -551,7 +551,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     if let Some(pos) = func.blocks[ub.index()].insts.iter().position(|&x| x == u) {
                         func.blocks[ub.index()].insts.insert(pos, c_delta);
                     }
-                    func.insts[u.index()] = InstRec::new(
+                    func.insts_mut()[u.index()] = InstRec::new(
                         Opcode::BinOp,
                         AliasDomain::NONE,
                         encode_binop(BinaryOp::Sub),
@@ -578,8 +578,8 @@ pub fn run_bump(func: &mut Function) -> u32 {
                         func.blocks[ub.index()].insts.insert(pos, adj);
                         func.blocks[ub.index()].insts.insert(pos, c_delta);
                     }
-                    func.insts[u.index()].a = adj.0;
-                    func.insts[u.index()].aux = 0;
+                    func.insts_mut()[u.index()].a = adj.0;
+                    func.insts_mut()[u.index()].aux = 0;
                 }
             }
 

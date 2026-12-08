@@ -2,7 +2,7 @@
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::BitCountKind;
-use kfrc_cfg_ir::abi::SYSV_ARG_REGS;
+use crate::isel::SYSV_ARG_REGS;
 
 use crate::encode::phys;
 use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg};

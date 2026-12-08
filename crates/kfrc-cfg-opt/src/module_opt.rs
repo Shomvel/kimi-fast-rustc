@@ -19,8 +19,8 @@ use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use kfrc_body::{BinaryOp, CastKind, FunctionAbi, PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, IrStage, JumpTarget, Opcode,
-    RangeU32, Terminator, ValueFact, ValueId, decode_binop, decode_cast,
+    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    Terminator, ValueFact, ValueId, decode_binop, decode_cast,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -167,8 +167,8 @@ fn term_targets(term: &Terminator) -> Vec<JumpTarget> {
 
 fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
     let mut changed = false;
-    for vi in 0..func.insts.len() {
-        let rec = func.insts[vi];
+    for vi in 0..func.num_insts() {
+        let rec = func.insts()[vi];
         if rec.is_dead() {
             continue;
         }
@@ -195,7 +195,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::ExtractWord
             | Opcode::VecUnary => {
                 if ValueId(rec.a) == from {
-                    func.insts[vi].a = to.0;
+                    func.insts_mut()[vi].a = to.0;
                     changed = true;
                 }
             }
@@ -207,29 +207,28 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::Store
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
-            | Opcode::HeapFree
             | Opcode::PackWords
             | Opcode::VecBinOp => {
                 if ValueId(rec.a) == from {
-                    func.insts[vi].a = to.0;
+                    func.insts_mut()[vi].a = to.0;
                     changed = true;
                 }
                 if ValueId(rec.b) == from {
-                    func.insts[vi].b = to.0;
+                    func.insts_mut()[vi].b = to.0;
                     changed = true;
                 }
             }
             Opcode::Select => {
                 if ValueId(rec.aux) == from {
-                    func.insts[vi].aux = to.0;
+                    func.insts_mut()[vi].aux = to.0;
                     changed = true;
                 }
                 if ValueId(rec.a) == from {
-                    func.insts[vi].a = to.0;
+                    func.insts_mut()[vi].a = to.0;
                     changed = true;
                 }
                 if ValueId(rec.b) == from {
-                    func.insts[vi].b = to.0;
+                    func.insts_mut()[vi].b = to.0;
                     changed = true;
                 }
             }
@@ -239,6 +238,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::CallIndirect
             | Opcode::InlineAsm
             | Opcode::CopyBytes
+            | Opcode::HeapFree
             | Opcode::IntIntrinsic
             | Opcode::FloatIntrinsic
             | Opcode::VecOp3 => {
@@ -548,7 +548,7 @@ pub fn run_module_ipcp(
                         stats.const_args_propagated += 1;
                         changed = true;
                     } else {
-                        f.insts[cv.index()].mark_dead();
+                        f.insts_mut()[cv.index()].mark_dead();
                     }
                 }
                 ArgFact::Sym(target_sym, addend) => {
@@ -575,7 +575,7 @@ pub fn run_module_ipcp(
                         stats.sym_args_propagated += 1;
                         changed = true;
                     } else {
-                        f.insts[sv.index()].mark_dead();
+                        f.insts_mut()[sv.index()].mark_dead();
                     }
                 }
                 ArgFact::Unseen | ArgFact::Varies => {}
@@ -641,7 +641,7 @@ pub fn run_module_ipcp(
                     stats.sym_returns_propagated += 1;
                     changed = true;
                 } else {
-                    f.insts[sv.index()].mark_dead();
+                    f.insts_mut()[sv.index()].mark_dead();
                 }
             }
             if changed {
@@ -793,7 +793,7 @@ fn private_caller_slots(
         }
     }
 
-    let mut val_slot: Vec<Option<usize>> = vec![None; caller.insts.len()];
+    let mut val_slot: Vec<Option<usize>> = vec![None; caller.num_insts()];
     for _ in 0..8 {
         let mut changed = false;
         for blk in &caller.blocks {
@@ -992,7 +992,7 @@ pub fn run_module_argfacts(
         }
         // Find max existing `unique_index` used anywhere in `f`.
         let mut next_uid = 0u32;
-        for rec in &f.insts {
+        for rec in f.insts() {
             if !rec.is_dead()
                 && let Some(u) = rec.alias.unique_index()
             {
@@ -1047,7 +1047,7 @@ pub fn run_module_argfacts(
                             && r.alias == AliasDomain::SHARED_UNKNOWN
                             && derived.contains(&ValueId(r.a))
                         {
-                            f.insts[v.index()].alias = dom;
+                            f.inst_table.get_mut(v).alias = dom;
                             promoted += 1;
                         }
                     }
@@ -1138,8 +1138,7 @@ fn classify_sysv_gpr_arg(func: &Function, ty: kfrc_body::TyId) -> Option<(PassMo
 /// - `sret`/`Indirect` returns (where `sret` is already a regular pointer param in L-IR)
 /// - Cold diverging `Trap` slow paths (lowered to bare `jmp f.slow` with zero `push`/`ud2`)
 pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
-    if func.stage != IrStage::Layout
-        || !matches!(func.calling_conv, CallingConv::SysV)
+    if !matches!(func.calling_conv, CallingConv::SysV)
         || func.abi.c_variadic
         || func.blocks.len() < 3
     {
@@ -1406,7 +1405,6 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         func.return_ty,
         func.types.clone(),
     );
-    slow.stage = IrStage::Layout;
     slow.calling_conv = CallingConv::SysV;
     slow.consts = func.consts.clone();
     slow.slots = func.slots.clone();
@@ -1556,7 +1554,6 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::Store
                 | Opcode::BoundsCheck
                 | Opcode::HeapAlloc
-                | Opcode::HeapFree
                 | Opcode::PackWords
                 | Opcode::VecBinOp => InstRec {
                     a: mv(ValueId(rec.a), &vmap).0,
@@ -1575,6 +1572,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::CallIndirect
                 | Opcode::InlineAsm
                 | Opcode::CopyBytes
+                | Opcode::HeapFree
                 | Opcode::IntIntrinsic
                 | Opcode::FloatIntrinsic
                 | Opcode::VecOp3 => {
@@ -1671,7 +1669,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
 
     for (tidx, &target) in targets.iter().enumerate() {
         for &old_v in &func.blocks[target.index()].insts {
-            func.insts[old_v.index()].mark_dead();
+            func.inst_table.get_mut(old_v).mark_dead();
         }
         func.blocks[target.index()].insts.clear();
         let mut call_args: Vec<u32> = Vec::with_capacity(live_in.len() + target_params.len() + 1);
@@ -1721,7 +1719,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
             continue;
         }
         for &old_v in &func.blocks[old_b.index()].insts {
-            func.insts[old_v.index()].mark_dead();
+            func.inst_table.get_mut(old_v).mark_dead();
         }
         func.blocks[old_b.index()].insts.clear();
         func.blocks[old_b.index()].params.clear();
@@ -1757,6 +1755,41 @@ pub fn run_module_fastpath(
         }
     }
     (slow_fns, stats)
+}
+
+/// L49-safe `LirFunction` fastpath splitter: inspects each sealed `LirFunction`, unseals
+/// via `into_unsealed()` ONLY when actually splitting, and unconditionally re-seals BOTH
+/// the modified fast path and the synthesized `.slow` helper via `LirFunction::try_seal`.
+pub fn run_module_fastpath_lir(
+    funcs: &mut FxHashMap<String, kfrc_cfg_ir::LirFunction>,
+    live_order: &[String],
+) -> Result<(Vec<kfrc_cfg_ir::LirFunction>, FastpathStats), kfrc_cfg_ir::verify::VerifyError> {
+    let mut stats = FastpathStats::default();
+    let mut slow_fns = Vec::new();
+    for sym in live_order {
+        if sym.ends_with(".slow") {
+            continue;
+        }
+        let eligible = funcs.get(sym).is_some_and(|f| {
+            matches!(f.calling_conv, CallingConv::SysV)
+                && !f.abi.c_variadic
+                && f.blocks.len() >= 3
+        });
+        if !eligible {
+            continue;
+        }
+        if let Some(sealed) = funcs.remove(sym) {
+            let mut unsealed = sealed.into_unsealed();
+            let split_slow = try_split_fastpath(&mut unsealed);
+            let resealed = kfrc_cfg_ir::LirFunction::try_seal(unsealed)?;
+            funcs.insert(sym.clone(), resealed);
+            if let Some(slow) = split_slow {
+                slow_fns.push(kfrc_cfg_ir::LirFunction::try_seal(slow)?);
+                stats.functions_split += 1;
+            }
+        }
+    }
+    Ok((slow_fns, stats))
 }
 
 #[cfg(test)]
@@ -1922,11 +1955,9 @@ mod tests {
         let c100 = emit_const(&mut work, wbb, 100, u64_ty);
         let wres = work.append_inst(wbb, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), wx.0, c100.0), u64_ty, ValueFact::Unknown);
         work.blocks[wbb.index()].term = Terminator::Return(Some(wres));
-        work.stage = IrStage::Layout;
 
         // `f(x)`: if `x < 10` return `x + 1` (fast leaf path!) else `return slow_work(x) + 5` (slow path!)
         let mut f = Function::new("lookup", test_abi(1, true), u64_ty, types);
-        f.stage = IrStage::Layout;
         let x = add_param(&mut f, u64_ty);
         let bb0 = f.new_block();
         let bb_fast = f.new_block();
@@ -1998,12 +2029,10 @@ mod tests {
         let c7 = emit_const(&mut helper, hbb, 7, u64_ty);
         let hres = helper.append_inst(hbb, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), hx.0, c7.0), u64_ty, ValueFact::Unknown);
         helper.blocks[hbb.index()].term = Terminator::Return(Some(hres));
-        helper.stage = IrStage::Layout;
 
         // `multi(x)`: x == 0 -> return 1 (fast leaf!), x == 1 -> use stack slot + call slow_h(x),
         // else -> call slow_h(x) + 100!
         let mut f = Function::new("multi", test_abi(1, true), u64_ty, types);
-        f.stage = IrStage::Layout;
         let x = add_param(&mut f, u64_ty);
         let slot = f.add_slot(StackSlotDecl {
             ty: u64_ty,

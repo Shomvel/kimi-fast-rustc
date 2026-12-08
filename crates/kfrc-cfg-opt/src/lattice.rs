@@ -213,7 +213,7 @@ pub struct LatticeResult {
 /// and commit discovered facts back into `func.facts`.
 pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
     let n_blocks = func.blocks.len();
-    let n_vals = func.insts.len();
+    let n_vals = func.num_insts();
     let mut vals = vec![LatticeVal::Top; n_vals];
     let mut reachable = vec![false; n_blocks];
 
@@ -424,7 +424,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
     for (i, &lv) in vals.iter().enumerate() {
         let fact = lv.to_value_fact();
         if fact != ValueFact::Unknown {
-            func.facts[i] = fact;
+            func.facts_mut()[i] = fact;
         }
     }
 
@@ -838,8 +838,10 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
         | Opcode::Call
         | Opcode::CallIndirect
         | Opcode::InlineAsm
+        | Opcode::HeapAlloc
         | Opcode::VariantPayload => {
             // Typed Rust values inherit producer-certified scalar validity (`bool`, `char`, `u8`, `u16`, `u32`, niches)!
+            // L46: `HeapAlloc` (`GlobalAlloc`) is fallible and may return null; never assume `NonNull`!
             lattice_from_type(func, func.ty(v))
         }
         Opcode::Select => {
@@ -852,7 +854,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 vals[rec.a as usize].join(vals[rec.b as usize])
             }
         }
-        Opcode::SlotAddr | Opcode::SymbolAddr | Opcode::TlsAddr | Opcode::HeapAlloc => {
+        Opcode::SlotAddr | Opcode::SymbolAddr | Opcode::TlsAddr => {
             LatticeVal::Known {
                 known_zero: 0,
                 known_one: 0,

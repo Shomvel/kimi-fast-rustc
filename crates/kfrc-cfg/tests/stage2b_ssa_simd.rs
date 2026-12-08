@@ -276,7 +276,7 @@ fn test_stage2b_diff_eval_256_and_512_ops_and_branchless_select() {
     let unopt = f.clone();
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
     verify_function_strict(&opt_f).unwrap();
-    let lowered = lower_to_x86_64(&opt_f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
     let encoded = encode_x86_64(&lowered.mfunc);
     assert!(
         encoded.bytes.windows(3).any(|w| w == [0xc5, 0xf8, 0x77]),
@@ -609,7 +609,7 @@ fn test_stage2b_wide_rhs_mem_folding_soundness_positive_and_negative() {
     // so `v_or = 0x00 | 0x80 = 0x80` -> bitmask == 0xFFFF_FFFF!
     let mut f_neg = build_fn(true);
     f_neg.recompute_uses();
-    let lowered_neg = lower_to_x86_64(&f_neg);
+    let lowered_neg = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f_neg.clone())).unwrap());
     let neg_folded = lowered_neg
         .mfunc
         .blocks
@@ -629,7 +629,7 @@ fn test_stage2b_wide_rhs_mem_folding_soundness_positive_and_negative() {
     // Positive case (raw ISel without SROA): no intervening store -> folds into `rhs_mem: Some(..)`!
     let mut f_pos = build_fn(false);
     f_pos.recompute_uses();
-    let lowered_pos = lower_to_x86_64(&f_pos);
+    let lowered_pos = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f_pos.clone())).unwrap());
     let pos_folded = lowered_pos
         .mfunc
         .blocks
@@ -702,7 +702,7 @@ fn test_stage2b_slim_avx2_192b_sroa_and_wimmer_zero_loop_spills() {
     );
     f.target_features.enable("avx2");
     let p_masks_src = f.add_param(ptr_u8, ValueFact::NonNull, 192);
-    f.insts[p_masks_src.index()].alias = AliasDomain::frozen(0);
+    f.insts_mut()[p_masks_src.index()].alias = AliasDomain::frozen(0);
     let p_hay = f.add_param(ptr_u8, ValueFact::NonNull, 0);
     let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
 
@@ -966,7 +966,7 @@ fn test_stage2b_slim_avx2_192b_sroa_and_wimmer_zero_loop_spills() {
 
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
     verify_function_strict(&opt_f).unwrap();
-    let lowered = lower_to_x86_64(&opt_f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
 
     // Count stack-memory `[rbp/rsp]` accesses inside all loop blocks (`loop_depth > 0`)!
     let mut loop_stack_mem = 0usize;
@@ -1037,12 +1037,12 @@ fn test_stage2b_l44_nine_wide_vec_args_triggers_dynamic_realign() {
     f.blocks[bb0.index()].term = Terminator::Return(Some(res));
 
     verify_function_strict(&f).unwrap();
-    let pre_mf = select_instructions(&f);
+    let pre_mf = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
     assert!(
         pre_mf.max_local_slot_align >= 32,
         "L44: 9th Vec256 stack arg must propagate max_local_slot_align >= 32 even with 0 local slots"
     );
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     assert!(
         lowered.mfunc.dynamic_realign_outgoing_bytes >= 32,
         "L44: dynamic realign must statically reserve >= 32B outgoing stack-arg space"
@@ -1132,7 +1132,7 @@ fn test_stage2b_cast_transmute_vec128_roundtrip() {
 
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
     verify_function_strict(&opt_f).unwrap();
-    let lowered = lower_to_x86_64(&opt_f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
     let empty = HashMap::default();
     for (lo, hi) in [(1u64, 7u64), (0x1234_5678, 0x0fed_cba9_8765_4321)] {
         let ir = eval_function(
@@ -1240,7 +1240,7 @@ fn test_stage2b_dynamic_realign_slot_addr_uses_rsp() {
     f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
 
     verify_function_strict(&f).unwrap();
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     assert!(
         lowered.mfunc.max_local_slot_align >= 32,
         "expected dynamic realignment for 32B-aligned local slot"

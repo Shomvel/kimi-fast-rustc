@@ -13,9 +13,8 @@ pub fn dump_function(func: &Function) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "fn {}({:?}, {:?}, loops={}) -> {} {{",
+        "fn {}({:?}, loops={}) -> {} {{",
         func.symbol,
-        func.stage,
         func.calling_conv,
         func.has_loops,
         func.types.describe(func.return_ty)
@@ -196,10 +195,28 @@ pub fn dump_function(func: &Function) -> String {
                     let _ = write!(out, "bounds_check v{} < v{}", rec.a, rec.b);
                 }
                 Opcode::HeapAlloc => {
-                    let _ = write!(out, "heap_alloc(size=v{}, align=v{}) [{}]", rec.a, rec.b, rec.alias);
+                    let kind = if rec.aux == 1 {
+                        "heap_alloc_zeroed"
+                    } else {
+                        "heap_alloc"
+                    };
+                    let _ = write!(
+                        out,
+                        "{kind}(size=v{}, align=v{}) [{}]",
+                        rec.a, rec.b, rec.alias
+                    );
                 }
                 Opcode::HeapFree => {
-                    let _ = write!(out, "heap_free(v{}, size=v{}) [{}]", rec.a, rec.b, rec.alias);
+                    let ops = func.extra_slice(rec.a, rec.b);
+                    if ops.len() >= 3 {
+                        let _ = write!(
+                            out,
+                            "heap_free(v{}, size=v{}, align=v{}) [{}]",
+                            ops[0], ops[1], ops[2], rec.alias
+                        );
+                    } else {
+                        let _ = write!(out, "heap_free({ops:?}) [{}]", rec.alias);
+                    }
                 }
                 Opcode::Call => {
                     let callee = &func.callees[rec.aux as usize];

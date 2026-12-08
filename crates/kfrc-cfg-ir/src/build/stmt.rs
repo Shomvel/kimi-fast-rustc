@@ -962,23 +962,38 @@ impl<'a> BlockLowerCtx<'a> {
                 dst_ty,
                 ValueFact::Unknown,
             ))),
-            "__rust_alloc" | "kfrc_heap_alloc" if args.len() == 2 => {
+            "__rust_alloc" | "kfrc_heap_alloc" | "__rust_alloc_zeroed" if args.len() == 2 => {
                 // Semantic heap allocation: gets its own Unique alias domain and is eligible
-                // for Phase 2 Heap-to-Stack Elision if non-escaping!
+                // for Phase 2 Heap-to-Stack Elision if non-escaping.
+                // L46: `GlobalAlloc` is fallible and may return null; NEVER stamp `ValueFact::NonNull`!
+                // `aux = 0` => `__rust_alloc`, `aux = 1` => `__rust_alloc_zeroed`.
                 let dom = AliasDomain::unique(*self.unique_counter);
                 *self.unique_counter = self.unique_counter.saturating_add(1);
+                let is_zeroed = u32::from(short == "__rust_alloc_zeroed");
                 Ok(Some(self.func.append_inst(
                     self.bb,
-                    InstRec::new(Opcode::HeapAlloc, dom, 0, args[0].0, args[1].0),
+                    InstRec::new(Opcode::HeapAlloc, dom, is_zeroed, args[0].0, args[1].0),
                     dst_ty,
-                    ValueFact::NonNull,
+                    ValueFact::Unknown,
                 )))
             }
             "__rust_dealloc" | "kfrc_heap_free" if args.len() >= 2 => {
                 let dom = self.func.ptr_access_alias(args[0]);
+                let align_v = if args.len() >= 3 {
+                    args[2]
+                } else {
+                    let cid = self.func.add_const(ConstData::Scalar(1));
+                    self.func.append_inst(
+                        self.bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        self.usize_ty,
+                        ValueFact::Const(1),
+                    )
+                };
+                let (s, l) = self.func.push_extra(&[args[0].0, args[1].0, align_v.0]);
                 self.func.append_inst(
                     self.bb,
-                    InstRec::new(Opcode::HeapFree, dom, 0, args[0].0, args[1].0),
+                    InstRec::new(Opcode::HeapFree, dom, 0, s, l),
                     self.unit_ty,
                     ValueFact::Unknown,
                 );

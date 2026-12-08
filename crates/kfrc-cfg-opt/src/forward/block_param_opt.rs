@@ -7,7 +7,7 @@ use super::*;
 /// payload computation (`Err(base + (val < c))`) vanish completely in DCE!
 pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: &mut ForwardStats) {
     let rpo = func.compute_rpo();
-    let n_insts = func.insts.len();
+    let n_insts = func.num_insts();
     if n_insts == 0 {
         return;
     }
@@ -109,12 +109,12 @@ pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: 
             if !bad_use[bp.index()] && !disc_uses[bp.index()].is_empty() {
                 let disc_ty = func.ty(disc_uses[bp.index()][0]);
                 if disc_uses[bp.index()].iter().all(|&u| func.ty(u) == disc_ty) {
-                    func.tys[bp.index()] = disc_ty;
-                    func.facts[bp.index()] = ValueFact::Unknown;
+                    func.set_ty(bp, disc_ty);
+                    func.facts_mut()[bp.index()] = ValueFact::Unknown;
                     for &u in &disc_uses[bp.index()] {
-                        func.insts[u.index()] =
+                        func.insts_mut()[u.index()] =
                             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, bp.0, 0);
-                        func.facts[u.index()] = ValueFact::Unknown;
+                        func.facts_mut()[u.index()] = ValueFact::Unknown;
                     }
                     plan[pi] = Some(disc_ty);
                     blk_changed = true;
@@ -213,7 +213,7 @@ pub(super) fn eval_const_int_cmp(op: BinaryOp, signed: bool, bits: u8, lhs: u64,
 /// Immediately collapses dead diamonds (`Less` and `Equal` both mapping to `false`)!
 pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut ForwardStats) {
     let rpo = func.compute_rpo();
-    let n_insts = func.insts.len();
+    let n_insts = func.num_insts();
     if n_insts == 0 {
         return;
     }
@@ -384,11 +384,11 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
                 continue;
             };
             let cmp_ty = func.ty(cmp_v);
-            func.tys[bp.index()] = cmp_ty;
-            func.facts[bp.index()] = ValueFact::UnsignedRange { min: 0, max: 1 };
-            func.insts[cmp_v.index()] =
+            func.set_ty(bp, cmp_ty);
+            func.facts_mut()[bp.index()] = ValueFact::UnsignedRange { min: 0, max: 1 };
+            func.insts_mut()[cmp_v.index()] =
                 InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, bp.0, 0);
-            func.facts[cmp_v.index()] = ValueFact::UnsignedRange { min: 0, max: 1 };
+            func.facts_mut()[cmp_v.index()] = ValueFact::UnsignedRange { min: 0, max: 1 };
             plan[pi] = Some(CmpFoldPlan {
                 op,
                 signed: crec.is_signed(),
@@ -501,7 +501,7 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
                 if func.inst(bp).uses == 0 {
                     keep[pi] = false;
                     any_drop = true;
-                    func.insts[bp.index()].mark_dead();
+                    func.insts_mut()[bp.index()].mark_dead();
                     continue;
                 }
                 // 2. All incoming edges pass the exact same value `v` (ignoring self-loops `bp`).
@@ -532,9 +532,9 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
                         keep[pi] = false;
                         any_drop = true;
                         let alias = func.value_ptr_alias(v);
-                        func.insts[bp.index()] =
+                        func.insts_mut()[bp.index()] =
                             InstRec::new(Opcode::Copy, alias, 0, v.0, 0);
-                        func.facts[bp.index()] = func.fact(v);
+                        func.facts_mut()[bp.index()] = func.fact(v);
                         prepend_copies.push(bp);
                     }
                 }
@@ -552,6 +552,9 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
                     .enumerate()
                     .filter_map(|(i, &p)| keep[i].then_some(p))
                     .collect();
+                for (new_idx, &p) in new_params.iter().enumerate() {
+                    func.inst_table.get_mut(p).aux = new_idx as u32;
+                }
                 func.blocks[bb.index()].params = new_params;
                 keep_masks[bb.index()] = Some(keep);
             }

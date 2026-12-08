@@ -164,7 +164,7 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
         let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
         for (last_pos, base_ptr, val, alias, chunks, dead_stores) in plans {
             for dv in dead_stores {
-                func.insts[dv.index()].mark_dead();
+                func.insts_mut()[dv.index()].mark_dead();
                 stats.dead_slot_writes_removed += 1;
             }
             let widened = func.alloc_inst(
@@ -459,7 +459,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                 let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
                 for p in plans {
                     for dv in p.dead {
-                        func.insts[dv.index()].mark_dead();
+                        func.insts_mut()[dv.index()].mark_dead();
                     }
                     let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
                     let cid = func.add_const(ConstData::Scalar(u128::from(p.packed)));
@@ -695,7 +695,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                 let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
                 for p in plans {
                     for dv in p.dead {
-                        func.insts[dv.index()].mark_dead();
+                        func.insts_mut()[dv.index()].mark_dead();
                     }
                     let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
                     let ld = func.alloc_inst(

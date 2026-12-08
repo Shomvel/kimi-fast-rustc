@@ -14,9 +14,11 @@ pub mod dump;
 pub mod eval;
 pub mod ir;
 pub mod pass_env;
+pub mod stage;
 pub mod summary;
 pub mod target_features;
 pub mod verify;
 
 pub use pass_env::PassEnv;
+pub use stage::{LirFunction, SirFunction};
 pub use target_features::TargetFeatureSet;

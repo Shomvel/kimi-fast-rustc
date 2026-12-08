@@ -691,7 +691,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         }
         let dead_stores: Vec<ValueId> = win.iter().map(|s| s.inst).collect();
         for &ds in &dead_stores {
-            func.insts[ds.index()].mark_dead();
+            func.insts_mut()[ds.index()].mark_dead();
         }
         func.blocks[bb.index()]
             .insts
@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(st.store_packs_vectorized, 1);
         verify_function(&f).unwrap();
         assert!(
-            f.insts.iter().any(|r| !r.is_dead() && r.op == Opcode::VecBinOp),
+            f.insts().iter().any(|r| !r.is_dead() && r.op == Opcode::VecBinOp),
             "SLP must emit VecBinOp Add32"
         );
 

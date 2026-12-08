@@ -16,7 +16,7 @@ use kfrc_body::{
     BinaryOp, BitCountKind, CastKind, FloatIntrinsic, FunctionAbi, FunnelDirection,
     IntegerIntrinsic, PassMode, ScalarAbi, Simd128Op, TypeOracle, TypeShape, UnaryOp,
 };
-use kfrc_cfg_ir::abi::{SYSV_ARG_REGS, SYSV_RET_REGS};
+use kfrc_cfg_ir::LirFunction;
 use kfrc_cfg_ir::ir::{
     BlockId, CallingConv, ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
     decode_binop, decode_cast, decode_float_intrinsic, decode_simd128, decode_unop,
@@ -27,12 +27,17 @@ pub use crate::mir::{
     AluOp, CallStackArg, CondCode, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, XmmOperand, XmmReg,
 };
 
-/// Lower a verified Layout-stage `Function` directly into x86-64 `MFunc` (no Cranelift!).
-pub fn select_instructions(func: &Function) -> MFunc {
+/// Physical x86-64 System V GPR ABI register sequences.
+pub const SYSV_ARG_REGS: [u8; 6] = [7, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
+pub const SYSV_RET_REGS: [u8; 2] = [0, 2]; // rax, rdx
+
+/// Lower a verified, sealed L2 [`LirFunction`] directly into x86-64 `MFunc` (no Cranelift!).
+pub fn select_instructions(func: &LirFunction) -> MFunc {
+    let func: &Function = func;
     let mut isel = IselCtx {
         func,
-        val_to_vreg: vec![None; func.insts.len()],
-        val_to_vreg_hi: vec![None; func.insts.len()],
+        val_to_vreg: vec![None; func.num_insts()],
+        val_to_vreg_hi: vec![None; func.num_insts()],
         slot_offsets: Vec::with_capacity(func.slots.len()),
         next_vreg: 0,
         vreg_classes: Vec::new(),

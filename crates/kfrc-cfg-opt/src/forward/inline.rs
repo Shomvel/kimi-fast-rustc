@@ -8,11 +8,11 @@ pub(super) fn preview_const_pruned_residual_cost(
     caller: &Function,
     args: &[ValueId],
 ) -> Option<u32> {
-    if callee.blocks.is_empty() || callee.blocks.len() > 64 || callee.insts.len() > 512 {
+    if callee.blocks.is_empty() || callee.blocks.len() > 64 || callee.num_insts() > 512 {
         return None;
     }
-    let mut const_vals: Vec<Option<u64>> = vec![None; callee.insts.len()];
-    let mut var_vals: Vec<Option<u32>> = vec![None; callee.insts.len()];
+    let mut const_vals: Vec<Option<u64>> = vec![None; callee.num_insts()];
+    let mut var_vals: Vec<Option<u32>> = vec![None; callee.num_insts()];
     for (pi, &pv) in callee.param_values.iter().enumerate() {
         if let Some(&actual) = args.get(pi) {
             match caller.fact(actual) {
@@ -214,7 +214,7 @@ pub(super) fn inline_callee_partial_eval(
     }
 
     // Value mapping from callee ValueId -> caller ValueId.
-    let mut cmap: Vec<ValueId> = vec![ValueId::NONE; callee.insts.len()];
+    let mut cmap: Vec<ValueId> = vec![ValueId::NONE; callee.num_insts()];
     for (i, &cp) in callee.param_values.iter().enumerate() {
         cmap[cp.index()] = *args.get(i)?;
     }
@@ -702,7 +702,7 @@ pub(super) fn reduce_inlined_inst(
         _ => {}
     }
     let empty_path = PathFacts::default();
-    let prev_len = out.insts.len();
+    let prev_len = out.num_insts();
     let nv = reduce_single_inst(
         callee,
         out,
@@ -722,11 +722,11 @@ pub(super) fn reduce_inlined_inst(
     // TyId!), while NEVER mutating the type of a pre-existing dominating value returned by folding
     // (e.g. a nullable `*mut ()` from `ExtractWord` before a null check must NOT become `&T`!).
     if nv.index() >= prev_len
-        && nv.index() < out.tys.len()
+        && nv.index() < out.tys().len()
         && out.inst(nv).op != Opcode::Param
         && out.inst(nv).op != Opcode::BlockParam
     {
-        out.tys[nv.index()] = mapped_ty;
+        out.set_ty(nv, mapped_ty);
     }
     nv
 }

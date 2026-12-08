@@ -176,9 +176,33 @@ impl Opcode {
                 | Self::MakeAggregate
                 | Self::MakeVariant
                 | Self::CopyBytes
+                | Self::HeapFree
                 | Self::Call
                 | Self::CallIndirect
                 | Self::InlineAsm
+        )
+    }
+
+    /// True for high-level semantic IR (L1 `SirFunction`) opcodes that MUST be
+    /// lowered before sealing into `LirFunction` (L2).
+    #[inline]
+    pub const fn is_sir_only(self) -> bool {
+        matches!(
+            self,
+            Self::MakeVariant
+                | Self::Discriminant
+                | Self::VariantPayload
+                | Self::Field
+                | Self::UpdateField
+                | Self::MakeAggregate
+                | Self::MakeSlice
+                | Self::SlicePtr
+                | Self::SliceLen
+                | Self::BoundsCheck
+                | Self::HeapAlloc
+                | Self::HeapFree
+                | Self::Escape
+                | Self::Assume
         )
     }
 }
@@ -284,8 +308,8 @@ pub fn encode_binop(op: BinaryOp) -> u32 {
     }
 }
 
-pub fn decode_binop(raw: u32) -> BinaryOp {
-    match raw {
+pub fn try_decode_binop(raw: u32) -> Option<BinaryOp> {
+    Some(match raw {
         0 => BinaryOp::Add,
         1 => BinaryOp::AddUnchecked,
         2 => BinaryOp::AddWithOverflow,
@@ -314,8 +338,12 @@ pub fn decode_binop(raw: u32) -> BinaryOp {
         25 => BinaryOp::Gt,
         26 => BinaryOp::Cmp,
         27 => BinaryOp::Offset,
-        other => unreachable!("invalid encoded BinaryOp tag {other}"),
-    }
+        _ => return None,
+    })
+}
+
+pub fn decode_binop(raw: u32) -> BinaryOp {
+    try_decode_binop(raw).unwrap_or_else(|| unreachable!("invalid encoded BinaryOp tag {raw}"))
 }
 
 pub fn encode_unop(op: UnaryOp) -> u32 {
@@ -326,13 +354,17 @@ pub fn encode_unop(op: UnaryOp) -> u32 {
     }
 }
 
-pub fn decode_unop(raw: u32) -> UnaryOp {
-    match raw {
+pub fn try_decode_unop(raw: u32) -> Option<UnaryOp> {
+    Some(match raw {
         0 => UnaryOp::Not,
         1 => UnaryOp::Neg,
         2 => UnaryOp::PtrMetadata,
-        other => unreachable!("invalid encoded UnaryOp tag {other}"),
-    }
+        _ => return None,
+    })
+}
+
+pub fn decode_unop(raw: u32) -> UnaryOp {
+    try_decode_unop(raw).unwrap_or_else(|| unreachable!("invalid encoded UnaryOp tag {raw}"))
 }
 
 pub fn encode_cast(kind: CastKind) -> u32 {
@@ -347,8 +379,8 @@ pub fn encode_cast(kind: CastKind) -> u32 {
     }
 }
 
-pub fn decode_cast(raw: u32) -> CastKind {
-    match raw {
+pub fn try_decode_cast(raw: u32) -> Option<CastKind> {
+    Some(match raw {
         0 => CastKind::IntToInt,
         1 => CastKind::IntToFloat,
         2 => CastKind::FloatToInt,
@@ -356,8 +388,12 @@ pub fn decode_cast(raw: u32) -> CastKind {
         4 => CastKind::PtrToPtr,
         5 => CastKind::Transmute,
         6 => CastKind::Other,
-        other => unreachable!("invalid encoded CastKind tag {other}"),
-    }
+        _ => return None,
+    })
+}
+
+pub fn decode_cast(raw: u32) -> CastKind {
+    try_decode_cast(raw).unwrap_or_else(|| unreachable!("invalid encoded CastKind tag {raw}"))
 }
 
 pub fn encode_float_intrinsic(op: FloatIntrinsic) -> u32 {
@@ -379,8 +415,8 @@ pub fn encode_float_intrinsic(op: FloatIntrinsic) -> u32 {
     }
 }
 
-pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
-    match raw {
+pub fn try_decode_float_intrinsic(raw: u32) -> Option<FloatIntrinsic> {
+    Some(match raw {
         0 => FloatIntrinsic::Abs,
         1 => FloatIntrinsic::Sqrt,
         2 => FloatIntrinsic::Floor,
@@ -395,8 +431,13 @@ pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
         11 => FloatIntrinsic::Maximum,
         12 => FloatIntrinsic::Fma,
         13 => FloatIntrinsic::FloatToIntUnchecked,
-        other => unreachable!("invalid encoded FloatIntrinsic tag {other}"),
-    }
+        _ => return None,
+    })
+}
+
+pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
+    try_decode_float_intrinsic(raw)
+        .unwrap_or_else(|| unreachable!("invalid encoded FloatIntrinsic tag {raw}"))
 }
 
 #[inline]

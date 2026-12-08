@@ -51,7 +51,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
 
     let is_128 = |f: &Function, v: ValueId| -> bool {
         v.is_valid()
-            && v.index() < f.tys.len()
+            && v.index() < f.tys().len()
             && matches!(f.scalar_int_info(f.ty(v)), Some((128, _)))
     };
 
@@ -228,7 +228,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                     if let Some(&(lo, hi)) = pair_map.get(&src) {
                         let picked = if rec.aux == 0 { lo } else { hi };
                         val_remap.insert(v, picked);
-                        func.insts[v.index()].mark_dead();
+                        func.insts_mut()[v.index()].mark_dead();
                         stats.ops_legalized += 1;
                         continue;
                     }
@@ -258,22 +258,19 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                     new_insts.push(c);
                                     c
                                 } else {
-                                    let mut crec = InstRec::new(
+                                    let crec = InstRec::new(
                                         Opcode::Cast,
                                         AliasDomain::NONE,
                                         encode_cast(CastKind::IntToInt),
                                         lo.0,
                                         0,
                                     );
-                                    if rec.is_signed() {
-                                        crec.flags |= inst_flags::SIGNED;
-                                    }
                                     let c = func.alloc_inst(crec, ty, ValueFact::Unknown);
                                     new_insts.push(c);
                                     c
                                 };
                                 val_remap.insert(v, res);
-                                func.insts[v.index()].mark_dead();
+                                func.insts_mut()[v.index()].mark_dead();
                                 stats.ops_legalized += 1;
                                 continue;
                             }
@@ -286,16 +283,13 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                             let lo = if sbits == 64 {
                                 src_mapped
                             } else {
-                                let mut crec = InstRec::new(
+                                let crec = InstRec::new(
                                     Opcode::Cast,
                                     AliasDomain::NONE,
                                     encode_cast(CastKind::IntToInt),
                                     src_mapped.0,
                                     0,
                                 );
-                                if signed_ext {
-                                    crec.flags |= inst_flags::SIGNED;
-                                }
                                 let lo_v = func.alloc_inst(
                                     crec,
                                     if signed_ext { i64_ty } else { u64_ty },
@@ -427,7 +421,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                         );
                         new_insts.push(s0);
                         new_insts.push(s1);
-                        func.insts[v.index()].mark_dead();
+                        func.insts_mut()[v.index()].mark_dead();
                         stats.ops_legalized += 1;
                         continue;
                     }
@@ -518,7 +512,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                 );
                                 new_insts.push(cmp);
                                 val_remap.insert(v, cmp);
-                                func.insts[v.index()].mark_dead();
+                                func.insts_mut()[v.index()].mark_dead();
                                 stats.ops_legalized += 1;
                                 continue;
                             }
@@ -734,7 +728,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
 
             if let Some((lo, hi)) = produced_pair {
                 pair_map.insert(v, (lo, hi));
-                func.insts[v.index()].mark_dead();
+                func.insts_mut()[v.index()].mark_dead();
                 if needs_packed.contains(&v) {
                     let packed = func.alloc_inst(
                         InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, lo.0, hi.0),

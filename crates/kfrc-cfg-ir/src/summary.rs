@@ -193,7 +193,7 @@ struct LocalEffectScan {
 /// back-edges (`BlockParam`) BEFORE evaluating `Return`, `Store`, `Opaque`, and `Call`
 /// captures.
 fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
-    let n_insts = func.insts.len();
+    let n_insts = func.num_insts();
     let mut param_origin = vec![0u64; n_insts];
     for (pi, &p) in func.param_values.iter().enumerate() {
         if pi < 64 && p.index() < n_insts {
@@ -425,8 +425,8 @@ impl FunctionSummary {
         let mut loop_block_count = 0u32;
         let mut loop_body_insts = 0u32;
         let mut loop_has_simd = false;
-        let mut param_derived = vec![false; func.insts.len()];
-        let mut param_derived_mask: Vec<u8> = vec![0u8; func.insts.len()];
+        let mut param_derived = vec![false; func.num_insts()];
+        let mut param_derived_mask: Vec<u8> = vec![0u8; func.num_insts()];
         for (pi, &p) in func.param_values.iter().enumerate() {
             if p.index() < param_derived.len() {
                 param_derived[p.index()] = true;
@@ -849,7 +849,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     };
 
     let const_val = |v: crate::ir::ValueId| -> Option<u64> {
-        if !v.is_valid() || v.index() >= func.insts.len() {
+        if !v.is_valid() || v.index() >= func.num_insts() {
             return None;
         }
         if let ValueFact::Const(c) = func.fact(v) {
@@ -918,7 +918,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     let trace_param = |mut v: crate::ir::ValueId| -> Option<(u8, Option<u8>)> {
         let mut word: Option<u8> = None;
         for _ in 0..4 {
-            if !v.is_valid() || v.index() >= func.insts.len() {
+            if !v.is_valid() || v.index() >= func.num_insts() {
                 return None;
             }
             let r = func.inst(v);
@@ -932,9 +932,30 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
                     word = Some(1);
                     v = crate::ir::ValueId(r.a);
                 }
-                Opcode::ExtractWord | Opcode::Field if word.is_none() && r.aux <= 1 => {
+                Opcode::ExtractWord if word.is_none() && r.aux <= 1 => {
                     word = Some(r.aux as u8);
                     v = crate::ir::ValueId(r.a);
+                }
+                // L15: Map logical `Field` index to physical ABI pair word ONLY when verified
+                // against exact `abi_pair` and `field_offset` (never assume `r.aux == word`).
+                Opcode::Field if word.is_none() => {
+                    let src_v = crate::ir::ValueId(r.a);
+                    let src_ty = func.ty(src_v);
+                    let dst_ty = func.ty(v);
+                    let [f0, f1] = func.types.abi_pair(src_ty)?;
+                    let off = crate::abi::field_byte_offset_in(&func.types, src_ty, None, r.aux)?;
+                    let dst_sz = func.types.size_align(dst_ty)?.size;
+                    let f0_sz = func.types.size_align(f0.ty).map_or(8, |sa| sa.size);
+                    let f1_sz = func.types.size_align(f1.ty).map_or(8, |sa| sa.size);
+                    if off == f0.offset && dst_sz == f0_sz {
+                        word = Some(0);
+                        v = src_v;
+                    } else if off == f1.offset && dst_sz == f1_sz {
+                        word = Some(1);
+                        v = src_v;
+                    } else {
+                        return None;
+                    }
                 }
                 _ => return None,
             }
@@ -1669,7 +1690,7 @@ impl<'a> CanonView<'a> {
         for (ri, &bb) in rpo.iter().enumerate() {
             block_map[bb.index()] = ri as u32;
         }
-        let mut id_map = vec![u32::MAX; func.insts.len()];
+        let mut id_map = vec![u32::MAX; func.num_insts()];
         let mut next_id = 0u32;
         for &p in &func.param_values {
             id_map[p.index()] = next_id;
@@ -2029,7 +2050,6 @@ impl<'a> CanonView<'a> {
                     | Opcode::Store
                     | Opcode::BoundsCheck
                     | Opcode::HeapAlloc
-                    | Opcode::HeapFree
                     | Opcode::VecBinOp => {
                         rec.aux.hash(&mut h);
                         self.id_map[rec.a as usize].hash(&mut h);
@@ -2307,7 +2327,6 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 | Opcode::Store
                 | Opcode::BoundsCheck
                 | Opcode::HeapAlloc
-                | Opcode::HeapFree
                 | Opcode::VecBinOp => {
                     if ra.aux != rb.aux
                         || a.id_map[ra.a as usize] != b.id_map[rb.a as usize]
@@ -2405,15 +2424,15 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
 /// or `XID_Start`/`XID_Continue`), outlines ONE shared internal helper taking those constants
 /// as extra SysV register parameters, and rewrites each original function into a 1-block
 /// sibling tail-call wrapper (`lea/mov; jmp __kfrc_merged_...`)!
-pub fn merge_parameterized_functions(
-    funcs: &HashMap<String, Function>,
+pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
+    funcs: &HashMap<String, F>,
     live_order: &[String],
 ) -> Vec<MergedGroup> {
     let mut views: HashMap<String, (CanonView<'_>, u64)> = HashMap::default();
     let mut buckets: HashMap<u64, Vec<String>> = HashMap::default();
     for sym in live_order {
         if let Some(f) = funcs.get(sym)
-            && let Some(view) = CanonView::build(f)
+            && let Some(view) = CanonView::build(f.borrow())
         {
             let h = view.skeleton_hash();
             buckets.entry(h).or_default().push(sym.clone());
@@ -2442,7 +2461,7 @@ pub fn merge_parameterized_functions(
         // Wave 1A: Never degrade hot-loop engines (e.g. `regex_automata::meta::regex::Regex::search`)
         // via parameterized `.rodata` descriptor merging or hot-path function-pointer holes!
         // Exact 0-diff cross-CGU duplicates (`diffs.is_empty()`) are STILL merged cleanly.
-        let canon_fn = &funcs[sym];
+        let canon_fn: &Function = funcs[sym].borrow();
         let has_hot_loop = canon_fn
             .blocks
             .iter()
@@ -2613,7 +2632,7 @@ pub fn merge_parameterized_functions(
         helper.symbol = helper_sym.clone();
         helper.calling_conv = CallingConv::SysV;
         // Clear all constant/range facts so `canon`-specific facts never leak into other members!
-        for fact in &mut helper.facts {
+        for fact in helper.facts_mut() {
             *fact = ValueFact::Unknown;
         }
         if use_desc_table {
@@ -2631,7 +2650,7 @@ pub fn merge_parameterized_functions(
             helper.abi.args.push(PassMode::Direct);
             for &(bi, ii, hidx) in &pos_to_hole {
                 let inst_v = canon_view.live_insts[bi][ii];
-                helper.insts[inst_v.index()] = crate::ir::InstRec::new(
+                *helper.inst_mut(inst_v) = crate::ir::InstRec::new(
                     Opcode::Load,
                     crate::alias::AliasDomain::NONE,
                     (hidx * 8) as u32,
@@ -2649,7 +2668,7 @@ pub fn merge_parameterized_functions(
             }
             for &(bi, ii, hidx) in &pos_to_hole {
                 let inst_v = canon_view.live_insts[bi][ii];
-                helper.insts[inst_v.index()] = crate::ir::InstRec::new(
+                *helper.inst_mut(inst_v) = crate::ir::InstRec::new(
                     Opcode::Copy,
                     crate::alias::AliasDomain::NONE,
                     0,
@@ -2671,7 +2690,6 @@ pub fn merge_parameterized_functions(
                 orig.return_ty,
                 orig.types.clone(),
             );
-            w.stage = crate::ir::IrStage::Layout;
             w.calling_conv = CallingConv::SysV;
             w.data_objects = orig.data_objects.clone();
             w.target_features = orig.target_features.clone();

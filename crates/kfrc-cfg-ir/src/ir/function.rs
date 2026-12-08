@@ -6,7 +6,10 @@ use kfrc_body::{
 };
 
 use crate::alias::{AliasDomain, EscapeState};
-use super::{BlockId, CalleeId, ConstId, InstRec, Opcode, SlotId, SymbolId, ValueFact, ValueId, decode_cast};
+use super::{
+    BlockId, CalleeId, ConstId, InstRec, InstTable, Opcode, SlotId, SymbolId, ValueFact, ValueId,
+    decode_cast,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackSlotDecl {
@@ -217,15 +220,6 @@ impl Default for BlockData {
     }
 }
 
-/// IR lowering stage of a `Function`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IrStage {
-    /// Semantic Rust IR: aggregates, enums, slices, and heap ops are first-class values.
-    Semantic,
-    /// Layout-lowered IR: physical field offsets, tag/niche arithmetic, ABI words.
-    Layout,
-}
-
 /// Operand metadata for an IR `Opcode::InlineAsm` instruction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IrAsmOperand {
@@ -273,10 +267,12 @@ pub struct InlineAsmDecl {
 }
 
 /// Complete CFG-SSA function stored in flat arena pools.
+///
+/// Stage (L1 S-IR vs L2 L-IR) is enforced at compile time via [`crate::SirFunction`]
+/// and [`crate::LirFunction`]; there is no runtime `IrStage` tag.
 #[derive(Clone, Debug)]
 pub struct Function {
     pub symbol: String,
-    pub stage: IrStage,
     pub calling_conv: CallingConv,
     pub abi: FunctionAbi,
     pub return_ty: TyId,
@@ -284,10 +280,8 @@ pub struct Function {
     pub param_tys: Vec<TyId>,
     pub types: RecordedTypes,
 
-    // Flat columnar pools
-    pub insts: Vec<InstRec>,
-    pub tys: Vec<TyId>,
-    pub facts: Vec<ValueFact>,
+    // Flat columnar pools (16B InstRec + tys + facts encapsulated in `InstTable` SoA)
+    pub inst_table: InstTable,
     pub extra: Vec<u32>,
     pub edge_args: Vec<ValueId>,
     pub blocks: Vec<BlockData>,
@@ -346,6 +340,9 @@ impl FuncFlags {
     }
 }
 
+/// Stage-neutral alias for `Function` backing [`crate::SirFunction`] and [`crate::LirFunction`].
+pub type FunctionData = Function;
+
 impl Function {
     pub fn new(
         symbol: impl Into<String>,
@@ -355,16 +352,13 @@ impl Function {
     ) -> Self {
         Self {
             symbol: symbol.into(),
-            stage: IrStage::Semantic,
             calling_conv: CallingConv::SysV,
             abi,
             return_ty,
             param_values: Vec::new(),
             param_tys: Vec::new(),
             types,
-            insts: Vec::new(),
-            tys: Vec::new(),
-            facts: Vec::new(),
+            inst_table: InstTable::new(),
             extra: Vec::new(),
             edge_args: Vec::new(),
             blocks: Vec::new(),
@@ -515,11 +509,37 @@ impl Function {
 
     #[inline]
     pub fn alloc_inst(&mut self, rec: InstRec, ty: TyId, fact: ValueFact) -> ValueId {
-        let id = ValueId(self.insts.len() as u32);
-        self.insts.push(rec);
-        self.tys.push(ty);
-        self.facts.push(fact);
-        id
+        self.inst_table.push(rec, ty, fact)
+    }
+
+    #[inline]
+    pub fn num_insts(&self) -> usize {
+        self.inst_table.len()
+    }
+
+    #[inline]
+    pub fn insts(&self) -> &[InstRec] {
+        self.inst_table.recs()
+    }
+
+    #[inline]
+    pub fn insts_mut(&mut self) -> &mut [InstRec] {
+        self.inst_table.recs_mut()
+    }
+
+    #[inline]
+    pub fn tys(&self) -> &[TyId] {
+        self.inst_table.tys()
+    }
+
+    #[inline]
+    pub fn facts(&self) -> &[ValueFact] {
+        self.inst_table.facts()
+    }
+
+    #[inline]
+    pub fn facts_mut(&mut self) -> &mut [ValueFact] {
+        self.inst_table.facts_mut()
     }
 
     #[inline]
@@ -564,17 +584,32 @@ impl Function {
 
     #[inline]
     pub fn inst(&self, v: ValueId) -> InstRec {
-        self.insts[v.index()]
+        self.inst_table.get(v)
+    }
+
+    #[inline]
+    pub fn inst_mut(&mut self, v: ValueId) -> &mut InstRec {
+        self.inst_table.get_mut(v)
     }
 
     #[inline]
     pub fn ty(&self, v: ValueId) -> TyId {
-        self.tys[v.index()]
+        self.inst_table.ty(v)
+    }
+
+    #[inline]
+    pub fn set_ty(&mut self, v: ValueId, ty: TyId) {
+        self.inst_table.set_ty(v, ty);
     }
 
     #[inline]
     pub fn fact(&self, v: ValueId) -> ValueFact {
-        self.facts[v.index()]
+        self.inst_table.fact(v)
+    }
+
+    #[inline]
+    pub fn set_fact(&mut self, v: ValueId, fact: ValueFact) {
+        self.inst_table.set_fact(v, fact);
     }
 
     /// Count of live (non-dead) instructions across all blocks.
@@ -585,7 +620,7 @@ impl Function {
                 b.params.len()
                     + b.insts
                         .iter()
-                        .filter(|&&v| !self.insts[v.index()].is_dead())
+                        .filter(|&&v| !self.inst(v).is_dead())
                         .count()
             })
             .sum()
@@ -593,7 +628,7 @@ impl Function {
 
     /// Iterate all operand `ValueId`s referenced by instruction `v`.
     pub fn for_each_operand(&self, v: ValueId, mut f: impl FnMut(ValueId)) {
-        let rec = self.insts[v.index()];
+        let rec = self.inst(v);
         match rec.op {
             Opcode::Param
             | Opcode::BlockParam
@@ -627,7 +662,6 @@ impl Function {
             | Opcode::Store
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
-            | Opcode::HeapFree
             | Opcode::PackWords => {
                 f(ValueId(rec.a));
                 f(ValueId(rec.b));
@@ -643,6 +677,7 @@ impl Function {
             | Opcode::MakeAggregate
             | Opcode::MakeVariant
             | Opcode::CopyBytes
+            | Opcode::HeapFree
             | Opcode::Call
             | Opcode::CallIndirect
             | Opcode::InlineAsm => {
@@ -656,7 +691,7 @@ impl Function {
     /// Rewrite every operand `ValueId` referenced by instruction `v` in place.
     /// Single source of truth mirroring `for_each_operand`.
     pub fn remap_inst_operands(&mut self, v: ValueId, mut f: impl FnMut(ValueId) -> ValueId) {
-        let mut rec = self.insts[v.index()];
+        let mut rec = self.inst(v);
         match rec.op {
             Opcode::Param
             | Opcode::BlockParam
@@ -690,7 +725,6 @@ impl Function {
             | Opcode::Store
             | Opcode::BoundsCheck
             | Opcode::HeapAlloc
-            | Opcode::HeapFree
             | Opcode::PackWords => {
                 rec.a = f(ValueId(rec.a)).0;
                 rec.b = f(ValueId(rec.b)).0;
@@ -706,6 +740,7 @@ impl Function {
             | Opcode::MakeAggregate
             | Opcode::MakeVariant
             | Opcode::CopyBytes
+            | Opcode::HeapFree
             | Opcode::Call
             | Opcode::CallIndirect
             | Opcode::InlineAsm => {
@@ -717,7 +752,7 @@ impl Function {
                 return;
             }
         }
-        self.insts[v.index()] = rec;
+        *self.inst_mut(v) = rec;
     }
 
     /// Rewrite every operand `ValueId` referenced by block `bb`'s terminator (and its edge args).
@@ -743,9 +778,10 @@ impl Function {
 
     /// Rewrite every operand across all live instructions, terminators, and edge arguments.
     pub fn remap_all_operands(&mut self, mut f: impl FnMut(ValueId) -> ValueId) {
-        for i in 0..self.insts.len() {
-            if !self.insts[i].is_dead() {
-                self.remap_inst_operands(ValueId(i as u32), &mut f);
+        for i in 0..self.num_insts() {
+            let v = ValueId(i as u32);
+            if !self.inst(v).is_dead() {
+                self.remap_inst_operands(v, &mut f);
             }
         }
         for arg in &mut self.edge_args {
@@ -766,11 +802,11 @@ impl Function {
     /// Recompute exact saturating 1-byte use counts for all live instructions and terminators.
     pub fn recompute_uses(&mut self) {
         let rpo = self.compute_rpo();
-        let mut counts = vec![0u8; self.insts.len()];
+        let mut counts = vec![0u8; self.num_insts()];
         for &bb in &rpo {
             let block = &self.blocks[bb.index()];
             for &v in &block.insts {
-                if self.insts[v.index()].is_dead() {
+                if self.inst(v).is_dead() {
                     continue;
                 }
                 self.for_each_operand(v, |op| {
@@ -806,7 +842,7 @@ impl Function {
                 }
             });
         }
-        for (rec, c) in self.insts.iter_mut().zip(counts) {
+        for (rec, c) in self.insts_mut().iter_mut().zip(counts) {
             rec.uses = c;
         }
     }
@@ -932,7 +968,7 @@ impl Function {
                 }
                 let mut eout = ein;
                 for &v in &self.blocks[bb.index()].insts {
-                    let rec = self.insts[v.index()];
+                    let rec = self.inst(v);
                     if !rec.is_dead() {
                         self.mark_inst_escapes(v, &mut eout);
                     }
@@ -978,8 +1014,8 @@ impl Function {
     #[inline]
     pub fn value_ptr_alias(&self, v: ValueId) -> AliasDomain {
         let idx = v.index();
-        if idx < self.insts.len() {
-            let r = self.insts[idx];
+        if idx < self.num_insts() {
+            let r = self.inst(v);
             if matches!(r.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes) {
                 AliasDomain::NONE
             } else {
@@ -1020,10 +1056,10 @@ impl Function {
         esc: &mut EscapeState,
         nocapture_mask: u64,
     ) {
-        if !v.is_valid() || v.index() >= self.insts.len() {
+        if !v.is_valid() || v.index() >= self.num_insts() {
             return;
         }
-        let rec = self.insts[v.index()];
+        let rec = self.inst(v);
         if rec.is_dead() {
             return;
         }
@@ -1130,9 +1166,9 @@ impl Function {
             let params = &self.blocks[t.block.index()].params;
             for (&arg, &param) in args.iter().zip(params.iter()) {
                 if arg.is_valid()
-                    && arg.index() < self.insts.len()
+                    && arg.index() < self.num_insts()
                     && param.is_valid()
-                    && param.index() < self.insts.len()
+                    && param.index() < self.num_insts()
                 {
                     let a_dom = self.value_ptr_alias(arg);
                     let p_dom = self.value_ptr_alias(param);

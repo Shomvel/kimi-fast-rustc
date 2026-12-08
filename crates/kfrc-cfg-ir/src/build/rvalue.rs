@@ -45,7 +45,8 @@ impl<'a> BlockLowerCtx<'a> {
         if let Some((_, true)) = self.func.scalar_int_info(self.func.ty(lhs)) {
             rec.flags |= inst_flags::SIGNED;
         }
-        if matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
+        let is_float = matches!(self.func.types.shape(ty), TypeShape::Float { .. });
+        if !is_float && matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
             rec.flags |= inst_flags::PINNED;
         }
         self.func.append_inst(self.bb, rec, ty, ValueFact::Unknown)
@@ -224,16 +225,15 @@ impl<'a> BlockLowerCtx<'a> {
                     ));
                 }
                 let v = self.lower_operand(op)?;
-                let mut rec = InstRec::new(
+                // L30: `Opcode::Cast` signedness is determined solely by source/target `TyId`;
+                // leave `inst_flags::SIGNED` cleared so GVN/ShapeKey never diverge on Cast flags.
+                let rec = InstRec::new(
                     Opcode::Cast,
                     self.func.value_ptr_alias(v),
                     encode_cast(*kind),
                     v.0,
                     0,
                 );
-                if let Some((_, true)) = self.func.scalar_int_info(self.func.ty(v)) {
-                    rec.flags |= inst_flags::SIGNED;
-                }
                 Ok(self
                     .func
                     .append_inst(self.bb, rec, *target_ty, ValueFact::Unknown))

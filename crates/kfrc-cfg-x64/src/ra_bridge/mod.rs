@@ -16,7 +16,7 @@
 //!    pure physical `MInst`s, then run post-RA peephole, dead-spill-store DCE, and CFG cleanup.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_cfg_ir::abi::SYSV_ARG_REGS;
+use crate::isel::SYSV_ARG_REGS;
 
 use crate::isel::{AluOp, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, align_up};
 use crate::mir::{CallStackArg, MAsmXmmIn, XmmOperand, XmmReg};

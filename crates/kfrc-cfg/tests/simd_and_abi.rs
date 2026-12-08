@@ -180,11 +180,13 @@ fn test_hot_loop_quartet_bce_licm_perceus_heap_elision_and_guardless_simd() {
     let p1 = hf.append_inst(hb, InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(10), 0, c8.0, c8.0), u64_ty, ValueFact::NonNull);
     hf.append_inst(hb, InstRec::new(Opcode::Store, AliasDomain::unique(10), 0, p1.0, px.0), unit_ty, ValueFact::Unknown);
     let v1 = hf.append_inst(hb, InstRec::new(Opcode::Load, AliasDomain::unique(10), 0, p1.0, 0), u64_ty, ValueFact::Unknown);
-    hf.append_inst(hb, InstRec::new(Opcode::HeapFree, AliasDomain::unique(10), 0, p1.0, c8.0), unit_ty, ValueFact::Unknown);
-    let p2 = hf.append_inst(hb, InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(11), 0, c8.0, c8.0), u64_ty, ValueFact::NonNull);
+    let (fs1, fl1) = hf.push_extra(&[p1.0, c8.0, c8.0]);
+    hf.append_inst(hb, InstRec::new(Opcode::HeapFree, AliasDomain::unique(10), 0, fs1, fl1), unit_ty, ValueFact::Unknown);
+    let p2 = hf.append_inst(hb, InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(11), 0, c8.0, c8.0), u64_ty, ValueFact::Unknown);
     hf.append_inst(hb, InstRec::new(Opcode::Store, AliasDomain::unique(11), 0, p2.0, v1.0), unit_ty, ValueFact::Unknown);
     let v2 = hf.append_inst(hb, InstRec::new(Opcode::Load, AliasDomain::unique(11), 0, p2.0, 0), u64_ty, ValueFact::Unknown);
-    hf.append_inst(hb, InstRec::new(Opcode::HeapFree, AliasDomain::unique(11), 0, p2.0, c8.0), unit_ty, ValueFact::Unknown);
+    let (fs2, fl2) = hf.push_extra(&[p2.0, c8.0, c8.0]);
+    hf.append_inst(hb, InstRec::new(Opcode::HeapFree, AliasDomain::unique(11), 0, fs2, fl2), unit_ty, ValueFact::Unknown);
     hf.blocks[hb.index()].term = Terminator::Return(Some(v2));
 
     let unopt_h = eval_function(&hf, &[EvalValue::Scalar(12345)], &HashMap::default()).unwrap();
@@ -276,7 +278,7 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
             let r_unopt = eval_function(&unopt, &[EvalValue::Scalar(byte)], &empty).unwrap().value.as_u64().unwrap();
             let r_opt = eval_function(&opt_f, &[EvalValue::Scalar(byte)], &empty).unwrap().value.as_u64().unwrap();
             assert_eq!(r_opt, r_unopt, "splat16 mismatch for byte={byte:#x}");
-            let lowered = lower_to_x86_64(&opt_f);
+            let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
             assert_eq!(eval_machine(&lowered.mfunc, &[byte]).unwrap().0, r_unopt);
         }
     }
@@ -342,7 +344,10 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
         }).count();
         assert_eq!(live_copies, 0, "all intermediate 64B copies should be eliminated via SROA / copy forwarding");
 
-        let enc = kfrc_cfg::encode_lowered_function(&opt_f);
+        let enc = kfrc_cfg::encode_lowered_function(
+            &kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone()))
+                .unwrap(),
+        );
         // Must contain EVEX prefix `0x62` (VPCLMULQDQ / VMOVDQU64) and `vzeroupper` (`c5 f8 77`)!
         assert!(enc.bytes.contains(&0x62), "expected EVEX 512-bit encoding in machine bytes");
         assert!(enc.bytes.windows(3).any(|w| w == [0xc5, 0xf8, 0x77]), "expected vzeroupper before ret");
@@ -439,7 +444,7 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
             !r.is_dead() && r.op == Opcode::Call
         }).count();
         assert_eq!(remaining_calls, 0, "small constant memset & memmove must inline with 0 calls");
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         for test_x in [0x0123_4567_89ab_cdef_u64, 0xdead_beef_cafe_babe_u64, 42] {
             let ir_v = eval_function(&opt_f, &[EvalValue::Scalar(test_x)], &empty).unwrap().value.as_u64().unwrap();
             let mc_v = eval_machine(&lowered.mfunc, &[test_x]).unwrap().0;
@@ -498,12 +503,15 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
             otherwise: jt(ret_bbs[4]),
         };
         let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         let has_jt = lowered.mfunc.blocks.iter().any(|b| {
             b.insts.iter().any(|i| matches!(i, kfrc_cfg::codegen::isel::MInst::JumpTable { .. }))
         });
         assert!(has_jt, "dense 8-case 4-target switch must emit MInst::JumpTable");
-        let enc = kfrc_cfg::encode_lowered_function(&opt_f);
+        let enc = kfrc_cfg::encode_lowered_function(
+            &kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone()))
+                .unwrap(),
+        );
         assert!(enc.bytes.len() > 32, "jump table binary must encode cleanly");
         for k in 8u64..=20 {
             let want = eval_function(&f, &[EvalValue::Scalar(k)], &empty).unwrap().value.as_u64().unwrap();
@@ -594,7 +602,7 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
         assert!(stats.loops.loops_unrolled >= 1, "constant 0..8 loop must fully unroll");
         assert!(!opt_f.has_loops, "fully unrolled 0..8 loop must have 0 remaining loops");
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         for base in [0u64, 7, 1000] {
             let want = eval_function(&f, &[EvalValue::Scalar(base)], &empty).unwrap().value.as_u64().unwrap();
             let got_ir = eval_function(&opt_f, &[EvalValue::Scalar(base)], &empty).unwrap().value.as_u64().unwrap();
@@ -636,7 +644,7 @@ fn test_wave_e_shrd_adc_nonzero_bitop_store_merge_and_guardless_autovec() {
         f.blocks[bb0.index()].term = Terminator::Return(Some(comb));
 
         let (opt_f, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         let has_shrd = lowered.mfunc.blocks.iter().any(|b| {
             b.insts.iter().any(|i| matches!(i, kfrc_cfg::codegen::isel::MInst::ShrdImm { imm: 13, .. }))
         });
@@ -671,7 +679,7 @@ fn test_wave_e_shrd_adc_nonzero_bitop_store_merge_and_guardless_autovec() {
         f.blocks[bb0.index()].term = Terminator::Return(Some(hi));
 
         let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         let has_adc = lowered.mfunc.blocks.iter().any(|b| {
             b.insts.iter().any(|i| matches!(i, kfrc_cfg::codegen::isel::MInst::AdcRR { .. }))
         });
@@ -803,7 +811,7 @@ fn test_wave_e_shrd_adc_nonzero_bitop_store_merge_and_guardless_autovec() {
                 && kfrc_cfg::ir::decode_simd_op(r.aux) == kfrc_body::Simd128Op::PsadBw
         });
         assert!(has_psadbw, "auto-vectorized byte-sum must emit Simd128Op::PsadBw");
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         for n in [0u64, 1, 7, 15, 16, 17, 31, 32, 35, 40] {
             let want: u64 = (0..n).map(|i| (i + 3) & 0xff).sum();
             let got_ir = eval_function(&opt_f, &[EvalValue::Scalar(n)], &empty).unwrap().value.as_u64().unwrap();
@@ -1038,12 +1046,12 @@ fn test_single_variant_128bit_enum_abi_lowering() {
     );
     f.blocks[bb0.index()].term = Terminator::Return(Some(mixed));
 
-    // Lower directly through `lower_layout` without folding so both `MakeVariant`
+    // Lower directly through `lower_sir_to_lir` without folding so both `MakeVariant`
     // and `VariantPayload` are exercised on a 16-byte `TagEncoding::Single` enum!
-    let _ = kfrc_cfg::abi::lower_layout(&mut f, &kfrc_body::fx_hash::HashMap::default());
-    assert_eq!(f.stage, kfrc_cfg::ir::IrStage::Layout);
-    kfrc_cfg::verify::verify_function_strict(&f).unwrap();
-    let lowered = lower_to_x86_64(&f);
+    let lir = kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f))
+        .expect("single-variant 16B enum must lower to valid LirFunction");
+    kfrc_cfg::verify::verify_lir(&lir).unwrap();
+    let lowered = lower_to_x86_64(&lir);
     let lo = 0x6162_6380_0000_0000u64;
     let hi = 0x1122_3344_5566_7788u64;
     let got = eval_machine(&lowered.mfunc, &[lo, hi]).unwrap().0;

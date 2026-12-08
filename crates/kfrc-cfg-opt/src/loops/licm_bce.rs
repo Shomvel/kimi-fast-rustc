@@ -29,7 +29,7 @@ pub(super) fn bce_dfs(
         let len = ValueId(rec.b);
         let proven = guards.contains(&(idx, len)) || proven_lt_via_facts(func, idx, len);
         if proven {
-            func.insts[v.index()].mark_dead();
+            func.inst_table.get_mut(v).mark_dead();
             stats.bounds_checks_eliminated += 1;
         }
     }
@@ -94,7 +94,7 @@ pub(super) fn run_alias_licm(
 ) {
     let preds = func.predecessors();
     // Map every ValueId -> defining BlockId.
-    let mut def_block = vec![BlockId::NONE; func.insts.len()];
+    let mut def_block = vec![BlockId::NONE; func.num_insts()];
     for &p in &func.param_values {
         def_block[p.index()] = BlockId(0);
     }
@@ -203,7 +203,7 @@ pub(super) fn run_alias_licm(
         if loop_is_read_only || loop_has_frozen_load {
             let norm_ptr = |f: &Function, mut p: ValueId, mut off: u32| -> (ValueId, u32) {
                 for _ in 0..6 {
-                    if !p.is_valid() || p.index() >= f.insts.len() {
+                    if !p.is_valid() || p.index() >= f.num_insts() {
                         break;
                     }
                     let pr = f.inst(p);
@@ -255,7 +255,7 @@ pub(super) fn run_alias_licm(
             let mut p = ValueId(r.a);
             let mut off = r.aux;
             for _ in 0..6 {
-                if !p.is_valid() || p.index() >= f.insts.len() {
+                if !p.is_valid() || p.index() >= f.num_insts() {
                     break;
                 }
                 let pr = f.inst(p);
@@ -478,7 +478,7 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
                 remap_block_operands(func, BlockId(bi as u32), &copy_subst);
             }
             for &v in copy_subst.keys() {
-                func.insts[v.index()].mark_dead();
+                func.insts_mut()[v.index()].mark_dead();
             }
         }
         // Re-read header terminator in case `exit_edge.args` or `cond` was updated by `copy_subst`.
@@ -574,7 +574,7 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             let mut new_exit_args = func.edge_arg_slice(exit_edge.args).to_vec();
             for &hp in &lcssa_hps {
                 let ep = func.add_block_param(exit_edge.block, func.ty(hp));
-                func.facts[ep.index()] = func.fact(hp);
+                func.facts_mut()[ep.index()] = func.fact(hp);
                 lcssa_map.insert(hp, ep);
                 new_exit_args.push(hp);
             }
@@ -595,8 +595,8 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         for &hp in &h_params {
             let ty = func.ty(hp);
             let nbp = func.add_block_param(body, ty);
-            func.facts[nbp.index()] = func.fact(hp);
-            func.insts[nbp.index()].alias = func.inst(hp).alias;
+            func.facts_mut()[nbp.index()] = func.fact(hp);
+            func.insts_mut()[nbp.index()].alias = func.inst(hp).alias;
             param_remap.insert(hp, nbp);
             new_body_params.push(nbp);
         }

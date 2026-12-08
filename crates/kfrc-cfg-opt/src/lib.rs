@@ -18,6 +18,7 @@ pub mod lattice;
 pub mod legalize;
 pub mod loop_ext;
 pub mod loops;
+pub mod lowering;
 pub mod memcpyopt;
 pub mod module_opt;
 pub mod reducers;
@@ -31,7 +32,7 @@ use kfrc_cfg_ir::ir::{FuncFlags, Function};
 use crate::forward::{CalleeProvider, ForwardStats, fused_forward_reduce};
 use crate::idioms::{IdiomStats, run_endian_combine};
 use crate::lattice::solve_combined_lattice;
-use crate::legalize::{LegalizeStats, legalize_i128};
+use crate::legalize::LegalizeStats;
 use crate::loops::{LoopOptStats, optimize_loops_and_heap_with_callees};
 use crate::memcpyopt::{MemcpyOptStats, run_memcpyopt};
 use kfrc_cfg_ir::summary::FuncTier;
@@ -130,7 +131,7 @@ fn classify_opt_tier(func: &Function, flags: FuncFlags) -> OptTier {
     {
         OptTier::HotCompute
     } else if func.blocks.first().is_some_and(|b| b.is_cold)
-        || (func.blocks.len() <= 2 && func.insts.len() <= 24)
+        || (func.blocks.len() <= 2 && func.num_insts() <= 24)
     {
         OptTier::ColdGlue
     } else {
@@ -237,7 +238,7 @@ pub fn optimize_function(
     let mut epochs = OptEpochs::default();
 
     let skip_trivial_lattice = func.blocks.len() == 1
-        && func.insts.len() <= 24
+        && func.num_insts() <= 24
         && !matches!(func.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. })
         && !func.blocks[0].insts.iter().any(|&v| {
             let r = func.inst(v);
@@ -334,7 +335,7 @@ pub fn optimize_function(
             }
             let allow_inline = cfg.inline && !too_big;
             let skip_mid_lat = reduced.blocks.len() == 1
-                && reduced.insts.len() <= 24
+                && reduced.num_insts() <= 24
                 && !matches!(reduced.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. });
             let lat_mid = if env.is_disabled("lattice") || skip_mid_lat {
                 None
@@ -498,17 +499,10 @@ pub fn optimize_function(
         }
     }
 
-    // Phase 2.5: Standalone 128-bit Integer Legalization (gated by `cfg.run_loops` & `FuncFlags::HAS_I128`).
-    // Keep 128-bit ops un-legalized during `pre_opt_fast` so callees remain compact before inlining!
-    if cfg.run_loops && flags.has(FuncFlags::HAS_I128) && !env.is_disabled("legalize") {
-        let leg = legalize_i128(&mut reduced);
-        stats.legalize = leg;
-        if stats.legalize.ops_legalized > 0 {
-            env.post_pass(&reduced, "legalize");
-        }
-    }
+    // Stage 3: `legalize_i128` now runs at the S-IR → L-IR lowering boundary (`lowering::lower_sir_to_lir`),
+    // followed by 3-step `post_lir` (`lir_cleanup` + `cleanup_layout_cfg` + `fsched`).
 
-    // Cleanup sweep if Phase 2 / 2.5 unlocked new folding/forwarding/DCE opportunities.
+    // Cleanup sweep if Phase 2 unlocked new folding/forwarding/DCE opportunities.
     if !env.is_disabled("forward")
         && (stats.loops.perceus_reuses > 0
             || stats.loops.heap_elided_to_stack > 0
@@ -594,13 +588,6 @@ pub fn optimize_function(
             if bp > 0 {
                 stats.loop_ext.bump_rewrites += bp;
                 env.post_pass(&reduced, "bump");
-            }
-        }
-        if !env.is_disabled("fsched") {
-            let fs = fsched::run_fsched(&mut reduced);
-            if fs.constants_sunk > 0 || fs.increments_sunk > 0 || fs.blocks_scheduled > 0 {
-                stats.fsched = fs;
-                env.post_pass(&reduced, "fsched");
             }
         }
     }

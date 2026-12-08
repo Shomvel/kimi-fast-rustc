@@ -67,7 +67,7 @@ fn test_branch_dual_edge_args_and_switch_edge_args_trampolines() {
 
     verify_function(&f).unwrap();
     // Lower directly WITHOUT optimization so dual-arg Branch & Switch trampolines are guaranteed exercised!
-    let lowered = lower_to_x86_64(&f);
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     assert!(!lowered.encoded.bytes.is_empty());
 
     let empty = HashMap::default();
@@ -136,16 +136,18 @@ fn test_wave1_granlund_montgomery_const_div_rem_u32_and_u64() {
                 ValueFact::Const(u64::from(d)),
             );
             let op = if is_rem { BinaryOp::Rem } else { BinaryOp::Div };
+            let mut div_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), p0.0, dv.0);
+            div_rec.flags |= kfrc_cfg::ir::inst_flags::PINNED;
             let res = f.append_inst(
                 bb0,
-                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), p0.0, dv.0),
+                div_rec,
                 u32_ty,
                 ValueFact::Unknown,
             );
             f.blocks[bb0.index()].term = Terminator::Return(Some(res));
             let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
             verify_function_strict(&opt_f).unwrap();
-            let lowered = lower_to_x86_64(&opt_f);
+            let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
             let has_hw_div = lowered
                 .mfunc
                 .blocks
@@ -223,16 +225,18 @@ fn test_wave1_granlund_montgomery_const_div_rem_u32_and_u64() {
                 ValueFact::Const(d),
             );
             let op = if is_rem { BinaryOp::Rem } else { BinaryOp::Div };
+            let mut div_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), p0.0, dv.0);
+            div_rec.flags |= kfrc_cfg::ir::inst_flags::PINNED;
             let res = f.append_inst(
                 bb0,
-                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), p0.0, dv.0),
+                div_rec,
                 u64_ty,
                 ValueFact::Unknown,
             );
             f.blocks[bb0.index()].term = Terminator::Return(Some(res));
             let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
             verify_function_strict(&opt_f).unwrap();
-            let lowered = lower_to_x86_64(&opt_f);
+            let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
             let has_hw_div = lowered
                 .mfunc
                 .blocks
@@ -364,11 +368,27 @@ fn test_wave1_i128_legalize_fastrand_wyrand_and_mulwide() {
     f.blocks[bb0.index()].term = Terminator::Return(Some(xored));
 
     let unopt = f.clone();
-    let (opt_f, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+    let (opt_f, _stats) = optimize_function(f, &NoCallees, OptConfig::default());
     verify_function_strict(&opt_f).unwrap();
-    assert!(stats.legalize.ops_legalized > 0, "expected i128 legalize to fire on wyrand_step");
 
-    let lowered = lower_to_x86_64(&opt_f);
+    let lir = kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone()))
+        .unwrap();
+    let lir_has_extract = lir
+        .insts()
+        .iter()
+        .any(|r| !r.is_dead() && r.op == Opcode::ExtractWord);
+    let lir_has_u128_shr = lir.insts().iter().enumerate().any(|(i, r)| {
+        !r.is_dead()
+            && r.op == Opcode::BinOp
+            && kfrc_cfg::ir::decode_binop(r.aux) == BinaryOp::Shr
+            && lir.scalar_int_info(lir.ty(kfrc_cfg::ir::ValueId(i as u32))) == Some((128, false))
+    });
+    assert!(
+        lir_has_extract && !lir_has_u128_shr,
+        "expected i128 legalize during S-IR -> L-IR lowering to fold u128 Shr into ExtractWord"
+    );
+
+    let lowered = lower_to_x86_64(&lir);
     let has_mulwide = lowered
         .mfunc
         .blocks
@@ -537,7 +557,7 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
         let _ = kfrc_cfg::abi::lower_layout(&mut opt_f, &HashMap::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         assert_eq!(eval_machine(&lowered.mfunc, &[1, 41]).unwrap().0, 42);
         assert_eq!(eval_machine(&lowered.mfunc, &[0, 41]).unwrap().0, 0);
     }
@@ -749,7 +769,7 @@ fn test_inline_asm_end_to_end_and_encoders() {
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
         let _ = kfrc_cfg::abi::lower_layout(&mut opt_f, &HashMap::default());
         kfrc_cfg::verify::verify_function_strict(&opt_f).unwrap();
-        let lowered = lower_to_x86_64(&opt_f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(opt_f.clone())).unwrap());
         // Must contain `cpuid` (`0F A2`) and must NOT emit `mov rbx, rbx` (`48 89 DB`).
         assert!(
             lowered.encoded.bytes.windows(2).any(|w| w == [0x0F, 0xA2]),
@@ -961,7 +981,7 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
         f.blocks[bb0.index()].term = Terminator::Return(Some(out));
 
         // Lower directly (bypassing SROA) so the local stack slot stays live in machine IR.
-        let lowered = lower_to_x86_64(&f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
         assert!(
             lowered.mfunc.rbp_as_gpr,
             "tiny local-frame function without stack args should use RSP fixed frame (`rbp_as_gpr == true`)"
@@ -1088,7 +1108,7 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
         f.blocks[bb_exit.index()].term = Terminator::Return(Some(final_acc));
 
         // Lower directly so all 3 local slots remain in isel slot coloring.
-        let lowered = lower_to_x86_64(&f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
         assert!(
             lowered.mfunc.local_frame_bytes <= 24,
             "s_even (16B) and s_odd (16B) should color into the same 16B interval alongside 8B s_acc (got {}B)",
@@ -1199,7 +1219,7 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
         let ret_v = f.add_block_param(bb_exit, u64_ty);
         f.blocks[bb_exit.index()].term = Terminator::Return(Some(ret_v));
 
-        let lowered = lower_to_x86_64(&f);
+        let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
         assert!(
             lowered.mfunc.local_frame_bytes >= 32,
             "loop-carried `s_pair` (aux=8 read before write) must NOT share stack bytes with `s_sib` (got {}B)",

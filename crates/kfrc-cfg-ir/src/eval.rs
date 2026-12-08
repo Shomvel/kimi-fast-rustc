@@ -251,7 +251,7 @@ fn eval_with_memory(
     if depth > 128 {
         return Err(EvalError::StepLimitExceeded);
     }
-    let mut vals: Vec<Option<EvalValue>> = vec![None; func.insts.len()];
+    let mut vals: Vec<Option<EvalValue>> = vec![None; func.num_insts()];
     for (i, &p) in func.param_values.iter().enumerate() {
         vals[p.index()] = Some(args.get(i).cloned().unwrap_or(EvalValue::Scalar(0)));
     }

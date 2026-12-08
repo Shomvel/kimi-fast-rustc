@@ -234,16 +234,14 @@ impl<'a> BlockLowerCtx<'a> {
                 if tag.ty == dst_ty {
                     raw
                 } else {
-                    let mut rec = InstRec::new(
+                    // L30: `Opcode::Cast` leaves `inst_flags::SIGNED` cleared.
+                    let rec = InstRec::new(
                         Opcode::Cast,
                         AliasDomain::NONE,
                         encode_cast(kfrc_body::CastKind::IntToInt),
                         raw.0,
                         0,
                     );
-                    if let Some((_, true)) = self.func.scalar_int_info(tag.ty) {
-                        rec.flags |= inst_flags::SIGNED;
-                    }
                     self.func
                         .append_inst(self.bb, rec, dst_ty, ValueFact::Unknown)
                 }

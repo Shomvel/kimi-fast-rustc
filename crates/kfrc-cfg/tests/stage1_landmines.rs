@@ -254,7 +254,7 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
         types.clone(),
     );
     let hp = add_param(&mut helper, mut_ptr_ty);
-    helper.insts[hp.index()].alias = AliasDomain::frozen(0);
+    helper.insts_mut()[hp.index()].alias = AliasDomain::frozen(0);
     let hb0 = helper.new_block();
     let hv = helper.append_inst(
         hb0,
@@ -297,7 +297,7 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
         types,
     );
     let p_cont = add_param(&mut caller, container_ref_ty);
-    caller.insts[p_cont.index()].alias = AliasDomain::frozen(0);
+    caller.insts_mut()[p_cont.index()].alias = AliasDomain::frozen(0);
     let bb0 = caller.new_block();
     let loaded_ptr = caller.append_inst(
         bb0,
@@ -858,7 +858,7 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     );
     f_tail.blocks[bb0.index()].term = Terminator::Return(Some(call_v));
     f_tail.recompute_uses();
-    let mut mf_tail = select_instructions(&f_tail);
+    let mut mf_tail = select_instructions(&kfrc_cfg::LirFunction::try_seal(f_tail.clone()).unwrap());
     allocate_registers(&mut mf_tail);
     let has_rax_zero_before_tail = mf_tail.blocks.iter().any(|b| {
         b.insts.windows(2).any(|w| {
@@ -925,7 +925,7 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     );
     f_direct.blocks[dbb0.index()].term = Terminator::Return(Some(dres));
     f_direct.recompute_uses();
-    let mut mf_direct = select_instructions(&f_direct);
+    let mut mf_direct = select_instructions(&kfrc_cfg::LirFunction::try_seal(f_direct.clone()).unwrap());
     allocate_registers(&mut mf_direct);
     let has_rax_zero_before_direct = mf_direct.blocks.iter().any(|b| {
         b.insts.windows(2).any(|w| {
@@ -976,7 +976,7 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     );
     f_ind.blocks[ibb0.index()].term = Terminator::Return(Some(icall));
     f_ind.recompute_uses();
-    let mut mf_ind = select_instructions(&f_ind);
+    let mut mf_ind = select_instructions(&kfrc_cfg::LirFunction::try_seal(f_ind.clone()).unwrap());
     allocate_registers(&mut mf_ind);
     let has_rax_zero_before_ind = mf_ind.blocks.iter().any(|b| {
         b.insts.windows(2).any(|w| {
@@ -1036,7 +1036,7 @@ fn test_stage1_l52_reg_hints_are_purely_advisory() {
     );
     f.blocks[bb0.index()].term = Terminator::Return(Some(diff));
     // Intentionally omit `recompute_uses()` so SSA entry_bindings path is exercised too!
-    let mut mf_orig = select_instructions(&f);
+    let mut mf_orig = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
     let mut mf_cleared = mf_orig.clone();
     mf_cleared.reg_hints.clear();
     let mut mf_scrambled = mf_orig.clone();
@@ -1126,7 +1126,7 @@ fn test_stage1_dynamic_realign_64_prologue_epilogue_and_eval() {
     f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
     f.recompute_uses();
 
-    let mut mf = select_instructions(&f);
+    let mut mf = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
     assert_eq!(mf.max_local_slot_align, 64);
     allocate_registers(&mut mf);
     let enc = encode_x86_64(&mf);
