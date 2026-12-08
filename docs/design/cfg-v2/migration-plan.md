@@ -4,7 +4,7 @@
 
 > **核心工程原则：禁止“大爆炸式另起炉灶重写”与无谓重命名**
 > 1. **仅新拆 1 个叶 Crate（`kfrc-cfg-regalloc`，Stage 0）**；现有 `kfrc-cfg-{ir,opt,x64}` 与 `kfrc-cfg` 全程**原位演进**（`ProgramGraph` 直接落户 Tier 3 `kfrc-cfg::program`），绝不制造 `kfrc-cfg-ir` / `kfrc-cfg2-ir` 双套 IR 并存断层，也零破坏 5,606 行集成测试与 `rustc_codegen_kfrc` 导入路径；
-> 2. 每个 Stage（乃至每个子 PR）都必须保持 `cargo test` 与 **51-crate `ripgrep 15.2.0`** 100% 通过，可随时独立回滚；
+> 2. **先立回归护栏、再切核心路径**：Stage 0 首要修正仓库两段全量测试命令（根目录裸 `cargo test` 会漏跑全部被重构 crate！见 §3.1）并完成纯机械搬迁；在切换 Bank 1、删除旧 `isel` 或收口 `ProgramGraph` 之前，先将宽向量双向 ABI、64B 栈对齐、ISA 合法性矩阵、Thin 静态量指针身份、`HeapFree`/Perceus `Layout`、target feature 蕴含、`rhs_mem` 反例、CFG 边实参缓存失效、ELF 强弱符号与两进程 `fat_lazy` 重启全部固化为必跑回归；每个 Stage 均保持两段全量测试与 **51-crate `ripgrep 15.2.0`** 100% 通过，可随时独立回滚；
 > 3. **优先删除复杂度而非搬运复杂度**：同步落地 7 项结构收敛（7-Crate、3 个 `Vec*` 操作码、DSE 3 合 1、写合并 3 合 1、`fsched` 后移 L-IR 吸收 `sink_single_use_constants`、3 步 `post_lir`、5 套循环展开收口为 2 入口 `LoopSpineCloner`）与 8 项细粒度审查清理。
 
 ---
@@ -13,8 +13,8 @@
 
 ```mermaid
 flowchart TD
-    S0["Stage 0: 抽出唯一新叶 Crate kfrc-cfg-regalloc<br/>(零语义改动; 清 #![allow(dead_code)] 与 FORGE_* 开关; 补齐 kfrc-object workspace lints)"] --> S1
-    S1["Stage 1: Wimmer 多宽底座 + 后端去雷 + 热路径止血<br/>(4桶着色/place_slots/bank_count/scratch分离/RBP偏移/emergency_disp/Stack→Stack/8B Float/PReg+XmmReg/FloatCast拆分/<br/>encode零clobber+AVX门控VEX+SHA-NI豁免/InlineAsm; 删每函数 mfunc.clone() 与缓存 KFRC_DUMP_WIMMER)"] --> S2A
+    S0["Stage 0: 修正两段全量测试命令 + 抽出唯一新叶 Crate kfrc-cfg-regalloc<br/>(纯机械搬迁; 清 #![allow(dead_code)] 与 FORGE_* 开关; 补齐 kfrc-object workspace lints)"] --> S1
+    S1["Stage 1: Wimmer 多宽底座 + 后端去雷 + 固化前置回归套组<br/>(4桶着色/place_slots/bank_count/scratch分离/动态帧重对齐>16B栈槽/RBP偏移/emergency_disp/Stack→Stack/8B Float/PReg+XmmReg/FloatCast拆分/<br/>encode零clobber+条件vzeroupper+ISA合法性矩阵/InlineAsm; 删每函数 mfunc.clone() 与缓存 KFRC_DUMP_WIMMER;<br/>先落地宽向量双向ABI/64B对齐/SHA+AVX2/SSE2/AVX-512F-only/Thin身份/ELF强弱/fat_lazy重启回归)"] --> S2A
     S2A["Stage 2a: Float + Simd128 → Wimmer Bank 1<br/>(零 IR 改动, 5-op VecWide 桥接保护; 迁回 xmm.rs:501-862 通用辅助, 净删 ~500 行 XMM 缓存)"] --> S2B
     S2B["Stage 2b: 一等 SSA Vec256/512 (仅 3 个操作码 VecUnary/VecBinOp/VecOp3)<br/>(TypeShape::Simd + 12 处 <=16B 修复; 净删 LoopVecPlan/vec_slots/detour ~2,600 行 + 旧线性扫描 ~3,830 行 + simd_wide_build_in_place 180 行)"] --> S3
     S3["Stage 3: Sir/Lir 编译期隔离 + InstTable SoA 封装 + 3 步 post_lir<br/>(去生产 TrackedQueryOracle 空转; 补齐 UpdateField/MakeAggregate/BoundsCheck切分/HeapAlloc;<br/>legalize_i128 + 3 步 post_lir 含共享 dead_slot_dse 与后移 fsched; LirFunction::try_seal, x64 仅消费 &LirFunction)"] --> S4
@@ -42,11 +42,11 @@ flowchart TD
 | :--- | :---: | :--- | :--- |
 | `ir.rs` (1,689) | Stage 2b → 4 | `kfrc-cfg-ir/src/{ir.rs, stage.rs, simd.rs, sidetable.rs, analysis.rs}` | 原位拆分重构：替换为 **3 个静态形态 `Vec*`**；新增 `ConstData::VecZero`；封装 **`InstTable`（保持 16B SoA 布局）** + `SirFunction`/`LirFunction::try_seal`（删 `pub stage: IrStage`）；统一 `for_each_term_operand`/`peel_copy_cast`；抽出 5 维 `AnalysisCache` 与 `SideTable` |
 | `alias.rs` (285) | Stage 4 | `kfrc-cfg-ir/src/alias.rs` | 原位强化：收口全仓 4 处重复指针基址追踪（`trace_base_offset` / `trace_slot_offset` / `trace_indexed_offset`） |
-| `build.rs` (3,800) | Stage 2b → 3 | `kfrc-cfg-ir/src/build.rs` | 原位演进：`_mm256_*`/`_mm512_*` 直产 3 个 SSA `Vec*`；修复 `can_be_pure_ssa:847` 与 `InlineAsm:2412/2614`；`PassMode::Indirect` 向量用 `Load`/`Store`；产出 `SirFunction` |
-| `verify.rs` (321) | Stage 2b → 3 | `kfrc-cfg-ir/src/verify.rs` | 原位强化：拆分 `verify_sir`（1 行校验 `op.arity()`）与严格 `verify_lir`（禁一切高阶 op 残留） |
+| `build.rs` (3,800) | Stage 2b → 3 | `kfrc-cfg-ir/src/build.rs` | 原位演进：`_mm256_*`/`_mm512_*` 直产 3 个 SSA `Vec*`；修复 `can_be_pure_ssa:847`、`InlineAsm:2412/2614` 与 `HeapFree` 三参 `[ptr, size, align]` 完整保留；外部宽向量服从 `PassMode::Vector { bytes: 32\|64 }`，真实 `Indirect`/`sret` 向量用 `Load`/`Store`；产出 `SirFunction` |
+| `verify.rs` (321) | Stage 2b → 3 | `kfrc-cfg-ir/src/verify.rs` | 原位强化：拆分 `verify_sir`（校验 `op.arity()` 与 `simd_legality`）与严格 `verify_lir`（禁一切高阶 op 残留） |
 | `dump.rs` (275) / `pass_env.rs` (119) | Stage 1 → 3 | `kfrc-cfg-ir/src/{dump.rs, pass_env.rs}` | 原位演进：`pass_env.rs` 吸收 `KFRC_DUMP_WIMMER` 等全部环境变量为统一 `OnceLock` 白名单 |
 | `eval.rs` (1,092) | Stage 2b | `kfrc-cfg-ir/src/eval.rs` | 原位演进：`EvalValue` 新增 `Vec256([u8; 32])` / `Vec512([u8; 64])`（保留独立 IR 语义参考锚点） |
-| `abi.rs` (1,335) | Stage 2b → 3 | **`kfrc-cfg-opt/src/lowering/{abi_lower.rs, post_lir.rs}`**（`SYSV_ARG_REGS`/`SYSV_RET_REGS` 迁入 `kfrc-cfg-x64`） | 迁出 IR 层：修复 32B/64B `Field`/`VariantPayload`、补齐 `UpdateField`/`MakeAggregate`/`BoundsCheck` 块切分/`HeapAlloc`/`HeapFree`；去生产 `TrackedQueryOracle` 空转；**删除重复的 `sink_single_use_constants`（L725，由后移 `fsched` 吸收）与 `eliminate_dead_local_slot_stores`（L835，由共享 `dead_slot_dse` 吸收）** |
+| `abi.rs` (1,335) | Stage 2b → 3 | **`kfrc-cfg-opt/src/lowering/{abi_lower.rs, post_lir.rs}`**（`SYSV_ARG_REGS`/`SYSV_RET_REGS` 迁入 `kfrc-cfg-x64`） | 迁出 IR 层：修复 32B/64B `Field`/`VariantPayload`、补齐 `UpdateField`/按 rustc layout 分类的 `MakeAggregate`/`BoundsCheck` 块切分/`HeapAlloc`/三参 `HeapFree -> Call(__rust_dealloc)`；去生产 `TrackedQueryOracle` 空转；**删除重复的 `sink_single_use_constants`（L725，由后移 `fsched` 吸收）与 `eliminate_dead_local_slot_stores`（L835，由共享 `dead_slot_dse` 吸收）** |
 | `summary.rs` (2,628) | Stage 2b → 5 | 拆为两处：<br>1. `kfrc-cfg-ir/src/summary.rs`（单函数 `FunctionSummary` + `mem_access_bytes` 32B/64B）<br>2. **`kfrc-cfg/src/program/{fnattrs.rs, merge_fns.rs, safe_icf.rs}`** | 拆分重构：单函数摘要留在 IR，全程序属性/合并（含 `CanonView::word_class` & L1748 修复）与 ICF 归位 `kfrc-cfg::program` |
 
 ### 2.3 `crates/kfrc-cfg-opt`（~24.4K LOC）→ 原位大整合（净减 ~2,500+ 行重复代码）
@@ -79,7 +79,7 @@ flowchart TD
 | `isel/block.rs` (1,784) + `inst.rs` (2,661) + `int128.rs` (1,585) + `mod.rs` (489) | Stage 2b → 3 | `kfrc-cfg-x64/src/isel/*` | 清理迁入：删 `detour`（~-200 LOC）、删全部高阶 S-IR 分支、接管 `SYSV_ARG_REGS`/`SYSV_RET_REGS`、`lower_copy_bytes` 改用 `VReg` |
 | **`regalloc/mod.rs` (1,720) + `regalloc/rewrite.rs` (2,110)** | **Stage 1 → 2b** | *(无)* | **Stage 1 立即删除 `mfunc.clone()` 并 fail-fast；Stage 2b 整体删除旧线性扫描（-3,830 LOC！）** |
 | `regalloc/peephole.rs` (1,129) + `post_cfg.rs` (850) + `shrink_wrap.rs` (465) | Stage 1 → 3 | `kfrc-cfg-x64/src/post_ra/{peephole.rs, post_cfg.rs, shrink_wrap.rs}` | 原位重组：`peephole` 锁定纯 GPR `PReg(0..15)`；`post_cfg` 计入 `vzeroupper` 字节数与向量死溢出区间 |
-| `encode.rs` (2,803) + `asm.rs` (232) + `inline_asm_encode.rs` (651) + `runtime.rs` (415) | Stage 1 → 3 | `kfrc-cfg-x64/src/codegen/*` | 原位重组：清零 6 处隐式 XMM 踩踏、AVX 门控 VEX + SHA-NI 豁免、修复 `CmpLtS*` `rhs_mem` bug |
+| `encode.rs` (2,803) + `asm.rs` (232) + `inline_asm_encode.rs` (651) + `runtime.rs` (415) | Stage 1 → 3 | `kfrc-cfg-x64/src/codegen/*` | 原位重组：清零 6 处隐式 XMM 踩踏、活跃 YMM/ZMM 感知条件 `vzeroupper`、`max_local_slot_align > 16` 动态帧重对齐、AVX 门控 VEX + `op × width × target_features` 三态合法性矩阵（SHA-NI legacy 豁免 + 仅 AVX-512F 字节/字前置分块防 `unreachable!`）、修复 `CmpLtS*` `rhs_mem` bug |
 | `eval.rs` (673) | Stage 3 | `kfrc-cfg-x64/src/eval.rs` | 原位保留独立机器级参考解释器（支持 256/512-bit 向量校验） |
 
 ### 2.5 `crates/kfrc-cfg`（~2.9K LOC）、`crates/kfrc-object` & `crates/rustc_codegen_kfrc`
@@ -89,31 +89,42 @@ flowchart TD
 | `kfrc-cfg/src/pipeline.rs` (954) + `cross_crate.rs` (1,595) | Stage 5 | **`kfrc-cfg/src/program/{graph.rs, verify.rs, assemble.rs, dce.rs, pipeline.rs}`** | 原位重构：~18 个散装集合收敛为 `ProgramGraph`（`GlobalSymId` 确定性遍历）+ 多波次 BSP 协议，无需再多拆一个 crate |
 | `kfrc-cfg/src/lib.rs` (401) + `tests/` (5,606) | Stage 0–6 | `kfrc-cfg/src/lib.rs` + `tests/` | 保留为稳定外部 Facade 与全量回归/差分/四象限测试入口；Stage 3 消除主路径 `TrackedQueryOracle` 空转 |
 | `kfrc-object/Cargo.toml` | **Stage 0** | `kfrc-object/Cargo.toml` | 补齐 `[lints] workspace = true`（消灭 workspace lint 继承缺口） |
-| `rustc_codegen_kfrc/src/cfg_backend.rs` (1,177) + `inmem_lto.rs` | Stage 5–6 | `rustc_codegen_kfrc/src/*` | 瘦身：删本地 ~18 个符号集合，改喂 `InMemCrateUnit` 驱动 `kfrc-cfg::program::ProgramGraph`；修 `target_feature_masks` `1<<31` 碰撞与 `materialize_deferred_unit` `Local` 绑定一致性 |
+| `rustc_codegen_kfrc/src/cfg_backend.rs` (1,177) + `abi/vector.rs` + `inmem_lto.rs` | Stage 1 → 5 → 6 | `rustc_codegen_kfrc/src/*` | 修复 `abi/vector.rs` 外部宽向量服从 rustc `FnAbi`（`PassMode::Vector { bytes: 32\|64 }`）；废除 `cfg_backend.rs:262-294` 手写 target-feature 蕴含表改用 rustc 真实有效特征集；修复 `inmem_lto.rs` `fat_lazy` 跨进程重启/缓存淘汰自恢复或失效强检；瘦身删本地 ~18 个符号集合，改喂 `InMemCrateUnit` 驱动 `kfrc-cfg::program::ProgramGraph` 与分片后跨片提升协议 |
 
 ---
 
 ## 3. 每阶段硬验收门禁与四象限 Zen 4 回归基准
 
-### 3.1 分阶段验收清单
+### 3.1 标准两段全量测试命令与分阶段验收清单
 
-| 阶段 | 必过正确性门禁 | 必过性能 / 结构门禁 |
+> [!IMPORTANT]
+> **必须使用仓库两段全量验证命令（P0 门禁修正）**：根目录 [Cargo.toml:13-25](../../../Cargo.toml#L13-L25) 默认仅测试 `kimi-fast-rustc` 且排除了 `crates/rustc_codegen_kfrc`，裸跑 `cargo test` **不会运行任何被重构的 `kfrc-cfg-*` crate 或代码生成壳**！沿用 [README.md:59-66](../../../README.md#L59-L66)，下文所有“两段全量测试”均严格指代：
+> ```sh
+> # 1. 工作区全部 8 个 crate（须报告实际测试包列表与通过/失败计数；按阶段叠加 KFRC_VERIFY=1 / KFRC_VERIFY_EACH_PASS=1）
+> cargo test --workspace
+> # 2. 固定工具链（rustc 1.94.1 + rustc-dev）单独运行 codegen 壳测试与跨后端（LLVM ↔ kfrc）链接回归
+> (cd crates/rustc_codegen_kfrc && RUSTC_BOOTSTRAP=1 cargo test --lib)
+> ```
+
+| 阶段 | 必过正确性门禁（均须报告实际测试包与失败数） | 必过性能 / 结构门禁（与产品目标严格区分） |
 | :--- | :--- | :--- |
-| **Stage 0** | 全量 `cargo test` 100% 通过 | `kfrc-cfg-regalloc` 零 IR / 零 x64 依赖、0 `#![allow(dead_code)]`、0 `FORGE_*` 遗留开关；`kfrc-object` 继承 workspace lints；纯机械搬迁零行为变化 |
-| **Stage 1** | 新增 `Int + Float + Vec128 + Vec256 + Vec512` 混合压力、4 桶槽位着色、环拷贝、RBP/RSP 双帧与 `Stack->Stack` 拷贝随机测试；`KFRC_VERIFY=1 cargo test` 100% 通过 | `encode.rs` 零隐式 `xmm0..2`/`xmm15` 踩踏；SHA-NI 豁免 VEX + 非 AVX 函数零 `SIGILL`；`InlineAsmRendered` 全走 Wimmer；**消除 `regalloc/mod.rs:80` 每函数 `mfunc.clone()` 与未缓存 `KFRC_DUMP_WIMMER`**；51-crate `ripgrep` 5 变体位精确通过 |
-| **Stage 2a** | `KFRC_VERIFY=1 KFRC_VERIFY_EACH_PASS=1 cargo test` + 22-crate 运行套组 + `ripgrep` 5 变体位精确通过 | `LoopXmmPlan` 与 `isel/xmm.rs` 前 ~500 行缓存**彻底删除**（后 ~360 行通用辅助迁回 `isel/mod.rs`）；浮点和 128-bit SIMD 基准无回退 |
-| **Stage 2b** | 全量测试 + `eval.rs` 256/512-bit 差分测试 + 7-crate `xc_app` 4/4 + `ripgrep` 5 变体位精确通过 | **`SlimAVX2<3>::find` 主循环 `vmovdqu` 访存降至 ≤ 1 次（仅读输入流），热点采样逼近 ~1.1× LLVM**；`regex_altern` (`-j1`) 收窄至 ~17–19ms；净删 `isel` ~2,600 行 + 旧线性扫描 ~3,830 行 + `run_simd_wide_build_in_place` ~180 行 |
-| **Stage 3** | 严格 `verify_lir` 全量通过（含 `BoundsCheck` 越界 trap 单测、`UpdateField`/`MakeAggregate` 多字段单测、`legalize_i128` 死半字消除单测） | `kfrc-cfg-x64` 编译期完全不依赖 `SirFunction` 与 `kfrc-cfg-opt`；`isel` 零高阶语义分支；主路径零丢弃式 `TrackedQueryOracle`；3 步 `post_lir`（含后移 `fsched`）取代 `abi::{sink_single_use_constants, eliminate_dead_local_slot_stores}` |
-| **Stage 4** | 全量测试 + `KFRC_VERIFY=1` `AnalysisCache` 纪元一致性校验 + `ripgrep` 5 变体 + `semver_http_200k` 位精确通过 | `semver_http_200k` 1.83× → **~1.15×–1.25× LLVM**；`hybrid::find_fwd_imp` 热循环消除栈槽读写；`pre_opt_fast` 展开不阻断 Thin-Import；46 → ~30 Pass 整合与 5 处 `FxHashMap` 替换完成；零生产死统计扫描 |
-| **Stage 5** | `verify_program_graph` 在 Wave 0 / L-IR / ELF 发射前三点全量通过；51-crate `ripgrep` 全 5 变体零链接错误与确定性产出 | `cfg_backend.rs` + `pipeline.rs` + `cross_crate.rs` 的 18+ 散装集合全部清零；核心工作区保持零第三方依赖 |
-| **Stage 6** | 全量测试 + 四象限自动化门禁 + 仓库静态守卫全绿 | 51-crate `ripgrep` `-j1` 迈向 **~1.15× LLVM**，同时 Fat LTO 编译耗时保持 **~0.65× LLVM** |
+| **Stage 0** | 两段全量测试（`cargo test --workspace` + 固定工具链 `rustc_codegen_kfrc`）100% 通过 | `kfrc-cfg-regalloc` 零 IR / 零 x64 依赖、0 `#![allow(dead_code)]`、0 `FORGE_*` 遗留开关；`kfrc-object` 继承 workspace lints；纯机械搬迁零行为变化 |
+| **Stage 1** | 新增 `Int + Float + Vec128 + Vec256 + Vec512` 混合压力、4 桶槽位着色、环拷贝、RBP/RSP 双帧与 `Stack->Stack` 拷贝随机测试；**在切换 Bank 1 前固化核心前置回归套组**：① 双向非内联宽向量（256/512-bit）跨后端（LLVM ↔ kfrc）全 lane ABI 校验 + 活跃 YMM/ZMM 条件 `vzeroupper` 回归；② `#[repr(align(64))]` 局部 `&T` 传给非内联函数检验 `(ptr as usize) % 64 == 0`（覆盖 4 种栈对齐相位）；③ ISA 合法性矩阵回归（同函数 SHA-NI + AVX2、基础 SSE2-only、仅 AVX-512F 无 BW/VL）；`KFRC_VERIFY=1` 两段全量测试 100% 通过 | `encode.rs` 零隐式 `xmm0..2`/`xmm15` 踩踏；SHA-NI legacy 豁免 + 非 AVX 函数零 `SIGILL` + 仅 AVX-512F 零 `unreachable!`；`InlineAsmRendered` 全走 Wimmer；**消除 `regalloc/mod.rs:80` 每函数 `mfunc.clone()` 与未缓存 `KFRC_DUMP_WIMMER`**；51-crate `ripgrep` 5 变体位精确通过 |
+| **Stage 2a** | `KFRC_VERIFY=1 KFRC_VERIFY_EACH_PASS=1` 两段全量测试 + 22-crate 运行套组 + `ripgrep` 5 变体位精确通过 | `LoopXmmPlan` 与 `isel/xmm.rs` 前 ~500 行缓存**彻底删除**（后 ~360 行通用辅助迁回 `isel/mod.rs`）；同机同配置 v1/v2 浮点与 128-bit SIMD 基准无回退 |
+| **Stage 2b** | 两段全量测试 + `eval.rs` 256/512-bit 差分测试 + **宽向量 `rhs_mem` 反例回归**（同址插写 `load(p); store(p, new); xor`、部分重叠写 `p+4`、有副作用调用）+ 7-crate `xc_app` 4/4 + `ripgrep` 5 变体位精确通过 | **按完整内存操作数分类验收 `SlimAVX2<3>::find`**（取代漏计 `vpxor ymm, ..., [rsp+off]`（[encode.rs:2546-2558](../../../crates/kfrc-cfg-x64/src/encode.rs#L2546-L2558)）的单纯 `vmovdqu` 计数）：保存该实例（含 192B `[Mask<__m256i>; 3]` 与 96B 3-tuple）的前后 IR、槽归属与热循环反汇编，分类统计**全部内存操作数**（`input_stream` / `rodata_mask` / `stack_mem`），要求热循环 **`stack_mem == 0`**，再以**同机同配置 v1 vs v2 A/B 运行时间差分**判定提速；净删 `isel` ~2,600 行 + 旧线性扫描 ~3,830 行 + `run_simd_wide_build_in_place` ~180 行 |
+| **Stage 3** | 严格 `verify_lir` 全量通过 + **`compile_fail` 文档测试**（验证 `&SirFunction` 无法传入 `compile_lir_to_x64`）+ **`LirFunction::try_seal` 非法 S-IR opcode 拒绝单测** + `BoundsCheck` 越界 trap 单测 + `UpdateField` / 紧凑 `{ u32, u32 }` 与多字段 `MakeAggregate` 单测 + **记录 `(size, align)` 的自定义 allocator 回归**（同时覆盖三参 `__rust_dealloc` 与 Perceus 复用 8B vs 64B 对齐拒绝）+ `legalize_i128` 死半字消除单测 | `kfrc-cfg-x64` 仅经校验封口门消费 `&LirFunction` 且零 `kfrc-cfg-opt` 依赖；`isel` 零高阶语义分支；主路径零丢弃式 `TrackedQueryOracle`；3 步 `post_lir`（含后移 `fsched`）取代 `abi::{sink_single_use_constants, eliminate_dead_local_slot_stores}` |
+| **Stage 4** | 两段全量测试 + **`AnalysisCache` 只改 CFG 边实参（`goto join(0) → goto join(1)`）重跑 `FactLattice`/`EscapeState` 回归** + 双缓冲换图 `ValueId` 缓存隔离回归 + `KFRC_VERIFY=1` 纪元一致性校验 + `ripgrep` 5 变体 + `semver_http_200k` 位精确通过 | 同机同配置 v1 vs v2 A/B 验收 `semver_http_200k` 与 `hybrid::find_fwd_imp` 热循环栈槽读写消除；`pre_opt_fast` 展开不阻断 Thin-Import；46 → ~30 Pass 整合与 5 处 `FxHashMap` 替换完成；零生产死统计扫描 |
+| **Stage 5** | `verify_program_graph` 在 Wave 0 / L-IR / **最终分片后按对象 ELF 封闭性**三点全量通过；**4 项跨 Crate / LTO 必跑回归**：① Thin 具名静态量 `&up_X` 跨内联指针身份相等测试；② 同一对 `(local weak, linked dep strong)` 比较 `off` vs `fat` 语义一致测试；③ 多分片跨 `.o` 晚阶段合成局部符号（`.Lkfrc_lut_*` / `.slow` / ICF）链接测试；④ **两次独立 `kfrc-server` 进程复用同一 Cargo target 缓存（及 RAM 淘汰）的 `fat_lazy` 测试**；51-crate `ripgrep` 全 5 变体零链接错误与确定性产出 | `cfg_backend.rs` + `pipeline.rs` + `cross_crate.rs` 的 18+ 散装集合全部清零；核心工作区保持零第三方依赖 |
+| **Stage 6** | 两段全量测试 + **target-feature 正反例回归**（覆盖 `(caller: vpclmulqdq, callee: avx512f)` 必拒绝，以及两个不同未知 feature 必拒绝）+ 四象限自动化门禁 + 仓库静态守卫全绿 | 同机同配置 v1 vs v2 A/B 全量四象限无正确性/编译耗时回退；仓库静态守卫全部强制启用 |
+
+> **产品性能目标（与上方客观验收门禁严格分离，非未实测结论）**：本重构的长期产品目标为在 Zen 4 上将 `SlimAVX2<3>::find` 逼近 ~1.1× LLVM non-LTO、`semver_http_200k` 从 1.83× 收窄至 ~1.15×–1.25× LLVM non-LTO、51-crate `ripgrep -j1` 迈向 ~1.15× LLVM non-LTO，同时保持 Fat LTO 编译耗时 ~0.65× LLVM non-LTO；各阶段是否达标均以**同机同配置的实际 v1 vs v2 A/B 实测数据与热循环反汇编取证**为准。
 
 ### 3.2 四象限 Zen 4 自动化回归门禁（贯穿 Stage 1 → Stage 6）
 
-每次阶段切换前后均在 **AMD EPYC 9Y24 (Zen 4)** 一键采集对比（编译耗时、`.text` 体积、`-j1` 运行耗时与关键函数机器码健康度）：
-- **象限 1（纯标量跨 crate）**：`xc_perbyte_4mb`、`xc_token_4mb`（确保不退化，维持 `<= 1.0× LLVM`）
-- **象限 2（Rust 迭代器 + 解析器抽象）**：`semver_http_200k`（监控 `parse_headers_iter_uninit` 循环栈访问数、`semver::parse::identifier` 字节加载数）
-- **象限 3（手写 AVX2 SIMD）**：`ripgrep` `regex_altern`（监控 `SlimAVX2<3>::find` 主循环 `vmovdqu` 次数）
+每次阶段切换前后均在 **AMD EPYC 9Y24 (Zen 4)** 以相同配置采集 **v1 vs v2 A/B 对比**（编译耗时、`.text` 体积、`-j1` 运行耗时与关键函数机器码/IR 取证）：
+- **象限 1（纯标量跨 crate）**：`xc_perbyte_4mb`、`xc_token_4mb`（验证 v2 相对 v1 无退化）
+- **象限 2（Rust 迭代器 + 解析器抽象）**：`semver_http_200k`（监控 `parse_headers_iter_uninit` 循环栈访问数、`semver::parse::identifier` 字节加载数及 v1/v2 A/B 提速）
+- **象限 3（手写 AVX2 SIMD）**：`ripgrep` `regex_altern`（保存 `SlimAVX2<3>::find` 前后 IR、槽归属与热循环反汇编，分类统计**全部内存操作数** `input_stream` / `rodata_mask` / `stack_mem`，检验 `stack_mem == 0` 并做 v1/v2 A/B 计时）
 - **象限 4（巨型状态机 + 整程序 Fat LTO）**：51-crate `ripgrep 15.2.0`（编译耗时、`sum_be`、`.text` 体积、`hybrid::find_fwd_imp` 指令数与栈帧）
 
 ---

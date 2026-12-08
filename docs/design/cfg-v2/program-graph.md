@@ -64,7 +64,7 @@ pub enum SymbolKind {
 
 pub struct FuncNode {
     pub summary: Option<FunctionSummary>,
-    pub target_features: TargetFeatureSet,      // 修复 1<<31 未知特征碰撞！
+    pub target_features: TargetFeatureSet,      // 直接派生自 rustc 真实有效特征集（根治 vpclmulqdq->AVX512F 误蕴含与 1<<31 碰撞！）
     pub stage: FuncStage,
 }
 
@@ -127,7 +127,7 @@ sequenceDiagram
     Note over PG: Serial 2a (L-IR 模块优化):<br/>1. merge_parameterized_functions → graph.apply_merge_group(...)<br/>2. run_module_fastpath → graph.add_split_slowpath(...)<br/>3. 活 .rodata 传递闭包收割
     PG->>PAR: Wave 2b (Codegen, LPT 调度): 派发活 LirFunction 集合
     PAR-->>PG: 返回 (GlobalSymId, EncodedFunction)
-    Note over PG: 串行合入 + Safe ICF: graph.apply_icf_redirects(...)<br/>按需物化 surviving RuntimeRoutineSpec<br/>最终 verify_program_graph → kfrc-object ELF 发射
+    Note over PG: 串行合入 + Safe ICF: graph.apply_icf_redirects(...)<br/>按需物化 surviving RuntimeRoutineSpec<br/>全模式统一分片 → 扫最终各片重定位 → 跨片局部符号同片放置或提升为 Hidden Global/Weak<br/>→ 按对象 ELF 封闭性校验 (verify_program_graph) → kfrc-object ELF 发射
 ```
 
 ---
@@ -136,18 +136,29 @@ sequenceDiagram
 
 4 种编译模式在主优化管线开始后**代码路径 100% 相同**，唯一区别仅在于 `kfrc-cfg::program::assemble` 如何构造初始 `ProgramGraph`：
 
-| 模式 | `ProgramGraph` 初始组装规则 |
+| 模式 | `ProgramGraph` 初始组装与收口规则（含 4 项 P0 审查修正） |
 | :--- | :--- |
-| **`off`** | 仅装入当前 crate 的 `Defined` 节点；跨 CGU 局部共享提升为 `Weak { hidden: true, discardable: false }` |
-| **`thin`** | 当前 crate `Defined` ∪ 上游全量 `FunctionSummary` ∪ 2-hop 小热函数体（标 `Origin::ImportedReadOnly`，仅用于内联、不降级不发射）∪ 只读 `.rodata` DAG（`<=1024B/4096B`）∪ 最多 4 个 `<=80` 指令的非取址小辅助副本（`Linkage::Local`） |
-| **`fat`** | `reachable_closure(roots ∪ opaque_pins, local ∪ all static rlib deps)` → 确定性 `LinkOnce` 去重（local > Global > Weak，按 `(crate_id, crate_name)` 破平）→ 仅克隆活依赖 → 对非 `roots`、非 `opaque_pins`、非 `asm` 的 `RUST_PRIVATE` 节点降为 `Linkage::Local` → 触发 `freeze_unwritten_statics` |
-| **`fat_lazy`** | 上游纯 `rlib` 发布 `InMemCrateUnit { is_deferred_stub: true }` + 1B `ret` stub `.o`；下游可执行文件同 `fat` 组装；若因动态库/bitcode 退回 `thin`，`materialize_deferred_unit` 补编 `.rcgu.o`（**顺手修复既有不一致**：`merged_helpers` 统一使用 `Linkage::Local` 而非 `Global { hidden: true }`） |
+| **`off`** | 仅装入当前 crate 的 `Defined` 节点；**跨对象符号绑定提升统一后移至最终分片之后执行**（见下方“全模式统一分片后提升协议”，杜绝漏掉晚阶段合成的 `.Lkfrc_lut_*` / `.Lkfrc_mdesc_*` / `<sym>.slow` / ICF thunk） |
+| **`thin`** | 当前 crate `Defined` ∪ 上游全量 `FunctionSummary` ∪ 2-hop 小热函数体（标 `Origin::ImportedReadOnly`，仅用于内联、不降级不发射）∪ **严格地址身份守卫的 `.rodata` DAG**（P0 审查修复：基线 [cross_crate.rs:146-166](../../../crates/kfrc-cfg/src/cross_crate.rs#L146-L166) 仅查 `!writable && !thread_local` 与大小，忽略了 [kfrc-body/src/body.rs:143-152](../../../crates/kfrc-body/src/body.rs#L143-L152) 的 `DataObject.unnamed_address`，已实证会导致上游与下游返回同一具名 `Local` 静态量的不同地址！新规则必须逐个检查传递闭包中每个局部对象：**仅当 `unnamed_address && !writable && !thread_local` 且在 `<=1024B/4096B` 预算内才允许随体复制**；凡 `!unnamed_address` 的地址敏感静态量必须保留指向原定义的可链接引用，若原定义不可外部引用则拒绝导入该 callee）∪ 最多 4 个 `<=80` 指令的非取址小辅助副本（`Linkage::Local`） |
+| **`fat`** | `reachable_closure(roots ∪ opaque_pins, local ∪ all static rlib deps)` → **严格遵循 ELF 强弱语义的确定性符号决议**（P0 审查修复：废除 [cross_crate.rs:480-521](../../../crates/kfrc-cfg/src/cross_crate.rs#L480-L521) 的“本 crate 无条件优先”规则——否则主 crate `Weak` `hook() -> 1` 会错误盖过已参与链接的依赖强符号 `Global` `hook() -> 2`！正确规则：**① 先按输入单元隔离真正的 `STB_LOCAL`**，永不与外部符号碰撞；**② 在所有参与链接的外部定义中按 ELF 规则决议：`Global`（强符号）严格胜过 `Weak`（弱符号），重复强定义直接报链接冲突错误，合并 COMDAT/`LinkOnceODR` 组**；**③ 确定性序 `(crate_id, crate_name, unit_index)` 仅用于打破合法平局如 `Weak` vs `Weak` / `LinkOnceODR`**）→ 仅克隆活依赖 → 对非 `roots`、非 `opaque_pins`、非 `asm` 的 `RUST_PRIVATE` 节点降为 `Linkage::Local` → 触发 `freeze_unwritten_statics` |
+| **`fat_lazy`** | **跨进程重启与 RAM 缓存淘汰安全契约（P0 审查修复）**：基线 [inmem_lto.rs:348-365](../../../crates/rustc_codegen_kfrc/src/inmem_lto.rs#L348-L365) 落盘 stub 仅含标记与 1B `ret`，真实 IR 仅存在 512 项上限的进程内缓存（[inmem_lto.rs:71-81](../../../crates/rustc_codegen_kfrc/src/inmem_lto.rs#L71-L81)），当 `kfrc-server` 重启或缓存被淘汰后复用 Cargo 上游 `.rlib` 时，[inmem_lto.rs:275-303](../../../crates/rustc_codegen_kfrc/src/inmem_lto.rs#L275-L303) 与 [cfg_backend.rs:800-806](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs#L800-L806) 无法补编已不在 RAM 的 unit，导致非内联依赖函数落到未定义/1B `ret` stub！**新契约二选一（默认采用方案 A，若启用方案 B 必须强制防漏）**：<br>• **方案 A（可缓存自包含 `.rlib`，推荐）**：向可缓存 `.rlib` 的 stub 成员嵌入可恢复的压缩序列化 IR（或真实目标代码），使任意新 server 进程或缓存淘汰后的下游链接均能直接从磁盘恢复并补编 `.rcgu.o`；<br>• **方案 B（严格单会话 stub + 失效强检）**：在 stub `.o` 写入 `(server_session_nonce, unit_digest)`，下游链接发现任何 stub 对应的 unit 不在当前 RAM 缓存时**立即识别失效 stub 并触发上游重建或 fail-fast 报错**，严禁静默链接 1B `ret` stub；<br>同时顺手修复既有不一致：`materialize_deferred_unit` 中的 `merged_helpers` 统一使用 `Linkage::Local`（再交由下方最终分片后提升协议处理） |
+
+### 4.1 全模式统一的分片后跨对象提升协议（P0 审查补全）
+
+基线 [cfg_backend.rs:975-985, 1009-1083](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs#L975-L985) 在确认存活函数数目（例如 `> 2,000`）后才将结果切分为多个 `.o` 分片，随后扫描最终代码与数据重定位提升跨片局部符号。若仅在 `off` 的 Wave 0 提前做跨 CGU 提升，会遗漏晚阶段新合成的局部符号（`.Lkfrc_lut_*`、`.Lkfrc_mdesc_*`、`<sym>.slow`、ICF thunk），导致图级校验通过但多 `.o` 链接报 `undefined reference`。
+
+因此 **`off` / `thin` / `fat` / `fat_lazy` 四种模式在 Wave 2c（Safe ICF 与 Runtime 桩物化之后）共用同一最终发射序列**：
+1. **最终对象分片（Object Sharding）**：依据最终存活函数与数据规模决定是否多片输出及各符号所属 shard；
+2. **按片扫描最终代码与数据重定位**：遍历每个 shard 的 `EncodedFunction::references()` 与 `DataObject.relocations`；
+3. **跨片局部符号处理**：若 shard B 引用了 shard A 中的 `Linkage::Local` 符号（含晚阶段 `.Lkfrc_lut_*` / `.Lkfrc_mdesc_*` / `<sym>.slow` / ICF thunk），优先将其与唯一引用者**同片放置**；无法同片时统一提升为 **`Global { hidden: true }`**（或等价 `Weak { hidden: true, discardable: false }`）并赋予全局唯一修饰名；
+4. **按对象 ELF 封闭性校验**：进入 `kfrc-object` 发射前逐 shard 验证无任何跨片指向 `STB_LOCAL` 的重定位。
 
 ---
 
 ## 5. `verify_program_graph` 闭环门禁
 
-在 Wave 0 组装后、L-IR 模块优化后、以及最终 ELF 发射前各执行一次 O(V+E) 校验：
+在 Wave 0 组装后、L-IR 模块优化后、以及最终对象分片后的 ELF 发射前各执行一次 O(V+E) 校验：
 1. 所有 `GlobalSymId` 引用目标存在于 `nodes` 且无悬空索引；
 2. 任意活节点（`FuncStage != Dropped` 或活 `Data`）经 `outgoing_refs` 指向的本地定义符号必须同样存活（杜绝 `MergeFunctions` / `switch_lut` / `FastPathSplit` 遗漏数据对象或把 `.Lkfrc_mdesc_*` 误删）；
-3. 所有 `Linkage::Local` 节点不出现重名冲突；所有 `FuncStage::Sir` 在进入 Wave 2 前必须已全部转为 `Lir` / `Dropped`。
+3. 所有 `Linkage::Local` 节点在同一输出 shard 内不出现重名冲突；所有 `FuncStage::Sir` 在进入 Wave 2 前必须已全部转为 `Lir` / `Dropped`；
+4. **按对象分片 ELF 封闭性（发射前必检）**：任意输出 `.o` shard 的代码/数据重定位绝不引用其他 shard 的 `Linkage::Local` 符号，且每个被 `thin` 复制的本地 `.rodata` 对象均满足 `unnamed_address && !writable && !thread_local`。

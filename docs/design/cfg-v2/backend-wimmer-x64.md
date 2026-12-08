@@ -68,26 +68,28 @@ flowchart LR
      - **方案 A（推荐）**：在 `resolve_edits`（L5737–5749）与 `sequence_edits`（L6001）按 **`class.bank() == 1`** 识别全部 Bank-1 环拷贝（覆盖 `Float`！避免 `Float` 环拷贝误落到 GPR `R11`），并为 `{1u, 2u, 4u, 8u}` 各自按需延迟分配专属 `bank1_scratch_slot[bucket]`（每个函数至多用 1–2 个桶，绝不同槽混宽度，与 `color_spill_slots:1205` 天然兼容）；
      - **方案 B**：保留 `Loc::Scratch` 穿过 `color_spill_slots`，在着色完成后再在溢出区尾部追加唯一一个按本函数最大 Bank-1 宽度分配的 `bank1_scratch_slot`（节省槽位，且不干扰着色图）。
 
-### 2.2 栈对齐 `#GP` 防护与 `bridge.rs` / `GapResolver` 完整修复（P0）
+### 2.2 栈对齐双重模型（私有溢出槽 vs 可取址用户 `StackSlot`）与 `bridge.rs` / `GapResolver` 完整修复（P0）
 
-1. **强制非对齐 `vmovdqu` / `vmovdqu64`（杜绝 `#GP` 崩溃）**：
-   - SysV x86-64 ABI 仅保证 **16B** 栈对齐，且 [encode.rs:66-76, 135-142](../../../crates/kfrc-cfg-x64/src/encode.rs#L66-L76) 不做动态 `and rsp, -32/-64` 重对齐。
-   - **铁律**：`GapResolver` 对 `Vec256` 栈溢出/重载一律发 **`vmovdqu`**，对 `Vec512` 一律发 **`vmovdqu64`**（仅 reg-reg `Mov` 用 `vmovdqa`/`vmovdqa64`），`Vec128` 保证 16B 对齐可发 `vmovdqa`/`movdqa`（或统一 `vmovdqu` 在 Zen 4 零额外惩罚）。
+1. **严格区分两类栈区域（P0 审查修正）**：
+   - **Wimmer 私有溢出槽（不可取址）**：SysV x86-64 ABI 仅保证 **16B** 栈对齐，私有 spill 槽永不向外暴露 `&T` 地址。`GapResolver` 对 `Vec256` 栈溢出/重载一律发非对齐 **`vmovdqu`**，对 `Vec512` 一律发 **`vmovdqu64`**（仅 reg-reg `Mov` 用 `vmovdqa`/`vmovdqa64`），`Vec128` 保证 16B 对齐可发 `vmovdqa`/`movdqa`（或统一 `vmovdqu` 在 Zen 4 零额外惩罚），杜绝 `#GP` 崩溃；
+   - **可取址用户 `StackSlot`（`align > 16`，如 `#[repr(align(32))]` / `#[repr(align(64))]` 或按 `&T` 传给外部函数的宽向量）**：基线 [build.rs:1764-1793](../../../crates/kfrc-cfg-ir/src/build.rs#L1764-L1793) 会把真实对象地址交给 callee，而 [isel/slots.rs:482-514](../../../crates/kfrc-cfg-x64/src/isel/slots.rs#L482-L514) 只对齐相对偏移、[encode.rs:315-332](../../../crates/kfrc-cfg-x64/src/encode.rs#L315-L332) 仅维持 16B 帧基址对齐（当 `rbp % 32 == 16` 时，`rbp - 32` 仍是 `16 mod 32`，违反 Rust 引用对齐 UB！）。
+   - **修复方案**：在 `MFunc` 记录 `max_local_slot_align: u32`。当 `max_local_slot_align > 16` 时，采用 **动态帧重对齐**（关闭 `use_rsp_frame`，序言执行 `push rbp; mov rbp, rsp; and rsp, -(max_local_slot_align as i64); sub rsp, aligned_frame_size`，尾声由 `mov rsp, rbp; pop rbp` 还原），使所有 `>16B` 可取址 `StackSlot` 坐落于对齐后 `rsp` 基址的精确 `align` 倍数处；若仅存在极少数大对齐槽也可采用过分配 `size + align - 16` 并对 `SlotAddr` 计算 `(raw + align - 1) & !(align - 1)`，以动态帧重对齐作为主实现（`SlotAddr` 零额外掩码指令）。
 2. **修复 RBP 向下偏移方向与 `!spill_first` 16B 对齐（[bridge.rs:1805-1833](../../../crates/kfrc-cfg-x64/src/wimmer/bridge.rs#L1805-L1833)）**：
    - `use_rsp_frame`（向上生长 `[rsp + 0 ..]`）：`disp = (slot * 8) as i32`；
-   - `!use_rsp_frame`（向下生长 `[rbp - spill_base ..]`）：
+   - `!use_rsp_frame`（向下生长 `[rbp - spill_base ..]`，无动态重对齐时）：
      - `!spill_first` 时 `spill_base = align_up(mfunc.local_frame_bytes, 16)`（修复当前仅 8B 对齐问题）；
      - **`disp = -((spill_base + (slot + class.slot_units()) * 8) as i32)`**（防止 16/32/64B 写穿低槽位或保存的 `%rbp`）；
+     - 当 `max_local_slot_align > 16` 启用动态帧重对齐时，局部槽与私有 spill 均改为相对于对齐后的 `[rsp + ...]` 向上寻址（`rbp` 仅保存原始未对齐栈指针用于尾声恢复及访问栈上传入参数 `[rbp + 16 + ...]`）；
      - **`emergency_disp` 显式按 1-unit 计算**：`emergency_disp = spill_disp(ra_out.num_spill_slots, RegClass::Int)`（原 L1833 仅传 `slot`；同步确认 `needs_stack_to_stack_scratch` 在 Bank-1 `Stack -> Stack` 与 `r11_live` 共存时正确触发）。
 3. **新增 8B 标量 `Float` 访存指令（防止踩相邻 8B 槽！）**：
    - `RegClass::Float` 占 1 unit（8B），必须在 `mir.rs` / `encode.rs` 新增 **`LoadFloat { dst: XmmReg, mem, is_f32 }` / `StoreFloat { src: XmmReg, mem, is_f32 }`**（`movsd`/`vmovsd`），绝不能复用 16B `LoadXmm128`/`StoreXmm128`！
 4. **补齐 `Vec128/256/512` 的 `Stack -> Stack` 边拷贝（[bridge.rs:2138-2165](../../../crates/kfrc-cfg-x64/src/wimmer/bridge.rs#L2138-L2165)）**：
    - 当全部 16 个 XMM 均可分配时，`GapResolver` 没有预留 XMM 暂存寄存器；对 `(Loc::Stack(s), Loc::Stack(d), class)` 且 `class.slot_units() > 1`，通过 `PReg::R11`（若 `r11_live` 则先经 `emergency_disp` 保存/恢复）循环执行 `slot_units` 次 8B `Load`/`Store` 搬移。
-5. **补齐 `bridge.rs` 其余 4 处 GPR-only 假定**：
+5. **补齐 `bridge.rs` 其余 4 处 GPR-only 假定与全宽度 SysV 向量 ABI 约束**：
    - `MFunc` 新增 `vreg_classes: Vec<RegClass>`，废弃 `ra.vreg_class.resize(nv, RegClass::Int)`（L1636）；
    - `construct_strict_ssa`（L1140–1406）继承 phi/重命名 `RegClass`，对 Bank-1 undef 发射 `VecZero`/`MovXmm`；
    - `emit_phys_parallel_copy`（L1408–1450）区分 Bank 0/1；
-   - `caller_saved_set`（L50–60）加入全部 16 个 Bank-1 物理寄存器；`CallDirect`/`CallIndirect`/`TailCallDirect`/`Ret` 增加显式 `xmm0..7` 参数使用与 `xmm0..1` 返回定义约束；`RematKind::VecZero(RegClass)` 目标为 `Loc::Stack` 时直接向目标栈槽写 0（标量 `mov qword ptr [mem], 0` 分块）或经零向量写回，绝不经 `R11` 混类。
+   - `caller_saved_set`（L50–60）加入全部 16 个 Bank-1 物理寄存器；`CallDirect`/`CallIndirect`/`TailCallDirect`/`Ret` 按真实 `FnAbi` 登记 **`xmm0..7`/`ymm0..7`/`zmm0..7`（对应 `PassMode::Vector { bytes: 16 | 32 | 64 }`）** 的固定参数使用与 `xmm0..1`/`ymm0`/`zmm0` 返回定义约束；`RematKind::VecZero(RegClass)` 目标为 `Loc::Stack` 时直接向目标栈槽写 0（标量 `mov qword ptr [mem], 0` 分块）或经零向量写回，绝不经 `R11` 混类。
 
 ### 2.3 `mir.rs`：`PReg` 与 `XmmReg` 严格分离（拒绝 `16..32` 混编）
 
@@ -105,9 +107,21 @@ flowchart LR
 5. **[encode.rs:2152-2351](../../../crates/kfrc-cfg-x64/src/encode.rs#L2152-L2351)**：`emit_simd128_xmm`（`CmpEq64`/`CmpLtS*`/`CmpGtU*`/`CmpLtU*`/`MinS8`/`MaxS8` + L2242–2249 `Bitmask16` 隐式踩 `xmm1..2`；保留 `Sha256Rnds2` 硬件 `xmm0` 为显式固定约束）；
 6. **[encode.rs:2576-2593](../../../crates/kfrc-cfg-x64/src/encode.rs#L2576-L2593)**：`emit_simd_wide_xmm`（`CmpGtU8`/`CmpLtU8` 隐式踩 `ymm0`/`ymm1`；并顺手修复 L2573–2575 `CmpLtS8/16/32` 忽略 `rhs_mem` 的 bug）。
 
-**消除 AVX-SSE Transition Stall 与两处 ISA 安全边界（P0 审计修订）**：
+**消除 AVX-SSE Transition Stall、条件 `vzeroupper` 与完整 `op × width × target_features` 合法性矩阵（P0 审查补全）**：
 - **AVX 特征门控（杜绝非 AVX CPU `SIGILL`！）**：当前 [encode.rs:46-61](../../../crates/kfrc-cfg-x64/src/encode.rs#L46-L61) 只要任意块里有 `InlineAsmRendered` 包含子串 `"ymm"`/`"zmm"` 就会令整函数 `uses_wide_vec = true`（即便该函数未开 `avx` target feature、仅在运行时 `is_x86_feature_detected!` 分支内联汇编用了 `ymm`）。因此**统一 128-bit VEX 编码必须受 `use_vex_128 = uses_wide_vec && func_allows_avx` 保护**（非 AVX 函数里仅因 `InlineAsmRendered` 触发 `uses_wide_vec` 时，标量/SSE2 路径必须维持 legacy SSE 编码，严禁把标量浮点改写为 VEX 导致 `SIGILL`）。
-- **SHA-NI 无 VEX 编码例外（杜绝 `#UD`！）**：当 `use_vex_128 == true` 时，`LoadFloat`/`StoreFloat`/`FloatBinOpXmm`/`FloatCmpXmm`/`FloatCast*`/`FloatUnaryXmm` 以及 `Simd128Xmm` 的其余操作统一发射 VEX 128-bit 编码（`vaddsd`/`vucomisd`/`vpcmpeqb` 等）；**但 x86-64 ISA 对 7 条 SHA-NI 指令（`Sha1NextE`/`Sha1Msg1`/`Sha1Msg2`/`Sha1Rnds4`/`Sha256Rnds2`/`Sha256Msg1`/`Sha256Msg2`）根本不存在 VEX 编码**，必须显式保持 legacy `0F 38`/`0F 3A` 编码（若与宽向量混用则在其前插 `vzeroupper`）。
+- **活跃 YMM/ZMM 感知的 `vzeroupper`（修复 [encode.rs:1063-1070](../../../crates/kfrc-cfg-x64/src/encode.rs#L1063-L1070)）**：
+  - `ret` 前仅当 `uses_wide_vec && !ret_is_wide_vec` 时发射 `vzeroupper`（`PassMode::Vector { bytes: 32 | 64 }` 返回值严禁清高位！）；
+  - `call` 前仅当 `uses_wide_vec && !call_has_wide_vec_arg` 时发射 `vzeroupper`（含 `ymm0..7`/`zmm0..7` 实参的调用严禁清高位！）；
+  - `post_cfg.rs` 估算尾声大小与 `zero_epilogue` 时同步判断 `uses_wide_vec && !ret_is_wide_vec`。
+- **`op × width × target_features` 三态合法性矩阵（杜绝 `#UD` / `encode.rs:2517-2542` `unreachable!`）**：
+  所有向量操作进入 IR 与编码前，均按 rustc 真实有效特征集查询 `simd_legality(op, width_bits, effective_features) -> Native | SplitToNarrower(128 | 256) | Reject`：
+
+  | 目标有效特征组合 | `Vec128` 规则 | `Vec256` 规则 | `Vec512` 规则 |
+  | :--- | :--- | :--- | :--- |
+  | **基础 x86-64（仅 SSE2）** | SSE2 操作 `Native`（legacy 编码，禁 VEX）；SSSE3/SSE4.1+/AES/SHA `Reject` | 全量 `SplitToNarrower(128)`（若元素 op SSE2 合法）或 `Reject` | 同左（按 4×128 分块或 `Reject`） |
+  | **AVX2（含/不含 SHA-NI）** | `use_vex_128` 开启时非 SHA-NI 操作统一 VEX 128-bit `Native`；**7 条 SHA-NI 指令（`Sha1NextE`/`Sha1Msg1`/`Sha1Msg2`/`Sha1Rnds4`/`Sha256Rnds2`/`Sha256Msg1`/`Sha256Msg2`，[encode.rs:2322-2324](../../../crates/kfrc-cfg-x64/src/encode.rs#L2322-L2324)）无 VEX 形式，强制保持 legacy `0F 38`/`0F 3A` 编码**（同函数混用宽向量时在其前插 `vzeroupper`） | AVX2 支持操作 `Native`（VEX 256-bit）；不支持操作 `SplitToNarrower(128)` 或 `Reject` | `SplitToNarrower(256)` / `SplitToNarrower(128)` 或 `Reject` |
+  | **仅 AVX-512F（无 AVX-512BW / VL）** | 同 AVX2 规则（无 `avx512vl` 时不发 EVEX 128） | 同 AVX2 规则（无 `avx512vl` 时不发 EVEX 256） | 仅 32/64-bit 整型与浮点及按位运算 `Native`（EVEX 512）；**8/16-bit 字节/字运算（`Add8/16`、`CmpEq8/16`、`MinU8`、`Pshufb` 等需 `avx512bw`）强制 `SplitToNarrower(256)` 或 `Reject`**，彻底根除 [encode.rs:2517-2542](../../../crates/kfrc-cfg-x64/src/encode.rs#L2517-L2542) `unreachable!` |
+  | **AVX-512F + BW + VL** | 全部合法操作 `Native`（SHA-NI 仍保持 legacy 编码例外） | 全部合法操作 `Native` | 全部白名单 512-bit 操作 `Native`，其余 `SplitToNarrower(256)` 或 `Reject` |
 
 ### 2.5 `InlineAsmRendered` 合流 Wimmer 与安全退役旧线性扫描
 
@@ -133,5 +147,7 @@ flowchart LR
 
 ### Stage 2b：一等 SSA `Vec256`/`Vec512` + 删除 `LoopVecPlan`（净删 ~2,600 + 3,830 行，兑现 `SlimAVX2<3>`）
 1. 落地 [ir-and-simd.md](ir-and-simd.md) 全部 IR 与中端 12 处 `<=16B` 修复（`TypeShape::Simd`、`build.rs` `can_be_pure_ssa`/`InlineAsm`、3 个静态形态 `Vec*` 操作码、`mem_access_bytes`、`sroa.rs >64B` 与位兼容、`loops/promote.rs`、`memcpyopt`、`eval.rs`、`abi.rs`、`CanonView`）；
-2. 虚拟化 `LoadVecWide`、`StoreVecWide`、`MovVecWide`、`BroadcastVec256`、`SimdWideXmm`（保留单用 `Load(Vec) -> VecBinOp` 的 `rhs_mem` reg-mem 融合），确保 Bank-1 宽向量 `Edit` 触发 `uses_wide_vec`（发射 `vzeroupper` + 受 AVX 门控的统一 VEX 128-bit 编码 + 栈溢出强制 `vmovdqu`/`vmovdqu64`）；
+2. 虚拟化 `LoadVecWide`、`StoreVecWide`、`MovVecWide`、`BroadcastVec256`、`SimdWideXmm`，并按**严格内存安全前置条件**执行 `Load(Vec) -> VecBinOp` 的 `rhs_mem` reg-mem 融合（P0 审查修正，反例：`old = load(p); store(p, new); res = xor(mask, old)` 若仅按单用折入末尾 `vpxor ..., [p]` 会误读 `new`！对比 [isel/simd.rs:946-956](../../../crates/kfrc-cfg-x64/src/isel/simd.rs#L946-L956) 旧内存型宽向量与 [isel/block.rs:496-516](../../../crates/kfrc-cfg-x64/src/isel/block.rs#L496-L516) 现有标量融合）：
+   - 仅当 **① `Load` 与 `VecBinOp` 位于同一基本块**、**② `Load` 单用且字节宽度精确匹配**、**③ 两者之间无任何可能改写该内存区间的指令**（零 `Store`/`CopyBytes`/`Call`/`CallIndirect`/`InlineAsm`/`Fence`，或经 `AliasDomain` + `EscapeState` 证明不相交，例如 `AliasDomain::ReadOnlyConst`）时，才允许把 `Load` 折入 `rhs_mem`（可交换操作可对调操作数折入 `lhs`；不可交换操作仅折 `rhs`）；
+   - 确保 Bank-1 宽向量 `Edit` 触发 `uses_wide_vec`（发射活跃寄存器感知的条件 `vzeroupper` + 受 AVX 门控的统一 VEX 128-bit 编码 + 私有栈溢出强制 `vmovdqu`/`vmovdqu64`）。
 3. **整体删除**：`LoopVecPlan`、`isel/slots.rs` 宽向量钉扎规划（~1,400 行）、`isel/simd.rs` `vec_slots` LRU 缓存与 `flush_*`（~1,000 行）、`isel/block.rs` `detour` 重载跳板（~200 行）、以及旧线性扫描 `regalloc/{mod,rewrite}.rs`（-3,830 行）。

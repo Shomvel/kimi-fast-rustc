@@ -26,9 +26,12 @@ flowchart LR
 ### 1.1 桶 1：`AnalysisCache` 与统一 5 维脏纪元（防静默失效）
 
 当前 v1 在 [kfrc-cfg-opt/src/lib.rs:58-115](../../../crates/kfrc-cfg-opt/src/lib.rs#L58-L115) 已引入 5 维 `OptEpochs`（`cfg_epoch`、`mem_epoch`、`slot_epoch`、`heap_epoch`、`non_dce_epoch`）跳过冗余 pass，但在单轮优化内仍把 `DomTree`（全仓 25 处 `DomTree::build`）、`predecessors`（25 处）与 `compute_rpo`（26 处）重复计算 4–5 次。`kfrc-cfg-ir::analysis::AnalysisCache` 将 `OptEpochs` 与分析结果缓存统一：
-- `cfg_epoch: u32`：基本块/终结符变更时递增，控制 `DomTree`、`Preds`、`RpoOrder`、`LoopForest` 的缓存命中；
-- `def_epoch` / `mem_epoch` / `slot_epoch` / `heap_epoch: u32`：指令/内存/槽位/堆操作变更时递增，控制 `EscapeState`、`AliasAnalysis`、`FactLattice` 及 `dse`/`store_coalesce`/`memcpy_opt` 跳过判定；
-- **防静默失效护栏**：将 `FunctionData` 的底层 `InstTable`（封装 `insts`/`tys`/`facts` 平行数组）与 `blocks`/`slots` 设为私有，仅经 `blocks_mut()`/`insts_mut()`/`slots_mut()` 自动递增对应纪元，并在 `KFRC_VERIFY=1` 模式下对缓存命中执行全量重算交叉比对；
+- `cfg_epoch: u32`：基本块、终结符或**任意 CFG 边实参**变更时递增，控制 `DomTree`、`Preds`、`RpoOrder`、`LoopForest` 的缓存命中；
+- `def_epoch` / `mem_epoch` / `slot_epoch` / `heap_epoch: u32`：指令/内存/槽位/堆操作变更时递增；
+- **`FactLattice` 与 `EscapeState` 复合缓存键 + 双缓冲换图隔离（P0 审查修正）**：
+  - 仅修改 CFG 边实参（如 `goto join(0)` → `goto join(1)`）不改任何普通指令，但 [lattice.rs:292-325](../../../crates/kfrc-cfg-opt/src/lattice.rs#L292-L325) 沿边合并 `BlockParam` 事实、[ir.rs:1203-1225](../../../crates/kfrc-cfg-ir/src/ir.rs#L1203-L1225) 按前驱合并逃逸集合、且 [forward/mod.rs:249-257](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L249-L257) 会直接跳过判死块！因此 **`FactLattice` 与 `EscapeState` 必须以 `(cfg_epoch, def_epoch)` 为复合缓存键**（`AliasAnalysis` 依赖 `(cfg_epoch, def_epoch, slot_epoch)`；`dse`/`store_coalesce`/`memcpy_opt` 跳过判定挂靠 `(cfg_epoch, mem_epoch, slot_epoch)`）；
+  - **双缓冲换图隔离**：`CopyingPhase` 产出的 `Output SirFunction` 拥有全新的 `ValueId`/`BlockId` 编号空间，每份 `AnalysisCache` 必须绑定单调 `graph_id`（或在 `CopyingPhase` 换图时重置/重建缓存），严禁以旧图 `ValueId` 索引的 `FactLattice` / `EscapeState` 跨图复用到新图；
+- **防静默失效护栏**：将 `FunctionData` 的底层 `InstTable`（封装 `insts`/`tys`/`facts` 平行数组）与 `blocks`/`slots` 设为私有，仅经 `blocks_mut()`/`insts_mut()`/`slots_mut()` 自动递增对应纪元（边实参修改必须经 `blocks_mut()` 递增 `cfg_epoch`），并在 `KFRC_VERIFY=1` 模式下对缓存命中执行全量重算交叉比对；
 - **消除热路径非确定性 SipHash 与重复工具**：将 [devirt.rs:20](../../../crates/kfrc-cfg-opt/src/devirt.rs#L20)、[slp.rs:16](../../../crates/kfrc-cfg-opt/src/slp.rs#L16)、[fsched.rs:17](../../../crates/kfrc-cfg-opt/src/fsched.rs#L17)、[loop_ext.rs:15](../../../crates/kfrc-cfg-opt/src/loop_ext.rs#L15)、[module_opt.rs:16](../../../crates/kfrc-cfg-opt/src/module_opt.rs#L16) 中的 `std::collections::{HashMap, HashSet}` 全部统一替换为零随机种子的 `kfrc_body::fx_hash`；将重复的 `const_scalar_of`、`for_each_term_operand`、`peel_copy_cast`、`trace_base_offset` 收口至唯一真值源，并将 `forward/*` 5 处 `too_many_arguments` 散参数收敛进 `CopyingContext`。
 
 **`InliningReducer` 递归重入语义说明**：
@@ -65,9 +68,9 @@ flowchart LR
 1. **`Early-SROA` 必须内置常量 `IndexAddr` 识别**：
    - 现状 `IndexAddr(slot, Const(k)) -> FieldAddr` 折叠写在 [forward/reduce.rs:2513-2538](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L2513-L2538)，而 [sroa.rs:723-727](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L723-L727) 见到任何 `IndexAddr` 直接标 `ineligible[si] = true`。若把 `Early-SROA` 直接挪到 `forward` 前面，常量下标访问 `[u8; 8]` / `[__m256i; 3]` 全会提升失败！
    - **修复**：在 `sroa.rs` 地址追踪中直接解析 `IndexAddr(base, Const(k))` 为偏移 `base_off + k * elem_stride`（动态下标仍安全标为 `ineligible`，留给展开后的 `Post-Inline SROA` 处理）。
-2. **放宽纯向量数组槽位上限至 `256B`**：
-   - 现状 [sroa.rs:155, 391](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L155) 硬限制 `s.size <= 64`，直接卡死 96B 的 `SlimAVX2<3>`（`[__m256i; 3]`）！
-   - **修复**：`single_reg_layout` 支持 `32B`/`64B` 的 `TypeShape::Simd`；`slot_acc` 宽度放宽至 `1|2|4|8|16|32|64`；对“全由 `TypeShape::Simd` 组成的局部槽/数组”，上限放宽到 `256B`（覆盖 `[__m256i; 8]`、`[__m512i; 4]`）；对 `[u8; 8]` 支持全槽 8B 与按字节偏移拆分的标量化。
+2. **放宽递归纯 SIMD 聚合槽位上限至 `256B`（覆盖 `aho-corasick 1.1.4` 真实 192B + 96B 布局）**：
+   - 现状 [sroa.rs:155, 391](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L155) 硬限制 `s.size <= 64`；而在 `ripgrep 15.2.0` 锁定的 `aho-corasick 1.1.4` 中，`SlimAVX2<3>::members3` 接收 `[Mask<__m256i>; 3]`（`Mask<V>` 含 `{ lo, hi }` 两个向量，共 **192B = 6 × `Vec256`**）并返回 `(__m256i, __m256i, __m256i)`（**96B 元组**）——仅支持扁平 `[Vec256; 3]` 并不足以证明真实热点经同一 SROA 路径提升！
+   - **修复**：`single_reg_layout` 支持 `32B`/`64B` 的 `TypeShape::Simd`；`slot_acc` 宽度放宽至 `1|2|4|8|16|32|64`；对**递归全由 `TypeShape::Simd` 组成的聚合槽（含嵌套结构体、元组与数组，如 192B `[Mask<__m256i>; 3]`、96B 3-tuple、`[__m256i; 8]`、`[__m512i; 4]`）**，上限放宽至 **`256B`**；对 `[u8; 8]` 支持全槽 8B 与按字节偏移拆分的标量化。
 3. **补全 `Post-Inline SROA` 触发条件**：
    - 仅靠 `stats.calls_inlined > 0` 会漏掉“无内联但死分支剪枝消除逃逸 / `IndexAddr` 常量折叠 / `memcpyopt` 转发 / 循环展开”后变为可提升的槽。
    - **精确触发条件**：`func.has_slots() && (stats.calls_inlined > 0 || stats.branches_folded > 0 || stats.index_addrs_folded > 0 || stats.loops_unrolled > 0)`。
@@ -96,10 +99,11 @@ flowchart LR
 ### 4.1 阶段 A：硬安全护栏（置于代价模型之前，任何数值不可覆盖！）
 
 按顺序逐条检查，任一不满足即强制拒绝（`Reject`）：
-1. **Target Feature 子集安全边界（修复既有 `1 << 31` 碰撞 bug！）**：
-   - 现状 [cfg_backend.rs:294](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs#L294) 把所有未知 feature 映到同一 bit `1 << 31`，会导致不同未知 feature 误通过子集检查；
-   - **修复**：未知 feature 记录独立列表或直接标记 `has_unknown_feature = true`（仅当特征名集合严格子集时通过）；
-   - **铁律**：`#[inline(always)]` 放行**严格排在 target_feature 子集检查之后**，绝不允许把 `avx2` callee 塞进非 `avx2` caller 引发 `SIGILL`！
+1. **Target Feature 子集安全边界（修复已知特征误蕴含 + 未知特征 `1 << 31` 碰撞双 P0 缺陷！）**：
+   - **已知特征误蕴含 bug（P0 审查发现）**：现状 [cfg_backend.rs:262-278](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs#L262-L278) 手写特征蕴含表把 `vpclmulqdq` 错误展开为包含 `AVX512F`，导致 [forward/mod.rs:131-137](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L131-L137) 允许把需要 `avx512f` 的 callee 内联进仅标 `vpclmulqdq` 的 caller——而在 `rustc 1.94.1` 下 `znver3` 支持 `vpclmulqdq` 但**不支持 `avx512f`**，误内联会直接触发 `SIGILL`！
+   - **未知特征位碰撞 bug**：现状 [cfg_backend.rs:294](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs#L294) 把所有未知 feature 映到同一 bit `1 << 31`，导致两个不同的未知 feature 误通过子集检查；
+   - **根治修复**：废除手写 target-feature 蕴含位图，改为直接从 **rustc 自身的目标/函数有效特征集合**派生 `TargetFeatureSet`（已知特征精确位图 + 未知特征精确名集合），并由 `InlinePolicy` 与后端 `simd_legality`（[backend-wimmer-x64.md](backend-wimmer-x64.md) §2.4）**共用同一真值源**；仅当 `callee_effective_features ⊆ caller_effective_features`（已知位图与未知特征名集合均满足严格子集）时放行；
+   - **铁律**：`#[inline(always)]` 放行**严格排在 target_feature 子集检查之后**，绝不允许把 `avx2` / `avx512f` callee 塞进不具备该特征的 caller 引发 `SIGILL`！
 2. **显式禁止内联标记**：`#[inline(never)]`、`#[cold]` callee、`dod_hints.is_cold_preserve_most`、`protect_exported_sole_wrappers`；
 3. **递归保护**：直接自递归（`callee_sym == caller_sym`）与互递归深度上限（`inline_depth <= MAX_INLINE_DEPTH`）；
 4. **ABI / 签名匹配**：拒绝 `callee.abi.c_variadic` 或 `args.len() != callee.param_values.len()`（补齐主内联器缺失的检查）；

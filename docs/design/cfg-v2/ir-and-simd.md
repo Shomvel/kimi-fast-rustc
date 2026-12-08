@@ -48,7 +48,8 @@ pub enum TypeShape {
 
 **操作码与 Arity 一致性约束（P1 审计补全）**：
 - 同步修正 [kfrc-body/src/body.rs:629](../../../crates/kfrc-body/src/body.rs#L629) `Simd128Op::arity()`：当前 `ShrU16Imm`/`Shl16Imm`/`ShrU32Imm`/`ShrU64Imm` 的 `arity()` 返回 **`2`**（与其 `is_unary_imm_shift()` 矛盾），须统一改为 **`1`** 并同步清理 `convert/calls.rs` 冗余哑参；`verify_sir` 仅需一行断言 `op.arity() == expected_arity(rec.op)` 即可保证 100% 一致；
-- **显式处理非对称宽度与跨 Bank 向量指令**：`VecUnary(Splat*)`（GPR→Vec）、`VecUnary(Bitmask*)`（Vec→GPR）、`VecBinOp(Shl32)`（`(Vec, GPR)→Vec`）、`VecUnary(VcvtPh2Ps)`（`Vec128→Vec256`）与 `VecUnary(VcvtPs2Ph)`（`Vec256→Vec128`）输入输出类型或宽度不同。`verify_sir`、`isel/simd.rs` 与 `ra_bridge` 须分别按 `func.ty(op)` 与 `func.ty(dst)` 推导各操作数 `RegClass`，**绝不可假设输入输出宽度恒等**。
+- **显式处理非对称宽度与跨 Bank 向量指令**：`VecUnary(Splat*)`（GPR→Vec）、`VecUnary(Bitmask*)`（Vec→GPR）、`VecBinOp(Shl32)`（`(Vec, GPR)→Vec`）、`VecUnary(VcvtPh2Ps)`（`Vec128→Vec256`）与 `VecUnary(VcvtPs2Ph)`（`Vec256→Vec128`）输入输出类型或宽度不同。`verify_sir`、`isel/simd.rs` 与 `ra_bridge` 须分别按 `func.ty(op)` 与 `func.ty(dst)` 推导各操作数 `RegClass`，**绝不可假设输入输出宽度恒等**；
+- **机器表示合法性矩阵（`op × width × target_features`）**：逻辑上的 `Vec128`/`Vec256`/`Vec512` 并不保证目标 CPU 支持每条操作（例如 [numeric.rs:117-142, 170-189](../../../crates/rustc_codegen_kfrc/src/convert/intrinsics/simd/numeric.rs#L117-L142) 对宽运算已有白名单与 128-bit 分块回退，而 [encode.rs:2517-2542](../../../crates/kfrc-cfg-x64/src/encode.rs#L2517-L2542) 对未支持的 512-bit 操作会直接 `unreachable!`）。由统一表驱动查询 `simd_legality(op, width_bits, effective_features)` 返回三态 **`Native` / `SplitToNarrower(128 | 256)` / `Reject`**，在 MIR 转换与 `verify_sir`/`verify_lir` 强制拦截（详见 [backend-wimmer-x64.md](backend-wimmer-x64.md) §2.4 合法性矩阵），确保任何非法 `(op, width, features)` 组合绝不流入 `encode.rs`。
 
 **未初始化 / 全零宽向量常量**：
 - 现状 `ConstData` 仅有 `Scalar(u128) | ZeroSized | SymbolAddress`，且 `build.rs:1462-1473` 与 `sroa.rs:1210-1219` 对未初始化纯 SSA 局部槽发 `Const(Scalar(0))` + `ValueFact::Const(0)`。
@@ -65,7 +66,7 @@ pub enum TypeShape {
 | **2** | [build.rs:2412-2480, 2613-2640](../../../crates/kfrc-cfg-ir/src/build.rs#L2412-L2480) `InlineAsm` | 仅对 `bytes <= 8 \|\| is_128_int` 走 SSA `Load`/`Store`，其余 `>8B` 走 `place_address(*p)` + `CopyBytes`；宽向量纯 SSA 化后无栈槽会直接失败 | **P0 崩溃** | 扩展为 `bytes <= 8 \|\| is_128_int \|\| is_vector`，允许纯 SSA `Vec128/256/512` 经临时槽无缝进出 `InlineAsm` |
 | **3** | [summary.rs:1460-1471](../../../crates/kfrc-cfg-ir/src/summary.rs#L1460-L1471) `mem_access_bytes` | 对 `sa.size > 16` 落入 `sa.min(8)` 返回 **`8`**！ | **P0 误编译** | 若 `func.vec_width_bits(ty)` 返回 `Some(bits)`，返回 `(bits / 8) as u32`（16 / 32 / 64） |
 | **4** | [forward/reduce.rs:1767-1779](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L1767-L1779) `Store` 缓存失效 | 调用 `mem_access_bytes` 计算 `[w_start, w_end)`，若返回 8 则 32B/64B `Store` 漏失效 `+8..+64` | **P0 误编译** | 随 #3 自动修复，并补充 32B/64B 部分重叠 `Load`/`Store` 单元测试 |
-| **5** | [forward/sroa.rs](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L21-L25) / [L155](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L155) / [L197-214](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L197-L214) / [L391](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L391) / [L1005-1015](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1005-L1015) | `single_reg_layout` 限 `<=16B`；`slot_acc` 限 `1\|2\|4\|8\|16`；**`s.size > 64` 卡死 96B `SlimAVX2<3>`（`[__m256i; 3]`）**；L1005 对 `>8B` 要求精确 `ty == slot_ty` 会拒绝 `__m256i`↔`i8x32` `transmute` | **P0 阻塞验收** | `single_reg_layout` 支持 32B/64B `TypeShape::Simd`；`slot_acc` 允许 `32\|64`；纯向量数组槽位上限放宽至 `256B`；对同总位宽 `TypeShape::Simd` 放行位兼容提升 |
+| **5** | [forward/sroa.rs](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L21-L25) / [L155](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L155) / [L197-214](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L197-L214) / [L391](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L391) / [L1005-1015](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1005-L1015) | `single_reg_layout` 限 `<=16B`；`slot_acc` 限 `1\|2\|4\|8\|16`；**`s.size > 64` 卡死 `SlimAVX2<3>` 真实热点中的 192B `[Mask<__m256i>; 3]`（每 `Mask` 含 `lo/hi`）与 96B `(__m256i, __m256i, __m256i)` 元组**；L1005 对 `>8B` 要求精确 `ty == slot_ty` 会拒绝 `__m256i`↔`i8x32` `transmute` | **P0 阻塞验收** | `single_reg_layout` 支持 32B/64B `TypeShape::Simd`；`slot_acc` 允许 `32\|64`；递归纯 SIMD 聚合（数组/结构体/元组，覆盖 192B `[Mask<__m256i>; 3]` 与 96B 3-tuple）槽位上限放宽至 **`256B`**；对同总位宽 `TypeShape::Simd` 放行位兼容提升 |
 | **6** | [summary.rs:1622-1630, 1748](../../../crates/kfrc-cfg-ir/src/summary.rs#L1622-L1630) `CanonView::word_class` & `inst_sig` | `word_class` 把所有 `>16B` 归到同一桶 `3` 误合并 `Vec256`/`Vec512`；L1748 `Opcode::Call` 只判断 `sa.size > 8 && sa.size <= 16` | **P0 误编译** | 拆分为 `3 => 32B Vec256`, `4 => 64B Vec512`, `5 => Other`；`ShapeKey::compute` 与 `inst_sig(Call)` 显式区分向量宽度 |
 | **7** | [abi.rs:505-557](../../../crates/kfrc-cfg-ir/src/abi.rs#L505-L557) `VariantPayload`/`Field` + [L606-619](../../../crates/kfrc-cfg-ir/src/abi.rs#L606-L619) | 仅对 `sa.size <= 16 && off == 0` 发 `Copy`，32B/64B 单字段包装（如 `ControlFlow<Never, __m256i>`）会误走 64-bit `ExtractWord` 截断 | **P0 误编译** | 将 `dst_is_pair` 推广为 `dst_is_whole_copy`（包含 `sa.size <= 16` 或 `vec_width_bits(dst_ty).is_some()` 且 `off == 0`） |
 | **8** | [eval.rs:18-31, 470-530](../../../crates/kfrc-cfg-ir/src/eval.rs#L18-L31) | `EvalValue` 仅含 `Scalar(u64)` / `Scalar128(u128)`，32B/64B `Load`/`Store` 静默截断为 8B | **P1 测试失真** | 扩展 `EvalValue::Vec256([u8; 32])` / `Vec512([u8; 64])` 并实现 3 个 `Vec*` 解释执行 |
@@ -74,11 +75,17 @@ pub enum TypeShape {
 | **11** | [loops/autovec.rs:96-103, 598-604](../../../crates/kfrc-cfg-opt/src/loops/autovec.rs#L96-L103) & [slp.rs:191](../../../crates/kfrc-cfg-opt/src/slp.rs#L191) | `autovec` 借 `[u8; 16]` 数组绕过 `legalize_i128` 并用 `ExtractWord` 提取累加器；`slp` 发射旧 `Opcode::Simd128` | **P1 清理** | 均迁移至一等 `TypeShape::Simd` + `VecBinOp`/`Load`/`Store` |
 | **12** | [forward/cfg_simplify.rs:17-23](../../../crates/kfrc-cfg-opt/src/forward/cfg_simplify.rs#L17-L23) | `thread_empty_goto_blocks` 为 `LoopXmmPlan`/`LoopVecPlan` 硬编码保留 `Simd128`/`SimdWide` 空预头块 | **P1 清理** | Stage 2b 删除旧向量规划器后移除该特判（仅保留 LICM 所需的常规预头块保护） |
 
-### 1.4 跨函数调用 ABI 说明（`PassMode::Indirect` vs `Vector`）
+### 1.4 跨函数调用宽向量 ABI 与条件 `vzeroupper` 契约（P0 审查修正）
 
-当前 [rustc_codegen_kfrc/src/abi/vector.rs](../../../crates/rustc_codegen_kfrc/src/abi/vector.rs#L7-L15) 将 16B 向量按 `PassMode::Vector { bytes: 16 }`（`xmm0..7` / `xmm0`）传递，而将 **32B/64B 向量按 `PassMode::Indirect` 传递**（与 SysV ABI 在未全局开启 AVX 时兼容）。
-- **设计决定**：`cfg v2` 保持 `abi/vector.rs` 的 ABI 契约不变（避免与系统/外部编译单元 ABI 不匹配，同时保证 `vzeroupper` 在 `call`/`ret` 处绝不会破坏活着的 YMM 参数）；
-- 在 `build.rs` 中，对 `PassMode::Indirect` 的 `TypeShape::Simd` 参数与 `sret` 返回值，优先发射 `Load(param_ptr) -> Vec` / `Store(sret_ptr, val: Vec)`（而非 `CopyBytes`），使其在内联后能被 `Post-Inline SROA` / `LoadElimReducer` 零残留直接转发掉。
+**审查发现（P0，跨后端实证反例）**：基线 [rustc_codegen_kfrc/src/abi.rs:231-243](../../../crates/rustc_codegen_kfrc/src/abi.rs#L231-L243) 与 [abi/vector.rs:7-15, 51-54](../../../crates/rustc_codegen_kfrc/src/abi/vector.rs#L7-L15) 在 rustc 已经给出 `Direct(SimdVector)` 或单向量 `Cast` **之后**强行将 32B/64B 向量改写为 `PassMode::Indirect`。在 Linux x86-64 SysV 定参 `extern "C"` 下，开启 AVX 的调用方实际按 `ymm0/ymm1` 传参、从 `ymm0` 取返回值（AVX-512 对应 `zmm0/zmm1` / `zmm0`）。若两边由不同后端（如 LLVM 与 `kfrc`）编译，强改 `Indirect` 会导致一边传寄存器、另一边解引用指针而直接崩溃；同时若盲目在 [encode.rs:1063-1070](../../../crates/kfrc-cfg-x64/src/encode.rs#L1063-L1070) 的 `ret`（或 `call`）前无条件发射 `vzeroupper`，又会截断活着的 `ymm`/`zmm` 返回值或参数的高位 lane！
+
+**修订后的严格契约**：
+1. **外部与间接调用边界严格服从 rustc `FnAbi`**：在 `abi/vector.rs` 中，对 rustc 选出的 32B/64B `Direct(SimdVector)` 及单向量 `Cast`，保留真实 **`PassMode::Vector { bytes: 32 }`（`ymm0..7` / `ymm0`）与 `PassMode::Vector { bytes: 64 }`（`zmm0..7` / `zmm0`）**，严禁在外部/导出/`extern` 或间接调用（函数指针/vtable）边界私自改写为 `Indirect`；
+2. **私有间接约定仅限封闭内部调用**：仅当编译器能证明调用点与目标函数均属于本编译单元控制、非取址、且双方同步改写时，才允许使用私有 `Indirect` 传参（而在 Stage 2b Wimmer Bank 1 全面支持 `Vec256`/`Vec512` 寄存器后，内部调用同样可直接走 `ymm0..7`/`zmm0..7`，消除双套约定分歧）；
+3. **活跃寄存器感知的 `vzeroupper`**：
+   - `call` 之前：仅当本函数 `uses_wide_vec` **且被调签名无任何活 `ymm`/`zmm` 参数**（且目标可能使用 legacy SSE）时才发射 `vzeroupper`；若存在 `PassMode::Vector { bytes: 32 | 64 }` 实参，严禁在 `call` 前清零高位；
+   - `ret` 之前：仅当本函数 `uses_wide_vec` **且返回值不是 `PassMode::Vector { bytes: 32 | 64 }`** 时才发射 `vzeroupper`；若经 `ymm0`/`zmm0` 返回宽向量，严禁在 `ret` 前发射 `vzeroupper` 截断高 128/384 位；
+4. **真正的 `PassMode::Indirect` / `sret` 路径**：对 rustc 本身已判定为 `Indirect`（如栈溢出参数、大聚合、显式 `sret`）的 `TypeShape::Simd`，`build.rs` 发射 `Load(param_ptr) -> Vec` / `Store(sret_ptr, val: Vec)`（而非 `CopyBytes`），使其在内联后能被 `Post-Inline SROA` / `LoadElimReducer` 零残留转发。
 
 ---
 
@@ -124,7 +131,10 @@ impl LirFunction {
 pub fn lower_sir_to_lir(sir: SirFunction, summaries: &HashMap<String, FunctionSummary>) -> LirFunction;
 ```
 
-- `kfrc-cfg-x64` 的所有公开入口仅接受 `&LirFunction`，并且不依赖 `kfrc-cfg-opt`，从编译期彻底封死绕过 `lower_sir_to_lir` 或在 `isel` 中处理高阶 S-IR 的可能；
+- **类型隔离边界的诚实界定（审查修订）**：因为 `SirFunction`、`LirFunction` 与共享 16B `Opcode` 同处 `kfrc-cfg-ir`（避免为只读视图再拆一套重复 IR 存储 crate），`kfrc-cfg-x64` 在词法上仍可见 `kfrc_cfg_ir::SirFunction` 与共享 `Opcode` 枚举，**并不宣称字面上的符号不可见**。实际由类型系统与校验器共同强制的两条硬保证为：
+  1. **编译期入口类型安全**：`kfrc-cfg-x64` 的所有公开入口仅接受 `&LirFunction`（绝不接受 `&SirFunction` 或裸 `&FunctionData`），且 `kfrc-cfg-x64` 不依赖 `kfrc-cfg-opt`；
+  2. **经校验的唯一封口门**：`LirFunction` 的内部 `FunctionData` 字段私有，只能通过 `LirFunction::try_seal`（强制经 `verify_lir_data` 拒绝一切高阶 S-IR 操作码）构造，并通过 `LirFunction::mutate_lir` 在 `debug`/`KFRC_VERIFY=1` 下闭环复验；
+  - *（可选增强权衡：若未来确有字面符号不可见需求，可将 `LirFunction` 只读视图单独抽成 `kfrc-cfg-lir`，使 `kfrc-cfg-x64` 彻底不依赖 `SirFunction`。）*
 - 原 [kfrc-cfg-x64/src/isel/mod.rs:20](../../../crates/kfrc-cfg-x64/src/isel/mod.rs#L20) 引用的 `SYSV_ARG_REGS` / `SYSV_RET_REGS` 随迁移归位 `kfrc-cfg-x64`，避免产生 `x64 -> opt` 反向依赖。
 
 ### 2.2 审计后的精确 S-IR / L-IR 操作码归属表
@@ -135,9 +145,9 @@ pub fn lower_sir_to_lir(sir: SirFunction, summaries: &HashMap<String, FunctionSu
 | **`Load` / `Store`（含 `Vec`）、`VecUnary` / `VecBinOp` / `VecOp3`** | ✅ | ✅ | 一等 SSA 向量贯穿 L1/L2，彻底废弃旧内存型 `SimdWide` 与 `Simd128` |
 | `MakeVariant` / `Discriminant` / `VariantPayload` / `Field` / `MakeSlice` / `SlicePtr` / `SliceLen` | ✅ | ❌ | 沿用现有 `abi.rs` 降级；**修正**：`MakeVariant` 不再遗留未降级的 `MakeAggregate`，且 `VariantPayload`/`Field` 修复 32B/64B 截断 |
 | **`UpdateField`**（原计划遗漏！） | ✅ | ❌ | **新增降级**：此前在 `abi.rs` 与 `isel` 两边均缺失（静默丢弃！）；在 `abi_lower.rs` 降级为 2-word `PackWords(ExtractWord, new_val)` 或槽位写入 |
-| **`MakeAggregate`** | ✅ | ❌ | **补齐降级**：`0` 字段 → `Const(ZeroSized)`，`1` 非 ZST 字段 → `Copy`，`2` 非 ZST 字段 → `PackWords`，`>=3` 非 ZST 字段 → `StackSlot` + 字段 `Store`（修复现 `isel` 丢弃 `>=2` 字段的缺陷） |
+| **`MakeAggregate`** | ✅ | ❌ | **按 rustc Layout / ABI 精确分类降级（审查修正）**：**绝不能仅按非 ZST 字段个数决定 `PackWords`**（反例：`#[repr(C)] { a: u32, b: u32 }` 仅 8B、字段偏移 `0/4`，而 [isel/inst.rs:1058-1063](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L1058-L1063) 的 `PackWords` 会按两个 64-bit 机器字打包！）。沿用 [build.rs:834-880](../../../crates/kfrc-cfg-ir/src/build.rs#L834-L880) 布局判定：`size == 0` → `Const(ZeroSized)`；经确认的单标量 0 偏移全覆盖布局 → `Copy`；**仅当 rustc 布局确为 2-word `ScalarPair`（字段偏移精确为 `(0, 8)` 且各自匹配字宽）时才发 `PackWords`**；其余一切紧凑子字布局（如 `{ u32, u32 }`）、带填充布局及 `>=3` 字段聚合一律降为 `StackSlot` + 精确偏移字段 `Store`（顺便修复现 [isel/inst.rs:2066-2097](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L2066-L2097) 仅按两字保留前两字段、漏掉 `>=3` 字段及紧凑子字偏移的问题） |
 | **`BoundsCheck`** | ✅ | ❌ | **中块 CFG 切分降级**：拆为 `BinOp(Lt, idx, len)` + `Branch(cont_bb, shared_trap_bb)`（见 §2.3），同时根治当前 `isel/inst.rs:1047-1057` 只 `CmpRR` 漏发 trap 的现存 bug |
-| **`HeapAlloc` / `HeapFree`** | ✅ | ❌ | 降级为 `Call(__rust_alloc)` / `Call(__rust_dealloc)`，删去 `isel` 中的对应分支与特判 |
+| **`HeapAlloc` / `HeapFree`** | ✅ | ❌ | **保留完整 `Layout(size, align)`（P0 审查修正）**：基线 [build.rs:2691-2711](../../../crates/kfrc-cfg-ir/src/build.rs#L2691-L2711) 遇到三参 `__rust_dealloc(ptr, size, align)`（Rust 1.94.1 `alloc::alloc::__rust_dealloc` 签名）时丢弃了第 3 参数 `align`，导致 [isel/inst.rs:2114-2124](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L2114-L2124) 只传两参；同时 [loops/mod.rs:216-232](../../../crates/kfrc-cfg-opt/src/loops/mod.rs#L216-L232) Perceus 堆块复用仅比对 `size` 未核验 `align`（会把 8B 对齐的 64B 块误复用到 64B 对齐请求！）。**修复**：`HeapFree` 改为 `uses_extra_slice = true` 完整保存 `[ptr, size, align]`（若 `align` 不可用/非标量则保留原 `Call(__rust_dealloc)` 不降为 `HeapFree`），`abi_lower` 无损降级为三参 `Call(__rust_dealloc(ptr, size, align))` 与两参 `Call(__rust_alloc(size, align))`；同步要求 `loops/heap_opt.rs` Perceus 复用严格核验 **`old_size == new_size && old_align == new_align`**（满足 `GlobalAlloc` 精确 `Layout` 匹配契约），并删去 `isel` 中的对应分支 |
 | `Escape` / `Assume` | ✅ | ❌ | **已在 [abi.rs:560-565](../../../crates/kfrc-cfg-ir/src/abi.rs#L560-L565) 擦除**；仅需删除 `isel/inst.rs:2126` 死分支并在 `verify_lir` 禁止残留 |
 | **`ExtractWord` / `PackWords`**（原计划矛盾修订！） | ⚠️ 受控 | ✅ | **现状审计**：当前有 5 处 S-IR 生产者（`build.rs` ScalarPair、`sroa.rs` 16B 对拆、`path_mem.rs` 16B 折叠、`autovec.rs`、`legalize.rs` i128）。**明确决策**：`legalize.rs` 迁入 `lowering/`，`autovec.rs` 改用 `Vec*`；`ExtractWord`/`PackWords` 仍允许作为低层标量对（ScalarPair）共享原语存在，但**绝不**用于替代 32B/64B 向量或高阶枚举，由 `verify_sir` 校验其仅用于 `<=16B` 标量对 |
 

@@ -67,7 +67,7 @@ flowchart TD
 | 铁律 | 实现方式 | 收益 |
 | :--- | :--- | :--- |
 | **`kfrc-cfg-regalloc` 零 IR / 零 ISA 依赖** | 仅依赖 `std`（可选仅依赖 `kfrc-body` 的 `FxHash`），不依赖 `kfrc-cfg-ir` 或 `kfrc-cfg-x64` | 任何 x64 改动不触发 9.7K 行 Wimmer 重编译；未来 `kfrc-cfg-arm64` 直接复用 |
-| **`kfrc-cfg-x64` 看不见优化器也看不见 `Sir`** | 不依赖 `kfrc-cfg-opt`；公开入口只接受 `&LirFunction`（`LirFunction` 只能经 `kfrc-cfg-ir::stage::LirFunction::try_seal` 过 `verify_lir` 后生成；原 `kfrc_cfg_ir::abi::{SYSV_ARG_REGS, SYSV_RET_REGS}` 迁入 `kfrc-cfg-x64` 消除反向依赖） | 编译期彻底杜绝 `isel` 出现高阶语义补丁或绕过 `MachineLoweringPhase` |
+| **`kfrc-cfg-x64` 仅经校验封口门消费 `&LirFunction` 且零优化器依赖** | 不依赖 `kfrc-cfg-opt`；公开入口仅接受 `&LirFunction`（内部 `FunctionData` 私有，唯一构造门 `LirFunction::try_seal` 强过 `verify_lir`；原 `kfrc_cfg_ir::abi::{SYSV_ARG_REGS, SYSV_RET_REGS}` 迁入 `kfrc-cfg-x64` 消除反向依赖）。*注：因 `SirFunction`/`LirFunction`/16B `Opcode` 共享在 `kfrc-cfg-ir`，不宣称字面符号不可见，而是由“入口类型检查 + `try_seal` 校验门”双保险保证合法 L-IR 才能进入后端，验收以编译失败用例与非法 S-IR opcode 拒绝用例为准* | 杜绝误传 `&SirFunction`、杜绝绕过 `MachineLoweringPhase`、杜绝在 `isel` 出现高阶语义补丁 |
 | **`kfrc-cfg-opt` 与 `kfrc-cfg-x64` 完全解耦** | 两者互不依赖，处于 Cargo Tier 2 并行编译；核心编译器工作区（`body`/`ir`/`opt`/`regalloc`/`x64`/`cfg`）**严格维持零第三方依赖**（并行走 `ParExecutor` trait + `std::thread::scope`，位标志手写 `u16`） | 中端与后端开发构建并行化；零外部依赖拖慢冷编译；中端绝不会偷偷引入 x64 寄存器/帧假设 |
 | **`kfrc-cfg-ir` 零优化启发式、零全程序状态** | 把 `abi.rs` 移入 `kfrc-cfg-opt::lowering`，把 `compute_module_fnattrs`/`MergeFunctions`/`SafeICF` 从 `summary.rs` 移入 `kfrc-cfg::program` | `kfrc-cfg-ir` 从 11.6K 瘦身为核心 IR + Builder + Verifier + Interpreter，变更频率骤降 |
 | **`kfrc-cfg::program` 独占全程序符号图** | 所有跨函数/跨 crate 集合收口到 `ProgramGraph`，`rustc_codegen_kfrc` 只负责提供本地 `InMemCrateUnit` 与上游依赖清单 | 根治 18+ 散装集合同步漏改引发的链接错误，且无需多拆一层薄门面 crate |
@@ -238,4 +238,4 @@ members = [
 exclude = ["crates/rustc_codegen_kfrc", "crates/rustc_codegen_llvm_profile"]
 ```
 
-> **零双套 IR 断层、零重命名风暴**：仅 Stage 0 抽出 `kfrc-cfg-regalloc`，其余 crate 全程原位演进，每一步 `cargo test` 与 `rustc_codegen_kfrc` 均无缝衔接。
+> **零双套 IR 断层、零重命名风暴**：仅 Stage 0 抽出 `kfrc-cfg-regalloc`，其余 crate 全程原位演进，每一步 `cargo test --workspace` 与固定工具链下的 `crates/rustc_codegen_kfrc` 测试均无缝衔接。
