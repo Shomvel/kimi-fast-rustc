@@ -326,7 +326,11 @@ pub fn select_instructions(func: &Function) -> MFunc {
 
 
 mod block;
+mod call;
+mod inline_asm;
 mod inst;
+mod mem;
+mod terminator;
 mod int128;
 mod simd;
 mod slots;

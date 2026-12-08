@@ -7,12 +7,9 @@
 //!   to stack slots; they are rematerialized directly via `MovImm` when evicted.
 //! - Resolves `MInst::ParallelCopy` cleanly (including register swap cycles via scratch `R11`).
 
-mod peephole;
-mod post_cfg;
 mod rewrite;
 
-pub(crate) use self::peephole::peephole_phys_block;
-pub(crate) use self::post_cfg::{eliminate_dead_spill_stores, post_alloc_cfg_cleanup};
+pub(crate) use crate::post_ra::{eliminate_dead_spill_stores, peephole_phys_block, post_alloc_cfg_cleanup};
 use self::rewrite::{coalesce_block_parallel_copies, needs_r10_scratch, rewrite_inst};
 
 

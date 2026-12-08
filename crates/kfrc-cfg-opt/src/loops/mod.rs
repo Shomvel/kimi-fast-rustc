@@ -19,8 +19,11 @@
 //!      same path -> reuses `ptr` in place with zero allocator calls!
 
 mod autovec;
+pub mod bump;
+pub mod heap_opt;
 mod idiom;
 mod licm_bce;
+pub mod peel;
 mod promote;
 mod unroll;
 

@@ -31,7 +31,7 @@ fi
 
 # 2. Zero allow(dead_code) and zero FORGE_ production env vars in kfrc-cfg-regalloc
 check_absent "kfrc-cfg-regalloc zero allow(dead_code)" 'allow\(dead_code\)' crates/kfrc-cfg-regalloc/src/
-check_absent "kfrc-cfg-regalloc zero production FORGE_ env vars" 'FORGE_' crates/kfrc-cfg-regalloc/src/lib.rs crates/kfrc-cfg-regalloc/src/reg.rs crates/kfrc-cfg-regalloc/src/moves.rs crates/kfrc-cfg-regalloc/src/regalloc.rs
+check_absent "kfrc-cfg-regalloc zero production FORGE_ env vars" 'FORGE_' crates/kfrc-cfg-regalloc/src/*.rs
 
 # 3. Every workspace package inherits [lints] workspace = true
 for manifest in Cargo.toml crates/kfrc-body/Cargo.toml crates/kfrc-cfg-regalloc/Cargo.toml crates/kfrc-cfg-ir/Cargo.toml crates/kfrc-cfg-opt/Cargo.toml crates/kfrc-cfg-x64/Cargo.toml crates/kfrc-cfg/Cargo.toml crates/kfrc-object/Cargo.toml; do

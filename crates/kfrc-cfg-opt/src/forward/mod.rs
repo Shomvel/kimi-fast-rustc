@@ -17,6 +17,7 @@
 //!    `write_may_clobber_read(writer, reader, escape_state)`.
 //! 6. **Branch/Switch Folding, Jump Threading of Trivial Blocks, Cold TailMerge, and Linear DCE**.
 
+mod block_param_opt;
 mod cfg_simplify;
 mod inline;
 mod path_mem;
@@ -24,6 +25,7 @@ mod reduce;
 mod sroa;
 
 pub use self::cfg_simplify::{cleanup_layout_cfg, merge_linear_blocks};
+use self::block_param_opt::*;
 use self::cfg_simplify::*;
 use self::inline::*;
 use self::path_mem::*;

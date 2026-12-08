@@ -2,20 +2,20 @@
 
 #![forbid(unsafe_code)]
 
-pub mod asm;
-pub mod encode;
+pub mod codegen;
 pub mod eval;
-pub mod inline_asm_encode;
 pub mod isel;
 pub mod mir;
+pub mod post_ra;
+pub mod ra_bridge;
 pub mod regalloc;
-pub mod runtime;
-mod shrink_wrap;
 pub mod wimmer;
+
+pub use codegen::{asm, encode, inline_asm_encode, runtime};
 
 use kfrc_body::EncodedFunction;
 
-use crate::encode::encode_x86_64;
+use crate::codegen::encode::encode_x86_64;
 use crate::isel::{MFunc, select_instructions};
 use crate::regalloc::{RegAllocStats, allocate_registers};
 use kfrc_cfg_ir::ir::Function;

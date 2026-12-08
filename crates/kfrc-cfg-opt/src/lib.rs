@@ -20,6 +20,7 @@ pub mod loop_ext;
 pub mod loops;
 pub mod memcpyopt;
 pub mod module_opt;
+pub mod reducers;
 pub mod scalar_ext;
 pub mod slp;
 pub(crate) mod util;
