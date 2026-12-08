@@ -180,3 +180,5 @@ pub fn lower_sir_to_lir(sir: SirFunction) -> LirFunction;
 经 `lower_sir_to_lir` → 3 步 `post_lir` 后的 `LirFunction` 依次流经：
 1. `kfrc-cfg::program` 模块级 L-IR 优化：`merge_parameterized_functions`（`ShapeKey`/`CanonView`）与 `run_module_fastpath`；
 2. `kfrc-cfg-x64`：纯 `isel` → `Wimmer` → `post_ra` → `encode`。
+
+> **显式类型校验与历史暗桩补充**：`verify_sir`/`verify_lir` 需同步强化的 6 类显式 Bank/`TyId`/`Float`/`inst_flags` 不变量，以及 `remap_ty` 补拷 `unions`/`maybe_uninit`、`VariantPayload`/`Field` 偏移修复、`lattice.rs:787` `Bitmask*` 等按 Stage 索引的清雷项详见 [known-landmines.md](known-landmines.md)。
