@@ -555,7 +555,33 @@ impl TypeOracle for RecordedTypes {
     }
 
     fn size_align(&self, ty: TyId) -> Option<SizeAlign> {
-        self.layouts.get(ty.0 as usize).copied().flatten()
+        if let Some(sa) = self.layouts.get(ty.0 as usize).copied().flatten() {
+            return Some(sa);
+        }
+        // Fallback for primitive shapes interned directly into `self.table` without explicit
+        // `layouts` entry so narrow primitives (e.g. `bool`, `u8`, `u16`, `u32`) NEVER silently
+        // default to 8 bytes in downstream codegen!
+        match self.table.shape(ty) {
+            TypeShape::Unit | TypeShape::Never => Some(SizeAlign { size: 0, align: 1 }),
+            TypeShape::Bool => Some(SizeAlign { size: 1, align: 1 }),
+            TypeShape::Char => Some(SizeAlign { size: 4, align: 4 }),
+            TypeShape::Int { width, .. } => {
+                let bytes = u64::from(width.bits(64) / 8);
+                Some(SizeAlign {
+                    size: bytes,
+                    align: bytes,
+                })
+            }
+            TypeShape::Float { bits } => {
+                let bytes = u64::from(*bits / 8);
+                Some(SizeAlign {
+                    size: bytes,
+                    align: bytes,
+                })
+            }
+            TypeShape::PlaceAddress { .. } => Some(SizeAlign { size: 8, align: 8 }),
+            _ => None,
+        }
     }
 
     fn describe(&self, ty: TyId) -> String {

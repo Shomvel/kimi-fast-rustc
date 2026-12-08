@@ -28,6 +28,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             | MInst::LoadXmm128 { mem, .. }
             | MInst::LoadVecWide { mem, .. }
             | MInst::Store { mem, .. }
+            | MInst::AtomicStore { mem, .. }
             | MInst::StoreXmm128 { mem, .. }
             | MInst::StoreVecWide { mem, .. }
             | MInst::StoreImm { mem, .. }
@@ -47,6 +48,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             matches!(
                 i,
                 MInst::LoadVecWide { .. }
+                    | MInst::BroadcastVec256 { .. }
                     | MInst::StoreVecWide { .. }
                     | MInst::MovVecWide { .. }
                     | MInst::SimdWideXmm { .. }
@@ -61,18 +63,35 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     // Pushing an ODD number (1, 3, 5) of callee-saved regs ALREADY aligns `rsp` to 16B!
     let need_no_rbp_align =
         !needs_rbp_frame && mfunc.has_calls && (mfunc.used_callee_saved.len() % 2 == 0);
+    let has_prologue = needs_rbp_frame || has_cs || need_no_rbp_align;
+
+    // Stage 3 ①: Lightweight Shrink-Wrapping (`encode.rs`).
+    // When `bb0` guards an immediate frame-free fast return (`Ret` or `TailCallDirect`) that
+    // touches zero callee-saved regs / `rbp` / `rsp` / calls, defer the prologue into the sole
+    // slow-path entry block so fast-path calls execute with 0 `push`/`pop` and 0 stack frame!
+    let shrink_wrap: Option<ShrinkWrapPlan> = if has_prologue
+        && !uses_wide_vec
+        && mfunc.blocks.len() >= 2
+        && !crate::opt::PassEnv::get().is_disabled("shrink_wrap")
+    {
+        detect_lightweight_shrink_wrap(mfunc)
+    } else {
+        None
+    };
+    let fast_no_epilogue_bi = shrink_wrap.as_ref().map(|p| p.fast_bi);
+    let prologue_at_bi = shrink_wrap.as_ref().map(|p| p.prologue_bi);
 
     // Shared Single Epilogue: when the epilogue is multi-byte (`>= 4B`) and the function
-    // has >= 2 `Ret` instructions, emit the full epilogue ONCE at the last `Ret` and emit a
-    // compact 2-byte `jmp rel8` at every earlier `Ret`!
+    // has >= 2 epilogue-bearing `Ret` instructions, emit the full epilogue ONCE at the last
+    // epilogue-bearing `Ret` and emit a compact 2-byte `jmp rel8` at every earlier `Ret`!
     const SHARED_EPILOGUE_LABEL: u32 = u32::MAX - 1;
     let mut ret_count = 0usize;
     let mut branch_count = 0usize;
-    for block in &mfunc.blocks {
+    for (bi, block) in mfunc.blocks.iter().enumerate() {
         for inst in &block.insts {
             if matches!(inst, MInst::Jmp { .. } | MInst::Jcc { .. }) {
                 branch_count += 1;
-            } else if matches!(inst, MInst::Ret { .. }) {
+            } else if matches!(inst, MInst::Ret { .. }) && Some(bi) != fast_no_epilogue_bi {
                 ret_count += 1;
             }
         }
@@ -160,52 +179,101 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         let mut branch_idx = 0usize;
         let mut rets_seen = 0usize;
 
-        // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
-        if needs_rbp_frame {
-            emit_push(&mut bytes, PReg::Rbp);
-            emit_mov_rr(&mut bytes, PReg::Rbp, PReg::Rsp);
-            let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
-            let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
-                mfunc.total_frame_bytes
-            } else {
-                mfunc.total_frame_bytes + 8
-            };
-            if sub_bytes > 0 {
-                emit_sub_rsp_imm(&mut bytes, sub_bytes as i32);
-            }
-            for &cs in &mfunc.used_callee_saved {
-                emit_push(&mut bytes, cs);
-            }
-        } else {
-            if has_cs {
+        let emit_prologue_body = |bytes: &mut Vec<u8>| {
+            if needs_rbp_frame {
+                emit_push(bytes, PReg::Rbp);
+                emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
+                let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
+                let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
+                    mfunc.total_frame_bytes
+                } else {
+                    mfunc.total_frame_bytes + 8
+                };
+                if sub_bytes > 0 {
+                    emit_sub_rsp_imm(bytes, sub_bytes as i32);
+                }
                 for &cs in &mfunc.used_callee_saved {
-                    emit_push(&mut bytes, cs);
+                    emit_push(bytes, cs);
+                }
+            } else {
+                if has_cs {
+                    for &cs in &mfunc.used_callee_saved {
+                        emit_push(bytes, cs);
+                    }
+                }
+                if need_no_rbp_align {
+                    emit_push(bytes, PReg::Rax);
                 }
             }
-            if need_no_rbp_align {
-                emit_push(&mut bytes, PReg::Rax);
-            }
+        };
+
+        // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
+        if prologue_at_bi.is_none() {
+            emit_prologue_body(&mut bytes);
         }
 
         for (bi, block) in mfunc.blocks.iter().enumerate() {
             if align_loop_header[bi] {
-                let rem = bytes.len() & 15;
+                let is_simd_loop = block.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        MInst::Simd128Xmm { .. }
+                            | MInst::LoadXmm128 { .. }
+                            | MInst::StoreXmm128 { .. }
+                            | MInst::SimdWideXmm { .. }
+                            | MInst::LoadVecWide { .. }
+                            | MInst::BroadcastVec256 { .. }
+                    )
+                });
+                let want_align =
+                    if is_simd_loop && block.loop_depth == max_loop_depth && block.insts.len() <= 24 {
+                        32usize
+                    } else {
+                        16usize
+                    };
+                let rem = bytes.len() & (want_align - 1);
                 if rem != 0 {
-                    let pad = 16 - rem;
+                    let pad = want_align - rem;
                     if pad <= 8 || block.loop_depth == max_loop_depth {
                         emit_nop_padding(&mut bytes, pad);
                     }
                 }
             }
             label_offsets.insert(block.label, bytes.len());
+            if prologue_at_bi == Some(bi) {
+                emit_prologue_body(&mut bytes);
+                if let Some(ref sw) = shrink_wrap {
+                    for &(cs, arg) in &sw.sunk_entry_moves {
+                        emit_mov_rr(&mut bytes, cs, arg);
+                    }
+                }
+            }
+            let sw_skip_prefix = if bi == 0 {
+                shrink_wrap.as_ref().map_or(0, |p| p.sunk_entry_moves.len())
+            } else {
+                0
+            };
+            let sw_remap_buf: Vec<MInst>;
+            let block_insts: &[MInst] = if bi == 0
+                && let Some(ref sw) = shrink_wrap
+                && !sw.sunk_entry_moves.is_empty()
+            {
+                sw_remap_buf = block.insts[sw_skip_prefix..]
+                    .iter()
+                    .map(|i| remap_shrinkwrap_inst(i, &sw.sunk_entry_moves))
+                    .collect();
+                &sw_remap_buf
+            } else {
+                &block.insts
+            };
             // Compute exact per-instruction flag liveness backward so `MovImm(0)` (`xor`) and
             // `MovImm(-1)` (`or -1`) NEVER clobber live EFLAGS before `CMov`/`SetCc`/`Jcc`!
-            let n_insts = block.insts.len();
+            let n_insts = block_insts.len();
             let mut flags_live = vec![false; n_insts];
             let mut live_f = false;
             for i in (0..n_insts).rev() {
                 flags_live[i] = live_f;
-                match block.insts[i] {
+                match block_insts[i] {
                     MInst::CMov { .. }
                     | MInst::SetCc { .. }
                     | MInst::Jcc { .. }
@@ -239,7 +307,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     _ => {}
                 }
             }
-            for (inst_idx, inst) in block.insts.iter().enumerate() {
+            for (inst_idx, inst) in block_insts.iter().enumerate() {
                 match inst {
                 MInst::MovImm { dst, imm } => {
                     let d = phys(*dst);
@@ -723,7 +791,13 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         }
                     }
                 }
-                MInst::Store { mem, src, bytes: w } => {
+                MInst::Store { mem, src, bytes: w }
+                | MInst::AtomicStore {
+                    mem,
+                    src,
+                    bytes: w,
+                    ..
+                } => {
                     let s = phys(*src);
                     match *w {
                         1 => {
@@ -741,6 +815,9 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         _ => {
                             emit_mem_op(&mut bytes, true, &[0x89], s as u8, *mem);
                         }
+                    }
+                    if matches!(inst, MInst::AtomicStore { seq_cst: true, .. }) {
+                        bytes.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
                     }
                 }
                 MInst::StoreImm {
@@ -826,7 +903,9 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     if uses_wide_vec {
                         bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
                     }
-                    emit_epilogue_body(&mut bytes, true);
+                    if Some(bi) != fast_no_epilogue_bi {
+                        emit_epilogue_body(&mut bytes, true);
+                    }
                     bytes.push(0xE9);
                     let patch = bytes.len() as u64;
                     bytes.extend_from_slice(&0i32.to_le_bytes());
@@ -904,6 +983,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     bytes.push(modrm(3, 4, t as u8));
                 }
                 MInst::Ret { .. } => {
+                    if Some(bi) == fast_no_epilogue_bi {
+                        bytes.push(0xC3); // bare shrink-wrapped fast-path `ret`!
+                        continue;
+                    }
                     rets_seen += 1;
                     if share_epilogue && rets_seen < ret_count {
                         let is_long = use_long_branch[branch_idx];
@@ -1268,31 +1351,69 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     bytes.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
                 }
                 MInst::MovToXmm { xmm, src, is_f32 } => {
-                    emit_mov_xmm_from_gpr(&mut bytes, *xmm, phys(*src), *is_f32);
+                    if uses_wide_vec {
+                        emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x6E, *xmm, 0, phys(*src) as u8);
+                    } else {
+                        emit_mov_xmm_from_gpr(&mut bytes, *xmm, phys(*src), *is_f32);
+                    }
                 }
                 MInst::MovHiToXmm { xmm, src } => {
-                    emit_mov_xmm_from_gpr(&mut bytes, 2, phys(*src), false);
-                    emit_punpcklqdq(&mut bytes, *xmm, 2);
+                    if uses_wide_vec {
+                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x6E, 2, 0, phys(*src) as u8);
+                        emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6C, *xmm, *xmm, 2);
+                    } else {
+                        emit_mov_xmm_from_gpr(&mut bytes, 2, phys(*src), false);
+                        emit_punpcklqdq(&mut bytes, *xmm, 2);
+                    }
                 }
                 MInst::MovFromXmm { dst, xmm, is_f32 } => {
-                    emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), *xmm, *is_f32);
+                    if uses_wide_vec {
+                        emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x7E, *xmm, 0, phys(*dst) as u8);
+                    } else {
+                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), *xmm, *is_f32);
+                    }
                 }
                 MInst::MovHiFromXmm { dst, xmm } => {
-                    emit_movhlps(&mut bytes, 2, *xmm);
-                    emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), 2, false);
+                    if uses_wide_vec {
+                        emit_vex_rr(&mut bytes, 1, 0, 0, 0, 0x12, 2, 2, *xmm);
+                        emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x7E, 2, 0, phys(*dst) as u8);
+                    } else {
+                        emit_movhlps(&mut bytes, 2, *xmm);
+                        emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), 2, false);
+                    }
                 }
                 MInst::MovXmm { dst, src } => {
                     if *dst != *src {
-                        emit_sse_rr(&mut bytes, 0x66, &[0x0F, 0x6F], *dst, *src);
+                        if uses_wide_vec {
+                            emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6F, *dst, 0, *src);
+                        } else {
+                            emit_sse_rr(&mut bytes, 0x66, &[0x0F, 0x6F], *dst, *src);
+                        }
                     }
                 }
                 MInst::LoadXmm128 { xmm, mem } => {
-                    bytes.push(0xF3);
-                    emit_mem_op(&mut bytes, false, &[0x0F, 0x6F], *xmm, *mem);
+                    if uses_wide_vec {
+                        // VEX.128.F3.0F.WIG 6F /r: vmovdqu xmm, [mem] (avoids 70-cycle AVX-SSE stall!)
+                        emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x6F, *xmm, 0, *mem);
+                    } else {
+                        bytes.push(0xF3);
+                        emit_mem_op(&mut bytes, false, &[0x0F, 0x6F], *xmm, *mem);
+                    }
                 }
                 MInst::StoreXmm128 { mem, xmm } => {
-                    bytes.push(0xF3);
-                    emit_mem_op(&mut bytes, false, &[0x0F, 0x7F], *xmm, *mem);
+                    if uses_wide_vec {
+                        // VEX.128.F3.0F.WIG 7F /r: vmovdqu [mem], xmm (avoids 70-cycle AVX-SSE stall!)
+                        emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x7F, *xmm, 0, *mem);
+                    } else {
+                        bytes.push(0xF3);
+                        emit_mem_op(&mut bytes, false, &[0x0F, 0x7F], *xmm, *mem);
+                    }
+                }
+                MInst::BroadcastVec256 { dst, src } => {
+                    // VEX.128.66.0F.W0 6E /r: vmovd xmm_dst, src32
+                    emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6E, *dst, 0, phys(*src) as u8);
+                    // VEX.256.66.0F38.W0 78 /r: vpbroadcastb ymm_dst, xmm_dst
+                    emit_vex_rr(&mut bytes, 2, 1, 0, 1, 0x78, *dst, 0, *dst);
                 }
                 MInst::LoadVecWide { reg, mem, is_512 } => {
                     if *is_512 {
@@ -1456,12 +1577,405 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
     }
 
+    let align = if mfunc.blocks.first().is_some_and(|b| b.is_cold) {
+        16
+    } else {
+        fn_align()
+    };
     EncodedFunction {
         symbol: mfunc.symbol.clone(),
         bytes,
-        align: 16,
+        align,
         relocations,
     }
+}
+
+/// Configurable universal function alignment (default `32` bytes per blueprint Stage 1 ①;
+/// override with `KFRC_FN_ALIGN=16|32|64` for L2/L3 ablation).
+#[inline]
+fn fn_align() -> u64 {
+    static ALIGN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ALIGN.get_or_init(|| {
+        std::env::var("KFRC_FN_ALIGN")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&a| a.is_power_of_two() && (16..=64).contains(&a))
+            .unwrap_or(32)
+    })
+}
+
+/// Inspect whether `inst` is safe to execute BEFORE the function prologue (touches zero
+/// callee-saved regs, `rbp`, `rsp`, stack slots, calls, or indirect control transfers).
+fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
+    let reg_ok = |r: Reg| -> bool {
+        match r {
+            Reg::Phys(pr) => {
+                pr != PReg::Rbp && pr != PReg::Rsp && !used_cs.contains(&pr)
+            }
+            Reg::Virt(_) => false,
+        }
+    };
+    let mem_ok = |m: &MemOp| -> bool {
+        reg_ok(m.base) && m.index.is_none_or(|(ix, _)| reg_ok(ix))
+    };
+    match inst {
+        MInst::Mov { dst, src }
+        | MInst::Mov32 { dst, src }
+        | MInst::UnaryNeg { dst, src, .. }
+        | MInst::UnaryNot { dst, src, .. }
+        | MInst::BitOp { dst, src, .. }
+        | MInst::Bswap { dst, src, .. }
+        | MInst::RotateImm { dst, src, .. } => reg_ok(*dst) && reg_ok(*src),
+        MInst::MovImm { dst, .. }
+        | MInst::LeaSymbol { dst, .. }
+        | MInst::SetCc { dst, .. }
+        | MInst::MovFromXmm { dst, .. }
+        | MInst::MovHiFromXmm { dst, .. } => reg_ok(*dst),
+        MInst::MovToXmm { src, .. } | MInst::MovHiToXmm { src, .. } => reg_ok(*src),
+        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
+            reg_ok(*dst) && reg_ok(*lhs)
+        }
+        MInst::AluRR { dst, lhs, rhs, .. }
+        | MInst::AdcRR { dst, lhs, rhs }
+        | MInst::MulHi { dst, lhs, rhs, .. }
+        | MInst::ShrdImm { dst, lo: lhs, hi: rhs, .. }
+        | MInst::RotateCl { dst, src: lhs, cnt: rhs, .. } => {
+            reg_ok(*dst) && reg_ok(*lhs) && reg_ok(*rhs)
+        }
+        MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
+            reg_ok(*dst_lo) && carry.is_none_or(reg_ok) && reg_ok(*lhs) && reg_ok(*rhs)
+        }
+        MInst::AluOverflow { dst, ovf, lhs, rhs, .. } => {
+            reg_ok(*dst) && reg_ok(*ovf) && reg_ok(*lhs) && reg_ok(*rhs)
+        }
+        MInst::CmpRR { lhs, rhs, .. } => reg_ok(*lhs) && reg_ok(*rhs),
+        MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => reg_ok(*lhs),
+        MInst::CMov { dst, src, fallback, .. } => {
+            reg_ok(*dst) && reg_ok(*src) && reg_ok(*fallback)
+        }
+        MInst::Lea { dst, mem }
+        | MInst::Load { dst, mem, .. }
+        | MInst::AtomicLoad { dst, mem, .. } => reg_ok(*dst) && mem_ok(mem),
+        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
+            mem_ok(mem) && reg_ok(*src)
+        }
+        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => mem_ok(mem),
+        MInst::CmpRM { reg, mem, .. } => reg_ok(*reg) && mem_ok(mem),
+        MInst::AluRM { dst, mem, .. } => reg_ok(*dst) && mem_ok(mem),
+        MInst::Jcc { .. } | MInst::Ret { .. } => true,
+        MInst::TailCallDirect { args, .. } => args.iter().all(|&r| reg_ok(r)),
+        _ => false,
+    }
+}
+
+struct ShrinkWrapPlan {
+    fast_bi: usize,
+    prologue_bi: usize,
+    /// Prefix `mov arg, cs` instructions hoisted out of `bb0` and sunk right after the
+    /// slow-path prologue at `prologue_bi` (with `cs` reads in `bb0` rewritten to `arg`).
+    sunk_entry_moves: Vec<(PReg, PReg)>,
+}
+
+fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MInst {
+    let map_r = |r: Reg| -> Reg {
+        if let Reg::Phys(pr) = r
+            && let Some(&(_, arg)) = sunk.iter().find(|&&(cs, _)| cs == pr)
+        {
+            return Reg::Phys(arg);
+        }
+        r
+    };
+    let map_m = |m: MemOp| -> MemOp {
+        MemOp {
+            base: map_r(m.base),
+            index: m.index.map(|(ix, sc)| (map_r(ix), sc)),
+            disp: m.disp,
+        }
+    };
+    let mut out = inst.clone();
+    match &mut out {
+        MInst::Mov { dst, src }
+        | MInst::Mov32 { dst, src }
+        | MInst::UnaryNeg { dst, src, .. }
+        | MInst::UnaryNot { dst, src, .. }
+        | MInst::BitOp { dst, src, .. }
+        | MInst::Bswap { dst, src, .. }
+        | MInst::RotateImm { dst, src, .. } => {
+            *dst = map_r(*dst);
+            *src = map_r(*src);
+        }
+        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
+            *dst = map_r(*dst);
+            *lhs = map_r(*lhs);
+        }
+        MInst::AluRR { dst, lhs, rhs, .. }
+        | MInst::AdcRR { dst, lhs, rhs }
+        | MInst::MulHi { dst, lhs, rhs, .. }
+        | MInst::ShrdImm { dst, lo: lhs, hi: rhs, .. }
+        | MInst::RotateCl { dst, src: lhs, cnt: rhs, .. } => {
+            *dst = map_r(*dst);
+            *lhs = map_r(*lhs);
+            *rhs = map_r(*rhs);
+        }
+        MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
+            *dst_lo = map_r(*dst_lo);
+            if let Some(c) = carry {
+                *c = map_r(*c);
+            }
+            *lhs = map_r(*lhs);
+            *rhs = map_r(*rhs);
+        }
+        MInst::AluOverflow { dst, ovf, lhs, rhs, .. } => {
+            *dst = map_r(*dst);
+            *ovf = map_r(*ovf);
+            *lhs = map_r(*lhs);
+            *rhs = map_r(*rhs);
+        }
+        MInst::CmpRR { lhs, rhs, .. } => {
+            *lhs = map_r(*lhs);
+            *rhs = map_r(*rhs);
+        }
+        MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
+            *lhs = map_r(*lhs);
+        }
+        MInst::CMov { dst, src, fallback, .. } => {
+            *dst = map_r(*dst);
+            *src = map_r(*src);
+            *fallback = map_r(*fallback);
+        }
+        MInst::Lea { dst, mem }
+        | MInst::Load { dst, mem, .. }
+        | MInst::AtomicLoad { dst, mem, .. } => {
+            *dst = map_r(*dst);
+            *mem = map_m(*mem);
+        }
+        MInst::Store { mem, src, .. } => {
+            *mem = map_m(*mem);
+            *src = map_r(*src);
+        }
+        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => {
+            *mem = map_m(*mem);
+        }
+        MInst::CmpRM { reg, mem, .. } => {
+            *reg = map_r(*reg);
+            *mem = map_m(*mem);
+        }
+        MInst::AluRM { dst, mem, .. } => {
+            *dst = map_r(*dst);
+            *mem = map_m(*mem);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Inspect whether `inst` writes to any physical register in `forbidden`.
+fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
+    let hit = |r: Reg| matches!(r, Reg::Phys(pr) if forbidden.contains(&pr));
+    match inst {
+        MInst::Mov { dst, .. }
+        | MInst::Mov32 { dst, .. }
+        | MInst::MovImm { dst, .. }
+        | MInst::LeaSymbol { dst, .. }
+        | MInst::Lea { dst, .. }
+        | MInst::Load { dst, .. }
+        | MInst::AtomicLoad { dst, .. }
+        | MInst::AluRI { dst, .. }
+        | MInst::AluRR { dst, .. }
+        | MInst::AluRM { dst, .. }
+        | MInst::AdcRI { dst, .. }
+        | MInst::AdcRR { dst, .. }
+        | MInst::UnaryNeg { dst, .. }
+        | MInst::UnaryNot { dst, .. }
+        | MInst::BitOp { dst, .. }
+        | MInst::Bswap { dst, .. }
+        | MInst::RotateImm { dst, .. }
+        | MInst::RotateCl { dst, .. }
+        | MInst::ShrdImm { dst, .. }
+        | MInst::MulHi { dst, .. }
+        | MInst::SetCc { dst, .. }
+        | MInst::CMov { dst, .. }
+        | MInst::MovFromXmm { dst, .. }
+        | MInst::MovHiFromXmm { dst, .. } => hit(*dst),
+        MInst::AddCarry { dst_lo, carry, .. } => hit(*dst_lo) || carry.is_some_and(hit),
+        MInst::AluOverflow { dst, ovf, .. } => hit(*dst) || hit(*ovf),
+        MInst::CmpRR { .. }
+        | MInst::CmpRI { .. }
+        | MInst::TestRI { .. }
+        | MInst::CmpRM { .. }
+        | MInst::CmpMI { .. }
+        | MInst::Store { .. }
+        | MInst::StoreImm { .. }
+        | MInst::Jcc { .. }
+        | MInst::Ret { .. }
+        | MInst::TailCallDirect { .. } => false,
+        _ => true,
+    }
+}
+
+/// Detect single-branch entry fast-return shrink-wrapping (including sinking entry `mov arg, cs`
+/// copies into the slow-path prologue!).
+fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrapPlan> {
+    let n = mfunc.blocks.len();
+    if n < 2 {
+        return None;
+    }
+    let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        lbl_to_bi.insert(b.label, bi);
+    }
+    let mut in_edges = vec![0u32; n];
+    for b in &mfunc.blocks {
+        for inst in &b.insts {
+            match inst {
+                MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                    if let Some(&tbi) = lbl_to_bi.get(target) {
+                        in_edges[tbi] += 1;
+                    }
+                }
+                MInst::JumpTable { targets, .. } => {
+                    for t in targets {
+                        if let Some(&tbi) = lbl_to_bi.get(t) {
+                            in_edges[tbi] += 2;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_edges[0] != 0 {
+        return None;
+    }
+    let b0 = &mfunc.blocks[0];
+    let Some(MInst::Jcc { target: jcc_tgt, .. }) = b0.insts.last() else {
+        return None;
+    };
+    let &jcc_bi = lbl_to_bi.get(jcc_tgt)?;
+    if jcc_bi <= 1 || in_edges[1] != 0 {
+        return None;
+    }
+
+    // Peel leading `mov arg, cs` parameter-save moves at the start of `bb0` so they can be sunk
+    // into the slow-path prologue after `push cs`!
+    let mut sunk_entry_moves: Vec<(PReg, PReg)> = Vec::new();
+    let mut sunk_args: Vec<PReg> = Vec::new();
+    for inst in &b0.insts {
+        if let MInst::Mov {
+            dst: Reg::Phys(cs),
+            src: Reg::Phys(arg),
+        } = *inst
+            && mfunc.used_callee_saved.contains(&cs)
+            && cs != PReg::Rbp
+            && cs != PReg::Rsp
+            && arg != PReg::Rbp
+            && arg != PReg::Rsp
+            && !mfunc.used_callee_saved.contains(&arg)
+            && !sunk_entry_moves.iter().any(|&(c, _)| c == cs)
+        {
+            sunk_entry_moves.push((cs, arg));
+            if !sunk_args.contains(&arg) {
+                sunk_args.push(arg);
+            }
+        } else {
+            break;
+        }
+    }
+    let prefix_len = sunk_entry_moves.len();
+    if prefix_len >= b0.insts.len() {
+        return None;
+    }
+    let rem_b0 = &b0.insts[prefix_len..];
+    for (i, inst) in rem_b0.iter().enumerate() {
+        if i + 1 < rem_b0.len()
+            && matches!(
+                inst,
+                MInst::Jmp { .. }
+                    | MInst::Jcc { .. }
+                    | MInst::JumpTable { .. }
+                    | MInst::Ret { .. }
+                    | MInst::TailCallDirect { .. }
+                    | MInst::Trap
+            )
+        {
+            return None;
+        }
+        // Any remaining instruction in `bb0` must not overwrite sunk `arg` regs or sunk `cs` regs,
+        // and after substituting `cs -> arg`, must be completely shrink-wrap safe!
+        if !sunk_args.is_empty() && inst_writes_any(inst, &sunk_args) {
+            return None;
+        }
+        if !sunk_entry_moves.is_empty()
+            && inst_writes_any(inst, &mfunc.used_callee_saved)
+        {
+            return None;
+        }
+        let check_inst = if sunk_entry_moves.is_empty() {
+            inst.clone()
+        } else {
+            remap_shrinkwrap_inst(inst, &sunk_entry_moves)
+        };
+        if !inst_is_shrinkwrap_safe(&check_inst, &mfunc.used_callee_saved) {
+            return None;
+        }
+    }
+    let is_fast_exit_block = |bi: usize| -> bool {
+        let blk = &mfunc.blocks[bi];
+        if !matches!(
+            blk.insts.last(),
+            Some(MInst::Ret { .. } | MInst::TailCallDirect { .. })
+        ) {
+            return false;
+        }
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if i + 1 < blk.insts.len()
+                && matches!(
+                    inst,
+                    MInst::Jmp { .. }
+                        | MInst::Jcc { .. }
+                        | MInst::JumpTable { .. }
+                        | MInst::Ret { .. }
+                        | MInst::TailCallDirect { .. }
+                        | MInst::Trap
+                )
+            {
+                return false;
+            }
+            if !inst_is_shrinkwrap_safe(inst, &mfunc.used_callee_saved) {
+                return false;
+            }
+        }
+        true
+    };
+    let prev_falls_through = |target_bi: usize| -> bool {
+        !matches!(
+            mfunc.blocks[target_bi - 1].insts.last(),
+            Some(
+                MInst::Jmp { .. }
+                    | MInst::Ret { .. }
+                    | MInst::TailCallDirect { .. }
+                    | MInst::Trap
+                    | MInst::JumpTable { .. }
+            )
+        )
+    };
+    // Shape A: `bb0` falls through to slow `bb1`, `Jcc` jumps to sole-entry `fast_bi = jcc_bi`.
+    if in_edges[jcc_bi] == 1 && is_fast_exit_block(jcc_bi) && !prev_falls_through(jcc_bi) {
+        return Some(ShrinkWrapPlan {
+            fast_bi: jcc_bi,
+            prologue_bi: 1,
+            sunk_entry_moves,
+        });
+    }
+    // Shape B: `bb0` falls through to fast `bb1`, `Jcc` jumps to sole-entry slow `prologue_bi = jcc_bi`.
+    if in_edges[jcc_bi] == 1 && is_fast_exit_block(1) && !prev_falls_through(jcc_bi) {
+        return Some(ShrinkWrapPlan {
+            fast_bi: 1,
+            prologue_bi: jcc_bi,
+            sunk_entry_moves,
+        });
+    }
+    None
 }
 
 fn emit_bit_op(
@@ -2017,6 +2531,29 @@ fn emit_simd128_xmm(
             bytes.push(0x00);
         }
         Simd128Op::Splat64 => emit_sse_rr(bytes, 0x66, &[0x0F, 0x6C], dst, dst),
+        Simd128Op::Palignr(imm) => {
+            emit_sse_rr(bytes, 0x66, &[0x0F, 0x3A, 0x0F], dst, rhs);
+            bytes.push(imm);
+        }
+        Simd128Op::ShrU16Imm(imm) => {
+            emit_sse_rr(bytes, 0x66, &[0x0F, 0x71], 2, dst);
+            bytes.push(imm);
+        }
+        Simd128Op::Shl16Imm(imm) => {
+            emit_sse_rr(bytes, 0x66, &[0x0F, 0x71], 6, dst);
+            bytes.push(imm);
+        }
+        Simd128Op::ShrU32Imm(imm) => {
+            emit_sse_rr(bytes, 0x66, &[0x0F, 0x72], 2, dst);
+            bytes.push(imm);
+        }
+        Simd128Op::ShrU64Imm(imm) => {
+            emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 2, dst);
+            bytes.push(imm);
+        }
+        Simd128Op::Perm2x128(_) => {
+            unreachable!("Perm2x128 is only valid for 256-bit SimdWide")
+        }
     }
 }
 
@@ -2285,6 +2822,36 @@ fn emit_simd_wide_xmm(
         Simd128Op::Pclmul11 => {
             emit_256(3, 1, 0, 1, 0x44);
             bytes.push(0x11);
+        }
+        Simd128Op::Palignr(imm) => {
+            // VEX.256.66.0F3A.WIG 0F /r ib: VPALIGNR dst, lhs(hi), rhs/m256(lo), imm8
+            emit_256(3, 1, 0, 1, 0x0F);
+            bytes.push(imm);
+        }
+        Simd128Op::Perm2x128(imm) => {
+            // VEX.256.66.0F3A.W0 46 /r ib: VPERM2I128 dst, lhs, rhs/m256, imm8
+            emit_256(3, 1, 0, 1, 0x46);
+            bytes.push(imm);
+        }
+        Simd128Op::ShrU16Imm(imm) => {
+            // VEX.256.66.0F.WIG 71 /2 ib: VPSRLW dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x71, 2, dst, lhs);
+            bytes.push(imm);
+        }
+        Simd128Op::Shl16Imm(imm) => {
+            // VEX.256.66.0F.WIG 71 /6 ib: VPSLLW dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x71, 6, dst, lhs);
+            bytes.push(imm);
+        }
+        Simd128Op::ShrU32Imm(imm) => {
+            // VEX.256.66.0F.WIG 72 /2 ib: VPSRLD dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x72, 2, dst, lhs);
+            bytes.push(imm);
+        }
+        Simd128Op::ShrU64Imm(imm) => {
+            // VEX.256.66.0F.WIG 73 /2 ib: VPSRLQ dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x73, 2, dst, lhs);
+            bytes.push(imm);
         }
         _ => unreachable!("unsupported 256-bit SimdWide op: {op:?}"),
     }

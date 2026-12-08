@@ -1903,6 +1903,27 @@ impl<'a> BlockLowerCtx<'a> {
                             self.store_operand_to_addr(op, dst_addr, dst_ty, dst_alias)?;
                             return Ok(());
                         }
+                        Rvalue::SimdWide { bits, op, args }
+                            if *bits == 256 && *op == kfrc_body::Simd128Op::Splat8 && args.len() == 1 =>
+                        {
+                            let (dst_addr, dst_alias) = self.place_address(*place)?;
+                            let scalar_val = self.lower_operand(&args[0])?;
+                            let (start, len) =
+                                self.func.push_extra(&[dst_addr.0, scalar_val.0]);
+                            self.func.append_inst(
+                                self.bb,
+                                InstRec::new(
+                                    Opcode::SimdWide,
+                                    dst_alias,
+                                    crate::ir::encode_simd_wide(false, *op),
+                                    start,
+                                    len,
+                                ),
+                                self.unit_ty,
+                                ValueFact::Unknown,
+                            );
+                            return Ok(());
+                        }
                         Rvalue::SimdWide { bits, op, args } if !op.is_bitmask() && args.len() == 2 => {
                             let (dst_addr, dst_alias) = self.place_address(*place)?;
                             let (lhs_addr, _) = self.operand_address(&args[0])?;

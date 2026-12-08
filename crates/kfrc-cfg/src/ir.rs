@@ -330,6 +330,7 @@ pub struct StackSlotDecl {
 pub enum AtomicCallKind {
     Fence,
     Load { bytes: u8, signed: bool },
+    Store { bytes: u8, seq_cst: bool },
 }
 
 /// Target of a direct call in S-IR/L-IR.

@@ -74,11 +74,16 @@ use kfrc_object::SymbolBinding;
 
 pub struct KfrcCodegenBackend;
 
-struct OngoingCodegen {
-    modules: Vec<CompiledModule>,
-    allocator_module: Option<CompiledModule>,
-    crate_info: CrateInfo,
-    measurement: Option<profile::TotalMeasurement>,
+pub(crate) enum OngoingModules {
+    Ready(Vec<CompiledModule>),
+    Async(std::thread::JoinHandle<Result<Vec<CompiledModule>, String>>),
+}
+
+pub(crate) struct OngoingCodegen {
+    pub(crate) modules: OngoingModules,
+    pub(crate) allocator_module: Option<CompiledModule>,
+    pub(crate) crate_info: CrateInfo,
+    pub(crate) measurement: Option<profile::TotalMeasurement>,
 }
 
 impl CodegenBackend for KfrcCodegenBackend {
@@ -453,7 +458,7 @@ impl CodegenBackend for KfrcCodegenBackend {
             .clone()
             .unwrap_or_else(|| tcx.sess.target.cpu.to_string());
         Box::new(OngoingCodegen {
-            modules,
+            modules: OngoingModules::Ready(modules),
             allocator_module: allocator::codegen(tcx),
             crate_info: CrateInfo::new(tcx, target_cpu),
             measurement,
@@ -469,10 +474,17 @@ impl CodegenBackend for KfrcCodegenBackend {
         let ongoing = ongoing_codegen
             .downcast::<OngoingCodegen>()
             .expect("kfrc ongoing codegen");
+        let modules = match ongoing.modules {
+            OngoingModules::Ready(m) => m,
+            OngoingModules::Async(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err("kfrc-cfg: async codegen thread panicked".to_owned()))
+                .unwrap_or_else(|error| sess.dcx().fatal(error)),
+        };
         sess.dcx().abort_if_errors();
         let result = (
             CodegenResults {
-                modules: ongoing.modules,
+                modules,
                 allocator_module: ongoing.allocator_module,
                 crate_info: ongoing.crate_info,
             },

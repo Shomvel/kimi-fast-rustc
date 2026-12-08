@@ -36,6 +36,87 @@ pub enum LoopProfile {
     MultiOrLargeLoop,
 }
 
+/// Comparison predicate for a conditional fast-exit summary (Blueprint §4.1 ③).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FastExitCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl FastExitCmp {
+    #[inline]
+    pub fn invert(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+        }
+    }
+
+    #[inline]
+    pub fn swap(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    #[inline]
+    pub fn eval(self, a: u64, b: u64, signed: bool) -> bool {
+        if signed {
+            let (sa, sb) = (a as i64, b as i64);
+            match self {
+                Self::Eq => sa == sb,
+                Self::Ne => sa != sb,
+                Self::Lt => sa < sb,
+                Self::Le => sa <= sb,
+                Self::Gt => sa > sb,
+                Self::Ge => sa >= sb,
+            }
+        } else {
+            match self {
+                Self::Eq => a == b,
+                Self::Ne => a != b,
+                Self::Lt => a < b,
+                Self::Le => a <= b,
+                Self::Gt => a > b,
+                Self::Ge => a >= b,
+            }
+        }
+    }
+}
+
+/// Right-hand operand of a conditional fast-exit summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FastExitRhs {
+    Const(u64),
+    Param { idx: u8, word: Option<u8> },
+}
+
+/// Parameter-relation conditional fast-exit summary (Blueprint Stage 3 ③ / §4.1 ③):
+/// proves that if `op(param[lhs_param](.lhs_word), rhs)` holds at function entry,
+/// the callee executes zero side effects and immediately returns `Const(ret_val)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FastExitRule {
+    pub lhs_param: u8,
+    pub lhs_word: Option<u8>,
+    pub rhs: FastExitRhs,
+    pub op: FastExitCmp,
+    pub signed: bool,
+    pub ret_val: u64,
+}
+
 /// Lightweight summary computed in one linear pass over S-IR (used for on-the-fly
 /// partial-evaluation inlining, call-effect reasoning, and F14 cache keys).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -81,6 +162,8 @@ pub struct FunctionSummary {
     /// Joined interprocedural `ValueFact` across all return values (e.g., `Const`, `UnsignedRange`,
     /// `NonNull`, `KnownVariant`) propagated upward to callers at zero compile cost.
     pub return_fact: ValueFact,
+    /// Parameter-relation conditional fast-exit summary (`if lhs <cmp> rhs { return Const(v); }`).
+    pub fast_exit: Option<FastExitRule>,
     /// If the function simply returns parameter `i` unchanged (identity wrapper).
     pub passthrough_param: Option<u32>,
     /// Bitmask of parameters whose alias domain may escape during the call.
@@ -622,6 +705,11 @@ impl FunctionSummary {
             switches_on_param,
             constant_return_variant: ret_variant.flatten(),
             return_fact: ret_fact.unwrap_or(ValueFact::Unknown),
+            fast_exit: if sret_bytes == 0 {
+                compute_fast_exit_rule(func)
+            } else {
+                None
+            },
             // Only mark a function as an identity `passthrough_param` wrapper if it is genuinely
             // pure, loop-free, and trivial (`hot_insts <= 8`) — NEVER a side-effecting `sret`
             // function that writes to `*param_0` and returns `param_0` in `%rax`!
@@ -651,6 +739,170 @@ impl FunctionSummary {
         self.hash(&mut h);
         self.fingerprint = h.finish();
     }
+}
+
+fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
+    let b0 = func.blocks.first()?;
+    if b0.insts.len() > 32 {
+        return None;
+    }
+    let is_pure_entry_op = |op: Opcode, aux: u32| -> bool {
+        match op {
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::Copy
+            | Opcode::SliceLen
+            | Opcode::ExtractWord
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::UnaryOp
+            | Opcode::Cast
+            | Opcode::Select
+            | Opcode::Assume => true,
+            Opcode::BinOp => !matches!(
+                crate::ir::decode_binop(aux),
+                kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem
+            ),
+            _ => false,
+        }
+    };
+    for &v in &b0.insts {
+        let r = func.inst(v);
+        if !r.is_dead() && !is_pure_entry_op(r.op, r.aux) {
+            return None;
+        }
+    }
+    let Terminator::Branch {
+        cond,
+        then_target,
+        else_target,
+    } = b0.term
+    else {
+        return None;
+    };
+
+    let const_val = |v: crate::ir::ValueId| -> Option<u64> {
+        if !v.is_valid() || v.index() >= func.insts.len() {
+            return None;
+        }
+        if let ValueFact::Const(c) = func.fact(v) {
+            return Some(c);
+        }
+        let r = func.inst(v);
+        if r.op == Opcode::Const
+            && let crate::ir::ConstData::Scalar(c) = func.consts[r.aux as usize]
+        {
+            return Some(c as u64);
+        }
+        None
+    };
+
+    let pure_const_return = |tgt: crate::ir::JumpTarget| -> Option<u64> {
+        let tb = &func.blocks[tgt.block.index()];
+        if tb.insts.len() > 8 {
+            return None;
+        }
+        for &v in &tb.insts {
+            let r = func.inst(v);
+            if !r.is_dead() && !is_pure_entry_op(r.op, r.aux) {
+                return None;
+            }
+        }
+        let Terminator::Return(Some(rv)) = tb.term else {
+            return None;
+        };
+        if let Some(c) = const_val(rv) {
+            return Some(c);
+        }
+        let rrec = func.inst(rv);
+        if rrec.op == Opcode::BlockParam {
+            let args = func.edge_arg_slice(tgt.args);
+            if let Some(&arg) = args.get(rrec.aux as usize) {
+                return const_val(arg);
+            }
+        }
+        None
+    };
+
+    let (ret_val, on_then) = if let Some(c) = pure_const_return(then_target) {
+        (c, true)
+    } else if let Some(c) = pure_const_return(else_target) {
+        (c, false)
+    } else {
+        return None;
+    };
+
+    let crec = func.inst(cond);
+    if crec.is_dead() || crec.op != Opcode::BinOp {
+        return None;
+    }
+    let base_cmp = match crate::ir::decode_binop(crec.aux) {
+        kfrc_body::BinaryOp::Eq => FastExitCmp::Eq,
+        kfrc_body::BinaryOp::Ne => FastExitCmp::Ne,
+        kfrc_body::BinaryOp::Lt => FastExitCmp::Lt,
+        kfrc_body::BinaryOp::Le => FastExitCmp::Le,
+        kfrc_body::BinaryOp::Gt => FastExitCmp::Gt,
+        kfrc_body::BinaryOp::Ge => FastExitCmp::Ge,
+        _ => return None,
+    };
+    let mut op = if on_then { base_cmp } else { base_cmp.invert() };
+    let signed = crec.is_signed();
+
+    let trace_param = |mut v: crate::ir::ValueId| -> Option<(u8, Option<u8>)> {
+        let mut word: Option<u8> = None;
+        for _ in 0..4 {
+            if !v.is_valid() || v.index() >= func.insts.len() {
+                return None;
+            }
+            let r = func.inst(v);
+            match r.op {
+                Opcode::Copy => v = crate::ir::ValueId(r.a),
+                Opcode::Param => {
+                    let pi = u8::try_from(r.aux).ok()?;
+                    return Some((pi, word));
+                }
+                Opcode::SliceLen if word.is_none() => {
+                    word = Some(1);
+                    v = crate::ir::ValueId(r.a);
+                }
+                Opcode::ExtractWord | Opcode::Field if word.is_none() && r.aux <= 1 => {
+                    word = Some(r.aux as u8);
+                    v = crate::ir::ValueId(r.a);
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let a = crate::ir::ValueId(crec.a);
+    let b = crate::ir::ValueId(crec.b);
+    let (lhs_param, lhs_word, rhs) = if let Some((pi, pw)) = trace_param(a) {
+        if let Some(c) = const_val(b) {
+            (pi, pw, FastExitRhs::Const(c))
+        } else if let Some((pj, qj)) = trace_param(b) {
+            (pi, pw, FastExitRhs::Param { idx: pj, word: qj })
+        } else {
+            return None;
+        }
+    } else if let Some((pi, pw)) = trace_param(b)
+        && let Some(c) = const_val(a)
+    {
+        op = op.swap();
+        (pi, pw, FastExitRhs::Const(c))
+    } else {
+        return None;
+    };
+
+    Some(FastExitRule {
+        lhs_param,
+        lhs_word,
+        rhs,
+        op,
+        signed,
+        ret_val,
+    })
 }
 
 fn join_return_facts(a: ValueFact, b: ValueFact) -> ValueFact {

@@ -42,6 +42,119 @@ impl<'tcx> Converter<'tcx> {
         if indices.len() as u64 != result.lanes {
             return Err("SIMD shuffle index count disagrees with result lanes".to_owned());
         }
+        // Native AVX2 `vperm2i128` / `vpalignr` and SSSE3 `palignr` fast paths for `simd_shuffle`!
+        if self.is_cfg_backend() && input.lanes == result.lanes {
+            let total_bits = input.lanes.saturating_mul(u64::from(input.bits));
+            if total_bits == 256 && self.cfg_supports_simd_wide(256) {
+                let half = (input.lanes / 2) as usize;
+                // 1. 256-bit 128-bit-lane permutation (`vperm2i128` / `_mm256_permute2x128_si256`):
+                let lane_sel = |slice: &[u32]| -> Option<u8> {
+                    if slice.len() != half || half == 0 {
+                        return None;
+                    }
+                    let base = slice[0] as usize;
+                    if base % half != 0 || base / half >= 4 {
+                        return None;
+                    }
+                    if slice
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &idx)| idx as usize == base + i)
+                    {
+                        Some((base / half) as u8)
+                    } else {
+                        None
+                    }
+                };
+                if let (Some(lo_sel), Some(hi_sel)) =
+                    (lane_sel(&indices[..half]), lane_sel(&indices[half..]))
+                {
+                    let imm8 = lo_sel | (hi_sel << 4);
+                    self.builder.push_statement(StatementKind::Assign(
+                        destination,
+                        Rvalue::SimdWide {
+                            bits: 256,
+                            op: kfrc_body::Simd128Op::Perm2x128(imm8),
+                            args: vec![args[0], args[1]],
+                        },
+                    ));
+                    return Ok(());
+                }
+                // 2. 256-bit per-128-bit-lane byte alignment (`vpalignr` / `_mm256_alignr_epi8`):
+                if input.bits == 8 && indices.len() == 32 {
+                    for (lo_base, hi_base, hi_arg, lo_arg) in [
+                        (0u32, 32u32, args[1], args[0]),
+                        (32u32, 0u32, args[0], args[1]),
+                    ] {
+                        if indices[0] >= lo_base && indices[0] < lo_base + 16 {
+                            let s = indices[0] - lo_base;
+                            let matches_half = |off: usize| {
+                                (0..16u32).all(|i| {
+                                    let expected = if i + s < 16 {
+                                        lo_base + off as u32 + i + s
+                                    } else {
+                                        hi_base + off as u32 + i + s - 16
+                                    };
+                                    indices[off + i as usize] == expected
+                                })
+                            };
+                            if matches_half(0) && matches_half(16) {
+                                self.builder.push_statement(StatementKind::Assign(
+                                    destination,
+                                    Rvalue::SimdWide {
+                                        bits: 256,
+                                        op: kfrc_body::Simd128Op::Palignr(s as u8),
+                                        args: vec![hi_arg, lo_arg],
+                                    },
+                                ));
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            } else if total_bits == 128 && input.bits == 8 && indices.len() == 16 {
+                let has_ssse3 = self
+                    .tcx
+                    .codegen_fn_attrs(self.instance.def_id())
+                    .target_features
+                    .iter()
+                    .any(|tf| {
+                        matches!(
+                            tf.name.as_str(),
+                            "ssse3" | "sse4.1" | "sse4.2" | "avx" | "avx2" | "avx512f"
+                        )
+                    });
+                if has_ssse3 {
+                    for (lo_base, hi_base, hi_arg, lo_arg) in [
+                        (0u32, 16u32, args[1], args[0]),
+                        (16u32, 0u32, args[0], args[1]),
+                    ] {
+                        if indices[0] >= lo_base && indices[0] < lo_base + 16 {
+                            let s = indices[0] - lo_base;
+                            if (0..16u32).all(|i| {
+                                let expected = if i + s < 16 {
+                                    lo_base + i + s
+                                } else {
+                                    hi_base + i + s - 16
+                                };
+                                indices[i as usize] == expected
+                            }) {
+                                let hi_c = self.simd_read_chunks_128(hi_arg, input, 1);
+                                let lo_c = self.simd_read_chunks_128(lo_arg, input, 1);
+                                let res = self.intrinsic_temp(
+                                    self.tcx.types.u128,
+                                    Rvalue::Simd128(
+                                        kfrc_body::Simd128Op::Palignr(s as u8),
+                                        vec![hi_c[0], lo_c[0]],
+                                    ),
+                                );
+                                return self.simd_write_chunks_128(destination, result, &[res]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut joined = self.simd_read_lanes(args[0], input);
         joined.extend(self.simd_read_lanes(args[1], input));
         let mut values = Vec::with_capacity(indices.len());

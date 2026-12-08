@@ -198,11 +198,22 @@ pub fn lower_layout(
                                         .discriminant(src_ty, *untagged_variant)
                                         .unwrap_or(u128::from(*untagged_variant)),
                                 );
-                                let w0 = func.alloc_inst(
+                                let tag_off = el.tag.map_or(0, |t| t.offset);
+                                let (tag_word_idx, tag_bit_shift) =
+                                    if let Some([f0, f1]) = types_clone.abi_pairs.get(&src_ty) {
+                                        if tag_off >= f1.offset {
+                                            (1u32, (tag_off - f1.offset) * 8)
+                                        } else {
+                                            (0u32, (tag_off - f0.offset) * 8)
+                                        }
+                                    } else {
+                                        ((tag_off / 8) as u32, (tag_off % 8) * 8)
+                                    };
+                                let mut w0 = func.alloc_inst(
                                     InstRec::new(
                                         Opcode::ExtractWord,
                                         AliasDomain::NONE,
-                                        0,
+                                        tag_word_idx,
                                         src.0,
                                         0,
                                     ),
@@ -210,6 +221,67 @@ pub fn lower_layout(
                                     ValueFact::Unknown,
                                 );
                                 new_insts.push(w0);
+                                if tag_bit_shift > 0 {
+                                    let sc = func.add_const(ConstData::Scalar(u128::from(
+                                        tag_bit_shift,
+                                    )));
+                                    let sv = func.alloc_inst(
+                                        InstRec::new(
+                                            Opcode::Const,
+                                            AliasDomain::NONE,
+                                            sc.0,
+                                            0,
+                                            0,
+                                        ),
+                                        u64_ty,
+                                        ValueFact::Const(u64::from(tag_bit_shift)),
+                                    );
+                                    new_insts.push(sv);
+                                    let shifted = func.alloc_inst(
+                                        InstRec::new(
+                                            Opcode::BinOp,
+                                            AliasDomain::NONE,
+                                            encode_binop(kfrc_body::BinaryOp::Shr),
+                                            w0.0,
+                                            sv.0,
+                                        ),
+                                        u64_ty,
+                                        ValueFact::Unknown,
+                                    );
+                                    new_insts.push(shifted);
+                                    w0 = shifted;
+                                }
+                                if tag_mask != u64::MAX {
+                                    let mc = func.add_const(ConstData::Scalar(u128::from(tag_mask)));
+                                    let mv = func.alloc_inst(
+                                        InstRec::new(
+                                            Opcode::Const,
+                                            AliasDomain::NONE,
+                                            mc.0,
+                                            0,
+                                            0,
+                                        ),
+                                        u64_ty,
+                                        ValueFact::Const(tag_mask),
+                                    );
+                                    new_insts.push(mv);
+                                    let masked = func.alloc_inst(
+                                        InstRec::new(
+                                            Opcode::BinOp,
+                                            AliasDomain::NONE,
+                                            encode_binop(kfrc_body::BinaryOp::BitAnd),
+                                            w0.0,
+                                            mv.0,
+                                        ),
+                                        u64_ty,
+                                        ValueFact::UnsignedRange {
+                                            min: 0,
+                                            max: tag_mask,
+                                        },
+                                    );
+                                    new_insts.push(masked);
+                                    w0 = masked;
+                                }
                                 let niche_start_masked = (*niche_start as u64) & tag_mask;
                                 let niche_c =
                                     func.add_const(ConstData::Scalar(u128::from(niche_start_masked)));
@@ -454,6 +526,134 @@ pub fn lower_layout(
                                                 new_insts.push(acc);
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            TagEncoding::Direct { .. } => {
+                                let tag_off = el.tag.map_or(0, |t| t.offset);
+                                let tag_mask = niche_tag_mask(&types_clone, src_ty);
+                                let (tag_word_idx, tag_bit_shift) =
+                                    if let Some([f0, f1]) = types_clone.abi_pairs.get(&src_ty) {
+                                        if tag_off >= f1.offset {
+                                            (1u32, (tag_off - f1.offset) * 8)
+                                        } else {
+                                            (0u32, (tag_off - f0.offset) * 8)
+                                        }
+                                    } else {
+                                        ((tag_off / 8) as u32, (tag_off % 8) * 8)
+                                    };
+                                let tag_signed_ty = el.tag.and_then(|t| {
+                                    func.scalar_int_info(t.ty)
+                                        .filter(|&(bits, signed)| signed && bits < 64)
+                                        .map(|_| t.ty)
+                                });
+                                if tag_bit_shift == 0
+                                    && tag_mask == u64::MAX
+                                    && tag_signed_ty.is_none()
+                                {
+                                    func.insts[v.index()] = InstRec::new(
+                                        Opcode::ExtractWord,
+                                        AliasDomain::NONE,
+                                        tag_word_idx,
+                                        src.0,
+                                        0,
+                                    );
+                                } else {
+                                    let mut w0 = func.alloc_inst(
+                                        InstRec::new(
+                                            Opcode::ExtractWord,
+                                            AliasDomain::NONE,
+                                            tag_word_idx,
+                                            src.0,
+                                            0,
+                                        ),
+                                        u64_ty,
+                                        ValueFact::Unknown,
+                                    );
+                                    new_insts.push(w0);
+                                    if tag_bit_shift > 0 {
+                                        let sc = func.add_const(ConstData::Scalar(u128::from(
+                                            tag_bit_shift,
+                                        )));
+                                        let sv = func.alloc_inst(
+                                            InstRec::new(
+                                                Opcode::Const,
+                                                AliasDomain::NONE,
+                                                sc.0,
+                                                0,
+                                                0,
+                                            ),
+                                            u64_ty,
+                                            ValueFact::Const(u64::from(tag_bit_shift)),
+                                        );
+                                        new_insts.push(sv);
+                                        let shifted = func.alloc_inst(
+                                            InstRec::new(
+                                                Opcode::BinOp,
+                                                AliasDomain::NONE,
+                                                encode_binop(kfrc_body::BinaryOp::Shr),
+                                                w0.0,
+                                                sv.0,
+                                            ),
+                                            u64_ty,
+                                            ValueFact::Unknown,
+                                        );
+                                        new_insts.push(shifted);
+                                        w0 = shifted;
+                                    }
+                                    if let Some(st_ty) = tag_signed_ty {
+                                        let mut crec = InstRec::new(
+                                            Opcode::Cast,
+                                            AliasDomain::NONE,
+                                            crate::ir::encode_cast(kfrc_body::CastKind::IntToInt),
+                                            w0.0,
+                                            0,
+                                        );
+                                        crec.flags |= crate::ir::inst_flags::SIGNED;
+                                        let sext =
+                                            func.alloc_inst(crec, st_ty, ValueFact::Unknown);
+                                        new_insts.push(sext);
+                                        func.insts[v.index()] = InstRec::new(
+                                            Opcode::Copy,
+                                            AliasDomain::NONE,
+                                            0,
+                                            sext.0,
+                                            0,
+                                        );
+                                    } else if tag_mask != u64::MAX {
+                                        let mc =
+                                            func.add_const(ConstData::Scalar(u128::from(tag_mask)));
+                                        let mv = func.alloc_inst(
+                                            InstRec::new(
+                                                Opcode::Const,
+                                                AliasDomain::NONE,
+                                                mc.0,
+                                                0,
+                                                0,
+                                            ),
+                                            u64_ty,
+                                            ValueFact::Const(tag_mask),
+                                        );
+                                        new_insts.push(mv);
+                                        func.insts[v.index()] = InstRec::new(
+                                            Opcode::BinOp,
+                                            AliasDomain::NONE,
+                                            encode_binop(kfrc_body::BinaryOp::BitAnd),
+                                            w0.0,
+                                            mv.0,
+                                        );
+                                        func.facts[v.index()] = ValueFact::UnsignedRange {
+                                            min: 0,
+                                            max: tag_mask,
+                                        };
+                                    } else {
+                                        func.insts[v.index()] = InstRec::new(
+                                            Opcode::Copy,
+                                            AliasDomain::NONE,
+                                            0,
+                                            w0.0,
+                                            0,
+                                        );
                                     }
                                 }
                             }

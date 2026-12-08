@@ -213,10 +213,15 @@ pub fn optimize_function(
     // Fast skip for tiny single-block straight-line leaf functions with no `Switch`/`Discriminant`
     // (already fully covered by `fused_forward_reduce` without allocating a lattice worklist).
     let opt_tier = classify_opt_tier(&func, stats.flags);
-    let max_rounds = match opt_tier {
-        OptTier::ColdGlue => cfg.max_forward_rounds.min(1),
-        OptTier::Standard => cfg.max_forward_rounds.min(3),
-        OptTier::HotCompute => cfg.max_forward_rounds,
+    let is_tf_caller = callees.caller_has_target_features(&func.symbol);
+    let max_rounds = if is_tf_caller {
+        cfg.max_forward_rounds.max(6)
+    } else {
+        match opt_tier {
+            OptTier::ColdGlue => cfg.max_forward_rounds.min(1),
+            OptTier::Standard => cfg.max_forward_rounds.min(3),
+            OptTier::HotCompute => cfg.max_forward_rounds,
+        }
     };
     let skip_trivial_lattice = func.blocks.len() == 1
         && func.insts.len() <= 24
@@ -275,7 +280,7 @@ pub fn optimize_function(
     let mut prev_inlined = cfg.inline && stats.forward.calls_inlined > 0;
     if !env.is_disabled("forward") {
         for _round in 0..max_rounds {
-            let too_big = reduced.live_inst_count() > 3600;
+            let too_big = reduced.live_inst_count() > if is_tf_caller { 6000 } else { 3600 };
             if !prev_progress || (too_big && !prev_inlined) {
                 break;
             }
@@ -348,18 +353,35 @@ pub fn optimize_function(
         stats.loops = lstats;
     }
 
-    // Phase 2.2: Adjacent Narrow Constant Store-Merging, Copy-Pair Merging, and Endian Combine.
-    if cfg.run_loops && !env.is_disabled("memcpyopt") {
-        let id = run_endian_combine(&mut reduced);
-        if id.endian_loads_combined > 0 || id.endian_stores_combined > 0 {
-            stats.idioms.endian_loads_combined += id.endian_loads_combined;
-            stats.idioms.endian_stores_combined += id.endian_stores_combined;
-            env.post_pass(&reduced, "endian_combine");
+    // Phase 2.2: Single-use `DemandedBits`, Straight-Line Full-Overwrite DSE, Endian Combine,
+    // and Adjacent Narrow Constant/Copy Store-Merging.
+    if cfg.run_loops {
+        if !env.is_disabled("demanded_bits") {
+            let db = idioms::run_demanded_bits(&mut reduced);
+            if db > 0 {
+                stats.idioms.demanded_bits_simplified += db;
+                env.post_pass(&reduced, "demanded_bits");
+            }
         }
-        let merged = crate::opt::memcpyopt::run_store_merge(&mut reduced);
-        if merged > 0 {
-            stats.memcpyopt.narrow_or_inplace_copies += merged;
-            env.post_pass(&reduced, "store_merge");
+        if !env.is_disabled("dse") {
+            let dse = memcpyopt::run_straight_line_overwrite_dse(&mut reduced);
+            if dse > 0 {
+                stats.memcpyopt.dead_slot_writes_removed += dse;
+                env.post_pass(&reduced, "straight_line_dse");
+            }
+        }
+        if !env.is_disabled("memcpyopt") {
+            let id = run_endian_combine(&mut reduced);
+            if id.endian_loads_combined > 0 || id.endian_stores_combined > 0 {
+                stats.idioms.endian_loads_combined += id.endian_loads_combined;
+                stats.idioms.endian_stores_combined += id.endian_stores_combined;
+                env.post_pass(&reduced, "endian_combine");
+            }
+            let merged = crate::opt::memcpyopt::run_store_merge(&mut reduced);
+            if merged > 0 {
+                stats.memcpyopt.narrow_or_inplace_copies += merged;
+                env.post_pass(&reduced, "store_merge");
+            }
         }
     }
 
@@ -382,10 +404,13 @@ pub fn optimize_function(
             || stats.loops.scalars_promoted > 0
             || stats.loops.loops_runrolled > 0
             || stats.loops.loops_unrolled > 0
+            || stats.loops.loops_idiom_lowered > 0
             || stats.loops.loops_vectorized > 0
             || stats.loops.licm_hoisted > 0
             || stats.idioms.endian_loads_combined > 0
             || stats.idioms.endian_stores_combined > 0
+            || stats.idioms.demanded_bits_simplified > 0
+            || stats.memcpyopt.dead_slot_writes_removed > 0
             || stats.legalize.ops_legalized > 0)
     {
         if env.verify && let Err(e) = crate::verify::verify_function(&reduced) {

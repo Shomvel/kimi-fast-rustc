@@ -102,7 +102,9 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
         }
     }
 
-    let mut pos = 0u32;
+    // Start at `pos = 1` so every block `bi` has an unused pre-entry sentinel `bs - 1`
+    // (allowing live-in values to begin at `bs - 1` and strictly cross instruction 0 at `bs`!).
+    let mut pos = 1u32;
     let mut local_def = vec![0u64; words];
     for (bi, block) in mfunc.blocks.iter().enumerate() {
         block_start_pos[bi] = pos;
@@ -118,14 +120,16 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 _ => 65536,
             }
         };
-        // A call inside a diverging block (`Trap`/`Unreachable` or diverging panic call) NEVER
-        // returns to the hot path, so live hot values do NOT need callee-saved registers across it!
-        let is_diverging_cold = block.is_diverging
-            || (block.is_cold && matches!(block.insts.last(), Some(MInst::Trap)));
+        // Only the FINAL call immediately before `Trap` (or the last instruction of a diverging
+        // block) never returns! Earlier calls inside the same cold block DO return and clobber
+        // all caller-saved registers, so they MUST be recorded in `call_positions`!
         let mut falls_through = !block.is_diverging;
         let block_inst_len = block.insts.len();
         for (inst_idx, inst) in block.insts.iter().enumerate() {
-            if !is_diverging_cold
+            let is_final_diverging_call = (block.is_diverging && inst_idx + 1 == block_inst_len)
+                || (inst_idx + 2 == block_inst_len
+                    && matches!(block.insts.last(), Some(MInst::Trap)));
+            if !is_final_diverging_call
                 && matches!(inst, MInst::CallDirect { .. } | MInst::CallIndirect { .. })
             {
                 call_positions.push(pos);
@@ -628,9 +632,9 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
             succs[bi].push(bi + 1);
         }
         block_end_pos[bi] = pos;
-        // 1-slot sentinel gap between blocks so `live_out[bi]` (ending at `block_end_pos[bi]`)
-        // strictly exceeds every inst in `bi` while staying strictly before `block_start_pos[bi+1]`.
-        pos += 1;
+        // 2-slot sentinel gap between blocks: `block_end_pos[bi] = P`, next block's live-in
+        // pre-entry sentinel is `P + 1` (`bs - 1`), and next block's first instruction is `P + 2` (`bs`).
+        pos += 2;
     }
 
     // 2. True backward block-level bitset liveness (`live_in` / `live_out`) + exact per-VReg
@@ -756,7 +760,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     let is_out = (live_out[bi][w] & mask) != 0;
                     let touch = touches.get(&(i as u32)).copied();
                     let seg_lo = if is_in {
-                        bs
+                        bs - 1
                     } else {
                         touch.map_or(bs, |(lo, _)| lo)
                     };
@@ -918,6 +922,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                 | MInst::LoadXmm128 { mem, .. }
                 | MInst::LoadVecWide { mem, .. }
                 | MInst::Store { mem, .. }
+                | MInst::AtomicStore { mem, .. }
                 | MInst::StoreXmm128 { mem, .. }
                 | MInst::StoreVecWide { mem, .. }
                 | MInst::StoreImm { mem, .. }
@@ -1570,6 +1575,7 @@ fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         | MInst::LoadXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
+        | MInst::AtomicStore { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
@@ -1678,7 +1684,9 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
                     on_access(si, true);
                 }
             }
-            MInst::Store { mem, bytes, .. } | MInst::StoreImm { mem, bytes, .. } => {
+            MInst::Store { mem, bytes, .. }
+            | MInst::AtomicStore { mem, bytes, .. }
+            | MInst::StoreImm { mem, bytes, .. } => {
                 // Partial non-8B store overlapping a spill slot: conservatively treat as read.
                 mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
             }
@@ -1758,6 +1766,7 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
             | MInst::FloatUnaryXmm { .. }
             | MInst::Simd128Xmm { .. }
             | MInst::MovVecWide { .. }
+            | MInst::BroadcastVec256 { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }
             | MInst::VZeroUpper
             | MInst::Trap
@@ -2107,6 +2116,7 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
         | MInst::LoadXmm128 { .. }
         | MInst::LoadVecWide { .. }
         | MInst::Store { .. }
+        | MInst::AtomicStore { .. }
         | MInst::StoreXmm128 { .. }
         | MInst::StoreVecWide { .. }
         | MInst::Lea { .. }
@@ -2672,6 +2682,22 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                     dst: Reg::Phys(d),
                     mem,
                     bytes,
+                });
+            }
+            MInst::AtomicStore {
+                mem,
+                src,
+                bytes,
+                seq_cst,
+            } => {
+                // Hard release/seq_cst compiler memory barrier: clear ALL cached loads
+                // and never elide, forward, or merge the atomic store!
+                mem_cache.clear();
+                cached_out.push(MInst::AtomicStore {
+                    mem,
+                    src,
+                    bytes,
+                    seq_cst,
                 });
             }
             MInst::Load {
@@ -3359,7 +3385,7 @@ fn needs_r10_scratch(mfunc: &MFunc, locs: &[Location]) -> bool {
                         return true;
                     }
                 }
-                MInst::Store { mem, src, .. } => {
+                        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
                     if mem_needs_r10(mem) || (mem_uses_r11(mem) && needs_sc(src)) {
                         return true;
                     }
@@ -3973,6 +3999,37 @@ fn rewrite_inst(
             if !skip {
                 finish_write(d, spill, out);
             }
+        }
+        MInst::AtomicStore {
+            mem,
+            src,
+            bytes,
+            seq_cst,
+        } => {
+            let mut m = resolve_mem(mem, locs, remat_syms, out);
+            let base_is_r11 = m.base == Reg::Phys(PReg::R11);
+            let idx_is_r10 = m.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::R10));
+            if base_is_r11 && idx_is_r10 {
+                out.push(MInst::Lea {
+                    dst: Reg::Phys(PReg::R11),
+                    mem: m,
+                });
+                m = MemOp::base_disp(Reg::Phys(PReg::R11), 0);
+            }
+            let src_scratch = if m.base == Reg::Phys(PReg::R11)
+                || m.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::R11))
+            {
+                PReg::R10
+            } else {
+                PReg::R11
+            };
+            let s = resolve_read(src, locs, remat_syms, src_scratch, out);
+            out.push(MInst::AtomicStore {
+                mem: m,
+                src: Reg::Phys(s),
+                bytes,
+                seq_cst,
+            });
         }
         MInst::Store { mem, src, bytes } => {
             let mut m = resolve_mem(mem, locs, remat_syms, out);
@@ -4594,6 +4651,13 @@ fn rewrite_inst(
         MInst::StoreXmm128 { mem, xmm } => {
             let m = resolve_mem(mem, locs, remat_syms, out);
             out.push(MInst::StoreXmm128 { mem: m, xmm });
+        }
+        MInst::BroadcastVec256 { dst, src } => {
+            let s = resolve_read(src, locs, remat_syms, PReg::R11, out);
+            out.push(MInst::BroadcastVec256 {
+                dst,
+                src: Reg::Phys(s),
+            });
         }
         MInst::LoadVecWide { reg, mem, is_512 } => {
             let m = resolve_mem(mem, locs, remat_syms, out);
@@ -5241,7 +5305,10 @@ fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
                 visit(ir);
             }
         }
-        MInst::Store { mem, src, .. } => {
+        MInst::BroadcastVec256 { src, .. } => {
+            visit(*src);
+        }
+        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
             visit(mem.base);
             if let Some((ir, _)) = mem.index {
                 visit(ir);
@@ -5359,6 +5426,7 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::CmpRM { .. }
         | MInst::CmpMI { .. }
         | MInst::Store { .. }
+        | MInst::AtomicStore { .. }
         | MInst::StoreImm { .. }
         | MInst::TailCallDirect { .. }
         | MInst::Jmp { .. }
@@ -5371,6 +5439,7 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::LoadXmm128 { .. }
         | MInst::StoreXmm128 { .. }
         | MInst::LoadVecWide { .. }
+        | MInst::BroadcastVec256 { .. }
         | MInst::StoreVecWide { .. }
         | MInst::MovVecWide { .. }
         | MInst::VZeroUpper

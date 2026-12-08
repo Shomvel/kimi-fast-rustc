@@ -227,6 +227,9 @@ pub enum MInst {
     /// Atomic TSO load: encodes identically to `Load`, but acts as a hard memory barrier
     /// in post-RA peepholes (never forwarded, cached, merged, or eliminated).
     AtomicLoad { dst: Reg, mem: MemOp, bytes: u8 },
+    /// Atomic TSO store: emits `mov` (+ `mfence` when `seq_cst`), acts as a hard memory
+    /// barrier in post-RA peepholes (never forwarded, cached, merged, or eliminated).
+    AtomicStore { mem: MemOp, src: Reg, bytes: u8, seq_cst: bool },
     Store { mem: MemOp, src: Reg, bytes: u8 },
     /// Direct immediate-to-memory store (`mov [mem], imm32/imm16/imm8`), avoiding scratch regs!
     StoreImm { mem: MemOp, imm: i32, bytes: u8 },
@@ -297,6 +300,8 @@ pub enum MInst {
     },
     /// Native 256-bit (AVX2 `ymm`) / 512-bit (AVX-512 `zmm`) unaligned memory load.
     LoadVecWide { reg: u8, mem: MemOp, is_512: bool },
+    /// AVX2 `vmovd xmm_dst, src32; vpbroadcastb ymm_dst, xmm_dst` (zero-STLF 256-bit byte splat).
+    BroadcastVec256 { dst: u8, src: Reg },
     /// Native 256-bit (AVX2 `ymm`) / 512-bit (AVX-512 `zmm`) unaligned memory store.
     StoreVecWide { mem: MemOp, reg: u8, is_512: bool },
     /// Native 256-bit / 512-bit vector register-to-register move (`vmovdqa`/`vmovdqa64`).
@@ -390,6 +395,7 @@ pub fn select_instructions(func: &Function) -> MFunc {
         uses_avx2: false,
         uses_avx512: false,
         vec_slots: Vec::new(),
+        vec_slot_last_use: HashMap::default(),
         vec_lru: 0,
         loop_vec_plans: Vec::new(),
         block_to_vec_plan: HashMap::default(),
@@ -811,10 +817,18 @@ fn assign_colored_slot_offsets(
                 Opcode::SimdWide => {
                     let (is_512, sop) = crate::ir::decode_simd_wide(rec.aux);
                     let args = func.extra_slice(rec.a, rec.b);
-                    if !sop.is_bitmask() && args.len() == 3 {
+                    if !sop.is_bitmask() && args.len() >= 2 {
                         let dst_s = val_slot[args[0] as usize];
-                        let lhs_s = val_slot[args[1] as usize];
-                        let rhs_s = val_slot[args[2] as usize];
+                        let lhs_s = if sop.splat_bits().is_none() {
+                            val_slot[args[1] as usize]
+                        } else {
+                            None
+                        };
+                        let rhs_s = if sop.splat_bits().is_none() && args.len() >= 3 {
+                            val_slot[args[2] as usize]
+                        } else {
+                            None
+                        };
                         let touched = dst_s.is_some_and(|(s, _)| s == si)
                             || lhs_s.is_some_and(|(s, _)| s == si)
                             || rhs_s.is_some_and(|(s, _)| s == si);
@@ -1163,6 +1177,9 @@ fn compute_loop_vec_plans(
                         let (is_512, sop) = crate::ir::decode_simd_wide(rec.aux);
                         let args = func.extra_slice(rec.a, rec.b);
                         for (ai, &raw) in args.iter().enumerate() {
+                            if sop.splat_bits().is_some() && ai > 0 {
+                                continue;
+                            }
                             if (raw as usize) < val_slot.len()
                                 && let Some((si, off)) = val_slot[raw as usize]
                             {
@@ -2147,7 +2164,10 @@ fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
                 mark(ir);
             }
         }
-        MInst::Store { mem, src, .. } => {
+        MInst::BroadcastVec256 { src, .. } => {
+            mark(*src);
+        }
+        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
             mark(mem.base);
             if let Some((ir, _)) = mem.index {
                 mark(ir);
@@ -2230,6 +2250,7 @@ struct IselCtx<'a> {
     uses_avx2: bool,
     uses_avx512: bool,
     vec_slots: Vec<VecCacheEntry>,
+    vec_slot_last_use: HashMap<usize, usize>,
     vec_lru: u32,
     loop_vec_plans: Vec<LoopVecPlan>,
     block_to_vec_plan: HashMap<BlockId, usize>,
@@ -2920,16 +2941,14 @@ impl<'a> IselCtx<'a> {
         dst
     }
 
-    fn emit_canonicalize_narrow_in_place(
+    fn emit_canonicalize_bits_in_place(
         &mut self,
         reg: VReg,
-        ty: kfrc_body::TyId,
+        bits: u8,
+        signed: bool,
         out: &mut Vec<MInst>,
     ) {
-        let Some((bits, signed)) = self.func.scalar_int_info(ty) else {
-            return;
-        };
-        if bits >= 64 {
+        if bits == 0 || bits >= 64 {
             return;
         }
         if signed {
@@ -2962,6 +2981,38 @@ impl<'a> IselCtx<'a> {
                 is_32: true,
             });
         }
+    }
+
+    fn emit_canonicalize_narrow_in_place(
+        &mut self,
+        reg: VReg,
+        ty: kfrc_body::TyId,
+        out: &mut Vec<MInst>,
+    ) {
+        let Some((bits, signed)) = self.func.scalar_int_info(ty) else {
+            return;
+        };
+        self.emit_canonicalize_bits_in_place(reg, bits, signed, out);
+    }
+
+    fn emit_canonicalize_scalar_abi_in_place(
+        &mut self,
+        reg: VReg,
+        scalar: ScalarAbi,
+        fallback_ty: Option<kfrc_body::TyId>,
+        out: &mut Vec<MInst>,
+    ) {
+        if scalar.is_float || scalar.bits == 0 || scalar.bits >= 64 {
+            return;
+        }
+        let (bits, signed) = fallback_ty
+            .and_then(|ty| self.func.scalar_int_info(ty))
+            .filter(|&(tb, _)| tb == scalar.bits)
+            .unwrap_or((
+                scalar.bits,
+                scalar.extension == kfrc_body::CastExtension::Sign,
+            ));
+        self.emit_canonicalize_bits_in_place(reg, bits, signed, out);
     }
 
     fn float_bits_of_ty(&self, ty: kfrc_body::TyId) -> Option<bool> {
@@ -3378,23 +3429,56 @@ impl<'a> IselCtx<'a> {
                     .get(i)
                     .copied()
                     .unwrap_or(PassMode::Direct);
-                if matches!(
-                    mode,
+                match mode {
+                    PassMode::ScalarPair(p) => {
+                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(pv)).copied();
+                        if !p[0].is_float
+                            && let Some(dst) = self.val_to_vreg[pv.index()]
+                        {
+                            self.emit_canonicalize_scalar_abi_in_place(
+                                dst,
+                                p[0],
+                                pair_tys.map(|pt| pt[0].ty),
+                                &mut out,
+                            );
+                        }
+                        if !p[1].is_float
+                            && let Some(hi) = self.val_to_vreg_hi[pv.index()]
+                        {
+                            self.emit_canonicalize_scalar_abi_in_place(
+                                hi,
+                                p[1],
+                                pair_tys.map(|pt| pt[1].ty),
+                                &mut out,
+                            );
+                        }
+                    }
+                    PassMode::DirectScalar(s) if !s.is_float && s.bits < 64 => {
+                        if let Some(dst) = self.val_to_vreg[pv.index()] {
+                            self.emit_canonicalize_scalar_abi_in_place(
+                                dst,
+                                s,
+                                Some(self.func.ty(pv)),
+                                &mut out,
+                            );
+                        }
+                    }
                     PassMode::Ignore
-                        | PassMode::Indirect
-                        | PassMode::Pair
-                        | PassMode::ScalarPair(_)
-                        | PassMode::Vector { .. }
-                        | PassMode::Cast(_)
-                ) || matches!(
-                    mode,
-                    PassMode::DirectScalar(ScalarAbi { is_float: true, .. })
-                        | PassMode::DirectScalar(ScalarAbi { bits: 128, .. })
-                ) {
-                    continue;
-                }
-                if let Some(dst) = self.val_to_vreg[pv.index()] {
-                    self.emit_canonicalize_narrow_in_place(dst, self.func.ty(pv), &mut out);
+                    | PassMode::Indirect
+                    | PassMode::IndirectOnStack
+                    | PassMode::Pair
+                    | PassMode::Vector { .. }
+                    | PassMode::Cast(_)
+                    | PassMode::DirectScalar(_) => {}
+                    PassMode::Direct => {
+                        if let Some(dst) = self.val_to_vreg[pv.index()] {
+                            self.emit_canonicalize_narrow_in_place(
+                                dst,
+                                self.func.ty(pv),
+                                &mut out,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3627,6 +3711,26 @@ impl<'a> IselCtx<'a> {
         self.cur_loop_vec_plan = self.block_to_vec_plan.get(&bb).copied();
         self.cur_loop_xmm_plan = self.block_to_xmm_plan.get(&bb).copied();
         self.vec_slots.clear();
+        self.vec_slot_last_use.clear();
+        if self.uses_avx2 || self.uses_avx512 {
+            for (pos, &v) in block.insts.iter().enumerate() {
+                let rec = self.func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                self.func.for_each_operand(v, |op| {
+                    if let Some((si, _)) = self.slot_info_of(op)
+                        && self
+                            .slot_dead_at_block_exit
+                            .get(si)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        self.vec_slot_last_use.insert(si, pos);
+                    }
+                });
+            }
+        }
         self.prepare_block_xmm(bb);
         // Wave F2: Emit any 16B XMM->GPR unpacks deferred from our sole hot-loop predecessor!
         if let Some(unpacks) = self.deferred_exit_unpacks.remove(&bb) {
@@ -6321,6 +6425,22 @@ impl<'a> IselCtx<'a> {
                         }
                         return;
                     }
+                    Some(crate::ir::AtomicCallKind::Store { bytes, seq_cst })
+                        if raw_args.len() == 2 =>
+                    {
+                        // Native x86-64 TSO atomic store lowering: Relaxed/Release emit a
+                        // single aligned `mov` store (TSO guarantees release ordering);
+                        // SeqCst appends `mfence`. Acts as a hard compiler memory barrier.
+                        let mem = self.select_mem_op(ValueId(raw_args[0]), 0);
+                        let src = self.vreg_of(ValueId(raw_args[1]));
+                        out.push(MInst::AtomicStore {
+                            mem,
+                            src: Reg::Virt(src),
+                            bytes,
+                            seq_cst,
+                        });
+                        return;
+                    }
                     _ => {}
                 }
                 self.has_calls = true;
@@ -6461,6 +6581,23 @@ impl<'a> IselCtx<'a> {
                                 is_f32: p[1].bits == 32,
                             });
                         }
+                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                        if !p[0].is_float {
+                            self.emit_canonicalize_scalar_abi_in_place(
+                                dst,
+                                p[0],
+                                pair_tys.map(|pt| pt[0].ty),
+                                out,
+                            );
+                        }
+                        if !p[1].is_float {
+                            self.emit_canonicalize_scalar_abi_in_place(
+                                hi,
+                                p[1],
+                                pair_tys.map(|pt| pt[1].ty),
+                                out,
+                            );
+                        }
                     }
                     _ => {
                         self.reg_hints.insert(dst, PReg::Rax);
@@ -6474,11 +6611,11 @@ impl<'a> IselCtx<'a> {
                                 .types
                                 .size_align(self.func.ty(v))
                                 .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
-                        let ret2 = if is_pair_ret {
+                        let hi_opt = if is_pair_ret {
                             let hi = self.alloc_vreg();
                             self.val_to_vreg_hi[v.index()] = Some(hi);
                             self.reg_hints.insert(hi, PReg::Rdx);
-                            Some(Reg::Virt(hi))
+                            Some(hi)
                         } else {
                             None
                         };
@@ -6486,10 +6623,39 @@ impl<'a> IselCtx<'a> {
                             symbol: callee.symbol,
                             args,
                             ret: Some(Reg::Virt(dst)),
-                            ret2,
+                            ret2: hi_opt.map(Reg::Virt),
                         });
-                        if !is_pair_ret {
-                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                        match callee.abi.ret {
+                            PassMode::ScalarPair(p) => {
+                                let pair_tys =
+                                    self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                                self.emit_canonicalize_scalar_abi_in_place(
+                                    dst,
+                                    p[0],
+                                    pair_tys.map(|pt| pt[0].ty),
+                                    out,
+                                );
+                                if let Some(hi) = hi_opt {
+                                    self.emit_canonicalize_scalar_abi_in_place(
+                                        hi,
+                                        p[1],
+                                        pair_tys.map(|pt| pt[1].ty),
+                                        out,
+                                    );
+                                }
+                            }
+                            PassMode::DirectScalar(s) if !s.is_float && s.bits < 64 => {
+                                self.emit_canonicalize_scalar_abi_in_place(
+                                    dst,
+                                    s,
+                                    Some(self.func.ty(v)),
+                                    out,
+                                );
+                            }
+                            _ if !is_pair_ret => {
+                                self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -6580,6 +6746,23 @@ impl<'a> IselCtx<'a> {
                                 is_f32: p[1].bits == 32,
                             });
                         }
+                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                        if !p[0].is_float {
+                            self.emit_canonicalize_scalar_abi_in_place(
+                                dst,
+                                p[0],
+                                pair_tys.map(|pt| pt[0].ty),
+                                out,
+                            );
+                        }
+                        if !p[1].is_float {
+                            self.emit_canonicalize_scalar_abi_in_place(
+                                hi,
+                                p[1],
+                                pair_tys.map(|pt| pt[1].ty),
+                                out,
+                            );
+                        }
                     }
                     _ => {
                         self.reg_hints.insert(dst, PReg::Rax);
@@ -6590,11 +6773,11 @@ impl<'a> IselCtx<'a> {
                                 .types
                                 .size_align(self.func.ty(v))
                                 .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
-                        let ret2 = if is_pair_ret {
+                        let hi_opt = if is_pair_ret {
                             let hi = self.alloc_vreg();
                             self.val_to_vreg_hi[v.index()] = Some(hi);
                             self.reg_hints.insert(hi, PReg::Rdx);
-                            Some(Reg::Virt(hi))
+                            Some(hi)
                         } else {
                             None
                         };
@@ -6602,10 +6785,39 @@ impl<'a> IselCtx<'a> {
                             target,
                             args,
                             ret: Some(Reg::Virt(dst)),
-                            ret2,
+                            ret2: hi_opt.map(Reg::Virt),
                         });
-                        if !is_pair_ret {
-                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                        match ret_mode {
+                            PassMode::ScalarPair(p) => {
+                                let pair_tys =
+                                    self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                                self.emit_canonicalize_scalar_abi_in_place(
+                                    dst,
+                                    p[0],
+                                    pair_tys.map(|pt| pt[0].ty),
+                                    out,
+                                );
+                                if let Some(hi) = hi_opt {
+                                    self.emit_canonicalize_scalar_abi_in_place(
+                                        hi,
+                                        p[1],
+                                        pair_tys.map(|pt| pt[1].ty),
+                                        out,
+                                    );
+                                }
+                            }
+                            PassMode::DirectScalar(s) if !s.is_float && s.bits < 64 => {
+                                self.emit_canonicalize_scalar_abi_in_place(
+                                    dst,
+                                    s,
+                                    Some(self.func.ty(v)),
+                                    out,
+                                );
+                            }
+                            _ if !is_pair_ret => {
+                                self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -8597,7 +8809,16 @@ impl<'a> IselCtx<'a> {
             return;
         }
         for e in self.vec_slots.drain(..) {
-            if e.dirty {
+            let dead = self
+                .slot_dead_at_block_exit
+                .get(e.slot_id)
+                .copied()
+                .unwrap_or(false)
+                && self
+                    .vec_slot_last_use
+                    .get(&e.slot_id)
+                    .is_none_or(|&last| self.xmm_cur_pos > last);
+            if e.dirty && !dead {
                 out.push(MInst::StoreVecWide {
                     mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), e.slot_offset),
                     reg: e.reg,
@@ -8656,7 +8877,16 @@ impl<'a> IselCtx<'a> {
             let e_end = e.slot_offset + e_bytes;
             if slot_off < e_end && e.slot_offset < end {
                 let removed = self.vec_slots.swap_remove(i);
-                if removed.dirty {
+                let dead = self
+                    .slot_dead_at_block_exit
+                    .get(removed.slot_id)
+                    .copied()
+                    .unwrap_or(false)
+                    && self
+                        .vec_slot_last_use
+                        .get(&removed.slot_id)
+                        .is_none_or(|&last| self.xmm_cur_pos > last);
+                if removed.dirty && !dead {
                     out.push(MInst::StoreVecWide {
                         mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), removed.slot_offset),
                         reg: removed.reg,
@@ -8696,19 +8926,44 @@ impl<'a> IselCtx<'a> {
                 return r;
             }
         }
-        // Evict LRU entry not in `{avoid_a, avoid_b}`.
+        // Prefer evicting a dead single-block temporary slot (0 spill!) before LRU live eviction.
+        let is_dead_entry = |e: &VecCacheEntry| -> bool {
+            self.slot_dead_at_block_exit
+                .get(e.slot_id)
+                .copied()
+                .unwrap_or(false)
+                && self
+                    .vec_slot_last_use
+                    .get(&e.slot_id)
+                    .is_none_or(|&last| self.xmm_cur_pos > last)
+        };
         let victim_idx = self
             .vec_slots
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                (pinned_mask & (1u16 << e.reg)) == 0 && e.reg != avoid_a && e.reg != avoid_b
+                (pinned_mask & (1u16 << e.reg)) == 0
+                    && e.reg != avoid_a
+                    && e.reg != avoid_b
+                    && is_dead_entry(e)
             })
             .min_by_key(|(_, e)| e.lru)
             .map(|(i, _)| i)
+            .or_else(|| {
+                self.vec_slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        (pinned_mask & (1u16 << e.reg)) == 0
+                            && e.reg != avoid_a
+                            && e.reg != avoid_b
+                    })
+                    .min_by_key(|(_, e)| e.lru)
+                    .map(|(i, _)| i)
+            })
             .unwrap_or(0);
         let victim = self.vec_slots.swap_remove(victim_idx);
-        if victim.dirty {
+        if victim.dirty && !is_dead_entry(&victim) {
             out.push(MInst::StoreVecWide {
                 mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), victim.slot_offset),
                 reg: victim.reg,
@@ -8910,6 +9165,54 @@ impl<'a> IselCtx<'a> {
             }
             return;
         }
+        if sop == Simd128Op::Splat8 && !is_512 && ops.len() >= 2 {
+            let dst_addr = ValueId(ops[0]);
+            let src_reg = Reg::Virt(self.vreg_of(ValueId(ops[1])));
+            if let Some((dsi, dso)) = self.slot_info_of(dst_addr) {
+                if let Some(pr) = self.pinned_vec_reg(dsi, dso, false) {
+                    out.push(MInst::BroadcastVec256 { dst: pr, src: src_reg });
+                    return;
+                }
+                if let Some(idx) = self
+                    .vec_slots
+                    .iter()
+                    .position(|e| e.slot_offset == dso && !e.is_512)
+                {
+                    let dr = self.vec_slots[idx].reg;
+                    out.push(MInst::BroadcastVec256 { dst: dr, src: src_reg });
+                    self.vec_lru = self.vec_lru.wrapping_add(1);
+                    self.vec_slots[idx].dirty = true;
+                    self.vec_slots[idx].lru = self.vec_lru;
+                    return;
+                }
+                self.flush_overlapping_vec_slots(dso, 32, out);
+                let dr = self.alloc_vec_reg(255, 255, out);
+                out.push(MInst::BroadcastVec256 { dst: dr, src: src_reg });
+                self.vec_lru = self.vec_lru.wrapping_add(1);
+                self.vec_slots.push(VecCacheEntry {
+                    slot_id: dsi,
+                    slot_offset: dso,
+                    reg: dr,
+                    is_512: false,
+                    is_escaped: self.slot_escaped.get(dsi).copied().unwrap_or(true),
+                    dirty: true,
+                    lru: self.vec_lru,
+                });
+            } else {
+                out.push(MInst::BroadcastVec256 { dst: 0, src: src_reg });
+                let mem = self.select_mem_op(dst_addr, 0);
+                out.push(MInst::StoreVecWide {
+                    mem,
+                    reg: 0,
+                    is_512: false,
+                });
+                let dst_alias = self.func.inst(dst_addr).alias;
+                if dst_alias.is_none() || dst_alias == AliasDomain::SHARED_UNKNOWN {
+                    self.flush_escaped_vec_slots(out, true);
+                }
+            }
+            return;
+        }
         if ops.len() < 3 {
             return;
         }
@@ -8935,14 +9238,15 @@ impl<'a> IselCtx<'a> {
                 | Simd128Op::MaxS8
         );
         // Fold external (non-slot) memory operand directly into VEX/EVEX `rhs_mem`!
-        let can_fold_mem = !matches!(
-            sop,
-            Simd128Op::CmpLtS8
-                | Simd128Op::CmpLtS16
-                | Simd128Op::CmpLtS32
-                | Simd128Op::CmpGtU8
-                | Simd128Op::CmpLtU8
-        );
+        let can_fold_mem = !sop.is_unary_imm_shift()
+            && !matches!(
+                sop,
+                Simd128Op::CmpLtS8
+                    | Simd128Op::CmpLtS16
+                    | Simd128Op::CmpLtS32
+                    | Simd128Op::CmpGtU8
+                    | Simd128Op::CmpLtU8
+            );
         if can_fold_mem
             && is_comm
             && self.slot_info_of(lhs_addr).is_none()
@@ -8951,7 +9255,9 @@ impl<'a> IselCtx<'a> {
             std::mem::swap(&mut lhs_addr, &mut rhs_addr);
         }
         let lhs_r = self.load_vec_operand(lhs_addr, is_512, 255, 0, out);
-        let (rhs_r, rhs_mem) = if can_fold_mem && self.slot_info_of(rhs_addr).is_none() {
+        let (rhs_r, rhs_mem) = if sop.is_unary_imm_shift() {
+            (lhs_r, None)
+        } else if can_fold_mem && self.slot_info_of(rhs_addr).is_none() {
             self.flush_escaped_vec_slots(out, false);
             (0u8, Some(self.select_mem_op(rhs_addr, 0)))
         } else {

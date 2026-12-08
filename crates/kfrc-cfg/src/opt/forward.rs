@@ -85,6 +85,12 @@ pub trait CalleeProvider {
     fn are_target_features_compatible(&self, _caller: &str, _callee: &str) -> bool {
         true
     }
+    /// True if `caller` carries explicit non-baseline `#[target_feature]` attributes
+    /// (e.g. `avx2`, `ssse3`, `sse4.2`), indicating a SIMD dispatch entry that should absorb
+    /// `#[inline(always)]` generic SIMD helpers.
+    fn caller_has_target_features(&self, _caller: &str) -> bool {
+        false
+    }
     /// Number of reachable call sites targeting `symbol` in the crate (1 if unknown).
     fn caller_count(&self, _symbol: &str) -> usize {
         1
@@ -145,6 +151,10 @@ impl CalleeProvider for MapCalleeProvider<'_> {
         let caller_f = map.get(caller).copied().unwrap_or(0);
         let callee_f = map.get(callee).copied().unwrap_or(0);
         (callee_f & !caller_f) == 0
+    }
+    fn caller_has_target_features(&self, caller: &str) -> bool {
+        self.target_features
+            .is_some_and(|map| map.get(caller).copied().unwrap_or(0) != 0)
     }
     fn caller_count(&self, symbol: &str) -> usize {
         self.caller_counts
@@ -518,6 +528,13 @@ pub fn fused_forward_reduce(
 
                     let is_always_inline = callees.is_always_inline(&callee_sym);
                     let is_hint_inline = callees.is_hint_inline(&callee_sym);
+                    let caller_has_tf = callees.caller_has_target_features(&out.symbol);
+                    let is_tf_always_inline = caller_has_tf && is_always_inline && !in_cold;
+                    let is_tiny_always_inline = is_always_inline
+                        && !summary.has_loops
+                        && !summary.is_cold_heavy_slowpath
+                        && summary.live_insts <= 48
+                        && summary.block_count <= 4;
                     let is_sole = callees.is_sole_call_site(&callee_sym);
                     let call_sites_total = callees.caller_count(&callee_sym);
                     let (mut net_growth, _savings) = summary.call_site_net_growth(
@@ -528,7 +545,7 @@ pub fn fused_forward_reduce(
                     );
 
                     // Stage S2: Cold/slow-path barrier — forbid absorbing cold-heavy slow paths
-                    // (e.g. `RawVec::grow_one`, panic/error formatters) across hot->cold boundaries!
+                    // (`OnceLock`/`Arc`/`RawVec::grow_one`, panic/error formatters) across hot->cold boundaries!
                     let slowpath_blocked = summary.is_cold_heavy_slowpath
                         && !is_sole
                         && !in_cold
@@ -536,6 +553,8 @@ pub fn fused_forward_reduce(
                     // Stage S2: Multi-caller generic parser throttle (e.g. `bitflags` 10x `from_str_radix`,
                     // `mime::parse`) — require heavy const-pruning when called at >= 3 sites!
                     let multi_caller_heavy = !is_sole
+                        && !is_tf_always_inline
+                        && !is_tiny_always_inline
                         && call_sites_total >= 3
                         && (summary.has_loops || summary.residual_hot_cost > 28);
 
@@ -546,22 +565,31 @@ pub fn fused_forward_reduce(
                             LoopProfile::SingleSmallLoop { body_insts, is_simd } => {
                                 if in_cold {
                                     false
-                                } else if is_sole {
+                                } else if is_sole || is_tf_always_inline {
                                     true
                                 } else if in_loop {
                                     is_simd || body_insts <= 32
                                 } else {
-                                    (is_always_inline && (is_simd || body_insts <= 24))
+                                    (is_always_inline && (is_simd || body_insts <= 40))
                                         || net_growth == 0
                                 }
                             }
-                            LoopProfile::MultiOrLargeLoop => is_sole && !in_cold,
+                            LoopProfile::MultiOrLargeLoop => {
+                                !in_cold
+                                    && (is_sole
+                                        || (is_tf_always_inline && summary.live_insts <= 600)
+                                        || (is_always_inline && summary.live_insts <= 180))
+                            }
                         };
 
                     let mut site_threshold: u32 = if in_cold {
                         6
                     } else if is_sole {
                         450
+                    } else if is_tf_always_inline {
+                        600
+                    } else if is_tiny_always_inline {
+                        64
                     } else if in_loop {
                         inline_cfg.base_hot
                             + if is_always_inline {
@@ -623,9 +651,22 @@ pub fn fused_forward_reduce(
                         }
                     }
 
+                    let is_tiny_leaf = !summary.calls_external
+                        && summary.atomic_or_leaf_dispatcher
+                        && !summary.has_loops
+                        && !summary.is_cold_heavy_slowpath
+                        && summary.live_insts <= 10
+                        && summary.block_count <= 4
+                        && summary.residual_cold_cost <= 8;
                     let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
-                        || (summary.passthrough_param.is_some() && summary.live_insts <= 6);
-                    let caller_hard_cap = if is_sole || is_free_site {
+                        || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
+                        || is_tiny_always_inline
+                        || is_tiny_leaf;
+                    let caller_hard_cap = if is_tf_always_inline
+                        || (caller_has_tf && is_tiny_leaf)
+                    {
+                        4800
+                    } else if is_sole || is_free_site {
                         2800
                     } else if in_loop {
                         3200
@@ -633,7 +674,7 @@ pub fn fused_forward_reduce(
                         1000
                     };
 
-                    let budget_ok = if is_free_site || is_sole {
+                    let budget_ok = if is_free_site || is_sole || is_tf_always_inline {
                         true
                     } else if in_cold {
                         true
@@ -904,7 +945,10 @@ pub fn fused_forward_reduce(
                         && decode_binop(out.inst(c_unwrapped).aux) == BinaryOp::Cmp
                     {
                         let crec = out.inst(c_unwrapped);
-                        let bool_ty = out.types.table.intern(kfrc_body::TypeShape::Bool);
+                        let bool_ty = out.types.intern(
+                            kfrc_body::TypeShape::Bool,
+                            Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+                        );
                         let mut nrec = InstRec::new(
                             Opcode::BinOp,
                             AliasDomain::NONE,
@@ -950,11 +994,47 @@ pub fn fused_forward_reduce(
                     }
                 } else {
                     let start_pf = path_by_block.get(start_bb.index());
+                    // `BinaryOp::Cmp` (`Ordering`) only yields `{-1 (0xff), 0, 1}` — prune
+                    // impossible niche switch cases (e.g. `Option<Ordering>::None == 2`)!
+                    let d_is_three_way_cmp = {
+                        let mut cur = d;
+                        let mut found = false;
+                        for _ in 0..4 {
+                            let r = out.inst(cur);
+                            match r.op {
+                                Opcode::BinOp if decode_binop(r.aux) == BinaryOp::Cmp => {
+                                    found = true;
+                                    break;
+                                }
+                                Opcode::Copy => cur = ValueId(r.a),
+                                Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
+                                    if out.scalar_int_info(out.ty(cur)).is_some_and(|(b, _)| b >= 8) {
+                                        cur = ValueId(r.a);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                Opcode::BinOp if decode_binop(r.aux) == BinaryOp::BitAnd => {
+                                    if const_scalar_of(&out, ValueId(r.b)) == Some(0xff) {
+                                        cur = ValueId(r.a);
+                                    } else if const_scalar_of(&out, ValueId(r.a)) == Some(0xff) {
+                                        cur = ValueId(r.b);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        found
+                    };
                     let mut mapped_cases: Vec<(u64, JumpTarget)> = cases
                         .iter()
                         .filter(|&&(k, t)| {
                             block_map[t.block.index()].is_some()
                                 && start_pf.is_none_or(|pf| !pf.is_not_eq_const(d, k))
+                                && (!d_is_three_way_cmp
+                                    || matches!(k, 0 | 1 | 0xff | 0xffff | 0xffff_ffff | u64::MAX))
                         })
                         .map(|&(k, t)| {
                             let mt = map_target(&mut out, t);
@@ -1033,7 +1113,10 @@ pub fn fused_forward_reduce(
                     {
                         // Fold `Switch(Cmp(a, b), [(val, t)], otherwise: o)` into `Branch(cmp_op(a, b), t, o)`!
                         let crec = out.inst(d);
-                        let bool_ty = out.types.table.intern(kfrc_body::TypeShape::Bool);
+                        let bool_ty = out.types.intern(
+                            kfrc_body::TypeShape::Bool,
+                            Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+                        );
                         let mut nrec = InstRec::new(
                             Opcode::BinOp,
                             AliasDomain::NONE,
@@ -3179,22 +3262,34 @@ fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStat
         return false;
     }
     let mut changed_any = false;
-    let u8_ty = func.types.table.intern(TypeShape::Int {
-        width: kfrc_body::IntegerWidth::W8,
-        signed: false,
-    });
-    let u16_ty = func.types.table.intern(TypeShape::Int {
-        width: kfrc_body::IntegerWidth::W16,
-        signed: false,
-    });
-    let u32_ty = func.types.table.intern(TypeShape::Int {
-        width: kfrc_body::IntegerWidth::W32,
-        signed: false,
-    });
-    let u64_ty = func.types.table.intern(TypeShape::Int {
-        width: kfrc_body::IntegerWidth::W64,
-        signed: false,
-    });
+    let u8_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W8,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+    );
+    let u16_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W16,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
+    );
+    let u32_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W32,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
+    );
+    let u64_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W64,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+    );
 
     // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
     // field layouts hop-by-hop before any unguided fallback runs.
@@ -3598,10 +3693,53 @@ fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStat
                                 let dst_alias = dst_slot.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| {
                                     func.slots[si].alias
                                 });
+                                // `CopyBytes` is an untyped byte-for-byte copy (often copying
+                                // enums/unions such as `FlagValue { Switch(bool), Value(OsString) }`
+                                // where one variant has `bool`/`&T` at the same offset another
+                                // variant has a raw pointer or integer!). Always copy chunks using
+                                // raw validity-free types (`u8`/`u16`/`u32`/`u64`, preserving only
+                                // `f32`/`f64`) so sub-word forwarding NEVER masks `ptr & 1` via
+                                // `bool` or injects `NonNull` onto nullable/arbitrary enum bytes!
+                                let mut raw_plan: Vec<(u32, u32, TyId)> =
+                                    Vec::with_capacity(plan.len() + 2);
+                                for &(rel_o, sz, chunk_ty) in &plan {
+                                    let is_f32 = matches!(
+                                        func.types.shape(chunk_ty),
+                                        TypeShape::Float { bits: 32 }
+                                    );
+                                    let is_f64 = matches!(
+                                        func.types.shape(chunk_ty),
+                                        TypeShape::Float { bits: 64 }
+                                    );
+                                    match sz {
+                                        1 => raw_plan.push((rel_o, 1, u8_ty)),
+                                        2 => raw_plan.push((rel_o, 2, u16_ty)),
+                                        4 => raw_plan.push((
+                                            rel_o,
+                                            4,
+                                            if is_f32 { chunk_ty } else { u32_ty },
+                                        )),
+                                        8 => raw_plan.push((
+                                            rel_o,
+                                            8,
+                                            if is_f64 { chunk_ty } else { u64_ty },
+                                        )),
+                                        16 if !func.types.vectors.contains_key(&chunk_ty)
+                                            && (matches!(
+                                                func.types.shape(chunk_ty),
+                                                TypeShape::Reference { .. }
+                                            ) || func.types.enums.contains_key(&chunk_ty)) =>
+                                        {
+                                            raw_plan.push((rel_o, 8, u64_ty));
+                                            raw_plan.push((rel_o + 8, 8, u64_ty));
+                                        }
+                                        _ => raw_plan.push((rel_o, sz, chunk_ty)),
+                                    }
+                                }
                                 // Emit ALL loads before ALL stores (safe even if src/dst ever alias!).
                                 let mut loaded: Vec<(u32, ValueId, TyId)> =
-                                    Vec::with_capacity(plan.len());
-                                for &(rel_o, _, chunk_ty) in &plan {
+                                    Vec::with_capacity(raw_plan.len());
+                                for &(rel_o, _, chunk_ty) in &raw_plan {
                                     let lv = func.alloc_inst(
                                         InstRec::new(Opcode::Load, src_alias, rel_o, src.0, 0),
                                         chunk_ty,
@@ -4200,11 +4338,61 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bo
                 continue;
             }
 
+            let all_same_ty = fstores.iter().all(|&(_, _, sv, _)| func.ty(sv) == slot_ty)
+                && floads.iter().all(|&(_, li, _)| func.ty(li) == slot_ty);
+            // When multiple distinct types share one slot (e.g. `Option<bool>` mixing `bool` and
+            // `u8`, or `Option<&T>` mixing `&T` and `usize`), NEVER give the join `BlockParam` a
+            // narrow-validity type (`bool` / `&T` / `NonNull` / `char`) or its `type_value_fact`!
+            // Widen to the neutral raw integer type of the same `(size, signed)` instead.
+            let (phi_ty, bp_fact) = if all_same_ty {
+                (slot_ty, type_value_fact(func, slot_ty))
+            } else if let Some((sz, signed)) = slot_layout {
+                let neutral = match sz {
+                    1 => func.types.intern(
+                        TypeShape::Int {
+                            width: kfrc_body::IntegerWidth::W8,
+                            signed,
+                        },
+                        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+                    ),
+                    2 => func.types.intern(
+                        TypeShape::Int {
+                            width: kfrc_body::IntegerWidth::W16,
+                            signed,
+                        },
+                        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
+                    ),
+                    4 => func.types.intern(
+                        TypeShape::Int {
+                            width: kfrc_body::IntegerWidth::W32,
+                            signed,
+                        },
+                        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
+                    ),
+                    8 => func.types.intern(
+                        TypeShape::Int {
+                            width: kfrc_body::IntegerWidth::W64,
+                            signed,
+                        },
+                        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+                    ),
+                    _ => slot_ty,
+                };
+                (neutral, ValueFact::Unknown)
+            } else {
+                // 16B fat pointer mixing `&[T]` and `*const [T]`: prefer raw pointer if present.
+                let raw_fat = fstores
+                    .iter()
+                    .map(|&(_, _, sv, _)| func.ty(sv))
+                    .chain(floads.iter().map(|&(_, li, _)| func.ty(li)))
+                    .find(|&t| matches!(func.types.shape(t), TypeShape::RawPointer { .. }))
+                    .unwrap_or(slot_ty);
+                (raw_fat, ValueFact::Unknown)
+            };
             let mut entry_val: Vec<Option<ValueId>> = vec![None; n_blocks];
-            let bp_fact = type_value_fact(func, slot_ty);
             for &bb in &dom.rpo {
                 if live_in[bb.index()] {
-                    let bp = func.add_block_param(bb, slot_ty);
+                    let bp = func.add_block_param(bb, phi_ty);
                     if bp_fact != ValueFact::Unknown {
                         func.facts[bp.index()] = bp_fact;
                     }
@@ -4786,34 +4974,202 @@ fn reduce_single_inst(
             }
 
             // Semantic three-way `Ordering` (`BinaryOp::Cmp`) folding:
-            // `Eq/Ne(Cmp(a, b), 0 / 1 / 0xff / -1)` -> direct `Eq/Ne/Gt/Le/Lt/Ge(a, b)`!
-            // Collapses `core::cmp::Ord::cmp` in `binary_search`, `sort`, `semver`, `unicode-*`
-            // directly into single `cmp + jcc/cmov` machine instructions!
-            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            // Unwrap transparent `Cast(IntToInt)` / `BitAnd(_, 0xff)` wrappers around
+            // `BinOp::Cmp(a, b)` (which ONLY produces `i8` values `-1 (0xff), 0, 1`):
+            // 1) `Eq/Ne(cmp, 0 / 1 / 0xff / -1)` -> direct `Eq/Ne/Gt/Le/Lt/Ge(a, b)`.
+            // 2) `Eq/Ne(cmp, c)` for any out-of-range niche `c` (e.g. `Option<Ordering>::None == 2`)
+            //    -> `const false` / `const true`!
+            // 3) Signed `Gt/Ge/Lt/Le(cmp, 0 / -1 / 1)` -> direct `Gt/Ge/Lt/Le(a, b)`!
+            // Collapses `Ord::cmp` & `PartialOrd` (`Option<Ordering>`) in `regex-automata` DFA
+            // loops, `binary_search`, `sort`, `semver`, `unicode-*` into a single `cmp + jcc`!
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+            ) {
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum CmpRep {
+                    Signed8,
+                    Unsigned8,
+                    SignedWide(u8),
+                }
+                let unwrap_three_way_cmp =
+                    |mut v: ValueId| -> Option<(ValueId, ValueId, bool, CmpRep)> {
+                        enum Step {
+                            MaskU8,
+                            Cast(u8, bool),
+                        }
+                        let mut steps: [Option<Step>; 5] = [None, None, None, None, None];
+                        let mut n_steps = 0usize;
+                        let mut root: Option<(ValueId, ValueId, bool)> = None;
+                        for _ in 0..5 {
+                            let r = out.inst(v);
+                            match r.op {
+                                Opcode::BinOp if decode_binop(r.aux) == BinaryOp::Cmp => {
+                                    root = Some((ValueId(r.a), ValueId(r.b), r.is_signed()));
+                                    break;
+                                }
+                                Opcode::Copy => v = ValueId(r.a),
+                                Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
+                                    let (dst_bits, dst_signed) = out.scalar_int_info(out.ty(v))?;
+                                    if dst_bits < 8 || n_steps >= steps.len() {
+                                        return None;
+                                    }
+                                    steps[n_steps] = Some(Step::Cast(dst_bits, dst_signed));
+                                    n_steps += 1;
+                                    v = ValueId(r.a);
+                                }
+                                Opcode::BinOp if decode_binop(r.aux) == BinaryOp::BitAnd => {
+                                    if n_steps >= steps.len() {
+                                        return None;
+                                    }
+                                    if const_scalar_of(out, ValueId(r.b)) == Some(0xff) {
+                                        steps[n_steps] = Some(Step::MaskU8);
+                                        n_steps += 1;
+                                        v = ValueId(r.a);
+                                    } else if const_scalar_of(out, ValueId(r.a)) == Some(0xff) {
+                                        steps[n_steps] = Some(Step::MaskU8);
+                                        n_steps += 1;
+                                        v = ValueId(r.b);
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        let (ca, cb, csigned) = root?;
+                        let mut rep = CmpRep::Signed8;
+                        for step in steps[..n_steps].iter().rev() {
+                            match step.as_ref().unwrap() {
+                                Step::MaskU8 => rep = CmpRep::Unsigned8,
+                                Step::Cast(dst_bits, dst_signed) => {
+                                    if *dst_bits == 8 {
+                                        rep = if *dst_signed {
+                                            CmpRep::Signed8
+                                        } else {
+                                            CmpRep::Unsigned8
+                                        };
+                                    } else {
+                                        rep = match rep {
+                                            CmpRep::Signed8 => CmpRep::SignedWide(*dst_bits),
+                                            CmpRep::Unsigned8 => CmpRep::Unsigned8,
+                                            CmpRep::SignedWide(old_bits) => {
+                                                if *dst_bits <= old_bits {
+                                                    CmpRep::SignedWide(*dst_bits)
+                                                } else if *dst_signed {
+                                                    CmpRep::SignedWide(*dst_bits)
+                                                } else {
+                                                    return None;
+                                                }
+                                            }
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        Some((ca, cb, csigned, rep))
+                    };
                 let cmp_and_const = if let Some(rc) = const_scalar_of(out, r) {
-                    Some((l, rc))
+                    Some((l, rc, false))
                 } else if let Some(lc) = const_scalar_of(out, l) {
-                    Some((r, lc))
+                    Some((r, lc, true))
                 } else {
                     None
                 };
-                if let Some((cmp_v, c)) = cmp_and_const {
-                    let crec = out.inst(cmp_v);
-                    if crec.op == Opcode::BinOp && decode_binop(crec.aux) == BinaryOp::Cmp {
-                        let is_eq = op == BinaryOp::Eq;
-                        let folded_op = if c == 0 {
-                            Some(if is_eq { BinaryOp::Eq } else { BinaryOp::Ne })
-                        } else if c == 1 {
-                            Some(if is_eq { BinaryOp::Gt } else { BinaryOp::Le })
-                        } else if c == 0xff || c == u64::MAX {
-                            Some(if is_eq { BinaryOp::Lt } else { BinaryOp::Ge })
-                        } else {
-                            None
+                if let Some((cmp_v, c, swapped)) = cmp_and_const
+                    && let Some((ca, cb, csigned, rep)) = unwrap_three_way_cmp(cmp_v)
+                {
+                    let norm_op = if swapped {
+                        match op {
+                            BinaryOp::Gt => BinaryOp::Lt,
+                            BinaryOp::Ge => BinaryOp::Le,
+                            BinaryOp::Lt => BinaryOp::Gt,
+                            BinaryOp::Le => BinaryOp::Ge,
+                            other => other,
+                        }
+                    } else {
+                        op
+                    };
+                    let cmp_is_signed =
+                        rec.is_signed() || int_info.is_some_and(|(_, s)| s);
+                    let cmp_bits = int_info.map_or(8u8, |(b, _)| b);
+                    if matches!(norm_op, BinaryOp::Eq | BinaryOp::Ne) {
+                        let is_eq = norm_op == BinaryOp::Eq;
+                        let is_neg1 = match rep {
+                            CmpRep::Unsigned8 => c == 0xff,
+                            CmpRep::Signed8 => {
+                                c == 0xff
+                                    || (cmp_bits == 8 && c == u64::MAX)
+                                    || (cmp_bits < 64 && c == ((1u64 << cmp_bits) - 1))
+                            }
+                            CmpRep::SignedWide(w) => {
+                                let eff = w.min(cmp_bits);
+                                if eff < 64 {
+                                    c == ((1u64 << eff) - 1)
+                                } else {
+                                    c == u64::MAX
+                                }
+                            }
                         };
-                        if let Some(fop) = folded_op {
-                            let ca = ValueId(crec.a);
-                            let cb = ValueId(crec.b);
-                            let csigned = crec.is_signed();
+                        let folded = if c == 0 {
+                            Some(Ok(if is_eq { BinaryOp::Eq } else { BinaryOp::Ne }))
+                        } else if c == 1 {
+                            Some(Ok(if is_eq { BinaryOp::Gt } else { BinaryOp::Le }))
+                        } else if is_neg1 {
+                            Some(Ok(if is_eq { BinaryOp::Lt } else { BinaryOp::Ge }))
+                        } else {
+                            // `BinaryOp::Cmp` only ever yields `{-1, 0, 1}` (as u8: `{0xff, 0, 1}`),
+                            // so comparing against any other constant (e.g. `Option<Ordering>::None == 2`)
+                            // is statically decided!
+                            Some(Err(!is_eq))
+                        };
+                        match folded {
+                            Some(Err(const_bool)) => {
+                                stats.constants_folded += 1;
+                                return emit_const_scalar(out, bb, u64::from(const_bool), ty, gvn);
+                            }
+                            Some(Ok(fop)) => {
+                                if let Some(b_res) = path_facts.eval_cmp(out, fop, csigned, ca, cb) {
+                                    stats.constants_folded += 1;
+                                    return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
+                                }
+                                let mut nrec = InstRec::new(
+                                    Opcode::BinOp,
+                                    AliasDomain::NONE,
+                                    encode_binop(fop),
+                                    ca.0,
+                                    cb.0,
+                                );
+                                if csigned {
+                                    nrec.flags |= crate::ir::inst_flags::SIGNED;
+                                }
+                                stats.constants_folded += 1;
+                                return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                            }
+                            None => {}
+                        }
+                    } else if cmp_is_signed && matches!(rep, CmpRep::Signed8 | CmpRep::SignedWide(_)) {
+                        // Signed ordering comparison (`ord > 0`, `ord >= 0`, `ord < 0`, `ord <= 0`, etc.)
+                        // where `ord ∈ {-1, 0, 1}` (only valid when not zero-extended to >8 bits!).
+                        let sc = if cmp_bits < 64 {
+                            let sh = 64 - u32::from(cmp_bits);
+                            ((c << sh) as i64) >> sh
+                        } else {
+                            c as i64
+                        };
+                        let fop = match (norm_op, sc) {
+                            (BinaryOp::Gt, 0) | (BinaryOp::Ge, 1) => Some(BinaryOp::Gt),
+                            (BinaryOp::Ge, 0) | (BinaryOp::Gt, -1) => Some(BinaryOp::Ge),
+                            (BinaryOp::Lt, 0) | (BinaryOp::Le, -1) => Some(BinaryOp::Lt),
+                            (BinaryOp::Le, 0) | (BinaryOp::Lt, 1) => Some(BinaryOp::Le),
+                            _ => None,
+                        };
+                        if let Some(fop) = fop {
                             if let Some(b_res) = path_facts.eval_cmp(out, fop, csigned, ca, cb) {
                                 stats.constants_folded += 1;
                                 return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
@@ -5223,13 +5579,63 @@ fn reduce_single_inst(
                         }
                         if op == BinaryOp::Ne && is_zero_or_one_val(out, l) {
                             stats.constants_folded += 1;
-                            return l;
+                            if out.ty(l) == ty {
+                                return l;
+                            }
+                            let lrec = out.inst(l);
+                            if lrec.op == Opcode::Cast
+                                && decode_cast(lrec.aux) == CastKind::IntToInt
+                                && out.ty(ValueId(lrec.a)) == ty
+                            {
+                                return ValueId(lrec.a);
+                            }
+                            let nrec = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                l.0,
+                                0,
+                            );
+                            return emit_gvn_inst(
+                                out,
+                                bb,
+                                nrec,
+                                ty,
+                                ValueFact::UnsignedRange { min: 0, max: 1 },
+                                gvn,
+                                stats,
+                            );
                         }
                     }
                     BinaryOp::Eq if rc == 1 => {
                         if is_zero_or_one_val(out, l) {
                             stats.constants_folded += 1;
-                            return l;
+                            if out.ty(l) == ty {
+                                return l;
+                            }
+                            let lrec = out.inst(l);
+                            if lrec.op == Opcode::Cast
+                                && decode_cast(lrec.aux) == CastKind::IntToInt
+                                && out.ty(ValueId(lrec.a)) == ty
+                            {
+                                return ValueId(lrec.a);
+                            }
+                            let nrec = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                crate::ir::encode_cast(CastKind::IntToInt),
+                                l.0,
+                                0,
+                            );
+                            return emit_gvn_inst(
+                                out,
+                                bb,
+                                nrec,
+                                ty,
+                                ValueFact::UnsignedRange { min: 0, max: 1 },
+                                gvn,
+                                stats,
+                            );
                         }
                     }
                     _ => {}
@@ -5527,7 +5933,10 @@ fn reduce_single_inst(
                             _ => None,
                         }
                     {
-                        let bool_ty = out.types.table.intern(kfrc_body::TypeShape::Bool);
+                        let bool_ty = out.types.intern(
+                            kfrc_body::TypeShape::Bool,
+                            Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+                        );
                         let mut inv = InstRec::new(
                             Opcode::BinOp,
                             AliasDomain::NONE,
@@ -5601,11 +6010,36 @@ fn reduce_single_inst(
             {
                 let load_bytes = bits.div_ceil(8) as u32;
                 let mut found_const: Option<u64> = None;
+                let mut found_same_size: Option<ValueId> = None;
                 let mut found_wider: Option<(ValueId, u32)> = None;
                 for (ckey, cached) in mem_cache.iter() {
                     if ckey.base == norm_base && ckey.offset <= norm_off {
                         let c_bytes = crate::summary::mem_access_bytes(out, TyId(ckey.ty));
-                        if c_bytes > load_bytes
+                        if ckey.offset == norm_off
+                            && c_bytes == load_bytes
+                            && c_bytes <= 4
+                            && (out
+                                .scalar_int_info(out.ty(cached.val))
+                                .is_some_and(|(cb, _)| cb == bits)
+                                || (c_bytes == 1
+                                    && out.types.enums.contains_key(&out.ty(cached.val))
+                                    && !matches!(
+                                        out.inst(cached.val).op,
+                                        Opcode::MakeAggregate | Opcode::MakeVariant
+                                    )))
+                        {
+                            if let Some(cval) = const_scalar_of(out, cached.val) {
+                                let mask = if bits == 64 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << bits) - 1
+                                };
+                                found_const = Some(cval & mask);
+                                break;
+                            } else if found_same_size.is_none() {
+                                found_same_size = Some(cached.val);
+                            }
+                        } else if c_bytes > load_bytes
                             && c_bytes <= 8
                             && norm_off.saturating_add(load_bytes)
                                 <= ckey.offset.saturating_add(c_bytes)
@@ -5633,6 +6067,17 @@ fn reduce_single_inst(
                     stats.loads_forwarded += 1;
                     stats.constants_folded += 1;
                     return emit_const_scalar(out, bb, val, ty, gvn);
+                }
+                if let Some(sval) = found_same_size {
+                    stats.loads_forwarded += 1;
+                    let cast_rec = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        crate::ir::encode_cast(CastKind::IntToInt),
+                        sval.0,
+                        0,
+                    );
+                    return emit_gvn_inst(out, bb, cast_rec, ty, ValueFact::Unknown, gvn, stats);
                 }
                 if let Some((wval, shift)) = found_wider {
                     // Zero-cost direct unpack of our own `BitOr(zext(lo32), Shl(zext(hi32), 32))`!
@@ -6093,6 +6538,31 @@ fn reduce_single_inst(
                     } else {
                         None
                     };
+                    if let Some(s) = summary {
+                        // Stage 3 ③ (Blueprint §4.1 ③ / ④): Interprocedural pure constant-return,
+                        // identity passthrough, and parameter-relation `FastExitRule` call elision!
+                        if s.is_pure
+                            && let ValueFact::Const(c) = s.return_fact
+                            && out.scalar_int_info(ty).is_some()
+                        {
+                            stats.constants_folded += 1;
+                            return emit_const_scalar(out, bb, c, ty, gvn);
+                        }
+                        if let Some(pp) = s.passthrough_param
+                            && let Some(&arg_raw) = mapped.get(pp as usize)
+                            && out.ty(ValueId(arg_raw)) == ty
+                        {
+                            stats.constants_folded += 1;
+                            return ValueId(arg_raw);
+                        }
+                        if let Some(rule) = s.fast_exit
+                            && out.scalar_int_info(ty).is_some()
+                            && eval_fast_exit_proven(out, &mapped, rule)
+                        {
+                            stats.constants_folded += 1;
+                            return emit_const_scalar(out, bb, rule.ret_val, ty, gvn);
+                        }
+                    }
                     let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
                     let no_write = summary.is_some_and(|s| s.no_write);
                     let mut arg_domains: Vec<AliasDomain> = Vec::new();
@@ -7064,6 +7534,7 @@ fn reduce_inlined_inst(
         _ => {}
     }
     let empty_path = PathFacts::default();
+    let prev_len = out.insts.len();
     let nv = reduce_single_inst(
         callee,
         out,
@@ -7079,8 +7550,14 @@ fn reduce_inlined_inst(
         &NoCallees,
         stats,
     );
-    // Ensure the emitted instruction's type in `out.tys` uses `mapped_ty` (never stale callee TyId!).
-    if nv.index() < out.tys.len() && out.inst(nv).op != Opcode::Param && out.inst(nv).op != Opcode::BlockParam {
+    // Ensure a newly emitted instruction's type in `out.tys` uses `mapped_ty` (never stale callee
+    // TyId!), while NEVER mutating the type of a pre-existing dominating value returned by folding
+    // (e.g. a nullable `*mut ()` from `ExtractWord` before a null check must NOT become `&T`!).
+    if nv.index() >= prev_len
+        && nv.index() < out.tys.len()
+        && out.inst(nv).op != Opcode::Param
+        && out.inst(nv).op != Opcode::BlockParam
+    {
         out.tys[nv.index()] = mapped_ty;
     }
     nv
@@ -8501,5 +8978,102 @@ fn try_inline_mem_intrinsic_call(
             Some(ret_val(out, dst, ret_ty))
         }
         _ => None,
+    }
+}
+
+/// Evaluate whether caller argument `ValueFact`s statically prove a callee's `FastExitRule`
+/// condition holds unconditionally (allowing zero-cost call elision).
+fn eval_fast_exit_proven(
+    out: &Function,
+    mapped_args: &[u32],
+    rule: crate::summary::FastExitRule,
+) -> bool {
+    use crate::summary::{FastExitCmp, FastExitRhs};
+
+    let resolve_arg_word = |idx: u8, word: Option<u8>| -> Option<ValueId> {
+        let mut v = ValueId(*mapped_args.get(idx as usize)?);
+        let Some(w) = word else {
+            return Some(v);
+        };
+        for _ in 0..4 {
+            if !v.is_valid() || v.index() >= out.insts.len() {
+                return None;
+            }
+            let r = out.inst(v);
+            match r.op {
+                Opcode::Copy => v = ValueId(r.a),
+                Opcode::PackWords => {
+                    return Some(if w == 0 { ValueId(r.a) } else { ValueId(r.b) });
+                }
+                Opcode::MakeAggregate => {
+                    let fields = out.extra_slice(r.a, r.b);
+                    return fields.get(w as usize).map(|&raw| ValueId(raw));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let unsigned_range = |v: ValueId| -> Option<(u64, u64)> {
+        if let Some(c) = const_scalar_of(out, v) {
+            return Some((c, c));
+        }
+        match out.fact(v) {
+            ValueFact::Const(c) => Some((c, c)),
+            ValueFact::UnsignedRange { min, max } => Some((min, max)),
+            ValueFact::NonNull => Some((1, u64::MAX)),
+            _ => None,
+        }
+    };
+
+    let Some(lhs_v) = resolve_arg_word(rule.lhs_param, rule.lhs_word) else {
+        return false;
+    };
+
+    match rule.rhs {
+        FastExitRhs::Const(c) => {
+            if let Some(a) = const_scalar_of(out, lhs_v) {
+                return rule.op.eval(a, c, rule.signed);
+            }
+            if !rule.signed
+                && let Some((lo, hi)) = unsigned_range(lhs_v)
+            {
+                return match rule.op {
+                    FastExitCmp::Eq => lo == c && hi == c,
+                    FastExitCmp::Ne => hi < c || lo > c,
+                    FastExitCmp::Lt => hi < c,
+                    FastExitCmp::Le => hi <= c,
+                    FastExitCmp::Gt => lo > c,
+                    FastExitCmp::Ge => lo >= c,
+                };
+            }
+            false
+        }
+        FastExitRhs::Param { idx, word } => {
+            let Some(rhs_v) = resolve_arg_word(idx, word) else {
+                return false;
+            };
+            if lhs_v == rhs_v {
+                return matches!(rule.op, FastExitCmp::Eq | FastExitCmp::Le | FastExitCmp::Ge);
+            }
+            if let (Some(a), Some(b)) = (const_scalar_of(out, lhs_v), const_scalar_of(out, rhs_v)) {
+                return rule.op.eval(a, b, rule.signed);
+            }
+            if !rule.signed
+                && let (Some((lo1, hi1)), Some((lo2, hi2))) =
+                    (unsigned_range(lhs_v), unsigned_range(rhs_v))
+            {
+                return match rule.op {
+                    FastExitCmp::Eq => lo1 == hi1 && lo2 == hi2 && lo1 == lo2,
+                    FastExitCmp::Ne => hi1 < lo2 || hi2 < lo1,
+                    FastExitCmp::Lt => hi1 < lo2,
+                    FastExitCmp::Le => hi1 <= lo2,
+                    FastExitCmp::Gt => lo1 > hi2,
+                    FastExitCmp::Ge => lo1 >= hi2,
+                };
+            }
+            false
+        }
     }
 }

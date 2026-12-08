@@ -25,6 +25,16 @@ pub(crate) fn symbol(
     )
 }
 
+pub(crate) fn store_release_symbol(tcx: TyCtxt<'_>, bits: u8, signed: bool) -> String {
+    mangle_internal_symbol(
+        tcx,
+        &format!(
+            "__kfrc_atomic_store_rel_{}{bits}",
+            if signed { "i" } else { "u" }
+        ),
+    )
+}
+
 pub(crate) fn register(
     tcx: TyCtxt<'_>,
     graphs: &codegen::CrateGraphs,

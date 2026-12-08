@@ -3,6 +3,7 @@
 
 use crate::machine::CompiledFunction;
 use kfrc_object::{ObjectFunction, SymbolBinding};
+use kfrc_x86::machine::x86::Operand;
 use kfrc_x86::{MachineFunction, MachineInstr, Reg};
 use rustc_hir::LangItem;
 use rustc_middle::ty::{self, Instance, TyCtxt};
@@ -18,11 +19,19 @@ use rustc_span::def_id::DefId;
 /// The process runtime itself remains the real `std::rt::lang_start_internal`.
 /// Vtable bytes and method symbols are rustc's recorded answers, rather than
 /// a second, hard-coded trait-object layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainRetKind {
+    Unit,
+    ExitCode,
+    Other,
+}
+
 pub(crate) struct UnitEntryPlan<'tcx> {
     start: Instance<'tcx>,
     internal: Instance<'tcx>,
     closure: DefId,
     vtable: AllocId,
+    ret_kind: MainRetKind,
 }
 
 impl<'tcx> UnitEntryPlan<'tcx> {
@@ -39,9 +48,18 @@ impl<'tcx> UnitEntryPlan<'tcx> {
             TypingEnv::fully_monomorphized(),
             main_ret_ty.no_bound_vars().unwrap(),
         );
-        if !main_ret_ty.is_unit() {
-            return Err("kfrc: the PoC executable adapter currently supports `fn main() -> ()`; other Termination return types are not supported yet".into());
-        }
+        let ret_kind = if main_ret_ty.is_unit() {
+            MainRetKind::Unit
+        } else if let ty::Adt(adt, _) = main_ret_ty.kind()
+            && tcx.item_name(adt.did()).as_str() == "ExitCode"
+            && tcx
+                .layout_of(TypingEnv::fully_monomorphized().as_query_input(main_ret_ty))
+                .is_ok_and(|l| l.size.bytes() == 1)
+        {
+            MainRetKind::ExitCode
+        } else {
+            MainRetKind::Other
+        };
         let start = Instance::expect_resolve(
             tcx,
             TypingEnv::fully_monomorphized(),
@@ -122,6 +140,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
             internal,
             closure,
             vtable,
+            ret_kind,
         }))
     }
 
@@ -144,7 +163,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                     matches!(arg.as_type().map(|ty| *ty.kind()), Some(ty::Closure(def_id, _)) if def_id == self.closure)
                 }))
             });
-        if !is_closure {
+        if !is_closure || self.ret_kind == MainRetKind::Other {
             return None;
         }
         let symbol = tcx.symbol_name(instance).name.to_owned();
@@ -201,14 +220,23 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                     "kfrc: unsupported receiver of unit entry helper `{instance}`"
                 )),
             }
-            function.instructions.extend([
-                MachineInstr::CallIndirect { target: Reg::Rax },
-                MachineInstr::MovImm {
-                    dst: Reg::Rax,
-                    value: 0,
-                },
-                MachineInstr::Ret,
-            ]);
+            function.instructions.push(MachineInstr::CallIndirect { target: Reg::Rax });
+            match self.ret_kind {
+                MainRetKind::Unit => {
+                    function.instructions.push(MachineInstr::MovImm {
+                        dst: Reg::Rax,
+                        value: 0,
+                    });
+                }
+                MainRetKind::ExitCode => {
+                    function.instructions.push(MachineInstr::And {
+                        dst: Reg::Rax,
+                        src: Operand::Imm(0xff),
+                    });
+                }
+                MainRetKind::Other => unreachable!(),
+            }
+            function.instructions.push(MachineInstr::Ret);
         }
         Some((encode(function), Vec::new()))
     }
@@ -284,6 +312,64 @@ where
         TypingEnv::fully_monomorphized(),
         ty::EarlyBinder::bind(value),
     )
+}
+
+/// Pre-build the executable entry wrapper on the `rustc` main thread so async
+/// `codegen_crate_cfg` can attach it to the primary object without holding `tcx`.
+/// Returns `(local_main_symbol_if_local, entry_name, wrapper)`.
+pub(crate) fn prepare_entry_wrapper<'tcx>(
+    tcx: TyCtxt<'tcx>,
+) -> Option<(Option<String>, String, ObjectFunction)> {
+    let (main_def_id, EntryFnType::Main { sigpipe }) = tcx.entry_fn(())?;
+    let main_instance = Instance::mono(tcx, main_def_id);
+    let main_symbol = tcx.symbol_name(main_instance).name.to_owned();
+    let local_main = main_def_id.is_local().then(|| main_symbol.clone());
+
+    let main_ret_ty = tcx.fn_sig(main_def_id).no_bound_vars().unwrap().output();
+    let main_ret_ty = tcx.normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        main_ret_ty.no_bound_vars().unwrap(),
+    );
+    let start_def_id = tcx.require_lang_item(LangItem::Start, DUMMY_SP);
+    let start_instance = Instance::expect_resolve(
+        tcx,
+        ty::TypingEnv::fully_monomorphized(),
+        start_def_id,
+        tcx.mk_args(&[main_ret_ty.into()]),
+        DUMMY_SP,
+    );
+    let start_symbol = tcx.symbol_name(start_instance).name.to_owned();
+    let entry_name = tcx.sess.target.options.entry_name.to_string();
+
+    let mut function = MachineFunction::new(entry_name.clone());
+    function.symbols = vec![main_symbol, start_symbol];
+    function.instructions = vec![
+        MachineInstr::Mov {
+            dst: Reg::Rdx,
+            src: Reg::Rsi,
+        },
+        MachineInstr::Mov {
+            dst: Reg::Rsi,
+            src: Reg::Rdi,
+        },
+        MachineInstr::SymbolAddress {
+            dst: Reg::Rdi,
+            symbol: 0,
+            addend: 0,
+        },
+        MachineInstr::MovImm {
+            dst: Reg::Rcx,
+            value: i64::from(sigpipe),
+        },
+        MachineInstr::Call { target: 1 },
+        MachineInstr::Ret,
+    ];
+    let wrapper = ObjectFunction {
+        function: crate::machine::encode(&function)
+            .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: entry wrapper: {error}"))),
+        binding: SymbolBinding::Global { hidden: false },
+    };
+    Some((local_main, entry_name, wrapper))
 }
 
 /// Emit the wrapper beside the Rust entry function, once per executable.

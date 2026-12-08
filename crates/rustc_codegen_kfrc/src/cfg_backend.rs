@@ -7,6 +7,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
@@ -21,9 +22,44 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_session::config::{CrateType, OutputType};
 
 use crate::{
-    OngoingCodegen, allocator, config, constants, convert, merge_data_objects, parallel, profile,
+    OngoingCodegen, OngoingModules, allocator, config, constants, convert, parallel, profile,
     shell_entry,
 };
+
+enum RuntimeSpec {
+    Atomic(kfrc_cranelift::AtomicOperation, u8, bool),
+    Volatile(kfrc_cranelift::VolatileOperation, u8, bool),
+    VolatileCopy,
+    Clmul,
+}
+
+struct AsyncCfgJob {
+    crate_name: String,
+    threads: usize,
+    optimize: bool,
+    inline: bool,
+    pre_opt: bool,
+    phase_timings: bool,
+    t_start: Option<std::time::Instant>,
+    t_collect: Option<std::time::Instant>,
+    t_extract: Option<std::time::Instant>,
+    pool: parallel::WorkPool,
+    built: Vec<Result<(String, kfrc_cfg::ir::Function, FunctionSummary), String>>,
+    all_fns: Vec<(String, SymbolBinding)>,
+    output_shards: Vec<(String, PathBuf)>,
+    precomputed_entry: Option<(Option<String>, String, ObjectFunction)>,
+    runtime_specs: Vec<(String, RuntimeSpec)>,
+    internal_symbols: HashSet<String>,
+    discardable_symbols: HashSet<String>,
+    no_inline_symbols: HashSet<String>,
+    always_inline_symbols: HashSet<String>,
+    hint_inline_symbols: HashSet<String>,
+    target_feature_masks: HashMap<String, u32>,
+    root_symbols: BTreeSet<String>,
+    adapters: BTreeMap<String, crate::machine::CompiledFunction>,
+    all_data: HashMap<String, kfrc_body::DataObject>,
+    data_order: Vec<String>,
+}
 
 pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let cfg = config::get();
@@ -43,13 +79,26 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let partition = tcx.collect_and_partition_mono_items(());
     let t_collect = cfg.phase_timings.then(std::time::Instant::now);
 
-    // Adaptive thread count: avoid spawning 12–16 threads for tiny crates (<= 8 functions)!
+    // Adaptive thread count: avoid spawning 12–16 threads for tiny crates, and reduce
+    // oversubscription when Cargo's jobserver (`CARGO_MAKEFLAGS`) runs many rustc processes in parallel!
     let fn_count_est: usize = partition
         .codegen_units
         .iter()
         .map(|cgu| cgu.items().len())
         .sum();
-    let threads = fn_count_est.div_ceil(8).clamp(1, max_threads);
+    let under_jobserver = std::env::var_os("CARGO_MAKEFLAGS").is_some();
+    let effective_max = if under_jobserver {
+        if fn_count_est < 128 {
+            max_threads.min(4)
+        } else if fn_count_est < 512 {
+            max_threads.min(6)
+        } else {
+            max_threads
+        }
+    } else {
+        max_threads
+    };
+    let threads = fn_count_est.div_ceil(8).clamp(1, effective_max);
     let pool = parallel::WorkPool::new(threads);
 
     // Build exact compiler-synthesized atomic symbol table BEFORE streaming extraction so
@@ -65,6 +114,20 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
             exact_atomic_symbols.insert(
                 crate::atomic::symbol(tcx, kfrc_cranelift::AtomicOperation::Load, bits, signed),
                 kfrc_cfg::ir::AtomicCallKind::Load { bytes, signed },
+            );
+            exact_atomic_symbols.insert(
+                crate::atomic::symbol(tcx, kfrc_cranelift::AtomicOperation::Store, bits, signed),
+                kfrc_cfg::ir::AtomicCallKind::Store {
+                    bytes,
+                    seq_cst: true,
+                },
+            );
+            exact_atomic_symbols.insert(
+                crate::atomic::store_release_symbol(tcx, bits, signed),
+                kfrc_cfg::ir::AtomicCallKind::Store {
+                    bytes,
+                    seq_cst: false,
+                },
             );
         }
     }
@@ -104,6 +167,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     ));
     let mut seen_symbols: HashSet<String> = HashSet::default();
     let mut internal_symbols = HashSet::default();
+    let mut discardable_symbols = HashSet::default();
     let mut no_inline_symbols = HashSet::default();
     let mut always_inline_symbols = HashSet::default();
     let mut hint_inline_symbols = HashSet::default();
@@ -113,13 +177,23 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         root_symbols.insert(entry.clone());
     }
     let mut adapters = BTreeMap::new();
-    let mut cgu_plans = Vec::with_capacity(partition.codegen_units.len());
+    let mut all_fns: Vec<(String, SymbolBinding)> = Vec::with_capacity(fn_count_est);
+    let mut primary_shard: Option<(String, PathBuf)> = None;
+    let mut extra_shards: Vec<(String, PathBuf)> = Vec::with_capacity(3);
     let mut all_data: HashMap<String, kfrc_body::DataObject> = HashMap::default();
+    let mut data_order: Vec<String> = Vec::new();
 
     for cgu in partition.codegen_units {
-        let mut data_objects: Vec<kfrc_body::DataObject> = Vec::new();
-        let mut cgu_data_seen: HashMap<String, usize> = HashMap::default();
-        let mut cgu_fns = BTreeMap::new();
+        let cgu_name = cgu.name().to_string();
+        if cgu.is_primary() {
+            if primary_shard.is_none() {
+                let path = outputs.temp_path_for_cgu(OutputType::Object, &cgu_name, invocation_temp);
+                primary_shard = Some((cgu_name, path));
+            }
+        } else if extra_shards.len() < 3 {
+            let path = outputs.temp_path_for_cgu(OutputType::Object, &cgu_name, invocation_temp);
+            extra_shards.push((cgu_name, path));
+        }
         for (item, data) in cgu.items_in_deterministic_order(tcx) {
             match item {
                 MonoItem::Fn(instance) => {
@@ -130,8 +204,15 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             SymbolBinding::Local
                         }
                         rustc_hir::attrs::Linkage::LinkOnceODR
-                        | rustc_hir::attrs::Linkage::WeakODR
-                        | rustc_hir::attrs::Linkage::LinkOnceAny
+                        | rustc_hir::attrs::Linkage::LinkOnceAny => {
+                            // LLVM LangRef (`GlobalDCE`): `linkonce_odr` / `linkonce` generics
+                            // are discardable when unreferenced from exported/WeakODR/data roots!
+                            discardable_symbols.insert(symbol.clone());
+                            SymbolBinding::Weak {
+                                hidden: data.visibility == Visibility::Hidden,
+                            }
+                        }
+                        rustc_hir::attrs::Linkage::WeakODR
                         | rustc_hir::attrs::Linkage::WeakAny => {
                             root_symbols.insert(symbol.clone());
                             SymbolBinding::Weak {
@@ -145,9 +226,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             }
                         }
                     };
-                    cgu_fns.insert(symbol.clone(), binding);
 
                     if seen_symbols.insert(symbol.clone()) {
+                        all_fns.push((symbol.clone(), binding));
                         if let Some(adapter) = entry_plan.as_ref().and_then(|plan| {
                             rustc_middle::ty::print::with_no_trimmed_paths!(
                                 plan.compile(tcx, instance)
@@ -159,25 +240,35 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             let fn_attrs = tcx.codegen_fn_attrs(instance.def_id());
                             if !fn_attrs.target_features.is_empty() {
                                 let mut mask = 0u32;
+                                // x86-64 SysV baseline always includes SSE2 (`0`), and higher SIMD
+                                // tiers imply all lower tiers so `avx2` callers can inline `sse2`/`avx`
+                                // helpers (e.g. `memchr`, `aho-corasick`, `regex-automata`)!
+                                const SSE3: u32 = 1 << 1;
+                                const SSSE3: u32 = (1 << 2) | SSE3;
+                                const SSE41: u32 = (1 << 3) | SSSE3;
+                                const SSE42: u32 = (1 << 4) | SSE41;
+                                const AVX: u32 = (1 << 5) | SSE42;
+                                const AVX2: u32 = (1 << 6) | AVX;
+                                const AVX512F: u32 = (1 << 7) | AVX2;
                                 for tf in &fn_attrs.target_features {
                                     mask |= match tf.name.as_str() {
-                                        "sse2" => 1 << 0,
-                                        "sse3" => 1 << 1,
-                                        "ssse3" => 1 << 2,
-                                        "sse4.1" => 1 << 3,
-                                        "sse4.2" => 1 << 4,
-                                        "avx" => 1 << 5,
-                                        "avx2" => 1 << 6,
-                                        "avx512f" => 1 << 7,
-                                        "avx512bw" => 1 << 8,
-                                        "avx512vl" => 1 << 9,
+                                        "sse2" => 0,
+                                        "sse3" => SSE3,
+                                        "ssse3" => SSSE3,
+                                        "sse4.1" => SSE41,
+                                        "sse4.2" => SSE42,
+                                        "avx" => AVX,
+                                        "avx2" => AVX2,
+                                        "avx512f" => AVX512F,
+                                        "avx512bw" => (1 << 8) | AVX512F,
+                                        "avx512vl" => (1 << 9) | AVX512F,
                                         "pclmulqdq" => 1 << 10,
-                                        "vpclmulqdq" => 1 << 11,
+                                        "vpclmulqdq" => (1 << 11) | (1 << 10) | AVX512F,
                                         "bmi1" => 1 << 12,
                                         "bmi2" => 1 << 13,
                                         "popcnt" => 1 << 14,
                                         "lzcnt" => 1 << 15,
-                                        "fma" => 1 << 16,
+                                        "fma" => (1 << 16) | AVX,
                                         "aes" => 1 << 17,
                                         "sha" => 1 << 18,
                                         _ => 1 << 31,
@@ -193,7 +284,10 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             if fn_attrs.inline == rustc_hir::attrs::InlineAttr::Never || is_cold_fn
                             {
                                 no_inline_symbols.insert(symbol.clone());
-                            } else if fn_attrs.inline == rustc_hir::attrs::InlineAttr::Always {
+                            } else if fn_attrs.inline == rustc_hir::attrs::InlineAttr::Always
+                                || (fn_attrs.inline == rustc_hir::attrs::InlineAttr::Hint
+                                    && symbol.contains("9core_arch"))
+                            {
                                 always_inline_symbols.insert(symbol.clone());
                             } else if fn_attrs.inline == rustc_hir::attrs::InlineAttr::Hint {
                                 hint_inline_symbols.insert(symbol.clone());
@@ -216,13 +310,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                 eprintln!("{body}");
                             }
                             for obj in &body.data_objects {
-                                all_data
-                                    .entry(obj.symbol.clone())
-                                    .or_insert_with(|| obj.clone());
-                                if !cgu_data_seen.contains_key(&obj.symbol) {
-                                    let idx = data_objects.len();
-                                    cgu_data_seen.insert(obj.symbol.clone(), idx);
-                                    data_objects.push(obj.clone());
+                                if !all_data.contains_key(&obj.symbol) {
+                                    data_order.push(obj.symbol.clone());
+                                    all_data.insert(obj.symbol.clone(), obj.clone());
                                 }
                             }
                             let dod_hints = crate::dod_bridge::extract_dod_hints(
@@ -275,29 +365,163 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                         .unwrap_or_else(|error| {
                             tcx.dcx().fatal(format!("kfrc-cfg: static data: {error}"))
                         });
-                    let objs = builder.finish().data_objects;
-                    for obj in &objs {
+                    for obj in builder.finish().data_objects {
                         if !obj.unnamed_address || obj.binding != kfrc_body::DataBinding::Local {
+                            root_symbols.insert(obj.symbol.clone());
                             for reloc in &obj.relocations {
                                 root_symbols.insert(reloc.target.clone());
                             }
                         }
-                        all_data
-                            .entry(obj.symbol.clone())
-                            .or_insert_with(|| obj.clone());
-                        if !cgu_data_seen.contains_key(&obj.symbol) {
-                            let idx = data_objects.len();
-                            cgu_data_seen.insert(obj.symbol.clone(), idx);
-                            data_objects.push(obj.clone());
+                        if !all_data.contains_key(&obj.symbol) {
+                            data_order.push(obj.symbol.clone());
                         }
+                        all_data.insert(obj.symbol.clone(), obj);
                     }
                 }
                 MonoItem::GlobalAsm(_) => tcx.dcx().fatal("kfrc-cfg: global_asm! is not supported"),
             }
         }
-        cgu_plans.push((cgu.name().to_string(), cgu.is_primary(), cgu_fns, data_objects));
     }
+    let mut output_shards: Vec<(String, PathBuf)> = Vec::with_capacity(1 + extra_shards.len());
+    if let Some(primary) = primary_shard {
+        output_shards.push(primary);
+    }
+    output_shards.extend(extra_shards);
     let t_extract = cfg.phase_timings.then(std::time::Instant::now);
+
+    // Precompute `tcx`-dependent runtime symbols, entry wrapper, allocator, and crate info on the
+    // main thread so the entire optimization, codegen, and object emission pipeline can run on a
+    // background coordinator thread in parallel with `rustc`'s `.rmeta` encoding!
+    let mut runtime_specs: Vec<(String, RuntimeSpec)> = Vec::with_capacity(128);
+    for &operation in kfrc_cranelift::AtomicOperation::ALL {
+        for bits in [8u8, 16, 32, 64] {
+            for signed in [false, true] {
+                if operation == kfrc_cranelift::AtomicOperation::Fence && (bits != 64 || signed) {
+                    continue;
+                }
+                let sym = crate::atomic::symbol(tcx, operation, bits, signed);
+                runtime_specs.push((sym, RuntimeSpec::Atomic(operation, bits, signed)));
+            }
+        }
+    }
+    for &operation in kfrc_cranelift::VolatileOperation::ALL {
+        for bits in [8u8, 16, 32, 64] {
+            for signed in [false, true] {
+                let sym = crate::volatile::symbol(tcx, operation, bits, signed);
+                runtime_specs.push((sym, RuntimeSpec::Volatile(operation, bits, signed)));
+            }
+        }
+    }
+    runtime_specs.push((crate::volatile::copy_symbol(tcx), RuntimeSpec::VolatileCopy));
+    runtime_specs.push((crate::volatile::clmul_symbol(tcx), RuntimeSpec::Clmul));
+
+    let precomputed_entry = if tcx.crate_types().contains(&CrateType::Executable) {
+        shell_entry::prepare_entry_wrapper(tcx)
+    } else {
+        None
+    };
+    let target_cpu = tcx
+        .sess
+        .opts
+        .cg
+        .target_cpu
+        .clone()
+        .unwrap_or_else(|| tcx.sess.target.cpu.to_string());
+    let allocator_module = allocator::codegen(tcx);
+    let crate_info = CrateInfo::new(tcx, target_cpu);
+
+    // Finish streaming `build + pre_opt_fast + FunctionSummary::compute` (overlapped with MIR
+    // extraction above), then hand off the owned job to the background coordinator thread!
+    let built = build_stream.finish();
+    let crate_name_str = crate_name.to_string();
+    let job = AsyncCfgJob {
+        crate_name: crate_name_str.clone(),
+        threads,
+        optimize: cfg.optimize,
+        inline: cfg.inline,
+        pre_opt,
+        phase_timings: cfg.phase_timings,
+        t_start,
+        t_collect,
+        t_extract,
+        pool,
+        built,
+        all_fns,
+        output_shards,
+        precomputed_entry,
+        runtime_specs,
+        internal_symbols,
+        discardable_symbols,
+        no_inline_symbols,
+        always_inline_symbols,
+        hint_inline_symbols,
+        target_feature_masks,
+        root_symbols,
+        adapters,
+        all_data,
+        data_order,
+    };
+
+    #[cfg(feature = "kfrc-dod-fork")]
+    let modules = {
+        let (mods, ipra_entries) = finish_cfg_codegen(job)
+            .unwrap_or_else(|error| tcx.dcx().fatal(error));
+        for (sym, is_leaf) in ipra_entries {
+            crate::dod_bridge::record_ipra_clobber(tcx, &sym, 0x0fff, 0x00ff, is_leaf, 0);
+        }
+        OngoingModules::Ready(mods)
+    };
+
+    #[cfg(not(feature = "kfrc-dod-fork"))]
+    let modules = {
+        let handle = std::thread::Builder::new()
+            .name(format!("kfrc-cfg-{crate_name_str}"))
+            .spawn(move || finish_cfg_codegen(job).map(|(mods, _)| mods))
+            .unwrap_or_else(|error| {
+                tcx.dcx()
+                    .fatal(format!("kfrc-cfg: failed to spawn coordinator thread: {error}"))
+            });
+        OngoingModules::Async(handle)
+    };
+
+    Box::new(OngoingCodegen {
+        modules,
+        allocator_module,
+        crate_info,
+        measurement,
+    })
+}
+
+fn finish_cfg_codegen(
+    job: AsyncCfgJob,
+) -> Result<(Vec<CompiledModule>, Vec<(String, bool)>), String> {
+    let AsyncCfgJob {
+        crate_name,
+        threads,
+        optimize,
+        inline,
+        pre_opt,
+        phase_timings,
+        t_start,
+        t_collect,
+        t_extract,
+        pool,
+        built,
+        mut all_fns,
+        output_shards,
+        precomputed_entry,
+        runtime_specs,
+        mut internal_symbols,
+        discardable_symbols,
+        mut no_inline_symbols,
+        always_inline_symbols,
+        hint_inline_symbols,
+        target_feature_masks,
+        root_symbols,
+        mut adapters,
+        mut all_data,
+        mut data_order,
+    } = job;
 
     // Conservatively treat symbols referenced in data relocations as address-taken.
     let mut address_taken = HashSet::default();
@@ -307,19 +531,17 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         }
     }
 
-    // Drain streaming `build + pre_opt_fast + FunctionSummary::compute` results!
-    let built = build_stream.finish();
     let mut s_irs: HashMap<String, kfrc_cfg::ir::Function> = HashMap::default();
     let mut summaries: HashMap<String, FunctionSummary> = HashMap::default();
     let mut work_symbols = Vec::with_capacity(built.len());
     for res in built {
-        let (sym, func, sum) = res.unwrap_or_else(|e| tcx.dcx().fatal(format!("kfrc-cfg: {e}")));
+        let (sym, func, sum) = res.map_err(|e| format!("kfrc-cfg: {e}"))?;
         work_symbols.push(sym.clone());
         summaries.insert(sym.clone(), sum);
         s_irs.insert(sym, func);
     }
     kfrc_cfg::summary::compute_module_fnattrs(&s_irs, &mut summaries);
-    let t_build = cfg.phase_timings.then(std::time::Instant::now);
+    let t_build = phase_timings.then(std::time::Instant::now);
 
     // Compute sole-call-site & dual-small crate-internal non-address-taken callees for guaranteed
     // zero-bloat inlining, plus exact reachable per-callee call counts for multi-caller throttling!
@@ -429,7 +651,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     // `NonNull::add`/`ptr::add`, wave 2: `split_at`/`_mm256_movemask_epi8`, wave 3:
     // `ChunksExact::next`/`Range::next`, wave 4: mid-level wrappers), shrinking helper IR and
     // stack slots via CopyBytes-SROA BEFORE being inlined into hot callers in Phase 2!
-    if cfg.optimize && cfg.inline {
+    if optimize && inline {
         let (initial_sole_map, _init_dual, initial_call_counts) = compute_call_graph_info(
             &s_irs,
             &summaries,
@@ -551,6 +773,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         let snap_hint_inline = Arc::new(hint_inline_symbols.clone());
         let snap_target_features = Arc::new(target_feature_masks.clone());
 
+        let mut phase15_updated_any = false;
         while !ready_sccs.is_empty() && prep_work_used < max_prep_work {
             let cur_sccs = std::mem::take(&mut ready_sccs);
             let mut wave: Vec<String> = Vec::new();
@@ -634,16 +857,12 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 });
                 s_irs = Arc::try_unwrap(snap_irs).unwrap_or_else(|a| (*a).clone());
                 summaries = Arc::try_unwrap(snap_sums).unwrap_or_else(|a| (*a).clone());
-                let mut updated_any = false;
                 for (sym, updated) in pre_inlined {
                     if let Some((opt_f, new_sum)) = updated {
                         summaries.insert(sym.clone(), new_sum);
                         s_irs.insert(sym, opt_f);
-                        updated_any = true;
+                        phase15_updated_any = true;
                     }
-                }
-                if updated_any {
-                    kfrc_cfg::summary::compute_module_fnattrs(&s_irs, &mut summaries);
                 }
             }
             for &sid in &cur_sccs {
@@ -654,6 +873,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                     }
                 }
             }
+        }
+        if phase15_updated_any {
+            kfrc_cfg::summary::compute_module_fnattrs(&s_irs, &mut summaries);
         }
     }
 
@@ -673,7 +895,67 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let mut sole_call_sites: HashSet<String> = sole_caller_map.keys().cloned().collect();
     sole_call_sites.extend(dual_small_sites);
 
-    // 2a. Optimize and layout-lower all functions into L-IR in parallel!
+    // 2a. Demand-Driven Root-First Phase 2a with zero-clone ownership move for un-inlinable
+    //     initial-frontier roots:
+    //     Before wrapping `s_irs` in `Arc`, move out initial-frontier roots that cannot be
+    //     inlined into any caller (`!optimize`, `!inline`, `no_inline`, or 0 callers in crate)
+    //     so Phase 2a avoids cloning the largest root functions!
+    let mut lowered_map: HashMap<String, kfrc_cfg::ir::Function> = HashMap::default();
+    let mut total_inlined = 0u32;
+    let mut initial_syms: Vec<String> = Vec::new();
+    let mut queued: HashSet<String> = HashSet::default();
+    let mut adapter_targets: HashSet<String> = HashSet::default();
+    if optimize {
+        for sym in &root_symbols {
+            if s_irs.contains_key(sym) && queued.insert(sym.clone()) {
+                initial_syms.push(sym.clone());
+            }
+        }
+        for sym in &address_taken {
+            if s_irs.contains_key(sym) && queued.insert(sym.clone()) {
+                initial_syms.push(sym.clone());
+            }
+        }
+        for (enc, objs) in adapters.values() {
+            for target in enc.references() {
+                adapter_targets.insert(target.to_owned());
+                if s_irs.contains_key(target) && queued.insert(target.to_owned()) {
+                    initial_syms.push(target.to_owned());
+                }
+            }
+            for obj in objs {
+                for r in &obj.relocations {
+                    adapter_targets.insert(r.target.clone());
+                    if s_irs.contains_key(&r.target) && queued.insert(r.target.clone()) {
+                        initial_syms.push(r.target.clone());
+                    }
+                }
+            }
+        }
+    } else {
+        for sym in &work_symbols {
+            if queued.insert(sym.clone()) {
+                initial_syms.push(sym.clone());
+            }
+        }
+    }
+
+    let mut frontier: Vec<(String, Option<kfrc_cfg::ir::Function>)> =
+        Vec::with_capacity(initial_syms.len());
+    for sym in initial_syms {
+        let can_move_out = !optimize
+            || !inline
+            || no_inline_symbols.contains(&sym)
+            || (final_caller_counts.get(&sym).copied().unwrap_or(0) == 0
+                && !adapter_targets.contains(&sym));
+        let owned = if can_move_out {
+            s_irs.remove(&sym)
+        } else {
+            None
+        };
+        frontier.push((sym, owned));
+    }
+
     let shared_irs = Arc::new(s_irs);
     let shared_sums = Arc::new(summaries);
     let shared_internal = Arc::new(internal_symbols.clone());
@@ -685,52 +967,11 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let shared_target_features = Arc::new(target_feature_masks);
     let shared_caller_counts = Arc::new(final_caller_counts);
     let opt_cfg = OptConfig {
-        optimize: cfg.optimize,
-        inline: cfg.inline,
-        run_loops: cfg.optimize,
+        optimize,
+        inline,
+        run_loops: optimize,
         max_forward_rounds: 4,
     };
-
-    // 2a. Demand-Driven Root-First Phase 2a:
-    //     When optimizing, start from `root_symbols ∪ address_taken ∪ adapter refs`, lower in
-    //     parallel, then discover any surviving internal callees referenced by the lowered L-IR
-    //     until closure — completely skipping the 65%–80% fully-inlined dead internal helpers!
-    let mut lowered_map: HashMap<String, kfrc_cfg::ir::Function> = HashMap::default();
-    let mut total_inlined = 0u32;
-    let mut frontier: Vec<String> = Vec::new();
-    let mut queued: HashSet<String> = HashSet::default();
-    if cfg.optimize {
-        for sym in &root_symbols {
-            if shared_irs.contains_key(sym) && queued.insert(sym.clone()) {
-                frontier.push(sym.clone());
-            }
-        }
-        for sym in &address_taken {
-            if shared_irs.contains_key(sym) && queued.insert(sym.clone()) {
-                frontier.push(sym.clone());
-            }
-        }
-        for (enc, objs) in adapters.values() {
-            for target in enc.references() {
-                if shared_irs.contains_key(target) && queued.insert(target.to_owned()) {
-                    frontier.push(target.to_owned());
-                }
-            }
-            for obj in objs {
-                for r in &obj.relocations {
-                    if shared_irs.contains_key(&r.target) && queued.insert(r.target.clone()) {
-                        frontier.push(r.target.clone());
-                    }
-                }
-            }
-        }
-    } else {
-        for sym in &work_symbols {
-            if queued.insert(sym.clone()) {
-                frontier.push(sym.clone());
-            }
-        }
-    }
 
     while !frontier.is_empty() {
         let batch = std::mem::take(&mut frontier);
@@ -745,7 +986,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
             let shared_hint_inline = shared_hint_inline.clone();
             let shared_target_features = shared_target_features.clone();
             let shared_caller_counts = shared_caller_counts.clone();
-            move |sym| {
+            move |(sym, owned_func)| {
                 let provider = MapCalleeProvider {
                     bodies: &shared_irs,
                     summaries: &shared_sums,
@@ -756,7 +997,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                     target_features: Some(&shared_target_features),
                     caller_counts: Some(&shared_caller_counts),
                 };
-                let func = shared_irs[&sym].clone();
+                let func = owned_func.unwrap_or_else(|| shared_irs[&sym].clone());
                 let is_internal = shared_internal.contains(&sym);
                 let is_addr_taken = shared_addr.contains(&sym);
                 let (lowered, inlined) = kfrc_cfg::optimize_and_lower_prepared_function(
@@ -774,10 +1015,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         });
 
         for res in lowered_results {
-            let (sym, lowered, inlined) =
-                res.unwrap_or_else(|e| tcx.dcx().fatal(format!("kfrc-cfg: {e}")));
+            let (sym, lowered, inlined) = res.map_err(|e| format!("kfrc-cfg: {e}"))?;
             total_inlined += inlined;
-            if cfg.optimize {
+            if optimize {
                 for block in &lowered.blocks {
                     for &v in &block.insts {
                         let rec = lowered.inst(v);
@@ -789,7 +1029,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                 let target = &lowered.callees[rec.aux as usize].symbol;
                                 if shared_irs.contains_key(target) && queued.insert(target.clone())
                                 {
-                                    frontier.push(target.clone());
+                                    frontier.push((target.clone(), None));
                                 }
                             }
                             kfrc_cfg::ir::Opcode::SymbolAddr => {
@@ -797,7 +1037,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                     && shared_irs.contains_key(target)
                                     && queued.insert(target.clone())
                                 {
-                                    frontier.push(target.clone());
+                                    frontier.push((target.clone(), None));
                                 }
                             }
                             kfrc_cfg::ir::Opcode::Const => {
@@ -808,7 +1048,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                     && shared_irs.contains_key(target)
                                     && queued.insert(target.clone())
                                 {
-                                    frontier.push(target.clone());
+                                    frontier.push((target.clone(), None));
                                 }
                             }
                             _ => {}
@@ -820,13 +1060,16 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         }
     }
 
+    // Drop shared S-IR snapshot early so memory is reclaimed before Phase 2b/2c/obj!
+    drop(shared_irs);
+
     // 2b. Crate-wide Parameterized Safe Function Merging (MergeFunctions, Issue #24 P1.2)!
     //     Run on live post-opt L-IR functions (reachable from roots/data) so parameterized
     //     duplicates (`word`/`sentence`/`grapheme`/`emoji_category`, `XID_Start`/`XID_Continue`,
     //     etc.) share ONE compiled internal body via 12-17B sibling tail-call thunks!
     let mut shape_dedup = 0usize;
     let mut live_lir_for_encode: Option<HashSet<String>> = None;
-    if cfg.optimize && !cgu_plans.is_empty() {
+    if optimize && !output_shards.is_empty() {
         let mut live_lir: HashSet<String> = HashSet::default();
         let mut q: Vec<String> = root_symbols.iter().cloned().collect();
         for sym in &address_taken {
@@ -905,23 +1148,16 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         for grp in merged_groups {
             let helper_sym = grp.helper.symbol.clone();
             internal_symbols.insert(helper_sym.clone());
-            cgu_plans[0]
-                .2
-                .insert(helper_sym.clone(), SymbolBinding::Global { hidden: true });
+            all_fns.push((helper_sym.clone(), SymbolBinding::Global { hidden: true }));
             live_lir.insert(helper_sym.clone());
             work_symbols.push(helper_sym.clone());
             lowered_map.insert(helper_sym, grp.helper);
             shape_dedup += grp.wrappers.len().saturating_sub(1);
             for (wsym, wfn, desc_obj) in grp.wrappers {
                 if let Some(obj) = desc_obj {
-                    all_data
-                        .entry(obj.symbol.clone())
-                        .or_insert_with(|| obj.clone());
-                    // Attach the local `.rodata` descriptor to the CGU that owns `wsym`!
-                    if let Some(plan) = cgu_plans.iter_mut().find(|p| p.2.contains_key(&wsym)) {
-                        merge_data_objects(tcx, &mut plan.3, vec![obj]);
-                    } else {
-                        merge_data_objects(tcx, &mut cgu_plans[0].3, vec![obj]);
+                    if !all_data.contains_key(&obj.symbol) {
+                        data_order.push(obj.symbol.clone());
+                        all_data.insert(obj.symbol.clone(), obj);
                     }
                 }
                 lowered_map.insert(wsym, wfn);
@@ -957,7 +1193,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         // 2. Exported Global functions (INCLUDING address-taken vtable entries!) with identical
         //    machine bytes + relocations become a 5-byte sibling `jmp canonical` thunk —
         //    preserving distinct symbol addresses (`&fn_a != &fn_b`) & exact ABI!
-        if cfg.optimize {
+        if optimize {
             let fp = kfrc_cfg::summary::safe_icf_fingerprint(&encoded);
             if internal_symbols.contains(&sym) {
                 if !address_taken.contains(&sym) {
@@ -1009,7 +1245,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     }
 
     // Register crate-private atomic / volatile / clmul runtime routines referenced by any function.
-    if let Some(plan0) = cgu_plans.first_mut() {
+    if !output_shards.is_empty() {
         let mut all_refs: HashSet<String> = HashSet::default();
         for enc in encoded_map.values() {
             for target in enc.references() {
@@ -1021,83 +1257,41 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 all_refs.insert(target.to_owned());
             }
         }
-        for &operation in kfrc_cranelift::AtomicOperation::ALL {
-            for bits in [8u8, 16, 32, 64] {
-                for signed in [false, true] {
-                    if operation == kfrc_cranelift::AtomicOperation::Fence
-                        && (bits != 64 || signed)
-                    {
-                        continue;
+        for (sym, spec) in runtime_specs {
+            if all_refs.contains(&sym)
+                && !encoded_map.contains_key(&sym)
+                && !adapters.contains_key(&sym)
+            {
+                let func = match spec {
+                    RuntimeSpec::Atomic(operation, bits, signed) => {
+                        crate::machine::atomic_runtime(&sym, operation, bits, signed)
+                            .map_err(|e| format!("kfrc-cfg: atomic runtime {sym}: {e}"))?
                     }
-                    let sym = crate::atomic::symbol(tcx, operation, bits, signed);
-                    if all_refs.contains(&sym)
-                        && !encoded_map.contains_key(&sym)
-                        && !adapters.contains_key(&sym)
-                    {
-                        let func = crate::machine::atomic_runtime(&sym, operation, bits, signed)
-                            .unwrap_or_else(|e| {
-                                tcx.dcx()
-                                    .fatal(format!("kfrc-cfg: atomic runtime {sym}: {e}"))
-                            });
-                        encoded_map.insert(sym.clone(), func);
-                        internal_symbols.insert(sym.clone());
-                        plan0.2.insert(sym, SymbolBinding::Local);
+                    RuntimeSpec::Volatile(operation, bits, signed) => {
+                        crate::machine::volatile_runtime(&sym, operation, bits, signed)
+                            .map_err(|e| format!("kfrc-cfg: volatile runtime {sym}: {e}"))?
                     }
-                }
+                    RuntimeSpec::VolatileCopy => crate::machine::volatile_copy_runtime(&sym)
+                        .map_err(|e| format!("kfrc-cfg: volatile copy runtime {sym}: {e}"))?,
+                    RuntimeSpec::Clmul => kfrc_cranelift::lower_clmul_u64(&sym),
+                };
+                encoded_map.insert(sym.clone(), func);
+                internal_symbols.insert(sym.clone());
+                all_fns.push((sym, SymbolBinding::Local));
             }
-        }
-        for &operation in kfrc_cranelift::VolatileOperation::ALL {
-            for bits in [8u8, 16, 32, 64] {
-                for signed in [false, true] {
-                    let sym = crate::volatile::symbol(tcx, operation, bits, signed);
-                    if all_refs.contains(&sym)
-                        && !encoded_map.contains_key(&sym)
-                        && !adapters.contains_key(&sym)
-                    {
-                        let func = crate::machine::volatile_runtime(&sym, operation, bits, signed)
-                            .unwrap_or_else(|e| {
-                                tcx.dcx()
-                                    .fatal(format!("kfrc-cfg: volatile runtime {sym}: {e}"))
-                            });
-                        encoded_map.insert(sym.clone(), func);
-                        internal_symbols.insert(sym.clone());
-                        plan0.2.insert(sym, SymbolBinding::Local);
-                    }
-                }
-            }
-        }
-        let vcopy = crate::volatile::copy_symbol(tcx);
-        if all_refs.contains(&vcopy)
-            && !encoded_map.contains_key(&vcopy)
-            && !adapters.contains_key(&vcopy)
-        {
-            let func = crate::machine::volatile_copy_runtime(&vcopy).unwrap_or_else(|e| {
-                tcx.dcx()
-                    .fatal(format!("kfrc-cfg: volatile copy runtime {vcopy}: {e}"))
-            });
-            encoded_map.insert(vcopy.clone(), func);
-            internal_symbols.insert(vcopy.clone());
-            plan0.2.insert(vcopy, SymbolBinding::Local);
-        }
-        let clmul = crate::volatile::clmul_symbol(tcx);
-        if all_refs.contains(&clmul)
-            && !encoded_map.contains_key(&clmul)
-            && !adapters.contains_key(&clmul)
-        {
-            let func = kfrc_cranelift::lower_clmul_u64(&clmul);
-            encoded_map.insert(clmul.clone(), func);
-            internal_symbols.insert(clmul.clone());
-            plan0.2.insert(clmul, SymbolBinding::Local);
         }
     }
-    let t_codegen = cfg.phase_timings.then(std::time::Instant::now);
+    let t_codegen = phase_timings.then(std::time::Instant::now);
 
     // 3. Crate-level Reachable-Relocation Dead Internal Function Elimination!
     //    Any internal helper fully inlined into its callers has zero remaining machine
     //    relocations and is omitted from `.text` completely.
     let mut live_symbols: HashSet<String> = HashSet::default();
-    let mut bfs: Vec<String> = if cfg.optimize {
-        root_symbols.into_iter().collect()
+    let mut bfs: Vec<String> = if optimize {
+        root_symbols
+            .into_iter()
+            .chain(address_taken.iter().cloned())
+            .collect()
     } else {
         encoded_map
             .keys()
@@ -1138,138 +1332,191 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         }
     }
 
-    let is_executable = tcx.crate_types().contains(&CrateType::Executable);
+    // 4. Unified Single-Object (or Bounded 2–4 Shard for mega-crates > 2000 live fns) Emission!
+    //    Emitting 1 primary `.o` eliminates 16× ELF header/section/symbol overhead, avoids
+    //    cross-CGU `Weak` promotion scans, and reduces `ar`/linker I/O across Cargo builds.
     let mut emitted_symbols = HashSet::default();
-    let mut emitted_data_owner: HashMap<String, usize> = HashMap::default();
-    let mut emitted_fn_owner: HashMap<String, usize> = HashMap::default();
-    let mut object_tasks: Vec<(String, std::path::PathBuf, Vec<ObjectFunction>, Vec<kfrc_body::DataObject>)> =
-        Vec::with_capacity(cgu_plans.len());
+    let mut surviving_fns: Vec<ObjectFunction> = Vec::with_capacity(all_fns.len());
     let mut emitted_text_bytes = 0usize;
     let mut emitted_fn_count = 0usize;
     let mut omitted_internal = 0usize;
+    let mut ipra_entries: Vec<(String, bool)> = Vec::new();
+    let record_ipra = cfg!(feature = "kfrc-dod-fork");
 
-    for (name, is_primary, cgu_fns, raw_data_objects) in cgu_plans {
-        let task_idx = object_tasks.len();
-        let mut functions = Vec::new();
-        let mut data_objects = Vec::new();
-        for obj in raw_data_objects {
-            if emitted_data_owner.contains_key(&obj.symbol) {
-                continue;
-            }
-            emitted_data_owner.insert(obj.symbol.clone(), task_idx);
-            data_objects.push(obj);
-        }
-        for (sym, binding) in cgu_fns {
-            if !emitted_symbols.insert(sym.clone()) {
-                continue;
-            }
-            if cfg.optimize && internal_symbols.contains(&sym) && !live_symbols.contains(&sym) {
-                omitted_internal += 1;
-                continue;
-            }
-            if let Some((adapter_fn, adapter_data)) = adapters.remove(&sym) {
-                emitted_text_bytes += adapter_fn.bytes.len();
-                emitted_fn_count += 1;
-                emitted_fn_owner.insert(sym, task_idx);
-                functions.push(ObjectFunction {
-                    function: adapter_fn,
-                    binding,
-                });
-                for obj in adapter_data {
-                    if !emitted_data_owner.contains_key(&obj.symbol) {
-                        emitted_data_owner.insert(obj.symbol.clone(), task_idx);
-                        data_objects.push(obj);
-                    }
-                }
-            } else if let Some(encoded) = encoded_map.remove(&sym) {
-                emitted_text_bytes += encoded.bytes.len();
-                emitted_fn_count += 1;
-                emitted_fn_owner.insert(sym, task_idx);
-                functions.push(ObjectFunction {
-                    function: encoded,
-                    binding,
-                });
-            }
-        }
-        if is_executable
-            && let Some(wrapper) = shell_entry::entry_wrapper(tcx, is_primary, &functions)
-        {
-            functions.push(wrapper);
-        }
-        // Skip empty non-primary CGUs (common under `-C codegen-units=16` after dead internal
-        // helper pruning) to avoid wasted ELF serialization and `ar` archiving overhead!
-        if !is_primary && task_idx > 0 && functions.is_empty() && data_objects.is_empty() {
+    for (sym, binding) in all_fns {
+        if !emitted_symbols.insert(sym.clone()) {
             continue;
         }
-        let path = outputs.temp_path_for_cgu(OutputType::Object, &name, invocation_temp);
-        object_tasks.push((name, path, functions, data_objects));
+        if optimize
+            && (internal_symbols.contains(&sym) || discardable_symbols.contains(&sym))
+            && !live_symbols.contains(&sym)
+        {
+            omitted_internal += 1;
+            continue;
+        }
+        if let Some((adapter_fn, adapter_data)) = adapters.remove(&sym) {
+            emitted_text_bytes += adapter_fn.bytes.len();
+            emitted_fn_count += 1;
+            surviving_fns.push(ObjectFunction {
+                function: adapter_fn,
+                binding,
+            });
+            for obj in adapter_data {
+                live_symbols.insert(obj.symbol.clone());
+                if !all_data.contains_key(&obj.symbol) {
+                    data_order.push(obj.symbol.clone());
+                    all_data.insert(obj.symbol.clone(), obj);
+                }
+            }
+        } else if let Some(encoded) = encoded_map.remove(&sym) {
+            emitted_text_bytes += encoded.bytes.len();
+            emitted_fn_count += 1;
+            if record_ipra {
+                let is_leaf = encoded.references().next().is_none();
+                ipra_entries.push((sym, is_leaf));
+            }
+            surviving_fns.push(ObjectFunction {
+                function: encoded,
+                binding,
+            });
+        }
     }
 
-    // Ensure every live `DataObject` (including merged descriptor tables) is emitted in some CGU,
-    // and promote any `Local` function or `DataObject` referenced from another CGU to `Weak { hidden: true }`
-    // so multi-CGU linking resolves cross-CGU inlined/ICF references cleanly!
-    if !object_tasks.is_empty() {
-        for (sym, obj) in all_data {
-            if live_symbols.contains(&sym) && !emitted_data_owner.contains_key(&sym) {
-                emitted_data_owner.insert(sym, 0);
+    // Collect live or exported/weak DataObjects in deterministic order (pruning dead local rodata!).
+    let mut surviving_data: Vec<kfrc_body::DataObject> = Vec::with_capacity(all_data.len());
+    for sym in data_order {
+        if let Some(obj) = all_data.remove(&sym)
+            && (!optimize
+                || obj.binding != kfrc_body::DataBinding::Local
+                || live_symbols.contains(&obj.symbol))
+        {
+            surviving_data.push(obj);
+        }
+    }
+
+    let modules = if output_shards.is_empty() {
+        Vec::new()
+    } else {
+        const SHARD_FN_THRESHOLD: usize = 2000;
+        let num_shards =
+            if surviving_fns.len() <= SHARD_FN_THRESHOLD || output_shards.len() <= 1 {
+                1
+            } else {
+                surviving_fns
+                    .len()
+                    .div_ceil(SHARD_FN_THRESHOLD)
+                    .min(output_shards.len())
+            };
+
+        let mut object_tasks: Vec<(String, PathBuf, Vec<ObjectFunction>, Vec<kfrc_body::DataObject>)> =
+            output_shards
+                .into_iter()
+                .take(num_shards)
+                .map(|(name, path)| (name, path, Vec::new(), Vec::new()))
+                .collect();
+
+        if num_shards == 1 {
+            if let Some((_, entry_name, wrapper)) = precomputed_entry {
+                if surviving_fns
+                    .iter()
+                    .any(|f| f.function.symbol == entry_name)
+                {
+                    return Err(format!(
+                        "kfrc-cfg: entry wrapper `{entry_name}` collides with an existing symbol"
+                    ));
+                }
+                surviving_fns.push(wrapper);
+            }
+            object_tasks[0].2 = surviving_fns;
+            object_tasks[0].3 = surviving_data;
+        } else {
+            let chunk_size = surviving_fns.len().div_ceil(num_shards);
+            let mut emitted_fn_owner: HashMap<String, usize> =
+                HashMap::with_capacity_and_hasher(surviving_fns.len(), Default::default());
+            let mut emitted_data_owner: HashMap<String, usize> =
+                HashMap::with_capacity_and_hasher(surviving_data.len(), Default::default());
+            for (idx, f) in surviving_fns.into_iter().enumerate() {
+                let shard = (idx / chunk_size).min(num_shards - 1);
+                emitted_fn_owner.insert(f.function.symbol.clone(), shard);
+                object_tasks[shard].2.push(f);
+            }
+            for obj in surviving_data {
+                emitted_data_owner.insert(obj.symbol.clone(), 0);
                 object_tasks[0].3.push(obj);
             }
+            if let Some((expected_main, entry_name, wrapper)) = precomputed_entry {
+                if emitted_fn_owner.contains_key(&entry_name) {
+                    return Err(format!(
+                        "kfrc-cfg: entry wrapper `{entry_name}` collides with an existing symbol"
+                    ));
+                }
+                let target_shard = expected_main
+                    .as_deref()
+                    .and_then(|m| emitted_fn_owner.get(m).copied())
+                    .unwrap_or(0);
+                emitted_fn_owner.insert(entry_name, target_shard);
+                object_tasks[target_shard].2.push(wrapper);
+            }
+            // Promote any `Local` function or `DataObject` referenced from another shard to
+            // `Weak { hidden: true }` so multi-shard linking resolves cross-shard references cleanly.
+            let mut cross_cgu_fns: HashSet<String> = HashSet::default();
+            let mut cross_cgu_data: HashSet<String> = HashSet::default();
+            for (cgu_idx, (_, _, functions, data_objects)) in object_tasks.iter().enumerate() {
+                for f in functions {
+                    for target in f.function.references() {
+                        if let Some(&owner) = emitted_fn_owner.get(target)
+                            && owner != cgu_idx
+                        {
+                            cross_cgu_fns.insert(target.to_owned());
+                        }
+                        if let Some(&owner) = emitted_data_owner.get(target)
+                            && owner != cgu_idx
+                        {
+                            cross_cgu_data.insert(target.to_owned());
+                        }
+                    }
+                }
+                for obj in data_objects {
+                    for r in &obj.relocations {
+                        if let Some(&owner) = emitted_fn_owner.get(&r.target)
+                            && owner != cgu_idx
+                        {
+                            cross_cgu_fns.insert(r.target.clone());
+                        }
+                        if let Some(&owner) = emitted_data_owner.get(&r.target)
+                            && owner != cgu_idx
+                        {
+                            cross_cgu_data.insert(r.target.clone());
+                        }
+                    }
+                }
+            }
+            for (_, _, functions, data_objects) in &mut object_tasks {
+                for f in functions {
+                    if f.binding == SymbolBinding::Local
+                        && cross_cgu_fns.contains(&f.function.symbol)
+                    {
+                        f.binding = SymbolBinding::Weak { hidden: true };
+                    }
+                }
+                for obj in data_objects {
+                    if obj.binding == kfrc_body::DataBinding::Local
+                        && cross_cgu_data.contains(&obj.symbol)
+                    {
+                        obj.binding = kfrc_body::DataBinding::Weak { hidden: true };
+                    }
+                }
+            }
         }
-        let mut cross_cgu_fns: HashSet<String> = HashSet::default();
-        let mut cross_cgu_data: HashSet<String> = HashSet::default();
-        for (cgu_idx, (_, _, functions, data_objects)) in object_tasks.iter().enumerate() {
-            for f in functions {
-                for target in f.function.references() {
-                    if let Some(&owner) = emitted_fn_owner.get(target)
-                        && owner != cgu_idx
-                    {
-                        cross_cgu_fns.insert(target.to_owned());
-                    }
-                    if let Some(&owner) = emitted_data_owner.get(target)
-                        && owner != cgu_idx
-                    {
-                        cross_cgu_data.insert(target.to_owned());
-                    }
-                }
-            }
-            for obj in data_objects {
-                for r in &obj.relocations {
-                    if let Some(&owner) = emitted_fn_owner.get(&r.target)
-                        && owner != cgu_idx
-                    {
-                        cross_cgu_fns.insert(r.target.clone());
-                    }
-                    if let Some(&owner) = emitted_data_owner.get(&r.target)
-                        && owner != cgu_idx
-                    {
-                        cross_cgu_data.insert(r.target.clone());
-                    }
-                }
-            }
-        }
-        for (_, _, functions, data_objects) in &mut object_tasks {
-            for f in functions {
-                if f.binding == SymbolBinding::Local && cross_cgu_fns.contains(&f.function.symbol) {
-                    f.binding = SymbolBinding::Weak { hidden: true };
-                }
-            }
-            for obj in data_objects {
-                if obj.binding == kfrc_body::DataBinding::Local
-                    && cross_cgu_data.contains(&obj.symbol)
-                {
-                    obj.binding = kfrc_body::DataBinding::Weak { hidden: true };
-                }
-            }
-        }
-    }
 
-    let modules = pool
-        .map(object_tasks, |(name, path, functions, data_objects)| {
+        let mut built_modules = Vec::with_capacity(object_tasks.len());
+        if object_tasks.len() == 1 {
+            let (name, path, functions, data_objects) = object_tasks.pop().unwrap();
             let bytes = kfrc_object::write_object_with_data(&functions, &data_objects)
                 .map_err(|error| format!("kfrc-cfg: {error}"))?;
             fs::write(&path, bytes)
                 .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
-            Ok::<_, String>(CompiledModule {
+            built_modules.push(CompiledModule {
                 name,
                 kind: ModuleKind::Regular,
                 object: Some(path),
@@ -1278,11 +1525,30 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 assembly: None,
                 llvm_ir: None,
                 links_from_incr_cache: Vec::new(),
-            })
-        })
-        .into_iter()
-        .map(|res| res.unwrap_or_else(|error| tcx.dcx().fatal(error)))
-        .collect();
+            });
+        } else {
+            let results = pool.map(object_tasks, |(name, path, functions, data_objects)| {
+                let bytes = kfrc_object::write_object_with_data(&functions, &data_objects)
+                    .map_err(|error| format!("kfrc-cfg: {error}"))?;
+                fs::write(&path, bytes)
+                    .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
+                Ok::<_, String>(CompiledModule {
+                    name,
+                    kind: ModuleKind::Regular,
+                    object: Some(path),
+                    dwarf_object: None,
+                    bytecode: None,
+                    assembly: None,
+                    llvm_ir: None,
+                    links_from_incr_cache: Vec::new(),
+                })
+            });
+            for res in results {
+                built_modules.push(res?);
+            }
+        }
+        built_modules
+    };
     drop(pool);
 
     if let (Some(t0), Some(tc), Some(te), Some(tb), Some(tg)) =
@@ -1303,17 +1569,5 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         );
     }
 
-    let target_cpu = tcx
-        .sess
-        .opts
-        .cg
-        .target_cpu
-        .clone()
-        .unwrap_or_else(|| tcx.sess.target.cpu.to_string());
-    Box::new(OngoingCodegen {
-        modules,
-        allocator_module: allocator::codegen(tcx),
-        crate_info: CrateInfo::new(tcx, target_cpu),
-        measurement,
-    })
+    Ok((modules, ipra_entries))
 }

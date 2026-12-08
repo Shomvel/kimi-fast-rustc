@@ -95,10 +95,38 @@ impl<'tcx> Converter<'tcx> {
             (bits as u8, matches!(ty.kind(), ty::Int(_)))
         };
         let fn_ty = self.ty(self.tcx.types.unit);
+        let sym = if operation == AtomicOperation::Store && self.is_cfg_backend() {
+            // `core::intrinsics::AtomicOrdering`: Relaxed=0, Release=1, Acquire=2, AcqRel=3, SeqCst=4.
+            // Note: rustc represents enum const generics as `ValTree::Branch(&[ValTree::Leaf(discr)])`!
+            // On x86-64 TSO, Relaxed/Release atomic stores need only an aligned `mov` (no `mfence`).
+            let is_seq_cst = instance
+                .args
+                .get(1)
+                .and_then(|a| a.as_const())
+                .and_then(|c| {
+                    let c = self.tcx.normalize_erasing_regions(
+                        ty::TypingEnv::fully_monomorphized(),
+                        self.monomorphize(c),
+                    );
+                    c.try_to_leaf().or_else(|| {
+                        c.try_to_branch()
+                            .and_then(|b| b.first())
+                            .and_then(|f| f.try_to_leaf())
+                    })
+                })
+                .is_none_or(|s| s.to_bits_unchecked() == 4);
+            if is_seq_cst {
+                crate::atomic::symbol(self.tcx, operation, bits, signed)
+            } else {
+                crate::atomic::store_release_symbol(self.tcx, bits, signed)
+            }
+        } else {
+            crate::atomic::symbol(self.tcx, operation, bits, signed)
+        };
         let callee = self.builder.add_constant(Constant {
             ty: fn_ty,
             kind: ConstantKind::Function(Callee::Function {
-                symbol: crate::atomic::symbol(self.tcx, operation, bits, signed),
+                symbol: sym,
                 abi: FunctionAbi {
                     args: vec![PassMode::Direct; args.len()],
                     ret: match operation {

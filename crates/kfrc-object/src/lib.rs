@@ -125,7 +125,16 @@ pub fn write_object_with_data(
         b".note.GNU-stack".to_vec(),
         object::SectionKind::Linker,
     );
-    let mut pending_relocations = Vec::new();
+    let mut pending_relocations: Vec<(
+        object::write::SectionId,
+        u64,
+        &str,
+        i64,
+        RelocationFlags,
+        bool,
+    )> = Vec::new();
+    let mut sym_ids: HashMap<&str, object::write::SymbolId> =
+        HashMap::with_capacity_and_hasher(functions.len() + data.len() + 64, Default::default());
     let mut storage_kinds = HashMap::default();
     let mut definitions = HashSet::default();
     for datum in data {
@@ -184,7 +193,7 @@ pub fn write_object_with_data(
         if let Some(canon) = folded_into[idx]
             && let Some((text, offset)) = emitted_sections[canon]
         {
-            object.add_symbol(Symbol {
+            let sid = object.add_symbol(Symbol {
                 name: symbol_name.into_bytes(),
                 value: offset,
                 size: bytes.len() as u64,
@@ -194,6 +203,7 @@ pub fn write_object_with_data(
                 section: SymbolSection::Section(text),
                 flags: SymbolFlags::None,
             });
+            sym_ids.insert(code.function.symbol.as_str(), sid);
             continue;
         }
         let text = object.add_section(
@@ -203,7 +213,7 @@ pub fn write_object_with_data(
         );
         let offset = object.append_section_data(text, bytes, canonical_align[idx]);
         emitted_sections[idx] = Some((text, offset));
-        object.add_symbol(Symbol {
+        let sid = object.add_symbol(Symbol {
             name: symbol_name.into_bytes(),
             value: offset,
             size: bytes.len() as u64,
@@ -213,12 +223,13 @@ pub fn write_object_with_data(
             section: SymbolSection::Section(text),
             flags: SymbolFlags::None,
         });
+        sym_ids.insert(code.function.symbol.as_str(), sid);
         for relocation in &code.function.relocations {
             let (flags, thread_local) = code_relocation_flags(relocation.kind);
             pending_relocations.push((
                 text,
                 offset + relocation.offset,
-                relocation.target.clone(),
+                relocation.target.as_str(),
                 relocation.addend,
                 flags,
                 thread_local,
@@ -267,7 +278,7 @@ pub fn write_object_with_data(
         if let Some(canon) = rodata_folded[idx]
             && let Some((section, offset)) = emitted_data_sections[canon]
         {
-            object.add_symbol(Symbol {
+            let sid = object.add_symbol(Symbol {
                 name: datum.symbol.as_bytes().to_vec(),
                 value: offset,
                 size: datum.bytes.len() as u64,
@@ -277,6 +288,7 @@ pub fn write_object_with_data(
                 section: SymbolSection::Section(section),
                 flags: SymbolFlags::None,
             });
+            sym_ids.insert(datum.symbol.as_str(), sid);
             continue;
         }
         let all_zero =
@@ -307,7 +319,7 @@ pub fn write_object_with_data(
             object.append_section_data(section, &datum.bytes, rodata_align[idx])
         };
         emitted_data_sections[idx] = Some((section, offset));
-        object.add_symbol(Symbol {
+        let sid = object.add_symbol(Symbol {
             name: datum.symbol.as_bytes().to_vec(),
             value: offset,
             size: datum.bytes.len() as u64,
@@ -321,11 +333,12 @@ pub fn write_object_with_data(
             section: SymbolSection::Section(section),
             flags: SymbolFlags::None,
         });
+        sym_ids.insert(datum.symbol.as_str(), sid);
         for relocation in &datum.relocations {
             pending_relocations.push((
                 section,
                 offset + relocation.offset,
-                relocation.target.clone(),
+                relocation.target.as_str(),
                 relocation.addend,
                 RelocationFlags::Generic {
                     kind: RelocationKind::Absolute,
@@ -337,23 +350,27 @@ pub fn write_object_with_data(
         }
     }
     for (section, offset, target, addend, flags, thread_local) in pending_relocations {
-        require_storage_kind(&mut storage_kinds, &target, thread_local)?;
-        let symbol = match object.symbol_id(target.as_bytes()) {
+        require_storage_kind(&mut storage_kinds, target, thread_local)?;
+        let symbol = match sym_ids.get(target).copied() {
             Some(symbol) => symbol,
-            None => object.add_symbol(Symbol {
-                name: target.into_bytes(),
-                value: 0,
-                size: 0,
-                kind: if thread_local {
-                    SymbolKind::Tls
-                } else {
-                    SymbolKind::Unknown
-                },
-                scope: SymbolScope::Dynamic,
-                weak: false,
-                section: SymbolSection::Undefined,
-                flags: SymbolFlags::None,
-            }),
+            None => {
+                let sid = object.add_symbol(Symbol {
+                    name: target.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: if thread_local {
+                        SymbolKind::Tls
+                    } else {
+                        SymbolKind::Unknown
+                    },
+                    scope: SymbolScope::Dynamic,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                });
+                sym_ids.insert(target, sid);
+                sid
+            }
         };
         object
             .add_relocation(

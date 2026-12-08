@@ -203,61 +203,106 @@ impl<'tcx> Converter<'tcx> {
             // be an `#[inline(always)]` helper (like `httparse::match_header_value_char_32_avx`)
             // that inherits `avx2` from its caller, while the callee itself IS `avx2`-gated.
             if self.is_cfg_backend()
-                && converted.len() == 2
                 && let Some(cont_bb) = target.as_ref().map(block)
                 && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
+                && self.tcx.def_path_str(instance.def_id()).contains("arch::")
             {
-                let simple_op = match item_name.as_str() {
-                    "_mm256_max_epu8" => Some(kfrc_body::Simd128Op::MaxU8),
-                    "_mm256_min_epu8" => Some(kfrc_body::Simd128Op::MinU8),
-                    "_mm256_max_epi8" => Some(kfrc_body::Simd128Op::MaxS8),
-                    "_mm256_min_epi8" => Some(kfrc_body::Simd128Op::MinS8),
-                    _ => None,
+                let imm8_const = || {
+                    instance
+                        .args
+                        .first()
+                        .and_then(|a| a.as_const())
+                        .and_then(|c| self.monomorphize(c).try_to_leaf())
+                        .map(|s| s.to_bits_unchecked() as u8)
                 };
-                if let Some(op) = simple_op
-                    && self.tcx.def_path_str(instance.def_id()).contains("arch::")
-                {
-                    let dest = self.place(*destination)?;
-                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
-                        dest,
-                        Rvalue::SimdWide {
-                            bits: 256,
-                            op,
-                            args: vec![converted[0], converted[1]],
-                        },
-                    ));
-                    return Ok(Terminator::Goto(cont_bb));
+                if converted.len() == 1 {
+                    if item_name.as_str() == "_mm256_set1_epi8" {
+                        let dest = self.place(*destination)?;
+                        self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                            dest,
+                            Rvalue::SimdWide {
+                                bits: 256,
+                                op: kfrc_body::Simd128Op::Splat8,
+                                args: vec![converted[0]],
+                            },
+                        ));
+                        return Ok(Terminator::Goto(cont_bb));
+                    }
+                    let shift_op = match item_name.as_str() {
+                        "_mm256_srli_epi16" => imm8_const().map(kfrc_body::Simd128Op::ShrU16Imm),
+                        "_mm256_slli_epi16" => imm8_const().map(kfrc_body::Simd128Op::Shl16Imm),
+                        "_mm256_srli_epi32" => imm8_const().map(kfrc_body::Simd128Op::ShrU32Imm),
+                        "_mm256_srli_epi64" => imm8_const().map(kfrc_body::Simd128Op::ShrU64Imm),
+                        _ => None,
+                    };
+                    if let Some(op) = shift_op {
+                        let dest = self.place(*destination)?;
+                        self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                            dest,
+                            Rvalue::SimdWide {
+                                bits: 256,
+                                op,
+                                args: vec![converted[0], converted[0]],
+                            },
+                        ));
+                        return Ok(Terminator::Goto(cont_bb));
+                    }
                 }
-                if item_name.as_str() == "_mm256_andnot_si256"
-                    && self.tcx.def_path_str(instance.def_id()).contains("arch::")
-                {
-                    let dest = self.place(*destination)?;
-                    let ret_ty = self.monomorphize(fn_sig.output());
-                    let ones = self.intrinsic_temp(
-                        ret_ty,
-                        Rvalue::SimdWide {
-                            bits: 256,
-                            op: kfrc_body::Simd128Op::CmpEq8,
-                            args: vec![converted[0], converted[0]],
-                        },
-                    );
-                    let inv = self.intrinsic_temp(
-                        ret_ty,
-                        Rvalue::SimdWide {
-                            bits: 256,
-                            op: kfrc_body::Simd128Op::BitXor,
-                            args: vec![converted[0], ones],
-                        },
-                    );
-                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
-                        dest,
-                        Rvalue::SimdWide {
-                            bits: 256,
-                            op: kfrc_body::Simd128Op::BitAnd,
-                            args: vec![inv, converted[1]],
-                        },
-                    ));
-                    return Ok(Terminator::Goto(cont_bb));
+                if converted.len() == 2 {
+                    let simple_op = match item_name.as_str() {
+                        "_mm256_max_epu8" => Some(kfrc_body::Simd128Op::MaxU8),
+                        "_mm256_min_epu8" => Some(kfrc_body::Simd128Op::MinU8),
+                        "_mm256_max_epi8" => Some(kfrc_body::Simd128Op::MaxS8),
+                        "_mm256_min_epi8" => Some(kfrc_body::Simd128Op::MinS8),
+                        "_mm256_permute2x128_si256" | "_mm256_permute2f128_si256" => {
+                            imm8_const().map(kfrc_body::Simd128Op::Perm2x128)
+                        }
+                        "_mm256_alignr_epi8" => imm8_const()
+                            .filter(|&imm| imm < 16)
+                            .map(kfrc_body::Simd128Op::Palignr),
+                        _ => None,
+                    };
+                    if let Some(op) = simple_op {
+                        let dest = self.place(*destination)?;
+                        self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                            dest,
+                            Rvalue::SimdWide {
+                                bits: 256,
+                                op,
+                                args: vec![converted[0], converted[1]],
+                            },
+                        ));
+                        return Ok(Terminator::Goto(cont_bb));
+                    }
+                    if item_name.as_str() == "_mm256_andnot_si256" {
+                        let dest = self.place(*destination)?;
+                        let ret_ty = self.monomorphize(fn_sig.output());
+                        let ones = self.intrinsic_temp(
+                            ret_ty,
+                            Rvalue::SimdWide {
+                                bits: 256,
+                                op: kfrc_body::Simd128Op::CmpEq8,
+                                args: vec![converted[0], converted[0]],
+                            },
+                        );
+                        let inv = self.intrinsic_temp(
+                            ret_ty,
+                            Rvalue::SimdWide {
+                                bits: 256,
+                                op: kfrc_body::Simd128Op::BitXor,
+                                args: vec![converted[0], ones],
+                            },
+                        );
+                        self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                            dest,
+                            Rvalue::SimdWide {
+                                bits: 256,
+                                op: kfrc_body::Simd128Op::BitAnd,
+                                args: vec![inv, converted[1]],
+                            },
+                        ));
+                        return Ok(Terminator::Goto(cont_bb));
+                    }
                 }
             }
             let callee = self.function_callee(instance, Some(extra_args))?;

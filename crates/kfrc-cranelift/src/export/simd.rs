@@ -305,7 +305,13 @@ impl Exporter<'_, '_> {
             | Simd128Op::Splat8
             | Simd128Op::Splat16
             | Simd128Op::Splat32
-            | Simd128Op::Splat64 => unreachable!(),
+            | Simd128Op::Splat64
+            | Simd128Op::Palignr(_)
+            | Simd128Op::Perm2x128(_)
+            | Simd128Op::ShrU16Imm(_)
+            | Simd128Op::Shl16Imm(_)
+            | Simd128Op::ShrU32Imm(_)
+            | Simd128Op::ShrU64Imm(_) => unreachable!(),
         };
         self.cache_xmm(node, vec);
         Ok(self.xmm_values[&node])

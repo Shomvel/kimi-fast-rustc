@@ -25,6 +25,7 @@ use crate::ir::{
 pub struct IdiomStats {
     pub endian_loads_combined: u32,
     pub endian_stores_combined: u32,
+    pub demanded_bits_simplified: u32,
 }
 
 /// Trace a pointer value back to `(base_ptr, const_byte_offset)` through `Copy`/`PtrToPtr`/`FieldAddr`/`IndexAddr(const)`.
@@ -627,4 +628,314 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
         func.recompute_uses();
     }
     stats
+}
+
+#[inline]
+fn int_width_mask(bits: u8) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else if bits == 0 {
+        0
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+/// Conservative upper bound on bits that may be `1` in `v` (0 in returned mask = proven 0).
+fn possible_one_bits(func: &Function, v: ValueId) -> u64 {
+    if !v.is_valid() || v.index() >= func.insts.len() {
+        return u64::MAX;
+    }
+    let mut mask = u64::MAX;
+    if let Some((bits, false)) = func.scalar_int_info(func.ty(v)) {
+        mask &= int_width_mask(bits);
+    }
+    match func.fact(v) {
+        ValueFact::Const(c) => return c & mask,
+        ValueFact::UnsignedRange { max, .. } => {
+            mask &= if max == 0 {
+                0
+            } else {
+                u64::MAX >> max.leading_zeros()
+            };
+        }
+        _ => {}
+    }
+    let rec = func.inst(v);
+    if !rec.is_dead() && rec.op == Opcode::BinOp {
+        match decode_binop(rec.aux) {
+            BinaryOp::Shl | BinaryOp::ShlUnchecked => {
+                if let Some(sh) = const_u64(func, ValueId(rec.b))
+                    && sh < 64
+                {
+                    mask &= u64::MAX << sh;
+                }
+            }
+            BinaryOp::BitAnd => {
+                if let Some(c) = const_u64(func, ValueId(rec.b)) {
+                    mask &= c;
+                }
+                if let Some(c) = const_u64(func, ValueId(rec.a)) {
+                    mask &= c;
+                }
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Stage 2 ③ (Blueprint §4.2 ②): Single-use backward `DemandedBits` simplification.
+///
+/// Seeds demanded bitmasks from truncating `Cast(IntToInt)`, `BitAnd(x, Const(M))`, and narrow
+/// `Store`s (1/2/4B), propagating strictly through single-use (`uses == 1`) pure total integer
+/// chains (`BitAnd`, `BitOr`, `BitXor`, `Add`, `Sub`, `Cast(IntToInt)`).
+pub fn run_demanded_bits(func: &mut Function) -> u32 {
+    if func.insts.len() > 4096 {
+        return 0;
+    }
+    func.recompute_uses();
+    let mut simplified = 0u32;
+    // Track per-value demanded bitmask (only populated for `uses == 1` values when a narrower
+    // mask than the full integer width is demanded by its sole consumer).
+    let mut demanded: Vec<Option<u64>> = vec![None; func.insts.len()];
+
+    let rpo = func.compute_rpo();
+    for &bb in rpo.iter().rev() {
+        let insts = func.blocks[bb.index()].insts.clone();
+        for &v in insts.iter().rev() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Store => {
+                    let val_v = ValueId(rec.b);
+                    let w = crate::summary::mem_access_bytes(func, func.ty(val_v));
+                    if matches!(w, 1 | 2 | 4)
+                        && val_v.index() < demanded.len()
+                        && func.inst(val_v).uses == 1
+                    {
+                        demanded[val_v.index()] = Some(int_width_mask((w * 8) as u8));
+                    }
+                }
+                Opcode::Cast if decode_cast(rec.aux) == CastKind::IntToInt => {
+                    let src_v = ValueId(rec.a);
+                    if let Some((dst_bits, dst_signed)) = func.scalar_int_info(func.ty(v))
+                        && let Some((src_bits, src_signed)) = func.scalar_int_info(func.ty(src_v))
+                    {
+                        // Short-circuit `trunc(ext(orig))` even when `orig` has multiple uses!
+                        let srec = func.inst(src_v);
+                        if !srec.is_dead()
+                            && srec.op == Opcode::Cast
+                            && decode_cast(srec.aux) == CastKind::IntToInt
+                        {
+                            let orig_v = ValueId(srec.a);
+                            if let Some((orig_bits, orig_signed)) =
+                                func.scalar_int_info(func.ty(orig_v))
+                            {
+                                // Case 1: `dst_bits <= orig_bits < src_bits` -> `ext` bits are all discarded!
+                                if dst_bits <= orig_bits && orig_bits < src_bits {
+                                    if func.ty(orig_v) == func.ty(v) {
+                                        func.insts[v.index()] = InstRec::new(
+                                            Opcode::Copy,
+                                            AliasDomain::NONE,
+                                            0,
+                                            orig_v.0,
+                                            0,
+                                        );
+                                        func.facts[v.index()] = func.fact(orig_v);
+                                    } else {
+                                        func.insts[v.index()].a = orig_v.0;
+                                    }
+                                    simplified += 1;
+                                    continue;
+                                }
+                                // Case 2: unsigned `orig_bits < dst_bits < src_bits` -> direct zext `orig -> dst`!
+                                if !orig_signed
+                                    && !src_signed
+                                    && !dst_signed
+                                    && orig_bits < dst_bits
+                                    && dst_bits < src_bits
+                                {
+                                    func.insts[v.index()].a = orig_v.0;
+                                    simplified += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        if dst_bits < src_bits
+                            && src_v.index() < demanded.len()
+                            && func.inst(src_v).uses == 1
+                        {
+                            let d = demanded[v.index()]
+                                .unwrap_or(int_width_mask(dst_bits))
+                                & int_width_mask(dst_bits);
+                            demanded[src_v.index()] = Some(d);
+                        }
+                    }
+                }
+                Opcode::BinOp => {
+                    let Some((bits, _)) = func.scalar_int_info(func.ty(v)) else {
+                        continue;
+                    };
+                    let full = int_width_mask(bits);
+                    let cur_dem = demanded[v.index()].unwrap_or(full) & full;
+                    let op = decode_binop(rec.aux);
+                    let lhs = ValueId(rec.a);
+                    let rhs = ValueId(rec.b);
+                    match op {
+                        BinaryOp::BitAnd => {
+                            if let Some(m) = const_u64(func, rhs) {
+                                if (m & cur_dem) == cur_dem {
+                                    // Mask preserves every demanded bit -> drop `BitAnd`!
+                                    func.insts[v.index()] = InstRec::new(
+                                        Opcode::Copy,
+                                        AliasDomain::NONE,
+                                        0,
+                                        lhs.0,
+                                        0,
+                                    );
+                                    func.facts[v.index()] = func.fact(lhs);
+                                    if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
+                                        demanded[lhs.index()] = Some(cur_dem);
+                                    }
+                                    simplified += 1;
+                                    continue;
+                                }
+                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
+                                    demanded[lhs.index()] = Some(cur_dem & m);
+                                }
+                            } else if let Some(m) = const_u64(func, lhs) {
+                                if (m & cur_dem) == cur_dem {
+                                    func.insts[v.index()] = InstRec::new(
+                                        Opcode::Copy,
+                                        AliasDomain::NONE,
+                                        0,
+                                        rhs.0,
+                                        0,
+                                    );
+                                    func.facts[v.index()] = func.fact(rhs);
+                                    if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
+                                        demanded[rhs.index()] = Some(cur_dem);
+                                    }
+                                    simplified += 1;
+                                    continue;
+                                }
+                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
+                                    demanded[rhs.index()] = Some(cur_dem & m);
+                                }
+                            } else if cur_dem != full {
+                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
+                                    demanded[lhs.index()] = Some(cur_dem);
+                                }
+                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
+                                    demanded[rhs.index()] = Some(cur_dem);
+                                }
+                            }
+                        }
+                        BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor => {
+                            if cur_dem != full {
+                                if (possible_one_bits(func, rhs) & cur_dem) == 0 {
+                                    func.insts[v.index()] = InstRec::new(
+                                        Opcode::Copy,
+                                        AliasDomain::NONE,
+                                        0,
+                                        lhs.0,
+                                        0,
+                                    );
+                                    func.facts[v.index()] = func.fact(lhs);
+                                    if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
+                                        demanded[lhs.index()] = Some(cur_dem);
+                                    }
+                                    simplified += 1;
+                                    continue;
+                                }
+                                if (possible_one_bits(func, lhs) & cur_dem) == 0 {
+                                    func.insts[v.index()] = InstRec::new(
+                                        Opcode::Copy,
+                                        AliasDomain::NONE,
+                                        0,
+                                        rhs.0,
+                                        0,
+                                    );
+                                    func.facts[v.index()] = func.fact(rhs);
+                                    if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
+                                        demanded[rhs.index()] = Some(cur_dem);
+                                    }
+                                    simplified += 1;
+                                    continue;
+                                }
+                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
+                                    demanded[lhs.index()] = Some(cur_dem);
+                                }
+                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
+                                    demanded[rhs.index()] = Some(cur_dem);
+                                }
+                            }
+                        }
+                        BinaryOp::Add | BinaryOp::Sub => {
+                            if cur_dem != full && cur_dem != 0 {
+                                // Carries propagate strictly upward: bits `0..=msb(cur_dem)` are needed.
+                                let low_mask = u64::MAX >> cur_dem.leading_zeros();
+                                if (possible_one_bits(func, rhs) & low_mask) == 0 {
+                                    func.insts[v.index()] = InstRec::new(
+                                        Opcode::Copy,
+                                        AliasDomain::NONE,
+                                        0,
+                                        lhs.0,
+                                        0,
+                                    );
+                                    func.facts[v.index()] = func.fact(lhs);
+                                    if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
+                                        demanded[lhs.index()] = Some(low_mask);
+                                    }
+                                    simplified += 1;
+                                    continue;
+                                }
+                                if op == BinaryOp::Add
+                                    && (possible_one_bits(func, lhs) & low_mask) == 0
+                                {
+                                    func.insts[v.index()] = InstRec::new(
+                                        Opcode::Copy,
+                                        AliasDomain::NONE,
+                                        0,
+                                        rhs.0,
+                                        0,
+                                    );
+                                    func.facts[v.index()] = func.fact(rhs);
+                                    if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
+                                        demanded[rhs.index()] = Some(low_mask);
+                                    }
+                                    simplified += 1;
+                                    continue;
+                                }
+                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
+                                    demanded[lhs.index()] = Some(low_mask);
+                                }
+                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
+                                    demanded[rhs.index()] = Some(low_mask);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Opcode::Copy => {
+                    if let Some(d) = demanded[v.index()] {
+                        let src_v = ValueId(rec.a);
+                        if src_v.index() < demanded.len() && func.inst(src_v).uses == 1 {
+                            demanded[src_v.index()] = Some(d);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if simplified > 0 {
+        func.recompute_uses();
+    }
+    simplified
 }

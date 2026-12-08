@@ -1154,6 +1154,7 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
 
     for bi in 0..func.blocks.len() {
         let insts = func.blocks[bi].insts.clone();
+        let mut new_insts: Vec<ValueId> = Vec::with_capacity(insts.len());
         // Map `(mid_slot, mid_off)` -> active copy source.
         let mut active: HashMap<(SlotId, u64), ActiveCopy> = HashMap::default();
         // Track the latest unread full-slot write to each unescaped local slot so an immediately
@@ -1161,9 +1162,35 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
         // in `memchr`!) kills the dead prior write!
         let mut last_full_write: HashMap<SlotId, ValueId> = HashMap::default();
 
+        // Lookup any active copy into `sid` covering `[op_off, op_off + req_bytes)`.
+        let lookup_subslice = |active: &HashMap<(SlotId, u64), ActiveCopy>,
+                               sid: SlotId,
+                               op_off: u64,
+                               req_bytes: u64|
+         -> Option<(ActiveCopy, u64)> {
+            if let Some(&ac) = active.get(&(sid, op_off))
+                && ac.total_bytes >= req_bytes
+            {
+                return Some((ac, 0));
+            }
+            for (&(mid_sid, mid_off), &ac) in active {
+                if mid_sid == sid
+                    && op_off >= mid_off
+                    && let Some(delta) = op_off.checked_sub(mid_off)
+                    && let Some(end) = delta.checked_add(req_bytes)
+                    && end <= ac.total_bytes
+                    && u32::try_from(delta).is_ok()
+                {
+                    return Some((ac, delta));
+                }
+            }
+            None
+        };
+
         for v in insts {
             let rec = func.inst(v);
             if rec.is_dead() {
+                new_insts.push(v);
                 continue;
             }
             match rec.op {
@@ -1181,18 +1208,33 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                         let src_slot = trace_slot_offset(func, src_v);
                         let dst_slot = trace_slot_offset(func, dst_v);
 
-                        // Can we forward `src_v` through an active copy into `src_slot`?
+                        // Can we forward `src_v` (exact or sub-slice!) through an active copy?
                         let mut effective_src = src_v;
-                        if let (Some(total), Some(ss)) = (bytes_opt, src_slot)
-                            && let Some(&ac) = active.get(&ss)
-                            && ac.total_bytes == total
+                        if let (Some(total), Some((ss_sid, ss_off))) = (bytes_opt, src_slot)
+                            && let Some((ac, delta)) = lookup_subslice(&active, ss_sid, ss_off, total)
                             && dst_v != ac.src_ptr
                             && dst_slot.is_none_or(|ds| ac.src_slot != Some(ds.0))
                         {
-                            // Rewrite `CopyBytes(dst, mid, N)` -> `CopyBytes(dst, ac.src_ptr, N)`!
+                            let new_src = if delta == 0 {
+                                ac.src_ptr
+                            } else {
+                                let src_ty = func.ty(src_v);
+                                let fa_id = ValueId(func.insts.len() as u32);
+                                func.insts.push(InstRec::new(
+                                    Opcode::FieldAddr,
+                                    ac.src_dom,
+                                    delta as u32,
+                                    ac.src_ptr.0,
+                                    0,
+                                ));
+                                func.tys.push(src_ty);
+                                func.facts.push(ValueFact::Unknown);
+                                new_insts.push(fa_id);
+                                fa_id
+                            };
                             let src_slot_extra_idx = rec.a as usize + 1;
-                            func.extra[src_slot_extra_idx] = ac.src_ptr.0;
-                            effective_src = ac.src_ptr;
+                            func.extra[src_slot_extra_idx] = new_src.0;
+                            effective_src = new_src;
                             stats.copies_forwarded += 1;
                         }
 
@@ -1292,32 +1334,72 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                     if sop.is_bitmask() {
                         if rec.b >= 1 {
                             let src_v = ValueId(func.extra[rec.a as usize]);
-                            if let Some(ss) = trace_slot_offset(func, src_v)
-                                && let Some(&ac) = active.get(&ss)
-                                && ac.total_bytes == expected_bytes
+                            if let Some((ss_sid, ss_off)) = trace_slot_offset(func, src_v)
+                                && let Some((ac, delta)) =
+                                    lookup_subslice(&active, ss_sid, ss_off, expected_bytes)
                             {
-                                func.extra[rec.a as usize] = ac.src_ptr.0;
-                                stats.copies_forwarded += 1;
-                            }
-                            if let Some((ss, _)) = trace_slot_offset(func, ValueId(func.extra[rec.a as usize])) {
-                                last_full_write.remove(&ss);
-                            }
-                        }
-                    } else if rec.b >= 3 {
-                        // Forward `lhs` and `rhs` inputs through `active` BEFORE invalidating `dst`!
-                        for arg_idx in 1..=2usize {
-                            let op_v = ValueId(func.extra[rec.a as usize + arg_idx]);
-                            if let Some(ss) = trace_slot_offset(func, op_v)
-                                && let Some(&ac) = active.get(&ss)
-                                && ac.total_bytes == expected_bytes
-                            {
-                                func.extra[rec.a as usize + arg_idx] = ac.src_ptr.0;
+                                let new_src = if delta == 0 {
+                                    ac.src_ptr
+                                } else {
+                                    let src_ty = func.ty(src_v);
+                                    let fa_id = ValueId(func.insts.len() as u32);
+                                    func.insts.push(InstRec::new(
+                                        Opcode::FieldAddr,
+                                        ac.src_dom,
+                                        delta as u32,
+                                        ac.src_ptr.0,
+                                        0,
+                                    ));
+                                    func.tys.push(src_ty);
+                                    func.facts.push(ValueFact::Unknown);
+                                    new_insts.push(fa_id);
+                                    fa_id
+                                };
+                                func.extra[rec.a as usize] = new_src.0;
                                 stats.copies_forwarded += 1;
                             }
                             if let Some((ss, _)) =
-                                trace_slot_offset(func, ValueId(func.extra[rec.a as usize + arg_idx]))
+                                trace_slot_offset(func, ValueId(func.extra[rec.a as usize]))
                             {
                                 last_full_write.remove(&ss);
+                            }
+                        }
+                    } else if rec.b >= 2 {
+                        // Forward `lhs` and `rhs` memory inputs (exact or sub-slice, e.g.
+                        // `Mask<__m256i>` array copy in `aho_corasick::SlimAVX2`) BEFORE invalidating `dst`!
+                        if sop.splat_bits().is_none() && rec.b >= 3 {
+                            for arg_idx in 1..=2usize {
+                                let op_v = ValueId(func.extra[rec.a as usize + arg_idx]);
+                                if let Some((ss_sid, ss_off)) = trace_slot_offset(func, op_v)
+                                    && let Some((ac, delta)) =
+                                        lookup_subslice(&active, ss_sid, ss_off, expected_bytes)
+                                {
+                                    let new_src = if delta == 0 {
+                                        ac.src_ptr
+                                    } else {
+                                        let op_ty = func.ty(op_v);
+                                        let fa_id = ValueId(func.insts.len() as u32);
+                                        func.insts.push(InstRec::new(
+                                            Opcode::FieldAddr,
+                                            ac.src_dom,
+                                            delta as u32,
+                                            ac.src_ptr.0,
+                                            0,
+                                        ));
+                                        func.tys.push(op_ty);
+                                        func.facts.push(ValueFact::Unknown);
+                                        new_insts.push(fa_id);
+                                        fa_id
+                                    };
+                                    func.extra[rec.a as usize + arg_idx] = new_src.0;
+                                    stats.copies_forwarded += 1;
+                                }
+                                if let Some((ss, _)) = trace_slot_offset(
+                                    func,
+                                    ValueId(func.extra[rec.a as usize + arg_idx]),
+                                ) {
+                                    last_full_write.remove(&ss);
+                                }
                             }
                         }
                         let dst_v = ValueId(func.extra[rec.a as usize]);
@@ -1384,7 +1466,9 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                 }
                 _ => {}
             }
+            new_insts.push(v);
         }
+        func.blocks[bi].insts = new_insts;
     }
 }
 
@@ -1476,10 +1560,11 @@ fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOptStats) {
                     Opcode::SimdWide => {
                         let (_, sop) = crate::ir::decode_simd_wide(rec.aux);
                         let args = func.extra_slice(rec.a, rec.b);
-                        if !sop.is_bitmask() && args.len() == 3 {
-                            // `args[0]` is dst (write-only); `args[1]` and `args[2]` are read.
-                            mark(ValueId(args[1]), &val_slot, &mut slot_used);
-                            mark(ValueId(args[2]), &val_slot, &mut slot_used);
+                        if !sop.is_bitmask() && args.len() >= 2 {
+                            // `args[0]` is dst (write-only); remaining args are read.
+                            for &raw in &args[1..] {
+                                mark(ValueId(raw), &val_slot, &mut slot_used);
+                            }
                         } else {
                             for &raw in args {
                                 mark(ValueId(raw), &val_slot, &mut slot_used);
@@ -2199,4 +2284,203 @@ fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
     }
     func.slots[target_si].size = 0;
     stats.narrow_or_inplace_copies += 1;
+}
+
+/// Stage 1/2 (Blueprint §4.3 ②): Straight-line full-overwrite Dead Store Elimination (DSE).
+///
+/// Within each basic block, removes an earlier `Store` to `(base_ptr, [off1, off1 + len1))`
+/// when a subsequent `Store` to the exact same `base_ptr` completely covers `[off1, off1 + len1)`
+/// with no intervening aliasing `Load`, `Call`, `Fence`, atomic, or trapping observation point
+/// (unescaped `Local` slots remain safe across traps/bounds checks).
+pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
+    use crate::alias::write_may_clobber_read;
+
+    struct PendingStore {
+        inst_v: ValueId,
+        base_ptr: ValueId,
+        off: u64,
+        len: u64,
+        alias: AliasDomain,
+    }
+
+    let trace_base_off = |f: &Function, mut v: ValueId| -> Option<(ValueId, u64)> {
+        let mut off = 0u64;
+        for _ in 0..8 {
+            if !v.is_valid() || v.index() >= f.insts.len() {
+                break;
+            }
+            let r = f.inst(v);
+            match r.op {
+                Opcode::Copy => v = ValueId(r.a),
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(r.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    v = ValueId(r.a);
+                }
+                Opcode::FieldAddr => {
+                    off = off.checked_add(u64::from(r.aux))?;
+                    v = ValueId(r.a);
+                }
+                Opcode::IndexAddr => {
+                    let idx_v = ValueId(r.b);
+                    let k = match f.fact(idx_v) {
+                        ValueFact::Const(c) => c,
+                        _ => {
+                            let ir = f.inst(idx_v);
+                            if ir.op == Opcode::Const
+                                && let ConstData::Scalar(c) = f.consts[ir.aux as usize]
+                            {
+                                c as u64
+                            } else {
+                                break;
+                            }
+                        }
+                    };
+                    let delta = k.checked_mul(u64::from(r.aux))?;
+                    off = off.checked_add(delta)?;
+                    v = ValueId(r.a);
+                }
+                _ => break,
+            }
+        }
+        Some((v, off))
+    };
+
+    let mut removed = 0u32;
+    let mut pending: Vec<PendingStore> = Vec::with_capacity(16);
+
+    for bi in 0..func.blocks.len() {
+        let insts = &func.blocks[bi].insts;
+        let mut store_cnt = 0u32;
+        for &v in insts {
+            let r = func.inst(v);
+            if !r.is_dead() && r.op == Opcode::Store {
+                store_cnt += 1;
+                if store_cnt >= 2 {
+                    break;
+                }
+            }
+        }
+        if store_cnt < 2 {
+            continue;
+        }
+        let escape_out = func.blocks[bi].escape_out;
+        pending.clear();
+        let mut dead_stores: Vec<ValueId> = Vec::new();
+
+        for &v in insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Store => {
+                    let val_v = ValueId(rec.b);
+                    let w = u64::from(crate::summary::mem_access_bytes(func, func.ty(val_v)));
+                    if w > 0
+                        && let Some((base_ptr, base_off)) = trace_base_off(func, ValueId(rec.a))
+                        && let Some(total_off) = base_off.checked_add(u64::from(rec.aux))
+                        && let Some(end_off) = total_off.checked_add(w)
+                    {
+                        pending.retain(|ps| {
+                            if ps.base_ptr == base_ptr
+                                && total_off <= ps.off
+                                && end_off >= ps.off.saturating_add(ps.len)
+                            {
+                                dead_stores.push(ps.inst_v);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if pending.len() >= 32 {
+                            pending.remove(0);
+                        }
+                        pending.push(PendingStore {
+                            inst_v: v,
+                            base_ptr,
+                            off: total_off,
+                            len: w,
+                            alias: rec.alias,
+                        });
+                    }
+                }
+                Opcode::Load => {
+                    if pending.is_empty() {
+                        continue;
+                    }
+                    let ld_w = u64::from(crate::summary::mem_access_bytes(func, func.ty(v)));
+                    let ld_loc = trace_base_off(func, ValueId(rec.a))
+                        .and_then(|(bp, bo)| bo.checked_add(u64::from(rec.aux)).map(|o| (bp, o)));
+                    pending.retain(|ps| {
+                        if !write_may_clobber_read(ps.alias, rec.alias, escape_out) {
+                            return true;
+                        }
+                        if ld_w > 0
+                            && let Some((ld_bp, ld_off)) = ld_loc
+                            && ld_bp == ps.base_ptr
+                        {
+                            let ps_end = ps.off.saturating_add(ps.len);
+                            let ld_end = ld_off.saturating_add(ld_w);
+                            if ps_end <= ld_off || ld_end <= ps.off {
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                }
+                Opcode::BoundsCheck => {
+                    // Traps may unwind: only unescaped local stack slots are unobserved on unwind.
+                    pending.retain(|ps| ps.alias.is_local() && !ps.alias.is_escaped(escape_out));
+                }
+                Opcode::BinOp
+                    if matches!(
+                        decode_binop(rec.aux),
+                        kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem
+                    ) =>
+                {
+                    pending.retain(|ps| ps.alias.is_local() && !ps.alias.is_escaped(escape_out));
+                }
+                Opcode::Const
+                | Opcode::Copy
+                | Opcode::SymbolAddr
+                | Opcode::TlsAddr
+                | Opcode::SlotAddr
+                | Opcode::FieldAddr
+                | Opcode::IndexAddr
+                | Opcode::BinOp
+                | Opcode::UnaryOp
+                | Opcode::CheckedBinOp
+                | Opcode::IntIntrinsic
+                | Opcode::Cast
+                | Opcode::Select
+                | Opcode::MakeAggregate
+                | Opcode::MakeVariant
+                | Opcode::Field
+                | Opcode::Discriminant
+                | Opcode::SliceLen
+                | Opcode::PackWords
+                | Opcode::ExtractWord
+                | Opcode::Simd128
+                | Opcode::Assume
+                | Opcode::Escape => {}
+                _ => {
+                    // `Call`, `CallIndirect`, `CopyBytes`, `Fence`, `Atomic*`, `HeapFree`, `SimdWide`
+                    pending.clear();
+                }
+            }
+        }
+        for dv in dead_stores {
+            func.insts[dv.index()].mark_dead();
+            removed += 1;
+        }
+    }
+
+    if removed > 0 {
+        func.recompute_uses();
+    }
+    removed
 }

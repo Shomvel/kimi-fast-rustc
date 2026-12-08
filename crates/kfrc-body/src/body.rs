@@ -408,6 +408,18 @@ pub enum Simd128Op {
     Splat16,
     Splat32,
     Splat64,
+    /// Byte-wise align right across `(lhs, rhs)` per 128-bit lane (`vpalignr`/`palignr`).
+    Palignr(u8),
+    /// 256-bit 128-bit-lane permutation across `(lhs, rhs)` (`vperm2i128`).
+    Perm2x128(u8),
+    /// Logical right shift of 16-bit lanes by immediate (`vpsrlw`/`psrlw`).
+    ShrU16Imm(u8),
+    /// Left shift of 16-bit lanes by immediate (`vpsllw`/`psllw`).
+    Shl16Imm(u8),
+    /// Logical right shift of 32-bit lanes by immediate (`vpsrld`/`psrld`).
+    ShrU32Imm(u8),
+    /// Logical right shift of 64-bit lanes by immediate (`vpsrlq`/`psrlq`).
+    ShrU64Imm(u8),
 }
 
 impl Simd128Op {
@@ -463,11 +475,85 @@ impl Simd128Op {
     ];
 
     pub fn to_payload(self) -> u32 {
-        self as u32
+        match self {
+            Self::BitAnd => 0,
+            Self::BitOr => 1,
+            Self::BitXor => 2,
+            Self::Add8 => 3,
+            Self::Add16 => 4,
+            Self::Add32 => 5,
+            Self::Add64 => 6,
+            Self::Sub8 => 7,
+            Self::Sub16 => 8,
+            Self::Sub32 => 9,
+            Self::Sub64 => 10,
+            Self::CmpEq8 => 11,
+            Self::CmpEq16 => 12,
+            Self::CmpEq32 => 13,
+            Self::CmpEq64 => 14,
+            Self::CmpGtS8 => 15,
+            Self::CmpGtS16 => 16,
+            Self::CmpGtS32 => 17,
+            Self::CmpLtS8 => 18,
+            Self::CmpLtS16 => 19,
+            Self::CmpLtS32 => 20,
+            Self::CmpGtU8 => 21,
+            Self::CmpGtU16 => 22,
+            Self::CmpGtU32 => 23,
+            Self::CmpLtU8 => 24,
+            Self::CmpLtU16 => 25,
+            Self::CmpLtU32 => 26,
+            Self::MinU8 => 27,
+            Self::MaxU8 => 28,
+            Self::MinS8 => 29,
+            Self::MaxS8 => 30,
+            Self::Bitmask8 => 31,
+            Self::Bitmask16 => 32,
+            Self::Bitmask32 => 33,
+            Self::Bitmask64 => 34,
+            Self::Pshufb => 35,
+            Self::Pclmul00 => 36,
+            Self::Pclmul01 => 37,
+            Self::Pclmul10 => 38,
+            Self::Pclmul11 => 39,
+            Self::PsadBw => 40,
+            Self::PmaddUbSw => 41,
+            Self::PmaddWd => 42,
+            Self::Shl32 => 43,
+            Self::Splat8 => 44,
+            Self::Splat16 => 45,
+            Self::Splat32 => 46,
+            Self::Splat64 => 47,
+            Self::Palignr(imm) => 0x0100 | u32::from(imm),
+            Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
+            Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),
+            Self::Shl16Imm(imm) => 0x0400 | u32::from(imm),
+            Self::ShrU32Imm(imm) => 0x0500 | u32::from(imm),
+            Self::ShrU64Imm(imm) => 0x0600 | u32::from(imm),
+        }
     }
 
     pub fn from_payload(payload: u32) -> Option<Self> {
-        Self::ALL.get(payload as usize).copied()
+        match payload >> 8 {
+            0 => Self::ALL.get((payload & 0xFF) as usize).copied(),
+            1 => Some(Self::Palignr((payload & 0xFF) as u8)),
+            2 => Some(Self::Perm2x128((payload & 0xFF) as u8)),
+            3 => Some(Self::ShrU16Imm((payload & 0xFF) as u8)),
+            4 => Some(Self::Shl16Imm((payload & 0xFF) as u8)),
+            5 => Some(Self::ShrU32Imm((payload & 0xFF) as u8)),
+            6 => Some(Self::ShrU64Imm((payload & 0xFF) as u8)),
+            _ => None,
+        }
+    }
+
+    pub fn is_unary_imm_shift(self) -> bool {
+        matches!(
+            self,
+            Self::ShrU16Imm(_)
+                | Self::Shl16Imm(_)
+                | Self::ShrU32Imm(_)
+                | Self::ShrU64Imm(_)
+        )
     }
 
     pub fn arity(self) -> usize {
