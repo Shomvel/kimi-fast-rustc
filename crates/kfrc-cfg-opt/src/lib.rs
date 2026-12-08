@@ -14,6 +14,7 @@ pub mod lattice;
 pub mod legalize;
 pub mod loops;
 pub mod memcpyopt;
+pub mod scalar_ext;
 
 pub use kfrc_cfg_ir::PassEnv;
 
@@ -36,6 +37,7 @@ pub struct OptStats {
     pub memcpyopt: MemcpyOptStats,
     pub loops: LoopOptStats,
     pub legalize: LegalizeStats,
+    pub scalar_ext: scalar_ext::ScalarExtStats,
 }
 
 /// Static 3-Tier compilation budget (Tier 0 Cold/Glue, Tier 1 Standard, Tier 2 Hot Compute).
@@ -281,6 +283,20 @@ pub fn optimize_function(
     stats.flags = flags;
 
     // Phase 2: Perceus/Heap Elision + Hot-Loop Passes (gated by `cfg.run_loops` & `FuncFlags`).
+    if cfg.run_loops && flags.has(FuncFlags::HAS_HEAP_OPS) && !env.is_disabled("heapfwd") {
+        let hf = scalar_ext::run_heapfwd(&mut reduced);
+        if hf > 0 {
+            stats.scalar_ext.heap_copies_forwarded += hf;
+            env.post_pass(&reduced, "heapfwd");
+        }
+    }
+    if cfg.run_loops && reduced.blocks.len() >= 3 && !env.is_disabled("tagsplit") {
+        let ts = scalar_ext::run_tagsplit(&mut reduced);
+        if ts > 0 {
+            stats.scalar_ext.tag_regions_split += ts;
+            env.post_pass(&reduced, "tagsplit");
+        }
+    }
     if cfg.run_loops && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS) {
         let lstats = optimize_loops_and_heap_with_callees(&mut reduced, callees);
         stats.loops = lstats;
@@ -344,7 +360,9 @@ pub fn optimize_function(
             || stats.idioms.endian_stores_combined > 0
             || stats.idioms.demanded_bits_simplified > 0
             || stats.memcpyopt.dead_slot_writes_removed > 0
-            || stats.legalize.ops_legalized > 0)
+            || stats.legalize.ops_legalized > 0
+            || stats.scalar_ext.heap_copies_forwarded > 0
+            || stats.scalar_ext.tag_regions_split > 0)
     {
         if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced) {
             panic!("verify post-loops `{}` failed: {e}", reduced.symbol);
@@ -375,6 +393,33 @@ pub fn optimize_function(
             if merged2 > 0 {
                 stats.memcpyopt.narrow_or_inplace_copies += merged2;
                 env.post_pass(&reduced, "store_merge_post");
+            }
+        }
+    }
+
+    // Late Forge-inspired lowering passes (run once after cleanup so they never inflate
+    // pre-inlining callees or obscure loop shapes): `switch_lut`, `slice_cmp`, `smallcopy`.
+    if cfg.run_loops {
+        let late_flags = reduced.compute_flags();
+        if late_flags.has(FuncFlags::HAS_SWITCH) && !env.is_disabled("switch_lut") {
+            let lut = scalar_ext::run_switch_lut(&mut reduced);
+            if lut > 0 {
+                stats.scalar_ext.switches_lut_lowered += lut;
+                env.post_pass(&reduced, "switch_lut");
+            }
+        }
+        if late_flags.has(FuncFlags::HAS_CALLS) && !env.is_disabled("slice_cmp") {
+            let scmp = scalar_ext::run_slice_cmp(&mut reduced);
+            if scmp > 0 {
+                stats.scalar_ext.slice_cmps_inlined += scmp;
+                env.post_pass(&reduced, "slice_cmp");
+            }
+        }
+        if late_flags.has(FuncFlags::HAS_COPY_BYTES) && !env.is_disabled("smallcopy") {
+            let sc = scalar_ext::run_smallcopy(&mut reduced);
+            if sc > 0 {
+                stats.scalar_ext.smallcopies_inlined += sc;
+                env.post_pass(&reduced, "smallcopy");
             }
         }
     }
