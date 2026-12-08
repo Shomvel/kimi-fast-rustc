@@ -474,7 +474,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             } else if let Some(c) = src.as_const() {
                 let base_ty = func.ty(ValueId(rec.a));
                 let dst_ty = func.ty(v);
-                if let Some(el) = func.types.enums.get(&base_ty) {
+                if let Some(el) = func.types.enum_layout(base_ty) {
                     match &el.encoding {
                         kfrc_body::TagEncoding::Single { discriminant, .. } => {
                             LatticeVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
@@ -518,7 +518,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 let base_ty = func.ty(ValueId(rec.a));
                 let dst_ty = func.ty(v);
                 if func.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
-                    && let Some(el) = func.types.enums.get(&base_ty)
+                    && let Some(el) = func.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
                     && let kfrc_body::TagEncoding::Niche {
                         untagged_variant,
@@ -1026,7 +1026,7 @@ fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
             non_null: true,
         };
     }
-    match func.types.table.shape(ty) {
+    match func.types.shape(ty) {
         kfrc_body::TypeShape::Bool => LatticeVal::range(0, 1),
         kfrc_body::TypeShape::Char => LatticeVal::range(0, 0x10_FFFF),
         kfrc_body::TypeShape::Int { width, signed: false } => {

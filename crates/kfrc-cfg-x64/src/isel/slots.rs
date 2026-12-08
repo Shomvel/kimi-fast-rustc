@@ -136,10 +136,46 @@ pub(super) fn assign_colored_slot_offsets(
         });
     }
 
-    // Identify single-block unescaped vector/temp slots whose very first memory use in their
-    // sole block unconditionally overwrites the entire slot (provably dead at block exit even
-    // when the block is inside a loop!).
+    // Identify single-block unescaped vector/temp slots where every read inside the sole block
+    // is strictly preceded by a write to those same bytes in that block (provably dead at block
+    // exit even when the block is inside a loop, including multi-vector `[__m256i; 4]` temps!).
     let mut slot_dead_at_block_exit = vec![false; n_slots];
+    let write_chunk_mask = |off: u32, len: u32| -> Option<u64> {
+        if off % 4 != 0 || len == 0 || len % 4 != 0 {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        if end > 256 {
+            return None;
+        }
+        let lo = off / 4;
+        let hi = end / 4;
+        let bits = hi - lo;
+        let m = if bits == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << bits) - 1) << lo
+        };
+        Some(m)
+    };
+    let read_chunk_mask = |off: u32, len: u32| -> Option<u64> {
+        if len == 0 {
+            return Some(0);
+        }
+        let end = off.checked_add(len)?;
+        let lo = off / 4;
+        let hi = end.div_ceil(4);
+        if hi > 64 {
+            return None;
+        }
+        let bits = hi - lo;
+        let m = if bits == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << bits) - 1) << lo
+        };
+        Some(m)
+    };
     for si in 0..n_slots {
         if slot_addr_escaped[si]
             || func.slots[si].is_indirect_ret
@@ -151,6 +187,9 @@ pub(super) fn assign_colored_slot_offsets(
         }
         let bb = rpo[slot_min[si]];
         let slot_sz = func.slots[si].size;
+        let mut written: u64 = 0;
+        let mut any_write = false;
+        let mut ok = slot_sz <= 256;
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -161,6 +200,7 @@ pub(super) fn assign_colored_slot_offsets(
                 Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => continue,
                 Opcode::SimdWide => {
                     let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
+                    let wbytes: u32 = if is_512 { 64 } else { 32 };
                     let args = func.extra_slice(rec.a, rec.b);
                     if !sop.is_bitmask() && args.len() >= 2 {
                         let dst_s = val_slot[args[0] as usize];
@@ -180,19 +220,67 @@ pub(super) fn assign_colored_slot_offsets(
                         if !touched {
                             continue;
                         }
-                        let wbytes = if is_512 { 64 } else { 32 };
-                        if dst_s == Some((si, 0))
-                            && wbytes >= slot_sz
-                            && lhs_s.is_none_or(|(s, _)| s != si)
-                            && rhs_s.is_none_or(|(s, _)| s != si)
-                        {
-                            slot_dead_at_block_exit[si] = true;
+                        if !ok {
+                            if dst_s == Some((si, 0))
+                                && wbytes >= slot_sz
+                                && lhs_s.is_none_or(|(s, _)| s != si)
+                                && rhs_s.is_none_or(|(s, _)| s != si)
+                            {
+                                slot_dead_at_block_exit[si] = true;
+                            }
+                            break;
                         }
-                        break;
+                        if let Some((s, off)) = lhs_s
+                            && s == si
+                            && read_chunk_mask(off, wbytes)
+                                .is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = rhs_s
+                            && s == si
+                            && read_chunk_mask(off, wbytes)
+                                .is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = dst_s
+                            && s == si
+                        {
+                            if let Some(m) = write_chunk_mask(off, wbytes) {
+                                written |= m;
+                                any_write = true;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else if sop.is_bitmask() && !args.is_empty() {
+                        let src_s = val_slot[args[0] as usize];
+                        let other_touched = args[1..].iter().any(|&raw| {
+                            (raw as usize) < val_slot.len()
+                                && val_slot[raw as usize].is_some_and(|(s, _)| s == si)
+                        });
+                        if other_touched {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = src_s
+                            && s == si
+                            && (!ok
+                                || read_chunk_mask(off, wbytes)
+                                    .is_none_or(|m| (written & m) != m))
+                        {
+                            ok = false;
+                            break;
+                        }
                     } else if args.iter().any(|&raw| {
                         (raw as usize) < val_slot.len()
                             && val_slot[raw as usize].is_some_and(|(s, _)| s == si)
                     }) {
+                        ok = false;
                         break;
                     }
                 }
@@ -220,15 +308,76 @@ pub(super) fn assign_colored_slot_offsets(
                                 }
                             }
                         };
-                        if dst_s == Some((si, 0))
-                            && src_s.is_none_or(|(s, _)| s != si)
-                            && const_cnt
-                                .and_then(|c| c.checked_mul(u64::from(rec.aux)))
-                                .is_some_and(|tot| tot >= u64::from(slot_sz))
-                        {
-                            slot_dead_at_block_exit[si] = true;
+                        let tot_u64 = const_cnt.and_then(|c| c.checked_mul(u64::from(rec.aux)));
+                        if !ok {
+                            if dst_s == Some((si, 0))
+                                && src_s.is_none_or(|(s, _)| s != si)
+                                && tot_u64.is_some_and(|tot| tot >= u64::from(slot_sz))
+                            {
+                                slot_dead_at_block_exit[si] = true;
+                            }
+                            break;
                         }
-                        break;
+                        let Some(tot) = tot_u64.and_then(|t| u32::try_from(t).ok()) else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some((s, off)) = src_s
+                            && s == si
+                            && read_chunk_mask(off, tot).is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((s, off)) = dst_s
+                            && s == si
+                        {
+                            if let Some(m) = write_chunk_mask(off, tot) {
+                                written |= m;
+                                any_write = true;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Opcode::Load => {
+                    if let Some((s, off)) = val_slot[rec.a as usize]
+                        && s == si
+                    {
+                        let lbytes = func
+                            .types
+                            .size_align(func.ty(v))
+                            .and_then(|sa| u32::try_from(sa.size).ok());
+                        if !ok
+                            || lbytes
+                                .and_then(|lb| read_chunk_mask(off, lb))
+                                .is_none_or(|m| (written & m) != m)
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                Opcode::Store => {
+                    if let Some((s, off)) = val_slot[rec.a as usize]
+                        && s == si
+                    {
+                        let sbytes = func
+                            .types
+                            .size_align(func.ty(ValueId(rec.b)))
+                            .and_then(|sa| u32::try_from(sa.size).ok());
+                        if !ok {
+                            break;
+                        }
+                        if let Some(m) = sbytes.and_then(|sb| write_chunk_mask(off, sb)) {
+                            written |= m;
+                            any_write = true;
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
                 _ => {
@@ -242,10 +391,14 @@ pub(super) fn assign_colored_slot_offsets(
                         }
                     });
                     if touched {
+                        ok = false;
                         break;
                     }
                 }
             }
+        }
+        if ok && any_write {
+            slot_dead_at_block_exit[si] = true;
         }
     }
 
@@ -350,7 +503,7 @@ pub(super) fn compute_loop_vec_plans(
     let mut block_to_plan: HashMap<BlockId, usize> = HashMap::default();
     let mut preheader_to_plan: HashMap<BlockId, usize> = HashMap::default();
     let n_slots = func.slots.len();
-    if n_slots == 0 || func.blocks.len() > 256 {
+    if n_slots == 0 || func.blocks.len() > 1024 {
         return (plans, block_to_plan, preheader_to_plan);
     }
 

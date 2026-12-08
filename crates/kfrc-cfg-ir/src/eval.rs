@@ -292,7 +292,7 @@ fn eval_with_memory(
                         let out = eval_unop_typed(
                             decode_unop(rec.aux),
                             x,
-                            func.types.table.shape(func.ty(v)),
+                            func.types.shape(func.ty(v)),
                         )
                         .unwrap_or_else(|| match decode_unop(rec.aux) {
                             UnaryOp::Not => !x,

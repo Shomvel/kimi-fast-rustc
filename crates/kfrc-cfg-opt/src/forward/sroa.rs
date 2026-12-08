@@ -519,11 +519,11 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                             8,
                                             if is_f64 { chunk_ty } else { u64_ty },
                                         )),
-                                        16 if !func.types.vectors.contains_key(&chunk_ty)
+                                        16 if !func.types.vector_layout(chunk_ty).is_some()
                                             && (matches!(
                                                 func.types.shape(chunk_ty),
                                                 TypeShape::Reference { .. }
-                                            ) || func.types.enums.contains_key(&chunk_ty)) =>
+                                            ) || func.types.enum_layout(chunk_ty).is_some()) =>
                                         {
                                             raw_plan.push((rel_o, 8, u64_ty));
                                             raw_plan.push((rel_o + 8, 8, u64_ty));

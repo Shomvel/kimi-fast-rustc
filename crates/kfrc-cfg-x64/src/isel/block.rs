@@ -251,7 +251,7 @@ impl<'a> IselCtx<'a> {
                     .unwrap_or(PassMode::Direct);
                 match mode {
                     PassMode::ScalarPair(p) => {
-                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(pv)).copied();
+                        let pair_tys = self.func.types.abi_pair(self.func.ty(pv));
                         if !p[0].is_float
                             && let Some(dst) = self.val_to_vreg[pv.index()]
                         {

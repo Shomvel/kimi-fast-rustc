@@ -179,7 +179,33 @@ pub(super) fn inline_callee_partial_eval(
         return None;
     }
 
-    let mut ty_cache: Vec<Option<TyId>> = vec![None; callee.types.table.len()];
+    // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base!
+    let shared_base_len = if out.types.shares_base(&callee.types) {
+        out.types.base_len()
+    } else {
+        0
+    };
+    let mut ty_cache: Vec<Option<TyId>> = vec![
+        None;
+        if shared_base_len > 0 {
+            callee.types.overlay_len()
+        } else {
+            callee.types.total_len()
+        }
+    ];
+    // Propagate small read-only `.rodata` constants (<= 64B, no relocs, e.g. `_mm256_setzero_si256`
+    // / `_mm256_loadu_si256` zero vectors) from `callee` into `out` so downstream `try_fold_rodata_load`
+    // and `isel::is_zero_rodata_vec` (`vpxor` + dead zero-init pop) fire on inlined SIMD helpers!
+    for obj in &callee.data_objects {
+        if !obj.writable
+            && !obj.thread_local
+            && obj.relocations.is_empty()
+            && obj.bytes.len() <= 64
+            && !out.data_objects.iter().any(|o| o.symbol == obj.symbol)
+        {
+            out.data_objects.push(obj.clone());
+        }
+    }
 
     // Remap callee's local stack slots directly into the caller (including slot types!).
     // Clear `is_indirect_ret` because the inlined callee returns via SSA `cont_ret_param`
@@ -475,7 +501,16 @@ pub(super) fn remap_ty(
     cache: &mut [Option<TyId>],
     ty: TyId,
 ) -> TyId {
-    let idx = ty.0 as usize;
+    let shared_base = out.types.shares_base(&callee.types);
+    let base_len = if shared_base {
+        out.types.base_len()
+    } else {
+        0
+    };
+    if shared_base && ty.0 < base_len {
+        return ty;
+    }
+    let idx = (ty.0 - base_len) as usize;
     if idx < cache.len()
         && let Some(mapped) = cache[idx]
     {
@@ -521,8 +556,8 @@ pub(super) fn remap_ty(
         cache[idx] = Some(new_ty);
     }
     // Copy aggregate/enum facts when not already present in caller's type table.
-    if !out.types.aggregates.contains_key(&new_ty)
-        && let Some(agg) = callee.types.aggregates.get(&ty)
+    if !out.types.aggregate(new_ty).is_some()
+        && let Some(agg) = callee.types.aggregate(ty)
     {
         let mapped_agg = AggregateLayout {
             fields: agg
@@ -548,8 +583,8 @@ pub(super) fn remap_ty(
         };
         out.types.record_aggregate(new_ty, mapped_agg);
     }
-    if !out.types.enums.contains_key(&new_ty)
-        && let Some(el) = callee.types.enums.get(&ty)
+    if !out.types.enum_layout(new_ty).is_some()
+        && let Some(el) = callee.types.enum_layout(ty)
     {
         let mut el_cloned = el.clone();
         if let Some(tag) = &mut el_cloned.tag {

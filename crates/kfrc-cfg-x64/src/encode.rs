@@ -450,27 +450,25 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                             op,
                             AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul
                         );
-                        // Handle `Sub` when `d == r && l == R11` without clobbering `R11`:
-                        // `sub r11, d; mov d, r11` computes `l - r` in 2 instructions with zero clobber!
-                        if *op == AluOp::Sub && d == r && l == PReg::R11 {
-                            emit_alu_rr_w(&mut bytes, rex_w, 0x29, PReg::R11, d);
-                            emit_mov_rr_w(&mut bytes, rex_w, d, PReg::R11);
+                        // Handle `Sub` when `d == r && d != l` without using `R11` as a scratch
+                        // (which previously clobbered `r` whenever `d == r == R11`!).
+                        // `neg d; add d, l` computes `l - r (mod 2^W)` in 2 instructions with zero
+                        // scratch clobber (works for `d == r == R11`, `l == R11`, and general regs).
+                        if *op == AluOp::Sub && d == r && d != l {
+                            emit_rex(&mut bytes, rex_w, 0, 0, d as u8);
+                            bytes.push(0xF7);
+                            bytes.push(modrm(3, 3, d as u8)); // neg d
+                            emit_alu_rr_w(&mut bytes, rex_w, 0x01, d, l); // add d, l
                         } else {
                             // For commutative ops when `d == r && d != l`, execute `op d, l` directly
                             // (3 bytes instead of `mov r11, r; mov d, l; op d, r11` = 9 bytes!)!
                             let rhs_reg = if is_comm && d == r && d != l {
                                 l
                             } else {
-                                let rr = if d == r && d != l {
-                                    emit_mov_rr(&mut bytes, PReg::R11, r);
-                                    PReg::R11
-                                } else {
-                                    r
-                                };
                                 if d != l {
                                     emit_mov_rr_w(&mut bytes, rex_w, d, l);
                                 }
-                                rr
+                                r
                             };
                             match op {
                                 AluOp::Add => emit_alu_rr_w(&mut bytes, rex_w, 0x01, d, rhs_reg),
@@ -1277,9 +1275,22 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     } else if d == l {
                         emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
                     } else if d == r {
-                        emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, r);
-                        emit_mov_rr_w(&mut bytes, rex_w, d, l);
-                        emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, PReg::R11);
+                        if l == PReg::R11 {
+                            // `sub r11, d; mov d, r11` preserves exact `sub` flags without clobbering `R11`.
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, PReg::R11, d);
+                            emit_mov_rr_w(&mut bytes, rex_w, d, PReg::R11);
+                        } else if d == PReg::R11 {
+                            // Both `d` and `r` are `R11`: preserve `l` across `sub l, r11` (push/pop/mov
+                            // do not modify EFLAGS, so `setcc` still sees exact `sub` OF/CF!).
+                            emit_push(&mut bytes, l);
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, l, PReg::R11);
+                            emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, l);
+                            emit_pop(&mut bytes, l);
+                        } else {
+                            emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, r);
+                            emit_mov_rr_w(&mut bytes, rex_w, d, l);
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, PReg::R11);
+                        }
                     } else {
                         emit_mov_rr_w(&mut bytes, rex_w, d, l);
                         emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
@@ -1301,19 +1312,43 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     let d = phys(*dst);
                     let l = phys(*lo);
                     let h = phys(*hi);
-                    let h_reg = if d == h && d != l {
-                        emit_mov_rr(&mut bytes, PReg::R11, h);
-                        emit_mov_rr(&mut bytes, d, l);
-                        PReg::R11
+                    if d == h && d != l && l == PReg::R11 {
+                        // `shrd r11, h, imm; mov d, r11` without clobbering `R11`.
+                        emit_rex(&mut bytes, true, h as u8, 0, PReg::R11 as u8);
+                        bytes.extend_from_slice(&[
+                            0x0F,
+                            0xAC,
+                            modrm(3, h as u8, PReg::R11 as u8),
+                            *imm,
+                        ]);
+                        emit_mov_rr(&mut bytes, d, PReg::R11);
+                    } else if d == h && d != l && d == PReg::R11 {
+                        // `d == h == R11`, `l != R11`: preserve `l` across `shrd l, r11, imm`.
+                        emit_push(&mut bytes, l);
+                        emit_rex(&mut bytes, true, PReg::R11 as u8, 0, l as u8);
+                        bytes.extend_from_slice(&[
+                            0x0F,
+                            0xAC,
+                            modrm(3, PReg::R11 as u8, l as u8),
+                            *imm,
+                        ]);
+                        emit_mov_rr(&mut bytes, PReg::R11, l);
+                        emit_pop(&mut bytes, l);
                     } else {
-                        if d != l {
+                        let h_reg = if d == h && d != l {
+                            emit_mov_rr(&mut bytes, PReg::R11, h);
                             emit_mov_rr(&mut bytes, d, l);
-                        }
-                        h
-                    };
-                    // `shrdq $imm, h_reg, d` (`REX.W 0F AC /r imm8`)
-                    emit_rex(&mut bytes, true, h_reg as u8, 0, d as u8);
-                    bytes.extend_from_slice(&[0x0F, 0xAC, modrm(3, h_reg as u8, d as u8), *imm]);
+                            PReg::R11
+                        } else {
+                            if d != l {
+                                emit_mov_rr(&mut bytes, d, l);
+                            }
+                            h
+                        };
+                        // `shrdq $imm, h_reg, d` (`REX.W 0F AC /r imm8`)
+                        emit_rex(&mut bytes, true, h_reg as u8, 0, d as u8);
+                        bytes.extend_from_slice(&[0x0F, 0xAC, modrm(3, h_reg as u8, d as u8), *imm]);
+                    }
                 }
                 MInst::AddCarry {
                     dst_lo,
@@ -1948,8 +1983,10 @@ fn emit_float_cast_xmm(
                 bytes.push(pfx);
                 emit_rex(bytes, true, dst as u8, 0, 0);
                 bytes.extend_from_slice(&[0x0F, 0x2C, modrm(3, dst as u8, 0)]);
-                emit_mov_r64_imm64(bytes, PReg::R11, 1u64 << 63);
-                emit_alu_rr_w(bytes, true, 0x09, dst, PReg::R11); // or dst, r11
+                // `btsq $63, dst` (`REX.W 0F BA /5 3F`): sets bit 63 without clobbering `R11`
+                // even when `dst == R11` (spilled destination)!
+                emit_rex(bytes, true, 0, 0, dst as u8);
+                bytes.extend_from_slice(&[0x0F, 0xBA, modrm(3, 5, dst as u8), 63]);
                 let end = bytes.len();
                 bytes[jmp_off] = (end - (jmp_off + 1)) as u8;
             } else {

@@ -193,11 +193,11 @@ pub(super) fn run_loop_scalar_promote(
                             func.ty(v)
                         };
                         let is_float =
-                            matches!(func.types.table.shape(val_ty), TypeShape::Float { .. });
+                            matches!(func.types.shape(val_ty), TypeShape::Float { .. });
                         let is_scalar = func.scalar_int_info(val_ty).is_some_and(|(b, _)| b <= 64)
                             || is_float
                             || matches!(
-                                func.types.table.shape(val_ty),
+                                func.types.shape(val_ty),
                                 TypeShape::RawPointer { .. }
                                     | TypeShape::Reference { .. }
                                     | TypeShape::PlaceAddress { .. }
@@ -226,7 +226,7 @@ pub(super) fn run_loop_scalar_promote(
                             .find(|c| c.root == root && c.offset == total_off)
                         {
                             let existing_is_float = matches!(
-                                func.types.table.shape(existing.ty),
+                                func.types.shape(existing.ty),
                                 TypeShape::Float { .. }
                             );
                             let same_repr = existing.ty == val_ty

@@ -236,7 +236,7 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
     }
     if rec.op == Opcode::PackWords
         && let Some(tag_c) = const_scalar_of(func, ValueId(rec.a))
-        && let Some(el) = func.types.enums.get(&func.ty(cur))
+        && let Some(el) = func.types.enum_layout(func.ty(cur))
         && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
     {
         return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(
@@ -247,7 +247,7 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
     }
     if let Some(c) = const_scalar_of(func, cur) {
         let cur_ty = func.ty(cur);
-        if let Some(el) = func.types.enums.get(&cur_ty) {
+        if let Some(el) = func.types.enum_layout(cur_ty) {
             return match &el.encoding {
                 kfrc_body::TagEncoding::Single { discriminant, .. } => Some(
                     kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, *discriminant),

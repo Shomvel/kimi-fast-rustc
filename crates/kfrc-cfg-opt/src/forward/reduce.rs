@@ -146,7 +146,7 @@ pub(super) fn reduce_single_inst(
             }
             if out.inst(base).op == Opcode::PackWords
                 && let Some(tag_c) = const_scalar_of(out, ValueId(out.inst(base).a))
-                && let Some(el) = out.types.enums.get(&out.ty(base))
+                && let Some(el) = out.types.enum_layout(out.ty(base))
                 && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
             {
                 stats.variants_folded += 1;
@@ -170,7 +170,7 @@ pub(super) fn reduce_single_inst(
             // Fold `Discriminant(Const(c))` (e.g. `Ordering::Acquire`, `Level::Info`, `None`)!
             if let Some(c) = const_scalar_of(out, base) {
                 let base_ty = out.ty(base);
-                let disc = if let Some(el) = out.types.enums.get(&base_ty) {
+                let disc = if let Some(el) = out.types.enum_layout(base_ty) {
                     match &el.encoding {
                         kfrc_body::TagEncoding::Single { discriminant, .. } => {
                             Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, *discriminant))
@@ -205,7 +205,7 @@ pub(super) fn reduce_single_inst(
             if base_is_nonnull {
                 let base_ty = out.ty(base);
                 if out.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
-                    && let Some(el) = out.types.enums.get(&base_ty)
+                    && let Some(el) = out.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
                     && let kfrc_body::TagEncoding::Niche {
                         untagged_variant,
@@ -256,8 +256,8 @@ pub(super) fn reduce_single_inst(
                 let base_ty = out.ty(base);
                 let is_niche = out
                     .types
-                    .enums
-                    .get(&base_ty)
+                    
+                    .enum_layout(base_ty)
                     .is_some_and(|el| matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. }));
                 if is_niche
                     && rec.b == 0
@@ -1451,7 +1451,7 @@ pub(super) fn reduce_single_inst(
                                 .scalar_int_info(out.ty(cached.val))
                                 .is_some_and(|(cb, _)| cb == bits)
                                 || (c_bytes == 1
-                                    && out.types.enums.contains_key(&out.ty(cached.val))
+                                    && out.types.enum_layout(out.ty(cached.val)).is_some()
                                     && !matches!(
                                         out.inst(cached.val).op,
                                         Opcode::MakeAggregate | Opcode::MakeVariant

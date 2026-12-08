@@ -71,7 +71,7 @@ pub fn lower_layout_with_cleanup(
     summaries: &HashMap<String, FunctionSummary>,
     cleanup_cfg: impl FnOnce(&mut Function),
 ) -> crate::summary::QueryDeps {
-    let u64_ty = func.types.table.intern(TypeShape::Int {
+    let u64_ty = func.types.intern_shape(TypeShape::Int {
         width: kfrc_body::IntegerWidth::W64,
         signed: false,
     });
@@ -106,7 +106,7 @@ pub fn lower_layout_with_cleanup(
                     // `Option<NonZero*>`): untagged variant IS the payload word itself, and
                     // empty niche variant IS `niche_start` (0 for null-pointer niche)!
                     if enum_sa.is_some_and(|sa| sa.size <= 8)
-                        && let Some(el) = types_snapshot.enums.get(&enum_ty)
+                        && let Some(el) = types_snapshot.enum_layout(enum_ty)
                         && let TagEncoding::Niche {
                             untagged_variant, ..
                         } = &el.encoding
@@ -186,7 +186,7 @@ pub fn lower_layout_with_cleanup(
                     let src_ty = func.ty(src);
                     let _ = oracle.size_align(src_ty);
                     // Extract tag word (word 0 of packed variant) and map niche if needed.
-                    if let Some(el) = types_snapshot.enums.get(&src_ty) {
+                    if let Some(el) = types_snapshot.enum_layout(src_ty) {
                         match &el.encoding {
                             TagEncoding::Single { discriminant, .. } => {
                                 let dst_ty = func.ty(v);
@@ -205,7 +205,7 @@ pub fn lower_layout_with_cleanup(
                                 let tag_mask = niche_tag_mask(&types_snapshot, src_ty);
                                 let tag_off = el.tag.map_or(0, |t| t.offset);
                                 let (tag_word_idx, tag_bit_shift) =
-                                    if let Some([f0, f1]) = types_snapshot.abi_pairs.get(&src_ty) {
+                                    if let Some([f0, f1]) = types_snapshot.abi_pair(src_ty) {
                                         if tag_off >= f1.offset {
                                             (1u32, (tag_off - f1.offset) * 8)
                                         } else {
@@ -309,7 +309,7 @@ pub fn lower_layout_with_cleanup(
                                 let tag_off = el.tag.map_or(0, |t| t.offset);
                                 let tag_mask = niche_tag_mask(&types_snapshot, src_ty);
                                 let (tag_word_idx, tag_bit_shift) =
-                                    if let Some([f0, f1]) = types_snapshot.abi_pairs.get(&src_ty) {
+                                    if let Some([f0, f1]) = types_snapshot.abi_pair(src_ty) {
                                         if tag_off >= f1.offset {
                                             (1u32, (tag_off - f1.offset) * 8)
                                         } else {
@@ -458,8 +458,8 @@ pub fn lower_layout_with_cleanup(
                         .size_align(src_ty)
                         .is_some_and(|sa| sa.size <= 8)
                         && types_snapshot
-                            .enums
-                            .get(&src_ty)
+                            
+                            .enum_layout(src_ty)
                             .is_some_and(|el| matches!(el.encoding, TagEncoding::Niche { .. }));
                     // Single-word Niche enum stores payload directly in word 0; tagged enums store
                     // tag in word 0 and payload field `b` in word `b + 1`.
@@ -864,8 +864,8 @@ fn eliminate_dead_local_slot_stores(func: &mut Function, rpo: &[crate::ir::Block
 /// Byte-width bitmask for an enum's niche tag field (falling back to enum size if tag is absent).
 pub fn niche_tag_mask(types: &kfrc_body::RecordedTypes, enum_ty: TyId) -> u64 {
     let bytes = types
-        .enums
-        .get(&enum_ty)
+        
+        .enum_layout(enum_ty)
         .and_then(|el| el.tag.as_ref())
         .and_then(|t| types.size_align(t.ty))
         .or_else(|| types.size_align(enum_ty))
@@ -883,7 +883,7 @@ pub fn encode_niche_tag(
     enum_ty: TyId,
     variant: u32,
 ) -> Option<u128> {
-    let el = types.enums.get(&enum_ty)?;
+    let el = types.enum_layout(enum_ty)?;
     if let TagEncoding::Niche {
         niche_variants,
         niche_start,
@@ -905,7 +905,7 @@ pub fn decode_niche_variant(
     enum_ty: TyId,
     tag_bits: u128,
 ) -> Option<(u32, u64)> {
-    let el = types.enums.get(&enum_ty)?;
+    let el = types.enum_layout(enum_ty)?;
     let TagEncoding::Niche {
         untagged_variant,
         niche_variants,
@@ -1237,7 +1237,7 @@ pub fn emit_niche_discriminant(
 }
 
 fn encode_variant_tag(types: &kfrc_body::RecordedTypes, enum_ty: TyId, variant: u32) -> u64 {
-    if let Some(el) = types.enums.get(&enum_ty) {
+    if let Some(el) = types.enum_layout(enum_ty) {
         match &el.encoding {
             TagEncoding::Direct { discriminants } => {
                 if let Some(&d) = discriminants.get(variant as usize) {

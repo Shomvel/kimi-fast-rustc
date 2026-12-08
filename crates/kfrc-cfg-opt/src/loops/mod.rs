@@ -437,6 +437,7 @@ fn clone_inst_into_block(
     map: &HashMap<ValueId, ValueId>,
 ) -> ValueId {
     let mut rec = func.inst(src_v);
+    rec.flags &= !kfrc_cfg_ir::ir::inst_flags::DEAD;
     let ty = func.ty(src_v);
     let fact = func.fact(src_v);
     if rec.op.uses_extra_slice() {

@@ -257,7 +257,7 @@ pub(super) fn run_guardless_simd_autovec(
             let is_8b_addr_or_u64 = |ty: kfrc_body::TyId| -> bool {
                 func.scalar_int_info(ty) == Some((64, false))
                     || (func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
-                        && !matches!(func.types.table.shape(ty), TypeShape::Float { .. }))
+                        && !matches!(func.types.shape(ty), TypeShape::Float { .. }))
             };
             let try_pair = |cand_next: ValueId, cand_lim: ValueId| -> Option<(usize, ValueId, u64)> {
                 if bb_defs.contains(&cand_lim) {

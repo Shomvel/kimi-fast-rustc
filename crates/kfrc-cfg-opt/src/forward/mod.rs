@@ -658,9 +658,9 @@ pub fn fused_forward_reduce(
                         && summary.atomic_or_leaf_dispatcher
                         && !summary.has_loops
                         && !summary.is_cold_heavy_slowpath
-                        && summary.live_insts <= 10
-                        && summary.block_count <= 4
-                        && summary.residual_cold_cost <= 8;
+                        && summary.live_insts <= 20
+                        && summary.block_count <= 5
+                        && summary.residual_cold_cost <= 12;
                     let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
                         || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
                         || is_tiny_always_inline

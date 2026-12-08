@@ -41,7 +41,10 @@ struct AsyncCfgJob {
     t_collect: Option<std::time::Instant>,
     t_extract: Option<std::time::Instant>,
     pool: parallel::WorkPool,
-    built: Vec<Result<(String, kfrc_cfg::ir::Function, FunctionSummary), String>>,
+    extracted: Vec<(kfrc_body::Body, crate::dod_bridge::DodFunctionHints)>,
+    crate_types: Arc<kfrc_body::RecordedTypes>,
+    shared_atomic_symbols: Arc<HashMap<String, kfrc_cfg::ir::AtomicCallKind>>,
+    dump_body: bool,
     all_fns: Vec<(String, SymbolBinding)>,
     output_shards: Vec<(String, PathBuf)>,
     precomputed_entry: Option<(Option<String>, String, ObjectFunction)>,
@@ -129,35 +132,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         }
     }
     let shared_atomic_symbols = Arc::new(exact_atomic_symbols);
-
-    // Start streaming `build + pre_opt_fast + FunctionSummary::compute` on worker threads
-    // while the main thread extracts MIR bodies sequentially!
     let pre_opt = cfg.optimize;
-    let mut build_stream = pool.start_stream({
-        let atomic_syms = shared_atomic_symbols.clone();
-        move |(body, dod_hints): (kfrc_body::Body, crate::dod_bridge::DodFunctionHints)| {
-            let sym = body.symbol.clone();
-            let mut func = build_function(&body).map_err(|e| format!("{sym}: {e}"))?;
-            crate::dod_bridge::apply_dod_hints(&mut func, &dod_hints);
-            for callee in &mut func.callees {
-                if let Some(&kind) = atomic_syms.get(&callee.symbol) {
-                    callee.atomic_kind = Some(kind);
-                }
-            }
-            let func = if pre_opt {
-                kfrc_cfg::opt::optimize_function(
-                    func,
-                    &kfrc_cfg::opt::forward::NoCallees,
-                    OptConfig::pre_opt_fast(),
-                )
-                .0
-            } else {
-                func
-            };
-            let sum = FunctionSummary::compute(&func);
-            Ok::<_, String>((sym, func, sum))
-        }
-    });
+    let mut extracted: Vec<(kfrc_body::Body, crate::dod_bridge::DodFunctionHints)> =
+        Vec::with_capacity(fn_count_est);
 
     let extract_cache = std::rc::Rc::new(std::cell::RefCell::new(
         convert::ExtractCache::default(),
@@ -290,7 +267,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                 hint_inline_symbols.insert(symbol.clone());
                             }
                             let body = rustc_middle::ty::print::with_no_trimmed_paths!(
-                                convert::convert_instance_with_cache(
+                                convert::convert_instance_shared_types(
                                     tcx,
                                     &extract_cache,
                                     instance,
@@ -303,9 +280,6 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                     "kfrc-cfg: MIR conversion failed for `{symbol}`: {error}"
                                 ))
                             });
-                            if cfg.dump_body {
-                                eprintln!("{body}");
-                            }
                             for obj in &body.data_objects {
                                 if !all_data.contains_key(&obj.symbol) {
                                     data_order.push(obj.symbol.clone());
@@ -320,7 +294,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             if dod_hints.is_cold_preserve_most {
                                 no_inline_symbols.insert(symbol.clone());
                             }
-                            build_stream.push((body, dod_hints));
+                            extracted.push((body, dod_hints));
                         }
                     }
                 }
@@ -428,9 +402,10 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let allocator_module = allocator::codegen(tcx);
     let crate_info = CrateInfo::new(tcx, target_cpu);
 
-    // Finish streaming `build + pre_opt_fast + FunctionSummary::compute` (overlapped with MIR
-    // extraction above), then hand off the owned job to the background coordinator thread!
-    let built = build_stream.finish();
+    // Freeze the single crate-wide `Arc<RecordedTypes>` and immediately hand off `build +
+    // pre_opt_fast + opt+cg + obj` to the background coordinator thread so `rustc` starts
+    // encoding `.rmeta` right away without waiting for `build`!
+    let crate_types = Arc::new(extract_cache.borrow_mut().take_shared_types());
     let crate_name_str = crate_name.to_string();
     let job = AsyncCfgJob {
         crate_name: crate_name_str.clone(),
@@ -443,7 +418,10 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         t_collect,
         t_extract,
         pool,
-        built,
+        extracted,
+        crate_types,
+        shared_atomic_symbols,
+        dump_body: cfg.dump_body,
         all_fns,
         output_shards,
         precomputed_entry,
@@ -517,7 +495,10 @@ fn finish_cfg_codegen(
         t_collect,
         t_extract,
         pool,
-        built,
+        extracted,
+        crate_types,
+        shared_atomic_symbols,
+        dump_body,
         mut all_fns,
         output_shards,
         precomputed_entry,
@@ -559,6 +540,37 @@ fn finish_cfg_codegen(
             }
         }
     }
+
+    let built = pool.map(extracted, {
+        let crate_types = crate_types.clone();
+        let atomic_syms = shared_atomic_symbols.clone();
+        move |(mut body, dod_hints)| {
+            body.types = kfrc_body::RecordedTypes::with_base(Arc::clone(&crate_types));
+            if dump_body {
+                eprintln!("{body}");
+            }
+            let sym = body.symbol.clone();
+            let mut func = build_function(&body).map_err(|e| format!("{sym}: {e}"))?;
+            crate::dod_bridge::apply_dod_hints(&mut func, &dod_hints);
+            for callee in &mut func.callees {
+                if let Some(&kind) = atomic_syms.get(&callee.symbol) {
+                    callee.atomic_kind = Some(kind);
+                }
+            }
+            let func = if pre_opt {
+                kfrc_cfg::opt::optimize_function(
+                    func,
+                    &kfrc_cfg::opt::forward::NoCallees,
+                    OptConfig::pre_opt_fast(),
+                )
+                .0
+            } else {
+                func
+            };
+            let sum = FunctionSummary::compute(&func);
+            Ok::<_, String>((sym, func, sum))
+        }
+    });
 
     let mut s_irs: HashMap<String, kfrc_cfg::ir::Function> = HashMap::default();
     let mut summaries: HashMap<String, FunctionSummary> = HashMap::default();

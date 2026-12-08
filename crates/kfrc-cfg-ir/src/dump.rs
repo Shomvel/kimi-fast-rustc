@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use kfrc_body::TypeOracle as _;
+
 use crate::ir::{
     ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast, decode_unop,
 };
@@ -15,7 +17,7 @@ pub fn dump_function(func: &Function) -> String {
         func.stage,
         func.calling_conv,
         func.has_loops,
-        func.types.table.display(func.return_ty)
+        func.types.describe(func.return_ty)
     );
     if !func.param_values.is_empty() {
         let _ = write!(out, "  params:");
@@ -24,7 +26,7 @@ pub fn dump_function(func: &Function) -> String {
                 out,
                 " {}: {} [{}]",
                 p,
-                func.types.table.display(func.ty(p)),
+                func.types.describe(func.ty(p)),
                 func.inst(p).alias
             );
         }
@@ -34,7 +36,7 @@ pub fn dump_function(func: &Function) -> String {
         let _ = writeln!(
             out,
             "  slot s{si}: {} (size={}, align={}, {})",
-            func.types.table.display(slot.ty),
+            func.types.describe(slot.ty),
             slot.size,
             slot.align,
             slot.alias
@@ -47,7 +49,7 @@ pub fn dump_function(func: &Function) -> String {
             if pi > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(out, "{p}: {}", func.types.table.display(func.ty(p)));
+            let _ = write!(out, "{p}: {}", func.types.describe(func.ty(p)));
         }
         let _ = writeln!(
             out,
@@ -62,7 +64,7 @@ pub fn dump_function(func: &Function) -> String {
             let _ = write!(
                 out,
                 "    {v}: {} = ",
-                func.types.table.display(func.ty(v))
+                func.types.describe(func.ty(v))
             );
             match rec.op {
                 Opcode::Const => match &func.consts[rec.aux as usize] {

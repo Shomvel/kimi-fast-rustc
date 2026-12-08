@@ -436,6 +436,21 @@ impl<'a> IselCtx<'a> {
             });
             return r;
         }
+        // External / non-slot pointer: check for immutable all-zero `.rodata` vector constant
+        // (e.g. `_mm256_setzero_si256()`) and emit zero-latency `vpxor reg, reg, reg` instead
+        // of `lea rodata(%rip), %r11; vmovdqu (%r11), %ymm`!
+        if self.is_zero_rodata_vec(addr, bytes as usize) {
+            out.push(MInst::SimdWideXmm {
+                op: Simd128Op::BitXor,
+                dst: fallback_reg,
+                lhs: fallback_reg,
+                rhs: fallback_reg,
+                rhs_mem: None,
+                is_512,
+                bitmask_dst: None,
+            });
+            return fallback_reg;
+        }
         // External / non-slot pointer: flush ONLY dirty escaped cached slots!
         self.flush_escaped_vec_slots(out, false);
         let mem = self.select_mem_op(addr, 0);
@@ -445,6 +460,79 @@ impl<'a> IselCtx<'a> {
             is_512,
         });
         fallback_reg
+    }
+
+    fn is_zero_rodata_vec(&self, mut addr: ValueId, req_bytes: usize) -> bool {
+        if self.func.data_objects.is_empty() {
+            return false;
+        }
+        let mut total_off = 0i64;
+        for _ in 0..8 {
+            if !addr.is_valid() || addr.index() >= self.func.insts.len() {
+                return false;
+            }
+            let rec = self.func.inst(addr);
+            match rec.op {
+                Opcode::Copy => addr = ValueId(rec.a),
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    addr = ValueId(rec.a);
+                }
+                Opcode::FieldAddr => {
+                    total_off = total_off.saturating_add(i64::from(rec.aux));
+                    addr = ValueId(rec.a);
+                }
+                Opcode::SymbolAddr => {
+                    let Some(sym) = self.func.symbols.get(rec.aux as usize) else {
+                        return false;
+                    };
+                    return self.check_zero_rodata_sym(sym, total_off, req_bytes);
+                }
+                Opcode::Const => {
+                    let Some(&ConstData::SymbolAddress { symbol, addend }) =
+                        self.func.consts.get(rec.aux as usize)
+                    else {
+                        return false;
+                    };
+                    let Some(sym) = self.func.symbols.get(symbol.index()) else {
+                        return false;
+                    };
+                    return self.check_zero_rodata_sym(
+                        sym,
+                        total_off.saturating_add(addend),
+                        req_bytes,
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn check_zero_rodata_sym(&self, sym: &str, byte_off: i64, req_bytes: usize) -> bool {
+        if byte_off < 0 {
+            return false;
+        }
+        let off = byte_off as usize;
+        let Some(obj) = self
+            .func
+            .data_objects
+            .iter()
+            .find(|o| o.symbol == sym && !o.writable && !o.thread_local)
+        else {
+            return false;
+        };
+        let Some(end) = off.checked_add(req_bytes) else {
+            return false;
+        };
+        if end > obj.bytes.len() || !obj.relocations.is_empty() {
+            return false;
+        }
+        obj.bytes[off..end].iter().all(|&b| b == 0)
     }
 
     pub(super) fn lower_vec_wide_copy(
@@ -460,14 +548,42 @@ impl<'a> IselCtx<'a> {
         if self.slot_info_of(src_id).is_none()
             && let Some((dsi, dso)) = self.slot_info_of(dst_id)
         {
-            self.flush_escaped_vec_slots(out, false);
-            let mem = self.select_mem_op(src_id, 0);
+            let is_zero_const = self.is_zero_rodata_vec(src_id, bytes as usize);
+            let emit_load_or_zero = |isel: &mut Self, reg: u8, out: &mut Vec<MInst>| {
+                if is_zero_const {
+                    out.push(MInst::SimdWideXmm {
+                        op: Simd128Op::BitXor,
+                        dst: reg,
+                        lhs: reg,
+                        rhs: reg,
+                        rhs_mem: None,
+                        is_512,
+                        bitmask_dst: None,
+                    });
+                } else {
+                    isel.flush_escaped_vec_slots(out, false);
+                    let mem = isel.select_mem_op(src_id, 0);
+                    // Drop immediately preceding dead zero-init (`vpxor reg, reg, reg`) into
+                    // the exact same register before `LoadVecWide`.
+                    if let Some(&MInst::SimdWideXmm {
+                        op: Simd128Op::BitXor,
+                        dst: pd,
+                        lhs: pl,
+                        rhs: pr,
+                        rhs_mem: None,
+                        ..
+                    }) = out.last()
+                        && pd == reg
+                        && pl == reg
+                        && pr == reg
+                    {
+                        out.pop();
+                    }
+                    out.push(MInst::LoadVecWide { reg, mem, is_512 });
+                }
+            };
             if let Some(pr) = self.pinned_vec_reg(dsi, dso, is_512) {
-                out.push(MInst::LoadVecWide {
-                    reg: pr,
-                    mem,
-                    is_512,
-                });
+                emit_load_or_zero(self, pr, out);
                 return;
             }
             if let Some(idx) = self
@@ -476,11 +592,7 @@ impl<'a> IselCtx<'a> {
                 .position(|e| e.slot_offset == dso && e.is_512 == is_512)
             {
                 let dr = self.vec_slots[idx].reg;
-                out.push(MInst::LoadVecWide {
-                    reg: dr,
-                    mem,
-                    is_512,
-                });
+                emit_load_or_zero(self, dr, out);
                 self.vec_lru = self.vec_lru.wrapping_add(1);
                 self.vec_slots[idx].dirty = true;
                 self.vec_slots[idx].lru = self.vec_lru;
@@ -488,11 +600,7 @@ impl<'a> IselCtx<'a> {
             }
             self.flush_overlapping_vec_slots(dso, bytes, out);
             let dr = self.alloc_vec_reg(255, 255, out);
-            out.push(MInst::LoadVecWide {
-                reg: dr,
-                mem,
-                is_512,
-            });
+            emit_load_or_zero(self, dr, out);
             self.vec_lru = self.vec_lru.wrapping_add(1);
             self.vec_slots.push(VecCacheEntry {
                 slot_id: dsi,
@@ -590,10 +698,53 @@ impl<'a> IselCtx<'a> {
         }
         if sop == Simd128Op::Splat8 && !is_512 && ops.len() >= 2 {
             let dst_addr = ValueId(ops[0]);
-            let src_reg = Reg::Virt(self.vreg_of(ValueId(ops[1])));
+            let mut cur_val = ValueId(ops[1]);
+            for _ in 0..4 {
+                let r = self.func.inst(cur_val);
+                match r.op {
+                    Opcode::Copy => cur_val = ValueId(r.a),
+                    Opcode::Cast
+                        if matches!(
+                            decode_cast(r.aux),
+                            CastKind::IntToInt | CastKind::Transmute
+                        ) =>
+                    {
+                        cur_val = ValueId(r.a);
+                    }
+                    _ => break,
+                }
+            }
+            let is_zero_splat = match self.func.fact(cur_val) {
+                kfrc_cfg_ir::ir::ValueFact::Const(0) => true,
+                _ => {
+                    let r = self.func.inst(cur_val);
+                    r.op == Opcode::Const
+                        && matches!(self.func.consts.get(r.aux as usize), Some(ConstData::Scalar(0)))
+                }
+            };
+            let src_reg = if is_zero_splat {
+                Reg::Phys(PReg::Rax)
+            } else {
+                Reg::Virt(self.vreg_of(ValueId(ops[1])))
+            };
+            let emit_splat = |reg: u8, out: &mut Vec<MInst>| {
+                if is_zero_splat {
+                    out.push(MInst::SimdWideXmm {
+                        op: Simd128Op::BitXor,
+                        dst: reg,
+                        lhs: reg,
+                        rhs: reg,
+                        rhs_mem: None,
+                        is_512: false,
+                        bitmask_dst: None,
+                    });
+                } else {
+                    out.push(MInst::BroadcastVec256 { dst: reg, src: src_reg });
+                }
+            };
             if let Some((dsi, dso)) = self.slot_info_of(dst_addr) {
                 if let Some(pr) = self.pinned_vec_reg(dsi, dso, false) {
-                    out.push(MInst::BroadcastVec256 { dst: pr, src: src_reg });
+                    emit_splat(pr, out);
                     return;
                 }
                 if let Some(idx) = self
@@ -602,7 +753,7 @@ impl<'a> IselCtx<'a> {
                     .position(|e| e.slot_offset == dso && !e.is_512)
                 {
                     let dr = self.vec_slots[idx].reg;
-                    out.push(MInst::BroadcastVec256 { dst: dr, src: src_reg });
+                    emit_splat(dr, out);
                     self.vec_lru = self.vec_lru.wrapping_add(1);
                     self.vec_slots[idx].dirty = true;
                     self.vec_slots[idx].lru = self.vec_lru;
@@ -610,7 +761,7 @@ impl<'a> IselCtx<'a> {
                 }
                 self.flush_overlapping_vec_slots(dso, 32, out);
                 let dr = self.alloc_vec_reg(255, 255, out);
-                out.push(MInst::BroadcastVec256 { dst: dr, src: src_reg });
+                emit_splat(dr, out);
                 self.vec_lru = self.vec_lru.wrapping_add(1);
                 self.vec_slots.push(VecCacheEntry {
                     slot_id: dsi,
@@ -622,7 +773,7 @@ impl<'a> IselCtx<'a> {
                     lru: self.vec_lru,
                 });
             } else {
-                out.push(MInst::BroadcastVec256 { dst: 0, src: src_reg });
+                emit_splat(0, out);
                 let mem = self.select_mem_op(dst_addr, 0);
                 out.push(MInst::StoreVecWide {
                     mem,

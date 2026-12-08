@@ -624,7 +624,7 @@ impl Function {
         }
         for &pv in &self.param_values {
             if matches!(
-                self.types.table.shape(self.ty(pv)),
+                self.types.shape(self.ty(pv)),
                 TypeShape::Int { width, .. } if width.bits(64) == 128
             ) {
                 flags.set(FuncFlags::HAS_I128);
@@ -633,7 +633,7 @@ impl Function {
         for block in &self.blocks {
             for &pv in &block.params {
                 if matches!(
-                    self.types.table.shape(self.ty(pv)),
+                    self.types.shape(self.ty(pv)),
                     TypeShape::Int { width, .. } if width.bits(64) == 128
                 ) {
                     flags.set(FuncFlags::HAS_I128);
@@ -652,7 +652,7 @@ impl Function {
                     _ => {}
                 }
                 if matches!(
-                    self.types.table.shape(self.ty(v)),
+                    self.types.shape(self.ty(v)),
                     TypeShape::Int { width, .. } if width.bits(64) == 128
                 ) {
                     flags.set(FuncFlags::HAS_I128);
@@ -1326,7 +1326,7 @@ impl Function {
 
 /// Scalar integer/pointer width in bits and signedness from a `RecordedTypes` table.
 pub fn scalar_int_info_in(types: &RecordedTypes, ty: TyId) -> Option<(u8, bool)> {
-    match types.table.shape(ty) {
+    match types.shape(ty) {
         TypeShape::Bool => Some((1, false)),
         TypeShape::Char => Some((32, false)),
         TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),

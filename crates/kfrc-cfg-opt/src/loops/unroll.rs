@@ -860,12 +860,18 @@ pub(super) fn run_const_trip_full_unroll(
             let mut cur_in: Vec<ValueId> = params.clone();
             let mut cur_entry_bb = header;
             let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
-            let skip_latch_cond = if top_tested { None } else { Some(cond) };
+            let skip_latch_cond: Option<ValueId> = None;
 
             for iter in 0..trip_count {
                 let mut map: HashMap<ValueId, ValueId> = HashMap::default();
                 for (&p, &val) in params.iter().zip(&cur_in) {
                     map.insert(p, val);
+                }
+                if top_tested {
+                    for &hv in &header_live {
+                        let cloned = clone_inst_into_block(func, cur_entry_bb, hv, &map);
+                        map.insert(hv, cloned);
+                    }
                 }
                 let (latch_bb, iter_map) =
                     clone_spine_iteration(func, &cs, cur_entry_bb, skip_latch_cond, map);
@@ -894,6 +900,18 @@ pub(super) fn run_const_trip_full_unroll(
                 }
             }
 
+            // Build exit remap BEFORE marking `old_header_insts` dead:
+            let mut exit_remap = last_map;
+            if top_tested {
+                for (&p, &final_v) in params.iter().zip(&cur_in) {
+                    exit_remap.insert(p, final_v);
+                }
+                for &hv in &header_live {
+                    let cloned = clone_inst_into_block(func, cur_entry_bb, hv, &exit_remap);
+                    exit_remap.insert(hv, cloned);
+                }
+            }
+
             // Mark original header & old spine instructions dead (old spine blocks become unreachable).
             for ov in old_header_insts {
                 func.insts[ov.index()].mark_dead();
@@ -913,16 +931,6 @@ pub(super) fn run_const_trip_full_unroll(
                 }
                 func.blocks[cb.index()].insts.clear();
                 func.blocks[cb.index()].term = Terminator::Unreachable;
-            }
-
-            // Build exit remap:
-            // - For top-tested loops, external uses of `header.params[i]` receive `cur_in[i]`!
-            // - For bottom-tested loops, external uses of body defs receive `last_map[v]`!
-            let mut exit_remap = last_map;
-            if top_tested {
-                for (&p, &final_v) in params.iter().zip(&cur_in) {
-                    exit_remap.insert(p, final_v);
-                }
             }
             let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
             let new_exit_args = if exit_args_orig.is_empty() {
@@ -1198,13 +1206,12 @@ pub(super) fn run_bounded_div_loop_unroll(
             let mut lcssa_hps: Vec<ValueId> = Vec::new();
             for (bi, blk) in func.blocks.iter().enumerate() {
                 let ob = BlockId(bi as u32);
-                if loop_blocks.contains(&ob)
-                    || (bi < dom.rpo_pos.len() && dom.rpo_pos[bi] == u32::MAX)
-                {
+                if loop_blocks.contains(&ob) {
                     continue;
                 }
                 let dom_by_exit = exit_sole_pred_is_header
                     && bi < dom.rpo_pos.len()
+                    && dom.rpo_pos[bi] != u32::MAX
                     && dom.dominates(exit_t.block, ob);
                 let mut check_op = |op: ValueId| {
                     if body_and_h_insts.contains(&op) {
@@ -1586,7 +1593,7 @@ pub(super) fn run_runtime_unroll_4x(
         let is_8b_addr_or_u64 = |ty: kfrc_body::TyId| -> bool {
             func.scalar_int_info(ty) == Some((64, false))
                 || (func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
-                    && !matches!(func.types.table.shape(ty), TypeShape::Float { .. }))
+                    && !matches!(func.types.shape(ty), TypeShape::Float { .. }))
         };
         let lhs_v = ValueId(crec.a);
         let rhs_v = ValueId(crec.b);

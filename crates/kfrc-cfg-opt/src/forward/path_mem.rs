@@ -817,7 +817,7 @@ pub(super) fn fold_rodata_bytes(
                 });
             }
             if sa.size > 8 && sa.size <= 16 {
-                let w0 = if let Some(el) = out.types.enums.get(&ty)
+                let w0 = if let Some(el) = out.types.enum_layout(ty)
                     && matches!(
                         el.encoding,
                         kfrc_body::TagEncoding::Direct { .. }
@@ -831,7 +831,7 @@ pub(super) fn fold_rodata_bytes(
                 } else if matches!(
                     out.types.shape(ty),
                     TypeShape::Adt { .. } | TypeShape::Tuple(_)
-                ) && !out.types.enums.contains_key(&ty)
+                ) && !out.types.enum_layout(ty).is_some()
                 {
                     read_le(off, 8)?
                 } else {
@@ -869,7 +869,7 @@ pub(super) fn fold_rodata_bytes(
             addend,
             len,
         } => {
-            let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+            let u64_ty = out.types.intern_shape(kfrc_body::TypeShape::Int {
                 width: kfrc_body::IntegerWidth::W64,
                 signed: false,
             });
@@ -890,7 +890,7 @@ pub(super) fn fold_rodata_bytes(
             Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats))
         }
         RodataFold::TwoWords(w0, w1) => {
-            let u64_ty = out.types.table.intern(kfrc_body::TypeShape::Int {
+            let u64_ty = out.types.intern_shape(kfrc_body::TypeShape::Int {
                 width: kfrc_body::IntegerWidth::W64,
                 signed: false,
             });

@@ -1347,8 +1347,8 @@ impl<'a> TrackedQueryOracle<'a> {
     pub fn field_offset(&self, ty: TyId, variant: Option<u32>, field: u32) -> u64 {
         let off = self
             .types
-            .aggregates
-            .get(&ty)
+            
+            .aggregate(ty)
             .and_then(|agg| {
                 if let Some(v) = variant {
                     agg.variants.get(v as usize)?.get(field as usize)
@@ -2319,11 +2319,11 @@ pub fn merge_parameterized_functions(
         if use_desc_table {
             // Append ONE descriptor-pointer parameter (`*const u64`) and replace each hole
             // instruction with `Load(desc_param, offset = hidx * 8)`!
-            let u64_ty = helper.types.table.intern(TypeShape::Int {
+            let u64_ty = helper.types.intern_shape(TypeShape::Int {
                 width: kfrc_body::IntegerWidth::W64,
                 signed: false,
             });
-            let ptr_ty = helper.types.table.intern(TypeShape::RawPointer {
+            let ptr_ty = helper.types.intern_shape(TypeShape::RawPointer {
                 pointee: u64_ty,
                 mutability: kfrc_body::Mutability::Not,
             });
@@ -2420,11 +2420,11 @@ pub fn merge_parameterized_functions(
                     }
                 }
                 let sid = w.intern_symbol(&desc_sym);
-                let u64_ty = w.types.table.intern(TypeShape::Int {
+                let u64_ty = w.types.intern_shape(TypeShape::Int {
                     width: kfrc_body::IntegerWidth::W64,
                     signed: false,
                 });
-                let ptr_ty = w.types.table.intern(TypeShape::RawPointer {
+                let ptr_ty = w.types.intern_shape(TypeShape::RawPointer {
                     pointee: u64_ty,
                     mutability: kfrc_body::Mutability::Not,
                 });

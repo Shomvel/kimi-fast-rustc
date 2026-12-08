@@ -38,6 +38,10 @@ mod unsize_adt;
 pub struct ExtractCache<'tcx> {
     pub(in crate::convert) ty_records: HashMap<Ty<'tcx>, types::CachedTyRecord<'tcx>>,
     pub(in crate::convert) instances: HashMap<Instance<'tcx>, CachedInstanceMeta>,
+    /// Single crate-wide `RecordedTypes` accumulated across all functions when using
+    /// `convert_instance_shared_types`, then frozen into one `Arc<RecordedTypes>`!
+    pub(crate) shared_types: RecordedTypes,
+    pub(crate) shared_ty_ids: HashMap<Ty<'tcx>, TyId>,
 }
 
 impl<'tcx> Default for ExtractCache<'tcx> {
@@ -45,7 +49,16 @@ impl<'tcx> Default for ExtractCache<'tcx> {
         Self {
             ty_records: HashMap::default(),
             instances: HashMap::default(),
+            shared_types: RecordedTypes::new(),
+            shared_ty_ids: HashMap::default(),
         }
+    }
+}
+
+impl<'tcx> ExtractCache<'tcx> {
+    pub(crate) fn take_shared_types(&mut self) -> RecordedTypes {
+        self.shared_ty_ids.clear();
+        std::mem::take(&mut self.shared_types)
     }
 }
 
@@ -93,6 +106,29 @@ pub fn convert_instance_with_cache<'tcx>(
     symbol: String,
     is_cold: bool,
 ) -> Result<Body, String> {
+    convert_instance_inner(tcx, cache, instance, symbol, is_cold, false)
+}
+
+/// Convert an instance into a `Body` while accumulating all types into `cache.shared_types`
+/// (leaving `body.types` empty so the caller freezes one `Arc<RecordedTypes>` after extract).
+pub fn convert_instance_shared_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cache: &std::rc::Rc<std::cell::RefCell<ExtractCache<'tcx>>>,
+    instance: Instance<'tcx>,
+    symbol: String,
+    is_cold: bool,
+) -> Result<Body, String> {
+    convert_instance_inner(tcx, cache, instance, symbol, is_cold, true)
+}
+
+fn convert_instance_inner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cache: &std::rc::Rc<std::cell::RefCell<ExtractCache<'tcx>>>,
+    instance: Instance<'tcx>,
+    symbol: String,
+    is_cold: bool,
+    use_shared_types: bool,
+) -> Result<Body, String> {
     let mir = tcx.instance_mir(instance.def);
     let abi = {
         let mut c = cache.borrow_mut();
@@ -113,17 +149,26 @@ pub fn convert_instance_with_cache<'tcx>(
         }
     };
     let definition = crate::abi::definition_args(tcx, instance, mir)?;
+    let (init_types, init_ty_ids) = if use_shared_types {
+        let mut c = cache.borrow_mut();
+        (
+            std::mem::take(&mut c.shared_types),
+            std::mem::take(&mut c.shared_ty_ids),
+        )
+    } else {
+        (RecordedTypes::new(), HashMap::default())
+    };
     let mut converter = Converter {
         tcx,
         cache: std::rc::Rc::clone(cache),
         instance,
-        types: HashMap::default(),
+        types: init_ty_ids,
         constants: ConstantCx::new(tcx, symbol.clone()),
         caller_location: None,
         local_map: HashMap::default(),
         pending_blocks: Vec::new(),
         original_blocks: mir.basic_blocks.len(),
-        builder: BodyBuilder::new(symbol, abi, RecordedTypes::new()),
+        builder: BodyBuilder::new(symbol, abi, init_types),
     };
     converter.builder.set_cold(is_cold);
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
@@ -211,46 +256,56 @@ pub fn convert_instance_with_cache<'tcx>(
     } else {
         None
     };
-    for (index, block) in mir.basic_blocks.iter_enumerated() {
-        let is_reachable = if let Some(ref mr) = mono_reach {
-            mr.contains(index)
-        } else if let Some(ref sr) = simple_reach {
-            sr[index.as_usize()]
-        } else {
-            true
-        };
-        if !is_reachable {
-            converter
-                .builder
-                .finish_block(Terminator::Unreachable, block.is_cleanup);
-            continue;
+    let res: Result<(), String> = (|| {
+        for (index, block) in mir.basic_blocks.iter_enumerated() {
+            let is_reachable = if let Some(ref mr) = mono_reach {
+                mr.contains(index)
+            } else if let Some(ref sr) = simple_reach {
+                sr[index.as_usize()]
+            } else {
+                true
+            };
+            if !is_reachable {
+                converter
+                    .builder
+                    .finish_block(Terminator::Unreachable, block.is_cleanup);
+                continue;
+            }
+            for statement in &block.statements {
+                if let Some(statement) = converter.statement(statement)? {
+                    converter.builder.push_statement(statement);
+                }
+            }
+            let terminator = if matches!(
+                block.terminator().kind,
+                mir::TerminatorKind::SwitchInt { .. }
+            ) {
+                let mut successors = block.mono_successors(tcx, instance);
+                match (successors.next(), successors.next()) {
+                    (Some(target), None) => Terminator::Goto(kfrc_body::BlockId(target.as_u32())),
+                    _ => converter.terminator(block.terminator())?,
+                }
+            } else {
+                converter.terminator(block.terminator())?
+            };
+            converter.builder.finish_block(terminator, block.is_cleanup);
         }
-        for statement in &block.statements {
-            if let Some(statement) = converter.statement(statement)? {
+        for (statements, terminator) in std::mem::take(&mut converter.pending_blocks) {
+            for statement in statements {
                 converter.builder.push_statement(statement);
             }
+            converter.builder.finish_block(terminator, false);
         }
-        let terminator = if matches!(
-            block.terminator().kind,
-            mir::TerminatorKind::SwitchInt { .. }
-        ) {
-            let mut successors = block.mono_successors(tcx, instance);
-            match (successors.next(), successors.next()) {
-                (Some(target), None) => Terminator::Goto(kfrc_body::BlockId(target.as_u32())),
-                _ => converter.terminator(block.terminator())?,
-            }
-        } else {
-            converter.terminator(block.terminator())?
-        };
-        converter.builder.finish_block(terminator, block.is_cleanup);
+        Ok(())
+    })();
+    let mut body = converter.builder.finish();
+    if use_shared_types {
+        let mut c = cache.borrow_mut();
+        c.shared_types = std::mem::take(&mut body.types);
+        c.shared_ty_ids = converter.types;
     }
-    for (statements, terminator) in converter.pending_blocks {
-        for statement in statements {
-            converter.builder.push_statement(statement);
-        }
-        converter.builder.finish_block(terminator, false);
-    }
-    Ok(converter.builder.finish())
+    res?;
+    Ok(body)
 }
 
 struct Converter<'tcx> {

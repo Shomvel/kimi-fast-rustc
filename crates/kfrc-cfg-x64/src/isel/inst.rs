@@ -1702,7 +1702,7 @@ impl<'a> IselCtx<'a> {
                                 is_f32: p[1].bits == 32,
                             });
                         }
-                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                        let pair_tys = self.func.types.abi_pair(self.func.ty(v));
                         if !p[0].is_float {
                             self.emit_canonicalize_scalar_abi_in_place(
                                 dst,
@@ -1749,7 +1749,7 @@ impl<'a> IselCtx<'a> {
                         match callee.abi.ret {
                             PassMode::ScalarPair(p) => {
                                 let pair_tys =
-                                    self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                                    self.func.types.abi_pair(self.func.ty(v));
                                 self.emit_canonicalize_scalar_abi_in_place(
                                     dst,
                                     p[0],
@@ -1867,7 +1867,7 @@ impl<'a> IselCtx<'a> {
                                 is_f32: p[1].bits == 32,
                             });
                         }
-                        let pair_tys = self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                        let pair_tys = self.func.types.abi_pair(self.func.ty(v));
                         if !p[0].is_float {
                             self.emit_canonicalize_scalar_abi_in_place(
                                 dst,
@@ -1911,7 +1911,7 @@ impl<'a> IselCtx<'a> {
                         match ret_mode {
                             PassMode::ScalarPair(p) => {
                                 let pair_tys =
-                                    self.func.types.abi_pairs.get(&self.func.ty(v)).copied();
+                                    self.func.types.abi_pair(self.func.ty(v));
                                 self.emit_canonicalize_scalar_abi_in_place(
                                     dst,
                                     p[0],

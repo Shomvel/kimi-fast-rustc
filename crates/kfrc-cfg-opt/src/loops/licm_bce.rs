@@ -191,6 +191,92 @@ pub(super) fn run_alias_licm(
         if loop_rpo.is_empty() {
             loop_rpo.push(header);
         }
+        let loop_is_read_only = written_domains.is_empty() && !loop_has_call_or_fence;
+        // Record `(norm_base, off, load_sz)` pairs already loaded in blocks dominating `preheader`
+        // so identical loads inside a read-only loop are proven dereferenceable even outside `header`
+        // (e.g. `dfa.special.max` and `dfa.tt.table.ptr` in `regex_automata::dfa::find_fwd_imp`!).
+        let mut dom_deref_loads: HashSet<(ValueId, u32, u64)> = HashSet::default();
+        if loop_is_read_only {
+            let norm_ptr = |f: &Function, mut p: ValueId, mut off: u32| -> (ValueId, u32) {
+                for _ in 0..6 {
+                    if !p.is_valid() || p.index() >= f.insts.len() {
+                        break;
+                    }
+                    let pr = f.inst(p);
+                    match pr.op {
+                        Opcode::Copy => p = ValueId(pr.a),
+                        Opcode::Cast
+                            if kfrc_cfg_ir::ir::decode_cast(pr.aux)
+                                == kfrc_body::CastKind::PtrToPtr =>
+                        {
+                            p = ValueId(pr.a);
+                        }
+                        Opcode::FieldAddr => {
+                            if let Some(no) = off.checked_add(pr.aux) {
+                                off = no;
+                                p = ValueId(pr.a);
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                (p, off)
+            };
+            for &db in &dom.rpo {
+                if !dom.dominates(db, preheader) {
+                    continue;
+                }
+                for &v in &func.blocks[db.index()].insts {
+                    let r = func.inst(v);
+                    if !r.is_dead()
+                        && r.op == Opcode::Load
+                        && let Some(sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size)
+                    {
+                        let (bp, bo) = norm_ptr(func, ValueId(r.a), r.aux);
+                        dom_deref_loads.insert((bp, bo, sz));
+                    }
+                }
+            }
+        }
+        let load_dom_deref = |f: &Function, v: ValueId| -> bool {
+            if dom_deref_loads.is_empty() {
+                return false;
+            }
+            let r = f.inst(v);
+            let Some(sz) = f.types.size_align(f.ty(v)).map(|sa| sa.size) else {
+                return false;
+            };
+            let mut p = ValueId(r.a);
+            let mut off = r.aux;
+            for _ in 0..6 {
+                if !p.is_valid() || p.index() >= f.insts.len() {
+                    break;
+                }
+                let pr = f.inst(p);
+                match pr.op {
+                    Opcode::Copy => p = ValueId(pr.a),
+                    Opcode::Cast
+                        if kfrc_cfg_ir::ir::decode_cast(pr.aux)
+                            == kfrc_body::CastKind::PtrToPtr =>
+                    {
+                        p = ValueId(pr.a);
+                    }
+                    Opcode::FieldAddr => {
+                        if let Some(no) = off.checked_add(pr.aux) {
+                            off = no;
+                            p = ValueId(pr.a);
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            dom_deref_loads.contains(&(p, off, sz))
+        };
+
         let mut hoisted_set = HashSet::default();
         for _sweep in 0..3 {
             let mut sweep_hoisted = 0u32;
@@ -211,17 +297,24 @@ pub(super) fn run_alias_licm(
                         !may_trap_pure || (is_header && preheader_is_uncond)
                     } else if rec.op == Opcode::Load
                         && ((is_header && preheader_is_uncond)
-                            || load_is_proven_deref_safe(func, v))
+                            || load_is_proven_deref_safe(func, v)
+                            || (loop_is_read_only && load_dom_deref(func, v)))
                     {
-                        // Only hoist Frozen/ReadOnlyConst or unescaped non-clobbered Unique/Local loads!
-                        let clobbered = written_domains
-                            .iter()
-                            .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
-                        !clobbered
-                            && (rec.alias.is_frozen_or_const()
-                                || (!loop_has_call_or_fence
-                                    && (rec.alias.is_local() || rec.alias.unique_index().is_some())
-                                    && !rec.alias.is_escaped(loop_escape)))
+                        // Hoist Frozen/ReadOnlyConst, unescaped non-clobbered Unique/Local,
+                        // or ANY loop-invariant Load inside a strictly read-only call-free loop!
+                        if loop_is_read_only {
+                            true
+                        } else {
+                            let clobbered = written_domains
+                                .iter()
+                                .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
+                            !clobbered
+                                && (rec.alias.is_frozen_or_const()
+                                    || (!loop_has_call_or_fence
+                                        && (rec.alias.is_local()
+                                            || rec.alias.unique_index().is_some())
+                                        && !rec.alias.is_escaped(loop_escape)))
+                        }
                     } else {
                         false
                     };
