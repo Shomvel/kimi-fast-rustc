@@ -1,0 +1,802 @@
+//! Crate-level CFG-SSA compilation pipeline (pure, `tcx`-free Functional Core):
+//!
+//! 1. Call-graph reachability & sole-call-site analysis (`compute_call_graph_info`).
+//! 2. Kahn-DAG concurrent bottom-up Tarjan CGSCC pre-inlining waves (Phase 1.5).
+//! 3. Demand-driven root-first S-IR → L-IR optimization & lowering with zero-clone move-out (Phase 2a).
+//! 4. Live L-IR reachability BFS & parameterized function merging (`merge_parameterized_functions`, Phase 2b).
+//! 5. Parallel native x86-64 encoding & Safe ICF deduplication (`emit_tail_jmp_thunk`, Phase 2c).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use kfrc_body::fx_hash::{HashMap, HashSet};
+use kfrc_body::{DataObject, EncodedFunction};
+
+use crate::ir::{ConstData, Function, Opcode};
+use crate::opt::OptConfig;
+use crate::opt::forward::MapCalleeProvider;
+use crate::runtime::emit_tail_jmp_thunk;
+use crate::summary::{
+    FunctionSummary, compute_module_fnattrs, merge_parameterized_functions, safe_icf_fingerprint,
+};
+
+/// Parallel map executor abstraction allowing `kfrc-cfg` to stay free of thread-pool dependencies
+/// while `rustc_codegen_kfrc` plugs in its jobserver-aware `WorkPool`.
+pub trait ParExecutor {
+    fn par_map<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T) -> R + Send + Sync + 'static;
+}
+
+/// Single-threaded executor for tests and non-parallel callers.
+pub struct SerialExecutor;
+
+impl ParExecutor for SerialExecutor {
+    fn par_map<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T) -> R + Send + Sync + 'static,
+    {
+        items.into_iter().map(f).collect()
+    }
+}
+
+/// Inputs to the `tcx`-free crate-level CFG optimization, merging, and codegen pipeline.
+pub struct CratePipelineInput {
+    pub s_irs: HashMap<String, Function>,
+    pub summaries: HashMap<String, FunctionSummary>,
+    pub work_symbols: Vec<String>,
+    pub internal_symbols: HashSet<String>,
+    pub address_taken: HashSet<String>,
+    pub no_inline_symbols: HashSet<String>,
+    pub always_inline_symbols: HashSet<String>,
+    pub hint_inline_symbols: HashSet<String>,
+    pub target_feature_masks: HashMap<String, u32>,
+    pub root_symbols: BTreeSet<String>,
+    /// Symbols directly referenced by external adapters (e.g. entry shims) that must stay live.
+    pub adapter_targets: HashSet<String>,
+    /// Data-object relocation targets (`data_sym -> target_syms`) for live-LIR reachability BFS.
+    pub data_reloc_targets: HashMap<String, Vec<String>>,
+    pub optimize: bool,
+    pub inline: bool,
+    pub pre_opt: bool,
+    pub enable_merge_functions: bool,
+}
+
+/// Output of the crate-level CFG compilation pipeline.
+pub struct CratePipelineOutput {
+    pub encoded_map: HashMap<String, EncodedFunction>,
+    pub merged_helpers: Vec<String>,
+    pub merged_data_objects: Vec<DataObject>,
+    pub total_inlined: u32,
+    pub shape_dedup: usize,
+}
+
+/// Visit every symbol referenced by live instructions in `func`
+/// (`Opcode::Call`, `Opcode::SymbolAddr`, and `ConstData::SymbolAddress`).
+pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a str)) {
+    for block in &func.blocks {
+        for &v in &block.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Call => {
+                    f(&func.callees[rec.aux as usize].symbol);
+                }
+                Opcode::SymbolAddr => {
+                    if let Some(target) = func.symbols.get(rec.aux as usize) {
+                        f(target);
+                    }
+                }
+                Opcode::Const => {
+                    if let Some(ConstData::SymbolAddress { symbol, .. }) =
+                        func.consts.get(rec.aux as usize)
+                        && let Some(target) = func.symbols.get(symbol.index())
+                    {
+                        f(target);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Compute sole-call-site & dual-small crate-internal non-address-taken callees for guaranteed
+/// zero-bloat inlining, plus exact reachable per-callee call counts for multi-caller throttling.
+fn compute_call_graph_info(
+    irs: &HashMap<String, Function>,
+    sums: &HashMap<String, FunctionSummary>,
+    internals: &HashSet<String>,
+    addr_taken: &HashSet<String>,
+    roots: &BTreeSet<String>,
+) -> (HashMap<String, String>, HashSet<String>, HashMap<String, usize>) {
+    // First find functions reachable in the S-IR call graph from exported roots/data
+    // so dead internal functions don't inflate call counts!
+    let mut reachable: HashSet<String> = HashSet::default();
+    let mut q: Vec<String> = roots.iter().cloned().collect();
+    for sym in addr_taken {
+        if irs.contains_key(sym) {
+            q.push(sym.clone());
+        }
+    }
+    while let Some(sym) = q.pop() {
+        if !reachable.insert(sym.clone()) {
+            continue;
+        }
+        if let Some(func) = irs.get(&sym) {
+            for block in &func.blocks {
+                for &v in &block.insts {
+                    let rec = func.inst(v);
+                    if !rec.is_dead() && rec.op == Opcode::Call {
+                        let target = &func.callees[rec.aux as usize].symbol;
+                        if !reachable.contains(target) {
+                            q.push(target.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut call_counts: HashMap<String, (usize, Option<String>)> = HashMap::default();
+    for sym in &reachable {
+        if let Some(func) = irs.get(sym) {
+            for block in &func.blocks {
+                for &v in &block.insts {
+                    let rec = func.inst(v);
+                    if !rec.is_dead() && rec.op == Opcode::Call {
+                        let target = &func.callees[rec.aux as usize].symbol;
+                        let entry = call_counts
+                            .entry(target.clone())
+                            .or_insert_with(|| (0, Some(sym.clone())));
+                        entry.0 += 1;
+                        if entry.1.as_deref() != Some(sym.as_str()) {
+                            entry.1 = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut sole = HashMap::default();
+    let mut dual_small = HashSet::default();
+    let mut total_counts = HashMap::default();
+    for (sym, (count, unique_caller)) in call_counts {
+        total_counts.insert(sym.clone(), count);
+        if internals.contains(&sym) && !addr_taken.contains(&sym) {
+            if let Some(caller) = unique_caller
+                && (count == 1
+                    || (count == 2
+                        && sums.get(&sym).is_some_and(|s| {
+                            s.atomic_or_leaf_dispatcher && !s.has_loops && s.hot_insts <= 45
+                        })))
+            {
+                sole.insert(sym, caller);
+            } else if count == 2
+                && sums.get(&sym).is_some_and(|s| {
+                    !s.has_loops
+                        && !s.is_cold_heavy_slowpath
+                        && s.live_insts <= 28
+                        && s.block_count <= 6
+                })
+            {
+                dual_small.insert(sym);
+            }
+        }
+    }
+    (sole, dual_small, total_counts)
+}
+
+/// Protect exported thin wrappers owning a large/loop sole callee from being inlined into callers.
+fn protect_exported_sole_wrappers(
+    sole_map: &HashMap<String, String>,
+    sums: &HashMap<String, FunctionSummary>,
+    internals: &HashSet<String>,
+    no_inline: &mut HashSet<String>,
+) {
+    for (callee_sym, owner_sym) in sole_map {
+        if !internals.contains(owner_sym)
+            && sums.get(owner_sym).is_some_and(|s| s.live_insts <= 65)
+            && sums
+                .get(callee_sym)
+                .is_some_and(|s| s.has_loops || s.live_insts > 40)
+        {
+            no_inline.insert(owner_sym.clone());
+        }
+    }
+}
+
+/// Run iterative Tarjan SCC on adjacency list `adj`, returning `(scc_of, scc_nodes)` in reverse
+/// topological order (callees before callers).
+fn compute_tarjan_sccs(adj: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let n = adj.len();
+    let mut index_counter = 0u32;
+    let mut indices = vec![u32::MAX; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut scc_of = vec![usize::MAX; n];
+    let mut scc_nodes: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if indices[start] != u32::MAX {
+            continue;
+        }
+        let mut dfs_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        while let Some((v, ei)) = dfs_stack.last_mut() {
+            let v = *v;
+            if *ei < adj[v].len() {
+                let w = adj[v][*ei];
+                *ei += 1;
+                if indices[w] == u32::MAX {
+                    indices[w] = index_counter;
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    dfs_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w]);
+                }
+            } else {
+                if lowlink[v] == indices[v] {
+                    let sid = scc_nodes.len();
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_of[w] = sid;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    scc_nodes.push(comp);
+                }
+                dfs_stack.pop();
+                if let Some(&(parent, _)) = dfs_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+            }
+        }
+    }
+    (scc_of, scc_nodes)
+}
+
+/// Run the full crate-level CFG optimization, CGSCC pre-inlining, demand-driven layout lowering,
+/// parameterized MergeFunctions, x86-64 codegen, and Safe ICF pipeline.
+pub fn run_crate_pipeline<E: ParExecutor>(
+    input: CratePipelineInput,
+    all_data: Option<&HashMap<String, DataObject>>,
+    exec: &E,
+) -> Result<CratePipelineOutput, String> {
+    let CratePipelineInput {
+        mut s_irs,
+        mut summaries,
+        mut work_symbols,
+        mut internal_symbols,
+        address_taken,
+        mut no_inline_symbols,
+        always_inline_symbols,
+        hint_inline_symbols,
+        target_feature_masks,
+        root_symbols,
+        adapter_targets,
+        data_reloc_targets,
+        optimize,
+        inline,
+        pre_opt,
+        enable_merge_functions,
+    } = input;
+
+    // Phase 1.5: Levelized Bottom-Up CGSCC Pre-Inlining Waves (parallel across threads).
+    if optimize && inline {
+        let (initial_sole_map, _init_dual, initial_call_counts) = compute_call_graph_info(
+            &s_irs,
+            &summaries,
+            &internal_symbols,
+            &address_taken,
+            &root_symbols,
+        );
+        let shared_init_counts = Arc::new(initial_call_counts);
+        protect_exported_sole_wrappers(
+            &initial_sole_map,
+            &summaries,
+            &internal_symbols,
+            &mut no_inline_symbols,
+        );
+        let initial_sole: HashSet<String> = initial_sole_map.keys().cloned().collect();
+
+        let n_fn = work_symbols.len();
+        let mut sym_to_id: HashMap<&str, usize> = HashMap::default();
+        for (i, s) in work_symbols.iter().enumerate() {
+            sym_to_id.insert(s.as_str(), i);
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_fn];
+        for (i, s) in work_symbols.iter().enumerate() {
+            if let Some(func) = s_irs.get(s) {
+                for c in &func.callees {
+                    if c.symbol != *s
+                        && let Some(&j) = sym_to_id.get(c.symbol.as_str())
+                        && !adj[i].contains(&j)
+                    {
+                        adj[i].push(j);
+                    }
+                }
+            }
+        }
+        let (scc_of, scc_nodes) = compute_tarjan_sccs(&adj);
+
+        let n_scc = scc_nodes.len();
+        let mut scc_callers: Vec<Vec<usize>> = vec![Vec::new(); n_scc];
+        let mut scc_in_deg = vec![0usize; n_scc];
+        for (sid, comp) in scc_nodes.iter().enumerate() {
+            let mut seen_callee_sccs: Vec<usize> = Vec::new();
+            for &u in comp {
+                for &w in &adj[u] {
+                    let wsid = scc_of[w];
+                    if wsid != sid && !seen_callee_sccs.contains(&wsid) {
+                        seen_callee_sccs.push(wsid);
+                        scc_callers[wsid].push(sid);
+                        scc_in_deg[sid] += 1;
+                    }
+                }
+            }
+        }
+        let total_crate_insts: usize = summaries.values().map(|s| s.live_insts as usize).sum();
+        let max_prep_work = (total_crate_insts.saturating_mul(4)).max(4000);
+        let mut prep_work_used = 0usize;
+
+        let mut ready_sccs: Vec<usize> = (0..n_scc).filter(|&s| scc_in_deg[s] == 0).collect();
+        let snap_no_inline = Arc::new(no_inline_symbols.clone());
+        let snap_always_inline = Arc::new(always_inline_symbols.clone());
+        let snap_hint_inline = Arc::new(hint_inline_symbols.clone());
+        let snap_target_features = Arc::new(target_feature_masks.clone());
+
+        let mut phase15_updated_any = false;
+        while !ready_sccs.is_empty() && prep_work_used < max_prep_work {
+            let cur_sccs = std::mem::take(&mut ready_sccs);
+            let mut wave: Vec<String> = Vec::new();
+            for &sid in &cur_sccs {
+                for &u in &scc_nodes[sid] {
+                    if adj[u].is_empty() {
+                        continue;
+                    }
+                    let sym = &work_symbols[u];
+                    let sum = &summaries[sym];
+                    let is_internal = internal_symbols.contains(sym);
+                    let eligible = if is_internal {
+                        sum.live_insts <= 160
+                    } else {
+                        always_inline_symbols.contains(sym)
+                            && !no_inline_symbols.contains(sym)
+                            && !sum.has_loops
+                            && sum.live_insts <= 80
+                    };
+                    if eligible {
+                        prep_work_used += sum.live_insts as usize;
+                        wave.push(sym.clone());
+                    }
+                }
+            }
+            if !wave.is_empty() {
+                let wave_small_sole: HashSet<String> = initial_sole
+                    .iter()
+                    .filter(|s| {
+                        summaries
+                            .get(*s)
+                            .is_some_and(|sum| sum.residual_hot_cost <= 64 && !sum.has_loops)
+                    })
+                    .cloned()
+                    .collect();
+                let snap_irs = Arc::new(s_irs);
+                let snap_sums = Arc::new(summaries);
+                let snap_small_sole = Arc::new(wave_small_sole);
+                let pre_inlined = exec.par_map(wave, {
+                    let snap_irs = snap_irs.clone();
+                    let snap_sums = snap_sums.clone();
+                    let snap_small_sole = snap_small_sole.clone();
+                    let snap_no_inline = snap_no_inline.clone();
+                    let snap_always_inline = snap_always_inline.clone();
+                    let snap_hint_inline = snap_hint_inline.clone();
+                    let snap_target_features = snap_target_features.clone();
+                    let snap_caller_counts = shared_init_counts.clone();
+                    move |sym| {
+                        let func = snap_irs[&sym].clone();
+                        let has_call = func.callees.iter().any(|c| {
+                            c.symbol != func.symbol
+                                && !snap_no_inline.contains(&c.symbol)
+                                && snap_irs.contains_key(&c.symbol)
+                        });
+                        if !has_call {
+                            return (sym, None);
+                        }
+                        let provider = MapCalleeProvider {
+                            bodies: &snap_irs,
+                            summaries: &snap_sums,
+                            sole_call_sites: Some(&snap_small_sole),
+                            no_inline: Some(&snap_no_inline),
+                            always_inline: Some(&snap_always_inline),
+                            hint_inline: Some(&snap_hint_inline),
+                            target_features: Some(&snap_target_features),
+                            caller_counts: Some(&snap_caller_counts),
+                        };
+                        let (opt_f, _) = crate::opt::optimize_function(
+                            func,
+                            &provider,
+                            OptConfig::pre_inline_fast(),
+                        );
+                        let new_sum = FunctionSummary::compute(&opt_f);
+                        if new_sum.residual_hot_cost > 200 || new_sum.live_insts > 260 {
+                            return (sym, None);
+                        }
+                        (sym, Some((opt_f, new_sum)))
+                    }
+                });
+                s_irs = Arc::try_unwrap(snap_irs).unwrap_or_else(|a| (*a).clone());
+                summaries = Arc::try_unwrap(snap_sums).unwrap_or_else(|a| (*a).clone());
+                for (sym, updated) in pre_inlined {
+                    if let Some((opt_f, new_sum)) = updated {
+                        summaries.insert(sym.clone(), new_sum);
+                        s_irs.insert(sym, opt_f);
+                        phase15_updated_any = true;
+                    }
+                }
+            }
+            for &sid in &cur_sccs {
+                for &caller_sid in &scc_callers[sid] {
+                    scc_in_deg[caller_sid] -= 1;
+                    if scc_in_deg[caller_sid] == 0 {
+                        ready_sccs.push(caller_sid);
+                    }
+                }
+            }
+        }
+        if phase15_updated_any {
+            compute_module_fnattrs(&s_irs, &mut summaries);
+        }
+    }
+
+    // Phase 1.75: Module-wide Devirtualization (`devirt` with `.rodata` vtables),
+    // Interprocedural Constant & Symbol Propagation (`ipcp`), and Caller Private-Slot
+    // Pointer Facts (`argfacts`) right before final Phase 2a optimization!
+    let pass_env = crate::PassEnv::get();
+    if optimize {
+        let mut mod_opt_touched: HashSet<String> = HashSet::default();
+        if !pass_env.is_disabled("devirt") {
+            for (sym, func) in &mut s_irs {
+                let dv = crate::opt::devirt::run_devirt(func, all_data);
+                if dv.calls_devirtualized > 0
+                    || dv.vtable_loads_folded > 0
+                    || dv.uniform_params_replaced > 0
+                {
+                    mod_opt_touched.insert(sym.clone());
+                }
+            }
+        }
+        if !pass_env.is_disabled("ipcp") {
+            let st = crate::opt::module_opt::run_module_ipcp(
+                &mut s_irs,
+                &internal_symbols,
+                &address_taken,
+            );
+            for sym in st.touched_funcs {
+                if !pass_env.is_disabled("devirt")
+                    && let Some(func) = s_irs.get_mut(&sym)
+                {
+                    let _ = crate::opt::devirt::run_devirt(func, all_data);
+                }
+                mod_opt_touched.insert(sym);
+            }
+        }
+        if !pass_env.is_disabled("argfacts") {
+            let st = crate::opt::module_opt::run_module_argfacts(
+                &mut s_irs,
+                &internal_symbols,
+                &address_taken,
+            );
+            for sym in st.touched_funcs {
+                mod_opt_touched.insert(sym);
+            }
+        }
+        if !mod_opt_touched.is_empty() {
+            for sym in &mod_opt_touched {
+                if let Some(f) = s_irs.get(sym) {
+                    summaries.insert(sym.clone(), FunctionSummary::compute(f));
+                }
+            }
+            compute_module_fnattrs(&s_irs, &mut summaries);
+        }
+    }
+
+    let (sole_caller_map, dual_small_sites, final_caller_counts) = compute_call_graph_info(
+        &s_irs,
+        &summaries,
+        &internal_symbols,
+        &address_taken,
+        &root_symbols,
+    );
+    protect_exported_sole_wrappers(
+        &sole_caller_map,
+        &summaries,
+        &internal_symbols,
+        &mut no_inline_symbols,
+    );
+    let mut sole_call_sites: HashSet<String> = sole_caller_map.keys().cloned().collect();
+    sole_call_sites.extend(dual_small_sites);
+
+    // Phase 2a: Demand-Driven Root-First Lowering with zero-clone ownership move for un-inlinable
+    // initial-frontier roots.
+    let mut lowered_map: HashMap<String, Function> = HashMap::default();
+    let mut total_inlined = 0u32;
+    let mut initial_syms: Vec<String> = Vec::new();
+    let mut queued: HashSet<String> = HashSet::default();
+    if optimize {
+        for sym in &root_symbols {
+            if s_irs.contains_key(sym) && queued.insert(sym.clone()) {
+                initial_syms.push(sym.clone());
+            }
+        }
+        for sym in &address_taken {
+            if s_irs.contains_key(sym) && queued.insert(sym.clone()) {
+                initial_syms.push(sym.clone());
+            }
+        }
+        for target in &adapter_targets {
+            if s_irs.contains_key(target) && queued.insert(target.clone()) {
+                initial_syms.push(target.clone());
+            }
+        }
+    } else {
+        for sym in &work_symbols {
+            if queued.insert(sym.clone()) {
+                initial_syms.push(sym.clone());
+            }
+        }
+    }
+
+    let mut frontier: Vec<(String, Option<Function>)> = Vec::with_capacity(initial_syms.len());
+    for sym in initial_syms {
+        let can_move_out = !optimize
+            || !inline
+            || no_inline_symbols.contains(&sym)
+            || (final_caller_counts.get(&sym).copied().unwrap_or(0) == 0
+                && !adapter_targets.contains(&sym));
+        let owned = if can_move_out {
+            s_irs.remove(&sym)
+        } else {
+            None
+        };
+        frontier.push((sym, owned));
+    }
+
+    let shared_irs = Arc::new(s_irs);
+    let shared_sums = Arc::new(summaries);
+    let shared_internal = Arc::new(internal_symbols.clone());
+    let shared_addr = Arc::new(address_taken.clone());
+    let shared_sole = Arc::new(sole_call_sites);
+    let shared_no_inline = Arc::new(no_inline_symbols);
+    let shared_always_inline = Arc::new(always_inline_symbols);
+    let shared_hint_inline = Arc::new(hint_inline_symbols);
+    let shared_target_features = Arc::new(target_feature_masks);
+    let shared_caller_counts = Arc::new(final_caller_counts);
+    let opt_cfg = OptConfig {
+        optimize,
+        inline,
+        run_loops: optimize,
+        max_forward_rounds: 4,
+    };
+
+    while !frontier.is_empty() {
+        let batch = std::mem::take(&mut frontier);
+        let lowered_results = exec.par_map(batch, {
+            let shared_irs = shared_irs.clone();
+            let shared_sums = shared_sums.clone();
+            let shared_internal = shared_internal.clone();
+            let shared_addr = shared_addr.clone();
+            let shared_sole = shared_sole.clone();
+            let shared_no_inline = shared_no_inline.clone();
+            let shared_always_inline = shared_always_inline.clone();
+            let shared_hint_inline = shared_hint_inline.clone();
+            let shared_target_features = shared_target_features.clone();
+            let shared_caller_counts = shared_caller_counts.clone();
+            move |(sym, owned_func)| {
+                let provider = MapCalleeProvider {
+                    bodies: &shared_irs,
+                    summaries: &shared_sums,
+                    sole_call_sites: Some(&shared_sole),
+                    no_inline: Some(&shared_no_inline),
+                    always_inline: Some(&shared_always_inline),
+                    hint_inline: Some(&shared_hint_inline),
+                    target_features: Some(&shared_target_features),
+                    caller_counts: Some(&shared_caller_counts),
+                };
+                let func = owned_func.unwrap_or_else(|| shared_irs[&sym].clone());
+                let is_internal = shared_internal.contains(&sym);
+                let is_addr_taken = shared_addr.contains(&sym);
+                let (lowered, inlined) = crate::optimize_and_lower_prepared_function(
+                    func,
+                    &provider,
+                    &shared_sums,
+                    is_internal,
+                    is_addr_taken,
+                    pre_opt,
+                    opt_cfg,
+                )
+                .map_err(|e| format!("{sym}: {e}"))?;
+                Ok::<_, String>((sym, lowered, inlined))
+            }
+        });
+
+        for res in lowered_results {
+            let (sym, lowered, inlined) = res.map_err(|e| format!("kfrc-cfg: {e}"))?;
+            total_inlined += inlined;
+            if optimize {
+                for_each_referenced_symbol(&lowered, |target| {
+                    if shared_irs.contains_key(target) && queued.insert(target.to_owned()) {
+                        frontier.push((target.to_owned(), None));
+                    }
+                });
+            }
+            lowered_map.insert(sym, lowered);
+        }
+    }
+
+    // Reclaim S-IR memory before Phase 2b/2c.
+    drop(shared_irs);
+
+    // Phase 2b: Crate-wide Parameterized Safe Function Merging (MergeFunctions).
+    let mut shape_dedup = 0usize;
+    let mut merged_helpers = Vec::new();
+    let mut merged_data_objects = Vec::new();
+    let mut live_lir_for_encode: Option<HashSet<String>> = None;
+    if optimize && enable_merge_functions {
+        let mut live_lir: HashSet<String> = HashSet::default();
+        let mut q: Vec<String> = root_symbols.iter().cloned().collect();
+        for sym in &address_taken {
+            if lowered_map.contains_key(sym) {
+                q.push(sym.clone());
+            }
+        }
+        for sym in &adapter_targets {
+            q.push(sym.clone());
+        }
+        while let Some(sym) = q.pop() {
+            if !live_lir.insert(sym.clone()) {
+                continue;
+            }
+            if let Some(func) = lowered_map.get(&sym) {
+                for_each_referenced_symbol(func, |target| {
+                    if !live_lir.contains(target) {
+                        q.push(target.to_owned());
+                    }
+                });
+            }
+            if let Some(relocs) = data_reloc_targets.get(&sym) {
+                for target in relocs {
+                    if !live_lir.contains(target) {
+                        q.push(target.clone());
+                    }
+                }
+            }
+        }
+        let live_order: Vec<String> = work_symbols
+            .iter()
+            .filter(|s| live_lir.contains(*s))
+            .cloned()
+            .collect();
+        let merged_groups = merge_parameterized_functions(&lowered_map, &live_order);
+        for grp in merged_groups {
+            let helper_sym = grp.helper.symbol.clone();
+            internal_symbols.insert(helper_sym.clone());
+            merged_helpers.push(helper_sym.clone());
+            live_lir.insert(helper_sym.clone());
+            work_symbols.push(helper_sym.clone());
+            lowered_map.insert(helper_sym, grp.helper);
+            shape_dedup += grp.wrappers.len().saturating_sub(1);
+            for (wsym, wfn, desc_obj) in grp.wrappers {
+                if let Some(obj) = desc_obj {
+                    merged_data_objects.push(obj);
+                }
+                lowered_map.insert(wsym, wfn);
+            }
+        }
+        if !pass_env.is_disabled("fastpath") {
+            let live_order_fp: Vec<String> = work_symbols
+                .iter()
+                .filter(|s| live_lir.contains(*s))
+                .cloned()
+                .collect();
+            let (slow_fns, _) =
+                crate::opt::module_opt::run_module_fastpath(&mut lowered_map, &live_order_fp);
+            for slow in slow_fns {
+                let slow_sym = slow.symbol.clone();
+                internal_symbols.insert(slow_sym.clone());
+                merged_helpers.push(slow_sym.clone());
+                live_lir.insert(slow_sym.clone());
+                work_symbols.push(slow_sym.clone());
+                lowered_map.insert(slow_sym, slow);
+            }
+        }
+        live_lir_for_encode = Some(live_lir);
+    }
+
+    // Phase 2c: Parallel x86-64 Encoding & Safe ICF.
+    let encode_list: Vec<(String, Function)> = work_symbols
+        .into_iter()
+        .filter(|s| {
+            live_lir_for_encode
+                .as_ref()
+                .is_none_or(|live| live.contains(s))
+        })
+        .filter_map(|s| lowered_map.remove(&s).map(|f| (s, f)))
+        .collect();
+    let compiled_results = exec.par_map(encode_list, |(sym, func)| {
+        let encoded = crate::encode_lowered_function(&func);
+        (sym, encoded)
+    });
+
+    let mut encoded_map: HashMap<String, EncodedFunction> = HashMap::default();
+    let mut icf_canonical: HashMap<u64, String> = HashMap::default();
+    let mut global_icf_canonical: HashMap<u64, String> = HashMap::default();
+    let mut icf_redirect: HashMap<String, String> = HashMap::default();
+    for (sym, encoded) in compiled_results {
+        if optimize {
+            let fp = safe_icf_fingerprint(&encoded);
+            if internal_symbols.contains(&sym) {
+                if !address_taken.contains(&sym) {
+                    if let Some(canon) = icf_canonical.get(&fp)
+                        && encoded_map.get(canon).is_some_and(|c| {
+                            c.bytes == encoded.bytes && c.relocations == encoded.relocations
+                        })
+                    {
+                        icf_redirect.insert(sym.clone(), canon.clone());
+                        shape_dedup += 1;
+                        continue;
+                    }
+                    icf_canonical.insert(fp, sym.clone());
+                }
+            } else if encoded.bytes.len() > 8 {
+                if let Some(canon) = global_icf_canonical.get(&fp)
+                    && encoded_map.get(canon).is_some_and(|c| {
+                        c.bytes == encoded.bytes && c.relocations == encoded.relocations
+                    })
+                {
+                    let thunk = emit_tail_jmp_thunk(&sym, canon);
+                    encoded_map.insert(sym, thunk);
+                    shape_dedup += 1;
+                    continue;
+                }
+                global_icf_canonical.insert(fp, sym.clone());
+            }
+        }
+        encoded_map.insert(sym, encoded);
+    }
+    if !icf_redirect.is_empty() {
+        for enc in encoded_map.values_mut() {
+            for reloc in &mut enc.relocations {
+                if let Some(canon) = icf_redirect.get(&reloc.target) {
+                    reloc.target = canon.clone();
+                }
+            }
+        }
+    }
+
+    Ok(CratePipelineOutput {
+        encoded_map,
+        merged_helpers,
+        merged_data_objects,
+        total_inlined,
+        shape_dedup,
+    })
+}

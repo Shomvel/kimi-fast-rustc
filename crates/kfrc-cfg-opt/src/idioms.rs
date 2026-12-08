@@ -18,7 +18,7 @@ use kfrc_body::{
 
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
+    Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,19 +65,7 @@ fn trace_ptr_const_off(func: &Function, mut v: ValueId) -> Option<(ValueId, u64)
 
 #[inline]
 fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if !v.is_valid() || v.index() >= func.insts.len() {
-        return None;
-    }
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let ConstData::Scalar(c) = func.consts[rec.aux as usize]
-    {
-        return Some(c as u64);
-    }
-    None
+    crate::util::const_scalar_of(func, v)
 }
 
 /// Match a byte extraction `(src_int >> (8 * byte_idx)) as u8` (or `src_int as u8` for `byte_idx == 0`).
@@ -532,7 +520,6 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                         | Opcode::CallIndirect
                         | Opcode::CopyBytes
                         | Opcode::SimdWide
-                        | Opcode::Fence
                         | Opcode::HeapAlloc
                         | Opcode::HeapFree
                         | Opcode::BoundsCheck => {

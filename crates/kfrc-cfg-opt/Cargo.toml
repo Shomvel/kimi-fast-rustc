@@ -9,3 +9,6 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 kfrc-body = { path = "../kfrc-body" }
 kfrc-cfg-ir = { path = "../kfrc-cfg-ir" }
+
+[lints]
+workspace = true

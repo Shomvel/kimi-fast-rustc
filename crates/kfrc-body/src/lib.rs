@@ -6,13 +6,14 @@
 //! Nothing here depends on rustc; types are `TyId`s answered by a
 //! `TypeOracle`.
 
+#![forbid(unsafe_code)]
+
 pub mod body;
 pub mod code;
 pub mod fx_hash;
 pub mod oracle;
 pub mod scalar_range;
 pub mod types;
-pub mod verify;
 
 pub use body::*;
 pub use code::*;

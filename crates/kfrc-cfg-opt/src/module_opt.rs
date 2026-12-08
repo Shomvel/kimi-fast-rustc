@@ -105,7 +105,6 @@ fn for_each_inst_operand(func: &Function, v: ValueId, mut f: impl FnMut(ValueId)
         | Opcode::SlotAddr
         | Opcode::SymbolAddr
         | Opcode::TlsAddr
-        | Opcode::Fence
         | Opcode::Escape => {}
         Opcode::Copy
         | Opcode::Opaque
@@ -233,7 +232,6 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::SlotAddr
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::Fence
             | Opcode::Escape => {}
             Opcode::Copy
             | Opcode::Opaque
@@ -1576,7 +1574,6 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::SlotAddr
                 | Opcode::SymbolAddr
                 | Opcode::TlsAddr
-                | Opcode::Fence
                 | Opcode::Escape => rec,
                 Opcode::Copy
                 | Opcode::Opaque
@@ -1923,7 +1920,6 @@ mod tests {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let sp = caller.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0), ptr_ty, ValueFact::NonNull);
         let cid = caller.add_callee(CalleeDecl {
@@ -2057,7 +2053,6 @@ mod tests {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let bb0 = f.new_block();
         let bb_fast = f.new_block();

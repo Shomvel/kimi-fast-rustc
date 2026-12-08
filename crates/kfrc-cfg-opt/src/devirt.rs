@@ -421,7 +421,6 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
             | Opcode::SlotAddr
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::Fence
             | Opcode::Escape => {}
             Opcode::Copy
             | Opcode::Opaque

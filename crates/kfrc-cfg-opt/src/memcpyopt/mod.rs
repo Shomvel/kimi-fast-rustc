@@ -1,0 +1,309 @@
+//! Rust-Specific `memcpyopt` Suite (inspired by `forge-opt/src/memcpyopt.rs`).
+//!
+//! Performs two O(N) sound transformations gated by `FuncFlags::HAS_COPY_BYTES`:
+//! 1. **Copy Forwarding (Copy-Chain Bypass)**:
+//!    `CopyBytes(mid, src, N)` followed by `CopyBytes(dst, mid, N)` with no intervening
+//!    clobber of `mid` or `src` rewrites the second copy to `CopyBytes(dst, src, N)` and
+//!    deletes dead `mid` copies when `mid` is an unescaped local slot with no other reads.
+//! 2. **Unified Build-in-Place + Slot Merging + Narrow Copies**:
+//!    When an unescaped local `StackSlot` `tmp` is written solely by constant-offset `Store`s
+//!    in the same block prior to `CopyBytes(dst, tmp, N)` (and never written elsewhere or
+//!    dynamically indexed), replaces `CopyBytes(dst, tmp, N)` directly with scalar
+//!    `Store(dst + off, val)` of ONLY the written bytes!
+//!    - Eliminates dead padding / uninitialized enum payload copies (e.g. `Option<[u8; 512]>::None`).
+//!    - Sinks aggregate construction straight into `sret` / target slots (build-in-place).
+//!    - Merges nested wrapper slots (`dst = FieldAddr(outer_slot, base_off)`).
+
+mod copy_fwd;
+mod inplace_nrvo;
+mod store_merge;
+
+pub use self::inplace_nrvo::run_straight_line_overwrite_dse;
+pub use self::store_merge::run_store_merge;
+use self::copy_fwd::{run_copy_forwarding, run_dead_slot_write_dse};
+use self::inplace_nrvo::{run_narrow_and_inplace_copies, run_simd_wide_build_in_place, run_sret_nrvo};
+use self::store_merge::run_splat_store_coalesce;
+
+use kfrc_body::fx_hash::{HashMap, HashSet};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeShape};
+
+use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
+use kfrc_cfg_ir::ir::{
+    BlockId, ConstData, FuncFlags, Function, InstRec, Opcode, SlotId, Terminator, ValueFact,
+    ValueId, decode_binop, decode_cast, encode_binop, encode_cast,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemcpyOptStats {
+    pub copies_forwarded: u32,
+    pub narrow_or_inplace_copies: u32,
+    pub dead_slot_writes_removed: u32,
+}
+
+impl std::ops::AddAssign for MemcpyOptStats {
+    fn add_assign(&mut self, rhs: Self) {
+        self.copies_forwarded += rhs.copies_forwarded;
+        self.narrow_or_inplace_copies += rhs.narrow_or_inplace_copies;
+        self.dead_slot_writes_removed += rhs.dead_slot_writes_removed;
+    }
+}
+
+/// Run the `memcpyopt` suite on `func`.
+pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
+    let mut stats = MemcpyOptStats::default();
+    let flags = func.compute_flags();
+
+    run_splat_store_coalesce(func, &mut stats);
+    stats.narrow_or_inplace_copies += run_store_merge(func);
+
+    if flags.has(FuncFlags::HAS_COPY_BYTES) {
+        run_copy_forwarding(func, &mut stats);
+        run_dead_slot_write_dse(func, &mut stats);
+        run_sret_nrvo(func, &mut stats);
+        run_simd_wide_build_in_place(func, &mut stats);
+        run_narrow_and_inplace_copies(func, &mut stats);
+        run_dead_slot_write_dse(func, &mut stats);
+    } else if !func.slots.is_empty() {
+        run_dead_slot_write_dse(func, &mut stats);
+    }
+
+    if stats.copies_forwarded > 0
+        || stats.narrow_or_inplace_copies > 0
+        || stats.dead_slot_writes_removed > 0
+    {
+        func.recompute_uses();
+    }
+    stats
+}
+
+/// Canonical base pointer for contiguous store/copy-pair merging: either a direct
+/// pointer (`Direct(base)`) or a dynamically indexed base (`Indexed(base, idx, stride)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PtrBase {
+    Direct(ValueId),
+    Indexed(ValueId, ValueId, u32),
+}
+
+impl PtrBase {
+    #[inline]
+    fn root_val(self) -> ValueId {
+        match self {
+            PtrBase::Direct(v) | PtrBase::Indexed(v, _, _) => v,
+        }
+    }
+}
+
+/// Trace a pointer value back to `(PtrBase, constant_byte_offset)` through `Copy`,
+/// `PtrToPtr`/`Transmute`, `FieldAddr`, and `IndexAddr` (including proven non-wrapping
+/// `idx + Const(k)` and `(x << s) | k` with `k < (1 << s)`).
+fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64)> {
+    let mut off = 0i64;
+    for _ in 0..8 {
+        if !v.is_valid() || v.index() >= func.insts.len() {
+            break;
+        }
+        let rec = func.inst(v);
+        match rec.op {
+            Opcode::Copy => v = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                v = ValueId(rec.a);
+            }
+            Opcode::FieldAddr => {
+                off = off.checked_add(i64::from(rec.aux))?;
+                v = ValueId(rec.a);
+            }
+            Opcode::IndexAddr => {
+                let stride = i64::from(rec.aux);
+                let idx_v = ValueId(rec.b);
+                if let ValueFact::Const(k) = func.fact(idx_v) {
+                    let delta = i64::try_from(k).ok()?.checked_mul(stride)?;
+                    off = off.checked_add(delta)?;
+                    v = ValueId(rec.a);
+                    continue;
+                }
+                let irec = func.inst(idx_v);
+                if irec.op == Opcode::Const
+                    && let ConstData::Scalar(c) = func.consts[irec.aux as usize]
+                {
+                    let delta = i64::try_from(c).ok()?.checked_mul(stride)?;
+                    off = off.checked_add(delta)?;
+                    v = ValueId(rec.a);
+                    continue;
+                }
+                // Peel `idx_base + Const(k)` or `(x << s) | Const(k)` when proven non-wrapping!
+                let mut dyn_idx = idx_v;
+                if irec.op == Opcode::BinOp {
+                    let bop = decode_binop(irec.aux);
+                    let lhs = ValueId(irec.a);
+                    let rhs = ValueId(irec.b);
+                    let rhs_c = match func.fact(rhs) {
+                        ValueFact::Const(c) => Some(c),
+                        _ => {
+                            let rrec = func.inst(rhs);
+                            if rrec.op == Opcode::Const
+                                && let ConstData::Scalar(c) = func.consts[rrec.aux as usize]
+                            {
+                                Some(c as u64)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(k) = rhs_c
+                        && k <= 64
+                    {
+                        let non_wrapping = match bop {
+                            BinaryOp::AddUnchecked => true,
+                            BinaryOp::Add => {
+                                matches!(func.fact(idx_v), ValueFact::UnsignedRange { min, .. } if min >= k)
+                                    || matches!(func.fact(lhs), ValueFact::UnsignedRange { max, .. } if max.checked_add(k).is_some())
+                            }
+                            BinaryOp::BitOr => {
+                                let lrec = func.inst(lhs);
+                                lrec.op == Opcode::BinOp
+                                    && matches!(
+                                        decode_binop(lrec.aux),
+                                        BinaryOp::Shl | BinaryOp::ShlUnchecked
+                                    )
+                                    && matches!(
+                                        func.fact(ValueId(lrec.b)),
+                                        ValueFact::Const(s) if s >= 1 && s < 64 && k < (1u64 << s)
+                                    )
+                            }
+                            _ => false,
+                        };
+                        if non_wrapping {
+                            let delta = (k as i64).checked_mul(stride)?;
+                            off = off.checked_add(delta)?;
+                            dyn_idx = lhs;
+                        }
+                    }
+                }
+                let (base_root, base_off) = trace_base_offset(func, ValueId(rec.a));
+                let total_off = off.checked_add(i64::try_from(base_off).ok()?)?;
+                return Some((PtrBase::Indexed(base_root, dyn_idx, rec.aux), total_off));
+            }
+            _ => break,
+        }
+    }
+    Some((PtrBase::Direct(v), off))
+}
+
+/// Returns true if `root` is a read-only non-TLS `.rodata` global symbol (either in
+/// `func.data_objects` with `!writable && !thread_local`, or an immutable `&T` static
+/// tagged `AliasDomain::READONLY_CONST` such as crate-level lookup tables).
+fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
+    if !root.is_valid() || root.index() >= func.insts.len() {
+        return false;
+    }
+    let rec = func.inst(root);
+    let sym_id = match rec.op {
+        Opcode::SymbolAddr => Some(rec.aux as usize),
+        Opcode::Const => match func.consts.get(rec.aux as usize) {
+            Some(ConstData::SymbolAddress { symbol, .. }) => Some(symbol.0 as usize),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(sid) = sym_id else {
+        return false;
+    };
+    if rec.alias == AliasDomain::READONLY_CONST
+        && matches!(
+            func.types.shape(func.ty(root)),
+            TypeShape::Reference {
+                mutability: kfrc_body::Mutability::Not,
+                ..
+            }
+        )
+    {
+        return true;
+    }
+    let Some(sym) = func.symbols.get(sid) else {
+        return false;
+    };
+    func.data_objects
+        .iter()
+        .any(|o| !o.writable && !o.thread_local && o.symbol == *sym)
+}
+
+/// Trace a pointer value back to `(root_base_ptr, constant_byte_offset)` through
+/// `Copy` / `PtrToPtr` / `FieldAddr`.
+fn trace_base_offset(func: &Function, mut v: ValueId) -> (ValueId, u64) {
+    let mut off = 0u64;
+    for _ in 0..8 {
+        if !v.is_valid() || v.index() >= func.insts.len() {
+            break;
+        }
+        let rec = func.inst(v);
+        match rec.op {
+            Opcode::Copy => v = ValueId(rec.a),
+            Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => v = ValueId(rec.a),
+            Opcode::FieldAddr => {
+                if let Some(next_off) = off.checked_add(u64::from(rec.aux)) {
+                    off = next_off;
+                    v = ValueId(rec.a);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (v, off)
+}
+
+
+/// Trace a pointer value back to `(base_slot, constant_byte_offset)` if it is purely
+/// derived from a `SlotAddr` via `Copy` / `PtrToPtr` / `FieldAddr`.
+fn trace_slot_offset(func: &Function, mut v: ValueId) -> Option<(SlotId, u64)> {
+    let mut off = 0u64;
+    for _ in 0..8 {
+        if !v.is_valid() || v.index() >= func.insts.len() {
+            return None;
+        }
+        let rec = func.inst(v);
+        match rec.op {
+            Opcode::Copy => v = ValueId(rec.a),
+            Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => v = ValueId(rec.a),
+            Opcode::FieldAddr => {
+                off = off.checked_add(u64::from(rec.aux))?;
+                v = ValueId(rec.a);
+            }
+            Opcode::SlotAddr => return Some((SlotId(rec.aux), off)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
+    if rec.op != Opcode::CopyBytes {
+        return None;
+    }
+    let args = func.extra_slice(rec.a, rec.b);
+    if args.len() < 3 {
+        return None;
+    }
+    let cnt_v = ValueId(args[2]);
+    let cnt = match func.fact(cnt_v) {
+        ValueFact::Const(c) => c,
+        _ => {
+            let crec = func.inst(cnt_v);
+            if crec.op == Opcode::Const
+                && let ConstData::Scalar(c) = func.consts[crec.aux as usize]
+            {
+                c as u64
+            } else {
+                return None;
+            }
+        }
+    };
+    cnt.checked_mul(u64::from(rec.aux))
+}
+

@@ -14,3 +14,6 @@ kfrc-cfg-x64 = { path = "../kfrc-cfg-x64" }
 
 [dev-dependencies]
 kfrc-object = { path = "../kfrc-object" }
+
+[lints]
+workspace = true

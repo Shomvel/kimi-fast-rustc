@@ -57,8 +57,7 @@ fn rewrite_val_everywhere(func: &mut Function, old_v: ValueId, new_v: ValueId) {
             | Opcode::Const
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::Fence => {}
+            | Opcode::SlotAddr => {}
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp
@@ -1726,7 +1725,6 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                         | Opcode::CopyBytes
                         | Opcode::Call
                         | Opcode::CallIndirect
-                        | Opcode::Fence
                         | Opcode::HeapFree
                 )
             {
@@ -1986,8 +1984,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     | Opcode::Const
                     | Opcode::SymbolAddr
                     | Opcode::TlsAddr
-                    | Opcode::SlotAddr
-                    | Opcode::Fence => {}
+                    | Opcode::SlotAddr => {}
                     Opcode::Copy
                     | Opcode::Opaque
                     | Opcode::UnaryOp
@@ -2226,7 +2223,6 @@ mod tests {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let s_dst = f.add_slot(StackSlotDecl {
             ty: u64_ty,
@@ -2234,7 +2230,6 @@ mod tests {
             align: 8,
             alias: AliasDomain::local(1),
             is_indirect_ret: false,
-            name: None,
         });
         let p_src = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_src.0, 0, 0), ptr_ty, ValueFact::NonNull);
         let p_dst = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_dst.0, 0, 0), ptr_ty, ValueFact::NonNull);
@@ -2284,7 +2279,6 @@ mod tests {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let p_src = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_src.0, 0, 0), ptr_ty, ValueFact::NonNull);
         let val = emit_scalar_const(&mut f, bb0, 0xCAFE_BABE, u64_ty);

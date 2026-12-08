@@ -1,4 +1,7 @@
-//! Process-wide diagnostic, verification, and pass-bisection switches for `kfrc-cfg`.
+//! Process-wide diagnostic, verification, tuning, and pass-bisection switches for `kfrc-cfg`.
+//!
+//! All `KFRC_*` environment variables consumed inside `kfrc-cfg-{ir,opt,x64,cfg}` are parsed
+//! once here into a single `OnceLock<PassEnv>` so hot paths never invoke `std::env::var`.
 
 use std::sync::OnceLock;
 
@@ -6,28 +9,51 @@ use kfrc_body::fx_hash::HashSet;
 
 use crate::ir::Function;
 
-/// Process-wide diagnostic / verification / bisection switches (inspired by `forge-opt`):
-/// - `KFRC_VERIFY=1`: verify IR at key pipeline boundaries.
-/// - `KFRC_VERIFY_EACH_PASS=1`: run `verify_function_strict` (SSA dominance + CFG/has_loops/table
-///   consistency) after EVERY individual optimization pass.
+/// Process-wide diagnostic / verification / tuning switches:
+/// - `KFRC_VERIFY=1`: verify IR at key pipeline boundaries (`"0"` explicitly disables).
+/// - `KFRC_VERIFY_EACH_PASS=1` / `KFRC_VERIFY_PASSES=1`: run `verify_function_strict`
+///   after every individual optimization pass.
 /// - `KFRC_OPT_DISABLE=pass1,pass2`: skip named passes (e.g. `lattice`, `forward`, `perceus`,
-///   `heap2stack`, `rotate`, `bce`, `licm`, `promote`, `runroll`, `unroll`, `memcpyopt`, `legalize`,
-///   `shrink_wrap`).
+///   `heap2stack`, `rotate`, `bce`, `licm`, `promote`, `runroll`, `unroll`, `memcpyopt`,
+///   `straight_line_dse`, `endian_combine`, `store_merge`, `legalize`, `shrink_wrap`).
 /// - `KFRC_PRINT_AFTER=<pass>`: print dumped IR to stderr right after the named pass.
+/// - `KFRC_FN_ALIGN=16|32|64`: function entry alignment in ELF `.text` (default `16`).
+/// - `KFRC_INLINE_ORDINARY`, `KFRC_INLINE_HOT`, `KFRC_INLINE_HOT_TOTAL`,
+///   `KFRC_INLINE_ORD_TOTAL`, `KFRC_INLINE_STATS=1`: inliner cost budgets & telemetry.
 #[derive(Debug)]
 pub struct PassEnv {
     pub verify: bool,
     pub verify_each_pass: bool,
     pub disabled: HashSet<String>,
     pub print_after: Option<String>,
+    pub fn_align: u64,
+    pub inline_ordinary: u32,
+    pub inline_hot: u32,
+    pub inline_hot_total: u32,
+    pub inline_ord_total: u32,
+    pub inline_stats: bool,
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(default)
 }
 
 impl PassEnv {
     pub fn get() -> &'static Self {
         static ENV: OnceLock<PassEnv> = OnceLock::new();
         ENV.get_or_init(|| {
-            let verify = std::env::var_os("KFRC_VERIFY").is_some();
-            let verify_each_pass = std::env::var_os("KFRC_VERIFY_EACH_PASS").is_some();
+            let verify = env_truthy("KFRC_VERIFY");
+            let verify_each_pass =
+                env_truthy("KFRC_VERIFY_EACH_PASS") || env_truthy("KFRC_VERIFY_PASSES");
             let mut disabled = HashSet::default();
             if let Ok(raw) = std::env::var("KFRC_OPT_DISABLE") {
                 for tok in raw.split(',') {
@@ -41,13 +67,29 @@ impl PassEnv {
                 .ok()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
+            let fn_align = std::env::var("KFRC_FN_ALIGN")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&a| a.is_power_of_two() && (16..=64).contains(&a))
+                .unwrap_or(32);
             PassEnv {
                 verify,
                 verify_each_pass,
                 disabled,
                 print_after,
+                fn_align,
+                inline_ordinary: env_u32("KFRC_INLINE_ORDINARY", 8),
+                inline_hot: env_u32("KFRC_INLINE_HOT", 68),
+                inline_hot_total: env_u32("KFRC_INLINE_HOT_TOTAL", 360),
+                inline_ord_total: env_u32("KFRC_INLINE_ORD_TOTAL", 64),
+                inline_stats: env_truthy("KFRC_INLINE_STATS"),
             }
         })
+    }
+
+    #[inline]
+    pub fn should_verify(&self) -> bool {
+        cfg!(debug_assertions) || self.verify
     }
 
     #[inline]

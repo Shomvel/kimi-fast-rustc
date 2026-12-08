@@ -15,8 +15,6 @@ pub(crate) struct DodFunctionHints {
     pub param_non_null_mask: u64,
     pub param_non_zero_mask: u64,
     pub is_cold_preserve_most: bool,
-    pub is_wide_return_no_sret: bool,
-    pub proven_in_bounds_count: u32,
     pub has_loops_hint: bool,
 }
 
@@ -40,18 +38,12 @@ pub(crate) fn extract_dod_hints(tcx: TyCtxt<'_>, def_id: DefId, symbol: &str) ->
                 }
             }
         }
-        // Pillar 5: ProvenInBounds & structured slice/iterator loop witnesses.
-        if let Some(sem) = tcx.kfrc_dod.semantic_ops.get(local_def_id) {
-            hints.proven_in_bounds_count = sem.proven_in_bounds.len() as u32;
-        }
     }
 
-    // Pillar 2: Internal ABI plan (`WideMultiRegReturn`, `ColdPreserveMost`).
+    // Pillar 2: Internal ABI plan (`ColdPreserveMost`).
     let sym = rustc_span::Symbol::intern(symbol);
     if let Some(plan) = tcx.kfrc_dod.internal_abi.get_plan_by_sym(sym) {
         hints.is_cold_preserve_most = plan.calling_conv == InternalCallingConv::ColdPreserveMost;
-        hints.is_wide_return_no_sret =
-            plan.calling_conv == InternalCallingConv::WideMultiRegReturn && plan.eliminates_sret;
     }
 
     hints

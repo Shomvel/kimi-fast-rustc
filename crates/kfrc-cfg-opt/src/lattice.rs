@@ -412,6 +412,14 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         }
     }
 
+    // Soundness guard: if fixpoint did not converge within `MAX_ROUNDS`, newly widened
+    // values or edges on the final round were not propagated downstream. Fall back
+    // conservatively so downstream dead-block elimination and const folding stay sound.
+    if changed {
+        vals.fill(LatticeVal::Bottom);
+        reachable.fill(true);
+    }
+
     // Write refined facts back to `func.facts` side column.
     for (i, &lv) in vals.iter().enumerate() {
         let fact = lv.to_value_fact();
@@ -466,7 +474,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             } else if let Some(c) = src.as_const() {
                 let base_ty = func.ty(ValueId(rec.a));
                 let dst_ty = func.ty(v);
-                if let Some(el) = func.types.enums.get(&base_ty) {
+                if let Some(el) = func.types.enum_layout(base_ty) {
                     match &el.encoding {
                         kfrc_body::TagEncoding::Single { discriminant, .. } => {
                             LatticeVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
@@ -510,7 +518,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 let base_ty = func.ty(ValueId(rec.a));
                 let dst_ty = func.ty(v);
                 if func.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
-                    && let Some(el) = func.types.enums.get(&base_ty)
+                    && let Some(el) = func.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
                     && let kfrc_body::TagEncoding::Niche {
                         untagged_variant,
@@ -1008,7 +1016,17 @@ fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
     {
         return LatticeVal::range(vr.start() as u64, vr.end() as u64);
     }
-    match func.types.table.shape(ty) {
+    if crate::util::is_thin_non_null_type(func, ty) {
+        return LatticeVal::Known {
+            known_zero: 0,
+            known_one: 0,
+            umin: 1,
+            umax: u64::MAX,
+            variant_mask: 0,
+            non_null: true,
+        };
+    }
+    match func.types.shape(ty) {
         kfrc_body::TypeShape::Bool => LatticeVal::range(0, 1),
         kfrc_body::TypeShape::Char => LatticeVal::range(0, 0x10_FFFF),
         kfrc_body::TypeShape::Int { width, signed: false } => {
@@ -1017,34 +1035,6 @@ fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
                 LatticeVal::range(0, (1u64 << bits) - 1)
             } else {
                 LatticeVal::Bottom
-            }
-        }
-        kfrc_body::TypeShape::Reference { .. }
-            if func.types.size_align(ty).is_some_and(|sa| sa.size <= 8) =>
-        {
-            LatticeVal::Known {
-                known_zero: 0,
-                known_one: 0,
-                umin: 1,
-                umax: u64::MAX,
-                variant_mask: 0,
-                non_null: true,
-            }
-        }
-        kfrc_body::TypeShape::Adt { name }
-            if func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
-                && (name.starts_with("core::ptr::non_null::NonNull<")
-                    || name.starts_with("alloc::boxed::Box<")
-                    || name.starts_with("core::num::nonzero::NonZero<")
-                    || name.starts_with("core::num::NonZero")) =>
-        {
-            LatticeVal::Known {
-                known_zero: 0,
-                known_one: 0,
-                umin: 1,
-                umax: u64::MAX,
-                variant_mask: 0,
-                non_null: true,
             }
         }
         _ => LatticeVal::Bottom,

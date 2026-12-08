@@ -138,38 +138,40 @@ pub struct SemanticAggregate {
 /// offsets, tag encodings or calling conventions.
 #[derive(Clone, Copy)]
 pub struct SemanticTypes<'a> {
-    table: &'a TypeTable,
-    aggregates: &'a HashMap<TyId, SemanticAggregate>,
-    discriminants: &'a HashMap<TyId, Vec<u128>>,
-    inhabited_variants: &'a HashMap<TyId, Vec<u32>>,
-    unions: &'a HashSet<TyId>,
-    maybe_uninit: &'a HashMap<TyId, TyId>,
-    unsized_types: &'a HashSet<TyId>,
-    thin_unsized: &'a HashSet<TyId>,
-    static_slice_tails: &'a HashMap<TyId, u32>,
-    ordering: &'a HashSet<TyId>,
-    vectors: &'a HashMap<TyId, VectorLayout>,
+    types: &'a RecordedTypes,
 }
 
 impl SemanticTypes<'_> {
+    #[inline]
     pub fn shape(&self, ty: TyId) -> &TypeShape {
-        self.table.shape(ty)
+        self.types.shape(ty)
     }
 
     /// Producer-authenticated Rust MaybeUninit identity, never a name heuristic.
     pub fn maybe_uninit_inner(&self, ty: TyId) -> Option<TyId> {
-        self.maybe_uninit.get(&ty).copied()
+        if let Some(base) = self.types.base_for(ty) {
+            return base.maybe_uninit.get(&ty).copied();
+        }
+        self.types.maybe_uninit.get(&ty).copied()
     }
 
     /// Sizedness is a source fact, not absence of a physical layout in R.
     pub fn is_unsized(&self, ty: TyId) -> bool {
-        matches!(self.shape(ty), TypeShape::Slice { .. } | TypeShape::Str)
-            || self.unsized_types.contains(&ty)
+        if matches!(self.shape(ty), TypeShape::Slice { .. } | TypeShape::Str) {
+            return true;
+        }
+        if let Some(base) = self.types.base_for(ty) {
+            return base.unsized_types.contains(&ty);
+        }
+        self.types.unsized_types.contains(&ty)
     }
 
     /// Extern types (and their struct tails) are unsized with unit metadata.
     pub fn is_thin_unsized(&self, ty: TyId) -> bool {
-        self.thin_unsized.contains(&ty)
+        if let Some(base) = self.types.base_for(ty) {
+            return base.thin_unsized.contains(&ty);
+        }
+        self.types.thin_unsized.contains(&ty)
     }
 
     pub fn requires_pointer_metadata(&self, ty: TyId) -> bool {
@@ -179,11 +181,17 @@ impl SemanticTypes<'_> {
     /// A producer-verified struct tail with static offset and slice metadata.
     /// Dynamic-alignment tails such as dyn Trait do not carry this fact.
     pub fn static_slice_tail(&self, ty: TyId) -> Option<u32> {
-        self.static_slice_tails.get(&ty).copied()
+        if let Some(base) = self.types.base_for(ty) {
+            return base.static_slice_tails.get(&ty).copied();
+        }
+        self.types.static_slice_tails.get(&ty).copied()
     }
 
     pub fn is_ordering(&self, ty: TyId) -> bool {
-        self.ordering.contains(&ty)
+        if let Some(base) = self.types.base_for(ty) {
+            return base.ordering.contains(&ty);
+        }
+        self.types.ordering.contains(&ty)
     }
 
     /// Logical owner of an internal storage address or a real thin Rust pointer.
@@ -208,8 +216,8 @@ impl SemanticTypes<'_> {
                 return None;
             }
             return self
-                .aggregates
-                .get(&ty)?
+                .types
+                .semantic_aggregate(ty)?
                 .variants
                 .get(variant as usize)
                 .map(|fields| fields.len() as u64);
@@ -222,8 +230,8 @@ impl SemanticTypes<'_> {
             TypeShape::Tuple(fields) => Some(fields.len() as u64),
             TypeShape::Array { length, .. } => Some(*length),
             _ => self
-                .aggregates
-                .get(&ty)
+                .types
+                .semantic_aggregate(ty)
                 .map(|aggregate| aggregate.fields.len() as u64),
         }
     }
@@ -240,8 +248,8 @@ impl SemanticTypes<'_> {
                 return None;
             }
             return self
-                .aggregates
-                .get(&ty)?
+                .types
+                .semantic_aggregate(ty)?
                 .variants
                 .get(variant as usize)
                 .cloned();
@@ -257,8 +265,8 @@ impl SemanticTypes<'_> {
                 Some(vec![*element; length])
             }
             _ => self
-                .aggregates
-                .get(&ty)
+                .types
+                .semantic_aggregate(ty)
                 .map(|aggregate| aggregate.fields.clone()),
         }
     }
@@ -269,8 +277,8 @@ impl SemanticTypes<'_> {
                 return None;
             }
             return self
-                .aggregates
-                .get(&ty)?
+                .types
+                .semantic_aggregate(ty)?
                 .variants
                 .get(variant as usize)?
                 .get(index as usize)
@@ -285,8 +293,8 @@ impl SemanticTypes<'_> {
                 (u64::from(index) < *length).then_some(*element)
             }
             _ => self
-                .aggregates
-                .get(&ty)?
+                .types
+                .semantic_aggregate(ty)?
                 .fields
                 .get(index as usize)
                 .copied(),
@@ -294,15 +302,15 @@ impl SemanticTypes<'_> {
     }
 
     pub fn is_enum(&self, ty: TyId) -> bool {
-        self.discriminants.contains_key(&ty)
+        self.types.semantic_discriminants(ty).is_some()
     }
 
     pub fn variant_count(&self, ty: TyId) -> Option<usize> {
         if !self.is_enum(ty) {
             return None;
         }
-        self.aggregates
-            .get(&ty)
+        self.types
+            .semantic_aggregate(ty)
             .map(|aggregate| aggregate.variants.len())
     }
 
@@ -310,17 +318,26 @@ impl SemanticTypes<'_> {
     /// as for a generic enum whose field types have not been instantiated.
     /// This is a semantic fact, independent of tag encoding and storage size.
     pub fn inhabited_variants(&self, ty: TyId) -> Option<&[u32]> {
-        self.inhabited_variants.get(&ty).map(Vec::as_slice)
+        if let Some(base) = self.types.base_for(ty) {
+            return base.semantic_inhabited_variants.get(&ty).map(Vec::as_slice);
+        }
+        self.types
+            .semantic_inhabited_variants
+            .get(&ty)
+            .map(Vec::as_slice)
     }
 
     /// Source-level discriminant bits, never the physical tag or niche value.
     /// Producers must register these even for niche and single-variant enums.
     pub fn discriminant(&self, ty: TyId, variant: u32) -> Option<u128> {
-        self.discriminants.get(&ty)?.get(variant as usize).copied()
+        self.types
+            .semantic_discriminants(ty)?
+            .get(variant as usize)
+            .copied()
     }
 
     pub fn is_union(&self, ty: TyId) -> bool {
-        self.unions.contains(&ty)
+        self.types.is_union(ty)
     }
 
     /// Any union type (including `MaybeUninit<T>`), represented as an opaque
@@ -330,11 +347,11 @@ impl SemanticTypes<'_> {
     }
 
     pub fn is_vector(&self, ty: TyId) -> bool {
-        self.vectors.contains_key(&ty)
+        self.types.vector_layout(ty).is_some()
     }
 
     pub fn vector_layout(&self, ty: TyId) -> Option<VectorLayout> {
-        self.vectors.get(&ty).copied()
+        self.types.vector_layout(ty)
     }
 }
 
@@ -381,6 +398,11 @@ pub trait TypeOracle {
 /// producer. Bodies built by the converter carry one of these.
 #[derive(Clone, Debug, Default)]
 pub struct RecordedTypes {
+    /// Optional read-only crate-wide base table (`TyId(0 .. base_len)`).
+    /// Functions sharing the same `Arc<RecordedTypes>` base clone in O(1) and perform
+    /// O(1) identity type mapping during inlining!
+    base: Option<std::sync::Arc<RecordedTypes>>,
+    base_len: u32,
     pub table: TypeTable,
     pub layouts: Vec<Option<SizeAlign>>,
     pub aggregates: HashMap<TyId, AggregateLayout>,
@@ -406,14 +428,131 @@ impl RecordedTypes {
         Self::default()
     }
 
+    /// Create a lightweight overlay view over a frozen crate-wide `Arc<RecordedTypes>`.
+    pub fn with_base(base: std::sync::Arc<RecordedTypes>) -> Self {
+        debug_assert!(base.base.is_none(), "nested RecordedTypes base is unsupported");
+        let base_len = base.table.len() as u32;
+        Self {
+            base: Some(base),
+            base_len,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn shares_base(&self, other: &Self) -> bool {
+        match (&self.base, &other.base) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn base_len(&self) -> u32 {
+        self.base_len
+    }
+
+    #[inline]
+    pub fn total_len(&self) -> usize {
+        self.base_len as usize + self.table.len()
+    }
+
+    #[inline]
+    pub fn overlay_len(&self) -> usize {
+        self.table.len()
+    }
+
+    #[inline]
+    fn base_for(&self, ty: TyId) -> Option<&RecordedTypes> {
+        if ty.0 < self.base_len {
+            self.base.as_deref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn shape(&self, ty: TyId) -> &TypeShape {
+        if let Some(base) = self.base_for(ty) {
+            return base.table.shape(ty);
+        }
+        self.table.shape(TyId(ty.0 - self.base_len))
+    }
+
+    #[inline]
+    pub fn aggregate(&self, ty: TyId) -> Option<&AggregateLayout> {
+        if let Some(base) = self.base_for(ty)
+            && let Some(v) = base.aggregates.get(&ty)
+        {
+            return Some(v);
+        }
+        self.aggregates.get(&ty)
+    }
+
+    #[inline]
+    pub fn abi_pair(&self, ty: TyId) -> Option<[FieldLayout; 2]> {
+        if let Some(base) = self.base_for(ty)
+            && let Some(v) = base.abi_pairs.get(&ty)
+        {
+            return Some(*v);
+        }
+        self.abi_pairs.get(&ty).copied()
+    }
+
+    #[inline]
+    pub fn enum_layout(&self, ty: TyId) -> Option<&EnumLayout> {
+        if let Some(base) = self.base_for(ty)
+            && let Some(v) = base.enums.get(&ty)
+        {
+            return Some(v);
+        }
+        self.enums.get(&ty)
+    }
+
+    #[inline]
+    pub fn is_union(&self, ty: TyId) -> bool {
+        if let Some(base) = self.base_for(ty)
+            && base.unions.contains(&ty)
+        {
+            return true;
+        }
+        self.unions.contains(&ty)
+    }
+
+    #[inline]
+    pub fn vector_layout(&self, ty: TyId) -> Option<VectorLayout> {
+        if let Some(base) = self.base_for(ty)
+            && let Some(v) = base.vectors.get(&ty)
+        {
+            return Some(*v);
+        }
+        self.vectors.get(&ty).copied()
+    }
+
+    #[inline]
+    pub fn intern_shape(&mut self, shape: TypeShape) -> TyId {
+        if let Some(base) = &self.base
+            && let Some(id) = base.table.lookup(&shape)
+        {
+            return id;
+        }
+        let local = self.table.intern(shape);
+        TyId(self.base_len + local.0)
+    }
+
     /// A producer-certified constraint, not proof that any particular node is
     /// initialized or valid. Union/MaybeUninit representations never inherit it.
     pub fn record_scalar_validity(&mut self, ty: TyId, validity: ScalarValidity) {
-        assert!(!self.unions.contains(&ty));
+        assert!(!self.is_union(ty));
         self.scalar_validity.insert(ty, validity);
     }
 
     pub fn scalar_validity(&self, ty: TyId) -> Option<ScalarValidity> {
+        if let Some(base) = self.base_for(ty) {
+            return (!base.unions.contains(&ty))
+                .then(|| base.scalar_validity.get(&ty).copied())
+                .flatten();
+        }
         (!self.unions.contains(&ty))
             .then(|| self.scalar_validity.get(&ty).copied())
             .flatten()
@@ -489,27 +628,21 @@ impl RecordedTypes {
     }
 
     pub fn semantic_aggregate(&self, ty: TyId) -> Option<&SemanticAggregate> {
+        if let Some(base) = self.base_for(ty) {
+            return base.semantic_aggregates.get(&ty);
+        }
         self.semantic_aggregates.get(&ty)
     }
 
     pub fn semantic_discriminants(&self, ty: TyId) -> Option<&[u128]> {
+        if let Some(base) = self.base_for(ty) {
+            return base.semantic_discriminants.get(&ty).map(Vec::as_slice);
+        }
         self.semantic_discriminants.get(&ty).map(Vec::as_slice)
     }
 
     pub fn semantic(&self) -> SemanticTypes<'_> {
-        SemanticTypes {
-            table: &self.table,
-            aggregates: &self.semantic_aggregates,
-            discriminants: &self.semantic_discriminants,
-            inhabited_variants: &self.semantic_inhabited_variants,
-            unions: &self.unions,
-            maybe_uninit: &self.maybe_uninit,
-            unsized_types: &self.unsized_types,
-            thin_unsized: &self.thin_unsized,
-            static_slice_tails: &self.static_slice_tails,
-            ordering: &self.ordering,
-            vectors: &self.vectors,
-        }
+        SemanticTypes { types: self }
     }
 
     pub fn record_union(&mut self, ty: TyId, fields: Vec<FieldLayout>) {
@@ -524,7 +657,7 @@ impl RecordedTypes {
     }
 
     pub fn field(&self, ty: TyId, variant: Option<u32>, index: u32) -> Option<FieldLayout> {
-        let layout = self.aggregates.get(&ty)?;
+        let layout = self.aggregate(ty)?;
         let fields = match variant {
             Some(variant) => layout.variants.get(variant as usize)?,
             None => &layout.fields,
@@ -533,35 +666,48 @@ impl RecordedTypes {
     }
 
     pub fn intern(&mut self, shape: TypeShape, layout: Option<SizeAlign>) -> TyId {
+        if let Some(base) = &self.base
+            && let Some(id) = base.table.lookup(&shape)
+        {
+            return id;
+        }
         let layout = layout.or_else(|| {
             matches!(shape, TypeShape::PlaceAddress { .. })
                 .then_some(SizeAlign { size: 8, align: 8 })
         });
-        let ty = self.table.intern(shape);
-        let index = ty.0 as usize;
+        let local = self.table.intern(shape);
+        let index = local.0 as usize;
         if self.layouts.len() <= index {
             self.layouts.resize(index + 1, None);
         }
         if self.layouts[index].is_none() {
             self.layouts[index] = layout;
         }
-        ty
+        TyId(self.base_len + local.0)
     }
 }
 
 impl TypeOracle for RecordedTypes {
+    #[inline]
     fn shape(&self, ty: TyId) -> &TypeShape {
-        self.table.shape(ty)
+        if let Some(base) = self.base_for(ty) {
+            return base.table.shape(ty);
+        }
+        self.table.shape(TyId(ty.0 - self.base_len))
     }
 
     fn size_align(&self, ty: TyId) -> Option<SizeAlign> {
-        if let Some(sa) = self.layouts.get(ty.0 as usize).copied().flatten() {
+        if let Some(base) = self.base_for(ty) {
+            return base.size_align(ty);
+        }
+        let local_idx = (ty.0 - self.base_len) as usize;
+        if let Some(sa) = self.layouts.get(local_idx).copied().flatten() {
             return Some(sa);
         }
         // Fallback for primitive shapes interned directly into `self.table` without explicit
         // `layouts` entry so narrow primitives (e.g. `bool`, `u8`, `u16`, `u32`) NEVER silently
         // default to 8 bytes in downstream codegen!
-        match self.table.shape(ty) {
+        match self.shape(ty) {
             TypeShape::Unit | TypeShape::Never => Some(SizeAlign { size: 0, align: 1 }),
             TypeShape::Bool => Some(SizeAlign { size: 1, align: 1 }),
             TypeShape::Char => Some(SizeAlign { size: 4, align: 4 }),
@@ -585,7 +731,45 @@ impl TypeOracle for RecordedTypes {
     }
 
     fn describe(&self, ty: TyId) -> String {
-        self.table.display(ty).to_string()
+        if let Some(base) = self.base_for(ty) {
+            return base.table.display(ty).to_string();
+        }
+        match self.shape(ty) {
+            TypeShape::PlaceAddress { pointee } => format!("addr({})", self.describe(*pointee)),
+            TypeShape::Reference {
+                mutability,
+                pointee,
+            } => {
+                let m = if *mutability == crate::Mutability::Mut {
+                    "mut "
+                } else {
+                    ""
+                };
+                format!("&{m}{}", self.describe(*pointee))
+            }
+            TypeShape::RawPointer {
+                mutability,
+                pointee,
+            } => {
+                let m = if *mutability == crate::Mutability::Mut {
+                    "mut"
+                } else {
+                    "const"
+                };
+                format!("*{m} {}", self.describe(*pointee))
+            }
+            TypeShape::Slice { element } => format!("[{}]", self.describe(*element)),
+            TypeShape::Array { element, length } => format!("[{}; {length}]", self.describe(*element)),
+            TypeShape::Tuple(elems) => {
+                let parts: Vec<String> = elems.iter().map(|&e| self.describe(e)).collect();
+                if parts.len() == 1 {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                }
+            }
+            _ => self.table.display(TyId(ty.0 - self.base_len)).to_string(),
+        }
     }
 }
 

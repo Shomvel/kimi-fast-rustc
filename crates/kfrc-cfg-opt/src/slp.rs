@@ -183,7 +183,6 @@ fn is_mem_write_or_barrier(op: Opcode) -> bool {
         op,
         Opcode::Store
             | Opcode::CopyBytes
-            | Opcode::Fence
             | Opcode::Escape
             | Opcode::Call
             | Opcode::CallIndirect
@@ -739,7 +738,6 @@ mod tests {
             align: 16,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let s_b = f.add_slot(StackSlotDecl {
             ty: u32_ty,
@@ -747,7 +745,6 @@ mod tests {
             align: 16,
             alias: AliasDomain::local(1),
             is_indirect_ret: false,
-            name: None,
         });
         let s_dst = f.add_slot(StackSlotDecl {
             ty: u32_ty,
@@ -755,7 +752,6 @@ mod tests {
             align: 16,
             alias: AliasDomain::local(2),
             is_indirect_ret: false,
-            name: None,
         });
         let pa = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_a.0, 0, 0), ptr_ty, ValueFact::NonNull);
         let pb = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_b.0, 0, 0), ptr_ty, ValueFact::NonNull);

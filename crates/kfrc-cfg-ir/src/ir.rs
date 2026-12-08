@@ -54,8 +54,6 @@ pub mod inst_flags {
     pub const PINNED: u8 = 1 << 1;
     /// Integer operation is signed (for Div/Rem/Shr/Cmp/SExt).
     pub const SIGNED: u8 = 1 << 2;
-    /// Instruction belongs to a cold path (panic/unwind/bounds-fail).
-    pub const COLD: u8 = 1 << 3;
 }
 
 /// All semantic (S-IR) and layout-ready (L-IR) opcodes. Fits in 1 byte.
@@ -133,8 +131,6 @@ pub enum Opcode {
     Store = 34,
     /// Non-overlapping typed copy (`aux` = elem_size, `extra[a..a+3]` = `[dst, src, count]`).
     CopyBytes = 35,
-    /// Memory ordering / atomic fence (`aux` = ordering tag); pinned barrier in CFG.
-    Fence = 36,
     /// Explicit escape marker: records that domain `rec.alias` escapes to `SharedUnknown`.
     Escape = 37,
     /// Semantic bounds check: traps if unsigned `a >= b` (index `a`, len `b`).
@@ -195,7 +191,6 @@ impl Opcode {
                 | Self::Store
                 | Self::CopyBytes
                 | Self::SimdWide
-                | Self::Fence
                 | Self::Escape
                 | Self::BoundsCheck
                 | Self::Assume
@@ -280,11 +275,6 @@ impl InstRec {
     }
 
     #[inline]
-    pub fn inc_use(&mut self) {
-        self.uses = self.uses.saturating_add(1);
-    }
-
-    #[inline]
     pub fn dec_use(&mut self) {
         if self.uses < u8::MAX {
             self.uses = self.uses.saturating_sub(1);
@@ -300,14 +290,10 @@ pub enum ValueFact {
     Unknown,
     /// Exact constant scalar bits.
     Const(u64),
-    /// Signed inclusive integer range `[min, max]`.
-    SignedRange { min: i64, max: i64 },
     /// Unsigned inclusive integer range `[min, max]`.
     UnsignedRange { min: u64, max: u64 },
     /// Enum value is statically known to hold this active variant index.
     KnownVariant(u32),
-    /// Slice value is statically known to have this length `ValueId`.
-    SliceLength(ValueId),
     /// Pointer or reference is proven non-null.
     NonNull,
 }
@@ -321,7 +307,6 @@ pub struct StackSlotDecl {
     pub align: u32,
     pub alias: AliasDomain,
     pub is_indirect_ret: bool,
-    pub name: Option<String>,
 }
 
 /// Exact compiler-synthesized atomic intrinsic identity (set only by the frontend
@@ -352,12 +337,7 @@ pub struct CalleeDecl {
 pub enum CallingConv {
     #[default]
     SysV,
-    /// Internal crate-local fast convention: multi-word aggregates passed/returned in
-    /// up to 4 GPRs (`rax, rdx, rcx, r8`) instead of forced SysV indirect stack spills.
-    InternalFast,
-    /// Specialized internal convention for `Result<T, E>`-shaped returns:
-    /// hot `Ok` payload in `rax`/`rdx`, discriminant tag in `rcx` (0 = Ok, 1 = Err),
-    /// cold `Err` payload written only on error path.
+    /// Specialized internal convention for `Result<T, E>`-shaped returns.
     DualChannelResult {
         ok_variant: u32,
         err_variant: u32,
@@ -580,17 +560,14 @@ pub struct FuncFlags(pub u16);
 impl FuncFlags {
     pub const EMPTY: Self = Self(0);
     pub const HAS_LOOPS: u16 = 1 << 0;
-    pub const HAS_SLOTS: u16 = 1 << 1;
-    pub const HAS_MEMOPS: u16 = 1 << 2;
-    pub const HAS_COPY_BYTES: u16 = 1 << 3;
-    pub const HAS_CALLS: u16 = 1 << 4;
-    pub const HAS_I128: u16 = 1 << 5;
-    pub const HAS_FLOAT: u16 = 1 << 6;
-    pub const HAS_SIMD: u16 = 1 << 7;
-    pub const HAS_HEAP_OPS: u16 = 1 << 8;
-    pub const HAS_BOUNDS_CHECK: u16 = 1 << 9;
-    pub const HAS_AGGREGATES: u16 = 1 << 10;
-    pub const HAS_SWITCH: u16 = 1 << 11;
+    pub const HAS_COPY_BYTES: u16 = 1 << 1;
+    pub const HAS_I128: u16 = 1 << 2;
+    pub const HAS_SIMD: u16 = 1 << 3;
+    pub const HAS_HEAP_OPS: u16 = 1 << 4;
+    pub const HAS_BOUNDS_CHECK: u16 = 1 << 5;
+    pub const HAS_CALLS: u16 = 1 << 6;
+    pub const HAS_SWITCH: u16 = 1 << 7;
+    pub const HAS_MEMOPS: u16 = 1 << 8;
 
     #[inline]
     pub const fn has(self, bit: u16) -> bool {
@@ -642,34 +619,27 @@ impl Function {
         }
     }
 
-    /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions and terminators.
+    /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions.
     pub fn compute_flags(&self) -> FuncFlags {
         let mut flags = FuncFlags::EMPTY;
         if self.has_loops {
             flags.set(FuncFlags::HAS_LOOPS);
         }
-        if !self.slots.is_empty() {
-            flags.set(FuncFlags::HAS_SLOTS);
-        }
         for &pv in &self.param_values {
             if matches!(
-                self.types.table.shape(self.ty(pv)),
+                self.types.shape(self.ty(pv)),
                 TypeShape::Int { width, .. } if width.bits(64) == 128
             ) {
                 flags.set(FuncFlags::HAS_I128);
             }
         }
         for block in &self.blocks {
-            if matches!(block.term, Terminator::Switch { .. }) {
-                flags.set(FuncFlags::HAS_SWITCH);
-            }
             for &pv in &block.params {
-                match self.types.table.shape(self.ty(pv)) {
-                    TypeShape::Int { width, .. } if width.bits(64) == 128 => {
-                        flags.set(FuncFlags::HAS_I128);
-                    }
-                    TypeShape::Float { .. } => flags.set(FuncFlags::HAS_FLOAT),
-                    _ => {}
+                if matches!(
+                    self.types.shape(self.ty(pv)),
+                    TypeShape::Int { width, .. } if width.bits(64) == 128
+                ) {
+                    flags.set(FuncFlags::HAS_I128);
                 }
             }
             for &v in &block.insts {
@@ -678,35 +648,23 @@ impl Function {
                     continue;
                 }
                 match rec.op {
-                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
-                    Opcode::CopyBytes => {
-                        flags.set(FuncFlags::HAS_MEMOPS);
-                        flags.set(FuncFlags::HAS_COPY_BYTES);
-                    }
-                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
-                    Opcode::FloatIntrinsic => flags.set(FuncFlags::HAS_FLOAT),
-                    Opcode::Simd128 => flags.set(FuncFlags::HAS_SIMD),
-                    Opcode::SimdWide => {
-                        flags.set(FuncFlags::HAS_SIMD);
-                        flags.set(FuncFlags::HAS_MEMOPS);
-                    }
+                    Opcode::CopyBytes => flags.set(FuncFlags::HAS_COPY_BYTES),
+                    Opcode::Simd128 | Opcode::SimdWide => flags.set(FuncFlags::HAS_SIMD),
                     Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
                     Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
-                    Opcode::MakeAggregate
-                    | Opcode::Field
-                    | Opcode::UpdateField
-                    | Opcode::MakeVariant
-                    | Opcode::Discriminant
-                    | Opcode::VariantPayload => flags.set(FuncFlags::HAS_AGGREGATES),
+                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
+                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
                     _ => {}
                 }
-                match self.types.table.shape(self.ty(v)) {
-                    TypeShape::Int { width, .. } if width.bits(64) == 128 => {
-                        flags.set(FuncFlags::HAS_I128);
-                    }
-                    TypeShape::Float { .. } => flags.set(FuncFlags::HAS_FLOAT),
-                    _ => {}
+                if matches!(
+                    self.types.shape(self.ty(v)),
+                    TypeShape::Int { width, .. } if width.bits(64) == 128
+                ) {
+                    flags.set(FuncFlags::HAS_I128);
                 }
+            }
+            if matches!(block.term, Terminator::Switch { .. }) {
+                flags.set(FuncFlags::HAS_SWITCH);
             }
         }
         flags
@@ -821,6 +779,24 @@ impl Function {
         id
     }
 
+    /// Append a new entry parameter, keeping `param_values`, `param_tys`, and `deref_args` in sync.
+    #[inline]
+    pub fn add_param(&mut self, ty: TyId, fact: ValueFact, deref_bytes: u32) -> ValueId {
+        let idx = self.param_values.len() as u32;
+        let id = self.alloc_inst(
+            InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
+            ty,
+            fact,
+        );
+        self.param_values.push(id);
+        self.param_tys.push(ty);
+        if !self.deref_args.is_empty() || deref_bytes > 0 {
+            self.deref_args.resize(idx as usize, 0);
+            self.deref_args.push(deref_bytes);
+        }
+        id
+    }
+
     #[inline]
     pub fn inst(&self, v: ValueId) -> InstRec {
         self.insts[v.index()]
@@ -859,8 +835,7 @@ impl Function {
             | Opcode::Const
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::Fence => {}
+            | Opcode::SlotAddr => {}
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp
@@ -911,11 +886,116 @@ impl Function {
         }
     }
 
+    /// Rewrite every operand `ValueId` referenced by instruction `v` in place.
+    /// Single source of truth mirroring `for_each_operand`.
+    pub fn remap_inst_operands(&mut self, v: ValueId, mut f: impl FnMut(ValueId) -> ValueId) {
+        let mut rec = self.insts[v.index()];
+        match rec.op {
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::SymbolAddr
+            | Opcode::TlsAddr
+            | Opcode::SlotAddr => return,
+            Opcode::Copy
+            | Opcode::Opaque
+            | Opcode::UnaryOp
+            | Opcode::Cast
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::FieldAddr
+            | Opcode::Load
+            | Opcode::Escape
+            | Opcode::Assume
+            | Opcode::ExtractWord => {
+                rec.a = f(ValueId(rec.a)).0;
+            }
+            Opcode::BinOp
+            | Opcode::CheckedBinOp
+            | Opcode::UpdateField
+            | Opcode::MakeSlice
+            | Opcode::IndexAddr
+            | Opcode::Store
+            | Opcode::BoundsCheck
+            | Opcode::HeapAlloc
+            | Opcode::HeapFree
+            | Opcode::PackWords => {
+                rec.a = f(ValueId(rec.a)).0;
+                rec.b = f(ValueId(rec.b)).0;
+            }
+            Opcode::Select => {
+                rec.aux = f(ValueId(rec.aux)).0;
+                rec.a = f(ValueId(rec.a)).0;
+                rec.b = f(ValueId(rec.b)).0;
+            }
+            Opcode::IntIntrinsic
+            | Opcode::FloatIntrinsic
+            | Opcode::Simd128
+            | Opcode::SimdWide
+            | Opcode::MakeAggregate
+            | Opcode::MakeVariant
+            | Opcode::CopyBytes
+            | Opcode::Call
+            | Opcode::CallIndirect => {
+                let start = rec.a as usize;
+                let end = start + rec.b as usize;
+                for slot in &mut self.extra[start..end] {
+                    *slot = f(ValueId(*slot)).0;
+                }
+                return;
+            }
+        }
+        self.insts[v.index()] = rec;
+    }
+
+    /// Rewrite every operand `ValueId` referenced by block `bb`'s terminator (and its edge args).
+    pub fn remap_term_operands(&mut self, bb: BlockId, mut f: impl FnMut(ValueId) -> ValueId) {
+        let block = &mut self.blocks[bb.index()];
+        match &mut block.term {
+            Terminator::Branch { cond, .. } => *cond = f(*cond),
+            Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
+            Terminator::Return(Some(v)) => *v = f(*v),
+            _ => {}
+        }
+        let edge_args = &mut self.edge_args;
+        block.term.for_each_target(|t| {
+            let s = t.args.start as usize;
+            let e = s + t.args.len as usize;
+            for arg in &mut edge_args[s..e] {
+                if arg.is_valid() {
+                    *arg = f(*arg);
+                }
+            }
+        });
+    }
+
+    /// Rewrite every operand across all live instructions, terminators, and edge arguments.
+    pub fn remap_all_operands(&mut self, mut f: impl FnMut(ValueId) -> ValueId) {
+        for i in 0..self.insts.len() {
+            if !self.insts[i].is_dead() {
+                self.remap_inst_operands(ValueId(i as u32), &mut f);
+            }
+        }
+        for arg in &mut self.edge_args {
+            if arg.is_valid() {
+                *arg = f(*arg);
+            }
+        }
+        for block in &mut self.blocks {
+            match &mut block.term {
+                Terminator::Branch { cond, .. } => *cond = f(*cond),
+                Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
+                Terminator::Return(Some(v)) => *v = f(*v),
+                _ => {}
+            }
+        }
+    }
+
     /// Recompute exact saturating 1-byte use counts for all live instructions and terminators.
     pub fn recompute_uses(&mut self) {
-        for rec in &mut self.insts {
-            rec.uses = 0;
-        }
         let rpo = self.compute_rpo();
         let mut counts = vec![0u8; self.insts.len()];
         for &bb in &rpo {
@@ -1038,9 +1118,10 @@ impl Function {
         }
         self.has_loops = has_loops;
 
+        let preds = self.predecessors();
+
         // Mark natural loop bodies by walking predecessors from back-edge tail to header.
         if has_loops {
-            let preds = self.predecessors();
             for (tail, header) in back_edges {
                 let mut in_loop = vec![false; self.blocks.len()];
                 in_loop[header.index()] = true;
@@ -1066,7 +1147,6 @@ impl Function {
         }
 
         // 2. Flow-sensitive escape dataflow (monotone bitwise OR over RPO until fixpoint).
-        let preds = self.predecessors();
         for b in &mut self.blocks {
             b.escape_in = EscapeState::EMPTY;
             b.escape_out = EscapeState::EMPTY;
@@ -1246,23 +1326,32 @@ impl Function {
     }
 
     /// Return the integer bit-width and signedness of a scalar `TyId`, if applicable.
+    /// Scalar integer/pointer width in bits and signedness, if `ty` is a scalar integer/pointer.
     pub fn scalar_int_info(&self, ty: TyId) -> Option<(u8, bool)> {
-        match self.types.table.shape(ty) {
-            TypeShape::Bool => Some((1, false)),
-            TypeShape::Char => Some((32, false)),
-            TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),
-            TypeShape::Reference { .. }
-            | TypeShape::RawPointer { .. }
-            | TypeShape::PlaceAddress { .. } => {
-                if self.types.semantic().is_product(ty) {
-                    None
-                } else {
-                    Some((64, false))
-                }
-            }
-            _ => None,
-        }
+        scalar_int_info_in(&self.types, ty)
     }
+}
+
+/// Scalar integer/pointer width in bits and signedness from a `RecordedTypes` table.
+pub fn scalar_int_info_in(types: &RecordedTypes, ty: TyId) -> Option<(u8, bool)> {
+    match types.shape(ty) {
+        TypeShape::Bool => Some((1, false)),
+        TypeShape::Char => Some((32, false)),
+        TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),
+        TypeShape::Reference { .. }
+        | TypeShape::RawPointer { .. }
+        | TypeShape::PlaceAddress { .. } => {
+            if types.semantic().is_product(ty) {
+                None
+            } else {
+                Some((64, false))
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Function {
 }
 
 /// Cooper-Harvey-Kennedy fast iterative dominator tree over RPO blocks.
@@ -1423,7 +1512,8 @@ pub fn decode_binop(raw: u32) -> BinaryOp {
         24 => BinaryOp::Ge,
         25 => BinaryOp::Gt,
         26 => BinaryOp::Cmp,
-        _ => BinaryOp::Offset,
+        27 => BinaryOp::Offset,
+        other => unreachable!("invalid encoded BinaryOp tag {other}"),
     }
 }
 
@@ -1439,7 +1529,8 @@ pub fn decode_unop(raw: u32) -> UnaryOp {
     match raw {
         0 => UnaryOp::Not,
         1 => UnaryOp::Neg,
-        _ => UnaryOp::PtrMetadata,
+        2 => UnaryOp::PtrMetadata,
+        other => unreachable!("invalid encoded UnaryOp tag {other}"),
     }
 }
 
@@ -1463,7 +1554,8 @@ pub fn decode_cast(raw: u32) -> CastKind {
         3 => CastKind::FloatToFloat,
         4 => CastKind::PtrToPtr,
         5 => CastKind::Transmute,
-        _ => CastKind::Other,
+        6 => CastKind::Other,
+        other => unreachable!("invalid encoded CastKind tag {other}"),
     }
 }
 
@@ -1501,7 +1593,8 @@ pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
         10 => FloatIntrinsic::Minimum,
         11 => FloatIntrinsic::Maximum,
         12 => FloatIntrinsic::Fma,
-        _ => FloatIntrinsic::FloatToIntUnchecked,
+        13 => FloatIntrinsic::FloatToIntUnchecked,
+        other => unreachable!("invalid encoded FloatIntrinsic tag {other}"),
     }
 }
 
@@ -1511,7 +1604,8 @@ pub fn encode_simd128(op: Simd128Op) -> u32 {
 }
 
 pub fn decode_simd128(raw: u32) -> Simd128Op {
-    Simd128Op::from_payload(raw).unwrap_or(Simd128Op::BitAnd)
+    Simd128Op::from_payload(raw)
+        .unwrap_or_else(|| unreachable!("invalid encoded Simd128Op payload {raw}"))
 }
 
 #[inline]
@@ -1522,7 +1616,9 @@ pub fn encode_simd_wide(is_512: bool, op: Simd128Op) -> u32 {
 #[inline]
 pub fn decode_simd_wide(raw: u32) -> (bool, Simd128Op) {
     let is_512 = (raw >> 16) != 0;
-    let op = Simd128Op::from_payload(raw & 0xFFFF).unwrap_or(Simd128Op::BitAnd);
+    let payload = raw & 0xFFFF;
+    let op = Simd128Op::from_payload(payload)
+        .unwrap_or_else(|| unreachable!("invalid encoded SimdWide payload {payload}"));
     (is_512, op)
 }
 

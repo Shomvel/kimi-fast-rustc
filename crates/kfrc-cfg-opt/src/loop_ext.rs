@@ -54,7 +54,6 @@ fn for_each_inst_use(func: &Function, v: ValueId, mut f: impl FnMut(ValueId)) {
         | Opcode::SlotAddr
         | Opcode::SymbolAddr
         | Opcode::TlsAddr
-        | Opcode::Fence
         | Opcode::Escape => {}
         Opcode::Copy
         | Opcode::Opaque
@@ -156,7 +155,6 @@ fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: ValueId, to: V
         | Opcode::SlotAddr
         | Opcode::SymbolAddr
         | Opcode::TlsAddr
-        | Opcode::Fence
         | Opcode::Escape => {}
         Opcode::Copy
         | Opcode::Opaque
@@ -1177,7 +1175,6 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
                 | Opcode::SlotAddr
                 | Opcode::SymbolAddr
                 | Opcode::TlsAddr
-                | Opcode::Fence
                 | Opcode::Escape => rec,
                 Opcode::Copy
                 | Opcode::Opaque
@@ -1449,7 +1446,6 @@ mod tests {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let base = f.append_inst(
             bb0,

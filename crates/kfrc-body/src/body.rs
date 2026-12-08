@@ -239,6 +239,14 @@ pub enum BinaryOp {
     Offset,
 }
 
+impl BinaryOp {
+    /// Returns true if this binary operation can trap (e.g. `#DE` on divide-by-zero or overflow).
+    #[inline]
+    pub const fn may_trap(self) -> bool {
+        matches!(self, Self::Div | Self::DivExact | Self::Rem)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Not,
@@ -282,7 +290,7 @@ pub enum AggregateKind {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IntegerIntrinsic {
     BitCount {
         kind: BitCountKind,
@@ -308,14 +316,14 @@ impl IntegerIntrinsic {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BitCountKind {
     Ones,
     LeadingZeros,
     TrailingZeros,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FunnelDirection {
     Left,
     Right,
@@ -609,20 +617,6 @@ impl Simd128Op {
 
     pub fn is_shift_i32(self) -> bool {
         matches!(self, Self::Shl32)
-    }
-
-    pub fn helper_symbol(self) -> Option<&'static str> {
-        match self {
-            Self::Pshufb => Some("__kfrc_pshufb_128"),
-            Self::Pclmul00 => Some("__kfrc_pclmul_00"),
-            Self::Pclmul01 => Some("__kfrc_pclmul_01"),
-            Self::Pclmul10 => Some("__kfrc_pclmul_10"),
-            Self::Pclmul11 => Some("__kfrc_pclmul_11"),
-            Self::PsadBw => Some("__kfrc_psadbw_128"),
-            Self::PmaddUbSw => Some("__kfrc_pmaddubsw_128"),
-            Self::PmaddWd => Some("__kfrc_pmaddwd_128"),
-            _ => None,
-        }
     }
 }
 

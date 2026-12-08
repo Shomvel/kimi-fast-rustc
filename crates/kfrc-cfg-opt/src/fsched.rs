@@ -16,7 +16,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use kfrc_body::{BinaryOp, FloatIntrinsic, TypeOracle};
+use kfrc_body::{BinaryOp, FloatIntrinsic};
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, DomTree, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop,
     decode_float_intrinsic,
@@ -44,7 +44,6 @@ fn for_each_inst_operand(func: &Function, v: ValueId, mut f: impl FnMut(ValueId)
         | Opcode::SlotAddr
         | Opcode::SymbolAddr
         | Opcode::TlsAddr
-        | Opcode::Fence
         | Opcode::Escape => {}
         Opcode::Copy
         | Opcode::Opaque
@@ -179,7 +178,6 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         | Opcode::Load
         | Opcode::Store
         | Opcode::CopyBytes
-        | Opcode::Fence
         | Opcode::Escape
         | Opcode::BoundsCheck
         | Opcode::Assume

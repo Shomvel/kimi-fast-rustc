@@ -1,10 +1,15 @@
 //! Direct native x86-64 code generation backend (zero Cranelift/LLVM middle layer).
 
+#![forbid(unsafe_code)]
+
 pub mod asm;
 pub mod encode;
+pub mod eval;
 pub mod isel;
+pub mod mir;
 pub mod regalloc;
 pub mod runtime;
+mod shrink_wrap;
 pub mod wimmer;
 
 use kfrc_body::EncodedFunction;

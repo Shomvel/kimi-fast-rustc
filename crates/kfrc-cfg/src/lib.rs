@@ -6,10 +6,14 @@
 //! - [`kfrc_cfg_x64`] (`codegen`, `runtime`): direct native x86-64 instruction selection,
 //!   register allocation, binary encoding, and runtime stubs.
 
+#![forbid(unsafe_code)]
+
 pub use kfrc_cfg_ir::{PassEnv, alias, build, dump, eval, ir, summary, verify};
 pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;
 pub use kfrc_cfg_x64::runtime;
+
+pub mod pipeline;
 
 /// Layout and calling-convention lowering with post-layout CFG cleanup wired to `kfrc-cfg-opt`.
 pub mod abi {
@@ -97,7 +101,7 @@ pub fn compile_body(body: &Body, cfg: OptConfig) -> Result<CompiledOutput, Compi
 }
 
 fn should_verify() -> bool {
-    cfg!(debug_assertions) || std::env::var("KFRC_VERIFY").as_deref() == Ok("1")
+    kfrc_cfg_ir::PassEnv::get().should_verify()
 }
 
 /// Compile a single `Body` with crate-wide callee summaries, internal ABI eligibility,

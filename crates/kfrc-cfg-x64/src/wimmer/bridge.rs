@@ -477,7 +477,7 @@ fn fuse_add_carry_adc(mfunc: &mut MFunc) {
                     continue;
                 }
             }
-            out.push(std::mem::replace(&mut blk.insts[i], MInst::Nop));
+            out.push(std::mem::replace(&mut blk.insts[i], MInst::Trap));
             i += 1;
         }
         blk.insts = out;
@@ -2181,9 +2181,7 @@ fn push_inst_operands(
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::MovVecWide { .. }
-        | MInst::VZeroUpper
-        | MInst::Trap
-        | MInst::Nop => (0, NO_CLOBBER),
+        | MInst::Trap => (0, NO_CLOBBER),
     }
 }
 
@@ -2399,9 +2397,7 @@ fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::MovVecWide { .. }
-        | MInst::VZeroUpper
-        | MInst::Trap
-        | MInst::Nop => {}
+        | MInst::Trap => {}
         MInst::AluRM { .. } | MInst::ParallelCopy(_) => unreachable!(),
     }
     let _ = k;
@@ -2515,13 +2511,11 @@ fn visit_inst_uses(inst: &MInst, mut f: impl FnMut(Reg)) {
         | MInst::FloatUnaryXmm { .. }
         | MInst::Simd128Xmm { .. }
         | MInst::MovVecWide { .. }
-        | MInst::VZeroUpper
         | MInst::Jmp { .. }
         | MInst::Jcc { .. }
         | MInst::Ret { .. }
         | MInst::MFence
-        | MInst::Trap
-        | MInst::Nop => {}
+        | MInst::Trap => {}
     }
 }
 

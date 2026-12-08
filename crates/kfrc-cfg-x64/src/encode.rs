@@ -11,8 +11,9 @@ use kfrc_body::{
     FloatIntrinsic, Simd128Op,
 };
 
-use kfrc_cfg_ir::abi::SYSV_ARG_REGS;
-use crate::isel::{AluOp, CondCode, MFunc, MInst, MemOp, PReg, Reg};
+pub use crate::eval::eval_machine;
+use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg, Reg};
+use crate::shrink_wrap::{ShrinkWrapPlan, detect_lightweight_shrink_wrap, remap_shrinkwrap_inst};
 
 /// Encode a register-allocated `MFunc` directly into x86-64 bytes + ELF relocations.
 pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
@@ -22,25 +23,19 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     // Omit the `%rbp` frame pointer completely whenever `total_frame_bytes == 0` and no
     // instruction references `%rbp` (e.g. stack-passed args) — saving 5-13B per zero-frame fn!
     let uses_rbp_mem = mfunc.blocks.iter().any(|b| {
-        b.insts.iter().any(|inst| match inst {
-            MInst::Load { mem, .. }
-            | MInst::AtomicLoad { mem, .. }
-            | MInst::LoadXmm128 { mem, .. }
-            | MInst::LoadVecWide { mem, .. }
-            | MInst::Store { mem, .. }
-            | MInst::AtomicStore { mem, .. }
-            | MInst::StoreXmm128 { mem, .. }
-            | MInst::StoreVecWide { mem, .. }
-            | MInst::StoreImm { mem, .. }
-            | MInst::Lea { mem, .. }
-            | MInst::CmpRM { mem, .. }
-            | MInst::CmpMI { mem, .. }
-            | MInst::AluRM { mem, .. } => {
-                mem.base == Reg::Phys(PReg::Rbp)
-                    || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
+        b.insts.iter().any(|inst| {
+            if matches!(inst, MInst::SlotAddr { .. }) {
+                return true;
             }
-            MInst::SlotAddr { .. } => true,
-            _ => false,
+            let mut found = false;
+            inst.for_each_mem_op(|mem| {
+                if mem.base == Reg::Phys(PReg::Rbp)
+                    || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
+                {
+                    found = true;
+                }
+            });
+            found
         })
     });
     let uses_wide_vec = mfunc.blocks.iter().any(|b| {
@@ -52,7 +47,6 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     | MInst::StoreVecWide { .. }
                     | MInst::MovVecWide { .. }
                     | MInst::SimdWideXmm { .. }
-                    | MInst::VZeroUpper
             )
         })
     });
@@ -108,19 +102,22 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     let mut fixups: Vec<(usize, u32, usize, bool)> = Vec::new();
     let mut jump_tables: Vec<(usize, Vec<u32>)> = Vec::new();
 
+    let aligned_frame_sub_bytes = {
+        let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
+        if (mfunc.total_frame_bytes + pushed_bytes).is_multiple_of(16) {
+            mfunc.total_frame_bytes
+        } else {
+            mfunc.total_frame_bytes + 8
+        }
+    };
+
     let emit_epilogue_body = |bytes: &mut Vec<u8>, is_tail: bool| {
         if needs_rbp_frame {
-            let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
-            let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
-                mfunc.total_frame_bytes
-            } else {
-                mfunc.total_frame_bytes + 8
-            };
             for &cs in mfunc.used_callee_saved.iter().rev() {
                 emit_pop(bytes, cs);
             }
-            if sub_bytes > 0 {
-                emit_add_rsp_imm(bytes, sub_bytes as i32);
+            if aligned_frame_sub_bytes > 0 {
+                emit_add_rsp_imm(bytes, aligned_frame_sub_bytes as i32);
             }
             emit_pop(bytes, PReg::Rbp);
         } else {
@@ -170,99 +167,59 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
     }
 
-    loop {
-        bytes.clear();
-        relocations.clear();
-        label_offsets.clear();
-        fixups.clear();
-        jump_tables.clear();
-        let mut branch_idx = 0usize;
-        let mut rets_seen = 0usize;
-
-        let emit_prologue_body = |bytes: &mut Vec<u8>| {
-            if needs_rbp_frame {
-                emit_push(bytes, PReg::Rbp);
-                emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
-                let pushed_bytes = (mfunc.used_callee_saved.len() as u32) * 8;
-                let sub_bytes = if (mfunc.total_frame_bytes + pushed_bytes) % 16 == 0 {
-                    mfunc.total_frame_bytes
+    // Hoist loop-invariant per-block alignment, shrink-wrap remapped bb0, and flag-liveness tables
+    // out of the `rel8` branch-relaxation loop!
+    let block_want_align: Vec<Option<usize>> = mfunc
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, block)| {
+            if !align_loop_header[bi] {
+                return None;
+            }
+            let is_simd_loop = block.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    MInst::Simd128Xmm { .. }
+                        | MInst::LoadXmm128 { .. }
+                        | MInst::StoreXmm128 { .. }
+                        | MInst::SimdWideXmm { .. }
+                        | MInst::LoadVecWide { .. }
+                        | MInst::BroadcastVec256 { .. }
+                )
+            });
+            Some(
+                if is_simd_loop && block.loop_depth == max_loop_depth && block.insts.len() <= 24 {
+                    32usize
                 } else {
-                    mfunc.total_frame_bytes + 8
-                };
-                if sub_bytes > 0 {
-                    emit_sub_rsp_imm(bytes, sub_bytes as i32);
-                }
-                for &cs in &mfunc.used_callee_saved {
-                    emit_push(bytes, cs);
-                }
-            } else {
-                if has_cs {
-                    for &cs in &mfunc.used_callee_saved {
-                        emit_push(bytes, cs);
-                    }
-                }
-                if need_no_rbp_align {
-                    emit_push(bytes, PReg::Rax);
-                }
-            }
-        };
+                    16usize
+                },
+            )
+        })
+        .collect();
 
-        // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
-        if prologue_at_bi.is_none() {
-            emit_prologue_body(&mut bytes);
+    let sw_bb0_insts: Option<Vec<MInst>> = shrink_wrap.as_ref().and_then(|sw| {
+        if sw.sunk_entry_moves.is_empty() || mfunc.blocks.is_empty() {
+            return None;
         }
+        let skip = sw.sunk_entry_moves.len();
+        Some(
+            mfunc.blocks[0].insts[skip..]
+                .iter()
+                .map(|i| remap_shrinkwrap_inst(i, &sw.sunk_entry_moves))
+                .collect(),
+        )
+    });
 
-        for (bi, block) in mfunc.blocks.iter().enumerate() {
-            if align_loop_header[bi] {
-                let is_simd_loop = block.insts.iter().any(|i| {
-                    matches!(
-                        i,
-                        MInst::Simd128Xmm { .. }
-                            | MInst::LoadXmm128 { .. }
-                            | MInst::StoreXmm128 { .. }
-                            | MInst::SimdWideXmm { .. }
-                            | MInst::LoadVecWide { .. }
-                            | MInst::BroadcastVec256 { .. }
-                    )
-                });
-                let want_align =
-                    if is_simd_loop && block.loop_depth == max_loop_depth && block.insts.len() <= 24 {
-                        32usize
-                    } else {
-                        16usize
-                    };
-                let rem = bytes.len() & (want_align - 1);
-                if rem != 0 {
-                    let pad = want_align - rem;
-                    if pad <= 8 || block.loop_depth == max_loop_depth {
-                        emit_nop_padding(&mut bytes, pad);
-                    }
-                }
-            }
-            label_offsets.insert(block.label, bytes.len());
-            if prologue_at_bi == Some(bi) {
-                emit_prologue_body(&mut bytes);
-                if let Some(ref sw) = shrink_wrap {
-                    for &(cs, arg) in &sw.sunk_entry_moves {
-                        emit_mov_rr(&mut bytes, cs, arg);
-                    }
-                }
-            }
-            let sw_skip_prefix = if bi == 0 {
-                shrink_wrap.as_ref().map_or(0, |p| p.sunk_entry_moves.len())
-            } else {
-                0
-            };
-            let sw_remap_buf: Vec<MInst>;
+    let block_flags_live: Vec<Vec<bool>> = mfunc
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, block)| {
             let block_insts: &[MInst] = if bi == 0
-                && let Some(ref sw) = shrink_wrap
-                && !sw.sunk_entry_moves.is_empty()
+                && let Some(ref sw_insts) = sw_bb0_insts
             {
-                sw_remap_buf = block.insts[sw_skip_prefix..]
-                    .iter()
-                    .map(|i| remap_shrinkwrap_inst(i, &sw.sunk_entry_moves))
-                    .collect();
-                &sw_remap_buf
+                sw_insts
             } else {
                 &block.insts
             };
@@ -308,6 +265,73 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     _ => {}
                 }
             }
+            flags_live
+        })
+        .collect();
+
+    loop {
+        bytes.clear();
+        relocations.clear();
+        label_offsets.clear();
+        fixups.clear();
+        jump_tables.clear();
+        let mut branch_idx = 0usize;
+        let mut rets_seen = 0usize;
+
+        let emit_prologue_body = |bytes: &mut Vec<u8>| {
+            if needs_rbp_frame {
+                emit_push(bytes, PReg::Rbp);
+                emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
+                if aligned_frame_sub_bytes > 0 {
+                    emit_sub_rsp_imm(bytes, aligned_frame_sub_bytes as i32);
+                }
+                for &cs in &mfunc.used_callee_saved {
+                    emit_push(bytes, cs);
+                }
+            } else {
+                if has_cs {
+                    for &cs in &mfunc.used_callee_saved {
+                        emit_push(bytes, cs);
+                    }
+                }
+                if need_no_rbp_align {
+                    emit_push(bytes, PReg::Rax);
+                }
+            }
+        };
+
+        // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
+        if prologue_at_bi.is_none() {
+            emit_prologue_body(&mut bytes);
+        }
+
+        for (bi, block) in mfunc.blocks.iter().enumerate() {
+            if let Some(want_align) = block_want_align[bi] {
+                let rem = bytes.len() & (want_align - 1);
+                if rem != 0 {
+                    let pad = want_align - rem;
+                    if pad <= 8 || block.loop_depth == max_loop_depth {
+                        emit_nop_padding(&mut bytes, pad);
+                    }
+                }
+            }
+            label_offsets.insert(block.label, bytes.len());
+            if prologue_at_bi == Some(bi) {
+                emit_prologue_body(&mut bytes);
+                if let Some(ref sw) = shrink_wrap {
+                    for &(cs, arg) in &sw.sunk_entry_moves {
+                        emit_mov_rr(&mut bytes, cs, arg);
+                    }
+                }
+            }
+            let block_insts: &[MInst] = if bi == 0
+                && let Some(ref sw_insts) = sw_bb0_insts
+            {
+                sw_insts
+            } else {
+                &block.insts
+            };
+            let flags_live = &block_flags_live[bi];
             for (inst_idx, inst) in block_insts.iter().enumerate() {
                 match inst {
                 MInst::MovImm { dst, imm } => {
@@ -427,27 +451,25 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                             op,
                             AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul
                         );
-                        // Handle `Sub` when `d == r && l == R11` without clobbering `R11`:
-                        // `sub r11, d; mov d, r11` computes `l - r` in 2 instructions with zero clobber!
-                        if *op == AluOp::Sub && d == r && l == PReg::R11 {
-                            emit_alu_rr_w(&mut bytes, rex_w, 0x29, PReg::R11, d);
-                            emit_mov_rr_w(&mut bytes, rex_w, d, PReg::R11);
+                        // Handle `Sub` when `d == r && d != l` without using `R11` as a scratch
+                        // (which previously clobbered `r` whenever `d == r == R11`!).
+                        // `neg d; add d, l` computes `l - r (mod 2^W)` in 2 instructions with zero
+                        // scratch clobber (works for `d == r == R11`, `l == R11`, and general regs).
+                        if *op == AluOp::Sub && d == r && d != l {
+                            emit_rex(&mut bytes, rex_w, 0, 0, d as u8);
+                            bytes.push(0xF7);
+                            bytes.push(modrm(3, 3, d as u8)); // neg d
+                            emit_alu_rr_w(&mut bytes, rex_w, 0x01, d, l); // add d, l
                         } else {
                             // For commutative ops when `d == r && d != l`, execute `op d, l` directly
                             // (3 bytes instead of `mov r11, r; mov d, l; op d, r11` = 9 bytes!)!
                             let rhs_reg = if is_comm && d == r && d != l {
                                 l
                             } else {
-                                let rr = if d == r && d != l {
-                                    emit_mov_rr(&mut bytes, PReg::R11, r);
-                                    PReg::R11
-                                } else {
-                                    r
-                                };
                                 if d != l {
                                     emit_mov_rr_w(&mut bytes, rex_w, d, l);
                                 }
-                                rr
+                                r
                             };
                             match op {
                                 AluOp::Add => emit_alu_rr_w(&mut bytes, rex_w, 0x01, d, rhs_reg),
@@ -1254,9 +1276,22 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     } else if d == l {
                         emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
                     } else if d == r {
-                        emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, r);
-                        emit_mov_rr_w(&mut bytes, rex_w, d, l);
-                        emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, PReg::R11);
+                        if l == PReg::R11 {
+                            // `sub r11, d; mov d, r11` preserves exact `sub` flags without clobbering `R11`.
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, PReg::R11, d);
+                            emit_mov_rr_w(&mut bytes, rex_w, d, PReg::R11);
+                        } else if d == PReg::R11 {
+                            // Both `d` and `r` are `R11`: preserve `l` across `sub l, r11` (push/pop/mov
+                            // do not modify EFLAGS, so `setcc` still sees exact `sub` OF/CF!).
+                            emit_push(&mut bytes, l);
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, l, PReg::R11);
+                            emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, l);
+                            emit_pop(&mut bytes, l);
+                        } else {
+                            emit_mov_rr_w(&mut bytes, rex_w, PReg::R11, r);
+                            emit_mov_rr_w(&mut bytes, rex_w, d, l);
+                            emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, PReg::R11);
+                        }
                     } else {
                         emit_mov_rr_w(&mut bytes, rex_w, d, l);
                         emit_alu_rr_w(&mut bytes, rex_w, op_byte, d, r);
@@ -1278,19 +1313,43 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     let d = phys(*dst);
                     let l = phys(*lo);
                     let h = phys(*hi);
-                    let h_reg = if d == h && d != l {
-                        emit_mov_rr(&mut bytes, PReg::R11, h);
-                        emit_mov_rr(&mut bytes, d, l);
-                        PReg::R11
+                    if d == h && d != l && l == PReg::R11 {
+                        // `shrd r11, h, imm; mov d, r11` without clobbering `R11`.
+                        emit_rex(&mut bytes, true, h as u8, 0, PReg::R11 as u8);
+                        bytes.extend_from_slice(&[
+                            0x0F,
+                            0xAC,
+                            modrm(3, h as u8, PReg::R11 as u8),
+                            *imm,
+                        ]);
+                        emit_mov_rr(&mut bytes, d, PReg::R11);
+                    } else if d == h && d != l && d == PReg::R11 {
+                        // `d == h == R11`, `l != R11`: preserve `l` across `shrd l, r11, imm`.
+                        emit_push(&mut bytes, l);
+                        emit_rex(&mut bytes, true, PReg::R11 as u8, 0, l as u8);
+                        bytes.extend_from_slice(&[
+                            0x0F,
+                            0xAC,
+                            modrm(3, PReg::R11 as u8, l as u8),
+                            *imm,
+                        ]);
+                        emit_mov_rr(&mut bytes, PReg::R11, l);
+                        emit_pop(&mut bytes, l);
                     } else {
-                        if d != l {
+                        let h_reg = if d == h && d != l {
+                            emit_mov_rr(&mut bytes, PReg::R11, h);
                             emit_mov_rr(&mut bytes, d, l);
-                        }
-                        h
-                    };
-                    // `shrdq $imm, h_reg, d` (`REX.W 0F AC /r imm8`)
-                    emit_rex(&mut bytes, true, h_reg as u8, 0, d as u8);
-                    bytes.extend_from_slice(&[0x0F, 0xAC, modrm(3, h_reg as u8, d as u8), *imm]);
+                            PReg::R11
+                        } else {
+                            if d != l {
+                                emit_mov_rr(&mut bytes, d, l);
+                            }
+                            h
+                        };
+                        // `shrdq $imm, h_reg, d` (`REX.W 0F AC /r imm8`)
+                        emit_rex(&mut bytes, true, h_reg as u8, 0, d as u8);
+                        bytes.extend_from_slice(&[0x0F, 0xAC, modrm(3, h_reg as u8, d as u8), *imm]);
+                    }
                 }
                 MInst::AddCarry {
                     dst_lo,
@@ -1465,9 +1524,6 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         bitmask_dst.map(phys),
                     );
                 }
-                MInst::VZeroUpper => {
-                    bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]);
-                }
                 MInst::FloatBinOpXmm {
                     op,
                     is_f32,
@@ -1551,7 +1607,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 MInst::Trap => {
                     bytes.extend_from_slice(&[0x0F, 0x0B]); // ud2
                 }
-                MInst::Nop | MInst::ParallelCopy(_) | MInst::SlotAddr { .. } => {}
+                MInst::ParallelCopy(_) | MInst::SlotAddr { .. } => {}
             }
         }
     }
@@ -1615,392 +1671,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     }
 }
 
-/// Configurable universal function alignment (default `32` bytes per blueprint Stage 1 ①;
-/// override with `KFRC_FN_ALIGN=16|32|64` for L2/L3 ablation).
+/// Configurable universal function alignment (from `PassEnv::fn_align`, default `32`).
 #[inline]
 fn fn_align() -> u64 {
-    static ALIGN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ALIGN.get_or_init(|| {
-        std::env::var("KFRC_FN_ALIGN")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&a| a.is_power_of_two() && (16..=64).contains(&a))
-            .unwrap_or(32)
-    })
-}
-
-/// Inspect whether `inst` is safe to execute BEFORE the function prologue (touches zero
-/// callee-saved regs, `rbp`, `rsp`, stack slots, calls, or indirect control transfers).
-fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
-    let reg_ok = |r: Reg| -> bool {
-        match r {
-            Reg::Phys(pr) => {
-                pr != PReg::Rbp && pr != PReg::Rsp && !used_cs.contains(&pr)
-            }
-            Reg::Virt(_) => false,
-        }
-    };
-    let mem_ok = |m: &MemOp| -> bool {
-        reg_ok(m.base) && m.index.is_none_or(|(ix, _)| reg_ok(ix))
-    };
-    match inst {
-        MInst::Mov { dst, src }
-        | MInst::Mov32 { dst, src }
-        | MInst::UnaryNeg { dst, src, .. }
-        | MInst::UnaryNot { dst, src, .. }
-        | MInst::BitOp { dst, src, .. }
-        | MInst::Bswap { dst, src, .. }
-        | MInst::RotateImm { dst, src, .. } => reg_ok(*dst) && reg_ok(*src),
-        MInst::MovImm { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
-        | MInst::SetCc { dst, .. }
-        | MInst::MovFromXmm { dst, .. }
-        | MInst::MovHiFromXmm { dst, .. } => reg_ok(*dst),
-        MInst::MovToXmm { src, .. } | MInst::MovHiToXmm { src, .. } => reg_ok(*src),
-        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
-            reg_ok(*dst) && reg_ok(*lhs)
-        }
-        MInst::AluRR { dst, lhs, rhs, .. }
-        | MInst::AdcRR { dst, lhs, rhs }
-        | MInst::MulHi { dst, lhs, rhs, .. }
-        | MInst::ShrdImm { dst, lo: lhs, hi: rhs, .. }
-        | MInst::RotateCl { dst, src: lhs, cnt: rhs, .. } => {
-            reg_ok(*dst) && reg_ok(*lhs) && reg_ok(*rhs)
-        }
-        MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
-            reg_ok(*dst_lo) && carry.is_none_or(reg_ok) && reg_ok(*lhs) && reg_ok(*rhs)
-        }
-        MInst::AluOverflow { dst, ovf, lhs, rhs, .. } => {
-            reg_ok(*dst) && reg_ok(*ovf) && reg_ok(*lhs) && reg_ok(*rhs)
-        }
-        MInst::CmpRR { lhs, rhs, .. } => reg_ok(*lhs) && reg_ok(*rhs),
-        MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => reg_ok(*lhs),
-        MInst::CMov { dst, src, fallback, .. } => {
-            reg_ok(*dst) && reg_ok(*src) && reg_ok(*fallback)
-        }
-        MInst::Lea { dst, mem }
-        | MInst::Load { dst, mem, .. }
-        | MInst::AtomicLoad { dst, mem, .. } => reg_ok(*dst) && mem_ok(mem),
-        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
-            mem_ok(mem) && reg_ok(*src)
-        }
-        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => mem_ok(mem),
-        MInst::CmpRM { reg, mem, .. } => reg_ok(*reg) && mem_ok(mem),
-        MInst::AluRM { dst, mem, .. } => reg_ok(*dst) && mem_ok(mem),
-        MInst::Jcc { .. } | MInst::Ret { .. } => true,
-        MInst::TailCallDirect { args, .. } => args.iter().all(|&r| reg_ok(r)),
-        _ => false,
-    }
-}
-
-struct ShrinkWrapPlan {
-    fast_bi: usize,
-    prologue_bi: usize,
-    /// Prefix `mov arg, cs` instructions hoisted out of `bb0` and sunk right after the
-    /// slow-path prologue at `prologue_bi` (with `cs` reads in `bb0` rewritten to `arg`).
-    sunk_entry_moves: Vec<(PReg, PReg)>,
-}
-
-fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MInst {
-    let map_r = |r: Reg| -> Reg {
-        if let Reg::Phys(pr) = r
-            && let Some(&(_, arg)) = sunk.iter().find(|&&(cs, _)| cs == pr)
-        {
-            return Reg::Phys(arg);
-        }
-        r
-    };
-    let map_m = |m: MemOp| -> MemOp {
-        MemOp {
-            base: map_r(m.base),
-            index: m.index.map(|(ix, sc)| (map_r(ix), sc)),
-            disp: m.disp,
-        }
-    };
-    let mut out = inst.clone();
-    match &mut out {
-        MInst::Mov { dst, src }
-        | MInst::Mov32 { dst, src }
-        | MInst::UnaryNeg { dst, src, .. }
-        | MInst::UnaryNot { dst, src, .. }
-        | MInst::BitOp { dst, src, .. }
-        | MInst::Bswap { dst, src, .. }
-        | MInst::RotateImm { dst, src, .. } => {
-            *dst = map_r(*dst);
-            *src = map_r(*src);
-        }
-        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
-            *dst = map_r(*dst);
-            *lhs = map_r(*lhs);
-        }
-        MInst::AluRR { dst, lhs, rhs, .. }
-        | MInst::AdcRR { dst, lhs, rhs }
-        | MInst::MulHi { dst, lhs, rhs, .. }
-        | MInst::ShrdImm { dst, lo: lhs, hi: rhs, .. }
-        | MInst::RotateCl { dst, src: lhs, cnt: rhs, .. } => {
-            *dst = map_r(*dst);
-            *lhs = map_r(*lhs);
-            *rhs = map_r(*rhs);
-        }
-        MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
-            *dst_lo = map_r(*dst_lo);
-            if let Some(c) = carry {
-                *c = map_r(*c);
-            }
-            *lhs = map_r(*lhs);
-            *rhs = map_r(*rhs);
-        }
-        MInst::AluOverflow { dst, ovf, lhs, rhs, .. } => {
-            *dst = map_r(*dst);
-            *ovf = map_r(*ovf);
-            *lhs = map_r(*lhs);
-            *rhs = map_r(*rhs);
-        }
-        MInst::CmpRR { lhs, rhs, .. } => {
-            *lhs = map_r(*lhs);
-            *rhs = map_r(*rhs);
-        }
-        MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
-            *lhs = map_r(*lhs);
-        }
-        MInst::CMov { dst, src, fallback, .. } => {
-            *dst = map_r(*dst);
-            *src = map_r(*src);
-            *fallback = map_r(*fallback);
-        }
-        MInst::Lea { dst, mem }
-        | MInst::Load { dst, mem, .. }
-        | MInst::AtomicLoad { dst, mem, .. } => {
-            *dst = map_r(*dst);
-            *mem = map_m(*mem);
-        }
-        MInst::Store { mem, src, .. } => {
-            *mem = map_m(*mem);
-            *src = map_r(*src);
-        }
-        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => {
-            *mem = map_m(*mem);
-        }
-        MInst::CmpRM { reg, mem, .. } => {
-            *reg = map_r(*reg);
-            *mem = map_m(*mem);
-        }
-        MInst::AluRM { dst, mem, .. } => {
-            *dst = map_r(*dst);
-            *mem = map_m(*mem);
-        }
-        _ => {}
-    }
-    out
-}
-
-/// Inspect whether `inst` writes to any physical register in `forbidden`.
-fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
-    let hit = |r: Reg| matches!(r, Reg::Phys(pr) if forbidden.contains(&pr));
-    match inst {
-        MInst::Mov { dst, .. }
-        | MInst::Mov32 { dst, .. }
-        | MInst::MovImm { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
-        | MInst::Lea { dst, .. }
-        | MInst::Load { dst, .. }
-        | MInst::AtomicLoad { dst, .. }
-        | MInst::AluRI { dst, .. }
-        | MInst::AluRR { dst, .. }
-        | MInst::AluRM { dst, .. }
-        | MInst::AdcRI { dst, .. }
-        | MInst::AdcRR { dst, .. }
-        | MInst::UnaryNeg { dst, .. }
-        | MInst::UnaryNot { dst, .. }
-        | MInst::BitOp { dst, .. }
-        | MInst::Bswap { dst, .. }
-        | MInst::RotateImm { dst, .. }
-        | MInst::RotateCl { dst, .. }
-        | MInst::ShrdImm { dst, .. }
-        | MInst::MulHi { dst, .. }
-        | MInst::SetCc { dst, .. }
-        | MInst::CMov { dst, .. }
-        | MInst::MovFromXmm { dst, .. }
-        | MInst::MovHiFromXmm { dst, .. } => hit(*dst),
-        MInst::AddCarry { dst_lo, carry, .. } => hit(*dst_lo) || carry.is_some_and(hit),
-        MInst::AluOverflow { dst, ovf, .. } => hit(*dst) || hit(*ovf),
-        MInst::CmpRR { .. }
-        | MInst::CmpRI { .. }
-        | MInst::TestRI { .. }
-        | MInst::CmpRM { .. }
-        | MInst::CmpMI { .. }
-        | MInst::Store { .. }
-        | MInst::StoreImm { .. }
-        | MInst::Jcc { .. }
-        | MInst::Ret { .. }
-        | MInst::TailCallDirect { .. } => false,
-        _ => true,
-    }
-}
-
-/// Detect single-branch entry fast-return shrink-wrapping (including sinking entry `mov arg, cs`
-/// copies into the slow-path prologue!).
-fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrapPlan> {
-    let n = mfunc.blocks.len();
-    if n < 2 {
-        return None;
-    }
-    let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
-    for (bi, b) in mfunc.blocks.iter().enumerate() {
-        lbl_to_bi.insert(b.label, bi);
-    }
-    let mut in_edges = vec![0u32; n];
-    for b in &mfunc.blocks {
-        for inst in &b.insts {
-            match inst {
-                MInst::Jmp { target } | MInst::Jcc { target, .. } => {
-                    if let Some(&tbi) = lbl_to_bi.get(target) {
-                        in_edges[tbi] += 1;
-                    }
-                }
-                MInst::JumpTable { targets, .. } => {
-                    for t in targets {
-                        if let Some(&tbi) = lbl_to_bi.get(t) {
-                            in_edges[tbi] += 2;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if in_edges[0] != 0 {
-        return None;
-    }
-    let b0 = &mfunc.blocks[0];
-    let Some(MInst::Jcc { target: jcc_tgt, .. }) = b0.insts.last() else {
-        return None;
-    };
-    let &jcc_bi = lbl_to_bi.get(jcc_tgt)?;
-    if jcc_bi <= 1 || in_edges[1] != 0 {
-        return None;
-    }
-
-    // Peel leading `mov arg, cs` parameter-save moves at the start of `bb0` so they can be sunk
-    // into the slow-path prologue after `push cs`!
-    let mut sunk_entry_moves: Vec<(PReg, PReg)> = Vec::new();
-    let mut sunk_args: Vec<PReg> = Vec::new();
-    for inst in &b0.insts {
-        if let MInst::Mov {
-            dst: Reg::Phys(cs),
-            src: Reg::Phys(arg),
-        } = *inst
-            && mfunc.used_callee_saved.contains(&cs)
-            && cs != PReg::Rbp
-            && cs != PReg::Rsp
-            && arg != PReg::Rbp
-            && arg != PReg::Rsp
-            && !mfunc.used_callee_saved.contains(&arg)
-            && !sunk_entry_moves.iter().any(|&(c, _)| c == cs)
-        {
-            sunk_entry_moves.push((cs, arg));
-            if !sunk_args.contains(&arg) {
-                sunk_args.push(arg);
-            }
-        } else {
-            break;
-        }
-    }
-    let prefix_len = sunk_entry_moves.len();
-    if prefix_len >= b0.insts.len() {
-        return None;
-    }
-    let rem_b0 = &b0.insts[prefix_len..];
-    for (i, inst) in rem_b0.iter().enumerate() {
-        if i + 1 < rem_b0.len()
-            && matches!(
-                inst,
-                MInst::Jmp { .. }
-                    | MInst::Jcc { .. }
-                    | MInst::JumpTable { .. }
-                    | MInst::Ret { .. }
-                    | MInst::TailCallDirect { .. }
-                    | MInst::Trap
-            )
-        {
-            return None;
-        }
-        // Any remaining instruction in `bb0` must not overwrite sunk `arg` regs or sunk `cs` regs,
-        // and after substituting `cs -> arg`, must be completely shrink-wrap safe!
-        if !sunk_args.is_empty() && inst_writes_any(inst, &sunk_args) {
-            return None;
-        }
-        if !sunk_entry_moves.is_empty()
-            && inst_writes_any(inst, &mfunc.used_callee_saved)
-        {
-            return None;
-        }
-        let check_inst = if sunk_entry_moves.is_empty() {
-            inst.clone()
-        } else {
-            remap_shrinkwrap_inst(inst, &sunk_entry_moves)
-        };
-        if !inst_is_shrinkwrap_safe(&check_inst, &mfunc.used_callee_saved) {
-            return None;
-        }
-    }
-    let is_fast_exit_block = |bi: usize| -> bool {
-        let blk = &mfunc.blocks[bi];
-        if !matches!(
-            blk.insts.last(),
-            Some(MInst::Ret { .. } | MInst::TailCallDirect { .. })
-        ) {
-            return false;
-        }
-        for (i, inst) in blk.insts.iter().enumerate() {
-            if i + 1 < blk.insts.len()
-                && matches!(
-                    inst,
-                    MInst::Jmp { .. }
-                        | MInst::Jcc { .. }
-                        | MInst::JumpTable { .. }
-                        | MInst::Ret { .. }
-                        | MInst::TailCallDirect { .. }
-                        | MInst::Trap
-                )
-            {
-                return false;
-            }
-            if !inst_is_shrinkwrap_safe(inst, &mfunc.used_callee_saved) {
-                return false;
-            }
-        }
-        true
-    };
-    let prev_falls_through = |target_bi: usize| -> bool {
-        !matches!(
-            mfunc.blocks[target_bi - 1].insts.last(),
-            Some(
-                MInst::Jmp { .. }
-                    | MInst::Ret { .. }
-                    | MInst::TailCallDirect { .. }
-                    | MInst::Trap
-                    | MInst::JumpTable { .. }
-            )
-        )
-    };
-    // Shape A: `bb0` falls through to slow `bb1`, `Jcc` jumps to sole-entry `fast_bi = jcc_bi`.
-    if in_edges[jcc_bi] == 1 && is_fast_exit_block(jcc_bi) && !prev_falls_through(jcc_bi) {
-        return Some(ShrinkWrapPlan {
-            fast_bi: jcc_bi,
-            prologue_bi: 1,
-            sunk_entry_moves,
-        });
-    }
-    // Shape B: `bb0` falls through to fast `bb1`, `Jcc` jumps to sole-entry slow `prologue_bi = jcc_bi`.
-    if in_edges[jcc_bi] == 1 && is_fast_exit_block(1) && !prev_falls_through(jcc_bi) {
-        return Some(ShrinkWrapPlan {
-            fast_bi: 1,
-            prologue_bi: jcc_bi,
-            sunk_entry_moves,
-        });
-    }
-    None
+    kfrc_cfg_ir::PassEnv::get().fn_align
 }
 
 fn emit_bit_op(
@@ -2334,8 +2008,10 @@ fn emit_float_cast_xmm(
                 bytes.push(pfx);
                 emit_rex(bytes, true, dst as u8, 0, 0);
                 bytes.extend_from_slice(&[0x0F, 0x2C, modrm(3, dst as u8, 0)]);
-                emit_mov_r64_imm64(bytes, PReg::R11, 1u64 << 63);
-                emit_alu_rr_w(bytes, true, 0x09, dst, PReg::R11); // or dst, r11
+                // `btsq $63, dst` (`REX.W 0F BA /5 3F`): sets bit 63 without clobbering `R11`
+                // even when `dst == R11` (spilled destination)!
+                emit_rex(bytes, true, 0, 0, dst as u8);
+                bytes.extend_from_slice(&[0x0F, 0xBA, modrm(3, 5, dst as u8), 63]);
                 let end = bytes.len();
                 bytes[jmp_off] = (end - (jmp_off + 1)) as u8;
             } else {
@@ -2882,10 +2558,10 @@ fn emit_simd_wide_xmm(
     }
 }
 
-fn phys(r: Reg) -> PReg {
+pub(crate) fn phys(r: Reg) -> PReg {
     match r {
         Reg::Phys(p) => p,
-        Reg::Virt(_) => PReg::Rax,
+        Reg::Virt(v) => panic!("unallocated virtual register {v:?} reached x86-64 encoder"),
     }
 }
 
@@ -3015,30 +2691,7 @@ fn emit_modrm_sib_disp(
     idx: Option<(u8, u8)>,
     disp: i32,
 ) {
-    let needs_disp0_workaround = (base & 7) == 5 && disp == 0;
-    let (md, disp_bytes) = if disp == 0 && !needs_disp0_workaround {
-        (0u8, 0usize)
-    } else if i8::try_from(disp).is_ok() {
-        (1u8, 1usize)
-    } else {
-        (2u8, 4usize)
-    };
-
-    if let Some((ir, sc)) = idx {
-        bytes.push(modrm(md, reg, 4)); // SIB escape
-        bytes.push(sib(sc, ir, base));
-    } else if (base & 7) == 4 {
-        bytes.push(modrm(md, reg, 4));
-        bytes.push(sib(1, 4, base));
-    } else {
-        bytes.push(modrm(md, reg, base));
-    }
-
-    match disp_bytes {
-        1 => bytes.push((disp as i8) as u8),
-        4 => bytes.extend_from_slice(&disp.to_le_bytes()),
-        _ => {}
-    }
+    emit_modrm_mem(bytes, reg, base, idx, disp, false);
 }
 
 fn cc_code(cc: CondCode) -> u8 {
@@ -3056,667 +2709,3 @@ fn cc_code(cc: CondCode) -> u8 {
     }
 }
 
-/// Machine-level reference evaluator for register-allocated `MFunc` (differential testing!).
-/// Executes the exact physical x86-64 register/memory semantics including flags, SIB addressing,
-/// spills, and calls, returning `(rax, executed_inst_count)`.
-pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
-    let mut regs = [0u64; 16];
-    let mut xmms = [0u128; 16];
-    let mut stack = vec![0u8; 65536];
-    let rbp_base = 32768u64;
-    regs[PReg::Rbp as usize] = rbp_base;
-    regs[PReg::Rsp as usize] = rbp_base - u64::from(mfunc.total_frame_bytes);
-
-    for (i, &val) in args.iter().enumerate() {
-        if let Some(&pr) = SYSV_ARG_REGS.get(i) {
-            regs[pr as usize] = val;
-        }
-    }
-
-    let mut label_to_idx: HashMap<u32, usize> = HashMap::default();
-    for (i, b) in mfunc.blocks.iter().enumerate() {
-        label_to_idx.insert(b.label, i);
-    }
-
-    let mut cur_bi = 0usize;
-    let mut last_cmp: (u64, u64) = (0, 0);
-    let mut last_cf = false;
-    let mut executed = 0u64;
-
-    let read_mem = |stack: &[u8], addr: u64, w: u8| -> Result<u64, String> {
-        let a = addr as usize;
-        let len = w as usize;
-        if a + len > stack.len() {
-            return Err(format!("machine eval read OOB at {addr}"));
-        }
-        let mut buf = [0u8; 8];
-        buf[..len].copy_from_slice(&stack[a..a + len]);
-        Ok(u64::from_le_bytes(buf))
-    };
-
-    let write_mem = |stack: &mut [u8], addr: u64, val: u64, w: u8| -> Result<(), String> {
-        let a = addr as usize;
-        let len = w as usize;
-        if a + len > stack.len() {
-            return Err(format!("machine eval write OOB at {addr}"));
-        }
-        let raw = val.to_le_bytes();
-        stack[a..a + len].copy_from_slice(&raw[..len]);
-        Ok(())
-    };
-
-    let calc_addr = |regs: &[u64; 16], m: MemOp| -> u64 {
-        let base = regs[phys(m.base) as usize];
-        let idx = m
-            .index
-            .map_or(0, |(ir, sc)| regs[phys(ir) as usize].wrapping_mul(u64::from(sc)));
-        base.wrapping_add(idx).wrapping_add(m.disp as i64 as u64)
-    };
-
-    let eval_cc = |cc: CondCode, (l, r): (u64, u64)| -> bool {
-        match cc {
-            CondCode::E => l == r,
-            CondCode::Ne => l != r,
-            CondCode::L => (l as i64) < (r as i64),
-            CondCode::Le => (l as i64) <= (r as i64),
-            CondCode::G => (l as i64) > (r as i64),
-            CondCode::Ge => (l as i64) >= (r as i64),
-            CondCode::B => l < r,
-            CondCode::Be => l <= r,
-            CondCode::A => l > r,
-            CondCode::Ae => l >= r,
-        }
-    };
-
-    loop {
-        if cur_bi >= mfunc.blocks.len() {
-            return Err("fell off end of MFunc".into());
-        }
-        let mut jumped = false;
-        for inst in &mfunc.blocks[cur_bi].insts {
-            executed += 1;
-            if executed > 2_000_000 {
-                return Err("machine eval step limit exceeded".into());
-            }
-            match inst {
-                MInst::MovImm { dst, imm } => regs[phys(*dst) as usize] = *imm as u64,
-                MInst::Mov { dst, src } => regs[phys(*dst) as usize] = regs[phys(*src) as usize],
-                MInst::Mov32 { dst, src } => {
-                    regs[phys(*dst) as usize] = u64::from(regs[phys(*src) as usize] as u32);
-                }
-                MInst::AluRR {
-                    op,
-                    dst,
-                    lhs,
-                    rhs,
-                    is_32,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    let res = if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = r as u32;
-                        let res32 = match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::Imul => l32.wrapping_mul(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            AluOp::Shl => l32.wrapping_shl(r32),
-                            AluOp::Shr => l32.wrapping_shr(r32),
-                            AluOp::Sar => (l32 as i32).wrapping_shr(r32) as u32,
-                        };
-                        u64::from(res32)
-                    } else {
-                        match op {
-                            AluOp::Add => l.wrapping_add(r),
-                            AluOp::Sub => l.wrapping_sub(r),
-                            AluOp::Imul => l.wrapping_mul(r),
-                            AluOp::And => l & r,
-                            AluOp::Or => l | r,
-                            AluOp::Xor => l ^ r,
-                            AluOp::Shl => l.wrapping_shl(r as u32),
-                            AluOp::Shr => l.wrapping_shr(r as u32),
-                            AluOp::Sar => (l as i64).wrapping_shr(r as u32) as u64,
-                        }
-                    };
-                    regs[phys(*dst) as usize] = res;
-                    if matches!(op, AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor) {
-                        last_cmp = (res, 0);
-                    }
-                }
-                MInst::AluRI {
-                    op,
-                    dst,
-                    lhs,
-                    imm,
-                    is_32,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let res = if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = *imm as u32;
-                        let res32 = match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::Imul => l32.wrapping_mul(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            AluOp::Shl => l32.wrapping_shl(r32),
-                            AluOp::Shr => l32.wrapping_shr(r32),
-                            AluOp::Sar => (l32 as i32).wrapping_shr(r32) as u32,
-                        };
-                        u64::from(res32)
-                    } else {
-                        let r = *imm as i64 as u64;
-                        match op {
-                            AluOp::Add => l.wrapping_add(r),
-                            AluOp::Sub => l.wrapping_sub(r),
-                            AluOp::Imul => l.wrapping_mul(r),
-                            AluOp::And => l & r,
-                            AluOp::Or => l | r,
-                            AluOp::Xor => l ^ r,
-                            AluOp::Shl => l.wrapping_shl(*imm as u32),
-                            AluOp::Shr => l.wrapping_shr(*imm as u32),
-                            AluOp::Sar => (l as i64).wrapping_shr(*imm as u32) as u64,
-                        }
-                    };
-                    regs[phys(*dst) as usize] = res;
-                    if *dst == *lhs
-                        && matches!(
-                            op,
-                            AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                        )
-                    {
-                        last_cmp = (res, 0);
-                    }
-                }
-                MInst::UnaryNeg { dst, src, is_32 } => {
-                    let v = regs[phys(*src) as usize];
-                    regs[phys(*dst) as usize] = if *is_32 {
-                        u64::from((v as u32).wrapping_neg())
-                    } else {
-                        (v as i64).wrapping_neg() as u64
-                    };
-                }
-                MInst::UnaryNot { dst, src, is_32 } => {
-                    let v = regs[phys(*src) as usize];
-                    regs[phys(*dst) as usize] = if *is_32 {
-                        u64::from(!(v as u32))
-                    } else {
-                        !v
-                    };
-                }
-                MInst::Div {
-                    dst,
-                    lhs,
-                    rhs,
-                    signed,
-                    is_rem,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    if r == 0 {
-                        return Err("division by zero".into());
-                    }
-                    regs[phys(*dst) as usize] = match (*signed, *is_rem) {
-                        (true, false) => (l as i64).wrapping_div(r as i64) as u64,
-                        (true, true) => (l as i64).wrapping_rem(r as i64) as u64,
-                        (false, false) => l / r,
-                        (false, true) => l % r,
-                    };
-                }
-                MInst::MulHi {
-                    dst,
-                    lhs,
-                    rhs,
-                    signed,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    let hi = if *signed {
-                        ((i128::from(l as i64) * i128::from(r as i64)) >> 64) as u64
-                    } else {
-                        ((u128::from(l) * u128::from(r)) >> 64) as u64
-                    };
-                    regs[phys(*dst) as usize] = hi;
-                }
-                MInst::MulWide {
-                    dst_lo,
-                    dst_hi,
-                    lhs,
-                    rhs,
-                    signed,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    let (lo, hi) = if *signed {
-                        let p = i128::from(l as i64) * i128::from(r as i64);
-                        (p as u64, (p >> 64) as u64)
-                    } else {
-                        let p = u128::from(l) * u128::from(r);
-                        (p as u64, (p >> 64) as u64)
-                    };
-                    regs[phys(*dst_lo) as usize] = lo;
-                    regs[phys(*dst_hi) as usize] = hi;
-                }
-                MInst::RotateImm {
-                    dst,
-                    src,
-                    imm,
-                    left,
-                    bits,
-                } => {
-                    let s = regs[phys(*src) as usize];
-                    let amt = u32::from(*imm);
-                    let res = match (*bits, *left) {
-                        (64, true) => s.rotate_left(amt),
-                        (64, false) => s.rotate_right(amt),
-                        (32, true) => u64::from((s as u32).rotate_left(amt)),
-                        (32, false) => u64::from((s as u32).rotate_right(amt)),
-                        (16, true) => u64::from((s as u16).rotate_left(amt)),
-                        (16, false) => u64::from((s as u16).rotate_right(amt)),
-                        (_, true) => u64::from((s as u8).rotate_left(amt)),
-                        (_, false) => u64::from((s as u8).rotate_right(amt)),
-                    };
-                    regs[phys(*dst) as usize] = res;
-                }
-                MInst::RotateCl {
-                    dst,
-                    src,
-                    cnt,
-                    left,
-                    bits,
-                } => {
-                    let s = regs[phys(*src) as usize];
-                    let amt = (regs[phys(*cnt) as usize] as u32) & (u32::from(*bits) - 1);
-                    let res = match (*bits, *left) {
-                        (64, true) => s.rotate_left(amt),
-                        (64, false) => s.rotate_right(amt),
-                        (32, true) => u64::from((s as u32).rotate_left(amt)),
-                        (32, false) => u64::from((s as u32).rotate_right(amt)),
-                        (16, true) => u64::from((s as u16).rotate_left(amt)),
-                        (16, false) => u64::from((s as u16).rotate_right(amt)),
-                        (_, true) => u64::from((s as u8).rotate_left(amt)),
-                        (_, false) => u64::from((s as u8).rotate_right(amt)),
-                    };
-                    regs[phys(*dst) as usize] = res;
-                }
-                MInst::AluOverflow {
-                    is_sub,
-                    signed,
-                    is_32,
-                    dst,
-                    ovf,
-                    lhs,
-                    rhs,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    let (res, of) = match (*is_32, *is_sub, *signed) {
-                        (false, false, false) => l.overflowing_add(r),
-                        (false, true, false) => l.overflowing_sub(r),
-                        (false, false, true) => {
-                            let (v, o) = (l as i64).overflowing_add(r as i64);
-                            (v as u64, o)
-                        }
-                        (false, true, true) => {
-                            let (v, o) = (l as i64).overflowing_sub(r as i64);
-                            (v as u64, o)
-                        }
-                        (true, false, false) => {
-                            let (v, o) = (l as u32).overflowing_add(r as u32);
-                            (u64::from(v), o)
-                        }
-                        (true, true, false) => {
-                            let (v, o) = (l as u32).overflowing_sub(r as u32);
-                            (u64::from(v), o)
-                        }
-                        (true, false, true) => {
-                            let (v, o) = (l as i32).overflowing_add(r as i32);
-                            (u64::from(v as u32), o)
-                        }
-                        (true, true, true) => {
-                            let (v, o) = (l as i32).overflowing_sub(r as i32);
-                            (u64::from(v as u32), o)
-                        }
-                    };
-                    regs[phys(*dst) as usize] = res;
-                    regs[phys(*ovf) as usize] = u64::from(of);
-                }
-                MInst::ShrdImm { dst, lo, hi, imm } => {
-                    let l = regs[phys(*lo) as usize];
-                    let h = regs[phys(*hi) as usize];
-                    regs[phys(*dst) as usize] = (l >> *imm) | (h << (64 - *imm));
-                }
-                MInst::AddCarry {
-                    dst_lo,
-                    carry,
-                    lhs,
-                    rhs,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    let (sum, cf) = l.overflowing_add(r);
-                    last_cf = cf;
-                    regs[phys(*dst_lo) as usize] = sum;
-                    if let Some(c) = carry {
-                        regs[phys(*c) as usize] = u64::from(cf);
-                    }
-                }
-                MInst::AdcRR { dst, lhs, rhs } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    let (s1, c1) = l.overflowing_add(r);
-                    let (s2, c2) = s1.overflowing_add(u64::from(last_cf));
-                    last_cf = c1 || c2;
-                    regs[phys(*dst) as usize] = s2;
-                }
-                MInst::AdcRI { dst, lhs, imm } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = *imm as i64 as u64;
-                    let (s1, c1) = l.overflowing_add(r);
-                    let (s2, c2) = s1.overflowing_add(u64::from(last_cf));
-                    last_cf = c1 || c2;
-                    regs[phys(*dst) as usize] = s2;
-                }
-                MInst::BitOp {
-                    kind,
-                    bits,
-                    dst,
-                    src,
-                    ..
-                } => {
-                    let raw = regs[phys(*src) as usize];
-                    let masked = if *bits >= 64 {
-                        raw
-                    } else {
-                        raw & ((1u64 << *bits) - 1)
-                    };
-                    regs[phys(*dst) as usize] = match kind {
-                        BitCountKind::Ones => u64::from(masked.count_ones()),
-                        BitCountKind::TrailingZeros => {
-                            if masked == 0 {
-                                u64::from(*bits)
-                            } else {
-                                u64::from(masked.trailing_zeros())
-                            }
-                        }
-                        BitCountKind::LeadingZeros => {
-                            if masked == 0 {
-                                u64::from(*bits)
-                            } else {
-                                u64::from(masked.leading_zeros() - (64 - u32::from(*bits)))
-                            }
-                        }
-                    };
-                }
-                MInst::MovToXmm { xmm, src, is_f32 } => {
-                    let v = regs[phys(*src) as usize];
-                    xmms[*xmm as usize] = if *is_f32 {
-                        u128::from(v as u32)
-                    } else {
-                        u128::from(v)
-                    };
-                }
-                MInst::MovHiToXmm { xmm, src } => {
-                    let hi = regs[phys(*src) as usize];
-                    xmms[*xmm as usize] = (xmms[*xmm as usize] & u128::from(u64::MAX))
-                        | (u128::from(hi) << 64);
-                }
-                MInst::MovFromXmm { dst, xmm, is_f32 } => {
-                    let v = xmms[*xmm as usize] as u64;
-                    regs[phys(*dst) as usize] = if *is_f32 { u64::from(v as u32) } else { v };
-                }
-                MInst::MovHiFromXmm { dst, xmm } => {
-                    regs[phys(*dst) as usize] = (xmms[*xmm as usize] >> 64) as u64;
-                }
-                MInst::MovXmm { dst, src } => {
-                    xmms[*dst as usize] = xmms[*src as usize];
-                }
-                MInst::LoadXmm128 { xmm, mem } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let lo = read_mem(&stack, addr, 8)?;
-                    let hi = read_mem(&stack, addr.wrapping_add(8), 8)?;
-                    xmms[*xmm as usize] = u128::from(lo) | (u128::from(hi) << 64);
-                }
-                MInst::StoreXmm128 { mem, xmm } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let v = xmms[*xmm as usize];
-                    write_mem(&mut stack, addr, v as u64, 8)?;
-                    write_mem(&mut stack, addr.wrapping_add(8), (v >> 64) as u64, 8)?;
-                }
-                MInst::Simd128Xmm {
-                    op,
-                    dst,
-                    rhs,
-                    bitmask_dst,
-                } => {
-                    let a128 = xmms[*dst as usize];
-                    let b128 = xmms[*rhs as usize];
-                    let lane_op = |w: usize, f: fn(u64, u64) -> u64| -> u128 {
-                        let ab = a128.to_le_bytes();
-                        let bb = b128.to_le_bytes();
-                        let mut out = [0u8; 16];
-                        for off in (0..16).step_by(w) {
-                            let mut la = [0u8; 8];
-                            let mut lb = [0u8; 8];
-                            la[..w].copy_from_slice(&ab[off..off + w]);
-                            lb[..w].copy_from_slice(&bb[off..off + w]);
-                            let r = f(u64::from_le_bytes(la), u64::from_le_bytes(lb)).to_le_bytes();
-                            out[off..off + w].copy_from_slice(&r[..w]);
-                        }
-                        u128::from_le_bytes(out)
-                    };
-                    match op {
-                        kfrc_body::Simd128Op::BitAnd => xmms[*dst as usize] = a128 & b128,
-                        kfrc_body::Simd128Op::BitOr => xmms[*dst as usize] = a128 | b128,
-                        kfrc_body::Simd128Op::BitXor => xmms[*dst as usize] = a128 ^ b128,
-                        kfrc_body::Simd128Op::Add8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Add16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Add32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Add64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Sub8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_sub),
-                        kfrc_body::Simd128Op::Sub16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_sub),
-                        kfrc_body::Simd128Op::Sub32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_sub),
-                        kfrc_body::Simd128Op::Sub64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_sub),
-                        kfrc_body::Simd128Op::CmpEq8 => {
-                            xmms[*dst as usize] = lane_op(1, |x, y| if x == y { 0xff } else { 0 });
-                        }
-                        kfrc_body::Simd128Op::Bitmask8 => {
-                            if let Some(bd) = bitmask_dst {
-                                let ab = a128.to_le_bytes();
-                                let mut mask = 0u64;
-                                for (i, &byte) in ab.iter().enumerate() {
-                                    if (byte & 0x80) != 0 {
-                                        mask |= 1u64 << i;
-                                    }
-                                }
-                                regs[phys(*bd) as usize] = mask;
-                            }
-                        }
-                        kfrc_body::Simd128Op::PsadBw => {
-                            let ab = a128.to_le_bytes();
-                            let bb = b128.to_le_bytes();
-                            let lo: u64 = (0..8).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
-                            let hi: u64 = (8..16).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
-                            xmms[*dst as usize] = u128::from(lo) | (u128::from(hi) << 64);
-                        }
-                        kfrc_body::Simd128Op::Splat8 => {
-                            let byte = (a128 as u8) as u64;
-                            let w = byte * 0x0101_0101_0101_0101u64;
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
-                        }
-                        kfrc_body::Simd128Op::Splat16 => {
-                            let h = (a128 as u16) as u64;
-                            let w = h | (h << 16) | (h << 32) | (h << 48);
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
-                        }
-                        kfrc_body::Simd128Op::Splat32 => {
-                            let d = (a128 as u32) as u64;
-                            let w = d | (d << 32);
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
-                        }
-                        kfrc_body::Simd128Op::Splat64 => {
-                            let w = a128 as u64;
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
-                        }
-                        _ => {}
-                    }
-                }
-                MInst::CmpRR { lhs, rhs, is_32 } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    last_cmp = if *is_32 {
-                        (l as u32 as i32 as i64 as u64, r as u32 as i32 as i64 as u64)
-                    } else {
-                        (l, r)
-                    };
-                }
-                MInst::CmpRI { lhs, imm, is_32 } => {
-                    let l = regs[phys(*lhs) as usize];
-                    last_cmp = if *is_32 {
-                        (l as u32 as i32 as i64 as u64, *imm as i64 as u64)
-                    } else {
-                        (l, *imm as i64 as u64)
-                    };
-                }
-                MInst::TestRI { lhs, imm, is_32 } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let masked = if *is_32 {
-                        u64::from((l as u32) & (*imm as u32))
-                    } else {
-                        l & (*imm as i64 as u64)
-                    };
-                    last_cmp = (masked, 0);
-                }
-                MInst::CmpRM {
-                    reg,
-                    mem,
-                    mem_is_lhs,
-                    is_32,
-                } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let m = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
-                    let r = regs[phys(*reg) as usize];
-                    let (l, rv) = if *mem_is_lhs { (m, r) } else { (r, m) };
-                    last_cmp = if *is_32 {
-                        (l as u32 as i32 as i64 as u64, rv as u32 as i32 as i64 as u64)
-                    } else {
-                        (l, rv)
-                    };
-                }
-                MInst::CmpMI { mem, imm, is_32 } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let m = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
-                    last_cmp = if *is_32 {
-                        (m as u32 as i32 as i64 as u64, *imm as i64 as u64)
-                    } else {
-                        (m, *imm as i64 as u64)
-                    };
-                }
-                MInst::AluRM {
-                    op,
-                    dst,
-                    mem,
-                    is_32,
-                } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let r = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
-                    let l = regs[phys(*dst) as usize];
-                    regs[phys(*dst) as usize] = if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = r as u32;
-                        u64::from(match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            _ => l32,
-                        })
-                    } else {
-                        match op {
-                            AluOp::Add => l.wrapping_add(r),
-                            AluOp::Sub => l.wrapping_sub(r),
-                            AluOp::And => l & r,
-                            AluOp::Or => l | r,
-                            AluOp::Xor => l ^ r,
-                            _ => l,
-                        }
-                    };
-                }
-                MInst::SetCc { dst, cc } => {
-                    regs[phys(*dst) as usize] = u64::from(eval_cc(*cc, last_cmp));
-                }
-                MInst::CMov {
-                    dst,
-                    cc,
-                    src,
-                    fallback,
-                    is_32,
-                } => {
-                    let val = if eval_cc(*cc, last_cmp) {
-                        regs[phys(*src) as usize]
-                    } else {
-                        regs[phys(*fallback) as usize]
-                    };
-                    regs[phys(*dst) as usize] = if *is_32 { u64::from(val as u32) } else { val };
-                }
-                MInst::Load { dst, mem, bytes } | MInst::AtomicLoad { dst, mem, bytes } => {
-                    let addr = calc_addr(&regs, *mem);
-                    regs[phys(*dst) as usize] = read_mem(&stack, addr, *bytes)?;
-                }
-                MInst::Store { mem, src, bytes } => {
-                    let addr = calc_addr(&regs, *mem);
-                    write_mem(&mut stack, addr, regs[phys(*src) as usize], *bytes)?;
-                }
-                MInst::StoreImm { mem, imm, bytes } => {
-                    let addr = calc_addr(&regs, *mem);
-                    write_mem(&mut stack, addr, *imm as i64 as u64, *bytes)?;
-                }
-                MInst::Lea { dst, mem } => {
-                    regs[phys(*dst) as usize] = calc_addr(&regs, *mem);
-                }
-                MInst::Jmp { target } => {
-                    cur_bi = *label_to_idx
-                        .get(target)
-                        .ok_or_else(|| format!("unknown label {target}"))?;
-                    jumped = true;
-                    break;
-                }
-                MInst::Jcc { cc, target } => {
-                    if eval_cc(*cc, last_cmp) {
-                        cur_bi = *label_to_idx
-                            .get(target)
-                            .ok_or_else(|| format!("unknown label {target}"))?;
-                        jumped = true;
-                        break;
-                    }
-                }
-                MInst::JumpTable { idx, targets, .. } => {
-                    let i = regs[phys(*idx) as usize] as usize;
-                    let target = *targets
-                        .get(i)
-                        .ok_or_else(|| format!("jump table index {i} OOB (len={})", targets.len()))?;
-                    cur_bi = *label_to_idx
-                        .get(&target)
-                        .ok_or_else(|| format!("unknown jump table label {target}"))?;
-                    jumped = true;
-                    break;
-                }
-                MInst::Ret { .. } => {
-                    return Ok((regs[PReg::Rax as usize], executed));
-                }
-                MInst::MFence | MInst::Nop => {}
-                MInst::Trap => return Err("trap executed".into()),
-                other => return Err(format!("unsupported machine eval inst {other:?}")),
-            }
-        }
-        if !jumped {
-            cur_bi += 1;
-        }
-    }
-}
