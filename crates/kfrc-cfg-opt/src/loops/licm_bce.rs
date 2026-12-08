@@ -143,6 +143,7 @@ pub(super) fn run_alias_licm(
         let mut written_domains: Vec<AliasDomain> = Vec::new();
         let mut loop_escape = func.blocks[header.index()].escape_in;
         let mut loop_has_call_or_fence = false;
+        let mut loop_has_frozen_load = false;
         for &lb in &loop_blocks {
             loop_escape = loop_escape.merge(func.blocks[lb.index()].escape_out);
             for &v in &func.blocks[lb.index()].insts {
@@ -151,6 +152,9 @@ pub(super) fn run_alias_licm(
                     continue;
                 }
                 match rec.op {
+                    Opcode::Load if rec.alias.is_frozen_or_const() => {
+                        loop_has_frozen_load = true;
+                    }
                     Opcode::Store | Opcode::CopyBytes | Opcode::SimdWide => {
                         written_domains.push(rec.alias);
                     }
@@ -196,7 +200,7 @@ pub(super) fn run_alias_licm(
         // so identical loads inside a read-only loop are proven dereferenceable even outside `header`
         // (e.g. `dfa.special.max` and `dfa.tt.table.ptr` in `regex_automata::dfa::find_fwd_imp`!).
         let mut dom_deref_loads: HashSet<(ValueId, u32, u64)> = HashSet::default();
-        if loop_is_read_only {
+        if loop_is_read_only || loop_has_frozen_load {
             let norm_ptr = |f: &Function, mut p: ValueId, mut off: u32| -> (ValueId, u32) {
                 for _ in 0..6 {
                     if !p.is_valid() || p.index() >= f.insts.len() {
@@ -298,22 +302,23 @@ pub(super) fn run_alias_licm(
                     } else if rec.op == Opcode::Load
                         && ((is_header && preheader_is_uncond)
                             || load_is_proven_deref_safe(func, v)
-                            || (loop_is_read_only && load_dom_deref(func, v)))
+                            || ((loop_is_read_only || rec.alias.is_frozen_or_const())
+                                && load_dom_deref(func, v)))
                     {
-                        // Hoist Frozen/ReadOnlyConst, unescaped non-clobbered Unique/Local,
+                        // P0-3: Hoist Frozen/ReadOnlyConst loads even across calls/writes,
+                        // unescaped non-clobbered Unique/Local loads when call-free,
                         // or ANY loop-invariant Load inside a strictly read-only call-free loop!
-                        if loop_is_read_only {
+                        if loop_is_read_only || rec.alias.is_frozen_or_const() {
                             true
                         } else {
                             let clobbered = written_domains
                                 .iter()
                                 .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
                             !clobbered
-                                && (rec.alias.is_frozen_or_const()
-                                    || (!loop_has_call_or_fence
-                                        && (rec.alias.is_local()
-                                            || rec.alias.unique_index().is_some())
-                                        && !rec.alias.is_escaped(loop_escape)))
+                                && !loop_has_call_or_fence
+                                && (rec.alias.is_local()
+                                    || rec.alias.unique_index().is_some())
+                                && !rec.alias.is_escaped(loop_escape)
                         }
                     } else {
                         false

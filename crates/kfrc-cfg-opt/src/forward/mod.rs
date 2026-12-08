@@ -749,6 +749,8 @@ pub fn fused_forward_reduce(
                             ty,
                             &mut gvn,
                             &mut cur_escape,
+                            callees,
+                            0,
                             &mut stats,
                         )
                     {

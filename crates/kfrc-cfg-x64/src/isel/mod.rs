@@ -71,6 +71,7 @@ pub fn select_instructions(func: &Function) -> MFunc {
         deferred_exit_unpacks: HashMap::default(),
         loop_xmm_wb_tramps: HashMap::default(),
         loop_wb_tramps: HashMap::default(),
+        loop_vec_reload_tramps: HashMap::default(),
         const_div_cache: HashMap::default(),
         tail_blocks: Vec::new(),
     };
@@ -371,6 +372,7 @@ struct IselCtx<'a> {
     deferred_exit_unpacks: HashMap<BlockId, Vec<(ValueId, u8)>>,
     loop_xmm_wb_tramps: HashMap<(usize, u32), u32>,
     loop_wb_tramps: HashMap<(usize, u32), u32>,
+    loop_vec_reload_tramps: HashMap<(usize, u32), u32>,
     /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits) -> q_vreg` so adjacent `x % d`
     /// and `x / d` (e.g. `itoa`/`ryu` `10000` & `100` loops) share ONE magic multiply!
     const_div_cache: HashMap<(VReg, u64, u8), VReg>,
@@ -413,10 +415,19 @@ struct LoopVecSlot {
     written: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LoopVecRoLoad {
+    base: ValueId,
+    byte_off: i32,
+    reg: u8,
+    is_512: bool,
+}
+
 #[derive(Clone, Debug)]
 struct LoopVecPlan {
     hot_blocks: HashSet<BlockId>,
     slots: Vec<LoopVecSlot>,
+    ro_loads: Vec<LoopVecRoLoad>,
     reg_mask: u16,
     has_written: bool,
 }

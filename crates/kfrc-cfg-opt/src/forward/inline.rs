@@ -164,6 +164,7 @@ pub(super) fn preview_const_pruned_residual_cost(
 /// Copies reachable callee blocks into `out` while substituting actual arguments immediately.
 /// Any constant branch or match arm resolved by the callsite arguments is pruned on the fly
 /// so dead callee blocks are never even created!
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_callee_partial_eval(
     out: &mut Function,
     call_bb: BlockId,
@@ -172,6 +173,8 @@ pub(super) fn inline_callee_partial_eval(
     ret_ty: TyId,
     gvn: &mut HashMap<GvnKey, ValueId>,
     caller_escape: &mut EscapeState,
+    callees: &dyn CalleeProvider,
+    recurse_depth: u8,
     stats: &mut ForwardStats,
 ) -> Option<(BlockId, ValueId)> {
     let callee_dom = DomTree::build(callee);
@@ -266,6 +269,25 @@ pub(super) fn inline_callee_partial_eval(
             if rec.is_dead() {
                 continue;
             }
+            if rec.op == Opcode::Call
+                && recurse_depth == 0
+                && let Some(sub_val) = try_inline_tiny_leaf_call(
+                    callee,
+                    out,
+                    call_bb,
+                    cv,
+                    &cmap,
+                    &mut ty_cache,
+                    gvn,
+                    &mut esc,
+                    callees,
+                    stats,
+                )
+            {
+                mem_cache.clear();
+                cmap[cv.index()] = sub_val;
+                continue;
+            }
             let nv = reduce_inlined_inst(
                 callee,
                 out,
@@ -345,6 +367,25 @@ pub(super) fn inline_callee_partial_eval(
                         stats.branches_folded += 1;
                         break;
                     }
+                }
+                if rec.op == Opcode::Call
+                    && recurse_depth == 0
+                    && let Some(sub_val) = try_inline_tiny_leaf_call(
+                        callee,
+                        out,
+                        out_bb,
+                        cv,
+                        &cmap,
+                        &mut ty_cache,
+                        &mut local_gvn,
+                        &mut esc,
+                        callees,
+                        stats,
+                    )
+                {
+                    mem_cache.clear();
+                    cmap[cv.index()] = sub_val;
+                    continue;
                 }
                 let nv = reduce_inlined_inst(
                     callee,
@@ -782,5 +823,81 @@ pub(super) fn reduce_inlined_inst(
         out.tys[nv.index()] = mapped_ty;
     }
     nv
+}
+
+/// P1-2: 1-level direct in-place expansion for single-block tiny leaf calls (`<= 12` live insts,
+/// 0 calls, 0 loops — e.g. `<*const u8 as Pointer>::distance`) exposed during inlining so deep
+/// SIMD wrapper chains (`find_impl -> find_generic -> find_raw -> distance`) never stall on
+/// `max_forward_rounds` and leave behind a `vzeroupper + call`.
+#[allow(clippy::too_many_arguments)]
+fn try_inline_tiny_leaf_call(
+    callee: &Function,
+    out: &mut Function,
+    out_bb: BlockId,
+    cv: ValueId,
+    cmap: &[ValueId],
+    ty_cache: &mut [Option<TyId>],
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    esc: &mut EscapeState,
+    callees: &dyn CalleeProvider,
+    stats: &mut ForwardStats,
+) -> Option<ValueId> {
+    let rec = callee.inst(cv);
+    let cdecl = callee.callees.get(rec.aux as usize)?;
+    if cdecl.atomic_kind.is_some()
+        || cdecl.abi.c_variadic
+        || cdecl.symbol == out.symbol
+        || cdecl.symbol == callee.symbol
+    {
+        return None;
+    }
+    let summary = callees.get_summary(&cdecl.symbol)?;
+    if summary.calls_external
+        || !summary.atomic_or_leaf_dispatcher
+        || summary.has_loops
+        || summary.is_cold_heavy_slowpath
+        || summary.live_insts > 12
+        || summary.block_count != 1
+    {
+        return None;
+    }
+    if callees.is_no_inline(&cdecl.symbol)
+        || !callees.are_target_features_compatible(&out.symbol, &cdecl.symbol)
+    {
+        return None;
+    }
+    let sub_fn = callees.get_body(&cdecl.symbol)?;
+    if sub_fn.blocks.len() != 1
+        || !matches!(sub_fn.blocks[0].term, Terminator::Return(_))
+        || sub_fn.abi.c_variadic
+    {
+        return None;
+    }
+    let sub_args: Vec<ValueId> = callee
+        .extra_slice(rec.a, rec.b)
+        .iter()
+        .map(|&raw| resolve_val(cmap, ValueId(raw)))
+        .collect();
+    if sub_args.len() != sub_fn.param_values.len() {
+        return None;
+    }
+    let mapped_ret_ty = remap_ty(callee, out, ty_cache, callee.ty(cv));
+    let (end_bb, ret_val) = inline_callee_partial_eval(
+        out,
+        out_bb,
+        sub_fn,
+        &sub_args,
+        mapped_ret_ty,
+        gvn,
+        esc,
+        callees,
+        1,
+        stats,
+    )?;
+    if end_bb != out_bb {
+        return None;
+    }
+    stats.calls_inlined += 1;
+    Some(ret_val)
 }
 

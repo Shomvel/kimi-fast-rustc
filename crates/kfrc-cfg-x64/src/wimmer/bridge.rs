@@ -275,7 +275,7 @@ fn normalize_cfg(mfunc: &mut MFunc) {
                         appended_edges.push(MBlock {
                             label: edge_lbl,
                             loop_depth: live_blocks[t_idx].loop_depth.min(blk.loop_depth),
-                            is_cold: live_blocks[t_idx].is_cold,
+                            is_cold: live_blocks[t_idx].is_cold || blk.is_cold,
                             is_diverging: false,
                             insts: vec![MInst::Jmp { target: orig_t }],
                         });
@@ -286,7 +286,7 @@ fn normalize_cfg(mfunc: &mut MFunc) {
                         need_fallthrough_edge = Some((
                             ft_lbl,
                             live_blocks[ft_idx].loop_depth.min(blk.loop_depth),
-                            live_blocks[ft_idx].is_cold,
+                            live_blocks[ft_idx].is_cold || blk.is_cold,
                         ));
                     }
                 }
@@ -301,7 +301,7 @@ fn normalize_cfg(mfunc: &mut MFunc) {
                                 appended_edges.push(MBlock {
                                     label: lbl,
                                     loop_depth: live_blocks[t_idx].loop_depth.min(blk.loop_depth),
-                                    is_cold: live_blocks[t_idx].is_cold,
+                                    is_cold: live_blocks[t_idx].is_cold || blk.is_cold,
                                     is_diverging: false,
                                     insts: vec![MInst::Jmp { target: *t }],
                                 });
@@ -330,7 +330,108 @@ fn normalize_cfg(mfunc: &mut MFunc) {
         }
     }
     out_blocks.extend(appended_edges);
-    mfunc.blocks = out_blocks;
+
+    // 5. Reorder blocks into loop-contiguous, hot-before-cold RPO so split critical edges
+    //    never sit at the end of the function creating fake back-edges and stretched intervals
+    //    in Wimmer's linear block-order loop detector & lifetime builder!
+    let n_out = out_blocks.len();
+    if n_out > 2 {
+        label_to_idx.clear();
+        for (bi, b) in out_blocks.iter().enumerate() {
+            label_to_idx.insert(b.label, bi);
+        }
+        let mut ft_info: Vec<Option<(u32, u16, bool)>> = vec![None; n_out];
+        let mut dfs_succs: Vec<Vec<usize>> = Vec::with_capacity(n_out);
+        for bi in 0..n_out {
+            let mut ss = block_succ_indices(&out_blocks, bi, &label_to_idx);
+            let ft_idx = if matches!(out_blocks[bi].insts.last(), Some(MInst::Jcc { .. }))
+                && bi + 1 < n_out
+            {
+                let nb = &out_blocks[bi + 1];
+                ft_info[bi] = Some((nb.label, nb.loop_depth, nb.is_cold));
+                Some(bi + 1)
+            } else {
+                None
+            };
+            // In postorder DFS, children visited LAST appear FIRST in RPO.
+            // Sort ascending by desirability so cold & loop-exit targets are visited first
+            // (placed last in RPO), and hot / same-or-deeper-loop / Jcc-fallthrough targets
+            // are visited last (placed first in RPO, keeping loops contiguous!).
+            let cur_ld = out_blocks[bi].loop_depth;
+            ss.sort_by_key(|&s| {
+                let cold_rank = u8::from(!out_blocks[s].is_cold); // 0=cold (visit first), 1=hot (visit last)
+                let loop_rank = u8::from(out_blocks[s].loop_depth >= cur_ld); // 0=exit, 1=in-loop
+                let ft_rank = u8::from(Some(s) == ft_idx); // 1=prefer fallthrough immediately after Jcc
+                (cold_rank, loop_rank, ft_rank)
+            });
+            dfs_succs.push(ss);
+        }
+
+        // Iterative post-order DFS from block 0.
+        // Because a stack pops the last pushed child first, push in reverse of desired visit order
+        // so `dfs_succs[u][0]` (cold/exit) is visited first and `dfs_succs[u].last()` (hot/in-loop) last.
+        let mut visited = vec![false; n_out];
+        let mut postorder: Vec<usize> = Vec::with_capacity(n_out);
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        visited[0] = true;
+        while let Some((u, next_i)) = stack.last_mut() {
+            let u = *u;
+            if *next_i < dfs_succs[u].len() {
+                let s = dfs_succs[u][*next_i];
+                *next_i += 1;
+                if !visited[s] {
+                    visited[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                postorder.push(u);
+                stack.pop();
+            }
+        }
+        postorder.reverse();
+        let rpo = postorder;
+
+        let mut opt_blocks: Vec<Option<MBlock>> = out_blocks.into_iter().map(Some).collect();
+        let mut reordered: Vec<MBlock> = Vec::with_capacity(rpo.len() + 8);
+        for (pos, &bi) in rpo.iter().enumerate() {
+            let mut blk = opt_blocks[bi].take().unwrap();
+            let next_lbl = rpo
+                .get(pos + 1)
+                .and_then(|&nb| opt_blocks[nb].as_ref().map(|b| b.label));
+            if let Some((ft_lbl, ft_ld, ft_cold)) = ft_info[bi] {
+                let mut need_ft_tramp = false;
+                if let Some(MInst::Jcc { cc, target }) = blk.insts.last_mut() {
+                    if next_lbl == Some(ft_lbl) {
+                        // Already falls through naturally!
+                    } else if next_lbl == Some(*target) {
+                        *cc = cc.invert();
+                        *target = ft_lbl;
+                    } else {
+                        need_ft_tramp = true;
+                    }
+                }
+                let blk_ld = blk.loop_depth;
+                let blk_cold = blk.is_cold;
+                reordered.push(blk);
+                if need_ft_tramp {
+                    let tramp_lbl = next_label;
+                    next_label += 1;
+                    reordered.push(MBlock {
+                        label: tramp_lbl,
+                        loop_depth: blk_ld.min(ft_ld),
+                        is_cold: blk_cold || ft_cold,
+                        is_diverging: false,
+                        insts: vec![MInst::Jmp { target: ft_lbl }],
+                    });
+                }
+            } else {
+                reordered.push(blk);
+            }
+        }
+        mfunc.blocks = reordered;
+    } else {
+        mfunc.blocks = out_blocks;
+    }
 }
 
 fn block_succ_indices(
@@ -1065,24 +1166,37 @@ fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Vec<VReg>>) {
     // 4. Dominator-tree SSA renaming.
     let mut stacks: Vec<Vec<VReg>> = vec![Vec::new(); n_vars];
     let mut block_args: Vec<Vec<VReg>> = vec![Vec::new(); n_blocks];
-    let mut entry_undef_inits: Vec<(usize, VReg)> = Vec::new();
+    let mut entry_undef_inits: Vec<(Option<PReg>, VReg)> = Vec::new();
     let mut undef_vreg_for_var: Vec<Option<VReg>> = vec![None; n_vars];
+    let mut shared_zero_undef: Option<VReg> = None;
 
     fn get_or_undef(
         idx: usize,
+        ssa_vars: &[usize],
+        reg_hints: &HashMap<VReg, PReg>,
         stacks: &[Vec<VReg>],
         undef_vreg_for_var: &mut [Option<VReg>],
-        entry_undef_inits: &mut Vec<(usize, VReg)>,
+        shared_zero_undef: &mut Option<VReg>,
+        entry_undef_inits: &mut Vec<(Option<PReg>, VReg)>,
         alloc_v: &mut impl FnMut() -> VReg,
     ) -> VReg {
         if let Some(&v) = stacks[idx].last() {
             v
         } else {
-            *undef_vreg_for_var[idx].get_or_insert_with(|| {
-                let u = alloc_v();
-                entry_undef_inits.push((idx, u));
-                u
-            })
+            let orig_v = VReg(ssa_vars[idx] as u32);
+            if let Some(&pr) = reg_hints.get(&orig_v) {
+                *undef_vreg_for_var[idx].get_or_insert_with(|| {
+                    let u = alloc_v();
+                    entry_undef_inits.push((Some(pr), u));
+                    u
+                })
+            } else {
+                *shared_zero_undef.get_or_insert_with(|| {
+                    let u = alloc_v();
+                    entry_undef_inits.push((None, u));
+                    u
+                })
+            }
         }
     }
 
@@ -1090,12 +1204,15 @@ fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Vec<VReg>>) {
         blocks: &'a mut [MBlock],
         succs: &'a [Vec<usize>],
         dom_children: &'a [Vec<usize>],
+        ssa_vars: &'a [usize],
+        reg_hints: &'a HashMap<VReg, PReg>,
         var_to_idx: &'a [usize],
         phi_vars: &'a [Vec<(usize, VReg)>],
         block_args: &'a mut [Vec<VReg>],
         stacks: &'a mut [Vec<VReg>],
         undef_vreg_for_var: &'a mut [Option<VReg>],
-        entry_undef_inits: &'a mut Vec<(usize, VReg)>,
+        shared_zero_undef: &'a mut Option<VReg>,
+        entry_undef_inits: &'a mut Vec<(Option<PReg>, VReg)>,
         next_vreg: &'a mut u32,
     }
 
@@ -1116,8 +1233,11 @@ fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Vec<VReg>>) {
                     } else {
                         let nv = get_or_undef(
                             idx,
+                            self.ssa_vars,
+                            self.reg_hints,
                             self.stacks,
                             self.undef_vreg_for_var,
+                            self.shared_zero_undef,
                             self.entry_undef_inits,
                             &mut || {
                                 let v = VReg(*self.next_vreg);
@@ -1207,8 +1327,11 @@ fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Vec<VReg>>) {
                     for &(idx, _) in &self.phi_vars[s] {
                         let v = get_or_undef(
                             idx,
+                            self.ssa_vars,
+                            self.reg_hints,
                             self.stacks,
                             self.undef_vreg_for_var,
+                            self.shared_zero_undef,
                             self.entry_undef_inits,
                             &mut || {
                                 let v = VReg(*self.next_vreg);
@@ -1236,11 +1359,14 @@ fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Vec<VReg>>) {
         blocks: &mut mfunc.blocks,
         succs: &succs,
         dom_children: &dom_children,
+        ssa_vars: &ssa_vars,
+        reg_hints: &mfunc.reg_hints,
         var_to_idx: &var_to_idx,
         phi_vars: &phi_vars,
         block_args: &mut block_args,
         stacks: &mut stacks,
         undef_vreg_for_var: &mut undef_vreg_for_var,
+        shared_zero_undef: &mut shared_zero_undef,
         entry_undef_inits: &mut entry_undef_inits,
         next_vreg: &mut next_vreg,
     };
@@ -1252,9 +1378,8 @@ fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Vec<VReg>>) {
     if !entry_undef_inits.is_empty() {
         let mut prefix: Vec<MInst> = entry_undef_inits
             .into_iter()
-            .map(|(idx, v)| {
-                let orig_v = VReg(ssa_vars[idx] as u32);
-                if let Some(&pr) = mfunc.reg_hints.get(&orig_v) {
+            .map(|(hint, v)| {
+                if let Some(pr) = hint {
                     MInst::Mov {
                         dst: Reg::Virt(v),
                         src: Reg::Phys(pr),
@@ -1604,6 +1729,11 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     let allocs = &ra_out.allocs;
     let mut global_i = 0u32;
     let rbp_is_frame = !mfunc.rbp_as_gpr;
+    let spill_range = if rbp_is_frame && total_spill_slots > 0 {
+        (spill_disp(total_spill_slots - 1), -(spill_base as i32))
+    } else {
+        (0, 0)
+    };
 
     let mut new_blocks = Vec::with_capacity(n_blocks);
     for mut blk in std::mem::take(&mut mfunc.blocks) {
@@ -1647,7 +1777,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
             }
             out.push(inst);
         }
-        peephole_phys_block(&mut out, false, rbp_is_frame, (0, 0));
+        peephole_phys_block(&mut out, false, rbp_is_frame, spill_range);
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,

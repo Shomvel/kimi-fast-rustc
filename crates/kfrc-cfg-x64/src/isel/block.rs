@@ -639,14 +639,24 @@ impl<'a> IselCtx<'a> {
         self.flush_vec_slots_at_exit(&mut out);
 
         // If `bb` is the preheader of a loop-resident `YMM`/`ZMM` plan, preload all pinned
-        // loop vector slots into `ymm/zmm8..=15` ONCE before entering the loop header!
+        // loop vector slots & RO loop-invariant vectors into `ymm/zmm8..=15` ONCE before
+        // entering the loop header!
         if let Some(&pi) = self.preheader_to_vec_plan.get(&bb) {
             let slots = self.loop_vec_plans[pi].slots.clone();
+            let ro_loads = self.loop_vec_plans[pi].ro_loads.clone();
             for s in slots {
                 out.push(MInst::LoadVecWide {
                     reg: s.reg,
                     mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
                     is_512: s.is_512,
+                });
+            }
+            for ro in ro_loads {
+                let mem = self.select_mem_op(ro.base, ro.byte_off);
+                out.push(MInst::LoadVecWide {
+                    reg: ro.reg,
+                    mem,
+                    is_512: ro.is_512,
                 });
             }
         }
@@ -1329,6 +1339,86 @@ impl<'a> IselCtx<'a> {
             self.extra_blocks.extend(extra_tail);
             // Append loop writeback trampolines to `tail_blocks` (placed after ALL ordered blocks)
             // so they NEVER break fallthrough between `bb` and `ordered_blocks[pos + 1]`!
+            self.tail_blocks.extend(new_tramps);
+        }
+
+        // P0-1: Route any re-entry edge from a non-plan block (e.g. cold call detour inside the
+        // loop) back into a `LoopVecPlan`'s `hot_blocks` through a reload trampoline restoring
+        // all pinned local slots and RO loop-invariant vectors!
+        if self.cur_loop_vec_plan.is_none()
+            && !self.preheader_to_vec_plan.contains_key(&bb)
+            && !self.block_to_vec_plan.is_empty()
+        {
+            let mut extra_tail = self.extra_blocks.split_off(extra_start);
+            let n_orig_blocks = self.func.blocks.len() as u32;
+            let mut new_tramps = Vec::new();
+            let mut rewrite_one = |tgt: &mut u32| {
+                if *tgt < n_orig_blocks
+                    && let Some(&target_pi) = self.block_to_vec_plan.get(&BlockId(*tgt))
+                {
+                    let orig = *tgt;
+                    if let Some(&rl_lbl) = self.loop_vec_reload_tramps.get(&(target_pi, orig)) {
+                        *tgt = rl_lbl;
+                    } else {
+                        let rl_lbl = self.alloc_synth_label();
+                        self.loop_vec_reload_tramps.insert((target_pi, orig), rl_lbl);
+                        let slots = self.loop_vec_plans[target_pi].slots.clone();
+                        let ro_loads = self.loop_vec_plans[target_pi].ro_loads.clone();
+                        let mut rl_insts =
+                            Vec::with_capacity(slots.len() + ro_loads.len() + 1);
+                        for s in slots {
+                            rl_insts.push(MInst::LoadVecWide {
+                                reg: s.reg,
+                                mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), s.slot_offset),
+                                is_512: s.is_512,
+                            });
+                        }
+                        for ro in ro_loads {
+                            let mem = self.select_mem_op(ro.base, ro.byte_off);
+                            rl_insts.push(MInst::LoadVecWide {
+                                reg: ro.reg,
+                                mem,
+                                is_512: ro.is_512,
+                            });
+                        }
+                        rl_insts.push(MInst::Jmp { target: orig });
+                        let orig_blk = &self.func.blocks[orig as usize];
+                        new_tramps.push(MBlock {
+                            label: rl_lbl,
+                            loop_depth: orig_blk.loop_depth,
+                            is_cold: true,
+                            is_diverging: false,
+                            insts: rl_insts,
+                        });
+                        *tgt = rl_lbl;
+                    }
+                }
+            };
+            for inst in out.iter_mut() {
+                match inst {
+                    MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
+                    MInst::JumpTable { targets, .. } => {
+                        for target in targets.iter_mut() {
+                            rewrite_one(target);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for eb in &mut extra_tail {
+                for inst in eb.insts.iter_mut() {
+                    match inst {
+                        MInst::Jmp { target } | MInst::Jcc { target, .. } => rewrite_one(target),
+                        MInst::JumpTable { targets, .. } => {
+                            for target in targets.iter_mut() {
+                                rewrite_one(target);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.extra_blocks.extend(extra_tail);
             self.tail_blocks.extend(new_tramps);
         }
 

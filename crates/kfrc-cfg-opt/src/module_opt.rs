@@ -93,65 +93,11 @@ fn symbol_addr_of(func: &Function, v: ValueId) -> Option<(String, i64)> {
     }
 }
 
-fn for_each_inst_operand(func: &Function, v: ValueId, mut f: impl FnMut(ValueId)) {
-    let rec = func.inst(v);
-    if rec.is_dead() {
+fn for_each_inst_operand(func: &Function, v: ValueId, f: impl FnMut(ValueId)) {
+    if func.inst(v).is_dead() {
         return;
     }
-    match rec.op {
-        Opcode::Param
-        | Opcode::BlockParam
-        | Opcode::Const
-        | Opcode::SlotAddr
-        | Opcode::SymbolAddr
-        | Opcode::TlsAddr
-        | Opcode::Escape => {}
-        Opcode::Copy
-        | Opcode::Opaque
-        | Opcode::UnaryOp
-        | Opcode::Cast
-        | Opcode::Field
-        | Opcode::Discriminant
-        | Opcode::VariantPayload
-        | Opcode::SlicePtr
-        | Opcode::SliceLen
-        | Opcode::FieldAddr
-        | Opcode::Load
-        | Opcode::Assume
-        | Opcode::ExtractWord => f(ValueId(rec.a)),
-        Opcode::BinOp
-        | Opcode::CheckedBinOp
-        | Opcode::UpdateField
-        | Opcode::MakeSlice
-        | Opcode::IndexAddr
-        | Opcode::Store
-        | Opcode::BoundsCheck
-        | Opcode::HeapAlloc
-        | Opcode::HeapFree
-        | Opcode::PackWords => {
-            f(ValueId(rec.a));
-            f(ValueId(rec.b));
-        }
-        Opcode::Select => {
-            f(ValueId(rec.aux));
-            f(ValueId(rec.a));
-            f(ValueId(rec.b));
-        }
-        Opcode::MakeAggregate
-        | Opcode::MakeVariant
-        | Opcode::Call
-        | Opcode::CallIndirect
-        | Opcode::InlineAsm
-        | Opcode::CopyBytes
-        | Opcode::IntIntrinsic
-        | Opcode::FloatIntrinsic
-        | Opcode::Simd128
-        | Opcode::SimdWide => {
-            for &raw in func.extra_slice(rec.a, rec.b) {
-                f(ValueId(raw));
-            }
-        }
-    }
+    func.for_each_operand(v, f);
 }
 
 fn for_each_term_operand(func: &Function, term: &Terminator, mut f: impl FnMut(ValueId)) {
@@ -232,8 +178,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::Const
             | Opcode::SlotAddr
             | Opcode::SymbolAddr
-            | Opcode::TlsAddr
-            | Opcode::Escape => {}
+            | Opcode::TlsAddr => {}
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp
@@ -245,6 +190,7 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
             | Opcode::SliceLen
             | Opcode::FieldAddr
             | Opcode::Load
+            | Opcode::Escape
             | Opcode::Assume
             | Opcode::ExtractWord => {
                 if ValueId(rec.a) == from {
@@ -1576,8 +1522,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::Const
                 | Opcode::SlotAddr
                 | Opcode::SymbolAddr
-                | Opcode::TlsAddr
-                | Opcode::Escape => rec,
+                | Opcode::TlsAddr => rec,
                 Opcode::Copy
                 | Opcode::Opaque
                 | Opcode::UnaryOp
@@ -1589,6 +1534,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 | Opcode::SliceLen
                 | Opcode::FieldAddr
                 | Opcode::Load
+                | Opcode::Escape
                 | Opcode::Assume
                 | Opcode::ExtractWord => InstRec {
                     a: mv(ValueId(rec.a), &vmap).0,

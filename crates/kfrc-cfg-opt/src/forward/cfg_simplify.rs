@@ -1249,19 +1249,25 @@ pub(super) fn is_single_reg_scalar_or_ptr(func: &Function, ty: TyId) -> bool {
     ) && func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
 }
 
-/// Collapse empty/const-only diamond branches (`Branch(cond, bb_t -> join(a), bb_e -> join(b))`)
+/// Collapse empty/const/tiny-pure diamond branches (`Branch(cond, bb_t -> join(a), bb_e -> join(b))`)
 /// directly into `Goto(join, [Select(cond, a, b), ...])` (or `Copy(cond)` for `1`/`0`).
 pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut ForwardStats) {
     let rpo = func.compute_rpo();
     let preds = func.predecessors();
 
-    // Helper: if `target` is a direct join or a single-pred pure-const trampoline `Goto(join)`,
-    // return `(join_block, resolved_args, trampoline_consts_needed)`.
+    enum ArmInst {
+        Const(ValueId, ConstData, TyId),
+        Pure(ValueId, InstRec, TyId, ValueFact),
+    }
+
+    // Helper: if `target` is a direct join or a single-pred trampoline `Goto(join)` containing
+    // only `Const`, `Copy`, and at most 2 pure non-trapping single-reg scalar insts (e.g.
+    // `max(0, end - ptr)` or `if c { a + 1 } else { a }`), return `(join_block, resolved_args, arm_insts)`.
     fn resolve_arm(
         func: &Function,
         preds: &[Vec<BlockId>],
         target: JumpTarget,
-    ) -> Option<(BlockId, Vec<ValueId>, Vec<(ValueId, ConstData, TyId)>)> {
+    ) -> Option<(BlockId, Vec<ValueId>, Vec<ArmInst>)> {
         let bb = target.block;
         let block = &func.blocks[bb.index()];
         if block.params.is_empty()
@@ -1269,10 +1275,9 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
             && let Terminator::Goto(inner) = block.term
             && inner.block != bb
         {
-            // Check every live inst in `bb` is a pure scalar `Const` or `Copy`.
-            let mut local_consts: Vec<(ValueId, ConstData, TyId)> = Vec::new();
+            let mut arm_insts: Vec<ArmInst> = Vec::new();
             let mut copy_map: HashMap<ValueId, ValueId> = HashMap::default();
-            let mut local_set: HashMap<ValueId, usize> = HashMap::default();
+            let mut pure_count = 0usize;
             for &v in &block.insts {
                 let rec = func.inst(v);
                 if rec.is_dead() {
@@ -1281,8 +1286,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 match rec.op {
                     Opcode::Const => {
                         let data = func.consts[rec.aux as usize].clone();
-                        local_set.insert(v, local_consts.len());
-                        local_consts.push((v, data, func.ty(v)));
+                        arm_insts.push(ArmInst::Const(v, data, func.ty(v)));
                     }
                     Opcode::Copy => {
                         let mut src = ValueId(rec.a);
@@ -1290,6 +1294,64 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                             src = next;
                         }
                         copy_map.insert(v, src);
+                    }
+                    Opcode::BinOp | Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr | Opcode::Select => {
+                        if pure_count >= 2 {
+                            return None;
+                        }
+                        let ty = func.ty(v);
+                        if !is_single_reg_scalar_or_ptr(func, ty) {
+                            return None;
+                        }
+                        let safe = match rec.op {
+                            Opcode::BinOp => {
+                                !decode_binop(rec.aux).may_trap()
+                                    && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
+                                    && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.b)))
+                            }
+                            Opcode::UnaryOp => {
+                                is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
+                            }
+                            Opcode::Cast => {
+                                matches!(
+                                    decode_cast(rec.aux),
+                                    CastKind::IntToInt
+                                        | CastKind::PtrToPtr
+                                        | CastKind::Transmute
+                                ) && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
+                            }
+                            Opcode::FieldAddr => true,
+                            Opcode::Select => {
+                                is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
+                                    && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.b)))
+                            }
+                            _ => false,
+                        };
+                        if !safe {
+                            return None;
+                        }
+                        let mut mrec = rec;
+                        let resolve_copy = |x: u32| -> u32 {
+                            let vx = ValueId(x);
+                            copy_map.get(&vx).copied().unwrap_or(vx).0
+                        };
+                        match mrec.op {
+                            Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr => {
+                                mrec.a = resolve_copy(mrec.a);
+                            }
+                            Opcode::BinOp => {
+                                mrec.a = resolve_copy(mrec.a);
+                                mrec.b = resolve_copy(mrec.b);
+                            }
+                            Opcode::Select => {
+                                mrec.aux = resolve_copy(mrec.aux);
+                                mrec.a = resolve_copy(mrec.a);
+                                mrec.b = resolve_copy(mrec.b);
+                            }
+                            _ => {}
+                        }
+                        pure_count += 1;
+                        arm_insts.push(ArmInst::Pure(v, mrec, ty, func.fact(v)));
                     }
                     _ => return None,
                 }
@@ -1299,7 +1361,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 .iter()
                 .map(|&a| *copy_map.get(&a).unwrap_or(&a))
                 .collect();
-            return Some((inner.block, args, local_consts));
+            return Some((inner.block, args, arm_insts));
         }
         let args = func.edge_arg_slice(target.args).to_vec();
         Some((bb, args, Vec::new()))
@@ -1314,10 +1376,10 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
             } => (cond, then_target, else_target),
             _ => continue,
         };
-        let Some((t_join, t_args, t_consts)) = resolve_arm(func, &preds, then_t) else {
+        let Some((t_join, t_args, t_insts)) = resolve_arm(func, &preds, then_t) else {
             continue;
         };
-        let Some((e_join, e_args, e_consts)) = resolve_arm(func, &preds, else_t) else {
+        let Some((e_join, e_args, e_insts)) = resolve_arm(func, &preds, else_t) else {
             continue;
         };
         if t_join != e_join || t_args.len() != e_args.len() || t_join == bb {
@@ -1339,28 +1401,55 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
         if !all_ok || diff_count > 4 {
             continue;
         }
-        // Materialize any trampoline constants directly into `bb`.
+        // Materialize any trampoline constants and <=2 pure scalar insts directly into `bb`.
         let mut remapped: HashMap<ValueId, ValueId> = HashMap::default();
-        for (old_v, data, ty) in t_consts.into_iter().chain(e_consts) {
-            let fact = match data {
-                ConstData::Scalar(c)
-                    if !func
-                        .types
-                        .size_align(ty)
-                        .is_some_and(|sa| sa.size > 8) =>
-                {
-                    ValueFact::Const(c as u64)
+        for item in t_insts.into_iter().chain(e_insts) {
+            match item {
+                ArmInst::Const(old_v, data, ty) => {
+                    let fact = match data {
+                        ConstData::Scalar(c)
+                            if !func
+                                .types
+                                .size_align(ty)
+                                .is_some_and(|sa| sa.size > 8) =>
+                        {
+                            ValueFact::Const(c as u64)
+                        }
+                        _ => ValueFact::Unknown,
+                    };
+                    let cid = func.add_const(data);
+                    let nv = func.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        ty,
+                        fact,
+                    );
+                    remapped.insert(old_v, nv);
                 }
-                _ => ValueFact::Unknown,
-            };
-            let cid = func.add_const(data);
-            let nv = func.append_inst(
-                bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                ty,
-                fact,
-            );
-            remapped.insert(old_v, nv);
+                ArmInst::Pure(old_v, mut rec, ty, fact) => {
+                    let rm = |x: u32, map: &HashMap<ValueId, ValueId>| -> u32 {
+                        let vx = ValueId(x);
+                        map.get(&vx).copied().unwrap_or(vx).0
+                    };
+                    match rec.op {
+                        Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr => {
+                            rec.a = rm(rec.a, &remapped);
+                        }
+                        Opcode::BinOp => {
+                            rec.a = rm(rec.a, &remapped);
+                            rec.b = rm(rec.b, &remapped);
+                        }
+                        Opcode::Select => {
+                            rec.aux = rm(rec.aux, &remapped);
+                            rec.a = rm(rec.a, &remapped);
+                            rec.b = rm(rec.b, &remapped);
+                        }
+                        _ => {}
+                    }
+                    let nv = func.append_inst(bb, rec, ty, fact);
+                    remapped.insert(old_v, nv);
+                }
+            }
         }
         let mut merged_args = Vec::with_capacity(t_args.len());
         for (i, (&ta_raw, &ea_raw)) in t_args.iter().zip(&e_args).enumerate() {

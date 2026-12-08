@@ -644,7 +644,7 @@ fn finish_cfg_codegen(
     let shape_dedup = pipeline_out.shape_dedup;
     for helper_sym in pipeline_out.merged_helpers {
         internal_symbols.insert(helper_sym.clone());
-        all_fns.push((helper_sym, SymbolBinding::Global { hidden: true }));
+        all_fns.push((helper_sym, SymbolBinding::Local));
     }
     for obj in pipeline_out.merged_data_objects {
         if !all_data.contains_key(&obj.symbol) {

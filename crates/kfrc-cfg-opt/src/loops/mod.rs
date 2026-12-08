@@ -540,9 +540,45 @@ pub(crate) fn load_is_proven_deref_safe(func: &Function, v: ValueId) -> bool {
             Opcode::Param => {
                 let pi = prec.aux as usize;
                 let deref = func.deref_args.get(pi).copied().unwrap_or(0);
-                return total_off.saturating_add(load_sz) <= u64::from(deref);
+                if total_off.saturating_add(load_sz) <= u64::from(deref) {
+                    return true;
+                }
+                // Shared `&T` parameter is always dereferenceable for `size_of::<T>()` bytes.
+                if let kfrc_body::TypeShape::Reference {
+                    pointee,
+                    mutability: kfrc_body::Mutability::Not,
+                } = func.types.shape(func.ty(ptr))
+                    && let Some(sa) = func.types.size_align(*pointee)
+                {
+                    return total_off.saturating_add(load_sz) <= sa.size;
+                }
+                return false;
             }
-            _ => return false,
+            Opcode::SymbolAddr => {
+                if let Some(sym) = func.symbols.get(prec.aux as usize)
+                    && let Some(obj) = func
+                        .data_objects
+                        .iter()
+                        .find(|o| o.symbol == *sym && !o.writable && !o.thread_local)
+                {
+                    return total_off.saturating_add(load_sz) <= obj.bytes.len() as u64;
+                }
+                return false;
+            }
+            _ => {
+                // Any live immutable `&T` (`Frozen` load or reference value) is guaranteed
+                // dereferenceable for `size_of::<T>()` bytes by Rust's validity invariant.
+                if rec.alias.is_frozen_or_const()
+                    && let kfrc_body::TypeShape::Reference {
+                        pointee,
+                        mutability: kfrc_body::Mutability::Not,
+                    } = func.types.shape(func.ty(ptr))
+                    && let Some(sa) = func.types.size_align(*pointee)
+                {
+                    return total_off.saturating_add(load_sz) <= sa.size;
+                }
+                return false;
+            }
         }
     }
     false

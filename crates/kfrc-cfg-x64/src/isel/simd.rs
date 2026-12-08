@@ -359,6 +359,45 @@ impl<'a> IselCtx<'a> {
             .map(|s| s.reg)
     }
 
+    pub(super) fn pinned_ro_vec_reg(&self, mut addr: ValueId, is_512: bool) -> Option<u8> {
+        let pi = self.cur_loop_vec_plan?;
+        let ro_loads = &self.loop_vec_plans[pi].ro_loads;
+        if ro_loads.is_empty() {
+            return None;
+        }
+        let mut off: i32 = 0;
+        for _ in 0..6 {
+            if !addr.is_valid() || addr.index() >= self.func.insts.len() {
+                break;
+            }
+            let r = self.func.inst(addr);
+            match r.op {
+                Opcode::Copy => addr = ValueId(r.a),
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(r.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    addr = ValueId(r.a);
+                }
+                Opcode::FieldAddr => {
+                    if let Some(no) = off.checked_add(r.aux as i32) {
+                        off = no;
+                        addr = ValueId(r.a);
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        ro_loads
+            .iter()
+            .find(|ro| ro.base == addr && ro.byte_off == off && ro.is_512 == is_512)
+            .map(|ro| ro.reg)
+    }
+
     pub(super) fn cur_pinned_reg_mask(&self) -> u16 {
         self.cur_loop_vec_plan
             .map_or(0, |pi| self.loop_vec_plans[pi].reg_mask)
@@ -463,6 +502,9 @@ impl<'a> IselCtx<'a> {
                 lru: self.vec_lru,
             });
             return r;
+        }
+        if let Some(pr) = self.pinned_ro_vec_reg(addr, is_512) {
+            return pr;
         }
         // External / non-slot pointer: check for immutable all-zero `.rodata` vector constant
         // (e.g. `_mm256_setzero_si256()`) and emit zero-latency `vpxor reg, reg, reg` instead
@@ -574,6 +616,7 @@ impl<'a> IselCtx<'a> {
         let bytes = if is_512 { 64 } else { 32 };
         // Direct external-load-into-slot-reg fast path (eliminates redundant `vmovdqa64`!):
         if self.slot_info_of(src_id).is_none()
+            && self.pinned_ro_vec_reg(src_id, is_512).is_none()
             && let Some((dsi, dso)) = self.slot_info_of(dst_id)
         {
             let is_zero_const = self.is_zero_rodata_vec(src_id, bytes as usize);
@@ -634,6 +677,48 @@ impl<'a> IselCtx<'a> {
                 slot_id: dsi,
                 slot_offset: dso,
                 reg: dr,
+                is_512,
+                is_escaped: self.slot_escaped.get(dsi).copied().unwrap_or(true),
+                dirty: true,
+                lru: self.vec_lru,
+            });
+            return;
+        }
+        // P0-2: Last-use zero-`vmovdqa` register ownership transfer!
+        // When copying `src_slot -> dst_slot` (both unpinned local slots of matching width) and
+        // `src_slot` is unescaped, dead at block exit, and this instruction is its final use in the
+        // block, rebind `src`'s live YMM/ZMM cache entry directly to `dst` with 0 emitted instructions!
+        if let (Some((ssi, sso)), Some((dsi, dso))) =
+            (self.slot_info_of(src_id), self.slot_info_of(dst_id))
+            && sso != dso
+            && self.pinned_vec_reg(ssi, sso, is_512).is_none()
+            && self.pinned_vec_reg(dsi, dso, is_512).is_none()
+            && self
+                .slot_dead_at_block_exit
+                .get(ssi)
+                .copied()
+                .unwrap_or(false)
+            && self
+                .vec_slot_last_use
+                .get(&ssi)
+                .is_some_and(|&lu| self.xmm_cur_pos >= lu)
+            && let Some(sidx) = self
+                .vec_slots
+                .iter()
+                .position(|e| e.slot_id == ssi && e.slot_offset == sso && e.is_512 == is_512 && !e.is_escaped)
+        {
+            let stolen_reg = self.vec_slots[sidx].reg;
+            self.vec_slots.swap_remove(sidx);
+            // Drop any stale exact entry for `dso` (it is about to be completely overwritten),
+            // and flush any partial overlapping slots around `dso`.
+            self.vec_slots
+                .retain(|e| !(e.slot_offset == dso && e.is_512 == is_512));
+            self.flush_overlapping_vec_slots(dso, bytes, out);
+            self.vec_lru = self.vec_lru.wrapping_add(1);
+            self.vec_slots.push(VecCacheEntry {
+                slot_id: dsi,
+                slot_offset: dso,
+                reg: stolen_reg,
                 is_512,
                 is_escaped: self.slot_escaped.get(dsi).copied().unwrap_or(true),
                 dirty: true,
@@ -852,14 +937,19 @@ impl<'a> IselCtx<'a> {
         if can_fold_mem
             && is_comm
             && self.slot_info_of(lhs_addr).is_none()
-            && self.slot_info_of(rhs_addr).is_some()
+            && self.pinned_ro_vec_reg(lhs_addr, is_512).is_none()
+            && (self.slot_info_of(rhs_addr).is_some()
+                || self.pinned_ro_vec_reg(rhs_addr, is_512).is_some())
         {
             std::mem::swap(&mut lhs_addr, &mut rhs_addr);
         }
         let lhs_r = self.load_vec_operand(lhs_addr, is_512, 255, 0, out);
         let (rhs_r, rhs_mem) = if sop.is_unary_imm_shift() {
             (lhs_r, None)
-        } else if can_fold_mem && self.slot_info_of(rhs_addr).is_none() {
+        } else if can_fold_mem
+            && self.slot_info_of(rhs_addr).is_none()
+            && self.pinned_ro_vec_reg(rhs_addr, is_512).is_none()
+        {
             self.flush_escaped_vec_slots(out, false);
             (0u8, Some(self.select_mem_op(rhs_addr, 0)))
         } else {

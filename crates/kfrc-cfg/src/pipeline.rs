@@ -303,7 +303,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         target_feature_masks,
         root_symbols,
         adapter_targets,
-        data_reloc_targets,
+        mut data_reloc_targets,
         optimize,
         inline,
         pre_opt,
@@ -682,6 +682,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let mut shape_dedup = 0usize;
     let mut merged_helpers = Vec::new();
     let mut merged_data_objects = Vec::new();
+    let mut harvested_data_syms: HashSet<String> = HashSet::default();
+    for func in lowered_map.values() {
+        for obj in &func.data_objects {
+            if !obj.relocations.is_empty() && !data_reloc_targets.contains_key(&obj.symbol) {
+                data_reloc_targets.insert(
+                    obj.symbol.clone(),
+                    obj.relocations.iter().map(|r| r.target.clone()).collect(),
+                );
+            }
+        }
+    }
     let mut live_lir_for_encode: Option<HashSet<String>> = None;
     if optimize && enable_merge_functions {
         let mut live_lir: HashSet<String> = HashSet::default();
@@ -729,7 +740,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             shape_dedup += grp.wrappers.len().saturating_sub(1);
             for (wsym, wfn, desc_obj) in grp.wrappers {
                 if let Some(obj) = desc_obj {
-                    merged_data_objects.push(obj);
+                    if harvested_data_syms.insert(obj.symbol.clone()) {
+                        merged_data_objects.push(obj);
+                    }
                 }
                 lowered_map.insert(wsym, wfn);
             }
@@ -764,6 +777,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         })
         .filter_map(|s| lowered_map.remove(&s).map(|f| (s, f)))
         .collect();
+    // Harvest any pass-synthesized DataObjects (e.g. `switch_lut` `.Lkfrc_lut_*` tables)
+    // attached to live functions so the backend emits them into the crate object.
+    for (_, func) in &encode_list {
+        for obj in &func.data_objects {
+            if all_data.is_none_or(|m| !m.contains_key(&obj.symbol))
+                && harvested_data_syms.insert(obj.symbol.clone())
+            {
+                merged_data_objects.push(obj.clone());
+            }
+        }
+    }
     if encode_list.len() > 2 {
         encode_list.sort_by(|(_, a), (_, b)| b.insts.len().cmp(&a.insts.len()));
     }
