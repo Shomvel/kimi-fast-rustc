@@ -37,6 +37,7 @@ mod constants;
 mod convert;
 mod dod_bridge;
 mod enum_layout;
+mod inmem_lto;
 mod parallel;
 mod profile;
 mod shell_entry;
