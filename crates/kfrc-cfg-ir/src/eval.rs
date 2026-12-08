@@ -144,39 +144,45 @@ impl Memory {
     }
 
     pub fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), EvalError> {
-        let a = addr as usize;
-        if a + 8 > self.bytes.len() {
+        let a = usize::try_from(addr).map_err(|_| EvalError::MemoryOutOfBounds(addr))?;
+        let end = a.checked_add(8).ok_or(EvalError::MemoryOutOfBounds(addr))?;
+        if end > self.bytes.len() {
             return Err(EvalError::MemoryOutOfBounds(addr));
         }
-        self.bytes[a..a + 8].copy_from_slice(&val.to_le_bytes());
+        self.bytes[a..end].copy_from_slice(&val.to_le_bytes());
         Ok(())
     }
 
     pub fn read_u64(&self, addr: u64) -> Result<u64, EvalError> {
-        let a = addr as usize;
-        if a + 8 > self.bytes.len() {
+        let a = usize::try_from(addr).map_err(|_| EvalError::MemoryOutOfBounds(addr))?;
+        let end = a.checked_add(8).ok_or(EvalError::MemoryOutOfBounds(addr))?;
+        if end > self.bytes.len() {
             return Err(EvalError::MemoryOutOfBounds(addr));
         }
         let mut buf = [0u8; 8];
-        buf.copy_from_slice(&self.bytes[a..a + 8]);
+        buf.copy_from_slice(&self.bytes[a..end]);
         Ok(u64::from_le_bytes(buf))
     }
 
     pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), EvalError> {
-        let a = addr as usize;
-        if a + data.len() > self.bytes.len() {
+        let a = usize::try_from(addr).map_err(|_| EvalError::MemoryOutOfBounds(addr))?;
+        let end = a
+            .checked_add(data.len())
+            .ok_or(EvalError::MemoryOutOfBounds(addr))?;
+        if end > self.bytes.len() {
             return Err(EvalError::MemoryOutOfBounds(addr));
         }
-        self.bytes[a..a + data.len()].copy_from_slice(data);
+        self.bytes[a..end].copy_from_slice(data);
         Ok(())
     }
 
     pub fn read_bytes(&self, addr: u64, len: usize) -> Result<&[u8], EvalError> {
-        let a = addr as usize;
-        if a + len > self.bytes.len() {
+        let a = usize::try_from(addr).map_err(|_| EvalError::MemoryOutOfBounds(addr))?;
+        let end = a.checked_add(len).ok_or(EvalError::MemoryOutOfBounds(addr))?;
+        if end > self.bytes.len() {
             return Err(EvalError::MemoryOutOfBounds(addr));
         }
-        Ok(&self.bytes[a..a + len])
+        Ok(&self.bytes[a..end])
     }
 }
 
@@ -953,6 +959,9 @@ pub fn eval_unop_typed(op: UnaryOp, x: u64, shape: &kfrc_body::TypeShape) -> Opt
 }
 
 pub fn mask_or_sext(val: u64, bits: u8, signed: bool) -> u64 {
+    if bits == 0 {
+        return 0;
+    }
     if bits >= 64 {
         return val;
     }

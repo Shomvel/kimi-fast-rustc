@@ -2197,6 +2197,14 @@ fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
         | MInst::Bswap { src, .. } => {
             mark(*src);
         }
+        MInst::SimdWideXmm {
+            rhs_mem: Some(mem), ..
+        } => {
+            mark(mem.base);
+            if let Some((idx, _)) = mem.index {
+                mark(idx);
+            }
+        }
         MInst::MovImm { .. }
         | MInst::SetCc { .. }
         | MInst::LeaSymbol { .. }
@@ -2209,7 +2217,7 @@ fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
         | MInst::FloatUnaryXmm { .. }
         | MInst::Simd128Xmm { .. }
         | MInst::MovVecWide { .. }
-        | MInst::SimdWideXmm { .. }
+        | MInst::SimdWideXmm { rhs_mem: None, .. }
         | MInst::VZeroUpper
         | MInst::Jmp { .. }
         | MInst::Jcc { .. }

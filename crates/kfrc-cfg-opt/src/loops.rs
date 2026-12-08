@@ -612,8 +612,8 @@ fn run_alias_licm(
                     if rec.is_dead() {
                         continue;
                     }
-                    let may_trap_pure = rec.op == Opcode::BinOp
-                        && matches!(decode_binop(rec.aux), BinaryOp::Div | BinaryOp::Rem);
+                    let may_trap_pure =
+                        rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap();
                     let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
                         !may_trap_pure || (is_header && preheader_is_uncond)
                     } else if rec.op == Opcode::Load

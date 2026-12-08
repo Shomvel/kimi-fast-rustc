@@ -332,6 +332,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             bb: cbb,
             local_slots: &local_slots,
             env: &mut env,
+            unique_counter: &mut unique_counter,
             usize_ty,
             unit_ty,
         };
@@ -510,6 +511,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         bb: pt.src_cfg,
                         local_slots: &local_slots,
                         env: &mut env,
+                        unique_counter: &mut unique_counter,
                         usize_ty,
                         unit_ty,
                     };
@@ -626,6 +628,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         bb: pt.src_cfg,
                         local_slots: &local_slots,
                         env: &mut env,
+                        unique_counter: &mut unique_counter,
                         usize_ty,
                         unit_ty,
                     };
@@ -1331,6 +1334,7 @@ struct BlockLowerCtx<'a> {
     bb: BlockId,
     local_slots: &'a [Option<SlotId>],
     env: &'a mut [Option<ValueId>],
+    unique_counter: &'a mut u32,
     usize_ty: TyId,
     unit_ty: TyId,
 }
@@ -2462,7 +2466,8 @@ impl<'a> BlockLowerCtx<'a> {
             "__rust_alloc" | "kfrc_heap_alloc" if args.len() == 2 => {
                 // Semantic heap allocation: gets its own Unique alias domain and is eligible
                 // for Phase 2 Heap-to-Stack Elision if non-escaping!
-                let dom = AliasDomain::unique(60);
+                let dom = AliasDomain::unique(*self.unique_counter);
+                *self.unique_counter = self.unique_counter.saturating_add(1);
                 Ok(Some(self.func.append_inst(
                     self.bb,
                     InstRec::new(Opcode::HeapAlloc, dom, 0, args[0].0, args[1].0),

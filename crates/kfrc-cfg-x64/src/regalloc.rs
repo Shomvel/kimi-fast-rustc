@@ -2594,38 +2594,9 @@ fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_fram
                 }
                 out.push(MInst::CmpRR { lhs, rhs, is_32 });
             }
-            // Eliminate immediate redundant reload right after a matching store:
-            // `Store [mem], s (8B); Load d, [mem] (8B)` -> `Store [mem], s; Mov d, s` (or drop if `d == s`)!
+            // Note: Store->Load and Load->Load forwarding is handled by Pass 1.5's
+            // `mem_cache` below, which properly emits `Mov32` for 4-byte zero-extension.
             MInst::Load { dst, mem, bytes } => {
-                if let Some(&MInst::Store {
-                    mem: sm,
-                    src: ss,
-                    bytes: sb,
-                }) = out.last()
-                    && sm == mem
-                    && sb == bytes
-                    && bytes >= 4
-                {
-                    if dst != ss {
-                        out.push(MInst::Mov { dst, src: ss });
-                    }
-                    continue;
-                }
-                if let Some(&MInst::Load {
-                    dst: pd,
-                    mem: pm,
-                    bytes: pb,
-                }) = out.last()
-                    && pm == mem
-                    && pb == bytes
-                    && pm.base != pd
-                    && pm.index.is_none_or(|(ir, _)| ir != pd)
-                {
-                    if dst != pd {
-                        out.push(MInst::Mov { dst, src: pd });
-                    }
-                    continue;
-                }
                 out.push(MInst::Load { dst, mem, bytes });
             }
             other => out.push(other),

@@ -2037,17 +2037,6 @@ fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut MemcpyOptStats
     let unit_ty = func
         .types
         .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let ptr_u8_ty = func.types.intern(
-        TypeShape::PlaceAddress { pointee: u8_ty },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
 
     // 4. Apply rewrites in place per block: replace `CopyBytes` with direct `Store(dst + off, val)`
     //    at the exact `CopyBytes` position, and delete the dead writes to the temporary slot.
@@ -2078,15 +2067,16 @@ fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut MemcpyOptStats
                         }
                     }
                 };
+                // Validate all byte offsets BEFORE marking the source CopyBytes dead so we
+                // never drop replacement stores on offset overflow.
+                if stores.iter().any(|st| u32::try_from(st.offset).is_err()) {
+                    continue;
+                }
                 func.insts[v.index()].mark_dead();
                 for st in stores {
-                    let off_u32 = match u32::try_from(st.offset) {
-                        Ok(o) => o,
-                        Err(_) => continue,
-                    };
+                    let off_u32 = st.offset as u32;
                     // Store directly at `dst_v + off_u32` (no FieldAddr needed for small offsets,
                     // or use `Store`'s built-in `aux` byte offset!).
-                    let _ = ptr_u8_ty;
                     let sv = func.alloc_inst(
                         InstRec::new(Opcode::Store, copy_alias, off_u32, dst_v.0, st.val.0),
                         unit_ty,
@@ -2436,12 +2426,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                     // Traps may unwind: only unescaped local stack slots are unobserved on unwind.
                     pending.retain(|ps| ps.alias.is_local() && !ps.alias.is_escaped(escape_out));
                 }
-                Opcode::BinOp
-                    if matches!(
-                        decode_binop(rec.aux),
-                        kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem
-                    ) =>
-                {
+                Opcode::BinOp if decode_binop(rec.aux).may_trap() => {
                     pending.retain(|ps| ps.alias.is_local() && !ps.alias.is_escaped(escape_out));
                 }
                 Opcode::Const

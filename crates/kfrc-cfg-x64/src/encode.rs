@@ -35,7 +35,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             | MInst::Lea { mem, .. }
             | MInst::CmpRM { mem, .. }
             | MInst::CmpMI { mem, .. }
-            | MInst::AluRM { mem, .. } => {
+            | MInst::AluRM { mem, .. }
+            | MInst::SimdWideXmm {
+                rhs_mem: Some(mem), ..
+            } => {
                 mem.base == Reg::Phys(PReg::Rbp)
                     || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
             }
@@ -1749,7 +1752,17 @@ fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MInst {
             *dst = map_r(*dst);
             *mem = map_m(*mem);
         }
-        MInst::Store { mem, src, .. } => {
+        MInst::MovImm { dst, .. }
+        | MInst::LeaSymbol { dst, .. }
+        | MInst::SetCc { dst, .. }
+        | MInst::MovFromXmm { dst, .. }
+        | MInst::MovHiFromXmm { dst, .. } => {
+            *dst = map_r(*dst);
+        }
+        MInst::MovToXmm { src, .. } | MInst::MovHiToXmm { src, .. } => {
+            *src = map_r(*src);
+        }
+        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
             *mem = map_m(*mem);
             *src = map_r(*src);
         }
@@ -1763,6 +1776,11 @@ fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MInst {
         MInst::AluRM { dst, mem, .. } => {
             *dst = map_r(*dst);
             *mem = map_m(*mem);
+        }
+        MInst::TailCallDirect { args, .. } => {
+            for r in args {
+                *r = map_r(*r);
+            }
         }
         _ => {}
     }
@@ -1780,9 +1798,13 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
         | MInst::Lea { dst, .. }
         | MInst::Load { dst, .. }
         | MInst::AtomicLoad { dst, .. }
-        | MInst::AluRI { dst, .. }
-        | MInst::AluRR { dst, .. }
-        | MInst::AluRM { dst, .. }
+        | MInst::AluRI { dst, .. } => hit(*dst),
+        MInst::AluRR { op, dst, .. } => {
+            hit(*dst)
+                || (matches!(op, AluOp::Shl | AluOp::Shr | AluOp::Sar)
+                    && (forbidden.contains(&PReg::Rcx) || forbidden.contains(&PReg::R11)))
+        }
+        MInst::AluRM { dst, .. }
         | MInst::AdcRI { dst, .. }
         | MInst::AdcRR { dst, .. }
         | MInst::UnaryNeg { dst, .. }
@@ -1790,13 +1812,20 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
         | MInst::BitOp { dst, .. }
         | MInst::Bswap { dst, .. }
         | MInst::RotateImm { dst, .. }
-        | MInst::RotateCl { dst, .. }
         | MInst::ShrdImm { dst, .. }
-        | MInst::MulHi { dst, .. }
         | MInst::SetCc { dst, .. }
         | MInst::CMov { dst, .. }
         | MInst::MovFromXmm { dst, .. }
         | MInst::MovHiFromXmm { dst, .. } => hit(*dst),
+        MInst::RotateCl { dst, .. } => {
+            hit(*dst) || forbidden.contains(&PReg::Rcx) || forbidden.contains(&PReg::R11)
+        }
+        MInst::MulHi { dst, .. } => {
+            hit(*dst)
+                || forbidden.contains(&PReg::Rax)
+                || forbidden.contains(&PReg::Rdx)
+                || forbidden.contains(&PReg::R11)
+        }
         MInst::AddCarry { dst_lo, carry, .. } => hit(*dst_lo) || carry.is_some_and(hit),
         MInst::AluOverflow { dst, ovf, .. } => hit(*dst) || hit(*ovf),
         MInst::CmpRR { .. }
@@ -2860,7 +2889,7 @@ fn emit_simd_wide_xmm(
 fn phys(r: Reg) -> PReg {
     match r {
         Reg::Phys(p) => p,
-        Reg::Virt(_) => PReg::Rax,
+        Reg::Virt(v) => panic!("unallocated virtual register {v:?} reached x86-64 encoder"),
     }
 }
 

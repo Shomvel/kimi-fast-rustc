@@ -1329,8 +1329,20 @@ impl ShapeKey {
                 feed!(rec.alias.0);
                 match rec.op {
                     Opcode::Const => {
-                        func.consts[rec.aux as usize].hash(&mut h);
-                        func.consts[rec.aux as usize].hash(&mut h2);
+                        match &func.consts[rec.aux as usize] {
+                            crate::ir::ConstData::SymbolAddress { symbol, addend } => {
+                                0x5Au8.hash(&mut h);
+                                0x5Au8.hash(&mut h2);
+                                func.symbols[symbol.index()].hash(&mut h);
+                                func.symbols[symbol.index()].hash(&mut h2);
+                                addend.hash(&mut h);
+                                addend.hash(&mut h2);
+                            }
+                            other => {
+                                other.hash(&mut h);
+                                other.hash(&mut h2);
+                            }
+                        }
                     }
                     Opcode::Call => {
                         let callee = &func.callees[rec.aux as usize];
@@ -1956,11 +1968,32 @@ impl<'a> CanonView<'a> {
                         let c = &f.callees[rec.aux as usize];
                         c.symbol.hash(&mut h);
                         c.calling_conv.hash(&mut h);
+                        c.atomic_kind.hash(&mut h);
                         for &raw in f.extra_slice(rec.a, rec.b) {
                             self.id_map[raw as usize].hash(&mut h);
                         }
                     }
-                    Opcode::CallIndirect | Opcode::MakeAggregate => {
+                    Opcode::CallIndirect => {
+                        if let Some(abi) = f.indirect_abis.get(rec.aux as usize) {
+                            abi.hash(&mut h);
+                        } else {
+                            rec.aux.hash(&mut h);
+                        }
+                        for &raw in f.extra_slice(rec.a, rec.b) {
+                            self.id_map[raw as usize].hash(&mut h);
+                        }
+                    }
+                    Opcode::IntIntrinsic => {
+                        if let Some(intr) = f.intrinsics.get(rec.aux as usize) {
+                            intr.hash(&mut h);
+                        } else {
+                            rec.aux.hash(&mut h);
+                        }
+                        for &raw in f.extra_slice(rec.a, rec.b) {
+                            self.id_map[raw as usize].hash(&mut h);
+                        }
+                    }
+                    op if op.uses_extra_slice() => {
                         rec.aux.hash(&mut h);
                         for &raw in f.extra_slice(rec.a, rec.b) {
                             self.id_map[raw as usize].hash(&mut h);
@@ -2147,7 +2180,33 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                         return None;
                     }
                 }
-                Opcode::CallIndirect | Opcode::MakeAggregate => {
+                Opcode::CallIndirect => {
+                    if fa.indirect_abis.get(ra.aux as usize)
+                        != fb.indirect_abis.get(rb.aux as usize)
+                    {
+                        return None;
+                    }
+                    let ea = fa.extra_slice(ra.a, ra.b);
+                    let eb = fb.extra_slice(rb.a, rb.b);
+                    if ea.len() != eb.len()
+                        || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
+                    {
+                        return None;
+                    }
+                }
+                Opcode::IntIntrinsic => {
+                    if fa.intrinsics.get(ra.aux as usize) != fb.intrinsics.get(rb.aux as usize) {
+                        return None;
+                    }
+                    let ea = fa.extra_slice(ra.a, ra.b);
+                    let eb = fb.extra_slice(rb.a, rb.b);
+                    if ea.len() != eb.len()
+                        || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
+                    {
+                        return None;
+                    }
+                }
+                op if op.uses_extra_slice() => {
                     if ra.aux != rb.aux {
                         return None;
                     }
@@ -2468,6 +2527,9 @@ pub fn merge_parameterized_functions(
             helper.param_values.push(desc_param);
             helper.param_tys.push(ptr_ty);
             helper.abi.args.push(PassMode::Direct);
+            if !helper.deref_args.is_empty() {
+                helper.deref_args.push((num_holes * 8) as u32);
+            }
             for &(bi, ii, hidx) in &pos_to_hole {
                 let inst_v = canon_view.live_insts[bi][ii];
                 helper.insts[inst_v.index()] = crate::ir::InstRec::new(
@@ -2497,6 +2559,9 @@ pub fn merge_parameterized_functions(
                 helper.param_values.push(pv);
                 helper.param_tys.push(hole_ty);
                 helper.abi.args.push(PassMode::Direct);
+                if !helper.deref_args.is_empty() {
+                    helper.deref_args.push(0);
+                }
                 hole_params.push(pv);
             }
             for &(bi, ii, hidx) in &pos_to_hole {

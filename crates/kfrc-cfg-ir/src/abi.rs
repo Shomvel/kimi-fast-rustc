@@ -127,12 +127,18 @@ pub fn lower_layout_with_cleanup(
                             func.insts[v.index()] =
                                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
                             func.facts[v.index()] = ValueFact::Const(niche_val);
-                        } else {
-                            let payload = ValueId(fields[0]);
+                        } else if let Some(&first) = fields.first() {
+                            let payload = ValueId(first);
                             let alias = func.inst(payload).alias;
                             func.insts[v.index()] =
                                 InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
                             func.facts[v.index()] = func.fact(payload);
+                        } else {
+                            let tag_val = encode_variant_tag(&types_clone, enum_ty, variant);
+                            let cid = func.add_const(ConstData::Scalar(u128::from(tag_val)));
+                            func.insts[v.index()] =
+                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
+                            func.facts[v.index()] = ValueFact::Const(tag_val);
                         }
                         new_insts.push(v);
                         continue;

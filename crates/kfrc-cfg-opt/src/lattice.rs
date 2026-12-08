@@ -412,6 +412,14 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         }
     }
 
+    // Soundness guard: if fixpoint did not converge within `MAX_ROUNDS`, newly widened
+    // values or edges on the final round were not propagated downstream. Fall back
+    // conservatively so downstream dead-block elimination and const folding stay sound.
+    if changed {
+        vals.fill(LatticeVal::Bottom);
+        reachable.fill(true);
+    }
+
     // Write refined facts back to `func.facts` side column.
     for (i, &lv) in vals.iter().enumerate() {
         let fact = lv.to_value_fact();
