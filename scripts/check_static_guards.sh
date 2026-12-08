@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Static architecture guards for cfg v2 (Stage 0 -> Stage 6).
+# Usage: scripts/check_static_guards.sh [stage]  (stage: 0..6, default 0)
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+stage=${1:-0}
+cd "$repo_root"
+
+fail=0
+check_absent() {
+    local desc=$1
+    local pattern=$2
+    shift 2
+    if grep -rnE "$pattern" "$@" 2>/dev/null; then
+        echo "GUARD FAIL: $desc" >&2
+        fail=1
+    else
+        echo "GUARD OK: $desc"
+    fi
+}
+
+# Stage 0 guards
+# 1. kfrc-cfg-regalloc zero dependencies (no IR / x64 / third-party)
+if grep -qE 'kfrc-cfg-ir|kfrc-cfg-x64|kfrc-cfg-opt' crates/kfrc-cfg-regalloc/Cargo.toml; then
+    echo "GUARD FAIL: kfrc-cfg-regalloc must not depend on IR/opt/x64" >&2
+    fail=1
+else
+    echo "GUARD OK: kfrc-cfg-regalloc has zero IR/opt/x64 dependencies"
+fi
+
+# 2. Zero allow(dead_code) and zero FORGE_ production env vars in kfrc-cfg-regalloc
+check_absent "kfrc-cfg-regalloc zero allow(dead_code)" 'allow\(dead_code\)' crates/kfrc-cfg-regalloc/src/
+check_absent "kfrc-cfg-regalloc zero production FORGE_ env vars" 'FORGE_' crates/kfrc-cfg-regalloc/src/lib.rs crates/kfrc-cfg-regalloc/src/reg.rs crates/kfrc-cfg-regalloc/src/moves.rs crates/kfrc-cfg-regalloc/src/regalloc.rs
+
+# 3. Every workspace package inherits [lints] workspace = true
+for manifest in Cargo.toml crates/kfrc-body/Cargo.toml crates/kfrc-cfg-regalloc/Cargo.toml crates/kfrc-cfg-ir/Cargo.toml crates/kfrc-cfg-opt/Cargo.toml crates/kfrc-cfg-x64/Cargo.toml crates/kfrc-cfg/Cargo.toml crates/kfrc-object/Cargo.toml; do
+    if ! grep -q '^\[lints\]' "$manifest"; then
+        echo "GUARD FAIL: $manifest missing [lints] workspace = true" >&2
+        fail=1
+    fi
+done
+echo "GUARD OK: all workspace manifests declare [lints]"
+
+# 4. #![forbid(unsafe_code)] in core crates and kfrc-object
+for lib_rs in crates/kfrc-cfg-regalloc/src/lib.rs crates/kfrc-cfg-ir/src/lib.rs crates/kfrc-cfg-opt/src/lib.rs crates/kfrc-cfg-x64/src/lib.rs crates/kfrc-cfg/src/lib.rs crates/kfrc-object/src/lib.rs; do
+    if ! grep -q '#!\[forbid(unsafe_code)\]' "$lib_rs"; then
+        echo "GUARD FAIL: $lib_rs missing #![forbid(unsafe_code)]" >&2
+        fail=1
+    fi
+done
+echo "GUARD OK: forbid(unsafe_code) present in core crates and kfrc-object"
+
+if [ "$stage" -ge 3 ]; then
+    if grep -q 'kfrc-cfg-opt' crates/kfrc-cfg-x64/Cargo.toml; then
+        echo "GUARD FAIL: kfrc-cfg-x64 must not depend on kfrc-cfg-opt" >&2
+        fail=1
+    else
+        echo "GUARD OK: kfrc-cfg-x64 has zero kfrc-cfg-opt dependency"
+    fi
+fi
+
+exit "$fail"

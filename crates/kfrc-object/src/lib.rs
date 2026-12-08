@@ -3,6 +3,8 @@
 //! The writer is independent of the machine layer: every function arrives as
 //! final bytes plus symbolic relocations (`kfrc_body::EncodedFunction`).
 
+#![forbid(unsafe_code)]
+
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
 use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};

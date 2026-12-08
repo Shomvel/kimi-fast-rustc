@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 // Ported from 0xtlt/forge (https://github.com/0xtlt/forge), crates/forge-codegen.
 // Licensed under MIT OR Apache-2.0.
 
@@ -300,18 +299,6 @@ pub fn scale_pgo_weight(cnt: u64, max_cnt: u64) -> u32 {
     let lin = ((u128::from(cnt) * 16_128) / u128::from(max_cnt)) as u32;
     let log = cnt.ilog2() * 4 + 1;
     lin.saturating_add(log).clamp(1, MAX_PGO_BLOCK_WEIGHT)
-}
-
-/// `FORGE_NO_RELOAD_FORWARD=1` turns [`forward_reloads`] off.
-fn forward_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
-}
-
-/// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
-pub fn ext_remat_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_NO_EXT_REMAT").is_none())
 }
 
 /// (register, slot, class of the value): the register holds the slot's
@@ -1522,19 +1509,6 @@ fn sort_spill_runs(edits: &mut [Edit]) {
     }
 }
 
-/// `FORGE_RA_STATS=1` prints per-function allocator statistics to stderr.
-fn stats_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_RA_STATS").is_some())
-}
-
-/// `FORGE_RA_EDIT_STATS=1` prints one `raedits` line per function with the
-/// allocator's moves by kind and place (for measuring coalescing).
-fn edit_stats_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_RA_EDIT_STATS").is_some())
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Range {
     from: u32,
@@ -1997,9 +1971,6 @@ pub struct RegAllocator {
     has_splits: bool,
     has_spills: bool,
     has_vectors: bool,
-    stat_n: u64,
-    stat_active: u64,
-    stat_inactive: u64,
 }
 
 impl RegAllocator {
@@ -2014,60 +1985,23 @@ impl RegAllocator {
         out.dead_remat_defs.clear();
         out.num_spill_slots = 0;
         out.used = PRegSet::EMPTY;
-        let stats = stats_enabled();
-        let now = || if stats { Some(std::time::Instant::now()) } else { None };
-        let t0 = now();
         self.prepare(f, env)?;
         self.find_loops(f);
         self.build_copy_adj(f.vreg_class.len());
-        let t1 = now();
         self.build_intervals(f, env)?;
-        let t2 = now();
         for bank in 0..RegClass::NUM_BANKS {
             self.allocate_bank(bank, env)?;
         }
-        let t3 = now();
         self.resolve(f, env, out)?;
-        if forward_enabled() {
-            if self.has_spills {
-                let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
-                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
-            }
-            if out.num_spill_slots > 0 {
-                sink_spill_stores(f, env, out);
-            }
+        if self.has_spills {
+            let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
+            forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
         }
         if out.num_spill_slots > 0 {
+            sink_spill_stores(f, env, out);
             color_spill_slots(f, &self.block_weight, out);
         }
         debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
-        if edit_stats_enabled() {
-            self.print_edit_stats(f, out);
-        }
-        let t4 = now();
-        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
-            eprintln!(
-                "ra times (ms): prepare {:.2} liveness {:.2} alloc {:.2} resolve {:.2}",
-                (t1 - t0).as_secs_f64() * 1e3,
-                (t2 - t1).as_secs_f64() * 1e3,
-                (t3 - t2).as_secs_f64() * 1e3,
-                (t4 - t3).as_secs_f64() * 1e3
-            );
-            eprintln!(
-                "ra: {} insts {} vregs {} intervals {} allocs avg active {:.1} inactive {:.1} livein {} slots {}",
-                f.insts.len(),
-                f.vreg_class.len(),
-                self.intervals.len(),
-                self.stat_n,
-                self.stat_active as f64 / self.stat_n.max(1) as f64,
-                self.stat_inactive as f64 / self.stat_n.max(1) as f64,
-                self.livein.len(),
-                self.num_slots
-            );
-            self.stat_n = 0;
-            self.stat_active = 0;
-            self.stat_inactive = 0;
-        }
         Ok(())
     }
 
@@ -2407,7 +2341,7 @@ impl RegAllocator {
         self.remat_flags.extend_from_slice(&f.remat);
         self.remat_base.clear();
         self.has_remat_base = false;
-        if ext_remat_enabled() && !f.remat_base.is_empty() {
+        if !f.remat_base.is_empty() {
             self.remat_base.resize(nv, NONE);
             for (v, &base) in f.remat_base.iter().enumerate().take(nv) {
                 if base.0 != NONE
@@ -3308,7 +3242,6 @@ impl RegAllocator {
             return Ok(());
         }
         let regs: &[PReg] = &env.allocatable[bank];
-        let stats = stats_enabled();
         self.unhandled.clear();
         self.unhandled_init.clear();
         let mut sorted = true;
@@ -3435,11 +3368,6 @@ impl RegAllocator {
                     }
                 }
                 self.min_inactive_from = next_min_from;
-            }
-            if stats {
-                self.stat_n += 1;
-                self.stat_active += self.active.len() as u64;
-                self.stat_inactive += self.inactive.len() as u64;
             }
             if !self.try_alloc_free(id, regs, env) {
                 self.alloc_blocked(id, regs, env)?;
@@ -5892,85 +5820,6 @@ impl RegAllocator {
 
         out.num_spill_slots = self.num_slots;
         Ok(())
-    }
-
-    /// One `raedits` line (see [`edit_stats_enabled`]): `count:weight`
-    /// pairs, the weight summing the loop weight of the block each move
-    /// runs in. In order: copy instructions left as copies (vreg to vreg,
-    /// to a fixed register, from a fixed register), two-address results
-    /// that share no register with an input they could reuse; block
-    /// parameters by where their argument and they are on the edge (same
-    /// place, register to register, register to slot, slot to register,
-    /// slot to slot, other); then the allocator's moves by kind (register
-    /// to register, store, reload, slot to slot, rematerialization,
-    /// through the scratch) and place (block start, before the
-    /// terminator, elsewhere).
-    fn print_edit_stats(&self, f: &RaFunc, out: &RaOutput) {
-        let mut line = String::from("raedits");
-        let mut put = |n: u32, w: u64| line.push_str(&format!(" {n}:{w}"));
-        let weight = |i: u32| u64::from(self.block_weight[self.inst_block[i as usize] as usize]);
-        let mut copies = [(0u32, 0u64); 4];
-        for &i in &self.copy_insts {
-            let ri = &f.insts[i as usize];
-            let k = ri.op_start as usize;
-            let commuted = ri.flags & INST_REUSE_COMMUTES != 0 && ri.op_len >= 3 && out.allocs[k] == out.allocs[k + 2];
-            if out.allocs[k] == out.allocs[k + 1] || commuted {
-                continue;
-            }
-            let c = match (f.operands[k].reg.as_vreg(), f.operands[k + 1].reg.as_vreg()) {
-                _ if ri.flags & INST_IS_MOVE == 0 => 3,
-                (Some(_), Some(_)) => 0,
-                (None, _) => 1,
-                _ => 2,
-            };
-            copies[c] = (copies[c].0 + 1, copies[c].1 + weight(i));
-        }
-        let mut params = [(0u32, 0u64); 6];
-        let has_pieces = self.has_splits || self.has_spills;
-        let dead = |v: VReg| {
-            if has_pieces { self.child_start[v.index()] == self.child_start[v.index() + 1] } else { self.vreg_interval[v.index()] == NONE }
-        };
-        for (p, pb) in f.blocks.iter().enumerate() {
-            if pb.arg_len == 0 {
-                continue;
-            }
-            let sb = f.succs[pb.succ_start as usize] as usize;
-            for (&a, &par) in f.block_args(p).iter().zip(f.block_params(sb)) {
-                if dead(par) || dead(a) {
-                    continue;
-                }
-                let from = self.loc_of(self.child_at(a.0, 2 * (pb.inst_end - 1)));
-                let to = self.loc_of(self.child_at(par.0, 2 * f.blocks[sb].inst_start));
-                let c = match (from, to) {
-                    _ if from == to => 0,
-                    (Loc::Reg(_), Loc::Reg(_)) => 1,
-                    (Loc::Reg(_), Loc::Stack(_)) => 2,
-                    (Loc::Stack(_), Loc::Reg(_)) => 3,
-                    (Loc::Stack(_), Loc::Stack(_)) => 4,
-                    _ => 5,
-                };
-                params[c] = (params[c].0 + 1, params[c].1 + u64::from(self.block_weight[p]));
-            }
-        }
-        let mut edits = [[(0u32, 0u64); 3]; 6];
-        for e in &out.edits {
-            let kind = match (e.from, e.to) {
-                (Loc::Scratch, _) | (_, Loc::Scratch) => 5,
-                (Loc::Remat(_), _) | (Loc::RematBase(_, _), _) => 4,
-                (Loc::Reg(_), Loc::Reg(_)) => 0,
-                (Loc::Reg(_), Loc::Stack(_)) => 1,
-                (Loc::Stack(_), Loc::Reg(_)) => 2,
-                _ => 3,
-            };
-            let bl = &f.blocks[self.inst_block[e.gap as usize] as usize];
-            let place = if e.gap == bl.inst_start { 0 } else if e.gap + 1 == bl.inst_end { 1 } else { 2 };
-            let x = &mut edits[kind][place];
-            *x = (x.0 + 1, x.1 + weight(e.gap));
-        }
-        for (n, w) in copies.into_iter().chain(params).chain(edits.into_iter().flatten()) {
-            put(n, w);
-        }
-        eprintln!("{line}");
     }
 
     fn sequence_edits(&mut self, f: &RaFunc, edits: &mut Vec<Edit>) -> Result<usize, String> {
