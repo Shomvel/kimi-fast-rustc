@@ -454,6 +454,99 @@ fn require_storage_kind(
     }
 }
 
+/// Extracted machine code and 32-bit PC-relative relocations from an assembled x86-64 ELF object.
+/// Ported from `0xtlt/forge` (`crates/rustc_codegen_forge/src/asm_x86_inline.rs`, MIT OR Apache-2.0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedX86Asm {
+    pub code: Vec<u8>,
+    pub align: u64,
+    /// `(offset, kind ('c' = PLT32, 'p' = PC32, 'g' = GOTPCREL), symbol, addend)`.
+    pub relocs: Vec<(u32, char, String, i64)>,
+}
+
+/// Extract the single `.text` section bytes and 32-bit relocations from an x86-64 ELF object
+/// emitted by a system assembler for an inline `asm!` template.
+pub fn extract_x86_64_asm_elf(obj: &[u8]) -> Result<ExtractedX86Asm, &'static str> {
+    use object::{
+        Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget,
+        SectionKind, SymbolKind,
+    };
+    let file = object::File::parse(obj).map_err(|_| "unreadable assembler output")?;
+    let mut text = None;
+    for s in file.sections() {
+        match s.kind() {
+            _ if s.size() == 0 => {}
+            SectionKind::Text if text.is_none() => text = Some(s),
+            SectionKind::Metadata
+            | SectionKind::Note
+            | SectionKind::Linker
+            | SectionKind::Debug
+            | SectionKind::DebugString
+            | SectionKind::OtherString => {}
+            _ => return Err("inline asm template emits data or a second section"),
+        }
+    }
+    if file.symbols().any(|s| {
+        s.section_index().is_some() && !matches!(s.kind(), SymbolKind::Section | SymbolKind::File)
+    }) {
+        return Err("inline asm template defines a symbol");
+    }
+    let Some(text) = text else {
+        return Ok(ExtractedX86Asm {
+            code: Vec::new(),
+            align: 1,
+            relocs: Vec::new(),
+        });
+    };
+    let align = text.align().max(1);
+    let code = text
+        .data()
+        .map_err(|_| "unreadable assembler output")?
+        .to_vec();
+    let mut relocs = Vec::new();
+    for (offset, r) in text.relocations() {
+        let RelocationTarget::Symbol(idx) = r.target() else {
+            return Err("inline asm relocation is not against a symbol");
+        };
+        let sym = file
+            .symbol_by_index(idx)
+            .map_err(|_| "unreadable assembler output")?;
+        let kind = match r.flags() {
+            _ if r.size() != 32 || !sym.is_undefined() => {
+                return Err("inline asm relocation is not a 32-bit reference to an external symbol");
+            }
+            RelocationFlags::Elf {
+                r_type: object::elf::R_X86_64_PC32,
+            } => 'p',
+            RelocationFlags::Elf {
+                r_type: object::elf::R_X86_64_PLT32,
+            } => 'c',
+            RelocationFlags::Elf {
+                r_type:
+                    object::elf::R_X86_64_GOTPCREL
+                    | object::elf::R_X86_64_GOTPCRELX
+                    | object::elf::R_X86_64_REX_GOTPCRELX,
+            } => 'g',
+            _ => return Err("inline asm relocation kind is not supported"),
+        };
+        let name = sym
+            .name()
+            .map_err(|_| "unreadable assembler output")?
+            .to_string();
+        relocs.push((
+            u32::try_from(offset).map_err(|_| "inline asm template too large")?,
+            kind,
+            name,
+            r.addend(),
+        ));
+    }
+    Ok(ExtractedX86Asm {
+        code,
+        align,
+        relocs,
+    })
+}
+
 #[cfg(test)]
 mod bss_tests {
     use super::*;

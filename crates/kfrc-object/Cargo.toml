@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 kfrc-body = { path = "../kfrc-body" }
-object = { version = "0.36", default-features = false, features = ["write"] }
+object = { version = "0.36", default-features = false, features = ["write", "read"] }
 
 [dev-dependencies]
 object = { version = "0.36", default-features = false, features = ["read"] }

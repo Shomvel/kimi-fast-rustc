@@ -781,6 +781,41 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                         bits,
                     });
                 }
+                MInst::InlineAsm {
+                    code,
+                    inputs,
+                    outputs,
+                    clobbers,
+                    relocs,
+                    align,
+                } => {
+                    let mut phys_inputs = Vec::with_capacity(inputs.len());
+                    for (pr, src) in inputs {
+                        out.push(MInst::Mov {
+                            dst: Reg::Phys(pr),
+                            src,
+                        });
+                        phys_inputs.push((pr, Reg::Phys(pr)));
+                    }
+                    let phys_outputs: Vec<(Reg, PReg)> =
+                        outputs.iter().map(|&(_, pr)| (Reg::Phys(pr), pr)).collect();
+                    out.push(MInst::InlineAsm {
+                        code,
+                        inputs: phys_inputs,
+                        outputs: phys_outputs,
+                        clobbers,
+                        relocs,
+                        align,
+                    });
+                    for (dst, pr) in outputs {
+                        if dst != Reg::Phys(pr) {
+                            out.push(MInst::Mov {
+                                dst,
+                                src: Reg::Phys(pr),
+                            });
+                        }
+                    }
+                }
                 other => out.push(other),
             }
         }
@@ -2107,6 +2142,29 @@ fn push_inst_operands(
             }
             (0, NO_CLOBBER)
         }
+        MInst::InlineAsm {
+            inputs,
+            outputs,
+            clobbers,
+            ..
+        } => {
+            for &(_, r) in inputs {
+                use_r!(r);
+            }
+            for &(r, _) in outputs {
+                def!(r);
+            }
+            let mut set = PRegSet::EMPTY;
+            for &c in clobbers {
+                set.insert(to_wpreg(c));
+            }
+            let cid = if set.is_empty() {
+                NO_CLOBBER
+            } else {
+                ra.add_clobber_set(set)
+            };
+            (0, cid)
+        }
         MInst::Ret { ret_regs } => {
             for &pr in ret_regs {
                 use_r!(Reg::Phys(pr));
@@ -2323,6 +2381,16 @@ fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
                 take!(a);
             }
         }
+        MInst::InlineAsm {
+            inputs, outputs, ..
+        } => {
+            for (_, r) in inputs {
+                take!(r);
+            }
+            for (r, _) in outputs {
+                take!(r);
+            }
+        }
         MInst::Ret { .. }
         | MInst::Jmp { .. }
         | MInst::Jcc { .. }
@@ -2430,6 +2498,11 @@ fn visit_inst_uses(inst: &MInst, mut f: impl FnMut(Reg)) {
                 f(s);
             }
         }
+        MInst::InlineAsm { inputs, .. } => {
+            for &(_, r) in inputs {
+                f(r);
+            }
+        }
         MInst::MovImm { .. }
         | MInst::SetCc { .. }
         | MInst::LeaSymbol { .. }
@@ -2508,6 +2581,11 @@ fn visit_inst_defs(inst: &MInst, mut f: impl FnMut(Reg)) {
             }
             if let Some(r2) = ret2 {
                 f(*r2);
+            }
+        }
+        MInst::InlineAsm { outputs, .. } => {
+            for &(r, _) in outputs {
+                f(r);
             }
         }
         MInst::ParallelCopy(pairs) => {
@@ -2605,6 +2683,11 @@ fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
                 f(a);
             }
         }
+        MInst::InlineAsm { inputs, .. } => {
+            for (_, r) in inputs {
+                f(r);
+            }
+        }
         MInst::ParallelCopy(pairs) => {
             for (_, s) in pairs {
                 f(s);
@@ -2670,6 +2753,11 @@ fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
             }
             if let Some(r2) = ret2 {
                 f(r2);
+            }
+        }
+        MInst::InlineAsm { outputs, .. } => {
+            for (r, _) in outputs {
+                f(r);
             }
         }
         MInst::ParallelCopy(pairs) => {

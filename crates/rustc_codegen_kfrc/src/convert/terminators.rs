@@ -176,6 +176,7 @@ impl<'tcx> Converter<'tcx> {
             mir::TerminatorKind::InlineAsm {
                 template,
                 operands,
+                options,
                 targets,
                 ..
             } => {
@@ -211,7 +212,7 @@ impl<'tcx> Converter<'tcx> {
                     });
                 }
                 if !is_noop_inline_asm(template) || targets.len() != 1 {
-                    return Err("terminator \"InlineAsm\"".to_owned());
+                    return self.convert_inline_asm(template, operands, *options, targets);
                 }
                 for operand in operands.iter() {
                     match operand {

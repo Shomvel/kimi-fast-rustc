@@ -1748,6 +1748,12 @@ pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i3
                     on_access(si, false)
                 });
             }
+            MInst::InlineAsm { .. } => {
+                // Conservatively mark all spill slots read across inline asm memory effects.
+                for si in 0..spill_offsets.len() {
+                    on_access(si, false);
+                }
+            }
             MInst::MovImm { .. }
             | MInst::Mov { .. }
             | MInst::Mov32 { .. }
@@ -2855,6 +2861,20 @@ pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
                 mem_cache.clear();
                 cached_out.push(MInst::MFence);
             }
+            MInst::InlineAsm {
+                ref outputs,
+                ref clobbers,
+                ..
+            } => {
+                mem_cache.clear();
+                for &(_, pr) in outputs {
+                    reg_imm[pr as usize] = None;
+                }
+                for &pr in clobbers {
+                    reg_imm[pr as usize] = None;
+                }
+                cached_out.push(inst);
+            }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
                 mem_cache.clear();
                 for p in [
@@ -3261,6 +3281,16 @@ pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
             }
             MInst::AdcRR { dst, .. } | MInst::AdcRI { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
+            }
+            MInst::InlineAsm {
+                outputs, clobbers, ..
+            } => {
+                for &mut (_, pr) in outputs {
+                    set_z(&mut zext32, Reg::Phys(pr), false);
+                }
+                for &mut pr in clobbers {
+                    set_z(&mut zext32, Reg::Phys(pr), false);
+                }
             }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
                 zext32 &= !caller_saved_mask;
@@ -4814,6 +4844,51 @@ fn rewrite_inst(
                 });
             }
         }
+        MInst::InlineAsm {
+            code,
+            inputs,
+            outputs,
+            clobbers,
+            relocs,
+            align,
+        } => {
+            let mut reg_moves = Vec::new();
+            let mut late_loads: Vec<(PReg, Location)> = Vec::new();
+            let mut phys_inputs = Vec::with_capacity(inputs.len());
+            for (pr, src) in inputs {
+                match src {
+                    Reg::Phys(p) => reg_moves.push((pr, p)),
+                    Reg::Virt(v) => match locs[v.0 as usize] {
+                        Location::Reg(p) => reg_moves.push((pr, p)),
+                        other => late_loads.push((pr, other)),
+                    },
+                }
+                phys_inputs.push((pr, Reg::Phys(pr)));
+            }
+            emit_parallel_reg_moves(&mut reg_moves, out);
+            for (pr, loc) in late_loads {
+                emit_single_loc_move(Location::Reg(pr), loc, PReg::R11, remat_syms, out);
+            }
+            let phys_outputs: Vec<(Reg, PReg)> =
+                outputs.iter().map(|&(_, pr)| (Reg::Phys(pr), pr)).collect();
+            out.push(MInst::InlineAsm {
+                code,
+                inputs: phys_inputs,
+                outputs: phys_outputs,
+                clobbers,
+                relocs,
+                align,
+            });
+            for (dst, pr) in outputs {
+                let dloc = match dst {
+                    Reg::Phys(p) => Location::Reg(p),
+                    Reg::Virt(v) => locs[v.0 as usize],
+                };
+                if dloc != Location::Reg(pr) {
+                    emit_single_loc_move(dloc, Location::Reg(pr), PReg::R11, remat_syms, out);
+                }
+            }
+        }
         MInst::JumpTable { idx, tmp, targets } => {
             let ip = resolve_read(idx, locs, remat_syms, PReg::R10, out);
             let tp = match tmp {
@@ -5354,6 +5429,11 @@ fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
                 visit(a);
             }
         }
+        MInst::InlineAsm { inputs, .. } => {
+            for &(_, s) in inputs {
+                visit(s);
+            }
+        }
         MInst::ParallelCopy(pairs) => {
             for &(_, s) in pairs {
                 visit(s);
@@ -5441,6 +5521,11 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
             }
             if let Some(r2) = ret2 {
                 visit(*r2);
+            }
+        }
+        MInst::InlineAsm { outputs, .. } => {
+            for &(d, _) in outputs {
+                visit(d);
             }
         }
         MInst::ParallelCopy(pairs) => {

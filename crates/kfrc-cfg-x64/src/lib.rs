@@ -1,5 +1,6 @@
 //! Direct native x86-64 code generation backend (zero Cranelift/LLVM middle layer).
 
+pub mod asm;
 pub mod encode;
 pub mod isel;
 pub mod regalloc;
