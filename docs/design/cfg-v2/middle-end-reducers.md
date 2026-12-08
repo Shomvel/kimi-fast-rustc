@@ -41,7 +41,7 @@ flowchart LR
 - **活 `StackSlot` 紧缩重排**：SROA/NRVO/DSE 通过置 `slot.size = 0` 消除槽位但不回收槽表；`CopyingPhase` 拷贝到 `Output SirFunction` 时自动紧缩重排 `size > 0` 的活槽并重写 `SlotAddr` 索引，杜绝 3–6 轮内联后死槽撑爆 `InlinePolicy` `<= 56` 护栏与 `AliasDomain::MAX_TRACKED_LOCALS = 63`；
 - **`InliningReducer` 递归重入**：展开多块 callee 时递归驱动整套 `CopyingPhase` + Reducer 栈（沿用 [forward/mod.rs:279](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L279) `block_tail` 与块级作用域栈），确保 callee 内部控制流不会污染外层 `MemCache` / `ScopedGvnTable` / `ScopedFacts`。
 
-> 所有现存 ~40 个优化 Pass 的逐个归属、波次与改造细节见 [pass-by-pass-migration.md](pass-by-pass-migration.md)。
+> 所有现存 ~40 个优化 Pass 的逐个归属、波次与改造细节见 [pass-by-pass-migration.md](pass-by-pass-migration.md)；面向 `httparse`/`semver`/`regex_automata` 的 7 项 Rust 高阶语义增强（`tcx.is_freeze`、`inhabited_variants`/`scalar_validity`/对齐 `KnownBits`、`SliceLen` 上界、`Offset`/`Unchecked`、`StorageLive`/`Dead`、字段借用权限与 `GlobalAlloc`）详见 [rust-semantics.md](rust-semantics.md)。
 
 ### 1.2 桶 2：`Canonicalize`（单调规范化，零启发式，永远有益）
 

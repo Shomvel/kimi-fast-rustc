@@ -83,4 +83,5 @@ flowchart TD
 | [program-graph.md](program-graph.md) | **全程序 `ProgramGraph` 规范（`kfrc-cfg::program`）**：`GlobalSymId` 确定性密集表、无损 ELF Linkage/Flags、阶段感知 `FuncStage`、多波次 BSP 协议与 `off`/`thin`/`fat`/`fat_lazy` 统一组装 |
 | [pass-by-pass-migration.md](pass-by-pass-migration.md) | **全量优化 Pass 逐个对标与 46→~31 整合手册**：对照 `82b2a3a` 全部 46 个 Pass，逐一给出合并去向、波次、`Vec*`/`AnalysisCache` 改造要点与迁移阶段 |
 | [migration-plan.md](migration-plan.md) | **现有代码迁移路线图与 9 维度细粒度审查整合**：逐文件映射表、`Stage 0 → Stage 6` 迁移步骤、9 维度审查增量清理项、明确不建议改动清单、静态守卫与四象限 Zen 4 门禁 |
+| [rust-semantics.md](rust-semantics.md) | **Rust 语义深度利用增强规范（Tier A + Tier B）**：`tcx.is_freeze` 解锁 `&Struct` `Frozen`、接通零消费的 `inhabited_variants`/`scalar_validity`/对齐 `KnownBits`、`SliceLen` 上界、`Offset`/`Unchecked`、`StorageLive`/`Dead`、结构体字段权限/内联域保留/`ReadOnlyEscaped` 与真实 `GlobalAlloc` 闭环 |
 | [known-landmines.md](known-landmines.md) | **隐式类型系统不变量与历史暗桩清雷附录**：`verify_sir`/`verify_lir` 6 类显式类型/Bank/标志位硬不变量，以及按 Stage 索引的 40 项源码实证现网 P0/P1 暗桩清雷表 |

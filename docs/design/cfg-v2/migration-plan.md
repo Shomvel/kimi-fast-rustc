@@ -20,14 +20,15 @@ flowchart TD
     S3["Stage 3: Sir/Lir 编译期隔离 + InstTable SoA 封装 + 3 步 post_lir<br/>(去生产 TrackedQueryOracle 空转与死 summaries; verify_lir 承载 simd_legality 特征门禁; 补齐 UpdateField/MakeAggregate含Load物化/Field on Simd/无符号BoundsCheck/3参HeapFree及7+消费者+heap_opt soundness;<br/>legalize_i128 + 3 步 post_lir 含轻量代数折叠/共享 dead_slot_dse/后移 fsched; x64 仅消费 &LirFunction)"] --> S4
     S4["Stage 4: Turboshaft CopyingPhase + 中端大整合 (46 → ~31 Pass)<br/>(细粒度语义 mutator + 5维 AnalysisCache 移出 loop_depth/escape_* + 封装 edge_args/extra;<br/>即时终结符折叠 + 活槽紧缩 + 双点 SROA + dse→store_coalesce + post-cleanup store_coalesce +<br/>LoopSpineCloner 4→2 + 独立 peel.rs + pre_opt_fast 展开清 has_loops + 删死统计 + 5处 FxHashMap + CopyingContext)"] --> S5
     S5["Stage 5: 在 kfrc-cfg 内建立 kfrc-cfg::program 与 ProgramGraph<br/>(收敛 ~18 散装集合 + 删 Function::data_objects 改 ProgramDataView + 停用 kfrc-object 无条件 ICF +<br/>入图前 STB_LOCAL alpha-rename + Thin unnamed_address + Fat Func/Data 强胜弱 + fat_lazy 方案B失效强检与-O0物化 + 跨片改名重写重定位)"] --> S6
-    S6["Stage 6: 硬护栏 + 精确无重复 net_added_so_far InlinePolicy + 静态守卫 + 四象限门禁<br/>(落地仓库静态守卫表与全量 Zen 4 四象限回归验收, cfg v2 全面收官)"]
+    S6["Stage 6: 硬护栏 + 精确无重复 net_added_so_far InlinePolicy + 静态守卫 + 四象限门禁<br/>(落地仓库静态守卫表与全量 Zen 4 四象限回归验收)"] --> S6B
+    S6B["Stage 6b → Stage 7: Rust 语义深度利用增强 (见 rust-semantics.md)<br/>(Tier A: is_freeze解锁&Struct / inhabited_variants+scalar_validity+对齐KnownBits / SliceLen上界 / Offset+Unchecked / StorageLive+Dead;<br/>Tier B: 结构体字段权限+内联Unique保留+ReadOnlyEscaped / 真实MIR GlobalAlloc激活)"]
 ```
 
 ---
 
 ## 2. 现有代码逐 Crate / 逐文件迁移映射表（基线 `82b2a3a`）
 
-> 逐 Pass 改造细节（46 → ~31 整合路径）见 [pass-by-pass-migration.md](pass-by-pass-migration.md)；按 Stage 索引的 40 项历史暗桩与 `verify` 隐式类型不变量见 [known-landmines.md](known-landmines.md)。
+> 逐 Pass 改造细节（46 → ~31 整合路径）见 [pass-by-pass-migration.md](pass-by-pass-migration.md)；按 Stage 索引的 40 项历史暗桩与 `verify` 隐式类型不变量见 [known-landmines.md](known-landmines.md)；7 项 Rust 语义利用增强（Tier A Stage 6b + Tier B Stage 7）见 [rust-semantics.md](rust-semantics.md)。
 
 ### 2.1 `crates/kfrc-body`（~2.8K LOC — 稳定不动，最小增量）
 
@@ -118,6 +119,7 @@ flowchart TD
 | **Stage 4** | 3 段全量测试 + **`AnalysisCache` 只改 CFG 边实参（含 `edge_args`/`extra`）重跑 `FactLattice`/`EscapeState` 回归** + 双缓冲换图 `ValueId` 缓存隔离回归 + 死分支不触发内联回归 + `KFRC_VERIFY=1` 纪元一致性校验 + `ripgrep` 5 变体 + `semver_http_200k` 位精确通过 | 同机同配置 v1 vs v2 A/B 验收 `semver_http_200k` 与 `hybrid::find_fwd_imp` 热循环栈槽读写消除；`pre_opt_fast` 展开清 `summary.has_loops` 且不阻断 Thin-Import；Wave F1 `store_coalesce` 无退化；46 → ~31 Pass 整合与 5 处 `FxHashMap` 完成；零生产死统计扫描 |
 | **Stage 5** | `verify_program_graph` 在 Wave 0 / L-IR / 最终分片后按对象 ELF 封闭性三点全量通过；**6 项跨 Crate / LTO / ICF 必跑回归**：① **`Safe ICF` 地址唯一性测试**（确认停用 `kfrc-object` 无条件 ICF 后 `&f2 != &f3` 成立！）；② **多 crate 同名 `STB_LOCAL` Fat LTO alpha-rename 链接测试**；③ Thin 具名静态量 `&up_X` 跨内联（含 `inline.rs:204`）指针身份相等测试；④ 同一对 `(local weak, linked dep strong)`（覆盖 `Func` 与 `Data`）比较 `off` vs `fat` 语义一致测试；⑤ 多分片跨 `.o` 晚阶段合成局部符号（含 `crate_id` 与重定位重写）链接测试；⑥ **`fat_lazy` 跨进程重启/缓存淘汰 fail-fast 检测 + `-Copt-level=0` 下游链接 `-O3` deferred `.rlib` 物化测试**；51-crate `ripgrep` 全 5 变体零链接错误与确定性产出 | `cfg_backend.rs` + `pipeline.rs` + `cross_crate.rs` 的 18+ 散装集合与 `Function::data_objects` 全部清零；核心 6 个编译器 crate 保持零第三方依赖 |
 | **Stage 6** | 3 段全量测试 + 导出函数含命名 `InlineAsm` 标签禁止单次内联回归 + 四象限自动化门禁 + 仓库静态守卫全绿 | 同机同配置 v1 vs v2 A/B 全量四象限无正确性/编译耗时回退；仓库静态守卫全部强制启用 |
+| **Stage 6b → 7**<br>*(Rust 语义增强)* | [rust-semantics.md](rust-semantics.md) §4 全部 Miri / SB-TB 负例回归（`UnsafeCell`/`&*mut u64`/有符号 `NonZeroI32`/ZST `&[()]`/投机 `AddUnchecked`/`StorageLive` 逃逸/`Pin<Box<T>>`/内联后 `&mut` 写/`GlobalAlloc` 对齐拒绝）+ 3 段全量测试 | 逐项独立 PR 做 Zen 4 A/B 消融，验证 `httparse`、`semver`、`regex_automata` 热循环 `&self` 重复 load、边界/溢出检查、栈帧字节数与临时堆分配同步下降 |
 
 > **产品性能目标（与上方客观验收门禁严格分离，非未实测结论）**：本重构的长期产品目标为在 Zen 4 上将 `SlimAVX2<3>::find` 逼近 ~1.1× LLVM non-LTO、`semver_http_200k` 从 1.83× 收窄至 ~1.15×–1.25× LLVM non-LTO、51-crate `ripgrep -j1` 迈向 ~1.15× LLVM non-LTO，同时保持 Fat LTO 编译耗时 ~0.65× LLVM non-LTO；各阶段是否达标均以**同机同配置的实际 v1 vs v2 A/B 实测数据与热循环反汇编取证**为准。
 
