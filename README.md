@@ -5,8 +5,8 @@ provides typed MIR; the backend retains Rust aggregate, variant, pointer and
 memory semantics in a flat CFG-SSA IR (`kfrc-cfg`), then lowers directly to
 x86-64 SysV machine code and ELF objects (`kfrc-object`).
 `kfrc-cfg` is the sole production pipeline. There is no function-level LLVM fallback.
-Supported scope and measured results are recorded in
-[scope](docs/plan/poc/scope.md) and [semantic status](docs/plan/poc/semantic-ir-status.md).
+Architecture design and measured results are recorded in
+[CFG Backend Design](docs/design/ir/cfg-backend.md) and [docs/](docs/README.md).
 Passing correctness tests does not establish LLVM performance parity.
 
 ## Build and run
@@ -31,7 +31,7 @@ matching rustc binary. Other arguments use rustc syntax, for example
 
 The old handwritten subset frontend and `.kfr` execution entry have been removed;
 examples now have ordinary Rust `main` functions. `native-batch` is no longer an
-entry to a second compiler IR. Its historical benchmark results remain in evidence.
+entry to a second compiler IR.
 
 ## Implementation
 
@@ -53,29 +53,16 @@ runtime stubs; `crates/kfrc-cfg` is the thin facade combining the three layers;
 (`crates/rustc_codegen_llvm_profile`) also links them to measure the unchanged
 reference backend; it is not a kfrc code-generation fallback.
 
-The implementation work follows the concrete programs and findings in
-[W01–W10](docs/research/walkthroughs/README.md). The goal is to avoid creating
-layout, copy, tag-decoding and specialization work that preserved semantics can
-eliminate earlier. Indexing cost, rule visits, graph growth, memory operations,
-compile instructions, runtime and text size are measured separately.
+See [docs/design/ir/cfg-backend.md](docs/design/ir/cfg-backend.md) for the IR
+design, optimization pipeline, and Top-500 / 20-crate benchmark results.
 
 ## Validation
 
 ```sh
 cargo test --workspace
-# In the pinned Linux validation environment:
-bash crates/rustc_codegen_kfrc/tests/semantic-ir/run.sh "$KFRC_CODEGEN_BACKEND" /tmp/kfrc-semantic
-bash crates/rustc_codegen_kfrc/tests/p3-semver/run.sh "$KFRC_CODEGEN_BACKEND" /tmp/kfrc-semver
+cd crates/rustc_codegen_kfrc && RUSTC_BOOTSTRAP=1 cargo test --lib
 ```
 
-Real Rust fixtures compare LLVM, semantic optimization off and optimization on.
-ABI drivers, original crate tests and generated programs preserve observable
-outputs and object provenance. Formal measurements use the same source, std,
-toolchain and sandbox, following the frozen [metrics](docs/plan/poc/metrics.md).
-Current evidence is in `evidence/poc-semantic-only-20261109/`.
-The [2026-11-16 acceptance record](docs/validation/parallel-semantics-20261116.md)
-documents the Cranelift delivery, parallel scheduling, scalar ABI regressions,
-latest measurements and remaining LLVM gaps.
-
+Real Rust fixtures compare LLVM against `kfrc-cfg`.
 The root wrapper's explicit LLVM benchmark, tuning and cache administration tools
 remain for baseline experiments. Their results are not semantic-backend results.

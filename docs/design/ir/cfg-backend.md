@@ -2,13 +2,12 @@
 
 > Fuses the architecture roadmap in [Issue #24](https://github.com/Shomvel/kimi-fast-rustc/issues/24)
 > ("架构选型清单：面向超 LLVM -O3 性能/体积与数量级编译提速的前沿技术吸收路线")
-> directly into an opt-in, end-to-end Rust compiler backend (`KFRC_BACKEND=cfg`)
+> directly into an end-to-end Rust compiler backend (`kfrc-cfg`, layered into `kfrc-cfg-ir`, `kfrc-cfg-opt`, and `kfrc-cfg-x64`)
 > with zero Sea-of-Nodes scheduling tax and zero Cranelift/LLVM double-middle-end tax.
 
 ## 1. Why Replace Global Sea-of-Nodes with Flat RPO CFG-SSA?
 
 1. **Rust semantics pin most interesting operations to control & state**:
-   As documented in [`findings.md`](../../research/walkthroughs/findings.md) (F11, F12, F13, F15, F46–F48),
    `Option<&T>` variant projections, slice loads (`&[T]`), flow-sensitive escapes, atomic fences,
    overflow/bounds checks, and drops cannot float freely. Representing them in SoN requires
    an artificial web of control/effect/merge edges that costs more to maintain and schedule than a CFG.
@@ -26,16 +25,16 @@
 
 | Issue #24 Item | Status in `crates/kfrc-cfg` | Implementation |
 |---|---|---|
-| **P0.1** Turboshaft flat CFG-SSA + Block Args + Double-Buffered Fused Reducer + Linear Block Coalescing | Implemented | [`ir.rs`](../../../crates/kfrc-cfg/src/ir.rs), [`opt/forward.rs`](../../../crates/kfrc-cfg/src/opt/forward.rs) |
-| **P0.2** Value-first S-IR + Borrowck `AliasDomain` + Flow-Sensitive Escape Bitset + side-column `ValueFact` | Implemented | [`alias.rs`](../../../crates/kfrc-cfg/src/alias.rs), [`build.rs`](../../../crates/kfrc-cfg/src/build.rs) |
-| **P0.3** Cold-Aware On-the-fly Partial-Evaluation Inlining + Sole-Call-Site Inlining | Implemented | [`opt/forward.rs`](../../../crates/kfrc-cfg/src/opt/forward.rs), [`cfg_backend.rs`](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs) |
-| **P0.4** Mandatory `TrackedQueryOracle` dependency closure (F14) + Semantic Summary | Implemented | [`summary.rs`](../../../crates/kfrc-cfg/src/summary.rs) |
-| **P0.5** Direct light machine layer + `FuncTier` (`FastScalar` vs `HotLoop`) + `rel8` relaxation + Post-ISel DCE + Structured Differential Fuzzing | Implemented | [`codegen/`](../../../crates/kfrc-cfg/src/codegen/mod.rs), [`integration_and_fuzz.rs`](../../../crates/kfrc-cfg/tests/integration_and_fuzz.rs) |
-| **P1.1** Custom Internal ABI (`InternalFast` multi-reg + `DualChannelResult` zero-copy `Result`) + Unescaped Local-Slot DSE | Implemented | [`abi.rs`](../../../crates/kfrc-cfg/src/abi.rs), [`codegen/isel.rs`](../../../crates/kfrc-cfg/src/codegen/isel.rs) |
-| **P1.2** Shape Polymorphism (`ShapeKey`) + Crate-Level Safe ICF + Live-Relocation Dead Function Pruning | Implemented | [`summary.rs`](../../../crates/kfrc-cfg/src/summary.rs), [`cfg_backend.rs`](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs) |
-| **P1.3** Unified Combined Optimistic Lattice (SCCP + `Char`/`ScalarValidRange` Range + `KnownBits` + `Shr`/`Rem`/`Div` + Enum Variant Mask in 1 sparse fixpoint) | Implemented | [`opt/lattice.rs`](../../../crates/kfrc-cfg/src/opt/lattice.rs) |
-| **P1.4** Hot-Loop-Only Beyond-O3 Quartet (Semantic BCE, Alias-Domain LICM, Guardless SIMD Proof, Heap-to-Stack + Perceus In-Place Reuse) | Implemented | [`opt/loops.rs`](../../../crates/kfrc-cfg/src/opt/loops.rs) |
-| **P1.5** Tiered RegAlloc (Fast Linear Scan + Loop-Weighted Constant Rematerialization) + Cold-Path Reordering + Cold TailMerge + Function-Level `CodeCache` | Implemented | [`codegen/regalloc.rs`](../../../crates/kfrc-cfg/src/codegen/regalloc.rs), [`codegen/encode.rs`](../../../crates/kfrc-cfg/src/codegen/encode.rs) |
+| **P0.1** Turboshaft flat CFG-SSA + Block Args + Double-Buffered Fused Reducer + Linear Block Coalescing | Implemented | [`kfrc-cfg-ir/src/ir.rs`](../../../crates/kfrc-cfg-ir/src/ir.rs), [`kfrc-cfg-opt/src/forward.rs`](../../../crates/kfrc-cfg-opt/src/forward.rs) |
+| **P0.2** Value-first S-IR + Borrowck `AliasDomain` + Flow-Sensitive Escape Bitset + side-column `ValueFact` | Implemented | [`kfrc-cfg-ir/src/alias.rs`](../../../crates/kfrc-cfg-ir/src/alias.rs), [`kfrc-cfg-ir/src/build.rs`](../../../crates/kfrc-cfg-ir/src/build.rs) |
+| **P0.3** Cold-Aware On-the-fly Partial-Evaluation Inlining + Sole-Call-Site Inlining | Implemented | [`kfrc-cfg-opt/src/forward.rs`](../../../crates/kfrc-cfg-opt/src/forward.rs), [`cfg_backend.rs`](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs) |
+| **P0.4** Mandatory `TrackedQueryOracle` dependency closure (F14) + Semantic Summary | Implemented | [`kfrc-cfg-ir/src/summary.rs`](../../../crates/kfrc-cfg-ir/src/summary.rs) |
+| **P0.5** Direct light machine layer + `FuncTier` (`FastScalar` vs `HotLoop`) + `rel8` relaxation + Post-ISel DCE + Structured Differential Fuzzing | Implemented | [`kfrc-cfg-x64/src/lib.rs`](../../../crates/kfrc-cfg-x64/src/lib.rs), [`integration_and_fuzz.rs`](../../../crates/kfrc-cfg/tests/integration_and_fuzz.rs) |
+| **P1.1** Custom Internal ABI (`InternalFast` multi-reg + `DualChannelResult` zero-copy `Result`) + Unescaped Local-Slot DSE | Implemented | [`kfrc-cfg-ir/src/abi.rs`](../../../crates/kfrc-cfg-ir/src/abi.rs), [`kfrc-cfg-x64/src/isel.rs`](../../../crates/kfrc-cfg-x64/src/isel.rs) |
+| **P1.2** Shape Polymorphism (`ShapeKey`) + Crate-Level Safe ICF + Live-Relocation Dead Function Pruning | Implemented | [`kfrc-cfg-ir/src/summary.rs`](../../../crates/kfrc-cfg-ir/src/summary.rs), [`cfg_backend.rs`](../../../crates/rustc_codegen_kfrc/src/cfg_backend.rs) |
+| **P1.3** Unified Combined Optimistic Lattice (SCCP + `Char`/`ScalarValidRange` Range + `KnownBits` + `Shr`/`Rem`/`Div` + Enum Variant Mask in 1 sparse fixpoint) | Implemented | [`kfrc-cfg-opt/src/lattice.rs`](../../../crates/kfrc-cfg-opt/src/lattice.rs) |
+| **P1.4** Hot-Loop-Only Beyond-O3 Quartet (Semantic BCE, Alias-Domain LICM, Guardless SIMD Proof, Heap-to-Stack + Perceus In-Place Reuse) | Implemented | [`kfrc-cfg-opt/src/loops.rs`](../../../crates/kfrc-cfg-opt/src/loops.rs) |
+| **P1.5** Tiered RegAlloc (Fast Linear Scan + Loop-Weighted Constant Rematerialization) + Cold-Path Reordering + Cold TailMerge + Function-Level `CodeCache` | Implemented | [`kfrc-cfg-x64/src/regalloc.rs`](../../../crates/kfrc-cfg-x64/src/regalloc.rs), [`kfrc-cfg-x64/src/encode.rs`](../../../crates/kfrc-cfg-x64/src/encode.rs) |
 
 ### Explicit Restraint (Issue #24 Section III)
 - **No global Sea of Nodes**
