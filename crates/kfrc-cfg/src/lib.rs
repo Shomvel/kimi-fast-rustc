@@ -97,7 +97,7 @@ pub fn compile_body(body: &Body, cfg: OptConfig) -> Result<CompiledOutput, Compi
 }
 
 fn should_verify() -> bool {
-    cfg!(debug_assertions) || std::env::var("KFRC_VERIFY").as_deref() == Ok("1")
+    kfrc_cfg_ir::PassEnv::get().should_verify()
 }
 
 /// Compile a single `Body` with crate-wide callee summaries, internal ABI eligibility,

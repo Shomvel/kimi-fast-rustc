@@ -122,10 +122,8 @@ pub struct FastExitRule {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FunctionSummary {
     pub symbol: String,
-    pub tier: FuncTier,
     pub live_insts: u32,
     pub hot_insts: u32,
-    pub cold_insts: u32,
     /// Machine-weighted residual work units for hot (non-cold) blocks (`NetBenefitInliner`).
     pub residual_hot_cost: u32,
     /// Machine-weighted residual work units for cold blocks (weighted by alpha=0.25 at callsites).
@@ -149,7 +147,6 @@ pub struct FunctionSummary {
     pub has_loops: bool,
     pub is_pure: bool,
     pub may_write_memory: bool,
-    pub may_trap: bool,
     pub calls_external: bool,
     /// True if all calls inside this function are lightweight atomic/panic intrinsics
     /// (e.g. `core::sync::atomic::fence` / `atomic_compare_exchange`), never general sub-calls.
@@ -157,8 +154,6 @@ pub struct FunctionSummary {
     /// True if any `Switch` directly depends on a function parameter (e.g. `Ordering`
     /// or `radix` dispatch), making constant-argument partial-evaluation inlining collapse heavily.
     pub switches_on_param: bool,
-    /// If the function always returns a single known enum variant, records its index.
-    pub constant_return_variant: Option<u32>,
     /// Joined interprocedural `ValueFact` across all return values (e.g., `Const`, `UnsignedRange`,
     /// `NonNull`, `KnownVariant`) propagated upward to callers at zero compile cost.
     pub return_fact: ValueFact,
@@ -166,17 +161,11 @@ pub struct FunctionSummary {
     pub fast_exit: Option<FastExitRule>,
     /// If the function simply returns parameter `i` unchanged (identity wrapper).
     pub passthrough_param: Option<u32>,
-    /// Bitmask of parameters whose alias domain may escape during the call.
-    pub escaping_params: u64,
     /// Interprocedural `fnattr` summary (inspired by `forge-opt/src/fnattr.rs`):
     /// True if the function writes NO caller-visible memory (local slot writes excluded).
     pub no_write: bool,
-    /// True if the function reads memory without modifying caller-visible state.
-    pub readonly: bool,
     /// Bitmask of parameters (`bit i == 1`) proven NOT captured/escaped by this function.
     pub nocapture_mask: u64,
-    /// True if the function always returns a freshly allocated non-aliasing pointer.
-    pub ret_fresh: bool,
     /// True if the function cannot trap, panic, or call an unwinding function.
     pub nounwind: bool,
     /// Deterministic structural hash of this summary for F14 dependency keys.
@@ -201,7 +190,6 @@ impl FunctionSummary {
         let mut calls_external = false;
         let mut has_general_call = false;
         let mut has_fence_or_atomic = false;
-        let mut escaping_params = 0u64;
         let mut param_derived = vec![false; func.insts.len()];
         let mut param_derived_mask: Vec<u8> = vec![0u8; func.insts.len()];
         let mut param_origin: Vec<u64> = vec![0u64; func.insts.len()];
@@ -246,7 +234,6 @@ impl FunctionSummary {
                 .min(u16::MAX as u32) as u16;
         }
         let mut captured_params = 0u64;
-        let mut heap_alloc_derived = vec![false; func.insts.len()];
         let mut switches_on_param = false;
 
         for block in &func.blocks {
@@ -412,22 +399,16 @@ impl FunctionSummary {
                     Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
                         if (rec.a as usize) < param_origin.len() {
                             param_origin[v.index()] |= param_origin[rec.a as usize];
-                            heap_alloc_derived[v.index()] |= heap_alloc_derived[rec.a as usize];
                         }
                     }
                     Opcode::Cast => {
                         if (rec.a as usize) < param_origin.len() {
                             if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr {
                                 param_origin[v.index()] |= param_origin[rec.a as usize];
-                                heap_alloc_derived[v.index()] |=
-                                    heap_alloc_derived[rec.a as usize];
                             } else {
                                 captured_params |= param_origin[rec.a as usize];
                             }
                         }
-                    }
-                    Opcode::HeapAlloc => {
-                        heap_alloc_derived[v.index()] = true;
                     }
                     _ => {}
                 }
@@ -488,10 +469,6 @@ impl FunctionSummary {
                     Opcode::HeapAlloc | Opcode::HeapFree => {
                         may_write_memory = true;
                     }
-                    Opcode::Fence => {
-                        may_write_memory = true;
-                        has_fence_or_atomic = true;
-                    }
                     Opcode::BoundsCheck => may_trap = true,
                     Opcode::Call => {
                         if !block.is_cold {
@@ -546,9 +523,6 @@ impl FunctionSummary {
                         }
                     }
                     Opcode::Escape => {
-                        if let Some(u) = rec.alias.unique_index() {
-                            escaping_params |= 1u64 << u;
-                        }
                         if (rec.a as usize) < param_origin.len() {
                             captured_params |= param_origin[rec.a as usize];
                         }
@@ -592,13 +566,9 @@ impl FunctionSummary {
             }
         }
 
-        // Check return properties (single constant variant, identity param passthrough,
-        // captured returned params, and fresh heap returns).
-        let mut ret_variant: Option<Option<u32>> = None;
+        // Check return properties (identity param passthrough, return facts, and captured params).
         let mut ret_param: Option<Option<u32>> = None;
         let mut ret_fact: Option<ValueFact> = None;
-        let mut has_any_ret_val = false;
-        let mut all_ret_fresh = true;
         for block in &func.blocks {
             // Conservatively capture any param passed into a block-param edge (could cycle/escape).
             block.term.for_each_target(|t| {
@@ -609,27 +579,14 @@ impl FunctionSummary {
                 }
             });
             if let Terminator::Return(Some(rv)) = block.term {
-                has_any_ret_val = true;
                 if rv.index() < param_origin.len() {
                     captured_params |= param_origin[rv.index()];
-                }
-                if rv.index() >= heap_alloc_derived.len() || !heap_alloc_derived[rv.index()] {
-                    all_ret_fresh = false;
                 }
                 let rf = func.fact(rv);
                 ret_fact = Some(match ret_fact {
                     None => rf,
                     Some(prev) => join_return_facts(prev, rf),
                 });
-                let kv = match rf {
-                    ValueFact::KnownVariant(v) => Some(v),
-                    _ => None,
-                };
-                ret_variant = match ret_variant {
-                    None => Some(kv),
-                    Some(prev) if prev == kv => Some(prev),
-                    Some(_) => Some(None),
-                };
                 let rec = func.inst(rv);
                 let pp = if rec.op == Opcode::Param {
                     Some(rec.aux)
@@ -652,11 +609,6 @@ impl FunctionSummary {
             (1u64 << func.param_values.len()) - 1
         };
         let nocapture_mask = param_bits & !captured_params;
-        let tier = if func.has_loops {
-            FuncTier::HotLoop
-        } else {
-            FuncTier::FastScalar
-        };
 
         let loop_profile = if !func.has_loops {
             LoopProfile::None
@@ -682,10 +634,8 @@ impl FunctionSummary {
             || (residual_cold_cost >= 48 && live_insts > 40);
         let mut summary = Self {
             symbol: func.symbol.clone(),
-            tier,
             live_insts,
             hot_insts,
-            cold_insts,
             residual_hot_cost,
             residual_cold_cost,
             sret_bytes,
@@ -699,11 +649,9 @@ impl FunctionSummary {
             has_loops: func.has_loops,
             is_pure,
             may_write_memory,
-            may_trap,
             calls_external,
             atomic_or_leaf_dispatcher: !has_general_call,
             switches_on_param,
-            constant_return_variant: ret_variant.flatten(),
             return_fact: ret_fact.unwrap_or(ValueFact::Unknown),
             fast_exit: if sret_bytes == 0 {
                 compute_fast_exit_rule(func)
@@ -718,11 +666,8 @@ impl FunctionSummary {
             } else {
                 None
             },
-            escaping_params,
             no_write,
-            readonly: no_write,
             nocapture_mask,
-            ret_fresh: has_any_ret_val && all_ret_fresh,
             nounwind: !may_trap && !calls_external,
             fingerprint: 0,
         };
@@ -760,10 +705,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
             | Opcode::Cast
             | Opcode::Select
             | Opcode::Assume => true,
-            Opcode::BinOp => !matches!(
-                crate::ir::decode_binop(aux),
-                kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem
-            ),
+            Opcode::BinOp => !crate::ir::decode_binop(aux).may_trap(),
             _ => false,
         }
     };
@@ -978,47 +920,12 @@ impl FunctionSummary {
         (raw_cost.saturating_sub(total_savings), total_savings)
     }
 
-    /// Disciplined profitability check for on-the-fly partial-evaluation inlining.
-    /// Keeps `.text` tight by reserving larger budgets for loops, constant/variant folding,
-    /// and zero-duplication sole-call-site callees.
-    pub fn should_inline_at(&self, callsite_in_loop: bool, has_const_or_variant_arg: bool) -> bool {
-        if self.passthrough_param.is_some() || self.hot_insts <= 8 {
-            return true;
-        }
-        let const_mask = if has_const_or_variant_arg { 0xff } else { 0 };
-        let (net_growth, _) = self.call_site_net_growth(const_mask, 0, 0, callsite_in_loop);
-        if net_growth == 0 && !matches!(self.loop_profile, LoopProfile::MultiOrLargeLoop) {
-            return true;
-        }
-        if self.is_pure && !self.has_loops && self.hot_insts <= 26 && self.block_count <= 7 {
-            return true;
-        }
-        if has_const_or_variant_arg && self.switches_on_param && !self.has_loops {
-            if self.atomic_or_leaf_dispatcher && self.live_insts <= 130 && self.block_count <= 28 {
-                return true;
-            }
-            if self.live_insts <= 56 && self.block_count <= 14 {
-                return true;
-            }
-        }
-        if matches!(self.loop_profile, LoopProfile::MultiOrLargeLoop) {
-            return false;
-        }
-        if self.has_loops && !callsite_in_loop {
-            return false;
-        }
-        if callsite_in_loop {
-            net_growth <= 64
-        } else {
-            net_growth <= 24
-        }
-    }
 }
 
 /// Module-level greatest-fixpoint interprocedural `fnattr` solver (inspired by
 /// `forge-opt/src/fnattr.rs`).
 ///
-/// Refines `no_write`, `readonly`, `nocapture_mask`, and `nounwind` across direct call edges
+/// Refines `no_write`, `nocapture_mask`, and `nounwind` across direct call edges
 /// inside the crate so `forward.rs` `mem_cache`, escape tracking, and `loops.rs` LICM/promote
 /// stay alive across calls to non-writing / non-capturing helpers.
 pub fn compute_module_fnattrs(
@@ -1027,8 +934,8 @@ pub fn compute_module_fnattrs(
 ) {
     struct LocalFacts {
         symbol: String,
-        /// Call edges `(callee_idx_or_none, arg_param_origin_masks)`
-        calls: Vec<(Option<usize>, Vec<u64>)>,
+        /// Call edges `(callee_idx, arg_param_origin_masks)`
+        calls: Vec<(usize, Vec<u64>)>,
         local_writes: bool,
         local_traps: bool,
         local_captured: u64,
@@ -1113,7 +1020,7 @@ pub fn compute_module_fnattrs(
                             local_writes = true;
                         }
                     }
-                    Opcode::HeapAlloc | Opcode::HeapFree | Opcode::Fence => {
+                    Opcode::HeapAlloc | Opcode::HeapFree => {
                         local_writes = true;
                     }
                     Opcode::BoundsCheck => local_traps = true,
@@ -1147,7 +1054,7 @@ pub fn compute_module_fnattrs(
                                 local_captured |= m;
                             }
                         } else if let Some(&target_idx) = sym_to_idx.get(callee.symbol.as_str()) {
-                            calls.push((Some(target_idx), arg_masks));
+                            calls.push((target_idx, arg_masks));
                         } else {
                             // Unknown external call: conservative write, trap, capture all args.
                             local_writes = true;
@@ -1218,28 +1125,26 @@ pub fn compute_module_fnattrs(
     while changed {
         changed = false;
         for i in 0..n {
-            for (callee_opt, arg_masks) in &locals[i].calls {
-                if let Some(ci) = *callee_opt {
-                    if no_write[i] && !no_write[ci] {
-                        no_write[i] = false;
-                        changed = true;
+            for &(ci, ref arg_masks) in &locals[i].calls {
+                if no_write[i] && !no_write[ci] {
+                    no_write[i] = false;
+                    changed = true;
+                }
+                if nounwind[i] && !nounwind[ci] {
+                    nounwind[i] = false;
+                    changed = true;
+                }
+                let c_nc = nocapture[ci];
+                let mut newly_cap = 0u64;
+                for (ai, &am) in arg_masks.iter().enumerate() {
+                    if am != 0 && (ai >= 64 || (c_nc & (1u64 << ai)) == 0) {
+                        newly_cap |= am;
                     }
-                    if nounwind[i] && !nounwind[ci] {
-                        nounwind[i] = false;
-                        changed = true;
-                    }
-                    let c_nc = nocapture[ci];
-                    let mut newly_cap = 0u64;
-                    for (ai, &am) in arg_masks.iter().enumerate() {
-                        if am != 0 && (ai >= 64 || (c_nc & (1u64 << ai)) == 0) {
-                            newly_cap |= am;
-                        }
-                    }
-                    let next_nc = nocapture[i] & !newly_cap;
-                    if next_nc != nocapture[i] {
-                        nocapture[i] = next_nc;
-                        changed = true;
-                    }
+                }
+                let next_nc = nocapture[i] & !newly_cap;
+                if next_nc != nocapture[i] {
+                    nocapture[i] = next_nc;
+                    changed = true;
                 }
             }
         }
@@ -1250,7 +1155,6 @@ pub fn compute_module_fnattrs(
             let mut updated = false;
             if sum.no_write != no_write[i] {
                 sum.no_write = no_write[i];
-                sum.readonly = no_write[i];
                 updated = true;
             }
             if sum.nounwind != nounwind[i] {
@@ -1506,10 +1410,6 @@ impl<'a> TrackedQueryOracle<'a> {
         ans
     }
 
-    pub fn shape(&self, ty: TyId) -> &TypeShape {
-        self.types.shape(ty)
-    }
-
     pub fn field_offset(&self, ty: TyId, variant: Option<u32>, field: u32) -> u64 {
         let off = self
             .types
@@ -1577,9 +1477,6 @@ impl CacheKey {
 pub struct CodeCache {
     entries: HashMap<CacheKey, EncodedFunction>,
     shape_canonical: HashMap<ShapeKey, String>,
-    pub hits: u64,
-    pub misses: u64,
-    pub shape_dedups: u64,
 }
 
 impl CodeCache {
@@ -1590,23 +1487,16 @@ impl CodeCache {
     /// Look up compiled bytes by closure-complete `CacheKey`, cloning & re-naming to `symbol`.
     pub fn get(&mut self, key: CacheKey, symbol: &str) -> Option<EncodedFunction> {
         if let Some(cached) = self.entries.get(&key) {
-            self.hits += 1;
             let mut out = cached.clone();
             out.symbol = symbol.to_owned();
             return Some(out);
         }
-        self.misses += 1;
         None
     }
 
     /// Look up whether an identical layout-shape function was already compiled (Shape Polymorphism).
     pub fn find_shape_canonical(&mut self, shape: &ShapeKey) -> Option<&str> {
-        if let Some(canon) = self.shape_canonical.get(shape) {
-            self.shape_dedups += 1;
-            Some(canon.as_str())
-        } else {
-            None
-        }
+        self.shape_canonical.get(shape).map(String::as_str)
     }
 
     pub fn insert(&mut self, key: CacheKey, shape: ShapeKey, encoded: EncodedFunction) {
@@ -1614,14 +1504,6 @@ impl CodeCache {
             .entry(shape)
             .or_insert_with(|| encoded.symbol.clone());
         self.entries.insert(key, encoded);
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 

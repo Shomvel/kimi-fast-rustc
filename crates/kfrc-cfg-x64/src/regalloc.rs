@@ -1519,7 +1519,7 @@ pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
                     continue;
                 }
             }
-            let inst = std::mem::replace(&mut blk.insts[bi_idx], MInst::Nop);
+            let inst = std::mem::replace(&mut blk.insts[bi_idx], MInst::Trap);
             rewrite_inst(
                 inst,
                 &locations,
@@ -1768,9 +1768,9 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
             | MInst::MovVecWide { .. }
             | MInst::BroadcastVec256 { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }
-            | MInst::VZeroUpper
+           
             | MInst::Trap
-            | MInst::Nop => {}
+            => {}
         }
     };
 
@@ -2124,7 +2124,6 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
         | MInst::CmpMI { .. }
         | MInst::AluRM { .. } => 4,
         MInst::Jmp { .. } | MInst::Mov32 { .. } => 2,
-        MInst::Nop => 0,
         _ => 3,
     }
 }
@@ -2150,15 +2149,12 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
         return;
     }
     let has_frame = mfunc.total_frame_bytes > 0;
-    let has_cs = !mfunc.used_callee_saved.is_empty();
     let epilogue_bytes = 1
         + mfunc.used_callee_saved.len() * 2
         + if has_frame {
             5
         } else if mfunc.has_calls && (mfunc.used_callee_saved.len() % 2 == 0) {
             1
-        } else if has_cs {
-            0
         } else {
             0
         };
@@ -4649,9 +4645,6 @@ fn rewrite_inst(
         MInst::MovVecWide { dst, src, is_512 } => {
             out.push(MInst::MovVecWide { dst, src, is_512 });
         }
-        MInst::VZeroUpper => {
-            out.push(MInst::VZeroUpper);
-        }
         MInst::SimdWideXmm {
             op,
             dst,
@@ -4780,7 +4773,7 @@ fn rewrite_inst(
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::Trap
-        | MInst::Nop) => {
+       ) => {
             out.push(other);
         }
     }
@@ -5035,6 +5028,7 @@ fn coalesce_block_parallel_copies(mfunc: &mut MFunc) {
                 pc_indices.push(idx);
             }
         }
+        let mut drop_indices: Vec<usize> = Vec::new();
         for pc_idx in pc_indices {
             let pairs = match &blk.insts[pc_idx] {
                 MInst::ParallelCopy(p) => p.clone(),
@@ -5173,13 +5167,15 @@ fn coalesce_block_parallel_copies(mfunc: &mut MFunc) {
                     .filter_map(|(i, p)| if keep[i] { Some(p) } else { None })
                     .collect();
                 if new_pairs.is_empty() {
-                    blk.insts[pc_idx] = MInst::Nop;
+                    drop_indices.push(pc_idx);
                 } else {
                     blk.insts[pc_idx] = MInst::ParallelCopy(new_pairs);
                 }
             }
         }
-        blk.insts.retain(|i| !matches!(i, MInst::Nop));
+        for &idx in drop_indices.iter().rev() {
+            blk.insts.remove(idx);
+        }
     }
 }
 
@@ -5206,7 +5202,7 @@ fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::Ret { .. }
         | MInst::MFence
         | MInst::Trap
-        | MInst::Nop => {}
+        => {}
         MInst::Mov { src, .. }
         | MInst::Mov32 { src, .. }
         | MInst::UnaryNeg { src, .. }
@@ -5310,7 +5306,7 @@ fn for_each_use_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
                 }
             }
         }
-        MInst::MovVecWide { .. } | MInst::VZeroUpper => {}
+        MInst::MovVecWide { .. } => {}
     }
 }
 
@@ -5413,10 +5409,10 @@ fn for_each_def_vreg(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::BroadcastVec256 { .. }
         | MInst::StoreVecWide { .. }
         | MInst::MovVecWide { .. }
-        | MInst::VZeroUpper
+       
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::Trap
-        | MInst::Nop => {}
+        => {}
     }
 }

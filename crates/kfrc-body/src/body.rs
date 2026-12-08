@@ -618,20 +618,6 @@ impl Simd128Op {
     pub fn is_shift_i32(self) -> bool {
         matches!(self, Self::Shl32)
     }
-
-    pub fn helper_symbol(self) -> Option<&'static str> {
-        match self {
-            Self::Pshufb => Some("__kfrc_pshufb_128"),
-            Self::Pclmul00 => Some("__kfrc_pclmul_00"),
-            Self::Pclmul01 => Some("__kfrc_pclmul_01"),
-            Self::Pclmul10 => Some("__kfrc_pclmul_10"),
-            Self::Pclmul11 => Some("__kfrc_pclmul_11"),
-            Self::PsadBw => Some("__kfrc_psadbw_128"),
-            Self::PmaddUbSw => Some("__kfrc_pmaddubsw_128"),
-            Self::PmaddWd => Some("__kfrc_pmaddwd_128"),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

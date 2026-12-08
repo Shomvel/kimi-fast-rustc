@@ -843,7 +843,6 @@ fn test_flow_sensitive_escape_prevents_unsound_forwarding() {
         align: 8,
         alias: AliasDomain::local(0),
         is_indirect_ret: false,
-        name: Some("x".into()),
     });
 
     let bb0 = f.new_block();
@@ -938,7 +937,6 @@ fn test_structured_differential_fuzzer_100_random_programs() {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let saddr = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0), u64_ty, ValueFact::NonNull);
 
@@ -1706,10 +1704,10 @@ fn test_stored_local_pointer_escapes_across_call() {
     let abi = FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false };
     let mut f = Function::new("stored_ptr_escape", abi, u64_ty, types);
     let s_buf = f.add_slot(StackSlotDecl {
-        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false, name: None,
+        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false,
     });
     let s_fmt = f.add_slot(StackSlotDecl {
-        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false, name: None,
+        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false,
     });
     let bb0 = f.new_block();
     let p_buf = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_buf.0, 0, 0), u64_ty, ValueFact::NonNull);
@@ -2097,7 +2095,6 @@ fn test_wave1_memcpyopt_copy_chain_narrow_copy_and_devirt() {
         align: 8,
         alias: AliasDomain::local(0),
         is_indirect_ret: false,
-        name: None,
     });
     let s_dst = f.add_slot(StackSlotDecl {
         ty: arr64_ty,
@@ -2105,7 +2102,6 @@ fn test_wave1_memcpyopt_copy_chain_narrow_copy_and_devirt() {
         align: 8,
         alias: AliasDomain::local(1),
         is_indirect_ret: false,
-        name: None,
     });
     let bb0 = f.new_block();
     let p_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_tmp.0, 0, 0), ptr64_ty, ValueFact::NonNull);
@@ -2228,9 +2224,9 @@ fn test_p0_progen_differential_fuzzer_loops_slots_copies_u128_and_machine() {
         f.param_values.extend([p0, p1, p2]);
         f.param_tys.extend([u64_ty, u64_ty, u64_ty]);
 
-        let s0 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false, name: None });
-        let s1 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false, name: None });
-        let s2 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false, name: None });
+        let s0 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false });
+        let s1 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false });
+        let s2 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false });
 
         let bb_entry = f.new_block();
         let bb_loop = f.new_block();
@@ -2406,9 +2402,9 @@ fn test_wave2_mem_replace_copy_forwarding_soundness_and_promote_runroll() {
         let p_init = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
         f.param_values.push(p_init);
         f.param_tys.push(u64_ty);
-        let s_obj = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false, name: None });
-        let s_tmp = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false, name: None });
-        let s_ret = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false, name: None });
+        let s_obj = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false });
+        let s_tmp = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false });
+        let s_ret = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false });
         let bb0 = f.new_block();
         let a_obj = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_obj.0, 0, 0), ptr16_ty, ValueFact::NonNull);
         let a_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_tmp.0, 0, 0), ptr16_ty, ValueFact::NonNull);
@@ -2524,7 +2520,6 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
             align: 16,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let a_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_tmp.0, 0, 0), ptr_u8, ValueFact::NonNull);
         for off in 0..16u32 {
@@ -2568,7 +2563,6 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
             align: 64,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let s_tmp = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
             ty: arr64,
@@ -2576,7 +2570,6 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
             align: 64,
             alias: AliasDomain::local(1),
             is_indirect_ret: false,
-            name: None,
         });
         let a_mid = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_mid.0, 0, 0), ptr_u8, ValueFact::NonNull);
         let a_tmp = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_tmp.0, 0, 0), ptr_u8, ValueFact::NonNull);
@@ -2650,7 +2643,6 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: Some("buf".into()),
         });
         let base = f.append_inst(
             bb0,
@@ -2974,7 +2966,7 @@ fn test_wave_e_shrd_adc_nonzero_bitop_store_merge_and_guardless_autovec() {
         let p_n = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::UnsignedRange { min: 0, max: 40 });
         f.param_values.push(p_n);
         f.param_tys.push(u64_ty);
-        let slot = f.add_slot(StackSlotDecl { ty: arr_ty, size: 40, align: 1, alias: AliasDomain::local(0), is_indirect_ret: false, name: Some("buf".into()) });
+        let slot = f.add_slot(StackSlotDecl { ty: arr_ty, size: 40, align: 1, alias: AliasDomain::local(0), is_indirect_ret: false });
         let bb0 = f.new_block();
         let bb_fill = f.new_block();
         let bb_sum_guard = f.new_block();
@@ -3854,7 +3846,6 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
             align: 1,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let bb0 = f.new_block();
         let sa = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(s0.0), s0.0, 0, 0), ptr_slot_ty, ValueFact::NonNull);
@@ -3943,7 +3934,6 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
             align: 8,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let s_dst = f.add_slot(StackSlotDecl {
             ty: enum_ty,
@@ -3951,7 +3941,6 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
             align: 8,
             alias: AliasDomain::local(1),
             is_indirect_ret: false,
-            name: None,
         });
         let bb0 = f.new_block();
         let bb_sw = f.new_block();
@@ -4030,7 +4019,6 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
             align: 1,
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
-            name: None,
         });
         let bb0 = f.new_block();
         let bb_some = f.new_block();

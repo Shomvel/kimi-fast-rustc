@@ -28,37 +28,8 @@ use kfrc_cfg_ir::ir::{
     TrapKind, ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
 };
 use crate::lattice::LatticeResult;
+use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::summary::{FunctionSummary, LoopProfile};
-
-#[derive(Clone, Copy, Debug)]
-struct InlineBudgetConfig {
-    base_ord: u32,
-    base_hot: u32,
-    hot_total: u32,
-    ord_total: u32,
-    stats_enabled: bool,
-}
-
-impl InlineBudgetConfig {
-    fn get() -> &'static Self {
-        static CFG: std::sync::OnceLock<InlineBudgetConfig> = std::sync::OnceLock::new();
-        CFG.get_or_init(|| {
-            let env_u32 = |name: &str, default: u32| -> u32 {
-                std::env::var(name)
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(default)
-            };
-            Self {
-                base_ord: env_u32("KFRC_INLINE_ORDINARY", 8),
-                base_hot: env_u32("KFRC_INLINE_HOT", 68),
-                hot_total: env_u32("KFRC_INLINE_HOT_TOTAL", 360),
-                ord_total: env_u32("KFRC_INLINE_ORD_TOTAL", 64),
-                stats_enabled: std::env::var("KFRC_INLINE_STATS").as_deref() == Ok("1"),
-            }
-        })
-    }
-}
 
 /// Program-level callee provider for on-the-fly partial-evaluation inlining.
 pub trait CalleeProvider {
@@ -178,6 +149,22 @@ pub struct ForwardStats {
     pub dead_insts_removed: u32,
 }
 
+impl std::ops::AddAssign for ForwardStats {
+    fn add_assign(&mut self, rhs: Self) {
+        self.calls_inlined += rhs.calls_inlined;
+        self.calls_devirtualized += rhs.calls_devirtualized;
+        self.dead_callee_blocks_skipped += rhs.dead_callee_blocks_skipped;
+        self.constants_folded += rhs.constants_folded;
+        self.aggregates_folded += rhs.aggregates_folded;
+        self.variants_folded += rhs.variants_folded;
+        self.gvn_hits += rhs.gvn_hits;
+        self.loads_forwarded += rhs.loads_forwarded;
+        self.branches_folded += rhs.branches_folded;
+        self.cold_tails_merged += rhs.cold_tails_merged;
+        self.dead_insts_removed += rhs.dead_insts_removed;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GvnKey {
     op: u8,
@@ -279,7 +266,7 @@ pub fn fused_forward_reduce(
     // Tracks old blocks aborted by statically-false `Assume(0)` so dominated successors
     // never read unmapped `ValueId`s from an aborted block!
     let mut aborted_old_block = vec![false; input.blocks.len()];
-    let inline_cfg = InlineBudgetConfig::get();
+    let inline_cfg = PassEnv::get();
     // Intra-function callsite priority pre-pass: when a caller has multiple non-free direct
     // calls, reserve shared hot/ordinary growth budgets in strict `Priority` order so hot-loop
     // and high-SROA/const-discount calls never starve behind earlier ordinary calls!
@@ -353,11 +340,11 @@ pub fn fused_forward_reduce(
             let mut approved = kfrc_body::fx_hash::HashSet::default();
             for &(_, raw_v, ng, in_loop) in &cands {
                 if in_loop {
-                    if hot_used + ng <= inline_cfg.hot_total {
+                    if hot_used + ng <= inline_cfg.inline_hot_total {
                         hot_used += ng;
                         approved.insert(raw_v);
                     }
-                } else if ord_used + ng <= inline_cfg.ord_total {
+                } else if ord_used + ng <= inline_cfg.inline_ord_total {
                     ord_used += ng;
                     approved.insert(raw_v);
                 }
@@ -591,7 +578,7 @@ pub fn fused_forward_reduce(
                     } else if is_tiny_always_inline {
                         64
                     } else if in_loop {
-                        inline_cfg.base_hot
+                        inline_cfg.inline_hot
                             + if is_always_inline {
                                 80
                             } else if is_hint_inline {
@@ -600,7 +587,7 @@ pub fn fused_forward_reduce(
                                 0
                             }
                     } else {
-                        inline_cfg.base_ord
+                        inline_cfg.inline_ordinary
                             + if is_always_inline {
                                 20
                             } else if is_hint_inline {
@@ -683,14 +670,14 @@ pub fn fused_forward_reduce(
                         // grey-zone-discounted sites if shared budget remains!
                         approved.contains(&old_v.0)
                             || (if in_loop {
-                                hot_growth_used + net_growth <= inline_cfg.hot_total
+                                hot_growth_used + net_growth <= inline_cfg.inline_hot_total
                             } else {
-                                ord_growth_used + net_growth <= inline_cfg.ord_total
+                                ord_growth_used + net_growth <= inline_cfg.inline_ord_total
                             })
                     } else if in_loop {
-                        hot_growth_used + net_growth <= inline_cfg.hot_total
+                        hot_growth_used + net_growth <= inline_cfg.inline_hot_total
                     } else {
-                        ord_growth_used + net_growth <= inline_cfg.ord_total
+                        ord_growth_used + net_growth <= inline_cfg.inline_ord_total
                     };
 
                     let profitable = loop_allowed
@@ -718,7 +705,7 @@ pub fn fused_forward_reduce(
                         } else {
                             net_growth <= site_threshold && budget_ok
                         };
-                    if inline_cfg.stats_enabled {
+                    if inline_cfg.inline_stats {
                         eprintln!(
                             "inline_eval caller={} callee={} in_loop={} in_cold={} sole={} ng={} thresh={} ok={}",
                             out.symbol,
@@ -1230,7 +1217,7 @@ pub fn fused_forward_reduce(
         out.blocks[bb.index()].insts = kept;
     }
 
-    let check_sub = std::env::var_os("KFRC_VERIFY_PASSES").is_some();
+    let check_sub = PassEnv::get().verify_each_pass;
     let chk = |f: &Function, stage: &str| {
         if check_sub && let Err(e) = kfrc_cfg_ir::verify::verify_function(f) {
             panic!("verify after {stage} in `{}` failed: {e}", f.symbol);
@@ -1907,9 +1894,7 @@ fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
             let is_arg_nonzero = |arg: ValueId| -> bool {
                 matches!(
                     func.fact(arg),
-                    ValueFact::NonNull
-                        | ValueFact::UnsignedRange { min: 1.., .. }
-                        | ValueFact::SignedRange { min: 1.., .. }
+                    ValueFact::NonNull | ValueFact::UnsignedRange { min: 1.., .. }
                 ) || matches!(func.inst(arg).op, Opcode::SlotAddr | Opcode::SymbolAddr)
             };
             let eval_target = |arg: ValueId| -> Option<JumpTarget> {
@@ -2627,285 +2612,6 @@ fn fold_const_block_param_cmps(func: &mut Function, stats: &mut ForwardStats) {
         }
         func.blocks[bb.index()].term = term;
     }
-}
-
-/// Scalarization of 2-word (`9..=16B`) L-IR `BlockParam`s (`PackWords` / `&[T]` / `Option` /
-/// `Result` / `ControlFlow`)!
-/// Whenever a `BlockParam` `bp` of size `9..=16` bytes is ONLY consumed by `ExtractWord(bp, 0|1)`,
-/// splits `bp` into two scalar `u64` `BlockParam`s `(bp_lo, bp_hi)`, unwrapping `PackWords(a, b)`
-/// on incoming edges. This immediately exposes constant tags (`0`/`1`) and constant slice lengths
-/// (`2`) to `thread_empty_branch_blocks` and `PathFacts`!
-pub fn split_pair_block_params(func: &mut Function) -> bool {
-    let rpo = func.compute_rpo();
-    let n_insts = func.insts.len();
-    if n_insts == 0 {
-        return false;
-    }
-
-    // Track whether a value is ONLY ever used as the base of `ExtractWord(_, 0|1)`.
-    let mut is_pair_bp = vec![false; n_insts];
-    let mut bad_use = vec![false; n_insts];
-    let mut extract_uses: Vec<Vec<(ValueId, u32)>> = vec![Vec::new(); n_insts];
-
-    for &bb in &rpo {
-        if bb == BlockId(0) {
-            continue;
-        }
-        for &bp in &func.blocks[bb.index()].params {
-            if func
-                .types
-                .size_align(func.ty(bp))
-                .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
-            {
-                is_pair_bp[bp.index()] = true;
-            }
-        }
-    }
-    if !is_pair_bp.iter().any(|&x| x) {
-        return false;
-    }
-
-    for &bb in &rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            if rec.op == Opcode::ExtractWord && rec.aux <= 1 {
-                let src = ValueId(rec.a);
-                if src.is_valid() && src.index() < n_insts && is_pair_bp[src.index()] {
-                    extract_uses[src.index()].push((v, rec.aux));
-                    continue;
-                }
-            }
-            func.for_each_operand(v, |op| {
-                if op.is_valid() && op.index() < n_insts && is_pair_bp[op.index()] {
-                    bad_use[op.index()] = true;
-                }
-            });
-        }
-        let mut mark_bad = |op: ValueId| {
-            if op.is_valid() && op.index() < n_insts && is_pair_bp[op.index()] {
-                bad_use[op.index()] = true;
-            }
-        };
-        match &func.blocks[bb.index()].term {
-            Terminator::Goto(t) => {
-                for &a in func.edge_arg_slice(t.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                mark_bad(*cond);
-                for &a in func.edge_arg_slice(then_target.args) {
-                    mark_bad(a);
-                }
-                for &a in func.edge_arg_slice(else_target.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                mark_bad(*discriminant);
-                for &(_, t) in cases {
-                    for &a in func.edge_arg_slice(t.args) {
-                        mark_bad(a);
-                    }
-                }
-                for &a in func.edge_arg_slice(otherwise.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Return(Some(rv)) => mark_bad(*rv),
-            _ => {}
-        }
-    }
-
-    let u64_ty = func.types.table.intern(kfrc_body::TypeShape::Int {
-        width: kfrc_body::IntegerWidth::W64,
-        signed: false,
-    });
-
-    // Per block: `split_plan[bi]` = `Option<Vec<Option<(ValueId, ValueId)>>>` indexed by original param idx.
-    let mut split_plan: Vec<Option<Vec<Option<(ValueId, ValueId)>>>> =
-        vec![None; func.blocks.len()];
-    let mut any_split = false;
-
-    for &bb in &rpo {
-        if bb == BlockId(0) {
-            continue;
-        }
-        let orig_params = func.blocks[bb.index()].params.clone();
-        if orig_params.is_empty() {
-            continue;
-        }
-        let mut plan: Vec<Option<(ValueId, ValueId)>> = vec![None; orig_params.len()];
-        let mut new_params: Vec<ValueId> = Vec::with_capacity(orig_params.len() + 2);
-        let mut blk_changed = false;
-
-        for (pi, &bp) in orig_params.iter().enumerate() {
-            if is_pair_bp[bp.index()] && !bad_use[bp.index()] && !extract_uses[bp.index()].is_empty()
-            {
-                let bp_lo = func.alloc_inst(
-                    InstRec::new(
-                        Opcode::BlockParam,
-                        AliasDomain::NONE,
-                        new_params.len() as u32,
-                        bb.0,
-                        0,
-                    ),
-                    u64_ty,
-                    ValueFact::Unknown,
-                );
-                new_params.push(bp_lo);
-                let bp_hi = func.alloc_inst(
-                    InstRec::new(
-                        Opcode::BlockParam,
-                        AliasDomain::NONE,
-                        new_params.len() as u32,
-                        bb.0,
-                        0,
-                    ),
-                    u64_ty,
-                    ValueFact::Unknown,
-                );
-                new_params.push(bp_hi);
-                func.insts[bp.index()].mark_dead();
-                for &(use_v, word_idx) in &extract_uses[bp.index()] {
-                    let chosen = if word_idx == 0 { bp_lo } else { bp_hi };
-                    func.insts[use_v.index()] =
-                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, chosen.0, 0);
-                    func.facts[use_v.index()] = ValueFact::Unknown;
-                }
-                plan[pi] = Some((bp_lo, bp_hi));
-                blk_changed = true;
-                any_split = true;
-            } else {
-                func.insts[bp.index()].aux = new_params.len() as u32;
-                new_params.push(bp);
-            }
-        }
-        if blk_changed {
-            func.blocks[bb.index()].params = new_params;
-            split_plan[bb.index()] = Some(plan);
-        }
-    }
-
-    if !any_split {
-        return false;
-    }
-
-    // Rewrite every reachable predecessor edge targeting a split block!
-    for &bb in &rpo {
-        let mut term = std::mem::replace(
-            &mut func.blocks[bb.index()].term,
-            Terminator::Unreachable,
-        );
-        let mut rewrite_target = |t: &mut JumpTarget| {
-            let Some(ref plan) = split_plan[t.block.index()] else {
-                return;
-            };
-            let old_args = func.edge_arg_slice(t.args).to_vec();
-            let mut new_args = Vec::with_capacity(old_args.len() + 2);
-            for (pi, &arg) in old_args.iter().enumerate() {
-                if plan.get(pi).and_then(|x| *x).is_some() {
-                    // Peel trivial Copy / PtrToPtr / Transmute to unwrap `PackWords(lo, hi)` directly!
-                    let mut cur = arg;
-                    for _ in 0..4 {
-                        let crec = func.inst(cur);
-                        if crec.op == Opcode::Copy
-                            || (crec.op == Opcode::Cast
-                                && matches!(
-                                    decode_cast(crec.aux),
-                                    CastKind::PtrToPtr | CastKind::Transmute
-                                ))
-                        {
-                            cur = ValueId(crec.a);
-                        } else {
-                            break;
-                        }
-                    }
-                    let crec = func.inst(cur);
-                    if crec.op == Opcode::PackWords || crec.op == Opcode::MakeSlice {
-                        new_args.push(ValueId(crec.a));
-                        new_args.push(ValueId(crec.b));
-                    } else if crec.op == Opcode::MakeAggregate && crec.b >= 2 {
-                        let fs = func.extra_slice(crec.a, crec.b);
-                        new_args.push(ValueId(fs[0]));
-                        new_args.push(ValueId(fs[1]));
-                    } else if crec.op == Opcode::Const
-                        && let ConstData::Scalar(c) = func.consts[crec.aux as usize]
-                    {
-                        let c0 = func.add_const(ConstData::Scalar(u128::from(c as u64)));
-                        let v0 = func.append_inst(
-                            bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-                            u64_ty,
-                            ValueFact::Const(c as u64),
-                        );
-                        let c1 = func.add_const(ConstData::Scalar(u128::from((c >> 64) as u64)));
-                        let v1 = func.append_inst(
-                            bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
-                            u64_ty,
-                            ValueFact::Const((c >> 64) as u64),
-                        );
-                        new_args.push(v0);
-                        new_args.push(v1);
-                    } else {
-                        let v0 = func.append_inst(
-                            bb,
-                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, cur.0, 0),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
-                        let v1 = func.append_inst(
-                            bb,
-                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, cur.0, 0),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
-                        new_args.push(v0);
-                        new_args.push(v1);
-                    }
-                } else {
-                    new_args.push(arg);
-                }
-            }
-            t.args = func.push_edge_args(&new_args);
-        };
-        match &mut term {
-            Terminator::Goto(t) => rewrite_target(t),
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } => {
-                rewrite_target(then_target);
-                rewrite_target(else_target);
-            }
-            Terminator::Switch {
-                cases, otherwise, ..
-            } => {
-                for (_, t) in cases {
-                    rewrite_target(t);
-                }
-                rewrite_target(otherwise);
-            }
-            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        func.blocks[bb.index()].term = term;
-    }
-
-    func.recompute_uses();
-    true
 }
 
 /// Returns true if `ty` fits cleanly in a single scalar/pointer register (safe for `Select`/`CMov`
@@ -6376,12 +6082,6 @@ fn reduce_single_inst(
             cur_escape.mark_escaped(out.inst(ptr).alias);
             let nrec = InstRec::new(Opcode::Escape, rec.alias, rec.aux, ptr.0, 0);
             out.append_inst(bb, nrec, ty, fact)
-        }
-
-        Opcode::Fence => {
-            // Release/SeqCst fence invalidates non-Frozen cached loads cleanly without effect chains!
-            mem_cache.retain(|_, cached| cached.domain.is_frozen_or_const());
-            out.append_inst(bb, rec, ty, fact)
         }
 
         Opcode::BoundsCheck => {

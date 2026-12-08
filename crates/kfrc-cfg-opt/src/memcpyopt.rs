@@ -30,6 +30,14 @@ pub struct MemcpyOptStats {
     pub dead_slot_writes_removed: u32,
 }
 
+impl std::ops::AddAssign for MemcpyOptStats {
+    fn add_assign(&mut self, rhs: Self) {
+        self.copies_forwarded += rhs.copies_forwarded;
+        self.narrow_or_inplace_copies += rhs.narrow_or_inplace_copies;
+        self.dead_slot_writes_removed += rhs.dead_slot_writes_removed;
+    }
+}
+
 /// Run the `memcpyopt` suite on `func`.
 pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
     let mut stats = MemcpyOptStats::default();
@@ -1433,7 +1441,7 @@ fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStats) {
                         });
                     }
                 }
-                Opcode::Call | Opcode::CallIndirect | Opcode::Fence => {
+                Opcode::Call | Opcode::CallIndirect => {
                     active.retain(|&(mid_slot, _), ac| {
                         let mid_clobbered = write_clobbers_slot(
                             mid_slot,
@@ -2283,8 +2291,6 @@ fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
 /// with no intervening aliasing `Load`, `Call`, `Fence`, atomic, or trapping observation point
 /// (unescaped `Local` slots remain safe across traps/bounds checks).
 pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
-    use kfrc_cfg_ir::alias::write_may_clobber_read;
-
     struct PendingStore {
         inst_v: ValueId,
         base_ptr: ValueId,

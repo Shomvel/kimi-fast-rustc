@@ -532,7 +532,6 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                         | Opcode::CallIndirect
                         | Opcode::CopyBytes
                         | Opcode::SimdWide
-                        | Opcode::Fence
                         | Opcode::HeapAlloc
                         | Opcode::HeapFree
                         | Opcode::BoundsCheck => {

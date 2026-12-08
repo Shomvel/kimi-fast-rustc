@@ -27,7 +27,7 @@ use kfrc_cfg_ir::ir::{
     StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop,
 };
 use crate::PassEnv;
-use crate::forward::{CalleeProvider, NoCallees};
+use crate::forward::CalleeProvider;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopOptStats {
@@ -44,14 +44,7 @@ pub struct LoopOptStats {
     pub perceus_reuses: u32,
 }
 
-/// Run ownership heap elision & Perceus in-place reuse (safe on all functions),
-/// plus hot-loop LoopRotate, Semantic BCE, multi-sweep Alias-Domain Body-LICM,
-/// 2x tiny self-loop unrolling, and guardless vectorization proof when `func.has_loops`.
-pub fn optimize_loops_and_heap(func: &mut Function) -> LoopOptStats {
-    optimize_loops_and_heap_with_callees(func, &NoCallees)
-}
-
-/// Callee-aware variant of `optimize_loops_and_heap` using interprocedural `fnattr`
+/// Callee-aware hot-loop and heap-elision passes using interprocedural `fnattr`
 /// (`no_write` / `nocapture`) and `PassEnv` per-pass disable/verify hooks.
 pub fn optimize_loops_and_heap_with_callees(
     func: &mut Function,
@@ -244,7 +237,7 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                         stats.perceus_reuses += 1;
                     }
                 }
-                Opcode::Call | Opcode::CallIndirect | Opcode::Fence => {
+                Opcode::Call | Opcode::CallIndirect => {
                     available_freed.clear();
                 }
                 _ => {}
@@ -366,7 +359,6 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
             align,
             alias,
             is_indirect_ret: false,
-            name: Some(format!("elided_heap_{slot_idx}")),
         });
         func.insts[alloc_v.index()] = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
         func.facts[alloc_v.index()] = ValueFact::NonNull;
@@ -570,7 +562,7 @@ fn run_alias_licm(
                             written_domains.push(AliasDomain::SHARED_UNKNOWN);
                         }
                     }
-                    Opcode::CallIndirect | Opcode::Fence => {
+                    Opcode::CallIndirect => {
                         loop_has_call_or_fence = true;
                         written_domains.push(AliasDomain::SHARED_UNKNOWN);
                     }
@@ -1066,7 +1058,7 @@ fn run_tiny_self_loop_unroll(
                     | Opcode::CallIndirect
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
-                    | Opcode::Fence
+                   
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
                     | Opcode::SimdWide
@@ -1477,7 +1469,7 @@ fn analyze_guardless_vectorizable_loops(
                 match rec.op {
                     Opcode::Load => loads.push(rec.alias),
                     Opcode::Store => stores.push(rec.alias),
-                    Opcode::Call | Opcode::CallIndirect | Opcode::BoundsCheck | Opcode::Fence => {
+                    Opcode::Call | Opcode::CallIndirect | Opcode::BoundsCheck => {
                         has_call_or_trap = true;
                     }
                     _ => {}
@@ -1617,7 +1609,7 @@ fn run_guardless_simd_autovec(
                         | Opcode::CallIndirect
                         | Opcode::HeapAlloc
                         | Opcode::HeapFree
-                        | Opcode::Fence
+                       
                         | Opcode::SlotAddr
                         | Opcode::CopyBytes
                         | Opcode::Simd128
@@ -2647,27 +2639,6 @@ fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
     None
 }
 
-#[allow(dead_code)]
-fn is_sized_scalar(func: &Function, ty: kfrc_body::TyId) -> bool {
-    let sz_ok = func
-        .types
-        .size_align(ty)
-        .is_some_and(|sa| matches!(sa.size, 1 | 2 | 4 | 8));
-    sz_ok
-        && matches!(
-            func.types.table.shape(ty),
-            TypeShape::Bool
-                | TypeShape::Char
-                | TypeShape::Int { .. }
-                | TypeShape::Float { .. }
-                | TypeShape::RawPointer { .. }
-                | TypeShape::Reference { .. }
-                | TypeShape::PlaceAddress { .. }
-                | TypeShape::Adt { .. }
-                | TypeShape::Tuple(_)
-        )
-}
-
 /// Returns true if `Load` instruction `v` is provably in-bounds / non-faulting even when
 /// hoisted speculatively to a loop preheader, using `Function::deref_args` (`&T`/`&mut T`/
 /// `sret`/`PassMode::Indirect`) or local `StackSlot` size.
@@ -2906,7 +2877,7 @@ fn run_loop_scalar_promote(
                             }
                         }
                     }
-                    Opcode::CallIndirect | Opcode::Fence => {
+                    Opcode::CallIndirect => {
                         loop_has_write_call_or_fence = true;
                         loop_has_trap_or_call = true;
                     }
@@ -3664,7 +3635,7 @@ fn collect_cold_trap_spine(
                     | Opcode::CallIndirect
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
-                    | Opcode::Fence
+                   
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
                     | Opcode::SimdWide
@@ -4773,7 +4744,7 @@ fn run_runtime_unroll_4x(
                     | Opcode::CallIndirect
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
-                    | Opcode::Fence
+                   
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
                     | Opcode::SimdWide

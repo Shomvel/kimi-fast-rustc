@@ -55,7 +55,6 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     | MInst::StoreVecWide { .. }
                     | MInst::MovVecWide { .. }
                     | MInst::SimdWideXmm { .. }
-                    | MInst::VZeroUpper
             )
         })
     });
@@ -1467,9 +1466,6 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         bitmask_dst.map(phys),
                     );
                 }
-                MInst::VZeroUpper => {
-                    bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]);
-                }
                 MInst::FloatBinOpXmm {
                     op,
                     is_f32,
@@ -1529,7 +1525,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 MInst::Trap => {
                     bytes.extend_from_slice(&[0x0F, 0x0B]); // ud2
                 }
-                MInst::Nop | MInst::ParallelCopy(_) | MInst::SlotAddr { .. } => {}
+                MInst::ParallelCopy(_) | MInst::SlotAddr { .. } => {}
             }
         }
     }
@@ -1593,18 +1589,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     }
 }
 
-/// Configurable universal function alignment (default `32` bytes per blueprint Stage 1 ①;
-/// override with `KFRC_FN_ALIGN=16|32|64` for L2/L3 ablation).
+/// Configurable universal function alignment (from `PassEnv::fn_align`, default `32`).
 #[inline]
 fn fn_align() -> u64 {
-    static ALIGN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *ALIGN.get_or_init(|| {
-        std::env::var("KFRC_FN_ALIGN")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&a| a.is_power_of_two() && (16..=64).contains(&a))
-            .unwrap_or(32)
-    })
+    kfrc_cfg_ir::PassEnv::get().fn_align
 }
 
 /// Inspect whether `inst` is safe to execute BEFORE the function prologue (touches zero
@@ -3714,7 +3702,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::Ret { .. } => {
                     return Ok((regs[PReg::Rax as usize], executed));
                 }
-                MInst::MFence | MInst::Nop => {}
+                MInst::MFence => {}
                 MInst::Trap => return Err("trap executed".into()),
                 other => return Err(format!("unsupported machine eval inst {other:?}")),
             }

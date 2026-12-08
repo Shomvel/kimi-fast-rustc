@@ -17,13 +17,12 @@ use kfrc_body::{
     IntegerIntrinsic, PassMode, ScalarAbi, Simd128Op, TypeOracle, TypeShape, UnaryOp,
 };
 
-use kfrc_cfg_ir::abi::{INTERNAL_FAST_RET_REGS, SYSV_ARG_REGS, SYSV_RET_REGS};
+use kfrc_cfg_ir::abi::{SYSV_ARG_REGS, SYSV_RET_REGS};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CallingConv, ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
     decode_binop, decode_cast, decode_float_intrinsic, decode_simd128, decode_unop,
 };
-use kfrc_cfg_ir::summary::FuncTier;
 
 /// Virtual register before register allocation (`VReg(0..)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -79,23 +78,6 @@ impl PReg {
             Self::Rbx | Self::Rbp | Self::R12 | Self::R13 | Self::R14 | Self::R15
         )
     }
-
-    /// Allocatable registers (reserving `Rsp`, `Rbp`, and `R11` as parallel-copy/spill scratch).
-    pub const ALLOCATABLE: [PReg; 13] = [
-        PReg::Rax,
-        PReg::Rcx,
-        PReg::Rdx,
-        PReg::Rsi,
-        PReg::Rdi,
-        PReg::R8,
-        PReg::R9,
-        PReg::R10,
-        PReg::Rbx,
-        PReg::R12,
-        PReg::R13,
-        PReg::R14,
-        PReg::R15,
-    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -318,10 +300,7 @@ pub enum MInst {
         is_512: bool,
         bitmask_dst: Option<Reg>,
     },
-    /// Clear upper YMM/ZMM state before SSE/SysV transitions (`vzeroupper`).
-    VZeroUpper,
     Trap,
-    Nop,
 }
 
 #[derive(Clone, Debug)]
@@ -339,8 +318,6 @@ pub struct MBlock {
 #[derive(Clone, Debug)]
 pub struct MFunc {
     pub symbol: String,
-    pub tier: FuncTier,
-    pub calling_conv: CallingConv,
     pub blocks: Vec<MBlock>,
     pub vreg_count: u32,
     /// Constant values associated with VRegs for zero-spill constant rematerialization!
@@ -361,11 +338,6 @@ pub struct MFunc {
 
 /// Lower a verified Layout-stage `Function` directly into x86-64 `MFunc` (no Cranelift!).
 pub fn select_instructions(func: &Function) -> MFunc {
-    let tier = if func.has_loops {
-        FuncTier::HotLoop
-    } else {
-        FuncTier::FastScalar
-    };
 
     let mut isel = IselCtx {
         func,
@@ -390,7 +362,6 @@ pub fn select_instructions(func: &Function) -> MFunc {
         xmm_rr_cursor: 3,
         pinned_xmm_mask: 0,
         narrow_written_slots: HashSet::default(),
-        cur_block_hot_loop: false,
         cur_block_is_cold: false,
         uses_avx2: false,
         uses_avx512: false,
@@ -638,8 +609,6 @@ pub fn select_instructions(func: &Function) -> MFunc {
 
     let mut mfunc = MFunc {
         symbol: func.symbol.clone(),
-        tier,
-        calling_conv: func.calling_conv,
         blocks: mblocks,
         vreg_count: isel.next_vreg,
         remat_consts: isel.remat_consts,
@@ -1141,8 +1110,7 @@ fn compute_loop_vec_plans(
                     | Opcode::Simd128
                     | Opcode::FloatIntrinsic
                     | Opcode::HeapAlloc
-                    | Opcode::HeapFree
-                    | Opcode::Fence => {
+                    | Opcode::HeapFree => {
                         loop_ok = false;
                         break;
                     }
@@ -1563,8 +1531,7 @@ fn compute_loop_xmm_plans(
                     | Opcode::SimdWide
                     | Opcode::FloatIntrinsic
                     | Opcode::HeapAlloc
-                    | Opcode::HeapFree
-                    | Opcode::Fence => {
+                    | Opcode::HeapFree => {
                         loop_ok = false;
                         break;
                     }
@@ -2218,13 +2185,11 @@ fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
         | MInst::Simd128Xmm { .. }
         | MInst::MovVecWide { .. }
         | MInst::SimdWideXmm { rhs_mem: None, .. }
-        | MInst::VZeroUpper
         | MInst::Jmp { .. }
         | MInst::Jcc { .. }
         | MInst::Ret { .. }
         | MInst::MFence
-        | MInst::Trap
-        | MInst::Nop => {}
+        | MInst::Trap => {}
     }
 }
 
@@ -2253,7 +2218,6 @@ struct IselCtx<'a> {
     xmm_rr_cursor: u8,
     pinned_xmm_mask: u16,
     narrow_written_slots: HashSet<usize>,
-    cur_block_hot_loop: bool,
     cur_block_is_cold: bool,
     uses_avx2: bool,
     uses_avx512: bool,
@@ -3653,7 +3617,6 @@ impl<'a> IselCtx<'a> {
                             | Opcode::CopyBytes
                             | Opcode::HeapAlloc
                             | Opcode::HeapFree
-                            | Opcode::Fence
                     )
             })
         };
@@ -3714,7 +3677,6 @@ impl<'a> IselCtx<'a> {
         }
 
         let skipped_test_and = fused_test_and.map(|t| t.0);
-        self.cur_block_hot_loop = block.loop_depth > 0 && !block.is_cold;
         self.cur_block_is_cold = block.is_cold;
         self.cur_loop_vec_plan = self.block_to_vec_plan.get(&bb).copied();
         self.cur_loop_xmm_plan = self.block_to_xmm_plan.get(&bb).copied();
@@ -4420,19 +4382,13 @@ impl<'a> IselCtx<'a> {
                             }
                         }
                         _ => {
-                            let r0 = PReg::from_u8(match self.func.calling_conv {
-                                CallingConv::InternalFast => INTERNAL_FAST_RET_REGS[0],
-                                _ => SYSV_RET_REGS[0],
-                            });
+                            let r0 = PReg::from_u8(SYSV_RET_REGS[0]);
                             self.reg_hints.insert(lo, r0);
                             ret_regs.push(r0);
                             let mut ret_copies = vec![(Reg::Phys(r0), Reg::Virt(lo))];
 
                             if let Some(hi) = self.val_to_vreg_hi[rv.index()] {
-                                let r1 = PReg::from_u8(match self.func.calling_conv {
-                                    CallingConv::InternalFast => INTERNAL_FAST_RET_REGS[1],
-                                    _ => SYSV_RET_REGS[1],
-                                });
+                                let r1 = PReg::from_u8(SYSV_RET_REGS[1]);
                                 self.reg_hints.insert(hi, r1);
                                 ret_copies.push((Reg::Phys(r1), Reg::Virt(hi)));
                                 ret_regs.push(r1);
@@ -5050,11 +5006,9 @@ impl<'a> IselCtx<'a> {
                         && dst_bits < 64
                     {
                         let s_max = (1i64 << (dst_bits - 1)) - 1;
-                        let s_min = -(1i64 << (dst_bits - 1));
                         let fact_fits_signed = match self.func.fact(src_id) {
                             ValueFact::Const(c) => (c as i64) >= 0 && (c as i64) <= s_max,
                             ValueFact::UnsignedRange { max, .. } => max <= (s_max as u64),
-                            ValueFact::SignedRange { min, max } => min >= s_min && max <= s_max,
                             _ => false,
                         };
                         let already_narrow_signed = fact_fits_signed
@@ -5091,7 +5045,6 @@ impl<'a> IselCtx<'a> {
                     let fact_fits_unsigned = match self.func.fact(src_id) {
                         ValueFact::Const(c) => c <= u_max,
                         ValueFact::UnsignedRange { max, .. } => max <= u_max,
-                        ValueFact::SignedRange { min, max } => min >= 0 && (max as u64) <= u_max,
                         _ => false,
                     };
                     let already_narrow_unsigned = fact_fits_unsigned
@@ -6890,7 +6843,7 @@ impl<'a> IselCtx<'a> {
                     ret2: None,
                 });
             }
-            Opcode::Escape | Opcode::Assume | Opcode::Fence => {}
+            Opcode::Escape | Opcode::Assume => {}
             _ => {}
         }
     }
@@ -8146,7 +8099,6 @@ impl<'a> IselCtx<'a> {
                             ValueFact::NonNull => true,
                             ValueFact::Const(c) => c != 0,
                             ValueFact::UnsignedRange { min, .. } => min >= 1,
-                            ValueFact::SignedRange { min, max } => min >= 1 || max <= -1,
                             _ => false,
                         };
                     out.push(MInst::BitOp {

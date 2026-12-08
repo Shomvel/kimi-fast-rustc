@@ -54,8 +54,6 @@ pub mod inst_flags {
     pub const PINNED: u8 = 1 << 1;
     /// Integer operation is signed (for Div/Rem/Shr/Cmp/SExt).
     pub const SIGNED: u8 = 1 << 2;
-    /// Instruction belongs to a cold path (panic/unwind/bounds-fail).
-    pub const COLD: u8 = 1 << 3;
 }
 
 /// All semantic (S-IR) and layout-ready (L-IR) opcodes. Fits in 1 byte.
@@ -133,8 +131,6 @@ pub enum Opcode {
     Store = 34,
     /// Non-overlapping typed copy (`aux` = elem_size, `extra[a..a+3]` = `[dst, src, count]`).
     CopyBytes = 35,
-    /// Memory ordering / atomic fence (`aux` = ordering tag); pinned barrier in CFG.
-    Fence = 36,
     /// Explicit escape marker: records that domain `rec.alias` escapes to `SharedUnknown`.
     Escape = 37,
     /// Semantic bounds check: traps if unsigned `a >= b` (index `a`, len `b`).
@@ -195,7 +191,6 @@ impl Opcode {
                 | Self::Store
                 | Self::CopyBytes
                 | Self::SimdWide
-                | Self::Fence
                 | Self::Escape
                 | Self::BoundsCheck
                 | Self::Assume
@@ -280,11 +275,6 @@ impl InstRec {
     }
 
     #[inline]
-    pub fn inc_use(&mut self) {
-        self.uses = self.uses.saturating_add(1);
-    }
-
-    #[inline]
     pub fn dec_use(&mut self) {
         if self.uses < u8::MAX {
             self.uses = self.uses.saturating_sub(1);
@@ -300,14 +290,10 @@ pub enum ValueFact {
     Unknown,
     /// Exact constant scalar bits.
     Const(u64),
-    /// Signed inclusive integer range `[min, max]`.
-    SignedRange { min: i64, max: i64 },
     /// Unsigned inclusive integer range `[min, max]`.
     UnsignedRange { min: u64, max: u64 },
     /// Enum value is statically known to hold this active variant index.
     KnownVariant(u32),
-    /// Slice value is statically known to have this length `ValueId`.
-    SliceLength(ValueId),
     /// Pointer or reference is proven non-null.
     NonNull,
 }
@@ -321,7 +307,6 @@ pub struct StackSlotDecl {
     pub align: u32,
     pub alias: AliasDomain,
     pub is_indirect_ret: bool,
-    pub name: Option<String>,
 }
 
 /// Exact compiler-synthesized atomic intrinsic identity (set only by the frontend
@@ -352,12 +337,7 @@ pub struct CalleeDecl {
 pub enum CallingConv {
     #[default]
     SysV,
-    /// Internal crate-local fast convention: multi-word aggregates passed/returned in
-    /// up to 4 GPRs (`rax, rdx, rcx, r8`) instead of forced SysV indirect stack spills.
-    InternalFast,
-    /// Specialized internal convention for `Result<T, E>`-shaped returns:
-    /// hot `Ok` payload in `rax`/`rdx`, discriminant tag in `rcx` (0 = Ok, 1 = Err),
-    /// cold `Err` payload written only on error path.
+    /// Specialized internal convention for `Result<T, E>`-shaped returns.
     DualChannelResult {
         ok_variant: u32,
         err_variant: u32,
@@ -580,17 +560,11 @@ pub struct FuncFlags(pub u16);
 impl FuncFlags {
     pub const EMPTY: Self = Self(0);
     pub const HAS_LOOPS: u16 = 1 << 0;
-    pub const HAS_SLOTS: u16 = 1 << 1;
-    pub const HAS_MEMOPS: u16 = 1 << 2;
-    pub const HAS_COPY_BYTES: u16 = 1 << 3;
-    pub const HAS_CALLS: u16 = 1 << 4;
-    pub const HAS_I128: u16 = 1 << 5;
-    pub const HAS_FLOAT: u16 = 1 << 6;
-    pub const HAS_SIMD: u16 = 1 << 7;
-    pub const HAS_HEAP_OPS: u16 = 1 << 8;
-    pub const HAS_BOUNDS_CHECK: u16 = 1 << 9;
-    pub const HAS_AGGREGATES: u16 = 1 << 10;
-    pub const HAS_SWITCH: u16 = 1 << 11;
+    pub const HAS_COPY_BYTES: u16 = 1 << 1;
+    pub const HAS_I128: u16 = 1 << 2;
+    pub const HAS_SIMD: u16 = 1 << 3;
+    pub const HAS_HEAP_OPS: u16 = 1 << 4;
+    pub const HAS_BOUNDS_CHECK: u16 = 1 << 5;
 
     #[inline]
     pub const fn has(self, bit: u16) -> bool {
@@ -642,14 +616,11 @@ impl Function {
         }
     }
 
-    /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions and terminators.
+    /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions.
     pub fn compute_flags(&self) -> FuncFlags {
         let mut flags = FuncFlags::EMPTY;
         if self.has_loops {
             flags.set(FuncFlags::HAS_LOOPS);
-        }
-        if !self.slots.is_empty() {
-            flags.set(FuncFlags::HAS_SLOTS);
         }
         for &pv in &self.param_values {
             if matches!(
@@ -660,16 +631,12 @@ impl Function {
             }
         }
         for block in &self.blocks {
-            if matches!(block.term, Terminator::Switch { .. }) {
-                flags.set(FuncFlags::HAS_SWITCH);
-            }
             for &pv in &block.params {
-                match self.types.table.shape(self.ty(pv)) {
-                    TypeShape::Int { width, .. } if width.bits(64) == 128 => {
-                        flags.set(FuncFlags::HAS_I128);
-                    }
-                    TypeShape::Float { .. } => flags.set(FuncFlags::HAS_FLOAT),
-                    _ => {}
+                if matches!(
+                    self.types.table.shape(self.ty(pv)),
+                    TypeShape::Int { width, .. } if width.bits(64) == 128
+                ) {
+                    flags.set(FuncFlags::HAS_I128);
                 }
             }
             for &v in &block.insts {
@@ -678,34 +645,17 @@ impl Function {
                     continue;
                 }
                 match rec.op {
-                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
-                    Opcode::CopyBytes => {
-                        flags.set(FuncFlags::HAS_MEMOPS);
-                        flags.set(FuncFlags::HAS_COPY_BYTES);
-                    }
-                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
-                    Opcode::FloatIntrinsic => flags.set(FuncFlags::HAS_FLOAT),
-                    Opcode::Simd128 => flags.set(FuncFlags::HAS_SIMD),
-                    Opcode::SimdWide => {
-                        flags.set(FuncFlags::HAS_SIMD);
-                        flags.set(FuncFlags::HAS_MEMOPS);
-                    }
+                    Opcode::CopyBytes => flags.set(FuncFlags::HAS_COPY_BYTES),
+                    Opcode::Simd128 | Opcode::SimdWide => flags.set(FuncFlags::HAS_SIMD),
                     Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
                     Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
-                    Opcode::MakeAggregate
-                    | Opcode::Field
-                    | Opcode::UpdateField
-                    | Opcode::MakeVariant
-                    | Opcode::Discriminant
-                    | Opcode::VariantPayload => flags.set(FuncFlags::HAS_AGGREGATES),
                     _ => {}
                 }
-                match self.types.table.shape(self.ty(v)) {
-                    TypeShape::Int { width, .. } if width.bits(64) == 128 => {
-                        flags.set(FuncFlags::HAS_I128);
-                    }
-                    TypeShape::Float { .. } => flags.set(FuncFlags::HAS_FLOAT),
-                    _ => {}
+                if matches!(
+                    self.types.table.shape(self.ty(v)),
+                    TypeShape::Int { width, .. } if width.bits(64) == 128
+                ) {
+                    flags.set(FuncFlags::HAS_I128);
                 }
             }
         }
@@ -859,8 +809,7 @@ impl Function {
             | Opcode::Const
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::Fence => {}
+            | Opcode::SlotAddr => {}
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp

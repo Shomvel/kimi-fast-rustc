@@ -40,7 +40,7 @@ pub struct OptStats {
 
 /// Static 3-Tier compilation budget (Tier 0 Cold/Glue, Tier 1 Standard, Tier 2 Hot Compute).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptTier {
+enum OptTier {
     ColdGlue,
     Standard,
     HotCompute,
@@ -194,9 +194,7 @@ pub fn optimize_function(
         let mc_progress = mc.copies_forwarded > 0
             || mc.narrow_or_inplace_copies > 0
             || mc.dead_slot_writes_removed > 0;
-        stats.memcpyopt.copies_forwarded += mc.copies_forwarded;
-        stats.memcpyopt.narrow_or_inplace_copies += mc.narrow_or_inplace_copies;
-        stats.memcpyopt.dead_slot_writes_removed += mc.dead_slot_writes_removed;
+        stats.memcpyopt += mc;
         if mc_progress {
             env.post_pass(&reduced, "memcpyopt");
         }
@@ -245,9 +243,7 @@ pub fn optimize_function(
                 mc_changed = mc2.copies_forwarded > 0
                     || mc2.narrow_or_inplace_copies > 0
                     || mc2.dead_slot_writes_removed > 0;
-                stats.memcpyopt.copies_forwarded += mc2.copies_forwarded;
-                stats.memcpyopt.narrow_or_inplace_copies += mc2.narrow_or_inplace_copies;
-                stats.memcpyopt.dead_slot_writes_removed += mc2.dead_slot_writes_removed;
+                stats.memcpyopt += mc2;
                 if mc_changed {
                     env.post_pass(&reduced2, "memcpyopt");
                 }
@@ -258,17 +254,7 @@ pub fn optimize_function(
                 || f2.branches_folded > 0
                 || f2.loads_forwarded > 0
                 || mc_changed;
-            stats.forward.calls_inlined += f2.calls_inlined;
-            stats.forward.calls_devirtualized += f2.calls_devirtualized;
-            stats.forward.dead_callee_blocks_skipped += f2.dead_callee_blocks_skipped;
-            stats.forward.constants_folded += f2.constants_folded;
-            stats.forward.aggregates_folded += f2.aggregates_folded;
-            stats.forward.variants_folded += f2.variants_folded;
-            stats.forward.gvn_hits += f2.gvn_hits;
-            stats.forward.loads_forwarded += f2.loads_forwarded;
-            stats.forward.branches_folded += f2.branches_folded;
-            stats.forward.cold_tails_merged += f2.cold_tails_merged;
-            stats.forward.dead_insts_removed += f2.dead_insts_removed;
+            stats.forward += f2;
             reduced = reduced2;
             if too_big {
                 break;
@@ -296,20 +282,22 @@ pub fn optimize_function(
                 env.post_pass(&reduced, "demanded_bits");
             }
         }
-        if !env.is_disabled("dse") {
+        if !env.is_disabled("dse") && !env.is_disabled("straight_line_dse") {
             let dse = memcpyopt::run_straight_line_overwrite_dse(&mut reduced);
             if dse > 0 {
                 stats.memcpyopt.dead_slot_writes_removed += dse;
                 env.post_pass(&reduced, "straight_line_dse");
             }
         }
-        if !env.is_disabled("memcpyopt") {
+        if !env.is_disabled("memcpyopt") && !env.is_disabled("endian_combine") {
             let id = run_endian_combine(&mut reduced);
             if id.endian_loads_combined > 0 || id.endian_stores_combined > 0 {
                 stats.idioms.endian_loads_combined += id.endian_loads_combined;
                 stats.idioms.endian_stores_combined += id.endian_stores_combined;
                 env.post_pass(&reduced, "endian_combine");
             }
+        }
+        if !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
             let merged = crate::memcpyopt::run_store_merge(&mut reduced);
             if merged > 0 {
                 stats.memcpyopt.narrow_or_inplace_copies += merged;
@@ -359,18 +347,11 @@ pub fn optimize_function(
             panic!("verify post-loops-cleanup `{}` failed: {e}", cleaned.symbol);
         }
         env.post_pass(&cleaned, "post_loops_cleanup");
-        stats.forward.constants_folded += f2.constants_folded;
-        stats.forward.aggregates_folded += f2.aggregates_folded;
-        stats.forward.variants_folded += f2.variants_folded;
-        stats.forward.gvn_hits += f2.gvn_hits;
-        stats.forward.loads_forwarded += f2.loads_forwarded;
-        stats.forward.branches_folded += f2.branches_folded;
-        stats.forward.cold_tails_merged += f2.cold_tails_merged;
-        stats.forward.dead_insts_removed += f2.dead_insts_removed;
+        stats.forward += f2;
         reduced = cleaned;
         // Wave F1: Re-run `run_store_merge` after `post_loops_cleanup` so newly unrolled,
         // BCE-eliminated, GVN-deduplicated straight-line blocks merge contiguous LUT/copy pairs!
-        if cfg.run_loops && !env.is_disabled("memcpyopt") {
+        if cfg.run_loops && !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
             let merged2 = crate::memcpyopt::run_store_merge(&mut reduced);
             if merged2 > 0 {
                 stats.memcpyopt.narrow_or_inplace_copies += merged2;

@@ -3,8 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::ir::{
-    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-    decode_cast, decode_unop,
+    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast, decode_unop,
 };
 
 pub fn dump_function(func: &Function) -> String {
@@ -261,15 +260,4 @@ fn format_term(out: &mut String, func: &Function, term: &Terminator) {
             out.push_str("unreachable");
         }
     }
-}
-
-pub fn format_value_list(values: &[ValueId]) -> String {
-    let mut s = String::new();
-    for (i, v) in values.iter().enumerate() {
-        if i > 0 {
-            s.push_str(", ");
-        }
-        let _ = write!(s, "{v}");
-    }
-    s
 }

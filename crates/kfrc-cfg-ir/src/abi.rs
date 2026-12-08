@@ -22,7 +22,6 @@ use crate::summary::{FunctionSummary, TrackedQueryOracle};
 /// Physical x86-64 GPR ABI register sequences.
 pub const SYSV_ARG_REGS: [u8; 6] = [7, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
 pub const SYSV_RET_REGS: [u8; 2] = [0, 2]; // rax, rdx
-pub const INTERNAL_FAST_RET_REGS: [u8; 4] = [0, 2, 1, 8]; // rax, rdx, rcx, r8
 
 /// Select the optimal calling convention for `func` based on linkage/address-taken visibility.
 pub fn select_calling_conv(
@@ -809,8 +808,7 @@ fn post_layout_cleanup(func: &mut Function, cleanup_cfg: impl FnOnce(&mut Functi
             | Opcode::Const
             | Opcode::SymbolAddr
             | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::Fence => {}
+            | Opcode::SlotAddr => {}
             Opcode::Copy
             | Opcode::Opaque
             | Opcode::UnaryOp

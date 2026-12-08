@@ -91,7 +91,6 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 align: sa.align.max(1) as u32,
                 alias,
                 is_indirect_ret: li == 0 && has_sret,
-                name: decl.name.clone(),
             });
             local_slots[li] = Some(slot);
         }
@@ -102,7 +101,6 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let mut unique_counter = 0u32;
     let mut frozen_counter = 0u32;
     let mut initial_ssa_env: Vec<Option<ValueId>> = vec![None; body.locals.len()];
-    let mut param_domains: Vec<AliasDomain> = vec![AliasDomain::NONE; body.locals.len()];
 
     let sret_param = if has_sret {
         let sret_ty = func.types.table.intern(TypeShape::PlaceAddress {
@@ -154,7 +152,6 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         func.param_values.push(val);
         func.param_tys.push(param_ty);
         func.deref_args.push(deref_bytes);
-        param_domains[local_idx] = alias;
         if local_slots[local_idx].is_none() {
             initial_ssa_env[local_idx] = Some(val);
         }
@@ -296,8 +293,6 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     // 4. Lower every reachable MIR block in RPO.
     let mut exit_envs: Vec<Option<Vec<Option<ValueId>>>> = vec![None; func.blocks.len()];
-    let mut pending_edges: Vec<(BlockId, Vec<(BlockId, bool)>)> = Vec::new();
-    let _ = &mut pending_edges;
 
     // Track per-block exit environments so edges to join blocks can be filled once
     // all predecessors (including back-edges) are lowered.
@@ -1796,7 +1791,6 @@ impl<'a> BlockLowerCtx<'a> {
                     align: sa.align.max(1) as u32,
                     alias,
                     is_indirect_ret: false,
-                    name: None,
                 });
                 let addr_ty = self
                     .func
@@ -2574,8 +2568,7 @@ impl<'a> BlockLowerCtx<'a> {
                 {
                     let fat = self.read_local_value(place.local)?;
                     let dom = self.func.inst(fat).alias;
-                    let mut rec = InstRec::new(Opcode::Copy, dom, 0, fat.0, 0);
-                    rec.alias = dom;
+                    let rec = InstRec::new(Opcode::Copy, dom, 0, fat.0, 0);
                     return Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull));
                 }
                 let (addr, meta, alias) = self.place_address_with_meta(*place)?;
@@ -2596,8 +2589,7 @@ impl<'a> BlockLowerCtx<'a> {
                         ValueFact::NonNull,
                     ));
                 }
-                let mut rec = InstRec::new(Opcode::Copy, alias, 0, addr.0, 0);
-                rec.alias = alias;
+                let rec = InstRec::new(Opcode::Copy, alias, 0, addr.0, 0);
                 Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull))
             }
             Rvalue::RawPointer(_, place) => {
@@ -2695,8 +2687,7 @@ impl<'a> BlockLowerCtx<'a> {
                 for o in ops {
                     raw.push(self.lower_operand(o)?.0);
                 }
-                let idx = self.func.intrinsics.len() as u32;
-                self.func.intrinsics.push(intr.clone());
+                let idx = self.func.add_intrinsic(intr.clone());
                 let (start, len) = self.func.push_extra(&raw);
                 Ok(self.func.append_inst(
                     self.bb,
@@ -2783,9 +2774,7 @@ impl<'a> BlockLowerCtx<'a> {
             }
             Rvalue::Discriminant(place) => {
                 let pty = self.place_ty(*place);
-                if (!can_be_pure_ssa(&self.func.types, pty) || self.can_place_address(*place))
-                    && self.can_place_address(*place)
-                {
+                if self.can_place_address(*place) {
                     let (addr, alias) = self.place_address(*place)?;
                     return Ok(self.read_discriminant_from_addr(addr, pty, dst_ty, alias));
                 }
@@ -3523,7 +3512,6 @@ impl<'a> BlockLowerCtx<'a> {
             align: sa.align.max(16) as u32,
             alias,
             is_indirect_ret: false,
-            name: None,
         });
         let pty = self
             .func
