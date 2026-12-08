@@ -65,35 +65,15 @@ struct Interval {
 }
 
 /// Allocate physical x86-64 registers in place on `mfunc`, rewriting all `Reg::Virt`
-/// operands into `Reg::Phys` and expanding `ParallelCopy` / `Call` / `Div` constraints.
-///
-/// Uses Forge's Wimmer live-range splitting SSA allocator by default (Issue #29 Part 1.1).
-/// Set `KFRC_REGALLOC=legacy` to force the legacy non-splitting allocator for A/B benchmarking.
+/// operands into `Reg::Phys` and expanding `ParallelCopy` / `Call` / `Div` / `InlineAsm*`
+/// constraints using the Wimmer SSA live-range splitting allocator (zero `mfunc.clone()`,
+/// fail-fast on internal allocator errors).
 pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
-    static USE_LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let use_legacy = *USE_LEGACY.get_or_init(|| {
-        std::env::var("KFRC_REGALLOC")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("legacy") || v == "0")
-    });
-    if !use_legacy {
-        let mut cloned = mfunc.clone();
-        match crate::wimmer::bridge::allocate_registers_wimmer(&mut cloned) {
-            Ok(stats) => {
-                *mfunc = cloned;
-                return stats;
-            }
-            Err(_err) => {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "kfrc-cfg-x64: wimmer regalloc fallback on `{}`: {_err}",
-                    mfunc.symbol
-                );
-            }
-        }
-    }
-    allocate_registers_legacy(mfunc)
+    crate::wimmer::bridge::allocate_registers_wimmer(mfunc)
+        .unwrap_or_else(|err| panic!("kfrc-cfg-x64: Wimmer regalloc failed on `{}`: {err}", mfunc.symbol))
 }
 
+#[allow(dead_code)]
 fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
     coalesce_block_parallel_copies(mfunc);
     let n_vregs = mfunc.vreg_count as usize;
@@ -1665,10 +1645,12 @@ pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset -= shift,
         MInst::Load { mem, .. }
         | MInst::AtomicLoad { mem, .. }
+        | MInst::LoadFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::AtomicStore { mem, .. }
+        | MInst::StoreFloat { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }

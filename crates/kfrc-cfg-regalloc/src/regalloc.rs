@@ -48,7 +48,7 @@
 //!   is in the slot, and after its last use (see `trim_reloads`).
 //!   Once spill placement is settled, pieces can change registers to elide
 //!   copies at instructions, split boundaries, and CFG edges.
-//! * **Vector values** ([`RegClass::Vector`]): allocated in the float bank
+//! * **Vector values** (`Vec128`/`Vec256`/`Vec512`): allocated in the float bank
 //!   together with `Float` values, but the [`RegEnv::partially_saved`]
 //!   registers count as clobbered by every call for them (e.g. AArch64
 //!   preserves only the low 64 bits of v8-v15), their spill slots are 16
@@ -77,7 +77,7 @@ pub struct RegEnv {
     /// Callee-saved registers (using one costs a save/restore).
     pub callee_saved: PRegSet,
     /// Callee-saved registers that calls preserve only partially (the low
-    /// bits): for [`RegClass::Vector`] values they count as clobbered by
+    /// bits): for vector (`Vec128`/`Vec256`/`Vec512`) values they count as clobbered by
     /// every instruction with a clobber set.
     pub partially_saved: PRegSet,
 }
@@ -469,7 +469,7 @@ fn forward_inst(
             // which is all of a value of another class.)
             let c = f.clobbers[inst.clobber as usize];
             if !holds.regs.intersect(c).is_empty() || !holds.regs.intersect(env.partially_saved).is_empty() {
-                holds.retain(|h| !c.contains(h.0) && !(h.2 == RegClass::Vector && env.partially_saved.contains(h.0)));
+                holds.retain(|h| !c.contains(h.0) && !(h.2.is_vector() && env.partially_saved.contains(h.0)));
             }
         }
     }
@@ -693,8 +693,8 @@ fn hoist_partial_reloads(
                 // One `ldp` with the reload next to it: half of it is no gain.
                 let pairs = |o: &Edit| {
                     o.gap == e.gap
-                        && o.class != RegClass::Vector
-                        && e.class != RegClass::Vector
+                        && o.class.slot_units() == 1
+                        && e.class.slot_units() == 1
                         && matches!((o.from, o.to), (Loc::Stack(t), Loc::Reg(_)) if t + 1 == s || s + 1 == t)
                 };
                 let paired = (k > 0 && pairs(&all[k - 1])) || all.get(k + 1).is_some_and(pairs);
@@ -1086,8 +1086,8 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                     }
                     let pairs = |o: &Edit| {
                         o.gap == e.gap
-                            && o.class != RegClass::Vector
-                            && e.class != RegClass::Vector
+                            && o.class.slot_units() == 1
+                            && e.class.slot_units() == 1
                             && matches!((o.from, o.to), (Loc::Reg(_), Loc::Stack(t)) if t + 1 == s || s + 1 == t)
                     };
                     let succs = f.block_succs(b);
@@ -1102,7 +1102,7 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                     if let Loc::Reg(r) = e.from
                         && succs.len() >= 2
                         && !written.contains(r)
-                        && !(e.class == RegClass::Vector && partly.contains(r))
+                        && !(e.class.is_vector() && partly.contains(r))
                         && !units(s, e.class).any(|x| get(&touched, x))
                         && !(k > 0 && pairs(&list[k - 1]))
                         && !(k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]))
@@ -1174,6 +1174,19 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
 /// slots come after the 8-byte ones, which the pair instructions only
 /// reach near the start of the area. A function too large for the bit
 /// matrix only loses its unused slots.
+/// Maps a slot width in 8-byte units (`1 | 2 | 4 | 8`) to its 4-bucket index (`0..4`).
+#[inline]
+fn bucket_of_units(units: u8) -> usize {
+    match units {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => unreachable!("unsupported spill slot width {units}"),
+    }
+}
+
+/// Spill-slot coloring across 4 width buckets (`1u`, `2u`, `4u`, `8u`).
 fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
     const MAX_CELLS: usize = 1024;
     const MAX_WORDS: usize = 1 << 17;
@@ -1182,14 +1195,14 @@ fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
     if nslots == 0 {
         return;
     }
-    // Slots still in use, by their first unit: 1 or 2 units.
+    // Slots still in use, by their first unit: 1, 2, 4, or 8 units.
     let mut width = vec![0u8; nslots];
     for e in &out.edits {
         for l in [e.from, e.to] {
             if let Loc::Stack(s) = l {
                 let n = e.class.slot_units() as u8;
                 let w = &mut width[s as usize];
-                debug_assert!(*w == 0 || *w == n, "slot {s} used with two widths");
+                debug_assert!(*w == 0 || *w == n, "slot {s} used with two widths ({w} vs {n})");
                 *w = (*w).max(n);
             }
         }
@@ -1200,7 +1213,7 @@ fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
     for (c, &s) in cells.iter().enumerate() {
         cell_of[s as usize] = c as u32;
     }
-    let wide = |c: usize| width[cells[c] as usize] == 2;
+    let bucket = |c: usize| bucket_of_units(width[cells[c] as usize]);
     let cell = |l: Loc| match l {
         Loc::Stack(s) => Some(cell_of[s as usize] as usize),
         _ => None,
@@ -1213,28 +1226,37 @@ fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
     } else {
         None
     };
-    // The place of every cell, in units of its width.
+    // The place of every cell, in units of its width bucket.
     let mut place = vec![NONE; nc];
-    let mut used = [0u32; 2];
+    let mut used = [0u32; 4];
     if let Some(interfere) = &mut interfere {
-        place_slots(f, block_weight, &out.edits, interfere, &wide, &cell, &mut place, &mut used);
+        place_slots(f, block_weight, &out.edits, interfere, &bucket, &cell, &mut place, &mut used);
     } else {
         for c in 0..nc {
-            let u = &mut used[wide(c) as usize];
+            let u = &mut used[bucket(c)];
             place[c] = *u;
             *u += 1;
         }
     }
-    let wide_start = if used[1] != 0 { used[0].next_multiple_of(2) } else { used[0] };
+    let mut bucket_start = [0u32; 4];
+    let mut cursor = 0u32;
+    for b in 0..4 {
+        if b >= 1 && used[b] != 0 {
+            cursor = cursor.next_multiple_of(2);
+        }
+        bucket_start[b] = cursor;
+        cursor += RegClass::BUCKET_UNITS[b] * used[b];
+    }
     for e in &mut out.edits {
         for l in [&mut e.from, &mut e.to] {
             if let Some(c) = cell(*l) {
-                *l = Loc::Stack(if wide(c) { wide_start + 2 * place[c] } else { place[c] });
+                let b = bucket(c);
+                *l = Loc::Stack(bucket_start[b] + RegClass::BUCKET_UNITS[b] * place[c]);
             }
         }
     }
     out.edits.retain(|e| e.from != e.to);
-    out.num_spill_slots = wide_start + 2 * used[1];
+    out.num_spill_slots = cursor;
     sort_spill_runs(&mut out.edits);
 }
 
@@ -1333,10 +1355,10 @@ fn place_slots(
     block_weight: &[u32],
     edits: &[Edit],
     interfere: &[u64],
-    wide: &impl Fn(usize) -> bool,
+    bucket: &impl Fn(usize) -> usize,
     cell: &impl Fn(Loc) -> Option<usize>,
     place: &mut [u32],
-    used: &mut [u32; 2],
+    used: &mut [u32; 4],
 ) {
     let nc = place.len();
     let w = nc.div_ceil(64);
@@ -1360,7 +1382,9 @@ fn place_slots(
             for c in [from, to].into_iter().flatten() {
                 weight[c] = weight[c].saturating_add(at);
             }
-            if let (Some(x), Some(y)) = (from, to) {
+            if let (Some(x), Some(y)) = (from, to)
+                && bucket(x) == bucket(y)
+            {
                 copies.push((x, y));
             }
         }
@@ -1406,8 +1430,9 @@ fn place_slots(
     let mut blocked = vec![0u64; nc * w];
     let free = |c: usize, at: u32, blocked: &[u64]| blocked[c * w + at as usize / 64] >> (at % 64) & 1 == 0;
     let mut todo: Vec<usize> = Vec::new();
-    let mut put = |c: usize, at: u32, place: &mut [u32], used: &mut [u32; 2], blocked: &mut [u64]| {
-        let u = &mut used[wide(c) as usize];
+    let mut put = |c: usize, at: u32, place: &mut [u32], used: &mut [u32; 4], blocked: &mut [u64]| {
+        let cb = bucket(c);
+        let u = &mut used[cb];
         *u = (*u).max(at + 1);
         todo.push(c);
         while let Some(c) = todo.pop() {
@@ -1420,21 +1445,25 @@ fn place_slots(
                 while bits != 0 {
                     let d = 64 * k + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    if wide(d) == wide(c) {
+                    if bucket(d) == cb {
                         blocked[d * w + at as usize / 64] |= 1 << (at % 64);
                     }
                 }
             }
-            // A slot it is moved to or from goes to the same place.
+            // A slot it is moved to or from (within the same width bucket) goes to the same place.
             for &(x, y) in &copies {
                 if x == c || y == c {
-                    todo.push(x ^ y ^ c);
+                    let other = x ^ y ^ c;
+                    if bucket(other) == cb {
+                        todo.push(other);
+                    }
                 }
             }
         }
     };
     for &(x, y, _) in &want {
         let (x, y) = (x as usize, y as usize);
+        debug_assert!(bucket(x) == 0 && bucket(y) == 0, "want pairing is bucket 0 (8B) only");
         match (place[x], place[y]) {
             (NONE, NONE) => {
                 let n = used[0];
@@ -1471,7 +1500,7 @@ fn place_slots(
         if place[c] != NONE {
             continue;
         }
-        let n = used[wide(c) as usize];
+        let n = used[bucket(c)];
         let at = (0..n).find(|&p| free(c, p, &blocked)).unwrap_or(n);
         put(c, at, place, used, &mut blocked);
     }
@@ -1671,7 +1700,7 @@ fn seek_range(a: &[Range], i: usize, pos: u32) -> usize {
 /// read and written here fixes an order, and then nothing is changed.
 fn order_spill_moves(m: &mut [(Loc, Loc, RegClass)]) {
     let kind = |x: &(Loc, Loc, RegClass)| match (x.0, x.1) {
-        _ if x.2 == RegClass::Vector => (1, 0),
+        _ if x.2.slot_units() > 1 => (1, 0),
         (Loc::Reg(_), Loc::Stack(s)) => (0, s),
         (Loc::Stack(s), Loc::Reg(_)) => (2, s),
         _ => (1, 0),
@@ -1898,10 +1927,8 @@ pub struct RegAllocator {
     remat_base_covers: Vec<bool>,
     has_remat_base: bool,
     num_slots: u32,
-    /// An unused 8-byte unit left by aligning a 16-byte slot (or NONE).
-    slot_hole: u32,
-    /// 16-byte slot breaking 128-bit parallel-move cycles (or NONE).
-    vector_scratch_slot: u32,
+    /// Per-width-bucket scratch slots breaking Bank-1 parallel-move cycles (or NONE).
+    bank1_scratch_slot: [u32; 4],
 
     livein_start: Vec<u32>,
     livein: Vec<u32>,
@@ -2335,8 +2362,7 @@ impl RegAllocator {
         self.spill_slot.clear();
         self.spill_slot.resize(nv, NONE);
         self.num_slots = 0;
-        self.slot_hole = NONE;
-        self.vector_scratch_slot = NONE;
+        self.bank1_scratch_slot = [NONE; 4];
         self.remat_flags.clear();
         self.remat_flags.extend_from_slice(&f.remat);
         self.remat_base.clear();
@@ -2569,7 +2595,7 @@ impl RegAllocator {
                 let mut ranges: Vec<Range> = Vec::new();
                 ranges.push(Range { from: dp, to });
                 let class = f.vreg_class[v];
-                self.has_vectors |= class == RegClass::Vector;
+                self.has_vectors |= class.is_vector();
                 self.bank_count[class.bank()] += 1;
                 let id = self.intervals.len() as u32;
                 self.vreg_interval[v] = id;
@@ -2610,7 +2636,7 @@ impl RegAllocator {
                     if uses_sorted.is_empty() {
                         ranges.push(Range { from: dp, to: dp + 1 });
                         let class = f.vreg_class[v];
-                        self.has_vectors |= class == RegClass::Vector;
+                        self.has_vectors |= class.is_vector();
                         self.bank_count[class.bank()] += 1;
                         let id = self.intervals.len() as u32;
                         self.vreg_interval[v] = id;
@@ -2635,7 +2661,7 @@ impl RegAllocator {
                         }
                         ranges.push(Range { from: dp, to: last_pos + 1 });
                         let class = f.vreg_class[v];
-                        self.has_vectors |= class == RegClass::Vector;
+                        self.has_vectors |= class.is_vector();
                         self.bank_count[class.bank()] += 1;
                         let id = self.intervals.len() as u32;
                         self.vreg_interval[v] = id;
@@ -2753,7 +2779,7 @@ impl RegAllocator {
                     }
                 }
                 let class = f.vreg_class[v];
-                self.has_vectors |= class == RegClass::Vector;
+                self.has_vectors |= class.is_vector();
                 self.bank_count[class.bank()] += 1;
                 let id = self.intervals.len() as u32;
                 self.vreg_interval[v] = id;
@@ -2876,7 +2902,7 @@ impl RegAllocator {
                         && dst.kind == OperandKind::Def
                         && src.kind == OperandKind::Use
                         && let Some(v) = src.reg.as_vreg()
-                        && f.vreg_class[v.index()] != RegClass::Vector
+                        && f.vreg_class[v.index()].slot_units() == 1
                         && self.uses[self.use_start[v.index() + 1] as usize - 1] >> 1 >= from
                     {
                         // The last fixed read and the next call each bound
@@ -3192,24 +3218,16 @@ impl RegAllocator {
         self.spill_slot[vreg as usize]
     }
 
-    /// A fresh spill slot for a value of `class` (8-byte units; 16-byte
-    /// slots are 16-byte aligned, the alignment hole is reused).
+    /// A fresh spill slot for a value of `class` (8-byte units; vector slots
+    /// are 16-byte aligned; `color_spill_slots` compacts all buckets afterward).
     fn new_slot(&mut self, class: RegClass) -> u32 {
-        if class.slot_units() == 2 {
-            if self.num_slots % 2 == 1 {
-                debug_assert_eq!(self.slot_hole, NONE);
-                self.slot_hole = self.num_slots;
-                self.num_slots += 1;
-            }
-            let s = self.num_slots;
-            self.num_slots += 2;
-            s
-        } else if self.slot_hole != NONE {
-            std::mem::replace(&mut self.slot_hole, NONE)
-        } else {
-            self.num_slots += 1;
-            self.num_slots - 1
+        let units = class.slot_units();
+        if units > 1 {
+            self.num_slots = self.num_slots.next_multiple_of(2);
         }
+        let s = self.num_slots;
+        self.num_slots += units;
+        s
     }
 
     #[inline]
@@ -3391,7 +3409,7 @@ impl RegAllocator {
 
     #[inline]
     fn std_mask_for(&self, class: RegClass) -> PRegSet {
-        if class == RegClass::Vector {
+        if class.is_vector() {
             self.std_clobber_mask.union(self.std_vec_clobber_mask)
         } else {
             self.std_clobber_mask
@@ -3421,7 +3439,7 @@ impl RegAllocator {
         } else {
             None
         };
-        if cur.class != RegClass::Vector || !self.fixed_vec_nonempty.contains(r) {
+        if !cur.class.is_vector() || !self.fixed_vec_nonempty.contains(r) {
             return a;
         }
         let fv = &self.fixed_vec[r.index()];
@@ -4627,7 +4645,7 @@ impl RegAllocator {
         if !self.build_affinities(f, env, allowed) {
             return;
         }
-        if self.has_vectors {
+        if self.bank_count[1] > 0 {
             self.before_float_recolor.extend(
                 self.intervals.iter().enumerate()
                     .filter(|(_, it)| it.reg != NO_REG && it.class.bank() == RegClass::Float.bank())
@@ -4768,7 +4786,7 @@ impl RegAllocator {
             return;
         }
         let mut want: Vec<(u32, u32)> = Vec::new();
-        let mut wide: Vec<u32> = Vec::new();
+        let mut wide: Vec<(u32, u32)> = Vec::new();
         let mut group: Vec<(u8, u32)> = Vec::new();
         let mut k = 0;
         while k < self.raw_edits.len() {
@@ -4777,10 +4795,11 @@ impl RegAllocator {
             while k < self.raw_edits.len() && self.raw_edits[k].0 == gap && self.raw_edits[k].1 == phase {
                 let (_, _, from, to, class) = self.raw_edits[k];
                 k += 1;
-                if class == RegClass::Vector {
+                if class.slot_units() > 1 {
+                    let units = class.slot_units();
                     for l in [from, to] {
                         if let Loc::Stack(s) = l {
-                            wide.push(s);
+                            wide.push((s, units));
                         }
                     }
                     continue;
@@ -4826,11 +4845,11 @@ impl RegAllocator {
                 mate[b as usize] = a;
             }
         }
-        // The units that are not part of a 16-byte slot, in order, are
+        // The units that are not part of a multi-unit vector slot, in order, are
         // given to the 8-byte slots: each with its mate right after it.
         let mut new = vec![NONE; n];
-        for &s in &wide {
-            for u in [s, s + 1] {
+        for &(s, units) in &wide {
+            for u in s..s + units {
                 if (u as usize) < n {
                     new[u as usize] = u;
                 }
@@ -4851,7 +4870,7 @@ impl RegAllocator {
             }
         }
         for e in &mut self.raw_edits {
-            if e.4 == RegClass::Vector {
+            if e.4.slot_units() > 1 {
                 continue;
             }
             for l in [&mut e.2, &mut e.3] {
@@ -5663,15 +5682,25 @@ impl RegAllocator {
             }
         }
         if wide_scratch != 0 {
-            let slot = self.new_slot(RegClass::Vector);
-            self.vector_scratch_slot = slot;
-            for e in edits.iter_mut().filter(|e| e.class == RegClass::Vector) {
-                // The reserved scratch register only holds 64 bits.
-                if e.from == Loc::Scratch {
-                    e.from = Loc::Stack(slot);
-                }
-                if e.to == Loc::Scratch {
-                    e.to = Loc::Stack(slot);
+            for e in edits.iter_mut().filter(|e| e.class.is_bank1()) {
+                // Bank-1 values (Float/Vec128/Vec256/Vec512) never share the GPR scratch register;
+                // each width bucket lazily gets its own dedicated scratch spill slot to prevent
+                // mixed-width slot collisions in `color_spill_slots`.
+                if e.from == Loc::Scratch || e.to == Loc::Scratch {
+                    let b = e.class.slot_bucket();
+                    let slot = if self.bank1_scratch_slot[b] != NONE {
+                        self.bank1_scratch_slot[b]
+                    } else {
+                        let s = self.new_slot(e.class);
+                        self.bank1_scratch_slot[b] = s;
+                        s
+                    };
+                    if e.from == Loc::Scratch {
+                        e.from = Loc::Stack(slot);
+                    }
+                    if e.to == Loc::Scratch {
+                        e.to = Loc::Stack(slot);
+                    }
                 }
             }
         }
@@ -5847,7 +5876,7 @@ impl RegAllocator {
             sequentialize_with_fanout(&self.pm_in, &mut self.pm_work, &mut self.pm_out);
             order_spill_moves(&mut self.pm_out);
             for &(from, to, class) in &self.pm_out {
-                wide_scratch += (class == RegClass::Vector && (from == Loc::Scratch || to == Loc::Scratch)) as usize;
+                wide_scratch += (class.is_bank1() && (from == Loc::Scratch || to == Loc::Scratch)) as usize;
                 edits.push(Edit { gap, from, to, class });
             }
             k = e;

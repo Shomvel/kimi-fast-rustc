@@ -427,6 +427,27 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::MovXmm { dst, src } => {
                     xmms[*dst as usize] = xmms[*src as usize];
                 }
+                MInst::LoadFloat { dst, mem, is_f32 } => {
+                    let x = match *dst {
+                        crate::mir::XmmOperand::Phys(r) => r.0,
+                        crate::mir::XmmOperand::Virt(v) => {
+                            return Err(format!("unallocated virtual XMM {v:?}"));
+                        }
+                    };
+                    let addr = calc_addr(&regs, *mem);
+                    let val = read_mem(&stack, addr, if *is_f32 { 4 } else { 8 })?;
+                    xmms[x as usize] = u128::from(val);
+                }
+                MInst::StoreFloat { src, mem, is_f32 } => {
+                    let x = match *src {
+                        crate::mir::XmmOperand::Phys(r) => r.0,
+                        crate::mir::XmmOperand::Virt(v) => {
+                            return Err(format!("unallocated virtual XMM {v:?}"));
+                        }
+                    };
+                    let addr = calc_addr(&regs, *mem);
+                    write_mem(&mut stack, addr, xmms[x as usize] as u64, if *is_f32 { 4 } else { 8 })?;
+                }
                 MInst::LoadXmm128 { xmm, mem } => {
                     let addr = calc_addr(&regs, *mem);
                     let lo = read_mem(&stack, addr, 8)?;

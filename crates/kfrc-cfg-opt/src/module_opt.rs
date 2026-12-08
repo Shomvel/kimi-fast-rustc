@@ -1409,6 +1409,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     slow.intrinsics = func.intrinsics.clone();
     slow.symbols = func.symbols.clone();
     slow.data_objects = func.data_objects.clone();
+    slow.target_features = func.target_features.clone();
 
     slow.inline_asms = func.inline_asms.clone();
     let u8_ty = slow.types.intern(

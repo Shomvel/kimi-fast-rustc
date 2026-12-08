@@ -19,6 +19,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_cfg_ir::abi::SYSV_ARG_REGS;
 
 use crate::isel::{AluOp, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, align_up};
+use crate::mir::{MAsmXmmIn, XmmOperand, XmmReg};
 use crate::regalloc::{
     RegAllocStats, eliminate_dead_spill_stores, peephole_phys_block, post_alloc_cfg_cleanup,
     shift_local_rbp_offsets,
@@ -47,8 +48,19 @@ fn to_wreg(r: Reg) -> WReg {
     }
 }
 
+#[inline]
+fn to_wxmm(x: u8) -> WPReg {
+    WPReg(16 + (x & 15))
+}
+
+#[inline]
+fn from_wxmm(p: WPReg) -> u8 {
+    debug_assert!(p.0 >= 16 && p.0 < 32, "expected Bank-1 WPReg, got {p:?}");
+    p.0 - 16
+}
+
 fn caller_saved_set() -> PRegSet {
-    PRegSet::EMPTY
+    let mut set = PRegSet::EMPTY
         .with(to_wpreg(PReg::Rax))
         .with(to_wpreg(PReg::Rcx))
         .with(to_wpreg(PReg::Rdx))
@@ -56,7 +68,12 @@ fn caller_saved_set() -> PRegSet {
         .with(to_wpreg(PReg::Rdi))
         .with(to_wpreg(PReg::R8))
         .with(to_wpreg(PReg::R9))
-        .with(to_wpreg(PReg::R10))
+        .with(to_wpreg(PReg::R10));
+    // All 16 XMM/YMM/ZMM registers are caller-saved under SysV AMD64 ABI.
+    for x in 0..16u8 {
+        set.insert(to_wxmm(x));
+    }
+    set
 }
 
 fn div_clobber_set() -> PRegSet {
@@ -92,8 +109,9 @@ fn make_reg_env(allow_rbp: bool) -> RegEnv {
         ints.push(to_wpreg(PReg::Rbp));
         callee_saved.insert(to_wpreg(PReg::Rbp));
     }
+    let xmms: Vec<WPReg> = (0..16u8).map(to_wxmm).collect();
     RegEnv {
-        allocatable: [ints, Vec::new()],
+        allocatable: [ints, xmms],
         callee_saved,
         partially_saved: PRegSet::EMPTY,
     }
@@ -595,6 +613,8 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
         next_vreg += 1;
         v
     };
+    let use_dynamic_realign = mfunc.max_local_slot_align > 16;
+    let mut max_outgoing_bytes = 0u32;
 
     for blk in &mut mfunc.blocks {
         let old = std::mem::take(&mut blk.insts);
@@ -621,17 +641,24 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                     args,
                     ret,
                     ret2,
+                    has_wide_vec_arg,
                 } => {
                     let n_stack_args = args.len().saturating_sub(SYSV_ARG_REGS.len());
                     let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
                     if stack_alloc > 0 {
-                        out.push(MInst::AluRI {
-                            op: AluOp::Sub,
-                            dst: Reg::Phys(PReg::Rsp),
-                            lhs: Reg::Phys(PReg::Rsp),
-                            imm: stack_alloc,
-                            is_32: false,
-                        });
+                        if use_dynamic_realign {
+                            // Invariant 2: static outgoing stack-arg reservation at [rsp + 0 ..],
+                            // never adjust rsp dynamically mid-function!
+                            max_outgoing_bytes = max_outgoing_bytes.max(stack_alloc as u32);
+                        } else {
+                            out.push(MInst::AluRI {
+                                op: AluOp::Sub,
+                                dst: Reg::Phys(PReg::Rsp),
+                                lhs: Reg::Phys(PReg::Rsp),
+                                imm: stack_alloc,
+                                is_32: false,
+                            });
+                        }
                         for (si, &a) in args[SYSV_ARG_REGS.len()..].iter().enumerate() {
                             out.push(MInst::Store {
                                 mem: MemOp::base_disp(Reg::Phys(PReg::Rsp), (si * 8) as i32),
@@ -654,8 +681,9 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                         args: phys_args,
                         ret: ret.map(|_| Reg::Phys(PReg::Rax)),
                         ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
+                        has_wide_vec_arg,
                     });
-                    if stack_alloc > 0 {
+                    if stack_alloc > 0 && !use_dynamic_realign {
                         out.push(MInst::AluRI {
                             op: AluOp::Add,
                             dst: Reg::Phys(PReg::Rsp),
@@ -686,17 +714,22 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                     args,
                     ret,
                     ret2,
+                    has_wide_vec_arg,
                 } => {
                     let n_stack_args = args.len().saturating_sub(SYSV_ARG_REGS.len());
                     let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
                     if stack_alloc > 0 {
-                        out.push(MInst::AluRI {
-                            op: AluOp::Sub,
-                            dst: Reg::Phys(PReg::Rsp),
-                            lhs: Reg::Phys(PReg::Rsp),
-                            imm: stack_alloc,
-                            is_32: false,
-                        });
+                        if use_dynamic_realign {
+                            max_outgoing_bytes = max_outgoing_bytes.max(stack_alloc as u32);
+                        } else {
+                            out.push(MInst::AluRI {
+                                op: AluOp::Sub,
+                                dst: Reg::Phys(PReg::Rsp),
+                                lhs: Reg::Phys(PReg::Rsp),
+                                imm: stack_alloc,
+                                is_32: false,
+                            });
+                        }
                         for (si, &a) in args[SYSV_ARG_REGS.len()..].iter().enumerate() {
                             out.push(MInst::Store {
                                 mem: MemOp::base_disp(Reg::Phys(PReg::Rsp), (si * 8) as i32),
@@ -723,8 +756,9 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                         args: phys_args,
                         ret: ret.map(|_| Reg::Phys(PReg::Rax)),
                         ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
+                        has_wide_vec_arg,
                     });
-                    if stack_alloc > 0 {
+                    if stack_alloc > 0 && !use_dynamic_realign {
                         out.push(MInst::AluRI {
                             op: AluOp::Add,
                             dst: Reg::Phys(PReg::Rsp),
@@ -750,7 +784,11 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                         }
                     }
                 }
-                MInst::TailCallDirect { symbol, args } => {
+                MInst::TailCallDirect {
+                    symbol,
+                    args,
+                    has_wide_vec_arg,
+                } => {
                     let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
                     for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
                         let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
@@ -763,6 +801,7 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                     out.push(MInst::TailCallDirect {
                         symbol,
                         args: phys_args,
+                        has_wide_vec_arg,
                     });
                 }
                 MInst::Div {
@@ -888,6 +927,7 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                     inputs,
                     outputs,
                     clobbers,
+                    xmm_clobber_mask,
                     relocs,
                     align,
                 } => {
@@ -906,6 +946,7 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                         inputs: phys_inputs,
                         outputs: phys_outputs,
                         clobbers,
+                        xmm_clobber_mask,
                         relocs,
                         align,
                     });
@@ -918,12 +959,99 @@ fn expand_fixed_ops(mfunc: &mut MFunc) {
                         }
                     }
                 }
+                MInst::InlineAsmRendered(mut asm) => {
+                    // 1. Load XMM/YMM inputs BEFORE GPR moves (so `FromGpr` reads live GPRs untouched).
+                    let in_xmms = std::mem::take(&mut asm.in_xmms);
+                    for xmm_in in in_xmms {
+                        match xmm_in {
+                            MAsmXmmIn::FromGpr { xmm, src, is_f32 } => {
+                                out.push(MInst::MovToXmm { xmm, src, is_f32 });
+                            }
+                            MAsmXmmIn::FromSlot {
+                                xmm,
+                                slot_offset,
+                                bytes,
+                            } => {
+                                let mem = MemOp::base_disp(Reg::Phys(PReg::Rbp), slot_offset);
+                                if bytes <= 8 {
+                                    out.push(MInst::LoadFloat {
+                                        dst: XmmOperand::Phys(XmmReg(xmm)),
+                                        mem,
+                                        is_f32: bytes == 4,
+                                    });
+                                } else if bytes <= 16 {
+                                    out.push(MInst::LoadXmm128 { xmm, mem });
+                                } else {
+                                    out.push(MInst::LoadVecWide {
+                                        reg: xmm,
+                                        mem,
+                                        is_512: bytes >= 64,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // 2. Move GPR inputs into their fixed physical registers.
+                    let in_gprs = std::mem::take(&mut asm.in_gprs);
+                    let mut phys_in_gprs = Vec::with_capacity(in_gprs.len());
+                    for (pr, src) in in_gprs {
+                        out.push(MInst::Mov {
+                            dst: Reg::Phys(pr),
+                            src,
+                        });
+                        phys_in_gprs.push((pr, Reg::Phys(pr)));
+                    }
+                    asm.in_gprs = phys_in_gprs;
+                    let out_gprs = std::mem::take(&mut asm.out_gprs);
+                    let out_xmms = std::mem::take(&mut asm.out_xmms);
+                    for &(preg, _, _) in &out_gprs {
+                        asm.clobber_mask |= 1u16 << (preg as u8);
+                    }
+                    for xmm_out in &out_xmms {
+                        asm.xmm_clobber_mask |= 1u16 << (xmm_out.xmm & 15);
+                    }
+                    out.push(MInst::InlineAsmRendered(asm));
+                    // 4. Store physical GPR and XMM/YMM outputs into their local `[rbp + slot_offset]` slots.
+                    for (preg, slot_offset, bytes) in out_gprs {
+                        out.push(MInst::Store {
+                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), slot_offset),
+                            src: Reg::Phys(preg),
+                            bytes: bytes.clamp(1, 8),
+                        });
+                    }
+                    for xmm_out in out_xmms {
+                        let mem = MemOp::base_disp(Reg::Phys(PReg::Rbp), xmm_out.slot_offset);
+                        if xmm_out.bytes <= 8 {
+                            out.push(MInst::StoreFloat {
+                                src: XmmOperand::Phys(XmmReg(xmm_out.xmm)),
+                                mem,
+                                is_f32: xmm_out.is_f32,
+                            });
+                        } else if xmm_out.bytes <= 16 {
+                            out.push(MInst::StoreXmm128 {
+                                mem,
+                                xmm: xmm_out.xmm,
+                            });
+                        } else {
+                            out.push(MInst::StoreVecWide {
+                                mem,
+                                reg: xmm_out.xmm,
+                                is_512: xmm_out.bytes >= 64,
+                            });
+                        }
+                    }
+                }
                 other => out.push(other),
             }
         }
         blk.insts = out;
     }
     mfunc.vreg_count = next_vreg;
+    mfunc.dynamic_realign_outgoing_bytes = if use_dynamic_realign {
+        align_up(max_outgoing_bytes, 16)
+    } else {
+        0
+    };
 }
 
 /// Convert `MFunc` (which may have multi-def `VReg`s and `ParallelCopy` instructions)
@@ -1519,13 +1647,6 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     if mfunc.blocks.is_empty() {
         return Ok(RegAllocStats::default());
     }
-    if mfunc.blocks.iter().any(|b| {
-        b.insts
-            .iter()
-            .any(|i| matches!(i, MInst::InlineAsmRendered(_)))
-    }) {
-        return Err("InlineAsmRendered uses linear-scan regalloc".to_owned());
-    }
 
     // 1. Normalize CFG & split critical edges.
     normalize_cfg(mfunc);
@@ -1543,9 +1664,12 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
         label_to_idx.insert(b.label, bi);
     }
 
+    let use_dynamic_realign = mfunc.max_local_slot_align > 16;
+
     // Wave 2: Detect whether this function is eligible for fixed-frame RSP addressing
     // (freeing `%rbp` as a 14th allocatable callee-saved GPR and omitting `push rbp; mov rsp, rbp`!).
-    // Eligible whenever there are NO incoming stack arguments (`[rbp + disp]` with `disp >= 0`),
+    // Eligible whenever there is NO dynamic realignment (`max_local_slot_align <= 16`),
+    // NO incoming stack arguments (`[rbp + disp]` with `disp >= 0`),
     // NO index-reg `%rbp` memory refs, and NO mid-function `%rsp` adjustments (`>6`-arg outgoing calls).
     let mut uses_pos_rbp_mem = false;
     let mut has_rsp_adjust = false;
@@ -1564,10 +1688,12 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                 }
                 MInst::Load { mem, .. }
                 | MInst::AtomicLoad { mem, .. }
+                | MInst::LoadFloat { mem, .. }
                 | MInst::LoadXmm128 { mem, .. }
                 | MInst::LoadVecWide { mem, .. }
                 | MInst::Store { mem, .. }
                 | MInst::AtomicStore { mem, .. }
+                | MInst::StoreFloat { mem, .. }
                 | MInst::StoreXmm128 { mem, .. }
                 | MInst::StoreVecWide { mem, .. }
                 | MInst::StoreImm { mem, .. }
@@ -1629,11 +1755,16 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
             }
         }
     }
-    let can_use_rsp_frame = !uses_pos_rbp_mem && !has_rsp_adjust;
+    let can_use_rsp_frame = !use_dynamic_realign && !uses_pos_rbp_mem && !has_rsp_adjust;
 
     // 4. Build `RaFunc` + collect remat metadata.
     let mut ra = RaFunc::default();
     ra.vreg_class.resize(nv, RegClass::Int);
+    for (i, &cls) in mfunc.vreg_classes.iter().enumerate() {
+        if i < nv {
+            ra.vreg_class[i] = cls;
+        }
+    }
     ra.remat.resize(nv, false);
     ra.remat_base.resize(nv, WVReg(u32::MAX));
     ra.block_cold.resize(n_blocks, false);
@@ -1734,7 +1865,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     }
 
     // 5. Run Wimmer allocator (try `rbp_as_gpr` first if zero-frame candidate).
-    if std::env::var_os("KFRC_DUMP_WIMMER").is_some() {
+    if kfrc_cfg_ir::PassEnv::get().dump_wimmer {
         eprintln!("=== PRE-WIMMER {} ===", mfunc.symbol);
         for (bi, b) in mfunc.blocks.iter().enumerate() {
             eprintln!("  bb{bi} (lbl={}, params={:?}, args={:?}):", b.label, block_params[bi], block_args[bi]);
@@ -1765,26 +1896,89 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
         .iter()
         .map(from_wpreg)
         .collect();
+    // Explicitly merge any callee-saved GPRs touched or clobbered by InlineAsm / InlineAsmRendered
+    // (Wimmer's `ra_out.used` tracks allocated defs/uses, not fixed clobber masks).
+    let mut merge_callee = |pr: PReg| {
+        if matches!(
+            pr,
+            PReg::Rbx | PReg::R12 | PReg::R13 | PReg::R14 | PReg::R15
+        ) && !used_callee.contains(&pr)
+        {
+            used_callee.push(pr);
+        }
+    };
+    for b in &mfunc.blocks {
+        for inst in &b.insts {
+            match inst {
+                MInst::InlineAsm {
+                    clobbers, outputs, ..
+                } => {
+                    for &c in clobbers {
+                        merge_callee(c);
+                    }
+                    for &(_, pr) in outputs {
+                        merge_callee(pr);
+                    }
+                }
+                MInst::InlineAsmRendered(asm) => {
+                    for &(pr, _) in &asm.in_gprs {
+                        merge_callee(pr);
+                    }
+                    for bit in 0..16u8 {
+                        if (asm.clobber_mask & (1u16 << bit)) != 0 {
+                            merge_callee(PReg::from_u8(bit));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     used_callee.sort_by_key(|r| *r as u8);
 
     // Check if any gap needs an emergency spill slot for `Stack -> Stack` while `R11` holds `Loc::Scratch`.
     let needs_emergency_slot = needs_stack_to_stack_scratch(&ra_out.edits);
     let total_spill_slots = ra_out.num_spill_slots + u32::from(needs_emergency_slot);
     let rbp_used_as_gpr = ra_out.used.contains(to_wpreg(PReg::Rbp));
-    let has_any_frame = total_spill_slots > 0 || mfunc.local_frame_bytes > 0;
+    let has_any_frame =
+        total_spill_slots > 0 || mfunc.local_frame_bytes > 0 || mfunc.dynamic_realign_outgoing_bytes > 0;
     // Choose RSP fixed-frame whenever `%rbp` is needed as a GPR, OR when there is a frame
     // eligible for RSP addressing with few `[rbp - off]` refs (saves `push rbp; mov rsp, rbp; leave`).
     let use_rsp_frame = can_use_rsp_frame
         && (rbp_used_as_gpr || (has_any_frame && rbp_mem_refs <= 4 && total_spill_slots <= 2));
-    let rbp_as_gpr = rbp_used_as_gpr || use_rsp_frame;
+    let rbp_as_gpr = !use_dynamic_realign && (rbp_used_as_gpr || use_rsp_frame);
 
-    let frame_reg = if use_rsp_frame { PReg::Rsp } else { PReg::Rbp };
+    let frame_reg = if use_rsp_frame || use_dynamic_realign {
+        PReg::Rsp
+    } else {
+        PReg::Rbp
+    };
     let mut rsp_local_top: i32 = 0;
     let mut local_shift: i32 = 0;
-    let spill_first = !use_rsp_frame && total_spill_slots > 0 && mfunc.local_frame_bytes > 0;
+    let spill_first =
+        !use_rsp_frame && !use_dynamic_realign && total_spill_slots > 0 && mfunc.local_frame_bytes > 0;
     let spill_base: u32;
 
-    if use_rsp_frame {
+    if use_dynamic_realign {
+        // Dynamic frame realignment for `max_local_slot_align > 16`:
+        //   [rsp + 0 .. outgoing_bytes)                   : static outgoing stack args
+        //   [rsp + spill_base .. spill_base + spills*8)   : Wimmer spill slots (16B aligned base)
+        //   [rsp + local_base .. rsp + top)               : local slots (max_align aligned top)
+        // Incoming stack args stay at `[rbp + 16 + ...]` (untouched positive RBP offsets).
+        let max_align = mfunc.max_local_slot_align.max(16);
+        spill_base = align_up(mfunc.dynamic_realign_outgoing_bytes, 16);
+        let local_base = align_up(spill_base + total_spill_slots * 8, max_align);
+        let top = align_up(local_base + mfunc.local_frame_bytes, max_align);
+        rsp_local_top = top as i32;
+        for rk in &mut remat_info {
+            if let RematKind::Slot(off) = rk
+                && *off < 0
+            {
+                *off = rsp_local_top + *off;
+            }
+        }
+        mfunc.total_frame_bytes = top;
+    } else if use_rsp_frame {
         let local_base = align_up(total_spill_slots * 8, 16);
         let top = if has_any_frame {
             align_up(local_base + mfunc.local_frame_bytes, 16)
@@ -1813,7 +2007,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
             }
             spill_base = 0;
         } else {
-            spill_base = align_up(mfunc.local_frame_bytes, 8);
+            spill_base = align_up(mfunc.local_frame_bytes, 16);
         }
         mfunc.total_frame_bytes = if !has_any_frame {
             0
@@ -1824,14 +2018,14 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
         };
     }
 
-    let spill_disp = |slot: u32| -> i32 {
-        if use_rsp_frame {
-            (slot * 8) as i32
+    let spill_disp = |slot: u32, class: RegClass| -> i32 {
+        if use_rsp_frame || use_dynamic_realign {
+            (spill_base + slot * 8) as i32
         } else {
-            -((spill_base + (slot + 1) * 8) as i32)
+            -((spill_base + (slot + class.slot_units()) * 8) as i32)
         }
     };
-    let emergency_disp = spill_disp(ra_out.num_spill_slots);
+    let emergency_disp = spill_disp(ra_out.num_spill_slots, RegClass::Int);
 
     mfunc.rbp_as_gpr = rbp_as_gpr;
     mfunc.used_callee_saved = used_callee;
@@ -1848,18 +2042,24 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     let edits = &ra_out.edits;
     let allocs = &ra_out.allocs;
     let mut global_i = 0u32;
-    let frame_opt = if use_rsp_frame || !mfunc.rbp_as_gpr {
+    let frame_opt = if use_rsp_frame || use_dynamic_realign || !mfunc.rbp_as_gpr {
         Some(frame_reg)
     } else {
         None
     };
     let spill_range = if frame_opt.is_some() && total_spill_slots > 0 {
-        if use_rsp_frame {
-            (0, (total_spill_slots * 8) as i32)
+        if use_rsp_frame || use_dynamic_realign {
+            (
+                spill_base as i32,
+                (spill_base + total_spill_slots * 8) as i32,
+            )
         } else if spill_first {
             (-local_shift, 0)
         } else {
-            (spill_disp(total_spill_slots - 1), -(spill_base as i32))
+            (
+                spill_disp(total_spill_slots - 1, RegClass::Int),
+                -(spill_base as i32),
+            )
         }
     } else {
         (0, 0)
@@ -1894,10 +2094,13 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
 
             apply_inst_allocs(&mut inst, allocs, op_start);
             // Finalize local frame-pointer operands AFTER `apply_inst_allocs`:
-            // When `can_use_rsp_frame`, pre-RA local `[rbp - off]` operands were handed to Wimmer
-            // as `PReg::Rsp` (avoiding false `%rbp` interference and never colliding with any VReg
-            // allocated to `%rbp` as a GPR!), so they arrive here as `mem.base == PReg::Rsp && disp < 0`.
-            if can_use_rsp_frame {
+            // - When `use_dynamic_realign`: rewrite ONLY negative `[rbp - off]` locals to
+            //   `[rsp + rsp_local_top + off]`, leaving positive `[rbp + 16 + ...]` incoming args untouched.
+            // - When `can_use_rsp_frame`: pre-RA local `[rbp - off]` operands were handed to Wimmer
+            //   as `PReg::Rsp`, so they arrive here as `mem.base == PReg::Rsp && disp < 0`.
+            if use_dynamic_realign {
+                rewrite_neg_rbp_to_rsp(&mut inst, rsp_local_top);
+            } else if can_use_rsp_frame {
                 if use_rsp_frame {
                     finalize_local_rsp_frame(&mut inst, rsp_local_top);
                 } else {
@@ -1908,9 +2111,15 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
             }
             // Lower `SlotAddr` to `Lea [frame_reg + off]` (matches `eval_machine` & `peephole_phys_block`).
             if let MInst::SlotAddr { dst, slot_offset } = inst {
+                let base_reg = if use_dynamic_realign && slot_offset >= 0 {
+                    // Positive SlotAddr (if ever produced) refers to incoming RBP-relative stack args.
+                    PReg::Rbp
+                } else {
+                    frame_reg
+                };
                 inst = MInst::Lea {
                     dst,
-                    mem: MemOp::base_disp(Reg::Phys(frame_reg), slot_offset),
+                    mem: MemOp::base_disp(Reg::Phys(base_reg), slot_offset),
                 };
             }
             // Elide trivial no-op `Mov { dst == src }`.
@@ -1934,12 +2143,14 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
 
     // 8. Post-RA dead spill-store elimination + CFG/tail-merge cleanup.
     if frame_opt.is_some() && total_spill_slots > 0 {
-        let mut spill_offsets: Vec<i32> = (0..total_spill_slots).map(spill_disp).collect();
+        let mut spill_offsets: Vec<i32> = (0..total_spill_slots)
+            .map(|s| spill_disp(s, RegClass::Int))
+            .collect();
         spill_offsets.sort_unstable();
         eliminate_dead_spill_stores(mfunc, frame_reg, &spill_offsets);
     }
     post_alloc_cfg_cleanup(mfunc);
-    if std::env::var_os("KFRC_DUMP_WIMMER").is_some() {
+    if kfrc_cfg_ir::PassEnv::get().dump_wimmer {
         eprintln!("=== POST-WIMMER {} ===", mfunc.symbol);
         for (bi, b) in mfunc.blocks.iter().enumerate() {
             eprintln!("  bb{bi} (lbl={}):", b.label);
@@ -1990,6 +2201,37 @@ fn needs_stack_to_stack_scratch(edits: &[Edit]) -> bool {
     false
 }
 
+fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
+    let rw_mem = |mem: &mut MemOp| {
+        if mem.base == Reg::Phys(PReg::Rbp) && mem.disp < 0 {
+            mem.base = Reg::Phys(PReg::Rsp);
+            mem.disp += local_top;
+        }
+    };
+    match inst {
+        MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset += local_top,
+        MInst::Load { mem, .. }
+        | MInst::AtomicLoad { mem, .. }
+        | MInst::LoadFloat { mem, .. }
+        | MInst::LoadXmm128 { mem, .. }
+        | MInst::LoadVecWide { mem, .. }
+        | MInst::Store { mem, .. }
+        | MInst::AtomicStore { mem, .. }
+        | MInst::StoreFloat { mem, .. }
+        | MInst::StoreXmm128 { mem, .. }
+        | MInst::StoreVecWide { mem, .. }
+        | MInst::StoreImm { mem, .. }
+        | MInst::Lea { mem, .. }
+        | MInst::CmpRM { mem, .. }
+        | MInst::CmpMI { mem, .. }
+        | MInst::AluRM { mem, .. } => rw_mem(mem),
+        MInst::SimdWideXmm {
+            rhs_mem: Some(mem), ..
+        } => rw_mem(mem),
+        _ => {}
+    }
+}
+
 fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
     let rw_mem = |mem: &mut MemOp| {
         if mem.base == Reg::Phys(PReg::Rsp) && mem.disp < 0 {
@@ -2000,10 +2242,12 @@ fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset += local_top,
         MInst::Load { mem, .. }
         | MInst::AtomicLoad { mem, .. }
+        | MInst::LoadFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::AtomicStore { mem, .. }
+        | MInst::StoreFloat { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
@@ -2029,10 +2273,12 @@ fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset -= local_shift,
         MInst::Load { mem, .. }
         | MInst::AtomicLoad { mem, .. }
+        | MInst::LoadFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::AtomicStore { mem, .. }
+        | MInst::StoreFloat { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
@@ -2051,12 +2297,125 @@ fn emit_gap_edits(
     gap_edits: &[Edit],
     remat_info: &[RematKind],
     frame_reg: PReg,
-    spill_disp: &impl Fn(u32) -> i32,
+    spill_disp: &impl Fn(u32, RegClass) -> i32,
     emergency_disp: i32,
     out: &mut Vec<MInst>,
 ) {
     let mut r11_live = false;
     for (ei, e) in gap_edits.iter().enumerate() {
+        let class = e.class;
+        if class.is_bank1() {
+            match (e.from, e.to) {
+                (Loc::Reg(s), Loc::Reg(d)) => {
+                    let (sx, dx) = (from_wxmm(s), from_wxmm(d));
+                    if sx != dx {
+                        match class {
+                            RegClass::Float | RegClass::Vec128 => {
+                                out.push(MInst::MovXmm { dst: dx, src: sx });
+                            }
+                            RegClass::Vec256 => {
+                                out.push(MInst::MovVecWide {
+                                    dst: dx,
+                                    src: sx,
+                                    is_512: false,
+                                });
+                            }
+                            RegClass::Vec512 => {
+                                out.push(MInst::MovVecWide {
+                                    dst: dx,
+                                    src: sx,
+                                    is_512: true,
+                                });
+                            }
+                            RegClass::Int => unreachable!(),
+                        }
+                    }
+                }
+                (Loc::Stack(s), Loc::Reg(d)) => {
+                    let dx = from_wxmm(d);
+                    let mem = MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s, class));
+                    match class {
+                        RegClass::Float => out.push(MInst::LoadFloat {
+                            dst: XmmOperand::Phys(XmmReg(dx)),
+                            mem,
+                            is_f32: false,
+                        }),
+                        RegClass::Vec128 => out.push(MInst::LoadXmm128 { xmm: dx, mem }),
+                        RegClass::Vec256 => out.push(MInst::LoadVecWide {
+                            reg: dx,
+                            mem,
+                            is_512: false,
+                        }),
+                        RegClass::Vec512 => out.push(MInst::LoadVecWide {
+                            reg: dx,
+                            mem,
+                            is_512: true,
+                        }),
+                        RegClass::Int => unreachable!(),
+                    }
+                }
+                (Loc::Reg(s), Loc::Stack(d)) => {
+                    let sx = from_wxmm(s);
+                    let mem = MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d, class));
+                    match class {
+                        RegClass::Float => out.push(MInst::StoreFloat {
+                            src: XmmOperand::Phys(XmmReg(sx)),
+                            mem,
+                            is_f32: false,
+                        }),
+                        RegClass::Vec128 => out.push(MInst::StoreXmm128 { xmm: sx, mem }),
+                        RegClass::Vec256 => out.push(MInst::StoreVecWide {
+                            reg: sx,
+                            mem,
+                            is_512: false,
+                        }),
+                        RegClass::Vec512 => out.push(MInst::StoreVecWide {
+                            reg: sx,
+                            mem,
+                            is_512: true,
+                        }),
+                        RegClass::Int => unreachable!(),
+                    }
+                }
+                (Loc::Stack(s), Loc::Stack(d)) => {
+                    if s != d {
+                        let units = class.slot_units();
+                        let s_base = spill_disp(s, class);
+                        let d_base = spill_disp(d, class);
+                        if r11_live {
+                            out.push(MInst::Store {
+                                mem: MemOp::base_disp(Reg::Phys(frame_reg), emergency_disp),
+                                src: Reg::Phys(PReg::R11),
+                                bytes: 8,
+                            });
+                        }
+                        for u in 0..units {
+                            let off = (u * 8) as i32;
+                            out.push(MInst::Load {
+                                dst: Reg::Phys(PReg::R11),
+                                mem: MemOp::base_disp(Reg::Phys(frame_reg), s_base + off),
+                                bytes: 8,
+                            });
+                            out.push(MInst::Store {
+                                mem: MemOp::base_disp(Reg::Phys(frame_reg), d_base + off),
+                                src: Reg::Phys(PReg::R11),
+                                bytes: 8,
+                            });
+                        }
+                        if r11_live {
+                            out.push(MInst::Load {
+                                dst: Reg::Phys(PReg::R11),
+                                mem: MemOp::base_disp(Reg::Phys(frame_reg), emergency_disp),
+                                bytes: 8,
+                            });
+                        }
+                    }
+                }
+                _ => unreachable!("unexpected Bank-1 edit: {e:?}"),
+            }
+            continue;
+        }
+
         let dst_phys = |loc: Loc| -> Option<PReg> {
             match loc {
                 Loc::Reg(p) => Some(from_wpreg(p)),
@@ -2121,13 +2480,13 @@ fn emit_gap_edits(
             (Loc::Stack(s), to) if dst_phys(to).is_some() => {
                 out.push(MInst::Load {
                     dst: Reg::Phys(dst_phys(to).unwrap()),
-                    mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s)),
+                    mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s, RegClass::Int)),
                     bytes: 8,
                 });
             }
             (from, Loc::Stack(d)) if dst_phys(from).is_some() => {
                 out.push(MInst::Store {
-                    mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d)),
+                    mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d, RegClass::Int)),
                     src: Reg::Phys(dst_phys(from).unwrap()),
                     bytes: 8,
                 });
@@ -2146,11 +2505,11 @@ fn emit_gap_edits(
                     }
                     out.push(MInst::Load {
                         dst: Reg::Phys(PReg::R11),
-                        mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s)),
+                        mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s, RegClass::Int)),
                         bytes: 8,
                     });
                     out.push(MInst::Store {
-                        mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d)),
+                        mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d, RegClass::Int)),
                         src: Reg::Phys(PReg::R11),
                         bytes: 8,
                     });
@@ -2164,7 +2523,8 @@ fn emit_gap_edits(
                 }
             }
             (from @ (Loc::Remat(_) | Loc::RematBase(_, _)), Loc::Stack(d)) => {
-                let save = r11_live && !from.uses_scratch();
+                let scratch_read_later = gap_edits[ei + 1..].iter().any(|x| x.from.uses_scratch());
+                let save = r11_live && (!from.uses_scratch() || scratch_read_later);
                 if save {
                     out.push(MInst::Store {
                         mem: MemOp::base_disp(Reg::Phys(frame_reg), emergency_disp),
@@ -2174,7 +2534,7 @@ fn emit_gap_edits(
                 }
                 emit_remat_to(PReg::R11, from, out);
                 out.push(MInst::Store {
-                    mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d)),
+                    mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d, RegClass::Int)),
                     src: Reg::Phys(PReg::R11),
                     bytes: 8,
                 });
@@ -2388,6 +2748,8 @@ fn push_inst_operands(
         }
         MInst::StoreImm { mem, .. }
         | MInst::CmpMI { mem, .. }
+        | MInst::LoadFloat { mem, .. }
+        | MInst::StoreFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
@@ -2465,6 +2827,7 @@ fn push_inst_operands(
             args,
             ret,
             ret2,
+            ..
         } => {
             use_r!(*target);
             for &a in args {
@@ -2495,6 +2858,7 @@ fn push_inst_operands(
             inputs,
             outputs,
             clobbers,
+            xmm_clobber_mask,
             ..
         } => {
             for &(_, r) in inputs {
@@ -2506,6 +2870,36 @@ fn push_inst_operands(
             let mut set = PRegSet::EMPTY;
             for &c in clobbers {
                 set.insert(to_wpreg(c));
+            }
+            for x in 0..16u8 {
+                if (*xmm_clobber_mask & (1u16 << x)) != 0 {
+                    set.insert(to_wxmm(x));
+                }
+            }
+            let cid = if set.is_empty() {
+                NO_CLOBBER
+            } else {
+                ra.add_clobber_set(set)
+            };
+            (0, cid)
+        }
+        MInst::InlineAsmRendered(asm) => {
+            for &(_, r) in &asm.in_gprs {
+                use_r!(r);
+            }
+            let mut set = PRegSet::EMPTY;
+            for bit in 0..16u8 {
+                if (asm.clobber_mask & (1u16 << bit)) != 0 {
+                    let pr = PReg::from_u8(bit);
+                    if !matches!(pr, PReg::Rsp | PReg::R11)
+                        && (rsp_frame_candidate || pr != PReg::Rbp)
+                    {
+                        set.insert(to_wpreg(pr));
+                    }
+                }
+                if (asm.xmm_clobber_mask & (1u16 << bit)) != 0 {
+                    set.insert(to_wxmm(bit));
+                }
             }
             let cid = if set.is_empty() {
                 NO_CLOBBER
@@ -2530,7 +2924,6 @@ fn push_inst_operands(
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::MovVecWide { .. }
-        | MInst::InlineAsmRendered(_)
         | MInst::Trap => (0, NO_CLOBBER),
     }
 }
@@ -2651,6 +3044,8 @@ fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
         }
         MInst::StoreImm { mem, .. }
         | MInst::CmpMI { mem, .. }
+        | MInst::LoadFloat { mem, .. }
+        | MInst::StoreFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
@@ -2712,6 +3107,7 @@ fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
             args,
             ret,
             ret2,
+            ..
         } => {
             take!(target);
             for a in args {
@@ -2739,6 +3135,11 @@ fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
                 take!(r);
             }
         }
+        MInst::InlineAsmRendered(asm) => {
+            for (_, r) in &mut asm.in_gprs {
+                take!(r);
+            }
+        }
         MInst::Ret { .. }
         | MInst::Jmp { .. }
         | MInst::Jcc { .. }
@@ -2747,7 +3148,6 @@ fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
         | MInst::FloatBinOpXmm { .. }
         | MInst::FloatUnaryXmm { .. }
         | MInst::MovVecWide { .. }
-        | MInst::InlineAsmRendered(_)
         | MInst::Trap => {}
         MInst::AluRM { .. } | MInst::ParallelCopy(_) => unreachable!(),
     }
@@ -2808,6 +3208,8 @@ fn visit_inst_uses(inst: &MInst, mut f: impl FnMut(Reg)) {
         | MInst::Lea { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::CmpMI { mem, .. }
+        | MInst::LoadFloat { mem, .. }
+        | MInst::StoreFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
@@ -2850,6 +3252,16 @@ fn visit_inst_uses(inst: &MInst, mut f: impl FnMut(Reg)) {
                 f(r);
             }
         }
+        MInst::InlineAsmRendered(asm) => {
+            for &(_, r) in &asm.in_gprs {
+                f(r);
+            }
+            for x in &asm.in_xmms {
+                if let MAsmXmmIn::FromGpr { src, .. } = x {
+                    f(*src);
+                }
+            }
+        }
         MInst::MovImm { .. }
         | MInst::SetCc { .. }
         | MInst::LeaSymbol { .. }
@@ -2866,7 +3278,6 @@ fn visit_inst_uses(inst: &MInst, mut f: impl FnMut(Reg)) {
         | MInst::Jcc { .. }
         | MInst::Ret { .. }
         | MInst::MFence
-        | MInst::InlineAsmRendered(_)
         | MInst::Trap => {}
     }
 }
@@ -2997,6 +3408,8 @@ fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::Lea { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::CmpMI { mem, .. }
+        | MInst::LoadFloat { mem, .. }
+        | MInst::StoreFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
@@ -3032,6 +3445,16 @@ fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         MInst::InlineAsm { inputs, .. } => {
             for (_, r) in inputs {
                 f(r);
+            }
+        }
+        MInst::InlineAsmRendered(asm) => {
+            for (_, r) in &mut asm.in_gprs {
+                f(r);
+            }
+            for x in &mut asm.in_xmms {
+                if let MAsmXmmIn::FromGpr { src, .. } = x {
+                    f(src);
+                }
             }
         }
         MInst::ParallelCopy(pairs) => {

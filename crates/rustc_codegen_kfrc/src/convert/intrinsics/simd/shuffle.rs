@@ -113,17 +113,7 @@ impl<'tcx> Converter<'tcx> {
                     }
                 }
             } else if total_bits == 128 && input.bits == 8 && indices.len() == 16 {
-                let has_ssse3 = self
-                    .tcx
-                    .codegen_fn_attrs(self.instance.def_id())
-                    .target_features
-                    .iter()
-                    .any(|tf| {
-                        matches!(
-                            tf.name.as_str(),
-                            "ssse3" | "sse4.1" | "sse4.2" | "avx" | "avx2" | "avx512f"
-                        )
-                    });
+                let has_ssse3 = self.effective_target_features().has_ssse3();
                 if has_ssse3 {
                     for (lo_base, hi_base, hi_arg, lo_arg) in [
                         (0u32, 16u32, args[1], args[0]),

@@ -104,7 +104,7 @@ pub struct MapCalleeProvider<'a> {
     pub no_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub always_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub hint_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
-    pub target_features: Option<&'a HashMap<String, u32>>,
+    pub target_features: Option<&'a HashMap<String, kfrc_cfg_ir::TargetFeatureSet>>,
     pub caller_counts: Option<&'a HashMap<String, usize>>,
 }
 
@@ -132,13 +132,18 @@ impl CalleeProvider for MapCalleeProvider<'_> {
         let Some(map) = self.target_features else {
             return true;
         };
-        let caller_f = map.get(caller).copied().unwrap_or(0);
-        let callee_f = map.get(callee).copied().unwrap_or(0);
-        (callee_f & !caller_f) == 0
+        let Some(callee_f) = map.get(callee) else {
+            return true;
+        };
+        if callee_f.is_baseline() {
+            return true;
+        }
+        map.get(caller)
+            .is_some_and(|caller_f| callee_f.is_subset_of(caller_f))
     }
     fn caller_has_target_features(&self, caller: &str) -> bool {
         self.target_features
-            .is_some_and(|map| map.get(caller).copied().unwrap_or(0) != 0)
+            .is_some_and(|map| map.get(caller).is_some_and(|tf| tf.has_non_baseline()))
     }
     fn caller_count(&self, symbol: &str) -> usize {
         self.caller_counts
@@ -232,6 +237,7 @@ pub fn fused_forward_reduce(
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);
+    out.target_features = std::mem::take(&mut input.target_features);
     let input = &input;
 
     // Map old ValueId -> new ValueId in `out`.

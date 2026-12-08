@@ -86,7 +86,7 @@ pub struct InMemCrateUnit {
     pub no_inline_symbols: HashSet<String>,
     pub always_inline_symbols: HashSet<String>,
     pub hint_inline_symbols: HashSet<String>,
-    pub target_feature_masks: HashMap<String, u32>,
+    pub target_feature_masks: HashMap<String, kfrc_cfg_ir::TargetFeatureSet>,
     /// Crate-private atomic/volatile/clmul runtime routines belonging to this crate.
     pub runtime_specs: Vec<(String, RuntimeRoutineSpec)>,
     /// True if this crate skipped native codegen under `KFRC_INMEM_LAZY_LIBS=1`.
@@ -321,11 +321,11 @@ pub fn apply_inmem_thin_import(
                 input.hint_inline_symbols.insert(sym.clone());
             }
         }
-        for (sym, &mask) in &dep.target_feature_masks {
+        for (sym, tf) in &dep.target_feature_masks {
             input
                 .target_feature_masks
                 .entry(sym.clone())
-                .or_insert(mask);
+                .or_insert_with(|| tf.clone());
         }
     }
 
@@ -389,8 +389,11 @@ pub fn apply_inmem_thin_import(
                             if dep.hint_inline_symbols.contains(&hsym) {
                                 input.hint_inline_symbols.insert(hsym.clone());
                             }
-                            if let Some(&mask) = dep.target_feature_masks.get(&hsym) {
-                                input.target_feature_masks.entry(hsym.clone()).or_insert(mask);
+                            if let Some(tf) = dep.target_feature_masks.get(&hsym) {
+                                input
+                                    .target_feature_masks
+                                    .entry(hsym.clone())
+                                    .or_insert_with(|| tf.clone());
                             }
                             input.internal_symbols.insert(hsym.clone());
                             input.work_symbols.push(hsym.clone());
@@ -691,10 +694,10 @@ pub fn merge_whole_program_lto(
             if dep.hint_inline_symbols.contains(sym) {
                 pipeline_input.hint_inline_symbols.insert(sym.clone());
             }
-            if let Some(&mask) = dep.target_feature_masks.get(sym) {
+            if let Some(tf) = dep.target_feature_masks.get(sym) {
                 pipeline_input
                     .target_feature_masks
-                    .insert(sym.clone(), mask);
+                    .insert(sym.clone(), tf.clone());
             }
         }
     }
@@ -1361,9 +1364,11 @@ mod tests {
                 dep.rust_private_symbols.insert(name.into());
             }
         }
-        // Mark `dep_avx2_leaf` as requiring AVX2 (non-zero mask) so baseline caller must NOT inline it.
+        // Mark `dep_avx2_leaf` as requiring AVX2 so baseline caller must NOT inline it.
+        let mut avx2_tf = kfrc_cfg_ir::TargetFeatureSet::baseline();
+        avx2_tf.enable("avx2");
         dep.target_feature_masks
-            .insert("dep_avx2_leaf".into(), 1 << 6);
+            .insert("dep_avx2_leaf".into(), avx2_tf);
         let dep = Arc::new(dep);
 
         // Binary crate calls `dep_pub_wrap` (baseline) and `dep_avx2_leaf` (baseline -> AVX2!).

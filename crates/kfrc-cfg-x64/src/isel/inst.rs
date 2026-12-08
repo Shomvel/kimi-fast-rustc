@@ -373,6 +373,7 @@ impl<'a> IselCtx<'a> {
                             args: Vec::new(),
                             ret: None,
                             ret2: None,
+                            has_wide_vec_arg: false,
                         });
                         self.invalidate_xmm_cache();
                         out.push(MInst::MovFromXmm {
@@ -1262,6 +1263,7 @@ impl<'a> IselCtx<'a> {
                             args: Vec::new(),
                             ret: None,
                             ret2: None,
+                            has_wide_vec_arg: false,
                         });
                         self.invalidate_xmm_cache();
                         out.push(MInst::MovFromXmm {
@@ -1635,6 +1637,7 @@ impl<'a> IselCtx<'a> {
                         inputs,
                         outputs,
                         clobbers: desc.clobbers,
+                        xmm_clobber_mask: desc.xmm_clobber_mask,
                         relocs,
                         align: desc.align,
                     });
@@ -1684,6 +1687,11 @@ impl<'a> IselCtx<'a> {
                 self.has_calls = true;
                 self.invalidate_xmm_cache();
                 let args = self.expand_call_args_abi(&raw_args, Some(&callee.abi), out);
+                let has_wide_vec_arg = callee
+                    .abi
+                    .args
+                    .iter()
+                    .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
                 let dst = self.vreg_of(v);
                 match callee.abi.ret {
                     PassMode::Vector { bytes: 16 } => {
@@ -1694,6 +1702,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: None,
                             ret2: None,
+                            has_wide_vec_arg,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -1739,6 +1748,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: gpr_ret,
                             ret2: gpr_ret2,
+                            has_wide_vec_arg,
                         });
                         let mut xmm_r = 0u8;
                         if let Some(l0) = cast.lanes[0]
@@ -1772,6 +1782,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: None,
                             ret2: None,
+                            has_wide_vec_arg,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -1802,6 +1813,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: gpr_ret,
                             ret2: gpr_ret2,
+                            has_wide_vec_arg,
                         });
                         let mut xmm_r = 0u8;
                         if p[0].is_float {
@@ -1862,6 +1874,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: Some(Reg::Virt(dst)),
                             ret2: hi_opt.map(Reg::Virt),
+                            has_wide_vec_arg,
                         });
                         match callee.abi.ret {
                             PassMode::ScalarPair(p) => {
@@ -1905,6 +1918,11 @@ impl<'a> IselCtx<'a> {
                 let abi = self.func.indirect_abis.get(rec.aux as usize).cloned();
                 let target = Reg::Virt(self.vreg_of(ValueId(slice[0])));
                 let args = self.expand_call_args_abi(&slice[1..], abi.as_ref(), out);
+                let has_wide_vec_arg = abi.as_ref().is_some_and(|a| {
+                    a.args
+                        .iter()
+                        .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16))
+                });
                 let dst = self.vreg_of(v);
                 let ret_mode = abi.as_ref().map(|a| a.ret).unwrap_or(PassMode::Direct);
                 match ret_mode {
@@ -1916,6 +1934,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: None,
                             ret2: None,
+                            has_wide_vec_arg,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -1937,6 +1956,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: None,
                             ret2: None,
+                            has_wide_vec_arg,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -1967,6 +1987,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: gpr_ret,
                             ret2: gpr_ret2,
+                            has_wide_vec_arg,
                         });
                         let mut xmm_r = 0u8;
                         if p[0].is_float {
@@ -2024,6 +2045,7 @@ impl<'a> IselCtx<'a> {
                             args,
                             ret: Some(Reg::Virt(dst)),
                             ret2: hi_opt.map(Reg::Virt),
+                            has_wide_vec_arg,
                         });
                         match ret_mode {
                             PassMode::ScalarPair(p) => {
@@ -2109,6 +2131,7 @@ impl<'a> IselCtx<'a> {
                     args: vec![sz, al],
                     ret: Some(Reg::Virt(dst)),
                     ret2: None,
+                    has_wide_vec_arg: false,
                 });
             }
             Opcode::HeapFree => {
@@ -2121,6 +2144,7 @@ impl<'a> IselCtx<'a> {
                     args: vec![ptr, sz],
                     ret: None,
                     ret2: None,
+                    has_wide_vec_arg: false,
                 });
             }
             Opcode::Escape | Opcode::Assume => {}
@@ -2239,6 +2263,7 @@ impl<'a> IselCtx<'a> {
             args: vec![Reg::Virt(dst), Reg::Virt(src), Reg::Virt(total_v)],
             ret: None,
             ret2: None,
+            has_wide_vec_arg: false,
         });
     }
 
@@ -2428,8 +2453,10 @@ impl<'a> IselCtx<'a> {
         let mut out_gprs: Vec<(PReg, i32, u8)> = Vec::new();
         let mut out_xmms: Vec<MAsmXmmOut> = Vec::new();
         let mut clobber_mask: u16 = in_gpr_mask | out_gpr_mask;
+        let mut xmm_clobber_mask: u16 = ((in_xmm_mask | out_xmm_mask) & 0xFFFF) as u16;
         if asm.options.clobber_abi_c {
             clobber_mask |= PReg::CALLER_SAVED_MASK;
+            xmm_clobber_mask = 0xFFFF;
         }
 
         for (i, op) in asm.operands.iter().enumerate() {
@@ -2598,6 +2625,7 @@ impl<'a> IselCtx<'a> {
             out_gprs,
             out_xmms,
             clobber_mask,
+            xmm_clobber_mask,
         })));
     }
 }

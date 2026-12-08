@@ -2551,6 +2551,8 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
         let arr64 = types.intern(TypeShape::Array { element: u8_ty, length: 64 }, Some(SizeAlign { size: 64, align: 64 }));
         let abi = FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Ignore, c_variadic: false };
         let mut f = Function::new("simd_wide_512_dse", abi, unit_ty, types);
+        f.target_features.enable("avx512f");
+        f.target_features.enable("vpclmulqdq");
         let p_dst = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::unique(0), 0, 0, 0), ptr_u8, ValueFact::NonNull);
         let p_src = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::unique(1), 1, 0, 0), ptr_u8, ValueFact::NonNull);
         let p_key = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::unique(2), 2, 0, 0), ptr_u8, ValueFact::NonNull);
@@ -4428,6 +4430,7 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
                 is_diverging: false,
             }],
             vreg_count: 0,
+            vreg_classes: Vec::new(),
             remat_consts: HashMap::default(),
             reg_hints: HashMap::default(),
             local_frame_bytes: 0,
@@ -4435,6 +4438,11 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
             total_frame_bytes: 0,
             has_calls: false,
             rbp_as_gpr: false,
+            target_features: kfrc_cfg_ir::target_features::TargetFeatureSet::default(),
+            func_allows_avx: false,
+            ret_is_wide_vec: false,
+            max_local_slot_align: 8,
+            dynamic_realign_outgoing_bytes: 0,
         };
         let enc = encode_x86_64(&mf);
         assert!(
@@ -4488,6 +4496,7 @@ fn test_sha_aes_f16c_simd_encodings() {
             is_diverging: false,
         }],
         vreg_count: 0,
+        vreg_classes: Vec::new(),
         remat_consts: HashMap::default(),
         reg_hints: HashMap::default(),
         local_frame_bytes: 0,
@@ -4495,6 +4504,11 @@ fn test_sha_aes_f16c_simd_encodings() {
         total_frame_bytes: 0,
         has_calls: false,
         rbp_as_gpr: false,
+        target_features: kfrc_cfg_ir::target_features::TargetFeatureSet::default(),
+        func_allows_avx: false,
+        ret_is_wide_vec: false,
+        max_local_slot_align: 8,
+        dynamic_realign_outgoing_bytes: 0,
     };
     let enc = encode_x86_64(&mf);
     for (name, needle) in [
@@ -4713,6 +4727,7 @@ fn test_inline_asm_end_to_end_and_encoders() {
                         clobber_mask: (1 << (PReg::Rax as u8))
                             | (1 << (PReg::Rcx as u8))
                             | (1 << (PReg::Rdx as u8)),
+                        xmm_clobber_mask: 0,
                     })),
                     MInst::Mov {
                         dst: Reg::Phys(PReg::Rax),
@@ -4727,6 +4742,7 @@ fn test_inline_asm_end_to_end_and_encoders() {
                 is_diverging: false,
             }],
             vreg_count: 1,
+            vreg_classes: vec![kfrc_cfg_x64::wimmer::RegClass::Int],
             remat_consts: HashMap::default(),
             reg_hints: HashMap::default(),
             local_frame_bytes: 0,
@@ -4734,6 +4750,11 @@ fn test_inline_asm_end_to_end_and_encoders() {
             total_frame_bytes: 0,
             has_calls: true,
             rbp_as_gpr: false,
+            target_features: kfrc_cfg_ir::target_features::TargetFeatureSet::default(),
+            func_allows_avx: false,
+            ret_is_wide_vec: false,
+            max_local_slot_align: 8,
+            dynamic_realign_outgoing_bytes: 0,
         };
         allocate_registers(&mut mf);
         // The final `Mov { dst: Rax, src }` after `InlineAsm` must NOT read `Rax`/`Rcx`/`Rdx`!

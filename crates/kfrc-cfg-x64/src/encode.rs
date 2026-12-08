@@ -12,7 +12,7 @@ use kfrc_body::{
 };
 
 pub use crate::eval::eval_machine;
-use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg, Reg};
+use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg, Reg, XmmOperand};
 use crate::shrink_wrap::{ShrinkWrapPlan, detect_lightweight_shrink_wrap, remap_shrinkwrap_inst};
 
 /// Encode a register-allocated `MFunc` directly into x86-64 bytes + ELF relocations.
@@ -59,7 +59,11 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             )
         })
     });
-    let needs_rbp_frame = !mfunc.rbp_as_gpr && (mfunc.total_frame_bytes > 0 || uses_rbp_mem);
+    let use_vex_128 = uses_wide_vec && mfunc.func_allows_avx;
+    let emit_vzeroupper = uses_wide_vec && mfunc.func_allows_avx;
+    let use_dynamic_realign = mfunc.max_local_slot_align > 16;
+    let needs_rbp_frame =
+        use_dynamic_realign || (!mfunc.rbp_as_gpr && (mfunc.total_frame_bytes > 0 || uses_rbp_mem));
     let has_cs = !mfunc.used_callee_saved.is_empty();
     // Wave 2: Fixed-frame RSP addressing (`!needs_rbp_frame && total_frame_bytes > 0`).
     // Entry `rsp` is 8 mod 16; after pushing `cs` regs + `sub rsp, rsp_frame_sub`, `rsp` is 0 mod 16!
@@ -89,6 +93,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     // slow-path entry block so fast-path calls execute with 0 `push`/`pop` and 0 stack frame!
     let shrink_wrap: Option<ShrinkWrapPlan> = if has_prologue
         && !uses_wide_vec
+        && !use_dynamic_realign
         && mfunc.blocks.len() >= 2
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("shrink_wrap")
     {
@@ -116,9 +121,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     }
     let epilogue_bytes_est = mfunc.used_callee_saved.len()
         + usize::from(needs_rbp_frame)
+        + usize::from(use_dynamic_realign) * 4
         + usize::from(rsp_frame_sub > 0) * 4
         + usize::from(need_no_rbp_align)
-        + usize::from(uses_wide_vec) * 3
+        + usize::from(emit_vzeroupper && !mfunc.ret_is_wide_vec) * 3
         + 1;
     let share_epilogue = epilogue_bytes_est >= 3 && ret_count >= 2;
     if share_epilogue {
@@ -142,7 +148,24 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     };
 
     let emit_epilogue_body = |bytes: &mut Vec<u8>, is_tail: bool| {
-        if needs_rbp_frame {
+        if use_dynamic_realign {
+            let cs_bytes = (mfunc.used_callee_saved.len() as i32) * 8;
+            if cs_bytes == 0 {
+                emit_mov_rr(bytes, PReg::Rsp, PReg::Rbp);
+            } else {
+                emit_mem_op(
+                    bytes,
+                    true,
+                    &[0x8D],
+                    PReg::Rsp as u8,
+                    MemOp::base_disp(Reg::Phys(PReg::Rbp), -cs_bytes),
+                );
+            }
+            for &cs in mfunc.used_callee_saved.iter().rev() {
+                emit_pop(bytes, cs);
+            }
+            emit_pop(bytes, PReg::Rbp);
+        } else if needs_rbp_frame {
             for &cs in mfunc.used_callee_saved.iter().rev() {
                 emit_pop(bytes, cs);
             }
@@ -264,6 +287,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             let mut live_f = false;
             for i in (0..n_insts).rev() {
                 flags_live[i] = live_f;
+                // L32: Only clear `live_f` when the encoded instruction is GUARANTEED to overwrite
+                // ALL condition flags (CF, ZF, SF, OF, PF). In particular:
+                // - `AluRR`/`AluRI` emitted as `lea`, `inc`/`dec` (preserves CF!), `imul`, or shift-by-0 do NOT overwrite all flags.
+                // - `RotateImm`/`RotateCl`/`ShrdImm`/`BitOp`/`MulHi`/`MulWide`/`InlineAsm` may preserve some or all flags!
                 match block_insts[i] {
                     MInst::CMov { .. }
                     | MInst::SetCc { .. }
@@ -277,24 +304,47 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     | MInst::TestRI { .. }
                     | MInst::CmpRM { .. }
                     | MInst::CmpMI { .. }
-                    | MInst::AluRR { .. }
-                    | MInst::AluRI { .. }
                     | MInst::AluRM { .. }
                     | MInst::AddCarry { .. }
                     | MInst::AluOverflow { .. }
-                    | MInst::RotateImm { .. }
-                    | MInst::RotateCl { .. }
-                    | MInst::ShrdImm { .. }
                     | MInst::UnaryNeg { .. }
-                    | MInst::Div { .. }
-                    | MInst::MulHi { .. }
-                    | MInst::MulWide { .. }
-                    | MInst::BitOp { .. }
                     | MInst::CallDirect { .. }
-                    | MInst::CallIndirect { .. }
-                    | MInst::InlineAsm { .. }
-                    | MInst::FloatCmpXmm { .. } => {
+                    | MInst::CallIndirect { .. } => {
                         live_f = false;
+                    }
+                    MInst::AluRR {
+                        op, dst, lhs, rhs, ..
+                    } => {
+                        let uses_lea = op == AluOp::Add
+                            && dst != lhs
+                            && dst != rhs
+                            && lhs != Reg::Phys(PReg::Rsp)
+                            && rhs != Reg::Phys(PReg::Rsp);
+                        if !uses_lea
+                            && matches!(
+                                op,
+                                AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                            )
+                        {
+                            live_f = false;
+                        }
+                    }
+                    MInst::AluRI {
+                        op, dst, lhs, imm, ..
+                    } => {
+                        let uses_lea = (op == AluOp::Add && dst != lhs && imm != 0)
+                            || (op == AluOp::Sub && dst != lhs && imm != i32::MIN && imm != 0);
+                        let uses_inc_dec =
+                            matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
+                        if !uses_lea
+                            && !uses_inc_dec
+                            && matches!(
+                                op,
+                                AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                            )
+                        {
+                            live_f = false;
+                        }
                     }
                     _ => {}
                 }
@@ -313,7 +363,23 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         let mut rets_seen = 0usize;
 
         let emit_prologue_body = |bytes: &mut Vec<u8>| {
-            if needs_rbp_frame {
+            if use_dynamic_realign {
+                emit_push(bytes, PReg::Rbp);
+                emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
+                for &cs in &mfunc.used_callee_saved {
+                    emit_push(bytes, cs);
+                }
+                emit_alu_ri_w(
+                    bytes,
+                    true,
+                    4,
+                    PReg::Rsp,
+                    -(mfunc.max_local_slot_align as i32),
+                );
+                if mfunc.total_frame_bytes > 0 {
+                    emit_sub_rsp_imm(bytes, mfunc.total_frame_bytes as i32);
+                }
+            } else if needs_rbp_frame {
                 emit_push(bytes, PReg::Rbp);
                 emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
                 if aligned_frame_sub_bytes > 0 {
@@ -921,6 +987,10 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         emit_rex(&mut bytes, true, d as u8, 0, d as u8);
                         bytes.push(0x8D);
                         bytes.push(modrm(2, d as u8, d as u8));
+                        // L31: When `d` is `r12` or `rsp` (`(d & 7) == 4`), ModRM rm=4 requires SIB `0x24`!
+                        if ((d as u8) & 7) == 4 {
+                            bytes.push(0x24);
+                        }
                         let patch = bytes.len() as u64;
                         bytes.extend_from_slice(&0i32.to_le_bytes());
                         relocations.push(CodeRelocation {
@@ -944,8 +1014,12 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         });
                     }
                 }
-                MInst::CallDirect { symbol, .. } => {
-                    if uses_wide_vec {
+                MInst::CallDirect {
+                    symbol,
+                    has_wide_vec_arg,
+                    ..
+                } => {
+                    if emit_vzeroupper && !*has_wide_vec_arg {
                         bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
                     }
                     bytes.push(0xE8);
@@ -958,8 +1032,12 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         kind: CodeRelocationKind::Call,
                     });
                 }
-                MInst::TailCallDirect { symbol, .. } => {
-                    if uses_wide_vec {
+                MInst::TailCallDirect {
+                    symbol,
+                    has_wide_vec_arg,
+                    ..
+                } => {
+                    if emit_vzeroupper && !*has_wide_vec_arg {
                         bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
                     }
                     if Some(bi) != fast_no_epilogue_bi {
@@ -975,8 +1053,12 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         kind: CodeRelocationKind::Call,
                     });
                 }
-                MInst::CallIndirect { target, .. } => {
-                    if uses_wide_vec {
+                MInst::CallIndirect {
+                    target,
+                    has_wide_vec_arg,
+                    ..
+                } => {
+                    if emit_vzeroupper && !*has_wide_vec_arg {
                         bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
                     }
                     let t = phys(*target);
@@ -1063,7 +1145,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                         if share_epilogue {
                             label_offsets.insert(SHARED_EPILOGUE_LABEL, bytes.len());
                         }
-                        if uses_wide_vec {
+                        if emit_vzeroupper && !mfunc.ret_is_wide_vec {
                             bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
                         }
                         emit_epilogue_body(&mut bytes, false);
@@ -1447,7 +1529,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     bytes.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
                 }
                 MInst::MovToXmm { xmm, src, is_f32 } => {
-                    if uses_wide_vec {
+                    if use_vex_128 {
                         emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x6E, *xmm, 0, phys(*src) as u8);
                     } else {
                         emit_mov_xmm_from_gpr(&mut bytes, *xmm, phys(*src), *is_f32);
@@ -1455,7 +1537,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 }
                 MInst::MovHiToXmm { xmm, src } => {
                     let sc = if *xmm == 2 { 15 } else { 2 };
-                    if uses_wide_vec {
+                    if use_vex_128 {
                         emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x6E, sc, 0, phys(*src) as u8);
                         emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6C, *xmm, *xmm, sc);
                     } else {
@@ -1464,7 +1546,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     }
                 }
                 MInst::MovFromXmm { dst, xmm, is_f32 } => {
-                    if uses_wide_vec {
+                    if use_vex_128 {
                         emit_vex_rr(&mut bytes, 1, 1, u8::from(!*is_f32), 0, 0x7E, *xmm, 0, phys(*dst) as u8);
                     } else {
                         emit_mov_gpr_from_xmm(&mut bytes, phys(*dst), *xmm, *is_f32);
@@ -1472,7 +1554,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 }
                 MInst::MovHiFromXmm { dst, xmm } => {
                     let sc = if *xmm == 2 { 15 } else { 2 };
-                    if uses_wide_vec {
+                    if use_vex_128 {
                         emit_vex_rr(&mut bytes, 1, 0, 0, 0, 0x12, sc, sc, *xmm);
                         emit_vex_rr(&mut bytes, 1, 1, 1, 0, 0x7E, sc, 0, phys(*dst) as u8);
                     } else {
@@ -1482,15 +1564,63 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 }
                 MInst::MovXmm { dst, src } => {
                     if *dst != *src {
-                        if uses_wide_vec {
+                        if use_vex_128 {
                             emit_vex_rr(&mut bytes, 1, 1, 0, 0, 0x6F, *dst, 0, *src);
                         } else {
                             emit_sse_rr(&mut bytes, 0x66, &[0x0F, 0x6F], *dst, *src);
                         }
                     }
                 }
+                MInst::LoadFloat { dst, mem, is_f32 } => {
+                    let x = match *dst {
+                        XmmOperand::Phys(r) => r.0,
+                        XmmOperand::Virt(v) => {
+                            panic!("unallocated virtual XMM register {v:?} reached x86-64 encoder")
+                        }
+                    };
+                    if use_vex_128 {
+                        emit_vex_mem(
+                            &mut bytes,
+                            1,
+                            if *is_f32 { 2 } else { 3 },
+                            0,
+                            0,
+                            0x10,
+                            x,
+                            0,
+                            *mem,
+                        );
+                    } else {
+                        bytes.push(if *is_f32 { 0xF3 } else { 0xF2 });
+                        emit_mem_op(&mut bytes, false, &[0x0F, 0x10], x, *mem);
+                    }
+                }
+                MInst::StoreFloat { src, mem, is_f32 } => {
+                    let x = match *src {
+                        XmmOperand::Phys(r) => r.0,
+                        XmmOperand::Virt(v) => {
+                            panic!("unallocated virtual XMM register {v:?} reached x86-64 encoder")
+                        }
+                    };
+                    if use_vex_128 {
+                        emit_vex_mem(
+                            &mut bytes,
+                            1,
+                            if *is_f32 { 2 } else { 3 },
+                            0,
+                            0,
+                            0x11,
+                            x,
+                            0,
+                            *mem,
+                        );
+                    } else {
+                        bytes.push(if *is_f32 { 0xF3 } else { 0xF2 });
+                        emit_mem_op(&mut bytes, false, &[0x0F, 0x11], x, *mem);
+                    }
+                }
                 MInst::LoadXmm128 { xmm, mem } => {
-                    if uses_wide_vec {
+                    if use_vex_128 {
                         // VEX.128.F3.0F.WIG 6F /r: vmovdqu xmm, [mem] (avoids 70-cycle AVX-SSE stall!)
                         emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x6F, *xmm, 0, *mem);
                     } else {
@@ -1499,7 +1629,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                     }
                 }
                 MInst::StoreXmm128 { mem, xmm } => {
-                    if uses_wide_vec {
+                    if use_vex_128 {
                         // VEX.128.F3.0F.WIG 7F /r: vmovdqu [mem], xmm (avoids 70-cycle AVX-SSE stall!)
                         emit_vex_mem(&mut bytes, 1, 2, 0, 0, 0x7F, *xmm, 0, *mem);
                     } else {
@@ -2538,7 +2668,7 @@ fn emit_simd_wide_xmm(
                 emit_512(3, 1, 0, 0x44);
                 bytes.push(0x11);
             }
-            _ => unreachable!("unsupported 512-bit SimdWide op: {op:?}"),
+            _ => panic!("illegal 512-bit SimdWide op reached x86-64 encoder: {op:?}"),
         }
         return;
     }
@@ -2570,19 +2700,46 @@ fn emit_simd_wide_xmm(
         Simd128Op::CmpGtS8 => emit_256(1, 1, 0, 1, 0x64),
         Simd128Op::CmpGtS16 => emit_256(1, 1, 0, 1, 0x65),
         Simd128Op::CmpGtS32 => emit_256(1, 1, 0, 1, 0x66),
-        Simd128Op::CmpLtS8 => emit_vex_rr(bytes, 1, 1, 0, 1, 0x64, dst, rhs, lhs),
-        Simd128Op::CmpLtS16 => emit_vex_rr(bytes, 1, 1, 0, 1, 0x65, dst, rhs, lhs),
-        Simd128Op::CmpLtS32 => emit_vex_rr(bytes, 1, 1, 0, 1, 0x66, dst, rhs, lhs),
+        Simd128Op::CmpLtS8 => {
+            assert!(
+                rhs_mem.is_none(),
+                "CmpLtS8 cannot fuse rhs_mem directly into vpcmpgtb"
+            );
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x64, dst, rhs, lhs);
+        }
+        Simd128Op::CmpLtS16 => {
+            assert!(
+                rhs_mem.is_none(),
+                "CmpLtS16 cannot fuse rhs_mem directly into vpcmpgtw"
+            );
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x65, dst, rhs, lhs);
+        }
+        Simd128Op::CmpLtS32 => {
+            assert!(
+                rhs_mem.is_none(),
+                "CmpLtS32 cannot fuse rhs_mem directly into vpcmpgtd"
+            );
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x66, dst, rhs, lhs);
+        }
         Simd128Op::CmpGtU8 => {
             // Pure-VEX unsigned `lhs > rhs`: `!(max_u8(lhs, rhs) == rhs)` using scratch `ymm0`
             // (never aliases `rhs` in `{1, 2..15}` or `dst` in `2..15`!).
-            debug_assert!(rhs != 0 && dst != 0);
-            emit_vex_rr(bytes, 1, 1, 0, 1, 0xDE, 0, lhs, rhs);
-            emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, 0, 0, rhs);
+            debug_assert!(dst != 0 && (rhs_mem.is_some() || rhs != 0));
+            if let Some(mem) = rhs_mem {
+                emit_vex_mem(bytes, 1, 1, 0, 1, 0xDE, 0, lhs, mem);
+                emit_vex_mem(bytes, 1, 1, 0, 1, 0x74, 0, 0, mem);
+            } else {
+                emit_vex_rr(bytes, 1, 1, 0, 1, 0xDE, 0, lhs, rhs);
+                emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, 0, 0, rhs);
+            }
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x74, dst, dst, dst);
             emit_vex_rr(bytes, 1, 1, 0, 1, 0xEF, dst, dst, 0);
         }
         Simd128Op::CmpLtU8 => {
+            assert!(
+                rhs_mem.is_none(),
+                "CmpLtU8 cannot fuse rhs_mem directly into vpmaxub(rhs, lhs)"
+            );
             // Pure-VEX unsigned `lhs < rhs`: `!(max_u8(rhs, lhs) == lhs)` using scratch `ymm1`
             // (never aliases `lhs` in `{0, 2..15}` or `dst` in `2..15`!).
             debug_assert!(lhs != 1 && dst != 1);
@@ -2646,7 +2803,7 @@ fn emit_simd_wide_xmm(
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x73, 2, dst, lhs);
             bytes.push(imm);
         }
-        _ => unreachable!("unsupported 256-bit SimdWide op: {op:?}"),
+        _ => panic!("illegal 256-bit SimdWide op reached x86-64 encoder: {op:?}"),
     }
 }
 

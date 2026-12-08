@@ -727,7 +727,7 @@ fn vector_recolor_respects_partial_call_clobbers() {
     use OperandKind::{Def, Use};
     let mut f = RaFunc::default();
     let scalar = f.new_vreg(RegClass::Float);
-    let vector = f.new_vreg(RegClass::Vector);
+    let vector = f.new_vreg(RegClass::Vec128);
     let (caller, partial, full) = (PReg(64), PReg(65), PReg(66));
     let env = RegEnv {
         allocatable: [vec![], vec![caller, partial, full]],
@@ -759,7 +759,7 @@ fn vector_recolor_respects_partial_call_clobbers() {
 fn recoloring_does_not_add_vector_cycle_spills() {
     use OperandKind::{Def, Use};
     let mut f = RaFunc::default();
-    let [a, b, x, y] = std::array::from_fn(|_| f.new_vreg(RegClass::Vector));
+    let [a, b, x, y] = std::array::from_fn(|_| f.new_vreg(RegClass::Vec128));
     let (r0, r1, r2) = (PReg(64), PReg(65), PReg(66));
     let env = RegEnv {
         allocatable: [vec![], vec![r0, r1, r2]],
@@ -798,8 +798,8 @@ fn recoloring_does_not_add_vector_cycle_spills() {
     assert_eq!(
         edits,
         [
-            Edit { gap: jump, from: Loc::Reg(r0), to: Loc::Reg(r1), class: RegClass::Vector },
-            Edit { gap: jump, from: Loc::Reg(r2), to: Loc::Reg(r0), class: RegClass::Vector },
+            Edit { gap: jump, from: Loc::Reg(r0), to: Loc::Reg(r1), class: RegClass::Vec128 },
+            Edit { gap: jump, from: Loc::Reg(r2), to: Loc::Reg(r0), class: RegClass::Vec128 },
         ],
     );
 }
@@ -1099,7 +1099,7 @@ fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
     let k = 2 + rng.below(5) as usize;
     // Block-parameter classes (state values), fixed per program.
     let pclass: Vec<RegClass> =
-        (0..k).map(|_| if rng.below(3) == 0 { RegClass::Float } else { RegClass::Vector }).collect();
+        (0..k).map(|_| if rng.below(3) == 0 { RegClass::Float } else { RegClass::Vec128 }).collect();
     let nmain = 2 + rng.below(5) as usize;
     let exit = 3 * nmain as u32;
     let mut params: Vec<Vec<VReg>> = Vec::new();
@@ -1171,7 +1171,7 @@ fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
         };
         if b == 0 {
             for _ in 0..rng.below(8) {
-                let c = if rng.below(2) == 0 { RegClass::Float } else { RegClass::Vector };
+                let c = if rng.below(2) == 0 { RegClass::Float } else { RegClass::Vec128 };
                 let v = new_val(&mut f, &mut insts, &mut rng, c);
                 globals.push(v);
                 avail.push(v);
@@ -1184,7 +1184,7 @@ fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
         } else {
             params[b][0]
         };
-        for c in [RegClass::Float, RegClass::Vector] {
+        for c in [RegClass::Float, RegClass::Vec128] {
             if !avail.iter().any(|v| f.vreg_class[v.index()] == c) {
                 let v = new_val(&mut f, &mut insts, &mut rng, c);
                 avail.push(v);
@@ -1199,7 +1199,7 @@ fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
         for _ in 0..rng.below(16) {
             match rng.below(10) {
                 0 => {
-                    let c = if rng.below(2) == 0 { RegClass::Float } else { RegClass::Vector };
+                    let c = if rng.below(2) == 0 { RegClass::Float } else { RegClass::Vec128 };
                     let v = new_val(&mut f, &mut insts, &mut rng, c);
                     avail.push(v);
                 }
@@ -1276,7 +1276,7 @@ fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
 }
 
 fn vconst(c: RegClass, x: u64) -> (u64, u64) {
-    (x, if c == RegClass::Vector { x.rotate_left(17) ^ 0x0123_4567_89ab_cdef } else { 0 })
+    (x, if c == RegClass::Vec128 { x.rotate_left(17) ^ 0x0123_4567_89ab_cdef } else { 0 })
 }
 
 fn vcall(x: (u64, u64)) -> (u64, u64) {
@@ -1298,13 +1298,13 @@ fn run_vec_ref(p: &VProg) -> Vec<u64> {
                 VI::Const(d, c) => vals[d.index()] = vconst(cls(d), c),
                 VI::Op(d, a, x, k) => {
                     let (va, vx) = (vals[a.index()], vals[x.index()]);
-                    let hi = if cls(d) == RegClass::Vector { op(va.1, vx.1, k) } else { 0 };
+                    let hi = if cls(d) == RegClass::Vec128 { op(va.1, vx.1, k) } else { 0 };
                     vals[d.index()] = (op(va.0, vx.0, k), hi);
                 }
                 VI::Mov(d, a) => vals[d.index()] = vals[a.index()],
                 VI::Out(a) => {
                     out.push(vals[a.index()].0);
-                    if cls(a) == RegClass::Vector {
+                    if cls(a) == RegClass::Vec128 {
                         out.push(vals[a.index()].1);
                     }
                 }
@@ -1312,7 +1312,7 @@ fn run_vec_ref(p: &VProg) -> Vec<u64> {
                 VI::ToPreg(_, v) => abi = vals[v.index()],
                 VI::CallP(..) => abi = vcall(abi),
                 VI::FromPreg(v, _) => {
-                    vals[v.index()] = if cls(v) == RegClass::Vector { abi } else { (abi.0, 0) };
+                    vals[v.index()] = if cls(v) == RegClass::Vec128 { abi } else { (abi.0, 0) };
                 }
                 VI::CondBr(a) => {
                     let s = f.block_succs(b);
@@ -1351,7 +1351,7 @@ fn run_vec_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
             let mut ei = o.edits.partition_point(|e| e.gap < i);
             while ei < o.edits.len() && o.edits[ei].gap == i {
                 let e = o.edits[ei];
-                let wide = e.class == RegClass::Vector;
+                let wide = e.class == RegClass::Vec128;
                 let slot = |s: u32| {
                     assert!(!wide || s % 2 == 0, "vector spill slot {s} not 16-byte aligned");
                     assert!((s + wide as u32) < o.num_spill_slots, "slot {s} out of the spill area");
@@ -1361,7 +1361,7 @@ fn run_vec_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
                     Loc::Reg(r) => regs[r.index()],
                     Loc::Stack(s) => (stack[slot(s)], if wide { stack[slot(s) + 1] } else { 0 }),
                     Loc::Scratch => {
-                        assert!(!wide, "128-bit value moved through the 64-bit scratch");
+                        assert!(!e.class.is_bank1(), "Bank-1 value moved through the GPR scratch");
                         (scratch, 0)
                     }
                     Loc::Remat(v) => (consts[&v], 0),
@@ -1376,7 +1376,7 @@ fn run_vec_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
                         }
                     }
                     Loc::Scratch => {
-                        assert!(!wide, "128-bit value moved through the 64-bit scratch");
+                        assert!(!e.class.is_bank1(), "Bank-1 value moved through the GPR scratch");
                         scratch = v.0
                     }
                     Loc::Remat(_) | Loc::RematBase(_, _) => panic!("move into a remat location"),
@@ -1396,24 +1396,24 @@ fn run_vec_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
             match p.insts[i as usize] {
                 VI::Const(d, c) => {
                     let v = vconst(cls(d), c);
-                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { (v.0, rng.next()) };
+                    regs[al(0)] = if cls(d) == RegClass::Vec128 { v } else { (v.0, rng.next()) };
                 }
                 VI::Op(d, _, _, k) => {
                     let (va, vx) = (regs[al(1)], regs[al(2)]);
-                    let hi = if cls(d) == RegClass::Vector { op(va.1, vx.1, k) } else { rng.next() };
+                    let hi = if cls(d) == RegClass::Vec128 { op(va.1, vx.1, k) } else { rng.next() };
                     regs[al(0)] = (op(va.0, vx.0, k), hi);
                 }
                 VI::Mov(d, _) | VI::FromPreg(d, _) => {
                     let v = regs[al(1)];
-                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { (v.0, rng.next()) };
+                    regs[al(0)] = if cls(d) == RegClass::Vec128 { v } else { (v.0, rng.next()) };
                 }
                 VI::ToPreg(_, a) => {
                     let v = regs[al(1)];
-                    regs[al(0)] = if cls(a) == RegClass::Vector { v } else { (v.0, rng.next()) };
+                    regs[al(0)] = if cls(a) == RegClass::Vec128 { v } else { (v.0, rng.next()) };
                 }
                 VI::Out(a) => {
                     out.push(regs[al(0)].0);
-                    if cls(a) == RegClass::Vector {
+                    if cls(a) == RegClass::Vec128 {
                         out.push(regs[al(0)].1);
                     }
                 }
@@ -1449,7 +1449,7 @@ fn random_vector_programs() {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\n{}", listing.join("\n"), ra.dump());
         }
-        if ra.vector_scratch_slot != NONE {
+        if ra.bank1_scratch_slot.iter().any(|&s| s != NONE) {
             vector_cycle_slots += 1;
         }
         let want = run_vec_ref(&p);
@@ -1791,7 +1791,7 @@ fn spill_slots_share_places_unless_both_are_needed() {
 fn spill_slot_places_keep_pairs_and_vector_alignment() {
     let (f, allocs) = edit_func(&[(&[N; 6], &[])]);
     let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
-    let wide = |gap, from, to| Edit { gap, from, to, class: RegClass::Vector };
+    let wide = |gap, from, to| Edit { gap, from, to, class: RegClass::Vec128 };
     let (r, s) = (|n| Loc::Reg(PReg(n)), Loc::Stack);
     // Slots 2 and 9 are stored and reloaded together: neighbours, and the
     // moves in the order of their places.
@@ -1968,14 +1968,14 @@ fn calls_keep_scalars_in_partially_saved_registers() {
     let mut e = env(5);
     e.partially_saved.insert(PReg(FB));
     let v = Loc::Reg(PReg(FB));
-    for (class, gone) in [(RegClass::Float, true), (RegClass::Vector, false)] {
+    for (class, gone) in [(RegClass::Float, true), (RegClass::Vec128, false)] {
         let edits = vec![Edit { gap: 0, from: v, to: Loc::Stack(0), class }, Edit { gap: 2, from: Loc::Stack(0), to: v, class }];
         assert_eq!(forwarded(&f, &e, &allocs, edits).len(), if gone { 1 } else { 2 });
     }
     // The store of such a value moves past the call to the way that reads
     // it; that of a vector stays.
     let (f, allocs) = edit_func(&[(&[N, (None, &[0]), N], &[1, 2]), (&[N, N], &[3]), (&[N], &[3]), (&[N], &[])]);
-    for (class, gap) in [(RegClass::Float, 3), (RegClass::Vector, 1)] {
+    for (class, gap) in [(RegClass::Float, 3), (RegClass::Vec128, 1)] {
         let edits = vec![Edit { gap: 1, from: v, to: Loc::Stack(0), class }, Edit { gap: 4, from: Loc::Stack(0), to: v, class }];
         let mut o = RaOutput { allocs: allocs.clone(), edits, num_spill_slots: 2, ..Default::default() };
         sink_spill_stores(&f, &e, &mut o);
@@ -2416,4 +2416,399 @@ fn non_commuting_reuse_avoids_rm_in_hints_and_recolor() {
     );
     let o_tight = alloc_checked(&tight, &env(2));
     assert_eq!(o_tight.num_spill_slots, 0, "tight fallback should reuse rm instead of spilling: {:?}", o_tight.edits);
+}
+
+#[test]
+fn multi_width_bank1_random_stress_and_cycles() {
+    // Full 5-class stress test: Int (1u) + Float (1u) + Vec128 (2u) + Vec256 (4u) + Vec512 (8u),
+    // verifying lane-exact semantics, 16B alignment for all vector buckets, zero Loc::Scratch on
+    // Bank 1, and zero overlapping/out-of-bounds spill slots across randomized CFGs and calls.
+    fn lane_const(c: RegClass, x: u64) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let u = c.slot_units() as usize;
+        for (i, slot) in out.iter_mut().take(u).enumerate() {
+            *slot = x.rotate_left((i as u32) * 11)
+                ^ (0x0123_4567_89ab_cdef_u64.wrapping_mul(i as u64 + 1));
+        }
+        out
+    }
+    fn lane_op(c: RegClass, a: [u64; 8], b: [u64; 8], k: u8) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let u = c.slot_units() as usize;
+        for i in 0..u {
+            out[i] = op(a[i], b[i], k);
+        }
+        out
+    }
+
+    let bank1_classes = [RegClass::Float, RegClass::Vec128, RegClass::Vec256, RegClass::Vec512];
+    for seed in 0..seeds(60) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95);
+        let nf = 3 + rng.below(5) as usize; // tight Bank-1 reg counts (3..=7) force heavy spilling & cycles
+        let (env, clob_set, partial) = venv(nf);
+        let nmain = 2 + rng.below(6) as usize;
+        let mut f = RaFunc::default();
+        let mut insts: Vec<VI> = Vec::new();
+        let emit = |f: &mut RaFunc, insts: &mut Vec<VI>, t: VI| {
+            let s = f.operands.len() as u32;
+            let mut cl = NO_CLOBBER;
+            let mut flags = 0u8;
+            match t {
+                VI::Const(d, _) => f.operands.push(Operand::new(d.into(), OperandKind::Def)),
+                VI::Op(d, a, b, _) => {
+                    f.operands.push(Operand::new(d.into(), OperandKind::Def));
+                    f.operands.push(Operand::new(a.into(), OperandKind::Use));
+                    f.operands.push(Operand::new(b.into(), OperandKind::Use));
+                }
+                VI::Mov(d, a) => {
+                    f.operands.push(Operand::new(d.into(), OperandKind::Def));
+                    f.operands.push(Operand::new(a.into(), OperandKind::Use));
+                    flags = INST_IS_MOVE;
+                }
+                VI::Out(a) | VI::CondBr(a) => {
+                    f.operands.push(Operand::new(a.into(), OperandKind::Use))
+                }
+                VI::Call => cl = f.add_clobber_set(clob_set),
+                VI::Jump | VI::Ret => {}
+                VI::ToPreg(..) | VI::CallP(..) | VI::FromPreg(..) => unreachable!(),
+            }
+            f.add_inst(s, flags, cl);
+            insts.push(t);
+        };
+        let mut params: Vec<Vec<VReg>> = Vec::new();
+        for b in 0..=nmain {
+            let mut ps = Vec::new();
+            if b > 0 {
+                ps.push(f.new_vreg(RegClass::Int));
+                for _ in 0..(2 + rng.below(6) as usize) {
+                    let c = bank1_classes[rng.below(bank1_classes.len() as u64) as usize];
+                    ps.push(f.new_vreg(c));
+                }
+            }
+            params.push(ps);
+        }
+        for b in 0..=nmain {
+            f.begin_block();
+            for &p in &params[b] {
+                f.add_param(p);
+            }
+            let mut defs = params[b].clone();
+            if b == 0 {
+                let cnt = f.new_vreg(RegClass::Int);
+                emit(&mut f, &mut insts, VI::Const(cnt, 2 + rng.below(4)));
+                defs.push(cnt);
+                for &c in &bank1_classes {
+                    let v = f.new_vreg(c);
+                    emit(&mut f, &mut insts, VI::Const(v, rng.next()));
+                    defs.push(v);
+                }
+            } else {
+                for _ in 0..(4 + rng.below(10) as usize) {
+                    let r = rng.below(10);
+                    if r < 2 {
+                        let c = bank1_classes[rng.below(bank1_classes.len() as u64) as usize];
+                        let v = f.new_vreg(c);
+                        emit(&mut f, &mut insts, VI::Const(v, rng.next()));
+                        defs.push(v);
+                    } else if r < 3 {
+                        emit(&mut f, &mut insts, VI::Call);
+                    } else {
+                        let c = bank1_classes[rng.below(bank1_classes.len() as u64) as usize];
+                        let same: Vec<VReg> =
+                            defs.iter().copied().filter(|&v| f.vreg_class[v.index()] == c).collect();
+                        if same.is_empty() {
+                            let v = f.new_vreg(c);
+                            emit(&mut f, &mut insts, VI::Const(v, rng.next()));
+                            defs.push(v);
+                        } else {
+                            let a = same[rng.below(same.len() as u64) as usize];
+                            let x = same[rng.below(same.len() as u64) as usize];
+                            let d = f.new_vreg(c);
+                            let k = rng.below(3) as u8;
+                            emit(&mut f, &mut insts, VI::Op(d, a, x, k));
+                            defs.push(d);
+                        }
+                    }
+                }
+            }
+            if b < nmain {
+                let mut args = Vec::new();
+                for &p in &params[b + 1] {
+                    let c = f.vreg_class[p.index()];
+                    let same: Vec<VReg> =
+                        defs.iter().copied().filter(|&v| f.vreg_class[v.index()] == c).collect();
+                    let arg = if same.is_empty() {
+                        let v = f.new_vreg(c);
+                        emit(&mut f, &mut insts, VI::Const(v, rng.next()));
+                        defs.push(v);
+                        v
+                    } else {
+                        same[rng.below(same.len() as u64) as usize]
+                    };
+                    args.push(arg);
+                }
+                emit(&mut f, &mut insts, VI::Jump);
+                f.add_succ(b as u32 + 1);
+                for a in args {
+                    f.add_arg(a);
+                }
+            } else {
+                for &v in &defs {
+                    if f.vreg_class[v.index()].is_bank1() {
+                        emit(&mut f, &mut insts, VI::Out(v));
+                    }
+                }
+                emit(&mut f, &mut insts, VI::Ret);
+            }
+        }
+        let mut ra = RegAllocator::new();
+        let mut o = RaOutput::default();
+        ra.run(&f, &env, &mut o).expect("multi-width allocation failed");
+
+        // Reference execution
+        let cls = |v: VReg| f.vreg_class[v.index()];
+        let mut vals = vec![[0u64; 8]; f.vreg_class.len()];
+        let mut ref_out = Vec::new();
+        let mut b = 0usize;
+        loop {
+            let bl = f.blocks[b];
+            let mut next = None;
+            for i in bl.inst_start..bl.inst_end {
+                match insts[i as usize] {
+                    VI::Const(d, c) => vals[d.index()] = lane_const(cls(d), c),
+                    VI::Op(d, a, x, k) => {
+                        vals[d.index()] = lane_op(cls(d), vals[a.index()], vals[x.index()], k)
+                    }
+                    VI::Mov(d, a) => vals[d.index()] = vals[a.index()],
+                    VI::Out(a) => {
+                        let u = cls(a).slot_units() as usize;
+                        ref_out.extend_from_slice(&vals[a.index()][..u]);
+                    }
+                    VI::Call => {}
+                    VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                    VI::Ret => break,
+                    _ => unreachable!(),
+                }
+            }
+            let Some(nb) = next else { break };
+            let args: Vec<[u64; 8]> = f.block_args(b).iter().map(|a| vals[a.index()]).collect();
+            for (p, v) in f.block_params(nb).iter().zip(args) {
+                vals[p.index()] = v;
+            }
+            b = nb;
+        }
+
+        // Allocated execution
+        let mut regs = [[0xdead_beef_u64; 8]; 128];
+        let mut stack = vec![0xbad_u64; o.num_spill_slots as usize];
+        let mut scratch = 0u64;
+        let mut got_out = Vec::new();
+        let mut b = 0usize;
+        let mut clob_rng = Rng(seed | 1);
+        loop {
+            let bl = f.blocks[b];
+            let mut next = None;
+            for i in bl.inst_start..bl.inst_end {
+                let mut ei = o.edits.partition_point(|e| e.gap < i);
+                while ei < o.edits.len() && o.edits[ei].gap == i {
+                    let e = o.edits[ei];
+                    let units = e.class.slot_units();
+                    let check_slot = |s: u32| {
+                        assert!(
+                            units == 1 || s.is_multiple_of(2),
+                            "vector slot {s} (units={units}) not 16B aligned"
+                        );
+                        assert!(
+                            s + units <= o.num_spill_slots,
+                            "slot {s}+{units} out of spill area {}",
+                            o.num_spill_slots
+                        );
+                        s as usize
+                    };
+                    let v = match e.from {
+                        Loc::Reg(r) => regs[r.index()],
+                        Loc::Stack(s) => {
+                            let s = check_slot(s);
+                            let mut buf = [0u64; 8];
+                            buf[..units as usize].copy_from_slice(&stack[s..s + units as usize]);
+                            buf
+                        }
+                        Loc::Scratch => {
+                            assert!(
+                                !e.class.is_bank1(),
+                                "Bank-1 edit must never use GPR Loc::Scratch: {e:?}"
+                            );
+                            [scratch, 0, 0, 0, 0, 0, 0, 0]
+                        }
+                        Loc::Remat(_) | Loc::RematBase(_, _) => panic!("unexpected remat in test"),
+                    };
+                    match e.to {
+                        Loc::Reg(r) => {
+                            regs[r.index()] = [clob_rng.next(); 8];
+                            regs[r.index()][..units as usize]
+                                .copy_from_slice(&v[..units as usize]);
+                        }
+                        Loc::Stack(s) => {
+                            let s = check_slot(s);
+                            stack[s..s + units as usize].copy_from_slice(&v[..units as usize]);
+                        }
+                        Loc::Scratch => {
+                            assert!(
+                                !e.class.is_bank1(),
+                                "Bank-1 edit must never write GPR Loc::Scratch: {e:?}"
+                            );
+                            scratch = v[0];
+                        }
+                        Loc::Remat(_) | Loc::RematBase(_, _) => panic!("move into remat"),
+                    }
+                    ei += 1;
+                }
+                let ri = f.insts[i as usize];
+                let al = |k: usize| o.allocs[ri.op_start as usize + k].index();
+                match insts[i as usize] {
+                    VI::Const(d, c) => regs[al(0)] = lane_const(cls(d), c),
+                    VI::Op(d, _, _, k) => {
+                        regs[al(0)] = lane_op(cls(d), regs[al(1)], regs[al(2)], k)
+                    }
+                    VI::Mov(d, _) => {
+                        let u = cls(d).slot_units() as usize;
+                        let src = regs[al(1)];
+                        regs[al(0)][..u].copy_from_slice(&src[..u]);
+                    }
+                    VI::Out(a) => {
+                        let u = cls(a).slot_units() as usize;
+                        got_out.extend_from_slice(&regs[al(0)][..u]);
+                    }
+                    VI::Call => {
+                        for r in clob_set.iter() {
+                            regs[r.index()] = [clob_rng.next(); 8];
+                        }
+                        for r in partial.iter() {
+                            for lane in 1..8 {
+                                regs[r.index()][lane] = clob_rng.next();
+                            }
+                        }
+                    }
+                    VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                    VI::Ret => break,
+                    _ => unreachable!(),
+                }
+            }
+            let Some(nb) = next else { break };
+            b = nb;
+        }
+        assert_eq!(got_out, ref_out, "multi-width mismatch on seed={seed} nf={nf}");
+    }
+}
+
+#[test]
+fn color_spill_slots_four_bucket_fallback_and_mixed_cycles() {
+    // Exercise the >MAX_CELLS (1024) fallback path in `color_spill_slots` with all 4 width buckets
+    // (`1u`, `2u`, `4u`, `8u`), verifying zero slot overlap and valid 16B alignment for b >= 1.
+    let mut f = RaFunc::default();
+    f.begin_block();
+    f.add_inst(0, 0, NO_CLOBBER);
+
+    let classes = [RegClass::Int, RegClass::Float, RegClass::Vec128, RegClass::Vec256, RegClass::Vec512];
+    let mut out = RaOutput::default();
+    let mut cursor = 0u32;
+    for i in 0..1040u32 {
+        let c = classes[(i as usize) % classes.len()];
+        let u = c.slot_units();
+        if u > 1 {
+            cursor = cursor.next_multiple_of(2);
+        }
+        out.edits.push(Edit { gap: 0, from: Loc::Reg(PReg(0)), to: Loc::Stack(cursor), class: c });
+        cursor += u;
+    }
+    out.num_spill_slots = cursor;
+    color_spill_slots(&f, &[1], &mut out);
+
+    // Every remapped slot must be in bounds, 2-unit aligned for vectors, and occupy disjoint units.
+    let mut occupied = vec![false; out.num_spill_slots as usize];
+    for e in &out.edits {
+        let Loc::Stack(s) = e.to else { panic!("expected stack loc") };
+        let u = e.class.slot_units();
+        assert!(u == 1 || s.is_multiple_of(2), "fallback slot {s} (u={u}) misaligned");
+        assert!(s + u <= out.num_spill_slots);
+        for k in s..s + u {
+            assert!(!occupied[k as usize], "fallback slot unit {k} overlapped!");
+            occupied[k as usize] = true;
+        }
+    }
+
+    // Simultaneous Bank-1 swap cycles across all 4 Bank-1 width buckets (Float/Vec128/Vec256/Vec512)
+    // in a single function using only 2 Bank-1 physical registers (forcing Loc::Scratch -> per-bucket
+    // stack scratch slots without triggering color_spill_slots mixed-width collision!).
+    let (env, _, _) = venv(2);
+    let mut f2 = RaFunc::default();
+    let mut all_outs = Vec::new();
+    let b1 = [RegClass::Float, RegClass::Vec128, RegClass::Vec256, RegClass::Vec512];
+    let mut p_pairs = Vec::new();
+    for &c in &b1 {
+        let p0 = f2.new_vreg(c);
+        let p1 = f2.new_vreg(c);
+        p_pairs.push((p0, p1));
+    }
+    // Block 0 defines initial pairs and jumps to block 1; block 1 swaps each pair back to block 1 or exits.
+    f2.begin_block();
+    let mut init_args = Vec::new();
+    for &(p0, _p1) in &p_pairs {
+        let c = f2.vreg_class[p0.index()];
+        let a = f2.new_vreg(c);
+        let b = f2.new_vreg(c);
+        let s = f2.operands.len() as u32;
+        f2.operands.push(Operand::new(a.into(), OperandKind::Def));
+        f2.add_inst(s, 0, NO_CLOBBER);
+        let s = f2.operands.len() as u32;
+        f2.operands.push(Operand::new(b.into(), OperandKind::Def));
+        f2.add_inst(s, 0, NO_CLOBBER);
+        init_args.push(a);
+        init_args.push(b);
+    }
+    let s = f2.operands.len() as u32;
+    f2.add_inst(s, 0, NO_CLOBBER); // jump
+    f2.add_succ(1);
+    for a in init_args {
+        f2.add_arg(a);
+    }
+    // Block 1: header taking all 8 params, swapping each pair on back-edge.
+    f2.begin_block();
+    for &(p0, p1) in &p_pairs {
+        f2.add_param(p0);
+        f2.add_param(p1);
+        all_outs.push(p0);
+        all_outs.push(p1);
+    }
+    for &v in &all_outs {
+        let s = f2.operands.len() as u32;
+        f2.operands.push(Operand::new(v.into(), OperandKind::Use));
+        f2.add_inst(s, 0, NO_CLOBBER);
+    }
+    let s = f2.operands.len() as u32;
+    f2.add_inst(s, 0, NO_CLOBBER); // condbr to 2 or 3
+    f2.add_succ(2);
+    f2.add_succ(3);
+
+    // Block 2: back-edge passing swapped pairs!
+    f2.begin_block();
+    let s = f2.operands.len() as u32;
+    f2.add_inst(s, 0, NO_CLOBBER);
+    f2.add_succ(1);
+    for &(p0, p1) in &p_pairs {
+        f2.add_arg(p1);
+        f2.add_arg(p0);
+    }
+
+    // Block 3: exit
+    f2.begin_block();
+    let s = f2.operands.len() as u32;
+    f2.add_inst(s, 0, NO_CLOBBER);
+
+    let mut ra = RegAllocator::new();
+    let mut o2 = RaOutput::default();
+    ra.run(&f2, &env, &mut o2).expect("simultaneous 4-bucket Bank-1 cycles must allocate cleanly");
+    for e in &o2.edits {
+        assert!(!(e.class.is_bank1() && (e.from == Loc::Scratch || e.to == Loc::Scratch)));
+    }
 }

@@ -124,7 +124,43 @@ impl CondCode {
     }
 }
 
-/// Operand of a virtual/machine instruction.
+/// Physical x86-64 XMM/YMM/ZMM register encoding (0..15), strictly separated from GPR `PReg(0..15)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct XmmReg(pub u8);
+
+impl XmmReg {
+    #[inline]
+    pub const fn new(idx: u8) -> Self {
+        Self(idx & 15)
+    }
+    #[inline]
+    pub const fn index(self) -> u8 {
+        self.0 & 15
+    }
+}
+
+/// Operand of a Bank-1 (float/SIMD) machine instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XmmOperand {
+    Virt(VReg),
+    Phys(XmmReg),
+}
+
+impl XmmOperand {
+    #[inline]
+    pub const fn phys(idx: u8) -> Self {
+        Self::Phys(XmmReg(idx & 15))
+    }
+    #[inline]
+    pub fn to_phys(self) -> XmmReg {
+        match self {
+            Self::Phys(x) => x,
+            Self::Virt(v) => panic!("unallocated Bank-1 virtual register {v:?} reached encoder"),
+        }
+    }
+}
+
+/// Operand of a virtual/machine GPR instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reg {
     Virt(VReg),
@@ -191,6 +227,8 @@ pub struct MInlineAsm {
     pub out_gprs: Vec<(PReg, i32, u8)>,
     pub out_xmms: Vec<MAsmXmmOut>,
     pub clobber_mask: u16,
+    /// Bitmask of XMM/YMM/ZMM registers clobbered by this inline asm (inputs/outputs/explicit/`clobber_abi("C")`).
+    pub xmm_clobber_mask: u16,
 }
 
 /// Compact x86-64 virtual/physical machine instruction.
@@ -263,10 +301,26 @@ pub enum MInst {
     LeaSymbol { dst: Reg, symbol: String, addend: i64, is_tls: bool },
     /// Load/store to an explicitly allocated local frame slot offset (`[rbp - offset]`).
     SlotAddr { dst: Reg, slot_offset: i32 },
-    CallDirect { symbol: String, args: Vec<Reg>, ret: Option<Reg>, ret2: Option<Reg> },
+    CallDirect {
+        symbol: String,
+        args: Vec<Reg>,
+        ret: Option<Reg>,
+        ret2: Option<Reg>,
+        has_wide_vec_arg: bool,
+    },
     /// Sibling tail call (`jmp symbol`) when caller has zero local frame (`local_frame_bytes == 0`).
-    TailCallDirect { symbol: String, args: Vec<Reg> },
-    CallIndirect { target: Reg, args: Vec<Reg>, ret: Option<Reg>, ret2: Option<Reg> },
+    TailCallDirect {
+        symbol: String,
+        args: Vec<Reg>,
+        has_wide_vec_arg: bool,
+    },
+    CallIndirect {
+        target: Reg,
+        args: Vec<Reg>,
+        ret: Option<Reg>,
+        ret2: Option<Reg>,
+        has_wide_vec_arg: bool,
+    },
     /// Parallel copy emitted for CFG block-argument edges before branching.
     ParallelCopy(Vec<(Reg, Reg)>),
     Jmp { target: u32 },
@@ -286,6 +340,11 @@ pub enum MInst {
     MovHiFromXmm { dst: Reg, xmm: u8 },
     /// Register-to-register 128-bit XMM move (`movdqa dst, src`).
     MovXmm { dst: u8, src: u8 },
+    /// Scalar 32-bit (`movss`/`vmovss`) or 64-bit (`movsd`/`vmovsd`) float memory load into XMM.
+    /// Bank-1 `Float` spill slots always use `is_f32: false` (8B `movsd`/`vmovsd`).
+    LoadFloat { dst: XmmOperand, mem: MemOp, is_f32: bool },
+    /// Scalar 32-bit (`movss`/`vmovss`) or 64-bit (`movsd`/`vmovsd`) float memory store from XMM.
+    StoreFloat { src: XmmOperand, mem: MemOp, is_f32: bool },
     /// Direct 128-bit unaligned memory load into XMM (`movdqu xmm, [mem]`).
     LoadXmm128 { xmm: u8, mem: MemOp },
     /// Direct 128-bit unaligned store from XMM to memory (`movdqu [mem], xmm`).
@@ -350,6 +409,7 @@ pub enum MInst {
         inputs: Vec<(PReg, Reg)>,
         outputs: Vec<(Reg, PReg)>,
         clobbers: Vec<PReg>,
+        xmm_clobber_mask: u16,
         relocs: Vec<(u32, kfrc_body::CodeRelocationKind, String, i64)>,
         align: u32,
     },
@@ -364,6 +424,8 @@ impl MInst {
         match self {
             Self::Load { mem, .. }
             | Self::AtomicLoad { mem, .. }
+            | Self::LoadFloat { mem, .. }
+            | Self::StoreFloat { mem, .. }
             | Self::LoadXmm128 { mem, .. }
             | Self::StoreXmm128 { mem, .. }
             | Self::LoadVecWide { mem, .. }
@@ -450,6 +512,8 @@ impl MInst {
             }
             Self::Load { mem, .. }
             | Self::AtomicLoad { mem, .. }
+            | Self::LoadFloat { mem, .. }
+            | Self::StoreFloat { mem, .. }
             | Self::LoadXmm128 { mem, .. }
             | Self::StoreXmm128 { mem, .. }
             | Self::LoadVecWide { mem, .. }
@@ -593,6 +657,8 @@ impl MInst {
             | Self::MovToXmm { .. }
             | Self::MovHiToXmm { .. }
             | Self::MovXmm { .. }
+            | Self::LoadFloat { .. }
+            | Self::StoreFloat { .. }
             | Self::LoadXmm128 { .. }
             | Self::StoreXmm128 { .. }
             | Self::LoadVecWide { .. }
@@ -638,4 +704,16 @@ pub struct MFunc {
     pub has_calls: bool,
     /// True if register allocator allocated `PReg::Rbp` as a callee-saved GPR (0-frame function).
     pub rbp_as_gpr: bool,
+    /// Per-VReg register class (`Int` / `Float` / `Vec128` / `Vec256` / `Vec512`).
+    pub vreg_classes: Vec<kfrc_cfg_regalloc::RegClass>,
+    /// Effective x86-64 target features for this function (controls VEX/`vzeroupper`/ISA legality).
+    pub target_features: kfrc_cfg_ir::TargetFeatureSet,
+    /// True iff AVX instructions (128-bit VEX and `vzeroupper`) are legal in this function.
+    pub func_allows_avx: bool,
+    /// True iff this function returns a 256/512-bit vector in `ymm0`/`zmm0` (suppresses `vzeroupper` before `ret`).
+    pub ret_is_wide_vec: bool,
+    /// Maximum alignment of any local user `StackSlot` (`> 16` triggers dynamic frame realignment).
+    pub max_local_slot_align: u32,
+    /// Pre-reserved outgoing stack-argument bytes at `[rsp + 0 ..]` when dynamic frame realignment is active.
+    pub dynamic_realign_outgoing_bytes: u32,
 }

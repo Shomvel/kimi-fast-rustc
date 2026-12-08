@@ -740,9 +740,14 @@ impl<'a> IselCtx<'a> {
                 Some(&callee_abi),
                 &mut out,
             );
+            let has_wide_vec_arg = callee_abi
+                .args
+                .iter()
+                .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
             out.push(MInst::TailCallDirect {
                 symbol: callee_sym,
                 args,
+                has_wide_vec_arg,
             });
             return MBlock {
                 label: bb.0,

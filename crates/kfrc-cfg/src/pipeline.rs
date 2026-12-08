@@ -54,7 +54,7 @@ pub struct CratePipelineInput {
     pub no_inline_symbols: HashSet<String>,
     pub always_inline_symbols: HashSet<String>,
     pub hint_inline_symbols: HashSet<String>,
-    pub target_feature_masks: HashMap<String, u32>,
+    pub target_feature_masks: HashMap<String, kfrc_cfg_ir::TargetFeatureSet>,
     pub root_symbols: BTreeSet<String>,
     /// Symbols directly referenced by external adapters (e.g. entry shims) that must stay live.
     pub adapter_targets: HashSet<String>,

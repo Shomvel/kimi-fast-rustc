@@ -8,7 +8,9 @@
 
 #![forbid(unsafe_code)]
 
-pub use kfrc_cfg_ir::{PassEnv, alias, build, dump, eval, ir, summary, verify};
+pub use kfrc_cfg_ir::{
+    PassEnv, TargetFeatureSet, alias, build, dump, eval, ir, summary, verify,
+};
 pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;
 pub use kfrc_cfg_x64::runtime;

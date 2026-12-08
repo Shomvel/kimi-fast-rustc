@@ -499,6 +499,10 @@ pub(crate) fn peephole_phys_block(
                     bytes,
                 });
             }
+            MInst::StoreFloat { src, mem, is_f32 } => {
+                inval_mem_write(mem, if is_f32 { 4 } else { 8 }, &mut mem_cache);
+                cached_out.push(MInst::StoreFloat { src, mem, is_f32 });
+            }
             MInst::StoreXmm128 { mem, xmm } => {
                 inval_mem_write(mem, 16, &mut mem_cache);
                 cached_out.push(MInst::StoreXmm128 { mem, xmm });
@@ -631,7 +635,10 @@ pub(crate) fn peephole_phys_block(
                 ..
             } => {
                 mem_cache.clear();
-                for &(_, pr) in outputs {
+                for &(dst, pr) in outputs {
+                    if let Reg::Phys(dp) = dst {
+                        reg_imm[dp as usize] = None;
+                    }
                     reg_imm[pr as usize] = None;
                 }
                 for &pr in clobbers {
@@ -1044,12 +1051,20 @@ pub(crate) fn peephole_phys_block(
             MInst::InlineAsm {
                 outputs, clobbers, ..
             } => {
-                for &mut (_, pr) in outputs {
+                for &mut (dst, pr) in outputs {
+                    set_z(&mut zext32, dst, false);
                     set_z(&mut zext32, Reg::Phys(pr), false);
                 }
                 for &mut pr in clobbers {
                     set_z(&mut zext32, Reg::Phys(pr), false);
                 }
+            }
+            MInst::InlineAsmRendered(_) => {
+                zext32 = 0;
+            }
+            MInst::JumpTable { tmp, .. } => {
+                set_z(&mut zext32, *tmp, false);
+                set_z(&mut zext32, Reg::Phys(PReg::R11), false);
             }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
                 zext32 &= !caller_saved_mask;
@@ -1121,6 +1136,12 @@ mod tests {
             total_frame_bytes: 16,
             has_calls: false,
             rbp_as_gpr: false,
+            vreg_classes: Vec::new(),
+            target_features: kfrc_cfg_ir::TargetFeatureSet::baseline(),
+            func_allows_avx: false,
+            ret_is_wide_vec: false,
+            max_local_slot_align: 0,
+            dynamic_realign_outgoing_bytes: 0,
         };
         let (ret, _) = crate::eval::eval_machine(&mfunc, &[0xFFFF_FFFF_0000_002Au64]).unwrap();
         assert_eq!(ret, 0x2A, "4B Store->Load forwarding must zero-extend upper 32 bits");

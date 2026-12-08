@@ -182,7 +182,7 @@ impl<'tcx> Converter<'tcx> {
                 unwind,
                 ..
             } => {
-                if targets.len() == 1 && is_x86_fence_inline_asm(template) {
+                if targets.len() == 1 && operands.is_empty() && is_x86_fence_inline_asm(template) {
                     let unit_ty = self.ty(self.tcx.types.unit);
                     let sink = self.builder.add_local(LocalDecl {
                         ty: unit_ty,
@@ -214,6 +214,8 @@ impl<'tcx> Converter<'tcx> {
                     });
                 }
                 if is_noop_inline_asm(template)
+                    && options.contains(rustc_ast::InlineAsmOptions::NOMEM)
+                    && options.contains(rustc_ast::InlineAsmOptions::PRESERVES_FLAGS)
                     && targets.len() == 1
                     && operands.iter().all(|op| {
                         !matches!(
@@ -355,7 +357,34 @@ impl<'tcx> Converter<'tcx> {
                             });
                         }
                         mir::InlineAsmOperand::Const { value } => {
-                            conv_operands.push(AsmOperand::Const(value.to_string()));
+                            let c = self.monomorphize(value.const_);
+                            let bits = c
+                                .try_eval_bits(self.tcx, ty::TypingEnv::fully_monomorphized())
+                                .ok_or_else(|| {
+                                    "terminator \"InlineAsm\" (non-scalar const)".to_owned()
+                                })?;
+                            let c_ty = c.ty();
+                            let text = if c_ty.is_signed() {
+                                let sz = self
+                                    .tcx
+                                    .layout_of(
+                                        ty::TypingEnv::fully_monomorphized().as_query_input(c_ty),
+                                    )
+                                    .map_err(|_| {
+                                        "terminator \"InlineAsm\" (const layout)".to_owned()
+                                    })?
+                                    .size
+                                    .bits();
+                                let signed = if sz < 128 {
+                                    ((bits << (128 - sz)) as i128) >> (128 - sz)
+                                } else {
+                                    bits as i128
+                                };
+                                signed.to_string()
+                            } else {
+                                bits.to_string()
+                            };
+                            conv_operands.push(AsmOperand::Const(text));
                         }
                         mir::InlineAsmOperand::SymFn { value } => {
                             let fn_ty = self.monomorphize(value.ty());
@@ -477,7 +506,7 @@ fn is_noop_inline_asm(template: &[rustc_ast::InlineAsmTemplatePiece]) -> bool {
                     i += 1;
                 }
             }
-            b'#' | b';' => {
+            b'#' => {
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;

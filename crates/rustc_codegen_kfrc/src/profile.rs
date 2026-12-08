@@ -41,7 +41,7 @@ pub struct TotalMeasurement {
 /// Start before collecting or converting codegen items. The caller must finish
 /// after `join_codegen` and before linking.
 pub fn start_total(symbol: &str) -> Option<TotalMeasurement> {
-    let path = PathBuf::from(std::env::var_os("KFRC_PROFILE_TOTAL")?);
+    let path = crate::config::get().profile_total.clone()?;
     let output = match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(output) => output,
         Err(error) => {

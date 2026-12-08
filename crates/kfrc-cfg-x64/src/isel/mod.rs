@@ -100,12 +100,13 @@ pub fn select_instructions(func: &Function) -> MFunc {
 
     // Assign frame offsets to live materialized StackSlots using interval coloring so
     // non-overlapping local temporaries share `[rbp - off]` slots (keeping offsets in disp8!).
-    let (slot_escaped, slot_dead_at_block_exit) = assign_colored_slot_offsets(
-        func,
-        &rpo,
-        &mut isel.slot_offsets,
-        &mut isel.local_frame_bytes,
-    );
+    let (slot_escaped, slot_dead_at_block_exit, max_local_slot_align) =
+        assign_colored_slot_offsets(
+            func,
+            &rpo,
+            &mut isel.slot_offsets,
+            &mut isel.local_frame_bytes,
+        );
     isel.slot_escaped = slot_escaped;
     isel.slot_dead_at_block_exit = slot_dead_at_block_exit;
 
@@ -298,10 +299,13 @@ pub fn select_instructions(func: &Function) -> MFunc {
         mblocks.append(&mut isel.tail_blocks);
     }
 
+    let func_allows_avx = func.target_features.allows_avx();
+    let ret_is_wide_vec = matches!(func.abi.ret, PassMode::Vector { bytes } if bytes > 16);
     let mut mfunc = MFunc {
         symbol: func.symbol.clone(),
         blocks: mblocks,
         vreg_count: isel.next_vreg,
+        vreg_classes: vec![kfrc_cfg_regalloc::RegClass::Int; isel.next_vreg as usize],
         remat_consts: isel.remat_consts,
         reg_hints: isel.reg_hints,
         local_frame_bytes: isel.local_frame_bytes,
@@ -309,6 +313,11 @@ pub fn select_instructions(func: &Function) -> MFunc {
         total_frame_bytes: align_up(isel.local_frame_bytes, 16),
         has_calls: isel.has_calls,
         rbp_as_gpr: false,
+        target_features: func.target_features.clone(),
+        func_allows_avx,
+        ret_is_wide_vec,
+        max_local_slot_align,
+        dynamic_realign_outgoing_bytes: 0,
     };
     eliminate_dead_vreg_defs(&mut mfunc);
     merge_identical_tail_blocks(&mut mfunc);

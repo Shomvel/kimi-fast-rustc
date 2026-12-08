@@ -19,7 +19,7 @@ pub enum Loc {
     Reg(PReg),
     /// A spill slot: offset in 8-byte units from the start of the spill
     /// area (which the ISA aligns to 16 bytes). Values of class
-    /// [`super::reg::RegClass::Vector`] take two units at an even index.
+    /// Vector values (`Vec128`/`Vec256`/`Vec512`) take `2`/`4`/`8` units at an even index.
     Stack(u32),
     /// The ISA's reserved scratch register (an integer register wide enough
     /// to hold any 64-bit value). The register allocator never leaves a

@@ -92,9 +92,15 @@ impl CodegenBackend for KfrcCodegenBackend {
         }
     }
 
-    /// Same answer as cg_clif for x86-64: the ABI needs x87 and SSE2.
-    fn target_config(&self, _sess: &Session) -> rustc_codegen_ssa::TargetConfig {
-        let features: Vec<rustc_span::Symbol> = ["fxsr", "sse", "sse2", "x87"]
+    /// Reports effective x86-64 target features derived from `-C target-cpu` and
+    /// `-C target-feature` (falling back to x86-64 SysV baseline `fxsr/sse/sse2/x87`).
+    fn target_config(&self, sess: &Session) -> rustc_codegen_ssa::TargetConfig {
+        let tf = kfrc_cfg::TargetFeatureSet::from_cpu_and_features(
+            sess.opts.cg.target_cpu.as_deref(),
+            &sess.opts.cg.target_feature,
+        );
+        let features: Vec<rustc_span::Symbol> = tf
+            .enabled_rustc_feature_names()
             .into_iter()
             .map(rustc_span::Symbol::intern)
             .collect();
@@ -109,8 +115,8 @@ impl CodegenBackend for KfrcCodegenBackend {
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
-        if let Some(directory) = std::env::var_os("KFRC_GAP_SURVEY") {
-            survey::run(tcx, std::path::Path::new(&directory));
+        if let Some(directory) = config::get().gap_survey.as_deref() {
+            survey::run(tcx, directory);
         }
         cfg_backend::codegen_crate_cfg(tcx)
     }

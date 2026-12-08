@@ -382,6 +382,7 @@ impl<'a> IselCtx<'a> {
                     ],
                     ret: Some(Reg::Virt(dst)),
                     ret2: Some(Reg::Virt(dst_hi)),
+                    has_wide_vec_arg: false,
                 });
             }
             BinaryOp::Shl | BinaryOp::ShlUnchecked => {

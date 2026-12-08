@@ -42,6 +42,8 @@ pub struct AsmDesc {
     pub args: Vec<AsmArg>,
     pub rets: Vec<AsmRet>,
     pub clobbers: Vec<PReg>,
+    /// Bitmask of XMM/YMM/ZMM registers clobbered (`kx<n>` tokens).
+    pub xmm_clobber_mask: u16,
     pub relocs: Vec<AsmReloc>,
     /// True if the asm did not specify `nostack` (needs 16B-aligned stack frame).
     pub stack: bool,
@@ -147,8 +149,8 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                         }
                     }
                     b'x' => {
-                        // XMM clobber acknowledged (XMM registers are not live across opaque calls).
-                        let _: u8 = rest[1..].parse().ok().filter(|&n| n < 16)?;
+                        let n: u8 = rest[1..].parse().ok().filter(|&n| n < 16)?;
+                        d.xmm_clobber_mask |= 1u16 << n;
                     }
                     _ => return None,
                 }
@@ -207,6 +209,7 @@ mod tests {
                 is_32: true,
             }],
             clobbers: vec![PReg::Rdx],
+            xmm_clobber_mask: 0,
             relocs: vec![AsmReloc {
                 offset: 3,
                 kind: CodeRelocationKind::PcRelative,

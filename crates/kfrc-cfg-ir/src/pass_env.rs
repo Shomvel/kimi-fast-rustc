@@ -32,6 +32,7 @@ pub struct PassEnv {
     pub inline_hot_total: u32,
     pub inline_ord_total: u32,
     pub inline_stats: bool,
+    pub dump_wimmer: bool,
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -83,6 +84,7 @@ impl PassEnv {
                 inline_hot_total: env_u32("KFRC_INLINE_HOT_TOTAL", 360),
                 inline_ord_total: env_u32("KFRC_INLINE_ORD_TOTAL", 64),
                 inline_stats: env_truthy("KFRC_INLINE_STATS"),
+                dump_wimmer: std::env::var_os("KFRC_DUMP_WIMMER").is_some(),
             }
         })
     }

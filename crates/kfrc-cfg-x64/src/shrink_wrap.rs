@@ -241,6 +241,9 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
 /// Detect single-branch entry fast-return shrink-wrapping (including sinking entry `mov arg, cs`
 /// copies into the slow-path prologue!).
 pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrapPlan> {
+    if mfunc.max_local_slot_align > 16 {
+        return None;
+    }
     let n = mfunc.blocks.len();
     if n < 2 {
         return None;

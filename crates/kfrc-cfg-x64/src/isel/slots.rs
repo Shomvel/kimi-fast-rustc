@@ -8,11 +8,11 @@ pub(super) fn assign_colored_slot_offsets(
     rpo: &[BlockId],
     slot_offsets: &mut Vec<i32>,
     local_frame_bytes: &mut u32,
-) -> (Vec<bool>, Vec<bool>) {
+) -> (Vec<bool>, Vec<bool>, u32) {
     let n_slots = func.slots.len();
     slot_offsets.resize(n_slots, 0);
     if n_slots == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), 8);
     }
 
     // Track which slot(s) each SSA value derives from via `SlotAddr`/`Copy`/`PtrToPtr`/`FieldAddr`.
@@ -479,10 +479,14 @@ pub(super) fn assign_colored_slot_offsets(
         (std::cmp::Reverse(span), std::cmp::Reverse(func.slots[si].size))
     });
 
+    let mut max_local_slot_align = 8u32;
     for si in order {
         let slot = &func.slots[si];
         let align = slot.align.max(8);
-        let size = align_up(slot.size.max(8), 8);
+        max_local_slot_align = max_local_slot_align.max(align);
+        // Round `size` up to `align` so BOTH `cand` and `cand_end` are multiples of `align`,
+        // ensuring downward `[rbp - cand_end]` (and `[rsp + top - cand_end]`) is `align`-aligned!
+        let size = align_up(slot.size.max(8), align);
         let (s_min, s_max) = if slot_escaped[si]
             || slot.is_indirect_ret
             || slot_min[si] == usize::MAX
@@ -529,7 +533,7 @@ pub(super) fn assign_colored_slot_offsets(
     if used_zst {
         *local_frame_bytes = (*local_frame_bytes).max(8);
     }
-    (slot_addr_escaped, slot_dead_at_block_exit)
+    (slot_addr_escaped, slot_dead_at_block_exit, max_local_slot_align)
 }
 
 /// Compute cross-block loop-resident `YMM`/`ZMM` vector slot pinning plans for functions

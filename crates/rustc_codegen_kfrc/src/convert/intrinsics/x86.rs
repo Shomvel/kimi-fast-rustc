@@ -207,17 +207,23 @@ impl<'tcx> Converter<'tcx> {
         }
     }
 
-    pub(in super::super) fn cfg_supports_simd_wide(&self, bits: u16) -> bool {
+    pub(in super::super) fn effective_target_features(&self) -> kfrc_cfg::TargetFeatureSet {
+        let mut tf = kfrc_cfg::TargetFeatureSet::from_cpu_and_features(
+            self.tcx.sess.opts.cg.target_cpu.as_deref(),
+            &self.tcx.sess.opts.cg.target_feature,
+        );
         let attrs = self.tcx.codegen_fn_attrs(self.instance.def_id());
+        for feat in &attrs.target_features {
+            tf.enable(feat.name.as_str());
+        }
+        tf
+    }
+
+    pub(in super::super) fn cfg_supports_simd_wide(&self, bits: u16) -> bool {
+        let tf = self.effective_target_features();
         match bits {
-            256 => attrs
-                .target_features
-                .iter()
-                .any(|tf| matches!(tf.name.as_str(), "avx2" | "avx512f")),
-            512 => attrs
-                .target_features
-                .iter()
-                .any(|tf| tf.name.as_str() == "avx512f"),
+            256 => tf.has_avx2(),
+            512 => tf.has_avx512f(),
             _ => false,
         }
     }

@@ -601,6 +601,10 @@ pub struct Function {
     /// Guaranteed dereferenceable byte count for each entry parameter (`0` if unknown).
     /// Populated from Rust `&T`, `&mut T`, `PassMode::Indirect`, and `sret` layouts.
     pub deref_args: Vec<u32>,
+    /// Effective x86-64 target features for this function (crate base features
+    /// unioned with per-function `#[target_feature]` attributes). Shared truth
+    /// source for inlining compatibility and backend ISA legality.
+    pub target_features: crate::target_features::TargetFeatureSet,
 }
 
 /// 16-bit function feature flags computed in one O(N) linear scan (inspired by `forge-opt`
@@ -668,6 +672,7 @@ impl Function {
             inline_asms: Vec::new(),
             has_loops: false,
             deref_args: Vec::new(),
+            target_features: crate::target_features::TargetFeatureSet::baseline(),
         }
     }
 

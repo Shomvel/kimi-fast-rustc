@@ -1145,6 +1145,11 @@ impl ShapeKey {
                 v.hash(&mut h2);
             }};
         }
+        feed!(func.calling_conv);
+        func.abi.hash(&mut h);
+        func.abi.hash(&mut h2);
+        func.target_features.hash(&mut h);
+        func.target_features.hash(&mut h2);
         feed!(func.blocks.len());
         feed!(func.slots.len());
         for slot in &func.slots {
@@ -1156,6 +1161,19 @@ impl ShapeKey {
             feed!(block.params.len());
             for &pv in &block.params {
                 feed!(pv.0);
+                if let Some(sa) = func.types.size_align(func.ty(pv)) {
+                    feed!(sa);
+                }
+                if let Some((bits, signed)) = func.scalar_int_info(func.ty(pv)) {
+                    feed!(1u8);
+                    feed!(bits);
+                    feed!(signed);
+                } else if let TypeShape::Float { bits } = func.types.shape(func.ty(pv)) {
+                    feed!(2u8);
+                    feed!(*bits);
+                } else {
+                    feed!(0u8);
+                }
             }
             for &v in &block.insts {
                 let rec = func.inst(v);
@@ -1187,8 +1205,23 @@ impl ShapeKey {
                         let callee = &func.callees[rec.aux as usize];
                         callee.symbol.hash(&mut h);
                         callee.symbol.hash(&mut h2);
+                        callee.abi.hash(&mut h);
+                        callee.abi.hash(&mut h2);
                         feed!(callee.calling_conv);
                         feed!(callee.atomic_kind);
+                        let args = func.extra_slice(rec.a, rec.b);
+                        feed!(args.len());
+                        for &arg in args {
+                            feed!(arg);
+                        }
+                    }
+                    Opcode::IntIntrinsic => {
+                        if let Some(intr) = func.intrinsics.get(rec.aux as usize) {
+                            intr.hash(&mut h);
+                            intr.hash(&mut h2);
+                        } else {
+                            feed!(rec.aux);
+                        }
                         let args = func.extra_slice(rec.a, rec.b);
                         feed!(args.len());
                         for &arg in args {
@@ -1757,6 +1790,7 @@ impl<'a> CanonView<'a> {
         let mut h = FxHasher::default();
         f.abi.args.hash(&mut h);
         f.abi.ret.hash(&mut h);
+        f.target_features.hash(&mut h);
         self.word_class(f.return_ty).hash(&mut h);
         f.param_tys.len().hash(&mut h);
         for &pt in &f.param_tys {
@@ -1940,6 +1974,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
     let (fa, fb) = (a.func, b.func);
     if fa.abi.args != fb.abi.args
         || fa.abi.ret != fb.abi.ret
+        || fa.target_features != fb.target_features
         || a.word_class(fa.return_ty) != b.word_class(fb.return_ty)
         || fa.param_tys.len() != fb.param_tys.len()
         || a.live_slots != b.live_slots
@@ -2451,6 +2486,7 @@ pub fn merge_parameterized_functions(
             w.stage = crate::ir::IrStage::Layout;
             w.calling_conv = CallingConv::SysV;
             w.data_objects = orig.data_objects.clone();
+            w.target_features = orig.target_features.clone();
 
             let mut call_args: Vec<u32> = Vec::with_capacity(orig.param_values.len() + num_holes);
             for (pi, &pty) in orig.param_tys.iter().enumerate() {

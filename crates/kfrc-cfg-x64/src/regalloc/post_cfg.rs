@@ -117,6 +117,11 @@ pub(crate) fn eliminate_dead_spill_stores(
             MInst::Lea { mem, .. } => {
                 mark_overlapping_reads(*mem, 8, &mut |si| on_access(si, false));
             }
+            MInst::LoadFloat { mem, is_f32, .. } | MInst::StoreFloat { mem, is_f32, .. } => {
+                mark_overlapping_reads(*mem, if *is_f32 { 4 } else { 8 }, &mut |si| {
+                    on_access(si, false)
+                });
+            }
             MInst::LoadXmm128 { mem, .. } | MInst::StoreXmm128 { mem, .. } => {
                 mark_overlapping_reads(*mem, 16, &mut |si| on_access(si, false));
             }
@@ -283,9 +288,25 @@ pub(crate) fn eliminate_dead_spill_stores(
 ///    replace `Jmp { target: ret_blk }` where `ret_blk` is `[Ret]` (1B) directly with `Ret`!
 /// 2. Merge byte-identical physical tail blocks (`Trap`, `Ret`, `TailCallDirect`, `Jmp` up to 10 insts).
 pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
+    let needs_ret_vzeroupper = mfunc.func_allows_avx
+        && !mfunc.ret_is_wide_vec
+        && mfunc.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    MInst::LoadVecWide { .. }
+                        | MInst::BroadcastVec256 { .. }
+                        | MInst::StoreVecWide { .. }
+                        | MInst::MovVecWide { .. }
+                        | MInst::SimdWideXmm { .. }
+                )
+            })
+        });
     let zero_epilogue = mfunc.total_frame_bytes == 0
         && mfunc.used_callee_saved.is_empty()
-        && !mfunc.has_calls;
+        && !mfunc.has_calls
+        && !needs_ret_vzeroupper
+        && mfunc.max_local_slot_align <= 16;
 
     if zero_epilogue && mfunc.blocks.len() >= 2 {
         let mut bare_rets: HashMap<u32, Vec<MInst>> = HashMap::default();
@@ -669,9 +690,24 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
     if mfunc.blocks.len() < 2 {
         return;
     }
-    let has_frame = mfunc.total_frame_bytes > 0;
+    let has_frame = mfunc.total_frame_bytes > 0 || mfunc.max_local_slot_align > 16;
+    let needs_ret_vzeroupper = mfunc.func_allows_avx
+        && !mfunc.ret_is_wide_vec
+        && mfunc.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    MInst::LoadVecWide { .. }
+                        | MInst::BroadcastVec256 { .. }
+                        | MInst::StoreVecWide { .. }
+                        | MInst::MovVecWide { .. }
+                        | MInst::SimdWideXmm { .. }
+                )
+            })
+        });
     let epilogue_bytes = 1
         + mfunc.used_callee_saved.len() * 2
+        + usize::from(needs_ret_vzeroupper) * 3
         + if has_frame {
             5
         } else if mfunc.has_calls && (mfunc.used_callee_saved.len() % 2 == 0) {

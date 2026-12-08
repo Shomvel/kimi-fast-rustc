@@ -15,6 +15,8 @@ pub mod eval;
 pub mod ir;
 pub mod pass_env;
 pub mod summary;
+pub mod target_features;
 pub mod verify;
 
 pub use pass_env::PassEnv;
+pub use target_features::TargetFeatureSet;

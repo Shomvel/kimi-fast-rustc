@@ -203,6 +203,10 @@ impl<'tcx> Converter<'tcx> {
             // be an `#[inline(always)]` helper (like `httparse::match_header_value_char_32_avx`)
             // that inherits `avx2` from its caller, while the callee itself IS `avx2`-gated.
             if let Some(cont_bb) = target.as_ref().map(block)
+                && matches!(
+                    self.tcx.crate_name(instance.def_id().krate).as_str(),
+                    "core" | "std" | "core_arch"
+                )
                 && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
                 && self.tcx.def_path_str(instance.def_id()).contains("arch::")
             {
@@ -212,7 +216,7 @@ impl<'tcx> Converter<'tcx> {
                         .first()
                         .and_then(|a| a.as_const())
                         .and_then(|c| self.monomorphize(c).try_to_leaf())
-                        .map(|s| s.to_bits_unchecked() as u8)
+                        .and_then(|s| u8::try_from(s.to_bits_unchecked()).ok())
                 };
                 if converted.len() == 1 {
                     if item_name.as_str() == "_mm256_set1_epi8" {
@@ -304,7 +308,8 @@ impl<'tcx> Converter<'tcx> {
                     }
                 }
             }
-            let callee = self.function_callee(instance, Some(extra_args))?;
+            let extra = (!extra_args.is_empty()).then_some(extra_args);
+            let callee = self.function_callee(instance, extra)?;
             let Callee::Function { abi, symbol } = &callee else {
                 unreachable!()
             };

@@ -37,17 +37,14 @@ pub(crate) enum InMemLtoMode {
 
 impl InMemLtoMode {
     pub(crate) fn from_env() -> Self {
-        match std::env::var("KFRC_INMEM_LTO")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
+        let cfg = crate::config::get();
+        match cfg.inmem_lto.as_deref().map(str::trim) {
             Some("0" | "off" | "OFF" | "false" | "FALSE") => Self::Off,
             Some("thin" | "THIN") => Self::Thin,
             Some("fat" | "FAT") => Self::Fat,
             Some("auto" | "AUTO" | "1" | "true" | "TRUE") => Self::Auto,
             _ => {
-                if std::env::var_os("KFRC_SERVER_ACTIVE").is_some() {
+                if cfg.in_server {
                     Self::Auto
                 } else {
                     Self::Off
@@ -62,10 +59,7 @@ impl InMemLtoMode {
 }
 
 pub(crate) fn lazy_libs_enabled() -> bool {
-    matches!(
-        std::env::var("KFRC_INMEM_LAZY_LIBS").ok().as_deref(),
-        Some("1" | "true" | "TRUE")
-    )
+    crate::config::get().inmem_lazy_libs
 }
 
 /// Maximum number of crates retained in the process-global RAM store (FIFO eviction).

@@ -175,9 +175,7 @@ fn record_abi<'tcx>(
     if abi.c_variadic && !allow_c_variadic {
         return Err("C-variadic function definitions are not implemented".to_owned());
     }
-    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let legacy = *LEGACY
-        .get_or_init(|| std::env::var_os("KFRC_SCALAR_ABI").is_some_and(|value| value == "legacy"));
+    let legacy = crate::config::get().legacy_scalar_abi;
     if abi.c_variadic {
         for argument in abi.args.iter().chain(std::iter::once(&abi.ret)) {
             if uses_float_or_vector_repr(&argument.layout.backend_repr) {

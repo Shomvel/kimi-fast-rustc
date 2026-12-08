@@ -851,6 +851,7 @@ pub(super) fn rewrite_inst(
             args,
             ret,
             ret2,
+            has_wide_vec_arg,
         } => {
             // Move call arguments into SysV ABI argument registers via parallel copy,
             // then materialize any Remat/Spill arguments directly into their ABI target regs!
@@ -923,6 +924,7 @@ pub(super) fn rewrite_inst(
                 args: phys_args,
                 ret: ret_live.then_some(Reg::Phys(PReg::Rax)),
                 ret2: ret2_live.then_some(Reg::Phys(PReg::Rdx)),
+                has_wide_vec_arg,
             });
             if stack_alloc > 0 {
                 out.push(MInst::AluRI {
@@ -935,7 +937,11 @@ pub(super) fn rewrite_inst(
             }
             emit_call_ret_moves(ret, ret_live, ret2, ret2_live, locs, out);
         }
-        MInst::TailCallDirect { symbol, args } => {
+        MInst::TailCallDirect {
+            symbol,
+            args,
+            has_wide_vec_arg,
+        } => {
             let mut reg_moves = Vec::new();
             let mut late_loads: Vec<(PReg, Location)> = Vec::new();
             let mut phys_args = Vec::new();
@@ -964,6 +970,7 @@ pub(super) fn rewrite_inst(
             out.push(MInst::TailCallDirect {
                 symbol,
                 args: phys_args,
+                has_wide_vec_arg,
             });
         }
         MInst::CallIndirect {
@@ -971,6 +978,7 @@ pub(super) fn rewrite_inst(
             args,
             ret,
             ret2,
+            has_wide_vec_arg,
         } => {
             let mut reg_moves = Vec::new();
             let mut late_loads: Vec<(PReg, Location)> = Vec::new();
@@ -1053,6 +1061,7 @@ pub(super) fn rewrite_inst(
                 args: phys_args,
                 ret: ret_live.then_some(Reg::Phys(PReg::Rax)),
                 ret2: ret2_live.then_some(Reg::Phys(PReg::Rdx)),
+                has_wide_vec_arg,
             });
             if stack_alloc > 0 {
                 out.push(MInst::AluRI {
@@ -1565,6 +1574,22 @@ pub(super) fn rewrite_inst(
                 });
             }
         }
+        MInst::LoadFloat { dst, mem, is_f32 } => {
+            let new_mem = resolve_mem(mem, locs, remat_syms, out);
+            out.push(MInst::LoadFloat {
+                dst,
+                mem: new_mem,
+                is_f32,
+            });
+        }
+        MInst::StoreFloat { src, mem, is_f32 } => {
+            let new_mem = resolve_mem(mem, locs, remat_syms, out);
+            out.push(MInst::StoreFloat {
+                src,
+                mem: new_mem,
+                is_f32,
+            });
+        }
         MInst::FloatCmpXmm {
             op,
             is_f32,
@@ -1639,6 +1664,7 @@ pub(super) fn rewrite_inst(
             inputs,
             outputs,
             clobbers,
+            xmm_clobber_mask,
             relocs,
             align,
         } => {
@@ -1666,6 +1692,7 @@ pub(super) fn rewrite_inst(
                 inputs: phys_inputs,
                 outputs: phys_outputs,
                 clobbers,
+                xmm_clobber_mask,
                 relocs,
                 align,
             });

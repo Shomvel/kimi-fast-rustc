@@ -19,20 +19,31 @@ pub const PREG_LIMIT: u32 = 128;
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum RegClass {
+    /// General-purpose integer / pointer register (8B, 1 spill unit, bank 0).
     Int = 0,
-    /// Scalar float (at most 64 significant bits).
+    /// Scalar float (at most 64 significant bits; 8B, 1 spill unit, bank 1).
     Float = 1,
-    /// 128-bit vector value in the float/SIMD bank. Allocated together with
-    /// `Float` (same physical registers), but every move copies all 128
-    /// bits, spill slots are 16 bytes (16-byte aligned) and the registers in
-    /// [`super::regalloc::RegEnv::partially_saved`] count as clobbered by calls.
-    Vector = 2,
+    /// 128-bit vector value in bank 1 (16B, 2 spill units, 16-byte aligned).
+    Vec128 = 2,
+    /// 256-bit vector value in bank 1 (32B, 4 spill units, 16-byte aligned, unaligned load/store).
+    Vec256 = 3,
+    /// 512-bit vector value in bank 1 (64B, 8 spill units, 16-byte aligned, unaligned load/store).
+    Vec512 = 4,
 }
 
 impl RegClass {
-    pub const ALL: [RegClass; 3] = [RegClass::Int, RegClass::Float, RegClass::Vector];
+    pub const ALL: [RegClass; 5] = [
+        RegClass::Int,
+        RegClass::Float,
+        RegClass::Vec128,
+        RegClass::Vec256,
+        RegClass::Vec512,
+    ];
     /// Number of register banks.
     pub const NUM_BANKS: usize = 2;
+    /// Spill-slot width buckets (in 8-byte units): `{1, 2, 4, 8}`.
+    pub const BUCKET_UNITS: [u32; 4] = [1, 2, 4, 8];
+
     #[inline]
     pub fn index(self) -> usize {
         self as usize
@@ -41,15 +52,43 @@ impl RegClass {
     /// one bank share physical registers and are allocated together.
     #[inline]
     pub fn bank(self) -> usize {
-        match self {
-            RegClass::Int => 0,
-            RegClass::Float | RegClass::Vector => 1,
-        }
+        usize::from(self != RegClass::Int)
     }
-    /// Spill-slot size in 8-byte units.
+    /// Spill-slot size in 8-byte units (`1 | 2 | 4 | 8`).
     #[inline]
     pub fn slot_units(self) -> u32 {
-        if self == RegClass::Vector { 2 } else { 1 }
+        match self {
+            RegClass::Int | RegClass::Float => 1,
+            RegClass::Vec128 => 2,
+            RegClass::Vec256 => 4,
+            RegClass::Vec512 => 8,
+        }
+    }
+    /// Spill-slot width bucket index (`0 => 1u`, `1 => 2u`, `2 => 4u`, `3 => 8u`).
+    #[inline]
+    pub fn slot_bucket(self) -> usize {
+        match self {
+            RegClass::Int | RegClass::Float => 0,
+            RegClass::Vec128 => 1,
+            RegClass::Vec256 => 2,
+            RegClass::Vec512 => 3,
+        }
+    }
+    /// True for multi-unit SIMD vector classes (`Vec128 | Vec256 | Vec512`).
+    /// On AArch64 these count as clobbered across `env.partially_saved` calls.
+    #[inline]
+    pub fn is_vector(self) -> bool {
+        matches!(self, RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512)
+    }
+    /// True for any Bank-1 class (`Float | Vec128 | Vec256 | Vec512`).
+    #[inline]
+    pub fn is_bank1(self) -> bool {
+        self.bank() == 1
+    }
+    /// Spill-slot byte size (`8 | 16 | 32 | 64`).
+    #[inline]
+    pub fn bytes(self) -> u32 {
+        self.slot_units() * 8
     }
 }
 
