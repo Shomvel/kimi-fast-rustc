@@ -51,6 +51,27 @@ for lib_rs in crates/kfrc-cfg-regalloc/src/lib.rs crates/kfrc-cfg-ir/src/lib.rs 
 done
 echo "GUARD OK: forbid(unsafe_code) present in core crates and kfrc-object"
 
+if [ "$stage" -ge 1 ]; then
+    # Stage 1 guards: centralized env config, no KFRC_REGALLOC fallback, L47 private overlay table
+    check_absent "zero KFRC_REGALLOC env switches" 'KFRC_REGALLOC' crates/kfrc-cfg*/src/ crates/rustc_codegen_kfrc/src/
+    check_absent "RecordedTypes::table is private (L47)" 'pub table:[[:space:]]*TypeTable' crates/kfrc-body/src/oracle.rs
+    bad_env=$(grep -rnE 'env::var(_os)?\(' \
+        crates/kfrc-body/src \
+        crates/kfrc-cfg-ir/src \
+        crates/kfrc-cfg-opt/src \
+        crates/kfrc-cfg-x64/src \
+        crates/kfrc-cfg/src \
+        crates/rustc_codegen_kfrc/src 2>/dev/null \
+        | grep -vE '^(crates/kfrc-cfg-ir/src/pass_env\.rs|crates/rustc_codegen_kfrc/src/config\.rs):' || true)
+    if [ -n "$bad_env" ]; then
+        echo "$bad_env" >&2
+        echo "GUARD FAIL: std::env::var* outside pass_env.rs / config.rs" >&2
+        fail=1
+    else
+        echo "GUARD OK: std::env::var* whitelisted to pass_env.rs & config.rs"
+    fi
+fi
+
 if [ "$stage" -ge 3 ]; then
     if grep -q 'kfrc-cfg-opt' crates/kfrc-cfg-x64/Cargo.toml; then
         echo "GUARD FAIL: kfrc-cfg-x64 must not depend on kfrc-cfg-opt" >&2

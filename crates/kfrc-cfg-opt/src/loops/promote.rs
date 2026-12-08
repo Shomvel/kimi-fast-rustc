@@ -150,7 +150,7 @@ pub(super) fn run_loop_scalar_promote(
                         }
                         for &raw in func.extra_slice(rec.a, rec.b) {
                             if (raw as usize) < func.insts.len() {
-                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                                bad_domains.insert(func.value_ptr_alias(ValueId(raw)));
                             }
                         }
                     }
@@ -159,7 +159,7 @@ pub(super) fn run_loop_scalar_promote(
                         loop_has_trap_or_call = true;
                         for &raw in func.extra_slice(rec.a, rec.b) {
                             if (raw as usize) < func.insts.len() {
-                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                                bad_domains.insert(func.value_ptr_alias(ValueId(raw)));
                             }
                         }
                     }
@@ -170,7 +170,7 @@ pub(super) fn run_loop_scalar_promote(
                         bad_domains.insert(rec.alias);
                         for &raw in func.extra_slice(rec.a, rec.b) {
                             if (raw as usize) < func.insts.len() {
-                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                                bad_domains.insert(func.ptr_access_alias(ValueId(raw)));
                             }
                         }
                     }
@@ -178,11 +178,12 @@ pub(super) fn run_loop_scalar_promote(
                         let is_store = rec.op == Opcode::Store;
                         let dom_tag = rec.alias;
                         let ptr_v = ValueId(rec.a);
-                        let ptr_dom = func.inst(ptr_v).alias;
+                        let ptr_dom = func.value_ptr_alias(ptr_v);
                         // Only promote unescaped `Local` or `Unique` domains.
                         let valid_dom = !dom_tag.is_none()
                             && (dom_tag.is_local() || dom_tag.unique_index().is_some())
-                            && (ptr_dom.is_none() || ptr_dom == dom_tag);
+                            && (ptr_dom.is_none() || ptr_dom == dom_tag)
+                            && func.inst(ptr_v).op != Opcode::Load;
                         if !valid_dom {
                             if !dom_tag.is_none() {
                                 bad_domains.insert(dom_tag);

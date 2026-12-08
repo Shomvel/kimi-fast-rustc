@@ -965,21 +965,39 @@ impl Function {
     }
 
     /// Return the pointer-provenance `AliasDomain` carried by SSA value `v`.
-    /// Memory ops (`Load`/`Store`/`CopyBytes`) record the *accessed address's* domain in
-    /// `InstRec::alias`, NOT the provenance of their result value, so reading an integer from
-    /// a `Local`/`Unique` slot never leaks the slot's own address provenance!
+    /// Memory ops (`Load`/`Store`/`CopyBytes`/`SimdWide`) record the *accessed address's*
+    /// domain in `InstRec::alias`, NOT the provenance of their result value, so reading a
+    /// value or pointer from a `Local`/`Unique`/`Frozen` container never leaks the
+    /// container's own alias domain onto the loaded value!
     #[inline]
     pub fn value_ptr_alias(&self, v: ValueId) -> AliasDomain {
         let idx = v.index();
         if idx < self.insts.len() {
             let r = self.insts[idx];
-            if matches!(r.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes) {
+            if matches!(
+                r.op,
+                Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::SimdWide
+            ) {
                 AliasDomain::NONE
             } else {
                 r.alias
             }
         } else {
             AliasDomain::NONE
+        }
+    }
+
+    /// Return the memory-access `AliasDomain` when dereferencing SSA pointer `v`
+    /// (`Load`, `Store`, `CopyBytes`, `FieldAddr`, `IndexAddr`, etc.).
+    /// Never returns `AliasDomain::NONE` (maps unknown provenance — including any
+    /// pointer loaded from memory — to `AliasDomain::SHARED_UNKNOWN`).
+    #[inline]
+    pub fn ptr_access_alias(&self, v: ValueId) -> AliasDomain {
+        let dom = self.value_ptr_alias(v);
+        if dom.is_none() {
+            AliasDomain::SHARED_UNKNOWN
+        } else {
+            dom
         }
     }
 
@@ -1010,6 +1028,10 @@ impl Function {
         match rec.op {
             Opcode::Escape => {
                 esc.mark_escaped(rec.alias);
+                esc.mark_escaped(alias_of(rec.a));
+            }
+            Opcode::Opaque => {
+                // L23: `black_box(&mut x)` is an opaque barrier that can observe or leak `rec.a`.
                 esc.mark_escaped(alias_of(rec.a));
             }
             Opcode::Store => {
@@ -1053,7 +1075,7 @@ impl Function {
                     esc.mark_escaped(e_dom);
                 }
             }
-            Opcode::BinOp => {
+            Opcode::BinOp | Opcode::CheckedBinOp => {
                 let a_dom = alias_of(rec.a);
                 let b_dom = alias_of(rec.b);
                 if rec.alias != a_dom {
@@ -1063,7 +1085,39 @@ impl Function {
                     esc.mark_escaped(b_dom);
                 }
             }
-            _ => {}
+            Opcode::UnaryOp => {
+                let a_dom = alias_of(rec.a);
+                if rec.alias != a_dom {
+                    esc.mark_escaped(a_dom);
+                }
+            }
+            Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::Simd128 => {
+                for &raw in self.extra_slice(rec.a, rec.b) {
+                    let dom = alias_of(raw);
+                    if rec.alias != dom {
+                        esc.mark_escaped(dom);
+                    }
+                }
+            }
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::SymbolAddr
+            | Opcode::TlsAddr
+            | Opcode::SlotAddr
+            | Opcode::Load
+            | Opcode::CopyBytes
+            | Opcode::SimdWide
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::ExtractWord
+            | Opcode::BoundsCheck
+            | Opcode::Assume
+            | Opcode::HeapAlloc
+            | Opcode::HeapFree => {}
         }
     }
 

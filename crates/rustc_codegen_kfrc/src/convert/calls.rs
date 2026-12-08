@@ -308,7 +308,8 @@ impl<'tcx> Converter<'tcx> {
                     }
                 }
             }
-            let extra = (!extra_args.is_empty()).then_some(extra_args);
+            let is_c_variadic = function_ty.fn_sig(self.tcx).skip_binder().c_variadic;
+            let extra = (!extra_args.is_empty() || is_c_variadic).then_some(extra_args);
             let callee = self.function_callee(instance, extra)?;
             let Callee::Function { abi, symbol } = &callee else {
                 unreachable!()

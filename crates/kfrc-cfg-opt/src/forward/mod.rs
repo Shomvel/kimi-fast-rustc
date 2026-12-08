@@ -1664,11 +1664,30 @@ fn eval_fast_exit_proven(
     let Some(lhs_v) = resolve_arg_word(rule.lhs_param, rule.lhs_word) else {
         return false;
     };
+    // L5: Never evaluate integer FastExitRule on float arguments; sign-extend narrow signed ints.
+    if matches!(out.types.shape(out.ty(lhs_v)), TypeShape::Float { .. }) {
+        return false;
+    }
+    let norm_signed = |val: u64, v: ValueId| -> Option<u64> {
+        if !rule.signed {
+            return Some(val);
+        }
+        let (bits, _) = out.scalar_int_info(out.ty(v))?;
+        if bits < 64 {
+            let sh = 64 - bits;
+            Some((((val as i64) << sh) >> sh) as u64)
+        } else {
+            Some(val)
+        }
+    };
 
     match rule.rhs {
         FastExitRhs::Const(c) => {
             if let Some(a) = const_scalar_of(out, lhs_v) {
-                return rule.op.eval(a, c, rule.signed);
+                let Some(an) = norm_signed(a, lhs_v) else {
+                    return false;
+                };
+                return rule.op.eval(an, c, rule.signed);
             }
             if !rule.signed
                 && let Some((lo, hi)) = unsigned_range(lhs_v)
@@ -1688,11 +1707,17 @@ fn eval_fast_exit_proven(
             let Some(rhs_v) = resolve_arg_word(idx, word) else {
                 return false;
             };
+            if matches!(out.types.shape(out.ty(rhs_v)), TypeShape::Float { .. }) {
+                return false;
+            }
             if lhs_v == rhs_v {
                 return matches!(rule.op, FastExitCmp::Eq | FastExitCmp::Le | FastExitCmp::Ge);
             }
             if let (Some(a), Some(b)) = (const_scalar_of(out, lhs_v), const_scalar_of(out, rhs_v)) {
-                return rule.op.eval(a, b, rule.signed);
+                let (Some(an), Some(bn)) = (norm_signed(a, lhs_v), norm_signed(b, rhs_v)) else {
+                    return false;
+                };
+                return rule.op.eval(an, bn, rule.signed);
             }
             if !rule.signed
                 && let (Some((lo1, hi1)), Some((lo2, hi2))) =

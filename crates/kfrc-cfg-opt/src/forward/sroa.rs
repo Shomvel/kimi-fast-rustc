@@ -948,7 +948,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         );
                         let s_alias = func.slots[si].alias;
                         for &(_, l_inst, _) in &hot_loads {
-                            let alias = func.inst(stored_val).alias;
+                            let alias = func.value_ptr_alias(stored_val);
                             func.insts[l_inst.index()] =
                                 InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
                             func.facts[l_inst.index()] = func.fact(stored_val);
@@ -1032,7 +1032,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 });
                 if all_dominated {
                     for &(_, l_inst, _) in &floads {
-                        let alias = func.inst(stored_val).alias;
+                        let alias = func.value_ptr_alias(stored_val);
                         func.insts[l_inst.index()] =
                             InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
                         func.facts[l_inst.index()] = func.fact(stored_val);
@@ -1293,7 +1293,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         func.insts[v.index()].mark_dead();
                     } else if load_set.contains_key(&v) {
                         let src = cur.or(undef_zero).expect("verified load has reaching def");
-                        let alias = func.inst(src).alias;
+                        let alias = func.value_ptr_alias(src);
                         func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
                         func.facts[v.index()] = func.fact(src);
                         stats.loads_forwarded += 1;

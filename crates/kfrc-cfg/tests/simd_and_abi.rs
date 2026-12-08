@@ -845,6 +845,7 @@ fn test_sha_aes_f16c_simd_encodings() {
         vreg_classes: Vec::new(),
         remat_consts: HashMap::default(),
         reg_hints: HashMap::default(),
+        entry_bindings: HashMap::default(),
         local_frame_bytes: 0,
         used_callee_saved: Vec::new(),
         total_frame_bytes: 0,

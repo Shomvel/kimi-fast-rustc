@@ -242,10 +242,17 @@ pub(super) fn push_inst_operands(
             (0, NO_CLOBBER)
         }
         MInst::CallDirect {
-            args, ret, ret2, ..
+            args,
+            ret,
+            ret2,
+            varargs_al,
+            ..
         } => {
             for &a in args {
                 use_r!(a);
+            }
+            if varargs_al.is_some() {
+                use_r!(Reg::Phys(PReg::Rax));
             }
             if let Some(r) = ret {
                 def!(*r);
@@ -267,11 +274,15 @@ pub(super) fn push_inst_operands(
             args,
             ret,
             ret2,
+            varargs_al,
             ..
         } => {
             use_r!(*target);
             for &a in args {
                 use_r!(a);
+            }
+            if varargs_al.is_some() {
+                use_r!(Reg::Phys(PReg::Rax));
             }
             if let Some(r) = ret {
                 def!(*r);
@@ -288,9 +299,14 @@ pub(super) fn push_inst_operands(
                 },
             )
         }
-        MInst::TailCallDirect { args, .. } => {
+        MInst::TailCallDirect {
+            args, varargs_al, ..
+        } => {
             for &a in args {
                 use_r!(a);
+            }
+            if varargs_al.is_some() {
+                use_r!(Reg::Phys(PReg::Rax));
             }
             (0, NO_CLOBBER)
         }

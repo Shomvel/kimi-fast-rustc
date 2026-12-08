@@ -120,12 +120,13 @@ impl<'a> IselCtx<'a> {
                 }
                 self.has_calls = true;
                 self.invalidate_xmm_cache();
-                let args = self.expand_call_args_abi(&raw_args, Some(&callee.abi), out);
+                let (args, xmm_used) = self.expand_call_args_abi(&raw_args, Some(&callee.abi), out);
                 let has_wide_vec_arg = callee
                     .abi
                     .args
                     .iter()
                     .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
+                let varargs_al = callee.abi.c_variadic.then_some(xmm_used);
                 let dst = self.vreg_of(v);
                 match callee.abi.ret {
                     PassMode::Vector { bytes: 16 } => {
@@ -137,6 +138,7 @@ impl<'a> IselCtx<'a> {
                             ret: None,
                             ret2: None,
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -183,6 +185,7 @@ impl<'a> IselCtx<'a> {
                             ret: gpr_ret,
                             ret2: gpr_ret2,
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         let mut xmm_r = 0u8;
                         if let Some(l0) = cast.lanes[0]
@@ -217,6 +220,7 @@ impl<'a> IselCtx<'a> {
                             ret: None,
                             ret2: None,
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -248,6 +252,7 @@ impl<'a> IselCtx<'a> {
                             ret: gpr_ret,
                             ret2: gpr_ret2,
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         let mut xmm_r = 0u8;
                         if p[0].is_float {
@@ -309,6 +314,7 @@ impl<'a> IselCtx<'a> {
                             ret: Some(Reg::Virt(dst)),
                             ret2: hi_opt.map(Reg::Virt),
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         match callee.abi.ret {
                             PassMode::ScalarPair(p) => {
@@ -352,12 +358,15 @@ impl<'a> IselCtx<'a> {
                 let slice = self.func.extra_slice(rec.a, rec.b).to_vec();
                 let abi = self.func.indirect_abis.get(rec.aux as usize).cloned();
                 let target = Reg::Virt(self.vreg_of(ValueId(slice[0])));
-                let args = self.expand_call_args_abi(&slice[1..], abi.as_ref(), out);
+                let (args, xmm_used) = self.expand_call_args_abi(&slice[1..], abi.as_ref(), out);
                 let has_wide_vec_arg = abi.as_ref().is_some_and(|a| {
                     a.args
                         .iter()
                         .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16))
                 });
+                let varargs_al = abi
+                    .as_ref()
+                    .and_then(|a| a.c_variadic.then_some(xmm_used));
                 let dst = self.vreg_of(v);
                 let ret_mode = abi.as_ref().map(|a| a.ret).unwrap_or(PassMode::Direct);
                 match ret_mode {
@@ -370,6 +379,7 @@ impl<'a> IselCtx<'a> {
                             ret: None,
                             ret2: None,
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -392,6 +402,7 @@ impl<'a> IselCtx<'a> {
                             ret: None,
                             ret2: None,
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         out.push(MInst::MovFromXmm {
                             dst: Reg::Virt(dst),
@@ -423,6 +434,7 @@ impl<'a> IselCtx<'a> {
                             ret: gpr_ret,
                             ret2: gpr_ret2,
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         let mut xmm_r = 0u8;
                         if p[0].is_float {
@@ -481,6 +493,7 @@ impl<'a> IselCtx<'a> {
                             ret: Some(Reg::Virt(dst)),
                             ret2: hi_opt.map(Reg::Virt),
                             has_wide_vec_arg,
+                            varargs_al,
                         });
                         match ret_mode {
                             PassMode::ScalarPair(p) => {

@@ -230,7 +230,7 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                     {
                         // Reuse `ptr` in place! Zero malloc/free calls!
                         func.insts[free_id.index()].mark_dead();
-                        let alias = func.inst(ptr).alias;
+                        let alias = func.value_ptr_alias(ptr);
                         func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, ptr.0, 0);
                         func.facts[v.index()] = ValueFact::NonNull;
                         stats.perceus_reuses += 1;

@@ -12,7 +12,7 @@ impl<'a> BlockLowerCtx<'a> {
             let stride = pointee
                 .and_then(|p| self.func.types.size_align(p))
                 .map_or(1, |sa| sa.size) as u32;
-            let alias = self.func.inst(lhs).alias;
+            let alias = self.func.value_ptr_alias(lhs);
             if stride == 0 {
                 return self.func.append_inst(
                     self.bb,
@@ -45,7 +45,7 @@ impl<'a> BlockLowerCtx<'a> {
         if let Some((_, true)) = self.func.scalar_int_info(self.func.ty(lhs)) {
             rec.flags |= inst_flags::SIGNED;
         }
-        if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
+        if matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
             rec.flags |= inst_flags::PINNED;
         }
         self.func.append_inst(self.bb, rec, ty, ValueFact::Unknown)
@@ -85,7 +85,7 @@ impl<'a> BlockLowerCtx<'a> {
                     && self.local_slots[place.local.index()].is_none()
                 {
                     let fat = self.read_local_value(place.local)?;
-                    let dom = self.func.inst(fat).alias;
+                    let dom = self.func.value_ptr_alias(fat);
                     let rec = InstRec::new(Opcode::Copy, dom, 0, fat.0, 0);
                     return Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull));
                 }
@@ -123,7 +123,7 @@ impl<'a> BlockLowerCtx<'a> {
                     && self.local_slots[place.local.index()].is_none()
                 {
                     let fat = self.read_local_value(place.local)?;
-                    let alias = self.func.inst(fat).alias;
+                    let alias = self.func.value_ptr_alias(fat);
                     if alias.is_local() || alias.unique_index().is_some() {
                         self.func.append_inst(
                             self.bb,
@@ -218,7 +218,7 @@ impl<'a> BlockLowerCtx<'a> {
                 let v = self.lower_operand(op)?;
                 let mut rec = InstRec::new(
                     Opcode::Cast,
-                    self.func.inst(v).alias,
+                    self.func.value_ptr_alias(v),
                     encode_cast(*kind),
                     v.0,
                     0,
@@ -263,7 +263,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 .size_align(dst_ty)
                                 .is_some_and(|sa| sa.size > 8) =>
                     {
-                        let ptr_alias = self.func.inst(ValueId(vals[0])).alias;
+                        let ptr_alias = self.func.value_ptr_alias(ValueId(vals[0]));
                         Ok(self.func.append_inst(
                             self.bb,
                             InstRec::new(Opcode::MakeSlice, ptr_alias, 0, vals[0], vals[1]),

@@ -735,7 +735,7 @@ impl<'a> IselCtx<'a> {
             let trec = self.func.inst(tv);
             let callee_sym = self.func.callees[trec.aux as usize].symbol.clone();
             let callee_abi = self.func.callees[trec.aux as usize].abi.clone();
-            let args = self.expand_call_args_abi(
+            let (args, xmm_used) = self.expand_call_args_abi(
                 self.func.extra_slice(trec.a, trec.b),
                 Some(&callee_abi),
                 &mut out,
@@ -744,10 +744,12 @@ impl<'a> IselCtx<'a> {
                 .args
                 .iter()
                 .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
+            let varargs_al = callee_abi.c_variadic.then_some(xmm_used);
             out.push(MInst::TailCallDirect {
                 symbol: callee_sym,
                 args,
                 has_wide_vec_arg,
+                varargs_al,
             });
             return MBlock {
                 label: bb.0,

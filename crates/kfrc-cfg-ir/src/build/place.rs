@@ -442,12 +442,7 @@ impl<'a> BlockLowerCtx<'a> {
                 (a, None, alias, 0usize)
             } else if matches!(proj.first(), Some(ProjectionElem::Deref)) {
                 let ptr = self.read_local_value(place.local)?;
-                let alias = self.func.inst(ptr).alias;
-                let dom = if alias.is_none() {
-                    AliasDomain::SHARED_UNKNOWN
-                } else {
-                    alias
-                };
+                let dom = self.func.ptr_access_alias(ptr);
                 let is_wide = self
                     .func
                     .types

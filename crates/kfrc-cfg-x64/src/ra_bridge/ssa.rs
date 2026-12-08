@@ -251,7 +251,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     fn get_or_undef(
         idx: usize,
         ssa_vars: &[usize],
-        reg_hints: &HashMap<VReg, PReg>,
+        entry_bindings: &HashMap<VReg, PReg>,
         stacks: &[Vec<VReg>],
         undef_vreg_for_var: &mut [Option<VReg>],
         shared_zero_undef: &mut Option<VReg>,
@@ -262,7 +262,8 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
             v
         } else {
             let orig_v = VReg(ssa_vars[idx] as u32);
-            if let Some(&pr) = reg_hints.get(&orig_v) {
+            // L52: Only consult explicit ABI `entry_bindings` — NEVER advisory `reg_hints`!
+            if let Some(&pr) = entry_bindings.get(&orig_v) {
                 *undef_vreg_for_var[idx].get_or_insert_with(|| {
                     let u = alloc_v();
                     entry_undef_inits.push((Some(pr), u));
@@ -283,7 +284,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         succs: &'a [Vec<usize>],
         dom_children: &'a [Vec<usize>],
         ssa_vars: &'a [usize],
-        reg_hints: &'a HashMap<VReg, PReg>,
+        entry_bindings: &'a HashMap<VReg, PReg>,
         var_to_idx: &'a [usize],
         phi_vars: &'a [Vec<(usize, VReg)>],
         block_args: &'a mut [Vec<VReg>],
@@ -312,7 +313,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                         let nv = get_or_undef(
                             idx,
                             self.ssa_vars,
-                            self.reg_hints,
+                            self.entry_bindings,
                             self.stacks,
                             self.undef_vreg_for_var,
                             self.shared_zero_undef,
@@ -406,7 +407,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                         let v = get_or_undef(
                             idx,
                             self.ssa_vars,
-                            self.reg_hints,
+                            self.entry_bindings,
                             self.stacks,
                             self.undef_vreg_for_var,
                             self.shared_zero_undef,
@@ -438,7 +439,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         succs: &succs,
         dom_children: &dom_children,
         ssa_vars: &ssa_vars,
-        reg_hints: &mfunc.reg_hints,
+        entry_bindings: &mfunc.entry_bindings,
         var_to_idx: &var_to_idx,
         phi_vars: &phi_vars,
         block_args: &mut block_args,

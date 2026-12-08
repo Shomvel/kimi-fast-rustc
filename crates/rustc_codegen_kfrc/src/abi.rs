@@ -242,7 +242,7 @@ fn pass_mode<'tcx>(
         callconv::PassMode::Direct(attributes) if !legacy => match argument.layout.backend_repr {
             rustc_abi::BackendRepr::Scalar(scalar) => {
                 let scalar = scalar_abi(tcx, scalar, attributes)?;
-                if scalar.bits < 32 || scalar.is_float {
+                if scalar.bits < 64 || scalar.is_float {
                     PassMode::DirectScalar(scalar)
                 } else {
                     PassMode::Direct
@@ -260,7 +260,7 @@ fn pass_mode<'tcx>(
                 return Err("ScalarPair ABI without two scalar layouts".to_owned());
             };
             let scalars = [scalar_abi(tcx, a, first)?, scalar_abi(tcx, b, second)?];
-            if scalars.iter().any(|scalar| scalar.bits < 32 || scalar.is_float) {
+            if scalars.iter().any(|scalar| scalar.bits < 64 || scalar.is_float) {
                 PassMode::ScalarPair(scalars)
             } else {
                 PassMode::Pair

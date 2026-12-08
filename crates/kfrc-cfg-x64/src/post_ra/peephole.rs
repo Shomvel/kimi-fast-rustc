@@ -1131,6 +1131,7 @@ mod tests {
             vreg_count: 0,
             remat_consts: Default::default(),
             reg_hints: Default::default(),
+            entry_bindings: Default::default(),
             local_frame_bytes: 16,
             used_callee_saved: Vec::new(),
             total_frame_bytes: 16,

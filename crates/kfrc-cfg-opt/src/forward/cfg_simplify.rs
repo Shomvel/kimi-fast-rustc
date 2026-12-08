@@ -484,6 +484,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     }
                 } else if trec.op == Opcode::BinOp
                     && matches!(decode_binop(trec.aux), BinaryOp::Eq | BinaryOp::Ne)
+                    && !matches!(func.types.shape(func.ty(ValueId(trec.a))), TypeShape::Float { .. })
                 {
                     let op = decode_binop(trec.aux);
                     let lhs = ValueId(trec.a);
@@ -1063,7 +1064,7 @@ pub fn merge_linear_blocks(func: &mut Function) {
             );
 
             for (bp, arg) in dst_params.into_iter().zip(args) {
-                let alias = func.inst(arg).alias;
+                let alias = func.value_ptr_alias(arg);
                 func.insts[bp.index()] = InstRec::new(Opcode::Copy, alias, 0, arg.0, 0);
                 func.facts[bp.index()] = func.fact(arg);
                 func.blocks[bb.index()].insts.push(bp);

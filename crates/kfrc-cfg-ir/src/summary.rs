@@ -186,13 +186,83 @@ struct LocalEffectScan {
 
 /// Shared local effect & parameter-capture scanner used by both `FunctionSummary::compute`
 /// and interprocedural `compute_module_fnattrs` (single source of truth).
+///
+/// L24 + L43: Uses a two-pass fixpoint so `param_origin` converges across intra-block
+/// derivations (`FieldAddr`, `IndexAddr`, `Copy`, `PtrToPtr`, `Select`, `SlicePtr`,
+/// `Field`, `VariantPayload`, `ExtractWord`), non-RPO blocks, diamonds, and loop
+/// back-edges (`BlockParam`) BEFORE evaluating `Return`, `Store`, `Opaque`, and `Call`
+/// captures.
 fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
-    let mut param_origin = vec![0u64; func.insts.len()];
+    let n_insts = func.insts.len();
+    let mut param_origin = vec![0u64; n_insts];
     for (pi, &p) in func.param_values.iter().enumerate() {
-        if pi < 64 && p.index() < param_origin.len() {
+        if pi < 64 && p.index() < n_insts {
             param_origin[p.index()] = 1u64 << pi;
         }
     }
+
+    let origin_of = |po: &[u64], raw: u32| -> u64 {
+        let idx = raw as usize;
+        if idx < po.len() { po[idx] } else { 0 }
+    };
+
+    // Pass 1: Propagate `param_origin` to a fixpoint over all blocks and CFG edges.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for &v in &block.insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                let prop = match rec.op {
+                    Opcode::Copy
+                    | Opcode::FieldAddr
+                    | Opcode::IndexAddr
+                    | Opcode::SlicePtr
+                    | Opcode::Field
+                    | Opcode::VariantPayload
+                    | Opcode::ExtractWord
+                    | Opcode::Opaque => origin_of(&param_origin, rec.a),
+                    Opcode::Cast
+                        if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr =>
+                    {
+                        origin_of(&param_origin, rec.a)
+                    }
+                    Opcode::Select => {
+                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b)
+                    }
+                    _ => 0,
+                };
+                if prop != 0 {
+                    let old = param_origin[v.index()];
+                    let next = old | prop;
+                    if next != old {
+                        param_origin[v.index()] = next;
+                        changed = true;
+                    }
+                }
+            }
+            block.term.for_each_target(|t| {
+                let args = func.edge_arg_slice(t.args);
+                let params = &func.blocks[t.block.index()].params;
+                for (&arg, &bp) in args.iter().zip(params.iter()) {
+                    let m = origin_of(&param_origin, arg.0);
+                    if m != 0 && bp.index() < n_insts {
+                        let old = param_origin[bp.index()];
+                        let next = old | m;
+                        if next != old {
+                            param_origin[bp.index()] = next;
+                            changed = true;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Pass 2: Evaluate writes, traps, and captures using the converged `param_origin`.
     let mut local_writes = false;
     let mut local_traps = false;
     let mut local_captured = 0u64;
@@ -205,17 +275,8 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
         if matches!(block.term, Terminator::Trap { .. }) {
             local_traps = true;
         }
-        block.term.for_each_target(|t| {
-            for &arg in func.edge_arg_slice(t.args) {
-                if arg.index() < param_origin.len() {
-                    local_captured |= param_origin[arg.index()];
-                }
-            }
-        });
-        if let Terminator::Return(Some(rv)) = block.term
-            && rv.index() < param_origin.len()
-        {
-            local_captured |= param_origin[rv.index()];
+        if let Terminator::Return(Some(rv)) = block.term {
+            local_captured |= origin_of(&param_origin, rv.0);
         }
         for &v in &block.insts {
             let rec = func.inst(v);
@@ -223,27 +284,19 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                 continue;
             }
             match rec.op {
-                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
-                    if (rec.a as usize) < param_origin.len() {
-                        param_origin[v.index()] |= param_origin[rec.a as usize];
+                Opcode::Cast => {
+                    if crate::ir::decode_cast(rec.aux) != kfrc_body::CastKind::PtrToPtr {
+                        local_captured |= origin_of(&param_origin, rec.a);
                     }
                 }
-                Opcode::Cast => {
-                    if (rec.a as usize) < param_origin.len() {
-                        if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr {
-                            param_origin[v.index()] |= param_origin[rec.a as usize];
-                        } else {
-                            local_captured |= param_origin[rec.a as usize];
-                        }
-                    }
+                Opcode::Opaque => {
+                    local_captured |= origin_of(&param_origin, rec.a);
                 }
                 Opcode::Store => {
                     if !rec.alias.is_local() {
                         local_writes = true;
                     }
-                    if (rec.b as usize) < param_origin.len() {
-                        local_captured |= param_origin[rec.b as usize];
-                    }
+                    local_captured |= origin_of(&param_origin, rec.b);
                 }
                 Opcode::CopyBytes => {
                     if !rec.alias.is_local() {
@@ -260,16 +313,15 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                     local_writes = true;
                 }
                 Opcode::BoundsCheck => local_traps = true,
-                Opcode::BinOp => {
+                Opcode::BinOp | Opcode::CheckedBinOp => {
                     if rec.is_pinned() {
                         local_traps = true;
                     }
-                    if (rec.a as usize) < param_origin.len() {
-                        local_captured |= param_origin[rec.a as usize];
-                    }
-                    if (rec.b as usize) < param_origin.len() {
-                        local_captured |= param_origin[rec.b as usize];
-                    }
+                    local_captured |=
+                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
+                }
+                Opcode::UnaryOp => {
+                    local_captured |= origin_of(&param_origin, rec.a);
                 }
                 Opcode::Call => {
                     has_any_call = true;
@@ -277,13 +329,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                     let arg_masks: Vec<u64> = func
                         .extra_slice(rec.a, rec.b)
                         .iter()
-                        .map(|&raw| {
-                            if (raw as usize) < param_origin.len() {
-                                param_origin[raw as usize]
-                            } else {
-                                0
-                            }
-                        })
+                        .map(|&raw| origin_of(&param_origin, raw))
                         .collect();
                     if callee.atomic_kind.is_some() {
                         local_writes = true;
@@ -309,32 +355,44 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                     local_writes = true;
                     local_traps = true;
                     for &raw in func.extra_slice(rec.a, rec.b) {
-                        if (raw as usize) < param_origin.len() {
-                            local_captured |= param_origin[raw as usize];
-                        }
+                        local_captured |= origin_of(&param_origin, raw);
                     }
                 }
                 Opcode::MakeAggregate | Opcode::MakeVariant => {
                     for &raw in func.extra_slice(rec.a, rec.b) {
-                        if (raw as usize) < param_origin.len() {
-                            local_captured |= param_origin[raw as usize];
-                        }
+                        local_captured |= origin_of(&param_origin, raw);
                     }
                 }
-                Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField | Opcode::Select => {
-                    if (rec.a as usize) < param_origin.len() {
-                        local_captured |= param_origin[rec.a as usize];
-                    }
-                    if (rec.b as usize) < param_origin.len() {
-                        local_captured |= param_origin[rec.b as usize];
-                    }
+                Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField => {
+                    local_captured |=
+                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
                 }
                 Opcode::Escape => {
-                    if (rec.a as usize) < param_origin.len() {
-                        local_captured |= param_origin[rec.a as usize];
+                    local_captured |= origin_of(&param_origin, rec.a);
+                }
+                Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::Simd128 => {
+                    for &raw in func.extra_slice(rec.a, rec.b) {
+                        local_captured |= origin_of(&param_origin, raw);
                     }
                 }
-                _ => {}
+                Opcode::Param
+                | Opcode::BlockParam
+                | Opcode::Const
+                | Opcode::SymbolAddr
+                | Opcode::TlsAddr
+                | Opcode::Copy
+                | Opcode::Select
+                | Opcode::Field
+                | Opcode::Discriminant
+                | Opcode::VariantPayload
+                | Opcode::SlicePtr
+                | Opcode::SliceLen
+                | Opcode::SlotAddr
+                | Opcode::FieldAddr
+                | Opcode::IndexAddr
+                | Opcode::Load
+                | Opcode::Assume
+                | Opcode::ExtractWord => {}
             }
         }
     }
@@ -629,9 +687,14 @@ impl FunctionSummary {
         // Check return properties (identity param passthrough and return facts).
         let mut ret_param: Option<Option<u32>> = None;
         let mut ret_fact: Option<ValueFact> = None;
+        let ret_is_float = matches!(func.types.shape(func.return_ty), kfrc_body::TypeShape::Float { .. });
         for block in &func.blocks {
             if let Terminator::Return(Some(rv)) = block.term {
-                let rf = func.fact(rv);
+                let rf = if ret_is_float {
+                    ValueFact::Unknown
+                } else {
+                    func.fact(rv)
+                };
                 ret_fact = Some(match ret_fact {
                     None => rf,
                     Some(prev) => join_return_facts(prev, rf),
@@ -880,10 +943,33 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
 
     let a = crate::ir::ValueId(crec.a);
     let b = crate::ir::ValueId(crec.b);
+    // L5: Exclude IEEE-754 float comparisons and sign-extend narrow signed constants (`i8`/`i16`/`i32`).
+    if matches!(func.types.shape(func.ty(a)), kfrc_body::TypeShape::Float { .. })
+        || matches!(func.types.shape(func.ty(b)), kfrc_body::TypeShape::Float { .. })
+    {
+        return None;
+    }
+    let sext_if_signed = |val: u64| -> Option<u64> {
+        if !signed {
+            return Some(val);
+        }
+        let (bits, true) = func.scalar_int_info(func.ty(a))? else {
+            return None;
+        };
+        if bits < 64 {
+            let sh = 64 - bits;
+            Some((((val as i64) << sh) >> sh) as u64)
+        } else {
+            Some(val)
+        }
+    };
     let (lhs_param, lhs_word, rhs) = if let Some((pi, pw)) = trace_param(a) {
         if let Some(c) = const_val(b) {
-            (pi, pw, FastExitRhs::Const(c))
+            (pi, pw, FastExitRhs::Const(sext_if_signed(c)?))
         } else if let Some((pj, qj)) = trace_param(b) {
+            if signed && func.scalar_int_info(func.ty(a)).is_none() {
+                return None;
+            }
             (pi, pw, FastExitRhs::Param { idx: pj, word: qj })
         } else {
             return None;
@@ -892,7 +978,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
         && let Some(c) = const_val(a)
     {
         op = op.swap();
-        (pi, pw, FastExitRhs::Const(c))
+        (pi, pw, FastExitRhs::Const(sext_if_signed(c)?))
     } else {
         return None;
     };

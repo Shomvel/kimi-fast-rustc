@@ -269,86 +269,151 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         )
     });
 
-    let block_flags_live: Vec<Vec<bool>> = mfunc
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(bi, block)| {
-            let block_insts: &[MInst] = if bi == 0
-                && let Some(ref sw_insts) = sw_bb0_insts
-            {
-                sw_insts
-            } else {
-                &block.insts
-            };
-            // Compute exact per-instruction flag liveness backward so `MovImm(0)` (`xor`) and
-            // `MovImm(-1)` (`or -1`) NEVER clobber live EFLAGS before `CMov`/`SetCc`/`Jcc`!
+    // L32 + L45: Compute exact inter-block backward EFLAGS liveness fixpoint across all
+    // physical blocks so `MovImm(0)` (`xor`) and `MovImm(-1)` (`or -1`) NEVER clobber
+    // live EFLAGS — even when `post_cfg` tail-merges a shared `SetCc`/`CMov`/`Adc`/`Jcc`
+    // consumer into a separate successor block!
+    let step_flags_live = |inst: &MInst, mut live_f: bool| -> bool {
+        // L32: Only clear `live_f` when the encoded instruction is GUARANTEED to overwrite
+        // ALL condition flags (CF, ZF, SF, OF, PF). In particular:
+        // - `AluRR`/`AluRI` emitted as `lea`, `inc`/`dec` (preserves CF!), `imul`, or shift-by-0 do NOT overwrite all flags.
+        // - `RotateImm`/`RotateCl`/`ShrdImm`/`BitOp`/`MulHi`/`MulWide`/`InlineAsm` may preserve some or all flags!
+        match *inst {
+            MInst::CMov { .. }
+            | MInst::SetCc { .. }
+            | MInst::Jcc { .. }
+            | MInst::AdcRR { .. }
+            | MInst::AdcRI { .. } => {
+                live_f = true;
+            }
+            MInst::CmpRR { .. }
+            | MInst::CmpRI { .. }
+            | MInst::TestRI { .. }
+            | MInst::CmpRM { .. }
+            | MInst::CmpMI { .. }
+            | MInst::AluRM { .. }
+            | MInst::AddCarry { .. }
+            | MInst::AluOverflow { .. }
+            | MInst::UnaryNeg { .. }
+            | MInst::CallDirect { .. }
+            | MInst::CallIndirect { .. } => {
+                live_f = false;
+            }
+            MInst::AluRR {
+                op, dst, lhs, rhs, ..
+            } => {
+                let uses_lea = op == AluOp::Add
+                    && dst != lhs
+                    && dst != rhs
+                    && lhs != Reg::Phys(PReg::Rsp)
+                    && rhs != Reg::Phys(PReg::Rsp);
+                if !uses_lea
+                    && matches!(
+                        op,
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                    )
+                {
+                    live_f = false;
+                }
+            }
+            MInst::AluRI {
+                op, dst, lhs, imm, ..
+            } => {
+                let uses_lea = (op == AluOp::Add && dst != lhs && imm != 0)
+                    || (op == AluOp::Sub && dst != lhs && imm != i32::MIN && imm != 0);
+                let uses_inc_dec =
+                    matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
+                if !uses_lea
+                    && !uses_inc_dec
+                    && matches!(
+                        op,
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                    )
+                {
+                    live_f = false;
+                }
+            }
+            _ => {}
+        }
+        live_f
+    };
+
+    let n_mblocks = mfunc.blocks.len();
+    let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
+    for (bi, b) in mfunc.blocks.iter().enumerate() {
+        lbl_to_bi.insert(b.label, bi);
+    }
+    let block_insts_of = |bi: usize| -> &[MInst] {
+        if bi == 0
+            && let Some(ref sw_insts) = sw_bb0_insts
+        {
+            sw_insts
+        } else {
+            &mfunc.blocks[bi].insts
+        }
+    };
+    let mut phys_succs: Vec<Vec<usize>> = Vec::with_capacity(n_mblocks);
+    for bi in 0..n_mblocks {
+        let insts = block_insts_of(bi);
+        let mut s = Vec::new();
+        match insts.last() {
+            Some(MInst::Jmp { target }) => {
+                if let Some(&ti) = lbl_to_bi.get(target) {
+                    s.push(ti);
+                }
+            }
+            Some(MInst::Jcc { target, .. }) => {
+                if let Some(&ti) = lbl_to_bi.get(target) {
+                    s.push(ti);
+                }
+                if bi + 1 < n_mblocks {
+                    s.push(bi + 1);
+                }
+            }
+            Some(MInst::JumpTable { targets, .. }) => {
+                for t in targets {
+                    if let Some(&ti) = lbl_to_bi.get(t) {
+                        s.push(ti);
+                    }
+                }
+            }
+            Some(MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. }) => {}
+            _ => {
+                if bi + 1 < n_mblocks {
+                    s.push(bi + 1);
+                }
+            }
+        }
+        phys_succs.push(s);
+    }
+    let mut flags_live_in = vec![false; n_mblocks];
+    let mut flags_live_out = vec![false; n_mblocks];
+    let mut flags_changed = true;
+    while flags_changed {
+        flags_changed = false;
+        for bi in (0..n_mblocks).rev() {
+            let out_f = phys_succs[bi].iter().any(|&s| flags_live_in[s]);
+            let mut cur_f = out_f;
+            for inst in block_insts_of(bi).iter().rev() {
+                cur_f = step_flags_live(inst, cur_f);
+            }
+            if cur_f != flags_live_in[bi] || out_f != flags_live_out[bi] {
+                flags_live_in[bi] = cur_f;
+                flags_live_out[bi] = out_f;
+                flags_changed = true;
+            }
+        }
+    }
+
+    let block_flags_live: Vec<Vec<bool>> = (0..n_mblocks)
+        .map(|bi| {
+            let block_insts = block_insts_of(bi);
             let n_insts = block_insts.len();
             let mut flags_live = vec![false; n_insts];
-            let mut live_f = false;
+            let mut live_f = flags_live_out[bi];
             for i in (0..n_insts).rev() {
                 flags_live[i] = live_f;
-                // L32: Only clear `live_f` when the encoded instruction is GUARANTEED to overwrite
-                // ALL condition flags (CF, ZF, SF, OF, PF). In particular:
-                // - `AluRR`/`AluRI` emitted as `lea`, `inc`/`dec` (preserves CF!), `imul`, or shift-by-0 do NOT overwrite all flags.
-                // - `RotateImm`/`RotateCl`/`ShrdImm`/`BitOp`/`MulHi`/`MulWide`/`InlineAsm` may preserve some or all flags!
-                match block_insts[i] {
-                    MInst::CMov { .. }
-                    | MInst::SetCc { .. }
-                    | MInst::Jcc { .. }
-                    | MInst::AdcRR { .. }
-                    | MInst::AdcRI { .. } => {
-                        live_f = true;
-                    }
-                    MInst::CmpRR { .. }
-                    | MInst::CmpRI { .. }
-                    | MInst::TestRI { .. }
-                    | MInst::CmpRM { .. }
-                    | MInst::CmpMI { .. }
-                    | MInst::AluRM { .. }
-                    | MInst::AddCarry { .. }
-                    | MInst::AluOverflow { .. }
-                    | MInst::UnaryNeg { .. }
-                    | MInst::CallDirect { .. }
-                    | MInst::CallIndirect { .. } => {
-                        live_f = false;
-                    }
-                    MInst::AluRR {
-                        op, dst, lhs, rhs, ..
-                    } => {
-                        let uses_lea = op == AluOp::Add
-                            && dst != lhs
-                            && dst != rhs
-                            && lhs != Reg::Phys(PReg::Rsp)
-                            && rhs != Reg::Phys(PReg::Rsp);
-                        if !uses_lea
-                            && matches!(
-                                op,
-                                AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                            )
-                        {
-                            live_f = false;
-                        }
-                    }
-                    MInst::AluRI {
-                        op, dst, lhs, imm, ..
-                    } => {
-                        let uses_lea = (op == AluOp::Add && dst != lhs && imm != 0)
-                            || (op == AluOp::Sub && dst != lhs && imm != i32::MIN && imm != 0);
-                        let uses_inc_dec =
-                            matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
-                        if !uses_lea
-                            && !uses_inc_dec
-                            && matches!(
-                                op,
-                                AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                            )
-                        {
-                            live_f = false;
-                        }
-                    }
-                    _ => {}
-                }
+                live_f = step_flags_live(&block_insts[i], live_f);
             }
             flags_live
         })

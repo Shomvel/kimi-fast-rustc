@@ -390,12 +390,7 @@ impl<'a> BlockLowerCtx<'a> {
                 let d = self.lower_operand(dst)?;
                 let n = self.lower_operand(count)?;
                 let (start, len) = self.func.push_extra(&[d.0, s.0, n.0]);
-                let alias = self.func.inst(d).alias;
-                let dom = if alias.is_none() {
-                    AliasDomain::SHARED_UNKNOWN
-                } else {
-                    alias
-                };
+                let dom = self.func.ptr_access_alias(d);
                 self.func.append_inst(
                     self.bb,
                     InstRec::new(Opcode::CopyBytes, dom, *element_size as u32, start, len),
@@ -945,7 +940,7 @@ impl<'a> BlockLowerCtx<'a> {
                 )))
             }
             "__rust_dealloc" | "kfrc_heap_free" if args.len() >= 2 => {
-                let dom = self.func.inst(args[0]).alias;
+                let dom = self.func.ptr_access_alias(args[0]);
                 self.func.append_inst(
                     self.bb,
                     InstRec::new(Opcode::HeapFree, dom, 0, args[0].0, args[1].0),

@@ -307,12 +307,17 @@ pub enum MInst {
         ret: Option<Reg>,
         ret2: Option<Reg>,
         has_wide_vec_arg: bool,
+        /// L44: For SysV C variadic calls (`c_variadic == true`), holds the count of
+        /// XMM/YMM vector arguments (`0..=8`) to materialize into `%al` before `call`.
+        varargs_al: Option<u8>,
     },
     /// Sibling tail call (`jmp symbol`) when caller has zero local frame (`local_frame_bytes == 0`).
     TailCallDirect {
         symbol: String,
         args: Vec<Reg>,
         has_wide_vec_arg: bool,
+        /// L44: SysV C variadic `%al` vector argument count (`0..=8`), if variadic.
+        varargs_al: Option<u8>,
     },
     CallIndirect {
         target: Reg,
@@ -320,6 +325,8 @@ pub enum MInst {
         ret: Option<Reg>,
         ret2: Option<Reg>,
         has_wide_vec_arg: bool,
+        /// L44: SysV C variadic `%al` vector argument count (`0..=8`), if variadic.
+        varargs_al: Option<u8>,
     },
     /// Parallel copy emitted for CFG block-argument edges before branching.
     ParallelCopy(Vec<(Reg, Reg)>),
@@ -692,8 +699,11 @@ pub struct MFunc {
     pub vreg_count: u32,
     /// Constant values associated with VRegs for zero-spill constant rematerialization!
     pub remat_consts: HashMap<VReg, i64>,
-    /// Physical register hints for ABI parameters / returns / copy coalescing.
+    /// Soft physical register hints for copy coalescing (purely advisory — never semantic).
     pub reg_hints: HashMap<VReg, PReg>,
+    /// L52: Explicit ABI entry register bindings for entry parameter VRegs (separate from
+    /// advisory `reg_hints` so deleting or shuffling `reg_hints` can never alter semantics).
+    pub entry_bindings: HashMap<VReg, PReg>,
     /// Total byte size of user local stack slots (before regalloc spill slots).
     pub local_frame_bytes: u32,
     /// Populated by register allocator: callee-saved registers to preserve.

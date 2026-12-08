@@ -392,6 +392,7 @@ impl<'a> IselCtx<'a> {
             ret: None,
             ret2: None,
             has_wide_vec_arg: false,
+            varargs_al: None,
         });
     }
 

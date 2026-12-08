@@ -62,6 +62,18 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     if body.blocks.is_empty() {
         return Err(BuildError::new("body has no basic blocks"));
     }
+    // L20: Reject unsupported float widths (`f16`/`f128`) cleanly at IR entry.
+    for decl in &body.locals {
+        if let TypeShape::Float { bits } = body.types.shape(decl.ty)
+            && *bits != 32
+            && *bits != 64
+        {
+            return Err(BuildError::new(format!(
+                "unsupported float width f{bits} in `{}`",
+                body.symbol
+            )));
+        }
+    }
 
     let return_ty = body.return_ty();
     let orig_abi = body.abi.clone();
@@ -425,7 +437,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                                 ValueFact::Const(sz),
                             );
                             let (start, len) = func.push_extra(&[sret_ptr.0, src_addr.0, cnt.0]);
-                            let dst_alias = func.inst(sret_ptr).alias;
+                            let dst_alias = func.ptr_access_alias(sret_ptr);
                             func.append_inst(
                                 pt.src_cfg,
                                 InstRec::new(Opcode::CopyBytes, dst_alias, 1, start, len),

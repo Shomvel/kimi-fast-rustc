@@ -515,6 +515,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     ret,
                     ret2,
                     has_wide_vec_arg,
+                    varargs_al,
                 } => {
                     let n_stack_args = args.len().saturating_sub(SYSV_ARG_REGS.len());
                     let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
@@ -549,12 +550,19 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         });
                         phys_args.push(Reg::Phys(pr));
                     }
+                    if let Some(al) = varargs_al {
+                        out.push(MInst::MovImm {
+                            dst: Reg::Phys(PReg::Rax),
+                            imm: al as i64,
+                        });
+                    }
                     out.push(MInst::CallDirect {
                         symbol,
                         args: phys_args,
                         ret: ret.map(|_| Reg::Phys(PReg::Rax)),
                         ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
                         has_wide_vec_arg,
+                        varargs_al,
                     });
                     if stack_alloc > 0 && !use_dynamic_realign {
                         out.push(MInst::AluRI {
@@ -588,6 +596,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     ret,
                     ret2,
                     has_wide_vec_arg,
+                    varargs_al,
                 } => {
                     let n_stack_args = args.len().saturating_sub(SYSV_ARG_REGS.len());
                     let stack_alloc = ((n_stack_args * 8 + 15) & !15) as i32;
@@ -620,16 +629,25 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         });
                         phys_args.push(Reg::Phys(pr));
                     }
+                    // Move indirect target to `R10` BEFORE setting `%al` in `Rax` so a target
+                    // residing in `Rax` is never clobbered by the SysV varargs `%al` write!
                     out.push(MInst::Mov {
                         dst: Reg::Phys(PReg::R10),
                         src: target,
                     });
+                    if let Some(al) = varargs_al {
+                        out.push(MInst::MovImm {
+                            dst: Reg::Phys(PReg::Rax),
+                            imm: al as i64,
+                        });
+                    }
                     out.push(MInst::CallIndirect {
                         target: Reg::Phys(PReg::R10),
                         args: phys_args,
                         ret: ret.map(|_| Reg::Phys(PReg::Rax)),
                         ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
                         has_wide_vec_arg,
+                        varargs_al,
                     });
                     if stack_alloc > 0 && !use_dynamic_realign {
                         out.push(MInst::AluRI {
@@ -661,6 +679,7 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     symbol,
                     args,
                     has_wide_vec_arg,
+                    varargs_al,
                 } => {
                     let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
                     for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
@@ -671,10 +690,17 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         });
                         phys_args.push(Reg::Phys(pr));
                     }
+                    if let Some(al) = varargs_al {
+                        out.push(MInst::MovImm {
+                            dst: Reg::Phys(PReg::Rax),
+                            imm: al as i64,
+                        });
+                    }
                     out.push(MInst::TailCallDirect {
                         symbol,
                         args: phys_args,
                         has_wide_vec_arg,
+                        varargs_al,
                     });
                 }
                 MInst::Div {

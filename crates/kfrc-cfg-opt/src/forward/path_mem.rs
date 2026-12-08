@@ -66,6 +66,12 @@ impl PathFacts {
             let op = decode_binop(rec.aux);
             let a = ValueId(rec.a);
             let b = ValueId(rec.b);
+            // L2: IEEE-754 float comparisons have NaN and -0.0 == +0.0 semantics; never record integer bit facts.
+            if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
+                || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
+            {
+                return;
+            }
             let signed = rec.is_signed();
             if matches!(
                 op,
@@ -100,6 +106,12 @@ impl PathFacts {
             let op = decode_binop(rec.aux);
             let a = ValueId(rec.a);
             let b = ValueId(rec.b);
+            // L2: `!(a < b)` does NOT imply `a >= b` for IEEE-754 floats (NaN)!
+            if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
+                || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
+            {
+                return;
+            }
             let signed = rec.is_signed();
             if let Some(neg_op) = invert_cmp_op(op) {
                 if neg_op == BinaryOp::Eq {
@@ -164,6 +176,9 @@ impl PathFacts {
     }
 
     pub(super) fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
+        if matches!(out.types.shape(out.ty(v)), TypeShape::Float { .. }) {
+            return None;
+        }
         if let Some(c) = const_scalar_of(out, v) {
             return Some(c);
         }
@@ -266,6 +281,12 @@ impl PathFacts {
         a: ValueId,
         b: ValueId,
     ) -> Option<bool> {
+        // L2: Never fold IEEE-754 float comparisons via integer path facts.
+        if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
+            || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
+        {
+            return None;
+        }
         let a_const = const_scalar_of(out, a);
         let b_const = const_scalar_of(out, b);
 

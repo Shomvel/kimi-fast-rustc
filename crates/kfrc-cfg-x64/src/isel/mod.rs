@@ -41,6 +41,7 @@ pub fn select_instructions(func: &Function) -> MFunc {
         extra_blocks: Vec::new(),
         remat_consts: HashMap::default(),
         reg_hints: HashMap::default(),
+        entry_bindings: HashMap::default(),
         local_frame_bytes: 0,
         has_calls: false,
         val_to_xmm: HashMap::default(),
@@ -181,7 +182,9 @@ pub fn select_instructions(func: &Function) -> MFunc {
             PassMode::ScalarPair(p) => {
                 if !p[0].is_float {
                     if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                        isel.reg_hints.insert(vr, PReg::from_u8(pr));
+                        let preg = PReg::from_u8(pr);
+                        isel.reg_hints.insert(vr, preg);
+                        isel.entry_bindings.insert(vr, preg);
                     }
                     abi_reg_idx += 1;
                 }
@@ -189,7 +192,9 @@ pub fn select_instructions(func: &Function) -> MFunc {
                 isel.val_to_vreg_hi[pv.index()] = Some(hi);
                 if !p[1].is_float {
                     if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                        isel.reg_hints.insert(hi, PReg::from_u8(pr));
+                        let preg = PReg::from_u8(pr);
+                        isel.reg_hints.insert(hi, preg);
+                        isel.entry_bindings.insert(hi, preg);
                     }
                     abi_reg_idx += 1;
                 }
@@ -205,7 +210,9 @@ pub fn select_instructions(func: &Function) -> MFunc {
                     && !l0.is_float
                 {
                     if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                        isel.reg_hints.insert(vr, PReg::from_u8(pr));
+                        let preg = PReg::from_u8(pr);
+                        isel.reg_hints.insert(vr, preg);
+                        isel.entry_bindings.insert(vr, preg);
                     }
                     abi_reg_idx += 1;
                 }
@@ -214,7 +221,9 @@ pub fn select_instructions(func: &Function) -> MFunc {
                     isel.val_to_vreg_hi[pv.index()] = Some(hi);
                     if !l1.is_float {
                         if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                            isel.reg_hints.insert(hi, PReg::from_u8(pr));
+                            let preg = PReg::from_u8(pr);
+                            isel.reg_hints.insert(hi, preg);
+                            isel.entry_bindings.insert(hi, preg);
                         }
                         abi_reg_idx += 1;
                     }
@@ -227,31 +236,41 @@ pub fn select_instructions(func: &Function) -> MFunc {
                 ..
             }) => {
                 if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                    isel.reg_hints.insert(vr, PReg::from_u8(pr));
+                    let preg = PReg::from_u8(pr);
+                    isel.reg_hints.insert(vr, preg);
+                    isel.entry_bindings.insert(vr, preg);
                 }
                 abi_reg_idx += 1;
                 let hi = isel.alloc_vreg();
                 isel.val_to_vreg_hi[pv.index()] = Some(hi);
                 if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                    isel.reg_hints.insert(hi, PReg::from_u8(pr));
+                    let preg = PReg::from_u8(pr);
+                    isel.reg_hints.insert(hi, preg);
+                    isel.entry_bindings.insert(hi, preg);
                 }
                 abi_reg_idx += 1;
             }
             PassMode::Direct if isel.is_128_int(func.ty(pv)).is_some() => {
                 if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                    isel.reg_hints.insert(vr, PReg::from_u8(pr));
+                    let preg = PReg::from_u8(pr);
+                    isel.reg_hints.insert(vr, preg);
+                    isel.entry_bindings.insert(vr, preg);
                 }
                 abi_reg_idx += 1;
                 let hi = isel.alloc_vreg();
                 isel.val_to_vreg_hi[pv.index()] = Some(hi);
                 if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                    isel.reg_hints.insert(hi, PReg::from_u8(pr));
+                    let preg = PReg::from_u8(pr);
+                    isel.reg_hints.insert(hi, preg);
+                    isel.entry_bindings.insert(hi, preg);
                 }
                 abi_reg_idx += 1;
             }
             _ => {
                 if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                    isel.reg_hints.insert(vr, PReg::from_u8(pr));
+                    let preg = PReg::from_u8(pr);
+                    isel.reg_hints.insert(vr, preg);
+                    isel.entry_bindings.insert(vr, preg);
                 }
                 abi_reg_idx += 1;
             }
@@ -308,6 +327,7 @@ pub fn select_instructions(func: &Function) -> MFunc {
         vreg_classes: vec![kfrc_cfg_regalloc::RegClass::Int; isel.next_vreg as usize],
         remat_consts: isel.remat_consts,
         reg_hints: isel.reg_hints,
+        entry_bindings: isel.entry_bindings,
         local_frame_bytes: isel.local_frame_bytes,
         used_callee_saved: Vec::new(),
         total_frame_bytes: align_up(isel.local_frame_bytes, 16),
@@ -351,6 +371,7 @@ struct IselCtx<'a> {
     extra_blocks: Vec<MBlock>,
     remat_consts: HashMap<VReg, i64>,
     reg_hints: HashMap<VReg, PReg>,
+    entry_bindings: HashMap<VReg, PReg>,
     local_frame_bytes: u32,
     has_calls: bool,
     // Block-local lightweight XMM register allocator (`xmm3..=xmm15`; `xmm0..=xmm2` reserved for ABI/scratch).

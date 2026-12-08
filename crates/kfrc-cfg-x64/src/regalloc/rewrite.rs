@@ -852,6 +852,7 @@ pub(super) fn rewrite_inst(
             ret,
             ret2,
             has_wide_vec_arg,
+            varargs_al,
         } => {
             // Move call arguments into SysV ABI argument registers via parallel copy,
             // then materialize any Remat/Spill arguments directly into their ABI target regs!
@@ -919,12 +920,19 @@ pub(super) fn rewrite_inst(
                 Reg::Phys(_) => true,
                 Reg::Virt(v) => read_count.get(v.0 as usize).copied().unwrap_or(1) > 0,
             });
+            if let Some(al) = varargs_al {
+                out.push(MInst::MovImm {
+                    dst: Reg::Phys(PReg::Rax),
+                    imm: al as i64,
+                });
+            }
             out.push(MInst::CallDirect {
                 symbol,
                 args: phys_args,
                 ret: ret_live.then_some(Reg::Phys(PReg::Rax)),
                 ret2: ret2_live.then_some(Reg::Phys(PReg::Rdx)),
                 has_wide_vec_arg,
+                varargs_al,
             });
             if stack_alloc > 0 {
                 out.push(MInst::AluRI {
@@ -941,6 +949,7 @@ pub(super) fn rewrite_inst(
             symbol,
             args,
             has_wide_vec_arg,
+            varargs_al,
         } => {
             let mut reg_moves = Vec::new();
             let mut late_loads: Vec<(PReg, Location)> = Vec::new();
@@ -967,10 +976,17 @@ pub(super) fn rewrite_inst(
             for (target, loc) in late_loads {
                 emit_single_loc_move(Location::Reg(target), loc, PReg::R11, remat_syms, out);
             }
+            if let Some(al) = varargs_al {
+                out.push(MInst::MovImm {
+                    dst: Reg::Phys(PReg::Rax),
+                    imm: al as i64,
+                });
+            }
             out.push(MInst::TailCallDirect {
                 symbol,
                 args: phys_args,
                 has_wide_vec_arg,
+                varargs_al,
             });
         }
         MInst::CallIndirect {
@@ -979,6 +995,7 @@ pub(super) fn rewrite_inst(
             ret,
             ret2,
             has_wide_vec_arg,
+            varargs_al,
         } => {
             let mut reg_moves = Vec::new();
             let mut late_loads: Vec<(PReg, Location)> = Vec::new();
@@ -1056,12 +1073,19 @@ pub(super) fn rewrite_inst(
                 Reg::Phys(_) => true,
                 Reg::Virt(v) => read_count.get(v.0 as usize).copied().unwrap_or(1) > 0,
             });
+            if let Some(al) = varargs_al {
+                out.push(MInst::MovImm {
+                    dst: Reg::Phys(PReg::Rax),
+                    imm: al as i64,
+                });
+            }
             out.push(MInst::CallIndirect {
                 target: Reg::Phys(PReg::R10),
                 args: phys_args,
                 ret: ret_live.then_some(Reg::Phys(PReg::Rax)),
                 ret2: ret2_live.then_some(Reg::Phys(PReg::Rdx)),
                 has_wide_vec_arg,
+                varargs_al,
             });
             if stack_alloc > 0 {
                 out.push(MInst::AluRI {

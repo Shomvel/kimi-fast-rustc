@@ -801,14 +801,17 @@ pub(super) fn run_guardless_simd_autovec(
                 let st_rec = func.inst(st_v);
                 let dst_alias = st_rec.alias;
                 let loop_escape = func.blocks[bb.index()].escape_in.merge(func.blocks[bb.index()].escape_out);
-                let elem_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(ValueId(st_rec.b)));
-                if !matches!(elem_bytes, 1 | 4 | 8) {
+                let elem_ty = func.ty(ValueId(st_rec.b));
+                let elem_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, elem_ty);
+                // L1: Only integer elements may be autovectorized with integer SIMD ops (exclude Float!).
+                if func.scalar_int_info(elem_ty).is_none() || !matches!(elem_bytes, 1 | 4 | 8) {
                     continue;
                 }
                 // Guardless Alias Proof: `dst_alias` must be strictly disjoint from EVERY load domain!
                 let all_disjoint = loads.iter().all(|&lv| {
                     let lr = func.inst(lv);
                     !write_may_clobber_read(dst_alias, lr.alias, loop_escape)
+                        && func.scalar_int_info(func.ty(lv)).is_some()
                         && kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(lv)) == elem_bytes
                 });
                 if !all_disjoint {

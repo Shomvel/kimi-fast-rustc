@@ -403,7 +403,10 @@ pub struct RecordedTypes {
     /// O(1) identity type mapping during inlining!
     base: Option<std::sync::Arc<RecordedTypes>>,
     base_len: u32,
-    pub table: TypeTable,
+    /// Private local type table (L47): all interning and lookups MUST go through
+    /// the owning `RecordedTypes` methods so overlay IDs (`base_len + local`) can
+    /// never collide with base table IDs (`0..base_len`).
+    table: TypeTable,
     pub layouts: Vec<Option<SizeAlign>>,
     pub aggregates: HashMap<TyId, AggregateLayout>,
     /// ScalarPair lanes in physical ABI order, with their memory offsets.

@@ -2,7 +2,89 @@
 
 use std::fmt;
 
+use kfrc_body::{PassMode, TyId, TypeOracle, TypeShape};
+
 use crate::ir::{BlockId, DomTree, Function, Opcode, Terminator, ValueId};
+
+/// L41: Validate scalar SSA value replacement compatibility between a target type
+/// (`return_ty`, `BlockParam` ty, or `Copy` dst ty) and a source value type.
+/// Rejects silent scalar width truncation/widening (`256:u64 -> u8`) and cross-bank
+/// scalar mismatches (`Float <-> Int/Bool/Char/Ptr`) without an explicit `Cast`.
+fn check_scalar_value_compat(
+    func: &Function,
+    dst_ty: TyId,
+    src_ty: TyId,
+    ctx: &str,
+    block: BlockId,
+    value: ValueId,
+) -> Result<(), VerifyError> {
+    if dst_ty == src_ty {
+        return Ok(());
+    }
+    let d = func.types.shape(dst_ty);
+    let s = func.types.shape(src_ty);
+    let incompat = match (d, s) {
+        (TypeShape::Float { bits: db }, TypeShape::Float { bits: sb }) => db != sb,
+        (
+            TypeShape::Float { .. },
+            TypeShape::Int { .. }
+            | TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::RawPointer { .. }
+            | TypeShape::Reference { .. },
+        )
+        | (
+            TypeShape::Int { .. }
+            | TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::RawPointer { .. }
+            | TypeShape::Reference { .. },
+            TypeShape::Float { .. },
+        ) => true,
+        (
+            TypeShape::Int { width: dw, .. },
+            TypeShape::Int { width: sw, .. },
+        ) => dw.bits(64) != sw.bits(64),
+        (TypeShape::Bool, TypeShape::Int { width, .. })
+        | (TypeShape::Int { width, .. }, TypeShape::Bool) => width.bits(64) != 8,
+        (TypeShape::Char, TypeShape::Int { width, .. })
+        | (TypeShape::Int { width, .. }, TypeShape::Char) => width.bits(64) != 32,
+        (TypeShape::Bool, TypeShape::Char) | (TypeShape::Char, TypeShape::Bool) => true,
+        _ => false,
+    };
+    if incompat {
+        return Err(VerifyError {
+            block: Some(block),
+            value: Some(value),
+            message: format!(
+                "{ctx} scalar type mismatch: expected `{}`, got `{}` without explicit Cast",
+                func.types.describe(dst_ty),
+                func.types.describe(src_ty),
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// L20: Reject unsupported floating-point widths (`f16`, `f128`).
+fn check_supported_ty(
+    func: &Function,
+    ty: TyId,
+    block: Option<BlockId>,
+    value: Option<ValueId>,
+) -> Result<(), VerifyError> {
+    if let TypeShape::Float { bits } = func.types.shape(ty)
+        && *bits != 32
+        && *bits != 64
+    {
+        return Err(VerifyError {
+            block,
+            value,
+            message: format!("unsupported float width f{bits}"),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyError {
@@ -50,6 +132,7 @@ fn verify_function_with_dom(func: &Function) -> Result<DomTree, VerifyError> {
     let mut def_block = vec![BlockId::NONE; func.insts.len()];
     let mut def_pos = vec![0u32; func.insts.len()];
 
+    check_supported_ty(func, func.return_ty, Some(BlockId(0)), None)?;
     for &p in &func.param_values {
         if p.index() >= func.insts.len() {
             return Err(VerifyError {
@@ -58,6 +141,7 @@ fn verify_function_with_dom(func: &Function) -> Result<DomTree, VerifyError> {
                 message: "entry parameter ValueId out of bounds".into(),
             });
         }
+        check_supported_ty(func, func.ty(p), Some(BlockId(0)), Some(p))?;
         if func.insts[p.index()].op != Opcode::Param {
             return Err(VerifyError {
                 block: Some(BlockId(0)),
@@ -172,6 +256,12 @@ fn verify_function_with_dom(func: &Function) -> Result<DomTree, VerifyError> {
                 continue;
             }
             let pos = base + ii as u32;
+            check_supported_ty(func, func.ty(v), Some(bb), Some(v))?;
+            if rec.op == Opcode::Copy {
+                let src = ValueId(rec.a);
+                check_use(bb, pos, src)?;
+                check_scalar_value_compat(func, func.ty(v), func.ty(src), "Copy", bb, v)?;
+            }
             let mut err = None;
             func.for_each_operand(v, |op| {
                 if err.is_none()
@@ -189,7 +279,19 @@ fn verify_function_with_dom(func: &Function) -> Result<DomTree, VerifyError> {
         match &block.term {
             Terminator::Branch { cond, .. } => check_use(bb, term_pos, *cond)?,
             Terminator::Switch { discriminant, .. } => check_use(bb, term_pos, *discriminant)?,
-            Terminator::Return(Some(v)) => check_use(bb, term_pos, *v)?,
+            Terminator::Return(Some(v)) => {
+                check_use(bb, term_pos, *v)?;
+                if !matches!(func.abi.ret, PassMode::Ignore | PassMode::Indirect) {
+                    check_scalar_value_compat(
+                        func,
+                        func.return_ty,
+                        func.ty(*v),
+                        "Return",
+                        bb,
+                        *v,
+                    )?;
+                }
+            }
             _ => {}
         }
 
@@ -219,8 +321,15 @@ fn verify_function_with_dom(func: &Function) -> Result<DomTree, VerifyError> {
                 });
                 return;
             }
-            for &arg in func.edge_arg_slice(t.args) {
+            let params = &func.blocks[t.block.index()].params;
+            for (&arg, &bp) in func.edge_arg_slice(t.args).iter().zip(params.iter()) {
                 if let Err(e) = check_use(bb, term_pos, arg) {
+                    target_err = Some(e);
+                    return;
+                }
+                if let Err(e) =
+                    check_scalar_value_compat(func, func.ty(bp), func.ty(arg), "edge arg", bb, arg)
+                {
                     target_err = Some(e);
                     return;
                 }

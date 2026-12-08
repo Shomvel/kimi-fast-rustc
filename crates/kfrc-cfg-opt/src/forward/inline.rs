@@ -232,7 +232,7 @@ pub(super) fn inline_callee_partial_eval(
 
     // Remap every callee AliasDomain into the caller's namespace!
     // - `Local(k)` -> `Local(slot_base + k)`
-    // - `Unique(u)` / `Frozen(f)` belonging to `callee.param_values[i]` -> `out.inst(args[i]).alias`
+    // - `Unique(u)` / `Frozen(f)` belonging to `callee.param_values[i]` -> `out.value_ptr_alias(args[i])`
     // - Any other `Unique`/`Frozen` (e.g. internal `HeapAlloc`) -> `SHARED_UNKNOWN`
     let mut alias_map = [AliasDomain::SHARED_UNKNOWN; 256];
     alias_map[AliasDomain::NONE.0 as usize] = AliasDomain::NONE;
@@ -243,7 +243,9 @@ pub(super) fn inline_callee_partial_eval(
     }
     for (i, &cp) in callee.param_values.iter().enumerate() {
         let c_dom = callee.inst(cp).alias;
-        let a_dom = out.inst(args[i]).alias;
+        // L42: Use `value_ptr_alias`, NEVER raw `inst().alias`, so a pointer loaded
+        // from a `Frozen`/`Local`/`Unique` container does NOT inherit the container's domain!
+        let a_dom = out.value_ptr_alias(args[i]);
         if c_dom.unique_index().is_some()
             || (c_dom.is_frozen_or_const() && c_dom != AliasDomain::READONLY_CONST)
         {
@@ -764,7 +766,7 @@ pub(super) fn reduce_inlined_inst(
                 .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
                 .collect();
             for &arg_raw in &mapped_ops {
-                esc.mark_escaped(out.inst(ValueId(arg_raw)).alias);
+                esc.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
             }
             let (s, l) = out.push_extra(&mapped_ops);
             mem_cache.retain(|_, cached| {
@@ -787,7 +789,7 @@ pub(super) fn reduce_inlined_inst(
                 .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
                 .collect();
             for &arg_raw in &mapped_ops {
-                esc.mark_escaped(out.inst(ValueId(arg_raw)).alias);
+                esc.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
             }
             let (s, l) = out.push_extra(&mapped_ops);
             mem_cache.retain(|_, cached| {

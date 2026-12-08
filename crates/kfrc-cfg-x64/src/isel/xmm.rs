@@ -706,7 +706,7 @@ impl<'a> IselCtx<'a> {
         raw_args: &[u32],
         abi: Option<&FunctionAbi>,
         out: &mut Vec<MInst>,
-    ) -> Vec<Reg> {
+    ) -> (Vec<Reg>, u8) {
         let mut gpr_args = Vec::with_capacity(raw_args.len() + 2);
         let mut xmm_idx = 0u8;
         for (i, &raw) in raw_args.iter().enumerate() {
@@ -796,6 +796,22 @@ impl<'a> IselCtx<'a> {
                             is_f32: p[0].bits == 32,
                         });
                         xmm_idx += 1;
+                    } else if !p[0].is_float
+                        && p[0].bits < 64
+                        && p[0].extension != kfrc_body::CastExtension::None
+                    {
+                        let ext = self.alloc_vreg();
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(ext),
+                            src: Reg::Virt(lo),
+                        });
+                        self.emit_canonicalize_bits_in_place(
+                            ext,
+                            p[0].bits,
+                            p[0].extension == kfrc_body::CastExtension::Sign,
+                            out,
+                        );
+                        gpr_args.push(Reg::Virt(ext));
                     } else {
                         gpr_args.push(Reg::Virt(lo));
                     }
@@ -815,6 +831,22 @@ impl<'a> IselCtx<'a> {
                             is_f32: p[1].bits == 32,
                         });
                         xmm_idx += 1;
+                    } else if !p[1].is_float
+                        && p[1].bits < 64
+                        && p[1].extension != kfrc_body::CastExtension::None
+                    {
+                        let ext = self.alloc_vreg();
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(ext),
+                            src: Reg::Virt(hi),
+                        });
+                        self.emit_canonicalize_bits_in_place(
+                            ext,
+                            p[1].bits,
+                            p[1].extension == kfrc_body::CastExtension::Sign,
+                            out,
+                        );
+                        gpr_args.push(Reg::Virt(ext));
                     } else {
                         gpr_args.push(Reg::Virt(hi));
                     }
@@ -824,13 +856,33 @@ impl<'a> IselCtx<'a> {
                     let hi = self.vreg_hi_or_zero(av, out);
                     gpr_args.push(Reg::Virt(hi));
                 }
-                Some(PassMode::Direct)
-                | Some(PassMode::DirectScalar(ScalarAbi {
-                    is_float: false,
-                    bits: 1..=64,
-                    ..
-                })) => {
+                Some(PassMode::Direct) => {
                     gpr_args.push(Reg::Virt(self.vreg_of(av)));
+                }
+                Some(PassMode::DirectScalar(
+                    s @ ScalarAbi {
+                        is_float: false,
+                        bits: 1..=64,
+                        ..
+                    },
+                )) => {
+                    let v = self.vreg_of(av);
+                    if s.bits < 64 && s.extension != kfrc_body::CastExtension::None {
+                        let ext = self.alloc_vreg();
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(ext),
+                            src: Reg::Virt(v),
+                        });
+                        self.emit_canonicalize_bits_in_place(
+                            ext,
+                            s.bits,
+                            s.extension == kfrc_body::CastExtension::Sign,
+                            out,
+                        );
+                        gpr_args.push(Reg::Virt(ext));
+                    } else {
+                        gpr_args.push(Reg::Virt(v));
+                    }
                 }
                 Some(PassMode::Pair)
                 | Some(PassMode::DirectScalar(ScalarAbi {
@@ -856,7 +908,7 @@ impl<'a> IselCtx<'a> {
                 }
             }
         }
-        gpr_args
+        (gpr_args, xmm_idx)
     }
 
 }

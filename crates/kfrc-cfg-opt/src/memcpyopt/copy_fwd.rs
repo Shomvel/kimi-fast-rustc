@@ -103,12 +103,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
             rec_alias
         };
         let d2 = if ptr_v.is_valid() && ptr_v.index() < f.insts.len() {
-            let pd = f.inst(ptr_v).alias;
-            if pd.is_none() {
-                AliasDomain::SHARED_UNKNOWN
-            } else {
-                pd
-            }
+            f.ptr_access_alias(ptr_v)
         } else {
             AliasDomain::SHARED_UNKNOWN
         };
@@ -272,12 +267,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             let src_dom = if let Some(sid) = eff_src_slot {
                                 func.slots[sid.index()].alias
                             } else {
-                                let sd = func.inst(effective_src).alias;
-                                if sd.is_none() {
-                                    AliasDomain::SHARED_UNKNOWN
-                                } else {
-                                    sd
-                                }
+                                func.ptr_access_alias(effective_src)
                             };
                             active.insert(
                                 ds,

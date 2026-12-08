@@ -124,7 +124,7 @@ pub fn lower_layout_with_cleanup(
                             func.facts[v.index()] = ValueFact::Const(0);
                         } else if non_zst_fields.len() == 1 {
                             let payload = ValueId(non_zst_fields[0]);
-                            let alias = func.inst(payload).alias;
+                            let alias = func.value_ptr_alias(payload);
                             func.insts[v.index()] =
                                 InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
                             func.facts[v.index()] = func.fact(payload);
@@ -151,7 +151,7 @@ pub fn lower_layout_with_cleanup(
                     {
                         if variant == *untagged_variant && fields.len() == 1 {
                             let payload = ValueId(fields[0]);
-                            let alias = func.inst(payload).alias;
+                            let alias = func.value_ptr_alias(payload);
                             func.insts[v.index()] =
                                 InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
                             func.facts[v.index()] = func.fact(payload);
@@ -166,7 +166,7 @@ pub fn lower_layout_with_cleanup(
                             func.facts[v.index()] = ValueFact::Const(niche_val);
                         } else if let Some(&first) = fields.first() {
                             let payload = ValueId(first);
-                            let alias = func.inst(payload).alias;
+                            let alias = func.value_ptr_alias(payload);
                             func.insts[v.index()] =
                                 InstRec::new(Opcode::Copy, alias, 0, payload.0, 0);
                             func.facts[v.index()] = func.fact(payload);
@@ -506,7 +506,7 @@ pub fn lower_layout_with_cleanup(
                         .size_align(dst_ty)
                         .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
                     if is_single && dst_is_pair && off == 0 {
-                        let alias = func.inst(src).alias;
+                        let alias = func.value_ptr_alias(src);
                         func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
                     } else {
                         // Single-variant and single-word Niche enums have no prepended tag word;
@@ -548,7 +548,7 @@ pub fn lower_layout_with_cleanup(
                         .size_align(dst_ty)
                         .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
                     if dst_is_pair && off == 0 {
-                        let alias = func.inst(ValueId(rec.a)).alias;
+                        let alias = func.value_ptr_alias(ValueId(rec.a));
                         func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, rec.a, 0);
                     } else {
                         func.insts[v.index()] =

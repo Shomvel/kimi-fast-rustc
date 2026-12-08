@@ -763,8 +763,12 @@ pub(super) fn run_const_trip_full_unroll(
             }
 
             // Match loop-back condition (unsigned `<, <=, >, >=, ==, !=` in either operand order!).
+            // L13: Exclude IEEE-754 float comparisons (which also have `is_signed() == false`).
             let crec = func.inst(cond);
-            if crec.op != Opcode::BinOp || crec.is_signed() {
+            if crec.op != Opcode::BinOp
+                || crec.is_signed()
+                || matches!(func.types.shape(func.ty(ValueId(crec.a))), TypeShape::Float { .. })
+            {
                 continue;
             }
             let cmp_op = decode_binop(crec.aux);

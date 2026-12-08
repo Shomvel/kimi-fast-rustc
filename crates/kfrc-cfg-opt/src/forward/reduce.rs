@@ -1331,8 +1331,12 @@ pub(super) fn reduce_single_inst(
                 return if cv != 0 { t } else { e };
             }
             // Fold `Select(bool_c, 1, 0) -> bool_c` and `Select(bool_c, 0, 1) -> !bool_c`!
-            // Eliminates 18B `xor+mov+cmp+mov+cmov` in favor of 7B `cmp+setcc`!
-            if is_zero_or_one_val(out, c)
+            // L3: Require scalar integer/bool result type (never Cast(IntToInt) to Float!)
+            // and never invert IEEE-754 float comparisons (NaN breaks `!(a < b) == (a >= b)`).
+            let dst_is_int_or_bool = out.scalar_int_info(ty).is_some()
+                || matches!(out.types.shape(ty), TypeShape::Bool);
+            if dst_is_int_or_bool
+                && is_zero_or_one_val(out, c)
                 && let (Some(tc), Some(ec)) = (const_scalar_of(out, t), const_scalar_of(out, e))
             {
                 if tc == 1 && ec == 0 {
@@ -1351,7 +1355,10 @@ pub(super) fn reduce_single_inst(
                 }
                 if tc == 0 && ec == 1 {
                     let crec = out.inst(c);
+                    let cmp_is_float = crec.op == Opcode::BinOp
+                        && matches!(out.types.shape(out.ty(ValueId(crec.a))), TypeShape::Float { .. });
                     if crec.op == Opcode::BinOp
+                        && !cmp_is_float
                         && let Some(inv_op) = match decode_binop(crec.aux) {
                             BinaryOp::Eq => Some(BinaryOp::Ne),
                             BinaryOp::Ne => Some(BinaryOp::Eq),
@@ -1729,8 +1736,11 @@ pub(super) fn reduce_single_inst(
                     }
                 }
             }
-            let addr_dom = out.inst(addr).alias;
-            let reader_dom = if rec.alias.is_none() || addr_dom == AliasDomain::SHARED_UNKNOWN {
+            let addr_dom = out.value_ptr_alias(addr);
+            let reader_dom = if rec.alias.is_none()
+                || addr_dom == AliasDomain::SHARED_UNKNOWN
+                || out.inst(addr).op == Opcode::Load
+            {
                 AliasDomain::SHARED_UNKNOWN
             } else {
                 rec.alias
@@ -1756,9 +1766,12 @@ pub(super) fn reduce_single_inst(
             let addr = resolve_val(val_map, ValueId(rec.a));
             let val = resolve_val(val_map, ValueId(rec.b));
             // Storing a pointer value into memory escapes its pointed-to domain!
-            cur_escape.mark_escaped(out.inst(val).alias);
-            let addr_dom = out.inst(addr).alias;
-            let writer_dom = if rec.alias.is_none() || addr_dom == AliasDomain::SHARED_UNKNOWN {
+            cur_escape.mark_escaped(out.value_ptr_alias(val));
+            let addr_dom = out.value_ptr_alias(addr);
+            let writer_dom = if rec.alias.is_none()
+                || addr_dom == AliasDomain::SHARED_UNKNOWN
+                || out.inst(addr).op == Opcode::Load
+            {
                 AliasDomain::SHARED_UNKNOWN
             } else {
                 rec.alias
@@ -1802,7 +1815,7 @@ pub(super) fn reduce_single_inst(
         Opcode::Escape => {
             let ptr = resolve_val(val_map, ValueId(rec.a));
             cur_escape.mark_escaped(rec.alias);
-            cur_escape.mark_escaped(out.inst(ptr).alias);
+            cur_escape.mark_escaped(out.value_ptr_alias(ptr));
             let nrec = InstRec::new(Opcode::Escape, rec.alias, rec.aux, ptr.0, 0);
             out.append_inst(bb, nrec, ty, fact)
         }
@@ -2093,8 +2106,8 @@ pub(super) fn reduce_single_inst(
                 } else if rec.op == Opcode::CopyBytes {
                     let dst_dom = mapped
                         .first()
-                        .map(|&r| out.inst(ValueId(r)).alias)
-                        .unwrap_or(AliasDomain::NONE);
+                        .map(|&r| out.ptr_access_alias(ValueId(r)))
+                        .unwrap_or(AliasDomain::SHARED_UNKNOWN);
                     let unescaped_local_dst =
                         dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
                     let w_dom = if unescaped_local_dst {
@@ -2461,8 +2474,8 @@ pub(super) fn reduce_single_inst(
                     if !sop.is_bitmask() {
                         let dst_dom = mapped
                             .first()
-                            .map(|&r| out.inst(ValueId(r)).alias)
-                            .unwrap_or(AliasDomain::NONE);
+                            .map(|&r| out.ptr_access_alias(ValueId(r)))
+                            .unwrap_or(AliasDomain::SHARED_UNKNOWN);
                         let w_dom = if rec.alias.is_none() {
                             AliasDomain::SHARED_UNKNOWN
                         } else {

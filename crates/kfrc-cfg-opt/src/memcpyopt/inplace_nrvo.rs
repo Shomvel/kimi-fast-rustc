@@ -164,12 +164,7 @@ pub(super) fn run_simd_wide_build_in_place(func: &mut Function, stats: &mut Memc
                             let new_alias = if !crec.alias.is_none() {
                                 crec.alias
                             } else {
-                                let da = func.inst(final_dst).alias;
-                                if da.is_none() {
-                                    AliasDomain::SHARED_UNKNOWN
-                                } else {
-                                    da
-                                }
+                                func.ptr_access_alias(final_dst)
                             };
                             func.insts[sv.index()].alias = new_alias;
                             func.insts[cv.index()].mark_dead();
@@ -438,12 +433,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                     if !ca.is_none() {
                         ca
                     } else {
-                        let da = func.inst(dst_v).alias;
-                        if da.is_none() {
-                            AliasDomain::SHARED_UNKNOWN
-                        } else {
-                            da
-                        }
+                        func.ptr_access_alias(dst_v)
                     }
                 };
                 // Validate all byte offsets BEFORE marking the source CopyBytes dead so we

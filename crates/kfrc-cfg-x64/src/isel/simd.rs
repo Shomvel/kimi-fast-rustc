@@ -781,7 +781,7 @@ impl<'a> IselCtx<'a> {
                 reg: src_r,
                 is_512,
             });
-            let dst_alias = self.func.inst(dst_id).alias;
+            let dst_alias = self.func.ptr_access_alias(dst_id);
             if dst_alias.is_none() || dst_alias == AliasDomain::SHARED_UNKNOWN {
                 self.flush_escaped_vec_slots(out, true);
             }
@@ -893,7 +893,7 @@ impl<'a> IselCtx<'a> {
                     reg: 0,
                     is_512: false,
                 });
-                let dst_alias = self.func.inst(dst_addr).alias;
+                let dst_alias = self.func.ptr_access_alias(dst_addr);
                 if dst_alias.is_none() || dst_alias == AliasDomain::SHARED_UNKNOWN {
                     self.flush_escaped_vec_slots(out, true);
                 }
@@ -1031,7 +1031,7 @@ impl<'a> IselCtx<'a> {
                 reg: dr,
                 is_512,
             });
-            let dst_alias = self.func.inst(dst_addr).alias;
+            let dst_alias = self.func.ptr_access_alias(dst_addr);
             if dst_alias.is_none() || dst_alias == AliasDomain::SHARED_UNKNOWN {
                 self.flush_escaped_vec_slots(out, true);
             }

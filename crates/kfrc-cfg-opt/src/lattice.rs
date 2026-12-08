@@ -440,10 +440,12 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
     match rec.op {
         Opcode::Const => match &func.consts[rec.aux as usize] {
             ConstData::Scalar(c) => {
-                if func
-                    .types
-                    .size_align(func.ty(v))
-                    .is_some_and(|sa| sa.size > 8)
+                // L13: Never attach integer Const/UnsignedRange/NonNull lattice facts to IEEE-754 floats.
+                if matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
+                    || func
+                        .types
+                        .size_align(func.ty(v))
+                        .is_some_and(|sa| sa.size > 8)
                 {
                     LatticeVal::Bottom
                 } else {
@@ -671,6 +673,7 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             }
             let ckind = decode_cast(rec.aux);
             if matches!(ckind, CastKind::PtrToPtr | CastKind::Transmute)
+                && !matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
                 && func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size)
                     == func.types.size_align(func.ty(v)).map(|s| s.size)
             {
@@ -685,10 +688,15 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                         ..
                     } | LatticeVal::Known { umin: 1.., .. }
                 ) {
+                    let umin = if is_unsigned_valid_range_ty(func, func.ty(v), 4) {
+                        1
+                    } else {
+                        0
+                    };
                     return LatticeVal::Known {
                         known_zero: 0,
                         known_one: 0,
-                        umin: 1,
+                        umin,
                         umax: u64::MAX,
                         variant_mask: 0,
                         non_null: true,
@@ -1013,14 +1021,63 @@ fn eval_binop_abstract(
     }
 }
 
+/// L19: Returns `true` only when `ty` (or a transparent single-field wrapper around it)
+/// has an unsigned scalar representation so `ScalarValidRange` can soundly become `UnsignedRange`.
+fn is_unsigned_valid_range_ty(func: &Function, ty: kfrc_body::TyId, depth: u8) -> bool {
+    match func.types.shape(ty) {
+        TypeShape::Int { signed: false, .. }
+        | TypeShape::Bool
+        | TypeShape::Char
+        | TypeShape::Reference { .. }
+        | TypeShape::RawPointer { .. } => true,
+        TypeShape::Int { signed: true, .. } | TypeShape::Float { .. } => false,
+        _ if depth > 0 => {
+            if let Some(layout) = func.types.aggregate(ty)
+                && let Some(sa) = func.types.size_align(ty)
+            {
+                let mut non_zst = layout.fields.iter().filter(|f| {
+                    func.types
+                        .size_align(f.ty)
+                        .is_some_and(|fsa| fsa.size > 0)
+                });
+                if let (Some(f0), None) = (non_zst.next(), non_zst.next())
+                    && f0.offset == 0
+                    && func.types.size_align(f0.ty).map(|s| s.size) == Some(sa.size)
+                {
+                    return is_unsigned_valid_range_ty(func, f0.ty, depth - 1);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Derive a sound initial `LatticeVal` from Rust's static type & producer-certified `ScalarValidRange`.
 fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
-    if !matches!(func.types.shape(ty), TypeShape::Int { signed: true, .. })
-        && let Some(vr) = func.types.scalar_valid_range(ty)
+    if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
+        return LatticeVal::Bottom;
+    }
+    if let Some(vr) = func.types.scalar_valid_range(ty)
         && vr.bits() <= 64
         && vr.start() <= vr.end()
     {
-        return LatticeVal::range(vr.start() as u64, vr.end() as u64);
+        if is_unsigned_valid_range_ty(func, ty, 4) {
+            return LatticeVal::range(vr.start() as u64, vr.end() as u64);
+        }
+        // L19: For signed underlying types (e.g. `NonZeroI32`, `#[repr(i8)]` enums),
+        // negative values sign-extend in 64-bit regs, so never emit `UnsignedRange`;
+        // only emit `NonNull` if 0 is strictly outside `[start, end]`.
+        if vr.start() >= 1 {
+            return LatticeVal::Known {
+                known_zero: 0,
+                known_one: 0,
+                umin: 0,
+                umax: u64::MAX,
+                variant_mask: 0,
+                non_null: true,
+            };
+        }
     }
     if crate::util::is_thin_non_null_type(func, ty) {
         return LatticeVal::Known {

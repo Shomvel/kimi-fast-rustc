@@ -28,7 +28,8 @@ done
 echo "=== [1/3] cargo test --workspace (all workspace crates) ==="
 (
     cd "$repo_root"
-    cargo +"$toolchain" test --workspace
+    cargo +"$toolchain" test --workspace --exclude kimi-fast-rustc
+    cargo +"$toolchain" test -p kimi-fast-rustc -- --test-threads=1
 )
 
 if [ "$(uname -sm)" != "Linux x86_64" ]; then
@@ -80,10 +81,10 @@ passed=0
 failed=0
 failed_list=()
 
-# Suites that pass on the 82b2a3a kfrc-cfg baseline (hard gate).
+# Suites that pass on the 82b2a3a kfrc-cfg baseline + Stage 1 promotions (hard gate).
 # Pre-existing legacy/baseline-failing suites (byte-ladders [cranelift],
-# noreturn, p1-memory, lane-promotion, scalar-abi [L18], semantic-ir) are
-# included when --all-e2e is specified, and promoted here as fixed.
+# noreturn, p1-memory, lane-promotion, semantic-ir) are included when --all-e2e
+# is specified, and promoted here as fixed.
 active_suites=(
     inline-temperature
     narrow-loads
@@ -92,6 +93,7 @@ active_suites=(
     p0-scalar
     p3-semver
     program-data
+    scalar-abi
     static-loads
     storage-representation
     switches

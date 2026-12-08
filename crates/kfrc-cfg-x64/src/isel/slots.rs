@@ -970,8 +970,8 @@ pub(super) fn compute_loop_vec_plans(
             if db == BlockId::NONE || !dom.dominates(db, preheader) {
                 return;
             }
-            let is_frozen = func.inst(addr).alias.is_frozen_or_const()
-                || func.inst(base).alias.is_frozen_or_const()
+            let is_frozen = func.ptr_access_alias(addr).is_frozen_or_const()
+                || func.ptr_access_alias(base).is_frozen_or_const()
                 || hot_writes_only_local_slots;
             if !is_frozen {
                 return;

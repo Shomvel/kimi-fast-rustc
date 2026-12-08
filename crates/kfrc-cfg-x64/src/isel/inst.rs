@@ -374,6 +374,7 @@ impl<'a> IselCtx<'a> {
                             ret: None,
                             ret2: None,
                             has_wide_vec_arg: false,
+                            varargs_al: None,
                         });
                         self.invalidate_xmm_cache();
                         out.push(MInst::MovFromXmm {
@@ -1104,6 +1105,7 @@ impl<'a> IselCtx<'a> {
                             ret: None,
                             ret2: None,
                             has_wide_vec_arg: false,
+                            varargs_al: None,
                         });
                         self.invalidate_xmm_cache();
                         out.push(MInst::MovFromXmm {
@@ -1459,6 +1461,7 @@ impl<'a> IselCtx<'a> {
                     ret: Some(Reg::Virt(dst)),
                     ret2: None,
                     has_wide_vec_arg: false,
+                    varargs_al: None,
                 });
             }
             Opcode::HeapFree => {
@@ -1472,6 +1475,7 @@ impl<'a> IselCtx<'a> {
                     ret: None,
                     ret2: None,
                     has_wide_vec_arg: false,
+                    varargs_al: None,
                 });
             }
             Opcode::Escape | Opcode::Assume => {}

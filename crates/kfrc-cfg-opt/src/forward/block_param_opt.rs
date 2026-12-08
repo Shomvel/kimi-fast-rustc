@@ -531,7 +531,7 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
                     if same && let Some(v) = unique && !params.contains(&v) {
                         keep[pi] = false;
                         any_drop = true;
-                        let alias = func.inst(v).alias;
+                        let alias = func.value_ptr_alias(v);
                         func.insts[bp.index()] =
                             InstRec::new(Opcode::Copy, alias, 0, v.0, 0);
                         func.facts[bp.index()] = func.fact(v);
