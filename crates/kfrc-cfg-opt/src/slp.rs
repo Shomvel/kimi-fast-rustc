@@ -141,6 +141,43 @@ fn splat_op_for(elem_bytes: u32) -> Simd128Op {
     }
 }
 
+/// Sound memory-range alias check combining O(1) `AliasDomain` with exact same-base
+/// non-overlapping byte-interval disambiguation (unlocks SLP on in-place struct/array fields!).
+fn mem_range_may_alias(
+    func: &Function,
+    base_a: ValueId,
+    off_a: i64,
+    size_a: i64,
+    alias_a: AliasDomain,
+    inst_b: ValueId,
+    escape: EscapeState,
+) -> bool {
+    let rb = func.inst(inst_b);
+    if !matches!(rb.op, Opcode::Load | Opcode::Store) {
+        return true;
+    }
+    if !may_alias(alias_a, rb.alias, escape) {
+        return false;
+    }
+    let size_b = if rb.op == Opcode::Load {
+        func.types.size_align(func.ty(inst_b)).map_or(8, |sa| sa.size) as i64
+    } else {
+        func.types
+            .size_align(func.ty(ValueId(rb.b)))
+            .map_or(8, |sa| sa.size) as i64
+    };
+    let (base_b, off_b) = decompose_addr(func, ValueId(rb.a), rb.aux);
+    if base_a == base_b {
+        // Exact non-overlapping byte ranges off the same base pointer never alias!
+        let end_a = off_a.saturating_add(size_a);
+        let end_b = off_b.saturating_add(size_b);
+        if end_a <= off_b || end_b <= off_a {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_mem_write_or_barrier(op: Opcode) -> bool {
     matches!(
         op,
@@ -287,7 +324,9 @@ fn build_tree(
                 if r.is_dead() || !is_mem_write_or_barrier(r.op) {
                     return true;
                 }
-                if r.op == Opcode::Store && !may_alias(combined_alias, r.alias, escape) {
+                if r.op == Opcode::Store
+                    && !mem_range_may_alias(func, base0, off0, 16, combined_alias, u, escape)
+                {
                     return true;
                 }
                 false
@@ -539,7 +578,9 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
                 }
                 let escape = func.blocks[bb.index()].escape_out;
                 // Check store-window safety: no other memory access/barrier between `min_pos` and `max_pos`
-                // that may alias the store range!
+                // that may alias the 16-byte store range!
+                let win_base = win[0].base;
+                let win_off = win[0].off;
                 let store_safe = (min_pos..max_pos).all(|idx| {
                     let u = insts[idx];
                     if win_insts.contains(&u) {
@@ -550,7 +591,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
                         return true;
                     }
                     if matches!(r.op, Opcode::Load | Opcode::Store)
-                        && !may_alias(combined_alias, r.alias, escape)
+                        && !mem_range_may_alias(func, win_base, win_off, 16, combined_alias, u, escape)
                     {
                         return true;
                     }

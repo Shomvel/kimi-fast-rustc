@@ -199,14 +199,16 @@ pub fn optimize_and_lower_prepared_function(
             .callees
             .iter()
             .any(|c| c.symbol != func.symbol && callees.may_inline(&c.symbol));
+    let fn_flags = func.compute_flags();
     let needs_deferred_passes = cfg.run_loops
-        && func.compute_flags().has_any(
+        && (fn_flags.has_any(
             crate::ir::FuncFlags::HAS_LOOPS
                 | crate::ir::FuncFlags::HAS_HEAP_OPS
                 | crate::ir::FuncFlags::HAS_I128
                 | crate::ir::FuncFlags::HAS_SWITCH
                 | crate::ir::FuncFlags::HAS_COPY_BYTES,
-        );
+        ) || (fn_flags.has(crate::ir::FuncFlags::HAS_MEMOPS)
+            && func.blocks.iter().any(|b| b.insts.len() >= 12)));
 
     let (mut opt_func, calls_inlined) =
         if pre_optimized && !has_inlineable_call && !needs_deferred_passes {

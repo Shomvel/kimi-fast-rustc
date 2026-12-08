@@ -515,7 +515,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     }
                     let urec = func.inst(u);
                     let is_mem_addr_only = match urec.op {
-                        Opcode::Load => ValueId(urec.a) == param,
+                        Opcode::Load | Opcode::FieldAddr => ValueId(urec.a) == param,
                         Opcode::Store => ValueId(urec.a) == param && ValueId(urec.b) != param,
                         _ => false,
                     };
@@ -603,17 +603,32 @@ pub fn run_bump(func: &mut Function) -> u32 {
                 continue;
             }
 
-            // Apply memory rewrites first!
+            // Apply memory & `FieldAddr` rewrites first!
             let u64_ty = intern_u64(func);
             let n_ty = func.ty(n);
             for (u, ub) in after_mem {
-                let old_aux = func.inst(u).aux;
+                let urec = func.inst(u);
+                let old_aux = urec.aux;
                 let new_off = i64::from(old_aux) - c;
                 if let Ok(uoff) = u32::try_from(new_off) {
                     func.insts[u.index()].a = n.0;
                     func.insts[u.index()].aux = uoff;
+                } else if urec.op == Opcode::FieldAddr {
+                    // Rewrite `FieldAddr(p, off)` with `off < c` in-place into `BinOp(Sub, n, c - off)`!
+                    let delta = (-new_off) as u64;
+                    let c_delta = alloc_scalar_const_in(func, delta, u64_ty);
+                    if let Some(pos) = func.blocks[ub.index()].insts.iter().position(|&x| x == u) {
+                        func.blocks[ub.index()].insts.insert(pos, c_delta);
+                    }
+                    func.insts[u.index()] = InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(BinaryOp::Sub),
+                        n.0,
+                        c_delta.0,
+                    );
                 } else {
-                    // Negative offset: insert `adj = Sub(n, (-new_off))` immediately before `u`.
+                    // Negative offset on Load/Store: insert `adj = Sub(n, (-new_off))` immediately before `u`.
                     // `select_mem_op` folds `BinOp(Sub, n, Const(k))` directly into `[n - k]`!
                     let delta = (-new_off) as u64;
                     let c_delta = alloc_scalar_const_in(func, delta, u64_ty);

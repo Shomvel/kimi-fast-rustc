@@ -242,6 +242,41 @@ impl<'a> Walk<'a> {
             {
                 self.targets(ValueId(rec.a))
             }
+            // Trace fat-pointer (`&dyn Trait` / `(data, vtable)`) extraction through `PackWords`,
+            // `MakeAggregate`, and `MakeSlice`!
+            Opcode::ExtractWord | Opcode::Field => {
+                let idx = rec.aux as usize;
+                let mut src = ValueId(rec.a);
+                for _ in 0..4 {
+                    let sr = self.func.inst(src);
+                    if sr.op == Opcode::Copy
+                        || (sr.op == Opcode::Cast
+                            && matches!(
+                                decode_cast(sr.aux),
+                                CastKind::PtrToPtr | CastKind::Transmute
+                            ))
+                    {
+                        src = ValueId(sr.a);
+                    } else {
+                        break;
+                    }
+                }
+                let sr = self.func.inst(src);
+                match sr.op {
+                    Opcode::PackWords | Opcode::MakeSlice if idx == 0 => {
+                        self.targets(ValueId(sr.a))
+                    }
+                    Opcode::PackWords | Opcode::MakeSlice if idx == 1 => {
+                        self.targets(ValueId(sr.b))
+                    }
+                    Opcode::MakeAggregate => {
+                        let fields = self.func.extra_slice(sr.a, sr.b);
+                        let &raw = fields.get(idx)?;
+                        self.targets(ValueId(raw))
+                    }
+                    _ => None,
+                }
+            }
             Opcode::FieldAddr => {
                 let (set, low) = self.targets(ValueId(rec.a))?;
                 if low != CLOSED {

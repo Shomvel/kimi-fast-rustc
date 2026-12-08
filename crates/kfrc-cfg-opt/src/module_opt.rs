@@ -1126,32 +1126,70 @@ pub fn run_module_argfacts(
 // 3. `fastpath`: Frameless Leaf Fastpath + Sibling Tail-Call `.slow` Split
 // ============================================================================
 
-fn needs_frame_op(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::Call
-            | Opcode::CallIndirect
-            | Opcode::CopyBytes
-            | Opcode::HeapAlloc
-            | Opcode::HeapFree
-            | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::SimdWide
-    )
+fn needs_frame_inst(func: &Function, r: InstRec) -> bool {
+    match r.op {
+        Opcode::Call => func
+            .callees
+            .get(r.aux as usize)
+            .is_none_or(|c| c.atomic_kind.is_none()),
+        Opcode::CallIndirect
+        | Opcode::CopyBytes
+        | Opcode::HeapAlloc
+        | Opcode::HeapFree
+        | Opcode::TlsAddr
+        | Opcode::SlotAddr
+        | Opcode::SimdWide => true,
+        _ => false,
+    }
+}
+
+fn is_real_call_inst(func: &Function, r: InstRec) -> bool {
+    match r.op {
+        Opcode::Call => func
+            .callees
+            .get(r.aux as usize)
+            .is_none_or(|c| c.atomic_kind.is_none()),
+        Opcode::CallIndirect => true,
+        _ => false,
+    }
 }
 
 fn is_remat_op(op: Opcode) -> bool {
     matches!(op, Opcode::Const | Opcode::SymbolAddr)
 }
 
+/// Classify a live-in / block-param type into SysV GPR PassMode + GPR register count.
+fn classify_sysv_gpr_arg(func: &Function, ty: kfrc_body::TyId) -> Option<(PassMode, usize)> {
+    let sa = func.types.size_align(ty)?;
+    if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
+        return None;
+    }
+    if (1..=8).contains(&sa.size) {
+        Some((PassMode::Direct, 1))
+    } else if sa.size == 16 && !func.types.semantic().is_vector(ty) {
+        // 16B scalar pair (`&str`, `&[T]`, `Option<u64>`, `(usize, bool)`): 2 GPRs in SysV.
+        Some((PassMode::Pair, 2))
+    } else {
+        None
+    }
+}
+
 /// Attempt to split a single L-IR function into a frameless leaf fastpath (mutated in place)
 /// and an internal hidden `<sym>.slow` helper (returned as `Some(slow_fn)`).
+///
+/// Supports:
+/// - Slow-only stack slots (`func.slots` moved into `f.slow` and cleared from `f` when `kept`
+///   uses zero `SlotAddr`s, turning `f` into a 100% frameless leaf function!)
+/// - Compiler-synthesized inline atomic ops (`atomic_kind.is_some()`) on the fast path
+/// - Up to 3 slow-path entry targets (with a compact `u8` selector dispatched in `f.slow`)
+/// - 1..8B scalars/pointers and 16B `PassMode::Pair` live-ins (`<= 6` SysV GPRs total)
+/// - `sret`/`Indirect` returns (where `sret` is already a regular pointer param in L-IR)
+/// - Cold diverging `Trap` slow paths (lowered to bare `jmp f.slow` with zero `push`/`ud2`)
 pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     if func.stage != IrStage::Layout
-        || !func.slots.is_empty()
+        || !matches!(func.calling_conv, CallingConv::SysV)
         || func.abi.c_variadic
         || func.blocks.len() < 3
-        || matches!(func.abi.ret, PassMode::Indirect { .. })
     {
         return None;
     }
@@ -1163,9 +1201,9 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         reachable[b.index()] = true;
     }
 
-    // 1. Identify `no_frame` reachable blocks (no calls, slots, copies, heap, TLS, SimdWide).
+    // 1. Identify `no_frame` reachable blocks (no real calls, slots, copies, heap, TLS, SimdWide).
     let mut no_frame = vec![false; n];
-    let mut any_call = false;
+    let mut any_frame_op = false;
     for &b in &rpo {
         let mut block_needs_frame = false;
         for &v in &func.blocks[b.index()].insts {
@@ -1173,17 +1211,15 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
             if r.is_dead() {
                 continue;
             }
-            if matches!(r.op, Opcode::Call | Opcode::CallIndirect) {
-                any_call = true;
-            }
-            if needs_frame_op(r.op) {
+            if needs_frame_inst(func, r) {
                 block_needs_frame = true;
+                any_frame_op = true;
             }
         }
         no_frame[b.index()] = !block_needs_frame;
     }
-    // If the function is already call-free (a leaf) or entry itself needs a frame, nothing to split.
-    if !any_call || !no_frame[0] {
+    // If the function already needs no frame anywhere or entry itself needs a frame, nothing to split.
+    if !any_frame_op || !no_frame[0] {
         return None;
     }
 
@@ -1229,15 +1265,18 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
             }
         }
     }
-    // Single clean slow-path entry (`MAX_SHARED == 0`): high ROI, zero code bloat!
-    if targets.len() != 1 {
+    // Allow 1..=3 slow-path entries (`MAX_SHARED == 0`, zero code bloat!).
+    if targets.is_empty() || targets.len() > 3 {
         return None;
     }
-    let target = targets[0];
+    // Multi-target split requires parameterless targets (clean selector dispatch).
+    if targets.len() > 1 && targets.iter().any(|&t| !func.blocks[t.index()].params.is_empty()) {
+        return None;
+    }
 
-    // 4. Compute `rest`: all blocks reachable from `target`. Ensure `rest` never re-enters `kept`
+    // 4. Compute `rest`: all blocks reachable from `targets`. Ensure `rest` never re-enters `kept`
     //    except possibly a trivial 0-inst `Return` merge block (duplicating a bare `ret` into
-    //    `f.slow` costs 0 instructions!) and contains at least one `Call`/`CallIndirect`.
+    //    `f.slow` costs 0 instructions!) and contains at least one real call or stack slot use.
     let is_trivial_ret = |b: BlockId| -> bool {
         let blk = &func.blocks[b.index()];
         blk.insts.iter().all(|&v| func.inst(v).is_dead())
@@ -1245,8 +1284,10 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     };
     let mut rest = vec![false; n];
     let mut rest_order: Vec<BlockId> = Vec::new();
-    let mut rstack = vec![target];
-    rest[target.index()] = true;
+    let mut rstack: Vec<BlockId> = targets.iter().rev().copied().collect();
+    for &t in &targets {
+        rest[t.index()] = true;
+    }
     while let Some(b) = rstack.pop() {
         rest_order.push(b);
         for t in term_targets(&func.blocks[b.index()].term) {
@@ -1260,18 +1301,34 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
             }
         }
     }
-    let rest_has_call = rest_order.iter().any(|&b| {
+    let rest_has_frame_work = rest_order.iter().any(|&b| {
         func.blocks[b.index()].insts.iter().any(|&v| {
             let r = func.inst(v);
-            !r.is_dead() && matches!(r.op, Opcode::Call | Opcode::CallIndirect)
+            !r.is_dead() && (is_real_call_inst(func, r) || r.op == Opcode::SlotAddr)
         })
     });
-    if !rest_has_call {
+    if !rest_has_frame_work {
         return None;
     }
-    // Keep `target` first in `rest_order` so it becomes `bb0` of `f.slow`.
-    rest_order.retain(|&b| b != target);
-    rest_order.insert(0, target);
+
+    // Ensure no `rest` target is jumped to from another block inside `rest` when `targets.len() == 1`
+    // with block params (since single-target entry params become `slow.param_values`).
+    if targets.len() == 1 && !func.blocks[targets[0].index()].params.is_empty() {
+        let t0 = targets[0];
+        let back_to_t0 = rest_order
+            .iter()
+            .any(|&b| term_targets(&func.blocks[b.index()].term).iter().any(|jt| jt.block == t0));
+        if back_to_t0 {
+            return None;
+        }
+    }
+
+    // Order `targets[0]` first when single-target so it becomes `bb0` of `f.slow`.
+    if targets.len() == 1 {
+        let t0 = targets[0];
+        rest_order.retain(|&b| b != t0);
+        rest_order.insert(0, t0);
+    }
 
     // 5. Find values defined outside `rest` that are used inside `rest`.
     let mut def_in_rest: HashSet<ValueId> = HashSet::new();
@@ -1281,6 +1338,17 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         }
         for &v in &func.blocks[b.index()].insts {
             def_in_rest.insert(v);
+        }
+    }
+
+    // Map every value defined in `kept` to its defining block so we can verify dominance for multi-target.
+    let mut def_bb: HashMap<ValueId, BlockId> = HashMap::new();
+    for &b in &rpo {
+        for &p in &func.blocks[b.index()].params {
+            def_bb.insert(p, b);
+        }
+        for &v in &func.blocks[b.index()].insts {
+            def_bb.insert(v, b);
         }
     }
 
@@ -1313,33 +1381,69 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         });
     }
 
-    // Total SysV args to `f.slow` = `live_in.len() + target.params.len()` must fit in <= 6 GPRs
-    // (no stack args, no floats) so sibling TCO (`jmp f.slow`) is 100% guaranteed!
-    let target_params = func.blocks[target.index()].params.clone();
-    let total_args = live_in.len() + target_params.len();
-    if total_args > 6 {
-        return None;
+    // Verify dominance of every `live_in` over ALL slow targets (trivially true for `Opcode::Param`,
+    // checked via DomTree for instructions/block params defined in `kept`).
+    let dom = kfrc_cfg_ir::ir::DomTree::build(func);
+    for &lv in &live_in {
+        if func.inst(lv).op == Opcode::Param {
+            continue;
+        }
+        let Some(&db) = def_bb.get(&lv) else {
+            return None;
+        };
+        if !targets.iter().all(|&t| dom.dominates(db, t)) {
+            return None;
+        }
     }
-    let is_gpr_direct = |ty: kfrc_body::TyId| -> bool {
-        let sz = func.types.size_align(ty).map_or(0, |sa| sa.size);
-        (1..=8).contains(&sz)
-            && !matches!(
-                func.types.shape(ty),
-                TypeShape::Float { .. }
-            )
+
+    // Compute SysV GPR argument modes and verify total GPR count <= 6 (guaranteed sibling TCO!).
+    let needs_selector = targets.len() > 1;
+    let target_params: Vec<ValueId> = if needs_selector {
+        Vec::new()
+    } else {
+        func.blocks[targets[0].index()].params.clone()
     };
-    if !live_in.iter().all(|&v| is_gpr_direct(func.ty(v)))
-        || !target_params.iter().all(|&p| is_gpr_direct(func.ty(p)))
-    {
+    let mut slow_arg_modes: Vec<PassMode> = Vec::new();
+    let mut total_gprs = 0usize;
+    if needs_selector {
+        slow_arg_modes.push(PassMode::Direct);
+        total_gprs += 1;
+    }
+    for &lv in &live_in {
+        let (mode, regs) = classify_sysv_gpr_arg(func, func.ty(lv))?;
+        slow_arg_modes.push(mode);
+        total_gprs += regs;
+    }
+    for &tp in &target_params {
+        let (mode, regs) = classify_sysv_gpr_arg(func, func.ty(tp))?;
+        slow_arg_modes.push(mode);
+        total_gprs += regs;
+    }
+    if total_gprs > 6 {
         return None;
     }
 
-    // Also verify all `kept` incoming edges to `target` dominate every `live_in` (automatically true
-    // because `target` was reachable only through `kept` and `live_in` dominated its use in `rest`!).
+    // Check whether `rest` ever returns a value (`Return(Some)`), returns unit (`Return(None)`),
+    // or only diverges (`Trap`/`Unreachable`).
+    let rest_returns_some = rest_order
+        .iter()
+        .any(|&b| matches!(func.blocks[b.index()].term, Terminator::Return(Some(_))));
+    let rest_returns_any = rest_order
+        .iter()
+        .any(|&b| matches!(func.blocks[b.index()].term, Terminator::Return(_)));
+    let slow_ret_mode = if rest_returns_some {
+        func.abi.ret.clone()
+    } else {
+        PassMode::Ignore
+    };
+    if matches!(slow_ret_mode, PassMode::Indirect { .. }) {
+        return None;
+    }
+
     let slow_sym = format!("{}.slow", func.symbol);
     let slow_abi = FunctionAbi {
-        args: vec![PassMode::Direct; total_args],
-        ret: func.abi.ret.clone(),
+        args: slow_arg_modes,
+        ret: slow_ret_mode.clone(),
         c_variadic: false,
     };
 
@@ -1353,14 +1457,36 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     slow.stage = IrStage::Layout;
     slow.calling_conv = CallingConv::SysV;
     slow.consts = func.consts.clone();
+    slow.slots = func.slots.clone();
     slow.callees = func.callees.clone();
     slow.indirect_abis = func.indirect_abis.clone();
     slow.intrinsics = func.intrinsics.clone();
     slow.symbols = func.symbols.clone();
     slow.data_objects = func.data_objects.clone();
 
+    let u8_ty = slow.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W8,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+    );
     let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
-    // Params: `live_in` first, then `target_params`.
+    let sel_param = if needs_selector {
+        let p = slow.alloc_inst(
+            InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
+            u8_ty,
+            ValueFact::UnsignedRange {
+                min: 0,
+                max: (targets.len() - 1) as u64,
+            },
+        );
+        slow.param_values.push(p);
+        slow.param_tys.push(u8_ty);
+        Some(p)
+    } else {
+        None
+    };
     for &lv in &live_in {
         let idx = slow.param_values.len() as u32;
         let p = slow.alloc_inst(
@@ -1384,14 +1510,21 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         vmap.insert(tp, p);
     }
 
+    // If multi-target, `slow` gets a dispatch `bb0` before the cloned `rest_order` blocks.
+    let dispatch_bb = if needs_selector {
+        Some(slow.new_block())
+    } else {
+        None
+    };
+
     let mut bmap: HashMap<BlockId, BlockId> = HashMap::new();
     for (idx, &old_b) in rest_order.iter().enumerate() {
         let nb = slow.new_block();
         slow.blocks[nb.index()].loop_depth = func.blocks[old_b.index()].loop_depth;
         slow.blocks[nb.index()].is_cold = func.blocks[old_b.index()].is_cold;
         bmap.insert(old_b, nb);
-        // Entry block (`idx == 0`) gets its params from `slow.param_values`, not block params.
-        if idx > 0 {
+        // Single-target `idx == 0` gets its params from `slow.param_values`, not block params.
+        if needs_selector || idx > 0 {
             for &op in &func.blocks[old_b.index()].params {
                 let np = slow.add_block_param(nb, func.ty(op));
                 vmap.insert(op, np);
@@ -1404,6 +1537,28 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         let rec = func.inst(rv);
         let nv = slow.append_inst(BlockId(0), rec, func.ty(rv), func.fact(rv));
         vmap.insert(rv, nv);
+    }
+
+    if let (Some(dbb), Some(sel_p)) = (dispatch_bb, sel_param) {
+        let mut cases = Vec::with_capacity(targets.len() - 1);
+        for (k, &t) in targets.iter().take(targets.len() - 1).enumerate() {
+            cases.push((
+                k as u64,
+                JumpTarget {
+                    block: bmap[&t],
+                    args: RangeU32::EMPTY,
+                },
+            ));
+        }
+        let last_t = *targets.last().unwrap();
+        slow.blocks[dbb.index()].term = Terminator::Switch {
+            discriminant: sel_p,
+            cases,
+            otherwise: JumpTarget {
+                block: bmap[&last_t],
+                args: RangeU32::EMPTY,
+            },
+        };
     }
 
     let mv = |v: ValueId, vmap: &HashMap<ValueId, ValueId>| vmap.get(&v).copied().unwrap_or(v);
@@ -1539,49 +1694,75 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         return None;
     }
 
-    // 7. Rewrite `func` in place: replace `target` with a sibling tail-call stub to `slow_sym`
-    //    and clear all other `rest` blocks!
+    // 7. Rewrite `func` in place: clear all slow-only stack slots (zero frame on fast path!),
+    //    replace each `target` with a sibling tail-call stub to `slow_sym`, and clear all other
+    //    non-shared `rest` blocks!
     let backup_fast = func.clone();
+    func.slots.clear();
+    let func_u8_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W8,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+    );
     let cid = func.add_callee(CalleeDecl {
         symbol: slow_sym,
         calling_conv: CallingConv::SysV,
         abi: slow_abi,
         atomic_kind: None,
     });
-    // Reuse `target` block as the tail-call stub (preserving its existing block params!).
-    for &old_v in &func.blocks[target.index()].insts {
-        func.insts[old_v.index()].mark_dead();
-    }
-    func.blocks[target.index()].insts.clear();
-    let mut call_args: Vec<u32> = Vec::with_capacity(total_args);
-    for &lv in &live_in {
-        call_args.push(lv.0);
-    }
-    for &tp in &target_params {
-        call_args.push(tp.0);
-    }
-    let (es, el) = if call_args.is_empty() {
-        (0, 0)
-    } else {
-        func.push_extra(&call_args)
-    };
     let ret_ty = func.return_ty;
-    let call_v = func.append_inst(
-        target,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el),
-        ret_ty,
-        ValueFact::Unknown,
-    );
-    let ret_val = if matches!(func.abi.ret, PassMode::Ignore) {
-        None
-    } else {
-        Some(call_v)
-    };
-    func.blocks[target.index()].term = Terminator::Return(ret_val);
 
-    // Clear all non-shared `rest` blocks (they are now unreachable in `func`).
-    for &old_b in rest_order.iter().skip(1) {
-        if kept[old_b.index()] {
+    for (tidx, &target) in targets.iter().enumerate() {
+        for &old_v in &func.blocks[target.index()].insts {
+            func.insts[old_v.index()].mark_dead();
+        }
+        func.blocks[target.index()].insts.clear();
+        let mut call_args: Vec<u32> = Vec::with_capacity(live_in.len() + target_params.len() + 1);
+        if needs_selector {
+            let k_cid = func.add_const(ConstData::Scalar(tidx as u128));
+            let k_val = func.append_inst(
+                target,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, k_cid.0, 0, 0),
+                func_u8_ty,
+                ValueFact::Const(tidx as u64),
+            );
+            call_args.push(k_val.0);
+        }
+        for &lv in &live_in {
+            call_args.push(lv.0);
+        }
+        if !needs_selector {
+            for &tp in &target_params {
+                call_args.push(tp.0);
+            }
+        }
+        let (es, el) = if call_args.is_empty() {
+            (0, 0)
+        } else {
+            func.push_extra(&call_args)
+        };
+        let call_v = func.append_inst(
+            target,
+            InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el),
+            ret_ty,
+            ValueFact::Unknown,
+        );
+        func.blocks[target.index()].term = if !rest_returns_any {
+            Terminator::Trap {
+                reason: kfrc_cfg_ir::ir::TrapKind::AssertFailed,
+            }
+        } else if rest_returns_some {
+            Terminator::Return(Some(call_v))
+        } else {
+            Terminator::Return(None)
+        };
+    }
+
+    // Clear all non-target, non-shared `rest` blocks (they are now unreachable in `func`).
+    for &old_b in &rest_order {
+        if targets.contains(&old_b) || kept[old_b.index()] {
             continue;
         }
         for &old_v in &func.blocks[old_b.index()].insts {
@@ -1841,6 +2022,109 @@ mod tests {
             let r1 = eval_function(&orig, &[EvalValue::Scalar(x_val)], &callees_orig).unwrap();
             let r2 = eval_function(&f, &[EvalValue::Scalar(x_val)], &callees_split).unwrap();
             assert_eq!(r1.value, r2.value, "fastpath mismatch for x={x_val}");
+        }
+    }
+
+    #[test]
+    fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
+        let mut types = RecordedTypes::new();
+        let u64_ty = types.intern(
+            TypeShape::Int { width: IntegerWidth::W64, signed: false },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let ptr_ty = types.intern(
+            TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u64_ty },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+
+        let mut helper = Function::new("slow_h", test_abi(1, true), u64_ty, types.clone());
+        let hx = add_param(&mut helper, u64_ty);
+        let hbb = helper.new_block();
+        let c7 = emit_const(&mut helper, hbb, 7, u64_ty);
+        let hres = helper.append_inst(hbb, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), hx.0, c7.0), u64_ty, ValueFact::Unknown);
+        helper.blocks[hbb.index()].term = Terminator::Return(Some(hres));
+        helper.stage = IrStage::Layout;
+
+        // `multi(x)`: x == 0 -> return 1 (fast leaf!), x == 1 -> use stack slot + call slow_h(x),
+        // else -> call slow_h(x) + 100!
+        let mut f = Function::new("multi", test_abi(1, true), u64_ty, types);
+        f.stage = IrStage::Layout;
+        let x = add_param(&mut f, u64_ty);
+        let slot = f.add_slot(StackSlotDecl {
+            ty: u64_ty,
+            size: 8,
+            align: 8,
+            alias: AliasDomain::local(0),
+            is_indirect_ret: false,
+            name: None,
+        });
+        let bb0 = f.new_block();
+        let bb_fast = f.new_block();
+        let bb_check1 = f.new_block();
+        let bb_s1 = f.new_block();
+        let bb_s2 = f.new_block();
+
+        let c0 = emit_const(&mut f, bb0, 0, u64_ty);
+        let is0 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), x.0, c0.0), bool_ty, ValueFact::Unknown);
+        f.blocks[bb0.index()].term = Terminator::Branch {
+            cond: is0,
+            then_target: JumpTarget { block: bb_fast, args: RangeU32::EMPTY },
+            else_target: JumpTarget { block: bb_check1, args: RangeU32::EMPTY },
+        };
+
+        let c1f = emit_const(&mut f, bb_fast, 1, u64_ty);
+        f.blocks[bb_fast.index()].term = Terminator::Return(Some(c1f));
+
+        let c1 = emit_const(&mut f, bb_check1, 1, u64_ty);
+        let is1 = f.append_inst(bb_check1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), x.0, c1.0), bool_ty, ValueFact::Unknown);
+        f.blocks[bb_check1.index()].term = Terminator::Branch {
+            cond: is1,
+            then_target: JumpTarget { block: bb_s1, args: RangeU32::EMPTY },
+            else_target: JumpTarget { block: bb_s2, args: RangeU32::EMPTY },
+        };
+
+        // `bb_s1`: uses slow-only stack slot + calls `slow_h(x)`
+        let sp = f.append_inst(bb_s1, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0), ptr_ty, ValueFact::NonNull);
+        let cid = f.add_callee(CalleeDecl {
+            symbol: "slow_h".into(),
+            calling_conv: CallingConv::SysV,
+            abi: test_abi(1, true),
+            atomic_kind: None,
+        });
+        let (es1, el1) = f.push_extra(&[x.0]);
+        let r1 = f.append_inst(bb_s1, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es1, el1), u64_ty, ValueFact::Unknown);
+        f.append_inst(bb_s1, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sp.0, r1.0), u64_ty, ValueFact::Unknown);
+        let ld1 = f.append_inst(bb_s1, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp.0, 0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb_s1.index()].term = Terminator::Return(Some(ld1));
+
+        // `bb_s2`: calls `slow_h(x) + 100`
+        let (es2, el2) = f.push_extra(&[x.0]);
+        let r2 = f.append_inst(bb_s2, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es2, el2), u64_ty, ValueFact::Unknown);
+        let c100 = emit_const(&mut f, bb_s2, 100, u64_ty);
+        let r2p = f.append_inst(bb_s2, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), r2.0, c100.0), u64_ty, ValueFact::Unknown);
+        f.blocks[bb_s2.index()].term = Terminator::Return(Some(r2p));
+
+        f.analyze_cfg_and_escapes();
+        f.recompute_uses();
+        verify_function(&f).unwrap();
+
+        let orig = f.clone();
+        let slow = try_split_fastpath(&mut f).expect("must split slow-only slot + 2 targets");
+        assert!(f.slots.is_empty(), "fastpath must have 0 stack slots!");
+        assert_eq!(slow.slots.len(), 1, "slow helper must own the stack slot!");
+        verify_function(&f).unwrap();
+        verify_function(&slow).unwrap();
+
+        let mut c_orig = FxHashMap::default();
+        c_orig.insert("slow_h".into(), &helper);
+        let mut c_split = FxHashMap::default();
+        c_split.insert("slow_h".into(), &helper);
+        c_split.insert("multi.slow".into(), &slow);
+        for x_val in [0u64, 1, 2, 50] {
+            let e1 = eval_function(&orig, &[EvalValue::Scalar(x_val)], &c_orig).unwrap();
+            let e2 = eval_function(&f, &[EvalValue::Scalar(x_val)], &c_split).unwrap();
+            assert_eq!(e1.value, e2.value, "multi-target fastpath mismatch for x={x_val}");
         }
     }
 }
