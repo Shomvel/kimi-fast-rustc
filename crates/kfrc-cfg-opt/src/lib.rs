@@ -7,6 +7,8 @@
 //! - Phase 2: Hot-Loop-Only Beyond-O3 Quartet (Semantic BCE, Alias-Domain LICM, Guardless
 //!   Vectorization Proof, Ownership Heap-to-Stack Elision + Perceus In-Place Heap Reuse).
 
+#![forbid(unsafe_code)]
+
 pub mod algebra;
 pub mod forward;
 pub mod idioms;

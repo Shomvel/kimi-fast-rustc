@@ -4055,3 +4055,175 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
         assert_eq!(eval_machine(&lowered.mfunc, &[0]).unwrap().0, 0, "Option<bool>::Some(true) (1) must compare not-equal to 2");
     }
 }
+
+#[test]
+fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
+    use kfrc_body::fx_hash::HashMap;
+    use kfrc_cfg::summary::{ShapeKey, merge_parameterized_functions};
+
+    // 1. ShapeKey::compute must distinguish ConstData::SymbolAddress with different symbol names or addends.
+    let build_sym_const_fn = |fn_name: &str, target_sym: &str, addend: i64| -> Function {
+        let mut types = RecordedTypes::new();
+        let u64_ty = types.intern(
+            TypeShape::Int { width: IntegerWidth::W64, signed: false },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            fn_name,
+            FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false },
+            u64_ty,
+            types,
+        );
+        let bb0 = f.new_block();
+        let sid = f.intern_symbol(target_sym);
+        let cid = f.add_const(ConstData::SymbolAddress { symbol: sid, addend });
+        let v = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u64_ty, ValueFact::NonNull);
+        f.blocks[bb0.index()].term = Terminator::Return(Some(v));
+        f
+    };
+    let fa = build_sym_const_fn("sym_a", "STATIC_A", 0);
+    let fb = build_sym_const_fn("sym_b", "STATIC_B", 0);
+    let fc = build_sym_const_fn("sym_a_off", "STATIC_A", 16);
+    assert_ne!(ShapeKey::compute(&fa), ShapeKey::compute(&fb), "distinct SymbolAddress targets must have distinct ShapeKey");
+    assert_ne!(ShapeKey::compute(&fa), ShapeKey::compute(&fc), "distinct SymbolAddress addends must have distinct ShapeKey");
+
+    // 2. CanonView / merge_parameterized_functions must NOT merge distinct IntIntrinsics
+    //    (e.g. ByteSwap vs BitReverse) and MUST keep `deref_args` in sync when merging valid groups.
+    let build_intr_fn = |fn_name: &str, intr: kfrc_body::IntegerIntrinsic| -> Function {
+        let mut types = RecordedTypes::new();
+        let u64_ty = types.intern(
+            TypeShape::Int { width: IntegerWidth::W64, signed: false },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            fn_name,
+            FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false },
+            u64_ty,
+            types,
+        );
+        let p0 = f.add_param(u64_ty, ValueFact::Unknown, 8);
+        let bb0 = f.new_block();
+        let mut cur = p0;
+        for _ in 0..12 {
+            let iid = f.add_intrinsic(intr.clone());
+            let (s, l) = f.push_extra(&[cur.0]);
+            cur = f.append_inst(bb0, InstRec::new(Opcode::IntIntrinsic, AliasDomain::NONE, iid, s, l), u64_ty, ValueFact::Unknown);
+        }
+        f.blocks[bb0.index()].term = Terminator::Return(Some(cur));
+        f
+    };
+    let mut intr_map = HashMap::default();
+    intr_map.insert("bswap_fn".to_string(), build_intr_fn("bswap_fn", kfrc_body::IntegerIntrinsic::ByteSwap));
+    intr_map.insert("bitrev_fn".to_string(), build_intr_fn("bitrev_fn", kfrc_body::IntegerIntrinsic::BitReverse));
+    let merged_intr = merge_parameterized_functions(
+        &intr_map,
+        &["bswap_fn".to_string(), "bitrev_fn".to_string()],
+    );
+    assert!(merged_intr.is_empty(), "ByteSwap and BitReverse must NEVER merge in merge_parameterized_functions");
+
+    // Verify valid parameterized merge with non-empty `deref_args` passes `verify_function_strict`!
+    let build_mergeable_fn = |fn_name: &str, k: u128| -> Function {
+        let mut types = RecordedTypes::new();
+        let u64_ty = types.intern(
+            TypeShape::Int { width: IntegerWidth::W64, signed: false },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            fn_name,
+            FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false },
+            u64_ty,
+            types,
+        );
+        let p0 = f.add_param(u64_ty, ValueFact::Unknown, 8);
+        let bb0 = f.new_block();
+        let cid = f.add_const(ConstData::Scalar(k));
+        let ck = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u64_ty, ValueFact::Const(k as u64));
+        let mut cur = p0;
+        for _ in 0..28 {
+            cur = f.append_inst(
+                bb0,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), cur.0, ck.0),
+                u64_ty,
+                ValueFact::Unknown,
+            );
+        }
+        f.blocks[bb0.index()].term = Terminator::Return(Some(cur));
+        f
+    };
+    let mut merge_map = HashMap::default();
+    merge_map.insert("m_a".to_string(), build_mergeable_fn("m_a", 111));
+    merge_map.insert("m_b".to_string(), build_mergeable_fn("m_b", 222));
+    let merged_ok = merge_parameterized_functions(&merge_map, &["m_a".to_string(), "m_b".to_string()]);
+    assert_eq!(merged_ok.len(), 1, "expected 1 merged group for parameterized add functions");
+    kfrc_cfg::verify::verify_function_strict(&merged_ok[0].helper)
+        .expect("merged helper with deref_args must pass verify_function_strict");
+
+    // 3. `eval::mask_or_sext` handles `bits == 0` without shift overflow.
+    assert_eq!(kfrc_cfg::eval::mask_or_sext(0xdeadbeef, 0, false), 0);
+    assert_eq!(kfrc_cfg::eval::mask_or_sext(0xdeadbeef, 0, true), 0);
+
+    // 4. `build_function` assigns distinct `AliasDomain::unique(...)` IDs to distinct `HeapAlloc`s.
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern(
+        TypeShape::Int { width: IntegerWidth::W64, signed: false },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let ptr_u8_ty = types.intern(
+        TypeShape::RawPointer { pointee: u64_ty, mutability: Mutability::Mut },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let fn_ty = types.intern(TypeShape::Other { name: "__rust_alloc".into() }, Some(SizeAlign { size: 0, align: 1 }));
+    let abi = FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false };
+    let mut bb = BodyBuilder::new("two_allocs", abi, types);
+    bb.add_local(LocalDecl { ty: u64_ty, mutability: Mutability::Mut, name: None });
+    bb.add_local(LocalDecl { ty: ptr_u8_ty, mutability: Mutability::Mut, name: None });
+    bb.add_local(LocalDecl { ty: ptr_u8_ty, mutability: Mutability::Mut, name: None });
+    bb.set_arg_count(0);
+    let c_sz = bb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(16) });
+    let c_al = bb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(8) });
+    let c_alloc = bb.add_constant(Constant {
+        ty: fn_ty,
+        kind: ConstantKind::Function(Callee::Intrinsic {
+            name: "__rust_alloc".into(),
+        }),
+    });
+    bb.finish_block(
+        BodyTerm::Call {
+            callee: Operand::Constant(c_alloc),
+            args: vec![Operand::Constant(c_sz), Operand::Constant(c_al)],
+            destination: Place::local(LocalId(1)),
+            target: Some(BodyBlockId(1)),
+            unwind: kfrc_body::UnwindAction::Unreachable,
+        },
+        false,
+    );
+    bb.finish_block(
+        BodyTerm::Call {
+            callee: Operand::Constant(c_alloc),
+            args: vec![Operand::Constant(c_sz), Operand::Constant(c_al)],
+            destination: Place::local(LocalId(2)),
+            target: Some(BodyBlockId(2)),
+            unwind: kfrc_body::UnwindAction::Unreachable,
+        },
+        false,
+    );
+    bb.push_statement(StatementKind::Assign(
+        Place::local(LocalId(0)),
+        Rvalue::Cast(
+            kfrc_body::CastKind::PtrToPtr,
+            Operand::Copy(Place::local(LocalId(1))),
+            u64_ty,
+        ),
+    ));
+    bb.finish_block(BodyTerm::Return, false);
+    let body = bb.finish();
+    let built = kfrc_cfg::build::build_function(&body).unwrap();
+    let alloc_domains: Vec<AliasDomain> = built
+        .insts
+        .iter()
+        .filter(|r| !r.is_dead() && r.op == Opcode::HeapAlloc)
+        .map(|r| r.alias)
+        .collect();
+    assert_eq!(alloc_domains.len(), 2);
+    assert_ne!(alloc_domains[0], alloc_domains[1], "distinct HeapAllocs must receive distinct unique AliasDomains");
+}

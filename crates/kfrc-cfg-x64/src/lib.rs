@@ -1,5 +1,7 @@
 //! Direct native x86-64 code generation backend (zero Cranelift/LLVM middle layer).
 
+#![forbid(unsafe_code)]
+
 pub mod encode;
 pub mod eval;
 pub mod isel;

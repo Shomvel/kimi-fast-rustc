@@ -908,3 +908,52 @@ pub(super) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, 
     *insts = narrowed;
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::{MBlock, MFunc, MemOp};
+
+    #[test]
+    fn peephole_store4_load4_preserves_zero_extension() {
+        // Store low 32 bits of `rdi` (whose upper 32 bits are non-zero!) to `[rbp - 8]`,
+        // then load 4 bytes into `rax` (or back into `rdi`) — MUST zero-extend via `Mov32`!
+        let mem = MemOp::base_disp(Reg::Phys(PReg::Rbp), -8);
+        let mut insts = vec![
+            MInst::Store {
+                mem,
+                src: Reg::Phys(PReg::Rdi),
+                bytes: 4,
+            },
+            MInst::Load {
+                dst: Reg::Phys(PReg::Rax),
+                mem,
+                bytes: 4,
+            },
+            MInst::Ret {
+                ret_regs: vec![PReg::Rax],
+            },
+        ];
+        peephole_phys_block(&mut insts, false, true);
+        let mfunc = MFunc {
+            symbol: "store4_load4_zext".into(),
+            blocks: vec![MBlock {
+                label: 0,
+                loop_depth: 0,
+                is_cold: false,
+                is_diverging: false,
+                insts,
+            }],
+            vreg_count: 0,
+            remat_consts: Default::default(),
+            reg_hints: Default::default(),
+            local_frame_bytes: 16,
+            used_callee_saved: Vec::new(),
+            total_frame_bytes: 16,
+            has_calls: false,
+            rbp_as_gpr: false,
+        };
+        let (ret, _) = crate::eval::eval_machine(&mfunc, &[0xFFFF_FFFF_0000_002Au64]).unwrap();
+        assert_eq!(ret, 0x2A, "4B Store->Load forwarding must zero-extend upper 32 bits");
+    }
+}
+

@@ -403,3 +403,63 @@ pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrap
     None
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn implicit_shift_and_mulhi_clobbers_are_detected() {
+        let shl = MInst::AluRR {
+            op: AluOp::Shl,
+            dst: Reg::Phys(PReg::Rax),
+            lhs: Reg::Phys(PReg::Rdi),
+            rhs: Reg::Phys(PReg::Rsi),
+            is_32: false,
+        };
+        assert!(inst_writes_any(&shl, &[PReg::Rcx]));
+        assert!(inst_writes_any(&shl, &[PReg::R11]));
+        assert!(!inst_writes_any(&shl, &[PReg::Rdx]));
+
+        let rot_cl = MInst::RotateCl {
+            dst: Reg::Phys(PReg::R8),
+            src: Reg::Phys(PReg::R8),
+            cnt: Reg::Phys(PReg::Rsi),
+            left: true,
+            bits: 64,
+        };
+        assert!(inst_writes_any(&rot_cl, &[PReg::Rcx]));
+        assert!(inst_writes_any(&rot_cl, &[PReg::R11]));
+
+        let mulhi = MInst::MulHi {
+            dst: Reg::Phys(PReg::R8),
+            lhs: Reg::Phys(PReg::Rdi),
+            rhs: Reg::Phys(PReg::Rsi),
+            signed: false,
+        };
+        assert!(inst_writes_any(&mulhi, &[PReg::Rax]));
+        assert!(inst_writes_any(&mulhi, &[PReg::Rdx]));
+        assert!(inst_writes_any(&mulhi, &[PReg::R11]));
+    }
+
+    #[test]
+    fn remap_shrinkwrap_rewrites_rotate_and_mulhi_operands() {
+        let sunk = [(PReg::Rbx, PReg::Rdi), (PReg::R12, PReg::Rsi)];
+        let mulhi = MInst::MulHi {
+            dst: Reg::Phys(PReg::Rax),
+            lhs: Reg::Phys(PReg::Rbx),
+            rhs: Reg::Phys(PReg::R12),
+            signed: false,
+        };
+        let remapped = remap_shrinkwrap_inst(&mulhi, &sunk);
+        assert_eq!(
+            remapped,
+            MInst::MulHi {
+                dst: Reg::Phys(PReg::Rax),
+                lhs: Reg::Phys(PReg::Rdi),
+                rhs: Reg::Phys(PReg::Rsi),
+                signed: false,
+            }
+        );
+    }
+}
+

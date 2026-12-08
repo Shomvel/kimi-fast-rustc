@@ -5,6 +5,8 @@
 //! layout/ABI lowering (`abi`), verifier (`verify`), reference interpreter (`eval`),
 //! text dumper (`dump`), and shared diagnostic switches (`pass_env`).
 
+#![forbid(unsafe_code)]
+
 pub mod abi;
 pub mod alias;
 pub mod build;

@@ -1504,7 +1504,8 @@ pub fn decode_binop(raw: u32) -> BinaryOp {
         24 => BinaryOp::Ge,
         25 => BinaryOp::Gt,
         26 => BinaryOp::Cmp,
-        _ => BinaryOp::Offset,
+        27 => BinaryOp::Offset,
+        other => unreachable!("invalid encoded BinaryOp tag {other}"),
     }
 }
 
@@ -1520,7 +1521,8 @@ pub fn decode_unop(raw: u32) -> UnaryOp {
     match raw {
         0 => UnaryOp::Not,
         1 => UnaryOp::Neg,
-        _ => UnaryOp::PtrMetadata,
+        2 => UnaryOp::PtrMetadata,
+        other => unreachable!("invalid encoded UnaryOp tag {other}"),
     }
 }
 
@@ -1544,7 +1546,8 @@ pub fn decode_cast(raw: u32) -> CastKind {
         3 => CastKind::FloatToFloat,
         4 => CastKind::PtrToPtr,
         5 => CastKind::Transmute,
-        _ => CastKind::Other,
+        6 => CastKind::Other,
+        other => unreachable!("invalid encoded CastKind tag {other}"),
     }
 }
 
@@ -1582,7 +1585,8 @@ pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
         10 => FloatIntrinsic::Minimum,
         11 => FloatIntrinsic::Maximum,
         12 => FloatIntrinsic::Fma,
-        _ => FloatIntrinsic::FloatToIntUnchecked,
+        13 => FloatIntrinsic::FloatToIntUnchecked,
+        other => unreachable!("invalid encoded FloatIntrinsic tag {other}"),
     }
 }
 
@@ -1592,7 +1596,8 @@ pub fn encode_simd128(op: Simd128Op) -> u32 {
 }
 
 pub fn decode_simd128(raw: u32) -> Simd128Op {
-    Simd128Op::from_payload(raw).unwrap_or(Simd128Op::BitAnd)
+    Simd128Op::from_payload(raw)
+        .unwrap_or_else(|| unreachable!("invalid encoded Simd128Op payload {raw}"))
 }
 
 #[inline]
@@ -1603,7 +1608,9 @@ pub fn encode_simd_wide(is_512: bool, op: Simd128Op) -> u32 {
 #[inline]
 pub fn decode_simd_wide(raw: u32) -> (bool, Simd128Op) {
     let is_512 = (raw >> 16) != 0;
-    let op = Simd128Op::from_payload(raw & 0xFFFF).unwrap_or(Simd128Op::BitAnd);
+    let payload = raw & 0xFFFF;
+    let op = Simd128Op::from_payload(payload)
+        .unwrap_or_else(|| unreachable!("invalid encoded SimdWide payload {payload}"));
     (is_512, op)
 }
 

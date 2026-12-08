@@ -140,7 +140,9 @@ impl<'a> IselCtx<'a> {
                     addr = ValueId(arec.a);
                 }
                 Opcode::FieldAddr => {
-                    if let Some(next_disp) = extra_disp.checked_add(arec.aux as i32) {
+                    if let Ok(aux_i32) = i32::try_from(arec.aux)
+                        && let Some(next_disp) = extra_disp.checked_add(aux_i32)
+                    {
                         extra_disp = next_disp;
                         addr = ValueId(arec.a);
                     } else {
@@ -149,7 +151,10 @@ impl<'a> IselCtx<'a> {
                 }
                 Opcode::SlotAddr => {
                     let off = self.slot_offsets[arec.aux as usize];
-                    return MemOp::base_disp(Reg::Phys(PReg::Rbp), off + extra_disp);
+                    if let Some(disp) = off.checked_add(extra_disp) {
+                        return MemOp::base_disp(Reg::Phys(PReg::Rbp), disp);
+                    }
+                    break;
                 }
                 Opcode::IndexAddr if matches!(arec.aux, 1 | 2 | 4 | 8) => {
                     let stride = arec.aux as i32;
