@@ -240,11 +240,13 @@ pub(super) fn reduce_single_inst(
             }
             // Fold `Discriminant(non_null_niche_enum)` (e.g. `Option<&u8>` from `.rodata`
             // `Const(SymbolAddress)` or `NonNull` value where 0 is the sole niche variant)!
+            // L51: Never assume `NonNull` for a weak undefined extern symbol with zero addend!
             let base_is_nonnull = out.fact(base) == ValueFact::NonNull
                 || (out.inst(base).op == Opcode::Const
                     && matches!(
                         out.consts.get(out.inst(base).aux as usize),
-                        Some(ConstData::SymbolAddress { .. })
+                        Some(ConstData::SymbolAddress { symbol, addend })
+                            if !(*addend == 0 && out.is_weak_extern_symbol(*symbol))
                     ));
             if base_is_nonnull {
                 let base_ty = out.ty(base);
@@ -309,12 +311,17 @@ pub(super) fn reduce_single_inst(
                     && out.types.size_align(ty).is_some_and(|sa| sa.size == 8)
                 {
                     let cid = out.add_const(ConstData::SymbolAddress { symbol, addend });
+                    let pfact = if addend == 0 && out.is_weak_extern_symbol(symbol) {
+                        ValueFact::Unknown
+                    } else {
+                        ValueFact::NonNull
+                    };
                     stats.variants_folded += 1;
                     return out.append_inst(
                         bb,
                         InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                         ty,
-                        ValueFact::NonNull,
+                        pfact,
                     );
                 }
             }

@@ -241,6 +241,7 @@ pub fn fused_forward_reduce(
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);
     out.target_features = std::mem::take(&mut input.target_features);
+    out.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
     let input = &input;
 
     // Map old ValueId -> new ValueId in `out`.

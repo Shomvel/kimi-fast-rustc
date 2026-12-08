@@ -146,7 +146,11 @@ fn collect_thin_rodata_dag(
     if obj.binding != DataBinding::Local {
         return true;
     }
-    if obj.writable
+    // Stage 5 (`program-graph.md` §4): ONLY `unnamed_address && !writable && !thread_local`
+    // Local `.rodata` may be copied into a downstream crate; named address-sensitive Local
+    // statics (`!obj.unnamed_address`, e.g. `&up_X`) must NEVER be duplicated!
+    if !obj.unnamed_address
+        || obj.writable
         || obj.thread_local
         || obj.bytes.len() > THIN_IMPORT_INLINE_RODATA_MAX
         || total_bytes.saturating_add(obj.bytes.len()) > THIN_IMPORT_RODATA_BUDGET
@@ -480,10 +484,18 @@ pub fn merge_whole_program_lto(
             .then_with(|| a.crate_name.cmp(&b.crate_name))
     });
 
-    // 1. Build canonical owner tables for dependency functions and data objects.
-    //    Local binary definitions always win; among deps, Global beats Weak/Discardable.
+    // 1. Build canonical owner tables for dependency functions and data objects following
+    //    strict ELF strong-beats-weak semantics across BOTH local crate and linked dependencies
+    //    (`program-graph.md` §4): `Global` strictly beats `Weak`/`Discardable` for BOTH `Func`
+    //    and `Data`; `Weak` vs `Weak` breaks ties deterministically by `(crate_id, crate_name)`.
+    let local_fn_binding: HashMap<String, CrossCrateBinding> = all_fns
+        .iter()
+        .map(|(s, b)| (s.clone(), *b))
+        .collect();
+    let mut local_weak_fn_overridden: HashSet<String> = HashSet::default();
+    let mut local_weak_data_overridden: HashSet<String> = HashSet::default();
     let mut dep_fn_owner: HashMap<&str, (usize, CrossCrateBinding)> = HashMap::default();
-    let mut dep_data_owner: HashMap<&str, usize> = HashMap::default();
+    let mut dep_data_owner: HashMap<&str, (usize, DataBinding)> = HashMap::default();
     let mut total_dep_fns = 0usize;
 
     for (di, dep) in sorted_deps.iter().enumerate() {
@@ -498,18 +510,30 @@ pub fn merge_whole_program_lto(
             .collect();
         for sym in dep.s_irs.keys() {
             total_dep_fns += 1;
-            if pipeline_input.s_irs.contains_key(sym) {
-                stats.deduped_weak_fns += 1;
-                continue;
-            }
             let bind = binding_map
                 .get(sym.as_str())
                 .copied()
                 .unwrap_or(CrossCrateBinding::Global { hidden: false });
+            let new_is_global = matches!(bind, CrossCrateBinding::Global { .. });
+            if pipeline_input.s_irs.contains_key(sym) {
+                let local_is_global = local_fn_binding
+                    .get(sym)
+                    .is_some_and(|b| matches!(b, CrossCrateBinding::Global { .. }));
+                let local_is_weak = local_fn_binding
+                    .get(sym)
+                    .is_some_and(|b| matches!(b, CrossCrateBinding::Weak { .. }))
+                    || discardable_symbols.contains(sym);
+                if new_is_global && local_is_weak && !local_is_global {
+                    // Strong dependency definition strictly beats local weak definition!
+                    local_weak_fn_overridden.insert(sym.clone());
+                } else {
+                    stats.deduped_weak_fns += 1;
+                    continue;
+                }
+            }
             if let Some(existing) = dep_fn_owner.get_mut(sym.as_str()) {
                 stats.deduped_weak_fns += 1;
                 let existing_is_global = matches!(existing.1, CrossCrateBinding::Global { .. });
-                let new_is_global = matches!(bind, CrossCrateBinding::Global { .. });
                 if new_is_global && !existing_is_global {
                     *existing = (di, bind);
                 }
@@ -517,12 +541,44 @@ pub fn merge_whole_program_lto(
                 dep_fn_owner.insert(sym.as_str(), (di, bind));
             }
         }
-        for sym in dep.all_data.keys() {
-            if all_data.contains_key(sym) {
-                continue;
+        for (sym, dep_obj) in &dep.all_data {
+            let new_is_global = matches!(dep_obj.binding, DataBinding::Global { .. });
+            if let Some(local_obj) = all_data.get(sym) {
+                let local_is_weak = matches!(local_obj.binding, DataBinding::Weak { .. });
+                if new_is_global && local_is_weak {
+                    // Strong dependency data strictly beats local weak data!
+                    local_weak_data_overridden.insert(sym.clone());
+                } else {
+                    continue;
+                }
             }
-            dep_data_owner.entry(sym.as_str()).or_insert(di);
+            if let Some(existing) = dep_data_owner.get_mut(sym.as_str()) {
+                let existing_is_global = matches!(existing.1, DataBinding::Global { .. });
+                if new_is_global && !existing_is_global {
+                    *existing = (di, dep_obj.binding);
+                }
+            } else {
+                dep_data_owner.insert(sym.as_str(), (di, dep_obj.binding));
+            }
         }
+    }
+    // Remove local weak definitions that were overridden by a strong dependency definition.
+    if !local_weak_fn_overridden.is_empty() {
+        for sym in &local_weak_fn_overridden {
+            pipeline_input.s_irs.remove(sym);
+            pipeline_input.summaries.remove(sym);
+            discardable_symbols.remove(sym);
+        }
+        pipeline_input
+            .work_symbols
+            .retain(|s| !local_weak_fn_overridden.contains(s));
+        all_fns.retain(|(s, _)| !local_weak_fn_overridden.contains(s));
+    }
+    if !local_weak_data_overridden.is_empty() {
+        for sym in &local_weak_data_overridden {
+            all_data.remove(sym);
+        }
+        data_order.retain(|s| !local_weak_data_overridden.contains(s));
     }
 
     // Pin all opaque-boundary symbols in roots so they are never internalized or pruned.
@@ -567,7 +623,9 @@ pub fn merge_whole_program_lto(
         for (sym, obj) in &dep.all_data {
             if obj.binding != DataBinding::Local
                 && !dep.rust_private_symbols.contains(sym)
-                && dep_data_owner.get(sym.as_str()) == Some(&di)
+                && dep_data_owner
+                    .get(sym.as_str())
+                    .is_some_and(|&(owner, _)| owner == di)
             {
                 pipeline_input.root_symbols.insert(sym.clone());
                 seed(sym);
@@ -600,7 +658,7 @@ pub fn merge_whole_program_lto(
                     bfs.push(r.target.clone());
                 }
             }
-        } else if let Some(&di) = dep_data_owner.get(sym.as_str())
+        } else if let Some(&(di, _)) = dep_data_owner.get(sym.as_str())
             && let Some(obj) = sorted_deps[di].all_data.get(&sym)
         {
             for r in &obj.relocations {
@@ -619,7 +677,11 @@ pub fn merge_whole_program_lto(
     for (di, dep) in sorted_deps.iter().enumerate() {
         // Merge live data objects in deterministic crate order.
         for dsym in &dep.data_order {
-            if !live_syms.contains(dsym) || dep_data_owner.get(dsym.as_str()) != Some(&di) {
+            if !live_syms.contains(dsym)
+                || !dep_data_owner
+                    .get(dsym.as_str())
+                    .is_some_and(|&(owner, _)| owner == di)
+            {
                 continue;
             }
             if let Some(obj) = dep.all_data.get(dsym) {

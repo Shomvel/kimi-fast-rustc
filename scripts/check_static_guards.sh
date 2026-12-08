@@ -131,4 +131,34 @@ if [ "$stage" -ge 4 ]; then
     fi
 fi
 
+if [ "$stage" -ge 5 ]; then
+    # Stage 5 guards: kfrc-object zero unconditional ICF / KFRC_ICF, ProgramGraph present,
+    # core 6 compiler crates maintain zero third-party dependencies.
+    check_absent "zero KFRC_ICF env var or icf_enabled in kfrc-object" \
+        'KFRC_ICF|fn icf_enabled' crates/kfrc-object/src/
+    if [ -f crates/kfrc-cfg/src/program/graph.rs ] \
+        && [ -f crates/kfrc-cfg/src/program/verify.rs ] \
+        && [ -f crates/kfrc-cfg/src/program/shard.rs ]; then
+        echo "GUARD OK: kfrc-cfg::program (graph/verify/shard) present"
+    else
+        echo "GUARD FAIL: missing kfrc-cfg::program modules" >&2
+        fail=1
+    fi
+    # Verify core 6 compiler crates have zero non-path (third-party) dependencies.
+    for core_toml in \
+        crates/kfrc-body/Cargo.toml \
+        crates/kfrc-cfg-regalloc/Cargo.toml \
+        crates/kfrc-cfg-ir/Cargo.toml \
+        crates/kfrc-cfg-opt/Cargo.toml \
+        crates/kfrc-cfg-x64/Cargo.toml \
+        crates/kfrc-cfg/Cargo.toml; do
+        bad_dep=$(awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && /=/ && !/path[[:space:]]*=/ {print}' "$core_toml")
+        if [ -n "$bad_dep" ]; then
+            echo "GUARD FAIL: third-party dependency in $core_toml: $bad_dep" >&2
+            fail=1
+        fi
+    done
+    echo "GUARD OK: core 6 compiler crates have zero third-party dependencies"
+fi
+
 exit "$fail"

@@ -18,6 +18,7 @@ pub use kfrc_cfg_x64::runtime;
 
 pub mod cross_crate;
 pub mod pipeline;
+pub mod program;
 
 /// Layout and calling-convention lowering wired to `kfrc_cfg_opt::lowering`.
 pub mod abi {

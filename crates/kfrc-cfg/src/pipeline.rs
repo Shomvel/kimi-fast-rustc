@@ -324,6 +324,43 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         enable_merge_functions,
     } = input;
 
+    // L35: Unify `address_taken` across ALL function bodies (`SymbolAddr`, `ConstData::SymbolAddress`,
+    // `InlineAsm::{SymFn, SymStatic}`) AND `adapter_targets` so `Safe ICF` never merges two
+    // address-taken functions (`let a = f1 as fn(); let b = f2 as fn(); assert_ne!(a, b)`) and
+    // never leaves dangling adapter relocations!
+    for target in &adapter_targets {
+        address_taken.insert(target.clone());
+    }
+    for func in s_irs.values() {
+        for c in &func.consts {
+            if let kfrc_cfg_ir::ir::ConstData::SymbolAddress { symbol, .. } = c
+                && let Some(name) = func.symbols.get(symbol.index())
+            {
+                address_taken.insert(name.clone());
+            }
+        }
+        for asm in &func.inline_asms {
+            for op in &asm.operands {
+                if let kfrc_cfg_ir::ir::IrAsmOperand::SymFn(s)
+                | kfrc_cfg_ir::ir::IrAsmOperand::SymStatic(s) = op
+                {
+                    address_taken.insert(s.clone());
+                }
+            }
+        }
+        for blk in &func.blocks {
+            for &v in &blk.insts {
+                let rec = func.inst(v);
+                if !rec.is_dead()
+                    && matches!(rec.op, Opcode::SymbolAddr | Opcode::TlsAddr)
+                    && let Some(name) = func.symbols.get(rec.aux as usize)
+                {
+                    address_taken.insert(name.clone());
+                }
+            }
+        }
+    }
+
     // Phase 1.5: Levelized Bottom-Up CGSCC Pre-Inlining Waves (parallel across threads).
     if optimize && inline {
         let (initial_sole_map, _init_dual, initial_call_counts) = compute_call_graph_info(
@@ -498,7 +535,13 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let pass_env = crate::PassEnv::get();
     let mut frozen_statics = 0usize;
     let mut atomic_loads_downgraded = 0usize;
+    // L50: If any function contains a Pending raw inline-assembly template whose symbol writes
+    // are not yet resolved into structured operands, conservatively skip static freezing!
+    let has_pending_asm = s_irs
+        .values()
+        .any(crate::program::has_pending_raw_asm_template);
     if optimize
+        && !has_pending_asm
         && !freeze_private_statics.is_empty()
         && let Some(data_map) = all_data.as_deref_mut()
     {

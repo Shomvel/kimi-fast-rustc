@@ -325,6 +325,10 @@ pub struct Function {
     /// Explicit per-slot retirement bits (L48: separates retired slots from live
     /// zero-sized addressable slots such as `#[repr(align(64))] struct Zst;`).
     pub retired_slots: Vec<bool>,
+    /// External undefined symbols with `STB_WEAK` linkage (`#[linkage = "extern_weak"]`, L51):
+    /// unresolved weak references with zero addend may evaluate to null (0), so `SymbolAddr`
+    /// and `ConstData::SymbolAddress { addend: 0 }` must NOT be treated as `NonNull`.
+    pub weak_extern_symbols: kfrc_body::fx_hash::HashSet<String>,
 }
 
 /// 16-bit function feature flags computed in one O(N) linear scan (inspired by `forge-opt`
@@ -400,6 +404,7 @@ impl Function {
             slot_epoch: 0,
             heap_epoch: 0,
             retired_slots: Vec::new(),
+            weak_extern_symbols: kfrc_body::fx_hash::HashSet::default(),
         }
     }
 
@@ -603,6 +608,13 @@ impl Function {
         let id = ConstId(self.consts.len() as u32);
         self.consts.push(data);
         id
+    }
+
+    #[inline]
+    pub fn is_weak_extern_symbol(&self, sid: SymbolId) -> bool {
+        self.symbols
+            .get(sid.index())
+            .is_some_and(|name| self.weak_extern_symbols.contains(name))
     }
 
     #[inline]

@@ -186,16 +186,19 @@ pub(super) fn inline_callee_partial_eval(
     // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base;
     // otherwise `import_ty` caches and migrates all 14 RecordedTypes side tables atomically (L14 + L47).
     let mut ty_cache: HashMap<TyId, TyId> = HashMap::default();
-    // Propagate immutable non-TLS `.rodata` constants (<= 1024B, including relocated
-    // `core::panic::Location` / filename strings / small lookup tables) from `callee` into `out`
-    // so `try_fold_rodata_load`, `isel::is_zero_rodata_vec`, and cross-crate Thin-Import work
-    // seamlessly even when the callee references crate-private `.rodata` DAGs.
+    // Propagate immutable non-TLS `.rodata` constants (<= 1024B) from `callee` into `out`
+    // ONLY when `unnamed_address` holds (or non-Local linkage, `program-graph.md` §4):
+    // duplicating a named `!unnamed_address` Local static would break pointer identity (`&up_X`)!
     for obj in &callee.data_objects {
-        if !obj.writable
-            && !obj.thread_local
-            && obj.bytes.len() <= 1024
-            && !out.data_objects.iter().any(|o| o.symbol == obj.symbol)
-        {
+        if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
+            continue;
+        }
+        let is_local = obj.binding == kfrc_body::DataBinding::Local;
+        if is_local && !obj.unnamed_address {
+            // Address-sensitive local static cannot be cloned into another unit.
+            return None;
+        }
+        if !obj.writable && !obj.thread_local && obj.bytes.len() <= 1024 {
             out.data_objects.push(obj.clone());
         }
     }

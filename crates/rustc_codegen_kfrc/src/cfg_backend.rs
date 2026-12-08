@@ -390,6 +390,14 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 }
                 let sym = crate::atomic::symbol(tcx, operation, bits, signed);
                 runtime_specs.push((sym, RuntimeRoutineSpec::Atomic(operation, bits, signed)));
+                if operation == kfrc_cfg::runtime::AtomicOperation::Store {
+                    // L39: Also register store_release fallback stub!
+                    let rel_sym = crate::atomic::store_release_symbol(tcx, bits, signed);
+                    runtime_specs.push((
+                        rel_sym,
+                        RuntimeRoutineSpec::Atomic(operation, bits, signed),
+                    ));
+                }
             }
         }
     }
@@ -411,6 +419,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     ));
 
     let inmem_plan = inmem_lto::plan_for_crate(tcx, optimize);
+    if let Some(ref stale_err) = inmem_plan.stale_deferred_error {
+        tcx.dcx().fatal(stale_err.clone());
+    }
 
     let precomputed_entry = if tcx.crate_types().contains(&CrateType::Executable) {
         shell_entry::prepare_entry_wrapper(tcx)

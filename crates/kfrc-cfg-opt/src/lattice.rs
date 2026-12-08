@@ -454,14 +454,21 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             }
             ConstData::ZeroSized => LatticeVal::constant(0),
             ConstData::VecZero => LatticeVal::Bottom,
-            ConstData::SymbolAddress { .. } => LatticeVal::Known {
-                known_zero: 0,
-                known_one: 0,
-                umin: 1,
-                umax: u64::MAX,
-                variant_mask: 0,
-                non_null: true,
-            },
+            ConstData::SymbolAddress { symbol, addend } => {
+                // L51: An unresolved weak extern symbol with zero addend may be null!
+                if *addend == 0 && func.is_weak_extern_symbol(*symbol) {
+                    LatticeVal::Bottom
+                } else {
+                    LatticeVal::Known {
+                        known_zero: 0,
+                        known_one: 0,
+                        umin: 1,
+                        umax: u64::MAX,
+                        variant_mask: 0,
+                        non_null: true,
+                    }
+                }
+            }
         },
         Opcode::Copy => vals[rec.a as usize],
         Opcode::MakeVariant => LatticeVal::variant(rec.aux),
@@ -854,14 +861,27 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 vals[rec.a as usize].join(vals[rec.b as usize])
             }
         }
-        Opcode::SlotAddr | Opcode::SymbolAddr | Opcode::TlsAddr => {
-            LatticeVal::Known {
-                known_zero: 0,
-                known_one: 0,
-                umin: 1,
-                umax: u64::MAX,
-                variant_mask: 0,
-                non_null: true,
+        Opcode::SlotAddr | Opcode::TlsAddr => LatticeVal::Known {
+            known_zero: 0,
+            known_one: 0,
+            umin: 1,
+            umax: u64::MAX,
+            variant_mask: 0,
+            non_null: true,
+        },
+        Opcode::SymbolAddr => {
+            // L51: Weak undefined extern symbols may resolve to 0 (null)!
+            if func.is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(rec.aux)) {
+                LatticeVal::Bottom
+            } else {
+                LatticeVal::Known {
+                    known_zero: 0,
+                    known_one: 0,
+                    umin: 1,
+                    umax: u64::MAX,
+                    variant_mask: 0,
+                    non_null: true,
+                }
             }
         }
         _ => LatticeVal::Bottom,
