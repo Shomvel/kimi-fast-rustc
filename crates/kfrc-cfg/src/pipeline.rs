@@ -827,17 +827,57 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         })
         .filter_map(|s| lowered_map.remove(&s).map(|f| (s, f)))
         .collect();
-    // Harvest any pass-synthesized DataObjects (e.g. `switch_lut` `.Lkfrc_lut_*` tables)
-    // attached to live functions so the backend emits them into the crate object.
+    // Harvest any pass-synthesized or thin-imported DataObjects (e.g. `switch_lut` `.Lkfrc_lut_*`
+    // tables, `core::panic::Location` `.rodata` DAGs) attached to live functions, filtering to
+    // objects transitively referenced by the final lowered `encode_list` so folded-away branches
+    // emit zero dead `.rodata`.
+    let mut live_func_data_refs: HashSet<String> = HashSet::default();
+    let mut attached_data_map: HashMap<String, DataObject> = HashMap::default();
+    let mut attached_data_order: Vec<String> = Vec::new();
+    // Seed from already-emitted `merged_data_objects` (e.g. `MergeFunctions` `.Lkfrc_mdesc_*`
+    // descriptors that reference `.Lkfrc_lut_*` tables living on merged wrapper functions).
+    for obj in &merged_data_objects {
+        for r in &obj.relocations {
+            live_func_data_refs.insert(r.target.clone());
+        }
+    }
     for (_, func) in &encode_list {
+        for_each_referenced_symbol(func, |target| {
+            live_func_data_refs.insert(target.to_owned());
+        });
         for obj in &func.data_objects {
             if all_data.as_deref().is_none_or(|m| !m.contains_key(&obj.symbol))
-                && harvested_data_syms.insert(obj.symbol.clone())
+                && !attached_data_map.contains_key(&obj.symbol)
+            {
+                attached_data_order.push(obj.symbol.clone());
+                attached_data_map.insert(obj.symbol.clone(), obj.clone());
+            }
+        }
+    }
+    if !attached_data_map.is_empty() {
+        let mut data_bfs: Vec<String> = attached_data_order
+            .iter()
+            .filter(|s| live_func_data_refs.contains(s.as_str()))
+            .cloned()
+            .collect();
+        while let Some(dsym) = data_bfs.pop() {
+            if let Some(obj) = attached_data_map.get(&dsym) {
+                for r in &obj.relocations {
+                    if live_func_data_refs.insert(r.target.clone()) {
+                        data_bfs.push(r.target.clone());
+                    }
+                }
+            }
+        }
+        for dsym in attached_data_order {
+            if live_func_data_refs.contains(&dsym)
+                && harvested_data_syms.insert(dsym.clone())
+                && let Some(obj) = attached_data_map.remove(&dsym)
             {
                 for r in &obj.relocations {
                     address_taken.insert(r.target.clone());
                 }
-                merged_data_objects.push(obj.clone());
+                merged_data_objects.push(obj);
             }
         }
     }

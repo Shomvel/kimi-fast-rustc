@@ -555,15 +555,30 @@ pub fn fused_forward_reduce(
 
                     // Stage S2: Cold/slow-path barrier — forbid absorbing cold-heavy slow paths
                     // (`OnceLock`/`Arc`/`RawVec::grow_one`, panic/error formatters) across hot->cold boundaries!
+                    // Under Fat LTO, many cold error/init helpers become `is_sole`; keep them out-of-line
+                    // unless both caller and callee are tiny.
                     let slowpath_blocked = summary.is_cold_heavy_slowpath
-                        && !is_sole
                         && !in_cold
-                        && !is_always_inline;
+                        && !is_always_inline
+                        && !(is_sole && out.insts.len() <= 80 && summary.live_insts <= 40);
+                    // Compact `#[inline]` loop helper called inside a hot loop
+                    // (e.g. `httparse::simd::swar::offsetnz` with `if block == 0 { return 8; }`
+                    // and a tiny `Iterator::next` byte loop whose expanded CFG has >6 blocks):
+                    // inlining eliminates per-iteration call overhead and exposes the early-exit fast path.
+                    let is_fast_exit_hint = in_loop
+                        && !in_cold
+                        && is_hint_inline
+                        && !summary.is_cold_heavy_slowpath
+                        && summary.residual_hot_cost <= 28
+                        && summary.live_insts <= 96
+                        && summary.block_count <= 20
+                        && (summary.fast_exit.is_some() || summary.atomic_or_leaf_dispatcher);
                     // Stage S2: Multi-caller generic parser throttle (e.g. `bitflags` 10x `from_str_radix`,
                     // `mime::parse`) — require heavy const-pruning when called at >= 3 sites!
                     let multi_caller_heavy = !is_sole
                         && !is_tf_always_inline
                         && !is_tiny_always_inline
+                        && !is_fast_exit_hint
                         && call_sites_total >= 3
                         && (summary.has_loops
                             || summary.residual_hot_cost > if in_loop { 28 } else { 22 });
@@ -575,10 +590,16 @@ pub fn fused_forward_reduce(
                             LoopProfile::SingleSmallLoop { body_insts, is_simd } => {
                                 if in_cold {
                                     false
-                                } else if is_sole || is_tf_always_inline {
+                                } else if is_tf_always_inline || is_fast_exit_hint {
                                     true
+                                } else if is_sole {
+                                    out.insts.len() <= 600 || (in_loop && body_insts <= 32)
                                 } else if in_loop {
-                                    is_simd || body_insts <= 32
+                                    is_simd
+                                        || body_insts <= 32
+                                        || (is_hint_inline
+                                            && body_insts <= 48
+                                            && summary.live_insts <= 80)
                                 } else {
                                     (is_always_inline && (is_simd || body_insts <= 40))
                                         || net_growth == 0
@@ -586,7 +607,14 @@ pub fn fused_forward_reduce(
                             }
                             LoopProfile::MultiOrLargeLoop => {
                                 !in_cold
-                                    && (is_sole
+                                    && (is_fast_exit_hint
+                                        || (is_sole
+                                            && ((in_loop
+                                                && out.insts.len() <= 400
+                                                && summary.live_insts <= 260)
+                                                || (!in_loop
+                                                    && out.insts.len() <= 100
+                                                    && summary.live_insts <= 200)))
                                         || (is_tf_always_inline && summary.live_insts <= 600)
                                         || (is_always_inline && summary.live_insts <= 180))
                             }
@@ -683,11 +711,15 @@ pub fn fused_forward_reduce(
                     {
                         4800
                     } else if is_sole {
-                        2800
+                        1200
                     } else if is_free_site {
-                        if in_loop || caller_has_tf { 2800 } else { 1600 }
+                        if in_loop || caller_has_tf { 2400 } else { 1400 }
                     } else if in_loop {
-                        3200
+                        if caller_has_tf || is_always_inline {
+                            2800
+                        } else {
+                            1600
+                        }
                     } else {
                         1000
                     };
@@ -719,11 +751,21 @@ pub fn fused_forward_reduce(
                             (is_sole && summary.live_insts <= 16 && summary.block_count <= 3)
                                 || net_growth <= 4
                         } else if is_sole {
-                            summary.live_insts <= 450
-                                && summary.block_count <= 90
-                                && (in_loop
-                                    || out.insts.len() <= 140
-                                    || summary.live_insts <= 140)
+                            out.insts.len() + (summary.live_insts as usize) <= 1400
+                                && if in_loop {
+                                    summary.live_insts <= 260
+                                        && summary.block_count <= 56
+                                        && (out.insts.len() <= 600
+                                            || (summary.live_insts <= 64 && !summary.has_loops))
+                                } else {
+                                    (out.insts.len() <= 100
+                                        && summary.live_insts <= 220
+                                        && summary.block_count <= 48)
+                                        || (out.insts.len() <= 500
+                                            && summary.live_insts <= 80
+                                            && summary.block_count <= 18)
+                                        || (summary.live_insts <= 32 && summary.block_count <= 8)
+                                }
                         } else {
                             net_growth <= site_threshold && budget_ok
                         };

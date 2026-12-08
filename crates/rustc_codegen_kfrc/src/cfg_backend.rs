@@ -778,7 +778,25 @@ fn finish_cfg_codegen(
             address_taken = pipeline_input.address_taken.clone();
             xcrate_stats = Some(("fat", merged.stats));
         } else if inmem_plan.mode.is_enabled() {
-            let st = apply_inmem_thin_import(&mut pipeline_input, &inmem_plan.inmem_deps);
+            let mut seen_rt: HashSet<String> =
+                runtime_specs.iter().map(|(s, _)| s.clone()).collect();
+            for dep in &inmem_plan.inmem_deps {
+                for (sym, spec) in &dep.runtime_specs {
+                    if seen_rt.insert(sym.clone()) {
+                        runtime_specs.push((sym.clone(), *spec));
+                    }
+                }
+            }
+            let mut thin_local_helpers = Vec::new();
+            let st = apply_inmem_thin_import(
+                &mut pipeline_input,
+                &inmem_plan.inmem_deps,
+                &mut thin_local_helpers,
+            );
+            for hsym in thin_local_helpers {
+                internal_symbols.insert(hsym.clone());
+                all_fns.push((hsym, SymbolBinding::Local));
+            }
             xcrate_stats = Some(("thin", st));
             if inmem_plan.fallback_obj_dir.is_some() {
                 for dep in &inmem_plan.inmem_deps {

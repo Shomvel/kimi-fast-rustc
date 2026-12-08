@@ -114,62 +114,171 @@ const THIN_IMPORT_MAX_INSTS: u32 = 80;
 const THIN_IMPORT_HINT_MAX_INSTS: u32 = 128;
 /// Maximum size for parameter-switching upstream dispatchers in Thin-Import.
 const THIN_IMPORT_SWITCH_MAX_INSTS: u32 = 144;
-/// Maximum size of reloc-free immutable `.rodata` that can be copied inline with a Thin-Import body.
-const THIN_IMPORT_INLINE_RODATA_MAX: usize = 64;
+/// Maximum size of a single immutable `.rodata` object copied with a Thin-Import body
+/// (covers `core::panic::Location`, panic path strings, and compact lookup tables).
+const THIN_IMPORT_INLINE_RODATA_MAX: usize = 1024;
+/// Total immutable `.rodata` byte budget per Thin-Import body (including transitive relocations).
+const THIN_IMPORT_RODATA_BUDGET: usize = 4096;
+/// Maximum size of a non-address-taken crate-private `Local` helper cloned alongside a Thin-Import body.
+const THIN_IMPORT_LOCAL_HELPER_MAX_INSTS: u32 = 80;
+/// Maximum number of transitive `Local` helpers imported per Thin-Import body.
+const THIN_IMPORT_MAX_LOCAL_HELPERS: usize = 4;
 
-/// Check whether an upstream function `func` is sound to import read-only into a downstream crate
-/// without merging the upstream crate's object file:
-/// every symbol referenced by `func` must be linker-visible (`!Local`) in the upstream crate,
-/// OR a small (`<= 64B`) relocation-free read-only `DataObject` that we attach to the imported copy.
-fn prepare_thin_import_body(unit: &InMemCrateUnit, func: &Function) -> Option<Function> {
-    let mut extra_rodata: Vec<DataObject> = Vec::new();
-    let mut sound = true;
+/// Recursively collect an immutable, non-TLS `DataBinding::Local` `.rodata` DAG (e.g. a
+/// `core::panic::Location` pointing to its filename `.rodata` string, or a lookup table)
+/// verifying that every transitive relocation target is either linker-visible (`!Local`)
+/// or another eligible immutable `Local` `.rodata` object in `unit.all_data`.
+fn collect_thin_rodata_dag(
+    unit: &InMemCrateUnit,
+    sym: &str,
+    out_rodata: &mut Vec<DataObject>,
+    seen: &mut HashSet<String>,
+    total_bytes: &mut usize,
+) -> bool {
+    if seen.contains(sym) {
+        return true;
+    }
+    let Some(obj) = unit.all_data.get(sym) else {
+        // Not a local data object in `unit`; reject if it is an internal function symbol
+        // (we never duplicate data relocations pointing to `Local` functions to preserve fn-ptr identity).
+        return !unit.internal_symbols.contains(sym);
+    };
+    if obj.binding != DataBinding::Local {
+        return true;
+    }
+    if obj.writable
+        || obj.thread_local
+        || obj.bytes.len() > THIN_IMPORT_INLINE_RODATA_MAX
+        || total_bytes.saturating_add(obj.bytes.len()) > THIN_IMPORT_RODATA_BUDGET
+    {
+        return false;
+    }
+    seen.insert(sym.to_owned());
+    *total_bytes = total_bytes.saturating_add(obj.bytes.len());
+    for r in &obj.relocations {
+        if unit.internal_symbols.contains(&r.target) {
+            return false;
+        }
+        if !collect_thin_rodata_dag(unit, &r.target, out_rodata, seen, total_bytes) {
+            return false;
+        }
+    }
+    out_rodata.push(obj.clone());
+    true
+}
 
-    for_each_referenced_symbol(func, |target| {
-        if !sound {
-            return;
-        }
-        if unit.internal_symbols.contains(target) {
-            sound = false;
-            return;
-        }
-        if let Some(obj) = unit.all_data.get(target)
-            && obj.binding == DataBinding::Local
-        {
-            if !obj.writable
-                && !obj.thread_local
-                && obj.relocations.is_empty()
-                && obj.bytes.len() <= THIN_IMPORT_INLINE_RODATA_MAX
-            {
-                if !extra_rodata.iter().any(|o| o.symbol == obj.symbol)
-                    && !func.data_objects.iter().any(|o| o.symbol == obj.symbol)
-                {
-                    extra_rodata.push(obj.clone());
+/// Prepared Thin-Import body plus any bounded transitive `Local` helpers that must be
+/// imported as discardable `CrossCrateBinding::Local` functions in the downstream crate.
+struct PreparedThinImport {
+    body: Function,
+    local_helpers: Vec<(String, Function)>,
+}
+
+/// Verify that `func` is sound to import into a downstream crate without merging `unit`'s
+/// object file, collecting:
+/// - any immutable non-TLS `Local` `.rodata` DAGs (e.g. `core::panic::Location` + filename), and
+/// - up to `THIN_IMPORT_MAX_LOCAL_HELPERS` tiny non-address-taken `Local` helper functions.
+fn prepare_thin_import_body(
+    unit: &InMemCrateUnit,
+    func: &Function,
+) -> Option<PreparedThinImport> {
+    let mut rodata_bytes = 0usize;
+    let mut helper_seen: HashSet<String> = HashSet::default();
+    let mut helpers: Vec<(String, Function)> = Vec::new();
+
+    fn validate_and_collect(
+        unit: &InMemCrateUnit,
+        func: &Function,
+        rodata_bytes: &mut usize,
+        helper_seen: &mut HashSet<String>,
+        helpers: &mut Vec<(String, Function)>,
+    ) -> Option<Function> {
+        let mut local_rodata_seen: HashSet<String> = HashSet::default();
+        let mut extra_rodata: Vec<DataObject> = Vec::new();
+        let mut sound = true;
+
+        for_each_referenced_symbol(func, |target| {
+            if !sound {
+                return;
+            }
+            if unit.internal_symbols.contains(target) {
+                if helper_seen.contains(target) {
+                    return;
                 }
-            } else {
+                if helpers.len() >= THIN_IMPORT_MAX_LOCAL_HELPERS
+                    || unit.address_taken.contains(target)
+                    || unit.asm_symbols.contains(target)
+                    || unit.no_inline_symbols.contains(target)
+                {
+                    sound = false;
+                    return;
+                }
+                let (Some(h_fn), Some(h_sum)) =
+                    (unit.s_irs.get(target), unit.summaries.get(target))
+                else {
+                    sound = false;
+                    return;
+                };
+                if h_sum.live_insts > THIN_IMPORT_LOCAL_HELPER_MAX_INSTS {
+                    sound = false;
+                    return;
+                }
+                helper_seen.insert(target.to_owned());
+                if let Some(prepared_h) =
+                    validate_and_collect(unit, h_fn, rodata_bytes, helper_seen, helpers)
+                {
+                    helpers.push((target.to_owned(), prepared_h));
+                } else {
+                    sound = false;
+                }
+                return;
+            }
+            if let Some(obj) = unit.all_data.get(target)
+                && obj.binding == DataBinding::Local
+                && !collect_thin_rodata_dag(
+                    unit,
+                    target,
+                    &mut extra_rodata,
+                    &mut local_rodata_seen,
+                    rodata_bytes,
+                )
+            {
                 sound = false;
             }
-        }
-    });
+        });
 
-    if !sound {
-        return None;
+        if !sound {
+            return None;
+        }
+        let mut cloned = func.clone();
+        for obj in extra_rodata {
+            if !cloned.data_objects.iter().any(|o| o.symbol == obj.symbol) {
+                cloned.data_objects.push(obj);
+            }
+        }
+        Some(cloned)
     }
 
-    let mut cloned = func.clone();
-    cloned.data_objects.extend(extra_rodata);
-    Some(cloned)
+    let body = validate_and_collect(unit, func, &mut rodata_bytes, &mut helper_seen, &mut helpers)?;
+    Some(PreparedThinImport {
+        body,
+        local_helpers: helpers,
+    })
 }
 
 /// Apply Route C Thin-Import: zero-copy inject upstream `FunctionSummary` facts and eligible small
 /// hot S-IR bodies directly from in-memory `Arc<InMemCrateUnit>` dependencies into `input`.
 ///
-/// Imported functions are recorded in `input.import_only_symbols` so `run_crate_pipeline` exposes
-/// them to `MapCalleeProvider` for partial-evaluation inlining while never lowering or re-emitting
-/// them into the downstream crate's object file.
+/// Imported global bodies are recorded in `input.import_only_symbols` so `run_crate_pipeline`
+/// exposes them to `MapCalleeProvider` for partial-evaluation inlining while never lowering or
+/// re-emitting them into the downstream crate's object file. Any tiny non-address-taken `Local`
+/// helper functions pulled in alongside them are appended to `imported_local_helpers` (and added
+/// to `input.internal_symbols` + `input.work_symbols`) so the caller registers them with
+/// `CrossCrateBinding::Local` (omitted by GlobalDCE if fully inlined, linker-safe `STB_LOCAL` if not).
 pub fn apply_inmem_thin_import(
     input: &mut CratePipelineInput,
     deps: &[Arc<InMemCrateUnit>],
+    imported_local_helpers: &mut Vec<String>,
 ) -> CrossCrateStats {
     let mut stats = CrossCrateStats::default();
     if deps.is_empty() {
@@ -258,13 +367,38 @@ pub fn apply_inmem_thin_import(
                 if !eligible {
                     continue;
                 }
-                if let Some(imported) = prepare_thin_import_body(dep, func) {
-                    for c in &imported.callees {
+                if let Some(prepared) = prepare_thin_import_body(dep, func) {
+                    for c in &prepared.body.callees {
                         if !input.s_irs.contains_key(&c.symbol) {
                             next_frontier.insert(c.symbol.clone());
                         }
                     }
-                    input.s_irs.insert(sym.clone(), imported);
+                    for (hsym, hfn) in prepared.local_helpers {
+                        if !input.s_irs.contains_key(&hsym) {
+                            for c in &hfn.callees {
+                                if !input.s_irs.contains_key(&c.symbol) {
+                                    next_frontier.insert(c.symbol.clone());
+                                }
+                            }
+                            if let Some(hsum) = dep.summaries.get(&hsym) {
+                                input.summaries.insert(hsym.clone(), hsum.clone());
+                            }
+                            if dep.always_inline_symbols.contains(&hsym) {
+                                input.always_inline_symbols.insert(hsym.clone());
+                            }
+                            if dep.hint_inline_symbols.contains(&hsym) {
+                                input.hint_inline_symbols.insert(hsym.clone());
+                            }
+                            if let Some(&mask) = dep.target_feature_masks.get(&hsym) {
+                                input.target_feature_masks.entry(hsym.clone()).or_insert(mask);
+                            }
+                            input.internal_symbols.insert(hsym.clone());
+                            input.work_symbols.push(hsym.clone());
+                            input.s_irs.insert(hsym.clone(), hfn);
+                            imported_local_helpers.push(hsym);
+                        }
+                    }
+                    input.s_irs.insert(sym.clone(), prepared.body);
                     input.import_only_symbols.insert(sym.clone());
                     stats.thin_bodies_imported += 1;
                 } else {
@@ -1052,11 +1186,15 @@ mod tests {
     fn thin_import_inlines_across_separate_recorded_types_and_guards_local_refs() {
         // Upstream crate A:
         // - `dep_add7`: public leaf -> eligible for Thin-Import!
-        // - `dep_calls_local`: calls `dep_local_helper` (Internal) -> MUST be rejected by Thin-Import!
+        // - `dep_calls_tiny_local`: calls tiny non-addr-taken `dep_tiny_local` -> imported WITH
+        //   private local helper (and omitted by GlobalDCE once inlined)!
+        // - `dep_calls_local`: calls `dep_local_helper` (Internal + address_taken) -> MUST be rejected!
         let mut dep = make_empty_unit("dep_a", 0xA001);
         let (_rt1, add7) = make_add_const_fn("dep_add7", 7);
         let (_rt2, local_h) = make_add_const_fn("dep_local_helper", 3);
         let (_rt3, calls_local) = make_call_u64_fn("dep_calls_local", "dep_local_helper");
+        let (_rt4, tiny_h) = make_add_const_fn("dep_tiny_local", 11);
+        let (_rt5, calls_tiny) = make_call_u64_fn("dep_calls_tiny_local", "dep_tiny_local");
         dep.summaries
             .insert("dep_add7".into(), FunctionSummary::compute(&add7));
         dep.summaries
@@ -1065,10 +1203,20 @@ mod tests {
             "dep_calls_local".into(),
             FunctionSummary::compute(&calls_local),
         );
+        dep.summaries
+            .insert("dep_tiny_local".into(), FunctionSummary::compute(&tiny_h));
+        dep.summaries.insert(
+            "dep_calls_tiny_local".into(),
+            FunctionSummary::compute(&calls_tiny),
+        );
         dep.s_irs.insert("dep_add7".into(), add7);
         dep.s_irs.insert("dep_local_helper".into(), local_h);
         dep.s_irs.insert("dep_calls_local".into(), calls_local);
+        dep.s_irs.insert("dep_tiny_local".into(), tiny_h);
+        dep.s_irs.insert("dep_calls_tiny_local".into(), calls_tiny);
         dep.internal_symbols.insert("dep_local_helper".into());
+        dep.address_taken.insert("dep_local_helper".into());
+        dep.internal_symbols.insert("dep_tiny_local".into());
         dep.fn_bindings
             .push(("dep_add7".into(), CrossCrateBinding::Global { hidden: false }));
         dep.fn_bindings
@@ -1077,25 +1225,39 @@ mod tests {
             "dep_calls_local".into(),
             CrossCrateBinding::Global { hidden: false },
         ));
+        dep.fn_bindings
+            .push(("dep_tiny_local".into(), CrossCrateBinding::Local));
+        dep.fn_bindings.push((
+            "dep_calls_tiny_local".into(),
+            CrossCrateBinding::Global { hidden: false },
+        ));
         let dep = Arc::new(dep);
 
-        // Downstream crate B calls both `dep_add7` and `dep_calls_local`.
+        // Downstream crate B calls `dep_add7`, `dep_calls_tiny_local`, and `dep_calls_local`.
         let (_rt_b1, f1) = make_call_u64_fn("bin_call_add7", "dep_add7");
         let (_rt_b2, f2) = make_call_u64_fn("bin_call_local_wrap", "dep_calls_local");
+        let (_rt_b3, f3) = make_call_u64_fn("bin_call_tiny_wrap", "dep_calls_tiny_local");
         let mut s_irs = HashMap::default();
         let mut summaries = HashMap::default();
         summaries.insert("bin_call_add7".into(), FunctionSummary::compute(&f1));
         summaries.insert("bin_call_local_wrap".into(), FunctionSummary::compute(&f2));
+        summaries.insert("bin_call_tiny_wrap".into(), FunctionSummary::compute(&f3));
         s_irs.insert("bin_call_add7".into(), f1);
         s_irs.insert("bin_call_local_wrap".into(), f2);
+        s_irs.insert("bin_call_tiny_wrap".into(), f3);
         let mut roots = BTreeSet::new();
         roots.insert("bin_call_add7".into());
         roots.insert("bin_call_local_wrap".into());
+        roots.insert("bin_call_tiny_wrap".into());
 
         let mut input = CratePipelineInput {
             s_irs,
             summaries,
-            work_symbols: vec!["bin_call_add7".into(), "bin_call_local_wrap".into()],
+            work_symbols: vec![
+                "bin_call_add7".into(),
+                "bin_call_local_wrap".into(),
+                "bin_call_tiny_wrap".into(),
+            ],
             internal_symbols: HashSet::default(),
             address_taken: HashSet::default(),
             no_inline_symbols: HashSet::default(),
@@ -1114,23 +1276,35 @@ mod tests {
             enable_merge_functions: false,
         };
 
-        let stats = apply_inmem_thin_import(&mut input, &[dep]);
-        assert_eq!(stats.thin_bodies_imported, 1);
+        let mut thin_helpers = Vec::new();
+        let stats = apply_inmem_thin_import(&mut input, &[dep], &mut thin_helpers);
+        assert_eq!(stats.thin_bodies_imported, 2);
         assert_eq!(stats.thin_bodies_skipped_local_ref, 1);
         assert!(input.import_only_symbols.contains("dep_add7"));
+        assert!(input.import_only_symbols.contains("dep_calls_tiny_local"));
         assert!(!input.import_only_symbols.contains("dep_calls_local"));
+        assert_eq!(thin_helpers, vec!["dep_tiny_local".to_string()]);
 
         let out = run_crate_pipeline(input, None, &SerialExecutor).expect("pipeline ok");
-        // Imported `dep_add7` must NEVER be emitted as a duplicate symbol in crate B!
+        // Imported global symbols must NEVER be emitted as duplicates in crate B!
         assert!(!out.encoded_map.contains_key("dep_add7"));
-        // `bin_call_add7` must have inlined `dep_add7` (zero remaining call relocations!).
+        assert!(!out.encoded_map.contains_key("dep_calls_tiny_local"));
+        // `dep_tiny_local` was fully inlined and must be omitted by GlobalDCE!
+        assert!(!out.encoded_map.contains_key("dep_tiny_local"));
+        // `bin_call_add7` and `bin_call_tiny_wrap` must have zero remaining call relocations!
         let enc_add7 = &out.encoded_map["bin_call_add7"];
         assert!(
             enc_add7.relocations.is_empty(),
             "expected dep_add7 to be inlined, got relocs: {:?}",
             enc_add7.relocations
         );
-        // `bin_call_local_wrap` must keep its call to `dep_calls_local` (not sound to inline).
+        let enc_tiny = &out.encoded_map["bin_call_tiny_wrap"];
+        assert!(
+            enc_tiny.relocations.is_empty(),
+            "expected dep_calls_tiny_local -> dep_tiny_local to be inlined, got relocs: {:?}",
+            enc_tiny.relocations
+        );
+        // `bin_call_local_wrap` must keep its call to `dep_calls_local` (address-taken local ref).
         let enc_wrap = &out.encoded_map["bin_call_local_wrap"];
         assert!(
             enc_wrap

@@ -197,14 +197,14 @@ pub(super) fn inline_callee_partial_eval(
             callee.types.total_len()
         }
     ];
-    // Propagate small read-only `.rodata` constants (<= 64B, no relocs, e.g. `_mm256_setzero_si256`
-    // / `_mm256_loadu_si256` zero vectors) from `callee` into `out` so downstream `try_fold_rodata_load`
-    // and `isel::is_zero_rodata_vec` (`vpxor` + dead zero-init pop) fire on inlined SIMD helpers!
+    // Propagate immutable non-TLS `.rodata` constants (<= 1024B, including relocated
+    // `core::panic::Location` / filename strings / small lookup tables) from `callee` into `out`
+    // so `try_fold_rodata_load`, `isel::is_zero_rodata_vec`, and cross-crate Thin-Import work
+    // seamlessly even when the callee references crate-private `.rodata` DAGs.
     for obj in &callee.data_objects {
         if !obj.writable
             && !obj.thread_local
-            && obj.relocations.is_empty()
-            && obj.bytes.len() <= 64
+            && obj.bytes.len() <= 1024
             && !out.data_objects.iter().any(|o| o.symbol == obj.symbol)
         {
             out.data_objects.push(obj.clone());
