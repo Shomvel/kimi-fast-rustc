@@ -14,12 +14,13 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
             && t.block.index() != bi
             && blk.insts.iter().all(|&v| func.inst(v).is_dead())
         {
-            // Preserve dedicated `Goto` preheaders of `Simd128` loops so `LoopXmmPlan` keeps pinning!
+            // Preserve dedicated `Goto` preheaders of `Simd128`/`SimdWide` loops so `LoopXmmPlan`
+            // and `LoopVecPlan` keep vector register pinning across the loop header!
             if func.blocks[t.block.index()].loop_depth > blk.loop_depth
-                && func.blocks[t.block.index()]
-                    .insts
-                    .iter()
-                    .any(|&v| !func.inst(v).is_dead() && func.inst(v).op == Opcode::Simd128)
+                && func.blocks[t.block.index()].insts.iter().any(|&v| {
+                    !func.inst(v).is_dead()
+                        && matches!(func.inst(v).op, Opcode::Simd128 | Opcode::SimdWide)
+                })
             {
                 continue;
             }
@@ -1755,6 +1756,441 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
             _ => {}
         }
         func.blocks[bi].term = term;
+    }
+}
+
+/// Downgrade `Opcode::CheckedBinOp` (`AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow`)
+/// to plain wrapping `Opcode::BinOp` (`Add`/`Sub`/`Mul`) whenever every live user extracts
+/// ONLY the value at field/word `0` (i.e. the overflow flag at field/word `1` is dead).
+/// Eliminates dead `setb`/`seto` + `movzbl` in release-mode iterator increments (e.g.
+/// `Enumerate::next` in `httparse::parse_headers_iter_uninit`) and enables `lea`/IV opts.
+pub(super) fn downgrade_dead_overflow_binops(func: &mut Function, stats: &mut ForwardStats) {
+    let rpo = func.compute_rpo();
+    let n_insts = func.insts.len();
+    let mut is_cand = vec![false; n_insts];
+    let mut any_cand = false;
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if !rec.is_dead()
+                && rec.op == Opcode::CheckedBinOp
+                && matches!(
+                    decode_binop(rec.aux),
+                    BinaryOp::AddWithOverflow
+                        | BinaryOp::SubWithOverflow
+                        | BinaryOp::MulWithOverflow
+                )
+            {
+                is_cand[v.index()] = true;
+                any_cand = true;
+            }
+        }
+    }
+    if !any_cand {
+        return;
+    }
+
+    let mut field0_users: HashMap<usize, Vec<ValueId>> = HashMap::default();
+    for &bb in &rpo {
+        let blk = &func.blocks[bb.index()];
+        for &v in &blk.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            let is_field0 = matches!(rec.op, Opcode::Field | Opcode::ExtractWord) && rec.aux == 0;
+            if is_field0 {
+                let src = rec.a as usize;
+                if src < n_insts && is_cand[src] {
+                    let src_lhs = ValueId(func.inst(ValueId(rec.a)).a);
+                    if func.scalar_int_info(func.ty(v)).is_some()
+                        && func.scalar_int_info(func.ty(v)) == func.scalar_int_info(func.ty(src_lhs))
+                    {
+                        field0_users.entry(src).or_default().push(v);
+                    } else {
+                        is_cand[src] = false;
+                    }
+                }
+                continue;
+            }
+            func.for_each_operand(v, |op| {
+                if op.is_valid() && op.index() < n_insts {
+                    is_cand[op.index()] = false;
+                }
+            });
+        }
+        // Any CheckedBinOp used directly in a terminator (Return / edge args / etc.) is disqualified.
+        match &blk.term {
+            Terminator::Goto(t) => {
+                for &a in func.edge_arg_slice(t.args) {
+                    if a.is_valid() && a.index() < n_insts {
+                        is_cand[a.index()] = false;
+                    }
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                if cond.is_valid() && cond.index() < n_insts {
+                    is_cand[cond.index()] = false;
+                }
+                for t in [then_target, else_target] {
+                    for &a in func.edge_arg_slice(t.args) {
+                        if a.is_valid() && a.index() < n_insts {
+                            is_cand[a.index()] = false;
+                        }
+                    }
+                }
+            }
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                if discriminant.is_valid() && discriminant.index() < n_insts {
+                    is_cand[discriminant.index()] = false;
+                }
+                for (_, t) in cases {
+                    for &a in func.edge_arg_slice(t.args) {
+                        if a.is_valid() && a.index() < n_insts {
+                            is_cand[a.index()] = false;
+                        }
+                    }
+                }
+                for &a in func.edge_arg_slice(otherwise.args) {
+                    if a.is_valid() && a.index() < n_insts {
+                        is_cand[a.index()] = false;
+                    }
+                }
+            }
+            Terminator::Return(Some(rv)) => {
+                if rv.is_valid() && rv.index() < n_insts {
+                    is_cand[rv.index()] = false;
+                }
+            }
+            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+    }
+
+    for (vi, users) in field0_users {
+        if !is_cand[vi] || users.is_empty() {
+            continue;
+        }
+        let rec = func.inst(ValueId(vi as u32));
+        let plain_op = match decode_binop(rec.aux) {
+            BinaryOp::AddWithOverflow => BinaryOp::Add,
+            BinaryOp::SubWithOverflow => BinaryOp::Sub,
+            BinaryOp::MulWithOverflow => BinaryOp::Mul,
+            _ => continue,
+        };
+        let scalar_ty = func.ty(users[0]);
+        let mut new_rec = InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(plain_op),
+            rec.a,
+            rec.b,
+        );
+        if rec.is_signed() {
+            new_rec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+        }
+        func.insts[vi] = new_rec;
+        func.tys[vi] = scalar_ty;
+        func.facts[vi] = ValueFact::Unknown;
+        for u in users {
+            func.insts[u.index()] = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, vi as u32, 0);
+            stats.constants_folded += 1;
+        }
+    }
+}
+
+/// Unsigned range-check branch folding:
+/// Collapses chained unsigned bounds branches:
+///   `bb_a: if x >= lo { goto bb_b } else { goto fail }`
+///   `bb_b: if x <= hi { goto pass } else { goto fail }`
+/// (and reversed `<= hi` then `>= lo`, plus `Lt`/`Gt`/swapped-operand variants) into a single:
+///   `bb_a: if x.wrapping_sub(lo) <= (hi - lo) { goto pass } else { goto fail }`
+/// Halves branch density in ASCII/byte-class `match` loops (`semver::parse::identifier`,
+/// `httparse`, `regex`) and eliminates diamond joins so load-CSE keeps the byte in a register.
+pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut ForwardStats) {
+    fn strip_copies(func: &Function, mut v: ValueId) -> ValueId {
+        for _ in 0..4 {
+            if !v.is_valid() || v.index() >= func.insts.len() {
+                break;
+            }
+            let r = func.inst(v);
+            if r.op == Opcode::Copy {
+                v = ValueId(r.a);
+            } else {
+                break;
+            }
+        }
+        v
+    }
+
+    #[derive(Clone, Copy)]
+    enum BoundKind {
+        /// True arm means `x >= bound`.
+        Lower(u64),
+        /// True arm means `x <= bound`.
+        Upper(u64),
+    }
+
+    fn extract_unsigned_bound(
+        func: &Function,
+        cond: ValueId,
+        then_t: JumpTarget,
+        else_t: JumpTarget,
+    ) -> Option<(ValueId, u8, BoundKind, JumpTarget, JumpTarget)> {
+        let cond = strip_copies(func, cond);
+        let rec = func.inst(cond);
+        if rec.is_dead() || rec.op != Opcode::BinOp || rec.is_signed() {
+            return None;
+        }
+        let op = decode_binop(rec.aux);
+        if !matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
+            return None;
+        }
+        let lhs = ValueId(rec.a);
+        let rhs = ValueId(rec.b);
+        let (x, c, norm_op) = if let Some(c) = const_scalar_of(func, rhs) {
+            (strip_copies(func, lhs), c, op)
+        } else if let Some(c) = const_scalar_of(func, lhs) {
+            let swapped = match op {
+                BinaryOp::Lt => BinaryOp::Gt,
+                BinaryOp::Le => BinaryOp::Ge,
+                BinaryOp::Gt => BinaryOp::Lt,
+                BinaryOp::Ge => BinaryOp::Le,
+                _ => return None,
+            };
+            (strip_copies(func, rhs), c, swapped)
+        } else {
+            return None;
+        };
+        let (bits, signed) = func.scalar_int_info(func.ty(x))?;
+        if signed || !matches!(bits, 8 | 16 | 32 | 64) {
+            return None;
+        }
+        let max_val: u64 = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        if c > max_val {
+            return None;
+        }
+        match norm_op {
+            BinaryOp::Ge => Some((x, bits, BoundKind::Lower(c), then_t, else_t)),
+            BinaryOp::Gt => {
+                let lo = c.checked_add(1).filter(|&v| v <= max_val)?;
+                Some((x, bits, BoundKind::Lower(lo), then_t, else_t))
+            }
+            BinaryOp::Lt => Some((x, bits, BoundKind::Lower(c), else_t, then_t)),
+            BinaryOp::Le => Some((x, bits, BoundKind::Upper(c), then_t, else_t)),
+            _ => None,
+        }
+    }
+
+    for _iter in 0..8 {
+        func.recompute_uses();
+        let dom = DomTree::build(func);
+        let preds = func.predecessors();
+        let mut in_rpo = vec![false; func.blocks.len()];
+        for &bb in &dom.rpo {
+            in_rpo[bb.index()] = true;
+        }
+        let mut folded_any = false;
+
+        for &bb_a in &dom.rpo {
+            let Terminator::Branch {
+                cond: c1,
+                then_target: t1,
+                else_target: e1,
+            } = func.blocks[bb_a.index()].term
+            else {
+                continue;
+            };
+            let Some((x1, bits1, b1, next_t, fail_t)) =
+                extract_unsigned_bound(func, c1, t1, e1)
+            else {
+                continue;
+            };
+            let next_bb = next_t.block;
+            if next_bb == bb_a
+                || next_bb == BlockId(0)
+                || !next_t.args.is_empty()
+                || !func.blocks[next_bb.index()].params.is_empty()
+            {
+                continue;
+            }
+            let rpreds: usize = preds[next_bb.index()]
+                .iter()
+                .filter(|p| in_rpo[p.index()])
+                .count();
+            if rpreds != 1 {
+                continue;
+            }
+            let Terminator::Branch {
+                cond: c2,
+                then_target: t2,
+                else_target: e2,
+            } = func.blocks[next_bb.index()].term
+            else {
+                continue;
+            };
+            // Ensure `next_bb` has no side effects and none of its values are used outside `next_bb`
+            // in O(1) using saturating `uses` counts compared to uses strictly inside `next_bb`!
+            let next_insts = &func.blocks[next_bb.index()].insts;
+            let all_pure_local = next_insts.len() <= 6
+                && next_insts.iter().all(|&v| {
+                    let r = func.inst(v);
+                    r.is_dead()
+                        || matches!(r.op, Opcode::Const | Opcode::Copy | Opcode::BinOp)
+                            && !r.is_pinned()
+                            && r.uses < u8::MAX
+                });
+            if !all_pure_local {
+                continue;
+            }
+            let mut local_uses = [0u16; 6];
+            let mut live_defs: Vec<(usize, ValueId)> = Vec::new();
+            for &v in next_insts {
+                if !func.inst(v).is_dead() {
+                    live_defs.push((live_defs.len(), v));
+                }
+            }
+            let mut count_use = |op: ValueId| {
+                for &(idx, dv) in &live_defs {
+                    if op == dv {
+                        local_uses[idx] = local_uses[idx].saturating_add(1);
+                    }
+                }
+            };
+            for &v in next_insts {
+                if !func.inst(v).is_dead() {
+                    func.for_each_operand(v, &mut count_use);
+                }
+            }
+            count_use(c2);
+            for t in [t2, e2] {
+                for &a in func.edge_arg_slice(t.args) {
+                    count_use(a);
+                }
+            }
+            let escapes = live_defs
+                .iter()
+                .any(|&(idx, dv)| u16::from(func.inst(dv).uses) > local_uses[idx]);
+            if escapes {
+                continue;
+            }
+
+            // Try matching `c2` as either `Lower`/`Upper` with matching `fail_t`.
+            let Some((x2, bits2, b2, pass_t, fail_t2)) =
+                extract_unsigned_bound(func, c2, t2, e2)
+            else {
+                continue;
+            };
+            // Check both normal orientation (`next_bb` succeeds -> `pass_t`, fails -> `fail_t`)
+            // and inverted orientation (e.g. `c2` was `x > hi` -> `fail_t` else `pass_t`!).
+            let matched = if x1 == x2
+                && bits1 == bits2
+                && fail_t2.block == fail_t.block
+                && func.edge_arg_slice(fail_t2.args) == func.edge_arg_slice(fail_t.args)
+            {
+                Some((b2, pass_t))
+            } else if x1 == x2
+                && bits1 == bits2
+                && pass_t.block == fail_t.block
+                && func.edge_arg_slice(pass_t.args) == func.edge_arg_slice(fail_t.args)
+            {
+                // Inverted: `b2` holds on the `fail` edge, so its complement holds on `pass`!
+                let max_val: u64 = if bits1 == 64 { u64::MAX } else { (1u64 << bits1) - 1 };
+                match b2 {
+                    BoundKind::Lower(lo2) if lo2 > 0 => Some((BoundKind::Upper(lo2 - 1), fail_t2)),
+                    BoundKind::Upper(hi2) if hi2 < max_val => {
+                        Some((BoundKind::Lower(hi2 + 1), fail_t2))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some((b2_norm, final_pass_t)) = matched else {
+                continue;
+            };
+            let (lo, hi) = match (b1, b2_norm) {
+                (BoundKind::Lower(lo), BoundKind::Upper(hi))
+                | (BoundKind::Upper(hi), BoundKind::Lower(lo)) => (lo, hi),
+                _ => continue,
+            };
+            let max_val: u64 = if bits1 == 64 { u64::MAX } else { (1u64 << bits1) - 1 };
+            if lo > hi || (lo == 0 && hi == max_val) {
+                continue;
+            }
+            let x_ty = func.ty(x1);
+            let bool_ty = func.types.intern(
+                TypeShape::Bool,
+                Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+            );
+            let diff = if lo == 0 {
+                x1
+            } else {
+                let cid = func.consts.len() as u32;
+                func.consts.push(ConstData::Scalar(lo as u128));
+                let c_lo = func.append_inst(
+                    bb_a,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
+                    x_ty,
+                    ValueFact::Const(lo),
+                );
+                func.append_inst(
+                    bb_a,
+                    InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(BinaryOp::Sub),
+                        x1.0,
+                        c_lo.0,
+                    ),
+                    x_ty,
+                    ValueFact::Unknown,
+                )
+            };
+            let span = hi - lo;
+            let cid = func.consts.len() as u32;
+            func.consts.push(ConstData::Scalar(span as u128));
+            let c_span = func.append_inst(
+                bb_a,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
+                x_ty,
+                ValueFact::Const(span),
+            );
+            let new_cond = func.append_inst(
+                bb_a,
+                InstRec::new(
+                    Opcode::BinOp,
+                    AliasDomain::NONE,
+                    encode_binop(BinaryOp::Le),
+                    diff.0,
+                    c_span.0,
+                ),
+                bool_ty,
+                ValueFact::Unknown,
+            );
+            func.blocks[bb_a.index()].term = Terminator::Branch {
+                cond: new_cond,
+                then_target: final_pass_t,
+                else_target: fail_t,
+            };
+            stats.branches_folded += 1;
+            folded_any = true;
+            break;
+        }
+        if !folded_any {
+            break;
+        }
     }
 }
 

@@ -1085,10 +1085,6 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     }
                 }
             }
-            if uninit_risk {
-                all_fields_promoted = false;
-                continue;
-            }
 
             let mut def_available = vec![true; n_blocks];
             def_available[0] = block_last_store[0].is_some();
@@ -1117,31 +1113,58 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     break;
                 }
             }
-            let all_live_defined = (0..n_blocks).all(|b| {
-                if !live_in[b] {
-                    return true;
-                }
-                let rpreds: Vec<BlockId> = preds[b]
-                    .iter()
-                    .copied()
-                    .filter(|p| in_rpo[p.index()])
-                    .collect();
-                !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
+            let all_live_defined = !uninit_risk
+                && (0..n_blocks).all(|b| {
+                    if !live_in[b] {
+                        return true;
+                    }
+                    let rpreds: Vec<BlockId> = preds[b]
+                        .iter()
+                        .copied()
+                        .filter(|p| in_rpo[p.index()])
+                        .collect();
+                    !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
+                });
+            // For completely unescaped 1/2/4/8-byte scalar local slots (e.g. the inactive
+            // `Option::None` payload word in `Option<(usize, &u8)>` / `Option<HalfMatch>` after
+            // 16B register-pair splitting), any path reaching a load without a prior store reads
+            // uninitialized local stack memory (`undef`), which is soundly refined to `Const(0)`
+            // of a neutral raw integer type (never a niche/ref/bool type!).
+            // Restrict strictly to small local diamond joins (`live_in_count <= 3`, never
+            // injecting phantom `undef` BlockParams across loop headers/back-edges, which would
+            // bloat register pressure and spill in hot loops like `SlimAVX2`!).
+            let live_in_count = live_in.iter().filter(|&&b| b).count();
+            let live_in_hits_loop_header = (0..n_blocks).any(|bi| {
+                live_in[bi]
+                    && in_rpo[bi]
+                    && preds[bi]
+                        .iter()
+                        .any(|&p| in_rpo[p.index()] && dom.rpo_pos[p.index()] >= dom.rpo_pos[bi])
             });
-            if !all_live_defined {
+            let can_fill_undef = !has_field_escapes
+                && !has_cold_escapes
+                && matches!(slot_layout, Some((1 | 2 | 4 | 8, _)))
+                && live_in_count <= 3
+                && !live_in_hits_loop_header
+                && !live_in[0];
+            if !all_live_defined && !can_fill_undef {
                 all_fields_promoted = false;
                 continue;
             }
+            let needs_undef_zero = !all_live_defined;
 
-            let all_same_ty = fstores.iter().all(|&(_, _, sv, _)| func.ty(sv) == slot_ty)
+            let all_same_ty = !needs_undef_zero
+                && fstores.iter().all(|&(_, _, sv, _)| func.ty(sv) == slot_ty)
                 && floads.iter().all(|&(_, li, _)| func.ty(li) == slot_ty);
             // When multiple distinct types share one slot (e.g. `Option<bool>` mixing `bool` and
-            // `u8`, or `Option<&T>` mixing `&T` and `usize`), NEVER give the join `BlockParam` a
-            // narrow-validity type (`bool` / `&T` / `NonNull` / `char`) or its `type_value_fact`!
+            // `u8`, or `Option<&T>` mixing `&T` and `usize`), or when filling an uninitialized
+            // local slot path with `Const(0)`, NEVER give the join `BlockParam` a narrow-validity
+            // type (`bool` / `&T` / `NonNull` / `char`) or its `type_value_fact`!
             // Widen to the neutral raw integer type of the same `(size, signed)` instead.
             let (phi_ty, bp_fact) = if all_same_ty {
                 (slot_ty, type_value_fact(func, slot_ty))
             } else if let Some((sz, signed)) = slot_layout {
+                let signed = if needs_undef_zero { false } else { signed };
                 let neutral = match sz {
                     1 => func.types.intern(
                         TypeShape::Int {
@@ -1184,9 +1207,25 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     .unwrap_or(slot_ty);
                 (raw_fat, ValueFact::Unknown)
             };
+            let undef_zero: Option<ValueId> = if needs_undef_zero {
+                let cid = func.consts.len() as u32;
+                func.consts.push(ConstData::Scalar(0));
+                let zv = func.alloc_inst(
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
+                    phi_ty,
+                    ValueFact::Const(0),
+                );
+                func.blocks[0].insts.insert(0, zv);
+                Some(zv)
+            } else {
+                None
+            };
             let mut entry_val: Vec<Option<ValueId>> = vec![None; n_blocks];
+            if live_in[0] {
+                entry_val[0] = undef_zero;
+            }
             for &bb in &dom.rpo {
-                if live_in[bb.index()] {
+                if bb != BlockId(0) && live_in[bb.index()] {
                     let bp = func.add_block_param(bb, phi_ty);
                     if bp_fact != ValueFact::Unknown {
                         func.facts[bp.index()] = bp_fact;
@@ -1205,8 +1244,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 );
                 let out_v = exit_val[bb.index()];
                 let mut wire = |t: &mut JumpTarget| {
-                    if live_in[t.block.index()] {
-                        let v = out_v.expect("verified live_in predecessor has exit_val");
+                    if t.block != BlockId(0) && live_in[t.block.index()] {
+                        let v = out_v
+                            .or(undef_zero)
+                            .expect("verified live_in predecessor has exit_val");
                         let mut args = func.edge_arg_slice(t.args).to_vec();
                         args.push(v);
                         t.args = func.push_edge_args(&args);
@@ -1251,7 +1292,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         cur = Some(sv);
                         func.insts[v.index()].mark_dead();
                     } else if load_set.contains_key(&v) {
-                        let src = cur.expect("verified load has reaching def");
+                        let src = cur.or(undef_zero).expect("verified load has reaching def");
                         let alias = func.inst(src).alias;
                         func.insts[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
                         func.facts[v.index()] = func.fact(src);

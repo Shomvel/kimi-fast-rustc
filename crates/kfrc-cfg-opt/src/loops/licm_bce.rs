@@ -155,8 +155,14 @@ pub(super) fn run_alias_licm(
                     Opcode::Load if rec.alias.is_frozen_or_const() => {
                         loop_has_frozen_load = true;
                     }
-                    Opcode::Store | Opcode::CopyBytes | Opcode::SimdWide => {
+                    Opcode::Store | Opcode::CopyBytes => {
                         written_domains.push(rec.alias);
+                    }
+                    Opcode::SimdWide => {
+                        let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
+                        if !sop.is_bitmask() {
+                            written_domains.push(rec.alias);
+                        }
                     }
                     Opcode::Call => {
                         let cdecl = &func.callees[rec.aux as usize];
@@ -361,7 +367,7 @@ pub(super) fn run_alias_licm(
 /// Eliminates 1 unconditional jump per iteration AND creates an unconditional `preheader`
 /// executing iff iterations >= 1, unlocking Body-LICM on `body`'s loads!
 pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
-    if func.blocks.len() > 160 {
+    if func.blocks.len() > 384 {
         return;
     }
     let preds = func.predecessors();

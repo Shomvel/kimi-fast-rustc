@@ -588,7 +588,12 @@ pub(super) fn compute_loop_vec_plans(
                 Opcode::Copy => {
                     val_slot[v.index()] = val_slot[rec.a as usize];
                 }
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
                     val_slot[v.index()] = val_slot[rec.a as usize];
                 }
                 Opcode::FieldAddr => {
@@ -730,13 +735,13 @@ pub(super) fn compute_loop_vec_plans(
             continue;
         }
         let preheader = outside_preds[0];
+        let preheader_is_goto = matches!(
+            func.blocks[preheader.index()].term,
+            Terminator::Goto(t) if t.block == header
+        );
         if !dom.dominates(preheader, header)
             || claimed_hot.contains(&preheader)
-            || preheader_to_plan.contains_key(&preheader)
-            || !matches!(
-                func.blocks[preheader.index()].term,
-                Terminator::Goto(t) if t.block == header
-            )
+            || (preheader_is_goto && preheader_to_plan.contains_key(&preheader))
         {
             continue;
         }
@@ -753,6 +758,9 @@ pub(super) fn compute_loop_vec_plans(
             }
             if loop_blocks.insert(b) {
                 for &p in &preds[b.index()] {
+                    if dom.rpo_pos[p.index()] == u32::MAX {
+                        continue;
+                    }
                     if !loop_blocks.contains(&p) {
                         work.push(p);
                     }
@@ -767,7 +775,7 @@ pub(super) fn compute_loop_vec_plans(
             .copied()
             .filter(|&b| !func.blocks[b.index()].is_cold)
             .collect();
-        if non_cold.is_empty() || non_cold.len() > 64 || block_clobbers_vec(header) {
+        if non_cold.is_empty() || non_cold.len() > 192 || block_clobbers_vec(header) {
             continue;
         }
 
@@ -814,7 +822,7 @@ pub(super) fn compute_loop_vec_plans(
         let hot_blocks = core_blocks;
         if hot_blocks.is_empty()
             || !hot_blocks.contains(&header)
-            || hot_blocks.len() > 32
+            || hot_blocks.len() > 128
             || hot_blocks
                 .iter()
                 .any(|b| claimed_hot.contains(b) || preheader_to_plan.contains_key(b))
@@ -822,9 +830,62 @@ pub(super) fn compute_loop_vec_plans(
             continue;
         }
 
-        // Collect per-slot and RO loop-invariant vector access counts in `hot_blocks`.
+        // Check whether every memory write inside `hot_blocks` (which are already call-free)
+        // targets strictly an unescaped local stack slot. When true, loop-invariant external
+        // vector loads (e.g. `&self.masks` in `aho_corasick::SlimAVX2`) cannot be clobbered
+        // inside `hot_blocks` (and any `detour -> core` re-entry reloads all `ro_loads`).
+        let mut hot_writes_only_local_slots = true;
+        'chk_hot_wr: for &hb in &hot_blocks {
+            for &v in &func.blocks[hb.index()].insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Store => {
+                        if !val_slot
+                            .get(rec.a as usize)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|(si, _)| !slot_escaped[si])
+                        {
+                            hot_writes_only_local_slots = false;
+                            break 'chk_hot_wr;
+                        }
+                    }
+                    Opcode::CopyBytes => {
+                        let args = func.extra_slice(rec.a, rec.b);
+                        if !args
+                            .first()
+                            .and_then(|&d| val_slot.get(d as usize).copied().flatten())
+                            .is_some_and(|(si, _)| !slot_escaped[si])
+                        {
+                            hot_writes_only_local_slots = false;
+                            break 'chk_hot_wr;
+                        }
+                    }
+                    Opcode::SimdWide => {
+                        let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
+                        if !sop.is_bitmask() {
+                            let args = func.extra_slice(rec.a, rec.b);
+                            if !args
+                                .first()
+                                .and_then(|&d| val_slot.get(d as usize).copied().flatten())
+                                .is_some_and(|(si, _)| !slot_escaped[si])
+                            {
+                                hot_writes_only_local_slots = false;
+                                break 'chk_hot_wr;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Collect per-`(slot_id, byte_off)` and RO loop-invariant vector access counts in `hot_blocks`.
         let mut bad_slot: HashSet<usize> = HashSet::default();
-        let mut slot_info: HashMap<usize, (u32, bool, bool)> = HashMap::default(); // (count, is_512, written)
+        let mut slot_info: HashMap<(usize, u32), (u32, bool, bool)> = HashMap::default(); // (count, is_512, written)
         let mut ro_info: HashMap<(ValueId, i32, bool), u32> = HashMap::default();
 
         // Any slot accessed via scalar Load/Store or partial offset anywhere in the loop
@@ -906,7 +967,8 @@ pub(super) fn compute_loop_vec_plans(
                 return;
             }
             let is_frozen = func.inst(addr).alias.is_frozen_or_const()
-                || func.inst(base).alias.is_frozen_or_const();
+                || func.inst(base).alias.is_frozen_or_const()
+                || hot_writes_only_local_slots;
             if !is_frozen {
                 return;
             }
@@ -973,15 +1035,15 @@ pub(super) fn compute_loop_vec_plans(
                                 && let Some((si, off)) = val_slot[raw as usize]
                             {
                                 let req_sz = if is_512 { 64 } else { 32 };
-                                if off != 0
+                                if off % req_sz != 0
                                     || slot_escaped[si]
                                     || slot_dead_at_block_exit[si]
-                                    || func.slots[si].size != req_sz
+                                    || off.saturating_add(req_sz) > func.slots[si].size
                                 {
                                     bad_slot.insert(si);
                                 } else {
                                     slot_info
-                                        .entry(si)
+                                        .entry((si, off))
                                         .and_modify(|e| {
                                             if e.1 != is_512 {
                                                 bad_slot.insert(si);
@@ -1007,15 +1069,15 @@ pub(super) fn compute_loop_vec_plans(
                             if (raw as usize) < val_slot.len()
                                 && let Some((si, off)) = val_slot[raw as usize]
                             {
-                                if off != 0
+                                if off % total != 0
                                     || slot_escaped[si]
                                     || slot_dead_at_block_exit[si]
-                                    || func.slots[si].size != total
+                                    || off.saturating_add(total) > func.slots[si].size
                                 {
                                     bad_slot.insert(si);
                                 } else {
                                     slot_info
-                                        .entry(si)
+                                        .entry((si, off))
                                         .and_modify(|e| {
                                             if e.1 != is_512 {
                                                 bad_slot.insert(si);
@@ -1035,17 +1097,32 @@ pub(super) fn compute_loop_vec_plans(
             }
         }
 
+        // Reject any slot where two recorded sub-offsets overlap (e.g. mixed 32B & 64B accesses).
+        let slot_entries: Vec<((usize, u32), (u32, bool, bool))> = slot_info.into_iter().collect();
+        for i in 0..slot_entries.len() {
+            let ((si1, o1), (_, is512_1, _)) = slot_entries[i];
+            let sz1 = if is512_1 { 64 } else { 32 };
+            for &((si2, o2), (_, is512_2, _)) in &slot_entries[(i + 1)..] {
+                if si1 == si2 {
+                    let sz2 = if is512_2 { 64 } else { 32 };
+                    if o1 < o2.saturating_add(sz2) && o2 < o1.saturating_add(sz1) {
+                        bad_slot.insert(si1);
+                    }
+                }
+            }
+        }
+
         // Rank pinned candidates: prioritize written local accumulators first (saves both load & store
         // every iteration), then highest-frequency local slots and RO loop-invariant vectors!
         enum VecPinCand {
-            Slot { si: usize, is_512: bool, written: bool, score: u32 },
+            Slot { si: usize, off: u32, is_512: bool, written: bool, score: u32 },
             Ro { base: ValueId, byte_off: i32, is_512: bool, score: u32 },
         }
         let mut cands: Vec<VecPinCand> = Vec::new();
-        for (si, (cnt, is_512, written)) in slot_info {
+        for ((si, off), (cnt, is_512, written)) in slot_entries {
             if !bad_slot.contains(&si) {
                 let score = cnt.saturating_mul(if written { 4 } else { 2 });
-                cands.push(VecPinCand::Slot { si, is_512, written, score });
+                cands.push(VecPinCand::Slot { si, off, is_512, written, score });
             }
         }
         for ((base, byte_off, is_512), cnt) in ro_info {
@@ -1062,7 +1139,9 @@ pub(super) fn compute_loop_vec_plans(
             continue;
         }
         cands.sort_by_key(|c| match *c {
-            VecPinCand::Slot { score, si, .. } => (std::cmp::Reverse(score), 0u8, si as u64, 0i32),
+            VecPinCand::Slot { score, si, off, .. } => {
+                (std::cmp::Reverse(score), 0u8, si as u64, off as i32)
+            }
             VecPinCand::Ro { score, base, byte_off, .. } => {
                 (std::cmp::Reverse(score), 1u8, base.0 as u64, byte_off)
             }
@@ -1083,8 +1162,8 @@ pub(super) fn compute_loop_vec_plans(
             }
             let reg = PIN_REGS[pin_idx];
             match cand {
-                VecPinCand::Slot { si, is_512, written, .. } => {
-                    let so = slot_offsets[si];
+                VecPinCand::Slot { si, off, is_512, written, .. } => {
+                    let so = slot_offsets[si].saturating_add(off as i32);
                     if pinned_slots.iter().any(|s| s.slot_offset == so) {
                         continue;
                     }
@@ -1120,7 +1199,9 @@ pub(super) fn compute_loop_vec_plans(
             claimed_hot.insert(hb);
             block_to_plan.insert(hb, pi);
         }
-        preheader_to_plan.insert(preheader, pi);
+        if preheader_is_goto {
+            preheader_to_plan.insert(preheader, pi);
+        }
         plans.push(LoopVecPlan {
             hot_blocks,
             slots: pinned_slots,
@@ -1297,6 +1378,9 @@ pub(super) fn compute_loop_xmm_plans(
             }
             if loop_blocks.insert(b) {
                 for &p in &preds[b.index()] {
+                    if dom.rpo_pos[p.index()] == u32::MAX {
+                        continue;
+                    }
                     if !loop_blocks.contains(&p) {
                         work.push(p);
                     }

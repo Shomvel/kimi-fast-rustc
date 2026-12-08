@@ -442,6 +442,37 @@ pub fn fused_forward_reduce(
             let pred_old = reachable_preds[0];
             refine_path_facts_from_edge(input, &out, &val_map, pred_old, old_bb, &mut path_facts);
             mem_by_block[p_new.index()].clone()
+        } else if reachable_preds.len() >= 2
+            && reachable_preds.len() <= 8
+            && reachable_preds.iter().all(|&p| {
+                dom.rpo_pos[p.index()] < dom.rpo_pos[old_bb.index()]
+                    && block_map[p.index()].is_some_and(|pn| pn.index() < mem_by_block.len())
+            })
+        {
+            // Intersect `mem_cache` across all visited predecessors of a non-loop join block:
+            // any location holding the exact same SSA value on every incoming path dominates `old_bb`
+            // and eliminates redundant reloads after diamond `if`/`match` chains (e.g. `semver`).
+            let pred_news: Vec<usize> = reachable_preds
+                .iter()
+                .filter_map(|&p| block_map[p.index()].map(|pn| pn.index()))
+                .collect();
+            let smallest_idx = pred_news
+                .iter()
+                .copied()
+                .min_by_key(|&pi| mem_by_block[pi].len())
+                .unwrap_or(0);
+            let mut inter = mem_by_block[smallest_idx].clone();
+            if !inter.is_empty() {
+                inter.retain(|k, cv| {
+                    pred_news.iter().all(|&pi| {
+                        pi == smallest_idx
+                            || mem_by_block[pi]
+                                .get(k)
+                                .is_some_and(|ov| ov.val == cv.val)
+                    })
+                });
+            }
+            inter
         } else {
             HashMap::default()
         };
@@ -1351,6 +1382,10 @@ pub fn fused_forward_reduce(
     };
     chk(&out, "dce");
 
+    // 4.2. Downgrade `CheckedBinOp` whose overflow flag is dead to plain wrapping `BinOp`!
+    downgrade_dead_overflow_binops(&mut out, &mut stats);
+    chk(&out, "downgrade_dead_overflow");
+
     // 4.5. Prune Branch/Switch arms targeting pure `Unreachable` blocks (e.g. truncated `Assume(0)`
     //      UB-check blocks) so `NonZero::new_unchecked`, `get_unchecked`, `ptr::add` collapse to 0 checks!
     prune_unreachable_targets(&mut out, &mut stats);
@@ -1373,9 +1408,12 @@ pub fn fused_forward_reduce(
     chk(&out, "fold_const_bp_cmp");
 
     // 6. Diamond `Branch -> Select/Copy` folding (collapses branch-to-const diamonds into
-    //    branchless `Select` / `cmov` or `Copy(cond)`!).
+    //    branchless `Select` / `cmov` or `Copy(cond)`!) and unsigned range-check folding
+    //    (`x >= lo && x <= hi` -> `x.wrapping_sub(lo) <= hi - lo`).
     simplify_diamond_branches(&mut out, &mut stats);
     chk(&out, "simplify_diamond");
+    fold_unsigned_range_branches(&mut out, &mut stats);
+    chk(&out, "fold_unsigned_range");
 
     // 7. Redundant & dead `BlockParam` elimination (drops unused params & identical-edge params).
     eliminate_redundant_block_params(&mut out);
