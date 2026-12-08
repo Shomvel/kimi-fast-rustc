@@ -1,16 +1,16 @@
 # `cfg v2` 隐式类型系统不变量与历史暗桩清雷附录
 
-> **定位**：本文档沉淀针对基线 `main @ 82b2a3a` 全仓 4 轴机械扫查（隐式类型/宽度、Bank-0/Bank-1/`Float`、`Opcode`/`MInst` `_ => {}` 通配符、前端/后端/LTO 历史 hack）确认的**现网 P0/P1 暗桩**与**显式化类型校验规范**。它作为主设计文档的独立清雷清单，不增加主架构复杂度，只在切入对应 Stage 时按表逐项清零并固化为回归测试。
+> **定位**：本文档沉淀针对基线 `main @ 82b2a3a` 全仓 4 轴机械扫查（隐式类型/宽度、Bank-0/Bank-1/`Float`、`Opcode`/`MInst` `_ => {}` 通配符、前端/后端/LTO 历史 hack）确认的**基线问题（L1–L40）**与**显式化类型校验规范**；[L41–L53](#type-contracts) 是后续审查补出的阶段契约，其中包含设计风险和静态推导，不全是已复现故障。它作为主设计文档的独立清雷清单，不增加主架构复杂度，只在切入对应 Stage 时按表逐项清零并固化为回归测试。
 
 ---
 
 ## 1. 显式化“隐式类型系统”：`verify_sir` / `verify_lir` 硬不变量规范
 
-基线 [verify.rs](../../../crates/kfrc-cfg-ir/src/verify.rs#L29-L321) 当前遗漏了大量类型、Bank、索引与标志位校验，导致许多现网误编译潜伏到 `isel` 或运行时才炸出。`cfg v2` 在 Stage 2a–3 分步将以下 **6 类隐式契约**硬编码进 `verify_sir` / `verify_lir`（配合 `KFRC_VERIFY=1` 立即拦截）：
+基线 [verify.rs](../../../crates/kfrc-cfg-ir/src/verify.rs#L29-L321) 当前遗漏了大量类型、Bank、索引与标志位校验，导致许多现网误编译潜伏到 `isel` 或运行时才炸出。`cfg v2` 在 Stage 2a–3 分步将以下 **6 类隐式契约**硬编码进 `verify_sir` / `verify_lir`（`KFRC_VERIFY=1` 可提前逐步检查；release 交给 isel 的最终 L-IR 必须无条件通过）：
 
 1. **表索引与切片越界（防 panic）**：
    - 补齐 `verify_function_strict`（L263–297）漏检的 `SymbolAddr`/`TlsAddr`（`symbols.len()`）、`CallIndirect`（`indirect_abis.len()`）、`IntIntrinsic`（`intrinsics.len()`）；
-   - 所有 `extra_slice(rec.a, rec.b)`、`edge_arg_slice(t.args)` 与 `TyId`（`ty.0 < func.types.total_len()`）均返回 `VerifyError` 而非 panic；
+   - 所有 `extra_slice(rec.a, rec.b)`、`edge_arg_slice(t.args)` 与 `TyId`（`ty.0 < func.types.total_len()`）的越界均返回 `VerifyError` 而非 panic；跨表 `TyId` 另按 L47 经 owner 导入；
    - 校验 `decode_binop`/`decode_unop`/`decode_cast`/`decode_float_intrinsic`/`SimdOp::from_payload` 判别值合法。
 2. **CFG 与参数安放不变量**：
    - `BlockId(0).params.is_empty()`；`Opcode::Param` / `Opcode::BlockParam` 严禁出现在 `block.insts` 中；
@@ -18,7 +18,7 @@
    - `Switch` 禁止重复 case key；校验覆盖不可达块或要求进入校验前已清理死块。
 3. **显式 Bank / 表示契约（根治 Stage 2a/2b 跨 Bank 污染）**：
    - 将每个纯 SSA `TyId` 映射为唯一 `ValueRepr`：`IntGpr`（标量整数/指针/1–8B 非浮点 ADT）、`ScalarPairGpr`（9–16B 非向量标量对/枚举，规范位于 Bank 0 双 GPR）、`FloatBank1(32 | 64)`、`VecBank1(128 | 256 | 512)`、`Zst`；
-   - **禁止跨 Bank 裸 `Opcode::Copy` 与 `BlockParam`/边实参类型失配**：`Copy(src) -> dst`、所有 `Terminator` 边实参 `arg -> target_param` 与 `Return(Some(v)) -> return_ty` 必须处于同一 `ValueRepr` 族（`IntGpr ↔ FloatBank1`、`ScalarPairGpr ↔ VecBank1(128)` 必须显式经过 `Cast(Transmute)`，绝不允许裸 `Copy` 或 `ExtractWord(PackWords)` 跨 Bank 折叠！）；
+   - **禁止跨 Bank 裸 `Opcode::Copy` 与 `BlockParam`/边实参类型失配**：`Copy(src) -> dst`、所有 `Terminator` 边实参 `arg -> target_param` 与 `Return(Some(v)) -> return_ty` 须先满足 L41 的语义类型或 L-IR 搬运契约；同一 `ValueRepr` 族仅是必要条件（`IntGpr ↔ FloatBank1`、`ScalarPairGpr ↔ VecBank1(128)` 必须显式经过 `Cast(Transmute)`，绝不允许裸 `Copy` 或 `ExtractWord(PackWords)` 跨 Bank 折叠！）；
    - **`PackWords` / `ExtractWord` 唯一合法域**：仅用于 `ScalarPairGpr`（`<=16B` 非向量），禁止操作 `Vec128/256/512`；当 `PackWords` 接收 `FloatBank1` 或 `ExtractWord` 产出 `FloatBank1` 时，由 `isel` 自动插 `MovFromXmm`/`MovToXmm` 维持 pair 本身规范在 Bank 0。
 4. **IEEE-754 `Float` 事实隔离**：
    - `TypeShape::Float` 值在 `ValueFact` 中禁止携带 `UnsignedRange` 或 `NonNull`（`lattice.rs` 与 `summary.rs::join_return_facts` 对 `Float` 仅保 `Unknown` 或在消费者统一校验 `scalar_int_info`）；
@@ -72,9 +72,9 @@
 
 | # | 位置（`82b2a3a`） | 现网 / 迁移问题 | 归属阶段 & 必改修复 |
 | :-: | :--- | :--- | :--- |
-| **L22** | [build.rs:2149,2704,2728,2801,2839,2934,2979,3319](../../../crates/kfrc-cfg-ir/src/build.rs#L3319) + [reduce.rs:2096](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L2096) + [copy_fwd.rs:106,275](../../../crates/kfrc-cfg-opt/src/memcpyopt/copy_fwd.rs#L106) | 直接读 `inst(v).alias` 而非 `value_ptr_alias(v)`，把容器的 `Frozen(0)`/`Local(0)` 域名传染给从容器 `Load` 出的指针（`fn f(r: &*mut u64) { let a = **r; **r = a + 1; **r }` 标成 `Frozen(0)` 后返回旧值 `a`！） | **Stage 1 / 4（现网 P0）**：所有 11 处统一经 `value_ptr_alias(v)` 解析指针域名（对 `Opcode::Load` 返 `SHARED_UNKNOWN`，绝不沿用容器 `rec.alias`） |
+| **L22** | [build.rs:2149,2704,2728,2801,2839,2934,2979,3319](../../../crates/kfrc-cfg-ir/src/build.rs#L3319) + [reduce.rs:2096](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L2096) + [copy_fwd.rs:106,275](../../../crates/kfrc-cfg-opt/src/memcpyopt/copy_fwd.rs#L106) | 直接读 `inst(v).alias` 而非 `value_ptr_alias(v)`，把容器的 `Frozen(0)`/`Local(0)` 域名传染给从容器 `Load` 出的指针（`fn f(r: &*mut u64) { let a = **r; **r = a + 1; **r }` 标成 `Frozen(0)` 后返回旧值 `a`！） | **Stage 1 / 4（现网 P0）**：修复列出的 11 处，并按 L42 检查内联实参。指针结果来源未知时，实际访存使用 `SHARED_UNKNOWN`，不能直接使用基线 `value_ptr_alias(Load)` 返回的 `NONE` |
 | **L23** | [ir.rs:1301-1358](../../../crates/kfrc-cfg-ir/src/ir.rs#L1301-L1358) | `mark_inst_escapes_with_nocapture` 把 `Opcode::Opaque`（`std::hint::black_box`）落入 `_ => {}`，`let p = black_box(&mut x); *p = 2; return x;` 转发旧值 | **Stage 1（现网 P0）**：显式匹配 `Opcode::Opaque` 标记操作数逃逸（并将 `match rec.op` 改为全枚举穷举，禁止静默 `_ => {}`） |
-| **L24** | [summary.rs:204, 225-338](../../../crates/kfrc-cfg-ir/src/summary.rs#L204) | `scan_local_effects_and_captures` 的 `_ => {}` 漏 `SlicePtr`/`Field`/`VariantPayload`/`ExtractWord`/`Opaque`（且按裸块号而非 RPO 遍历），给实际泄露指针的函数标假 `nocapture`/`is_pure` | **Stage 1 / 5（现网 P0）**：改按 RPO 迭代并显式传播上述 5 个操作码的 `param_origin`（`Opaque` 同标写/不纯） |
+| **L24** | [summary.rs:204, 225-338](../../../crates/kfrc-cfg-ir/src/summary.rs#L204) | `scan_local_effects_and_captures` 的 `_ => {}` 漏 `SlicePtr`/`Field`/`VariantPayload`/`ExtractWord`/`Opaque`（且按裸块号而非 RPO 遍历），给实际泄露指针的函数标假 `nocapture`/`is_pure` | **Stage 1 / 5（现网 P0）**：显式传播上述 5 个操作码的 `param_origin`（`Opaque` 同标写/不纯）；按 L43 先解值与边的来源到稳定，再消费返回值和逃逸点 |
 | **L25** | [build.rs:2761](../../../crates/kfrc-cfg-ir/src/build.rs#L2761) | `BinaryOp::DivExact` 漏标 `inst_flags::PINNED`，被旋转/展开/简化投机执行触发 `#DE` `SIGFPE` 且标假 `nounwind` | **Stage 1（现网 P0）**：改为 `if op.may_trap() { rec.flags |= inst_flags::PINNED; }` 并由 `verify_sir` 强检 |
 | **L26** | [loops/licm_bce.rs:154-182, 237-251, 304-313](../../../crates/kfrc-cfg-opt/src/loops/licm_bce.rs#L154-L182) | 3 处 LICM 漏洞：① `written_domains` `_ => {}` 漏 `HeapFree`/`HeapAlloc`；② 循环头 `Load`/`DivExact` 越过同块前置 `BoundsCheck`/`Call` 外提（空切片 `SIGSEGV`）；③ `dom_deref_loads` 无视中间 `HeapFree`/`Call` 造成 UAF | **Stage 4（现网 P0）**：`written_domains` 显式处理 `HeapFree`/`HeapAlloc`；循环头仅允许外提位于首个 trap/call 之前的指令；`dom_deref_loads` 遇中间 `HeapFree`/写调用失效 |
 | **L27** | [loops/promote.rs:138-176](../../../crates/kfrc-cfg-opt/src/loops/promote.rs#L138-L176) + [copy_fwd.rs:463](../../../crates/kfrc-cfg-opt/src/memcpyopt/copy_fwd.rs#L463) | `_ => {}` 漏 `HeapFree`/`HeapAlloc`/`Opaque`/trapping `BinOp`（分别导致循环退出写后释放 WAF 与 `CopyBytes` 转发 UAF） | **Stage 4（现网 P0）**：两处显式拦截 `HeapFree`/`HeapAlloc`/`Opaque` 及 `may_trap()` |
@@ -112,13 +112,54 @@
 
 ---
 
-## 3. 按 Stage 索引的清雷执行表（切入每阶段前直接核对）
+<a name="type-contracts"></a>
 
-| 迁移阶段 | 本阶段同步清零的暗桩编号 | 重点前置回归 |
-| :--- | :--- | :--- |
-| **Stage 1** | **L1–L5**（Float 误编译）、**L13**（`lattice` Float）、**L18–L20**（Pair `i32`/`NonZeroI32`/`f16`-`f128`）、**L22–L25**（容器别名传染/`Opaque` 逃逸/`DivExact` `PINNED`/`summary` `nocapture`）、**L31–L34**（TLS `r12` SIB、`flags_live`、`peephole` `zext32`、`asm_x86` XMM clobber + `terminators.rs`）、**L37–L39**（`calls.rs`/`shell_entry`/`ShapeKey`/`env::var`） | `r12` TLS、`lea`/`inc` 保 EFLAGS、`asm!` `zext32` + `clobber_abi("C")`、`black_box(&mut x)`、`&*mut u64`、NaN/`-0.0`/`autovec [f64]`、`NonZeroI32` transmute |
-| **Stage 2a** | **L6–L12**（`sroa` `Float/Int` 分离、`CanonView` `Cast`/`Float`、`isel` 跨 Bank `Transmute`/`Neg`/`Abs`/`CopySign`/`Select`/`Const`/`LoadFloat(4B/8B)`/`ParallelCopy`/7 libm `CallDirect`/`PackWords`-`ExtractWord`/透明 `Adt`）、**L17**（`CallIndirect` `Cast` 浮点返回、`Cast`/`ScalarPair` `>8` 浮点、TCO `ret` 校验） | `f32`/`f64` 跨 Bank `from_bits`/`to_bits`、`Option<f64>`/`(f64, f64)`/`struct Meters(f64)`、`Select(c, f1, f2)`、`CallIndirect -> Point`、`fmod`/`floor`/`fma` |
-| **Stage 2b** | **L13**（`lattice.rs:787` `Bitmask*`）、**L14**（`remap_ty` 补 `unions`/`maybe_uninit`/`abi_pairs` 等）、**L16**（16B 枚举/`Vec128` `.rodata`）、**L20**（`simd_cast` 浮点）、**L21**（`fastpath` `Vec128`）、**L8/L10/L11/L12**（`Vec` 部分） | 跨 crate 内联 `union`/`MaybeUninit`、`vpmovmskb` 256-bit `lattice`、16B 枚举 `.rodata`、`f32x4 <-> i32x4` `simd_cast` |
-| **Stage 3** | **§1 全部 `verify_sir` / `verify_lir` 硬不变量**、**L15**（16B Niche `VariantPayload` & `Field` 真实偏移）、**L30**（`Cast` `SIGNED` 统一） | `Option<&str>`/`struct { a: u8, b: u64 }`、`verify` 负例（跨 Bank `Copy`、越界 `TyId`、缺 `PINNED`） |
-| **Stage 4** | **L21**（`promote` 1/2/4B ADT）、**L26–L29**（LICM 3 处、`promote`/`copy_fwd` `HeapFree`、Copy-Pair 中间 `Load` & trapping `BinOp`、`cfg_simplify:2077` 边实参、`devirt` `Escape`） | 空切片循环头 `BoundsCheck+Load`、`dst[0]=src[0]; x=dst[0]; dst[1]=src[1]`、`HeapFree` UAF/WAF |
-| **Stage 5** | **L35–L36**（`address_taken` 补码内 `SymbolAddr` & `adapter_targets`、`fat_lazy` 支持 `cdylib`/`dylib`/`proc-macro`/`staticlib`）、**L38–L39**（`CodeCache`、`extern_weak`、`link_section`、`store_release` 桩） | 码内取址 `let a = f1 as fn(); let b = f2 as fn(); assert_ne!(a, b)` Safe ICF、`cdylib` `fat_lazy` 链接 |
+## 3. 类型与阶段边界复核：L41–L53
+
+本轮分别对照 [15 项审查](https://github.com/Shomvel/kimi-fast-rustc/commit/0ad3647)、[20 项审查](https://github.com/Shomvel/kimi-fast-rustc/commit/ef32418) 和 L1–L40。以下每项给出新增的边界与最小回归。P0 阻断对应阶段切换；P1 在开放对应接口前补齐。源码链接对应本 PR 的实现基线 `82b2a3a`。只有 L41、L47 的 v1 行为和 L44 的独立 Clang 汇编在本轮运行过，详见[可复现探针](review-probes/README.md)；其余是源码路径或新设计的约束。表中的门禁均待 v2 实施。
+
+| 阻断项 | 触发条件与证据 | 阶段门禁 |
+| --- | --- | --- |
+| **L41 · SSA 值替换** | L6 阻止跨 bank 裸拷贝；同 bank 的整数仍可能有不同宽度、扩展和有效值。[返回校验](../../../crates/kfrc-cfg-ir/src/verify.rs#L192)、[SROA 产出 Copy](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1034) 与[消去 Copy](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L26)都需要[值替换契约](ir-and-simd.md)。 | **1–2a**：拒绝裸 `256:u64 → u8` 返回、同类边传参与 Copy；保留显式截断、`i8(-1)` 到不同目标的正确扩展，以及同宽 SIMD 显式 bitcast。 |
+| **L42 · 访问域与指针来源** | L22 未覆盖[内联实参读取访问域](../../../crates/kfrc-cfg-opt/src/forward/inline.rs#L246)再[把域写入克隆指令](../../../crates/kfrc-cfg-opt/src/forward/inline.rs#L669)。从 Frozen 容器读出的指针不因此指向只读内存。槽号变化还会使旧 `Local(k)` 指向别的对象。 | **1、4**：把容器内指针传入 helper，先读后写再读；切换内联、加入可被紧缩的无用槽，均读到新值。用同一 remap 重写槽引用和域，重建逃逸集合。 |
+| **L43 · 参数捕获摘要** | L24 提议换块序，但[扫描器](../../../crates/kfrc-cfg-ir/src/summary.rs#L208)先看 `Return` 再看同块 `FieldAddr`；[调用方](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L949)信任漏算的 `nocapture`。 | **1、5**：同块 `q=FieldAddr(p,8); return q`、经 diamond 或回边返回派生指针，均不得宣告 `p` 不逃逸；仅读取标量的对照仍可推得 `nocapture`。 |
+| **L44 · 整次 SysV 调用布局** | L17 处理参数分配，未连接[变参标志](../../../crates/rustc_codegen_kfrc/src/abi.rs#L207)、[实参展开](../../../crates/kfrc-cfg-x64/src/isel/xmm.rs#L704)和[机器调用](../../../crates/kfrc-cfg-x64/src/wimmer/bridge.rs#L652)的隐式寄存器与栈对齐。无局部槽的 caller 也可能传第九个宽向量。 | **1（变参）、2b（宽栈参）**：整数变参直调、间调、适用的尾调检查 `%al=0`，间接目标与 `%rax` 竞争；LLVM ↔ kfrc 两向检查 9 个 32/64B 向量的全部 lane 和 callee 入口 `rsp+8` 对齐。 |
+| **L45 · 跨物理块的 EFLAGS** | L32 修块内 kill；[尾合并](../../../crates/kfrc-cfg-x64/src/regalloc/post_cfg.rs#L744)之后，[每块从空集反扫](../../../crates/kfrc-cfg-x64/src/encode.rs#L264)看不到后继的读者，就可能[用 XOR 写零](../../../crates/kfrc-cfg-x64/src/encode.rs#L375)而清掉 CF。 | **1**：两条前驱分别产生 CF=0、1，在前驱物化 0/-1，进入共享的 `SetB` 或 `Adc` 尾块。开启/关闭尾合并的结果须一致。 |
+| **L46 · 可失败分配** | L25–L27 的副作用和 Layout 无法保证成功；[builder](../../../crates/kfrc-cfg-ir/src/build.rs#L2698) 与 [lattice](../../../crates/kfrc-cfg-opt/src/lattice.rs#L831) 都写入非空，而 [GlobalAlloc](https://github.com/rust-lang/rust/blob/e408947bfd200af42db322daf0fadfe7e26d3bd1/library/core/src/alloc/global.rs#L161) 允许返回空。 | **3、B2**：对保留的调用注入失败，观察合法的空值分支；成功的 `alloc_zeroed` 包括复用脏块时均读到零。实现无法保留语义时走原符号普通调用。 |
+
+| 接口与相邻约束 | 来源与新增规则 | 阶段门禁 |
+| --- | --- | --- |
+| **L47 · 类型表 owner**（P1） | L14 补侧表字段，但[直接访问 overlay.table](../../../crates/kfrc-body/src/oracle.rs#L406)仍可发出与 base 冲突的局部编号；经 owner intern、完整 remap 记录，只对公共 base 前缀复用 ID。 | **1–2b**：让两个 overlay 的同一局部 ID 代表不同类型，导入后查询布局、union、`MaybeUninit` 与来源一致。 |
+| **L48 · Place、单位与 ZST**（P1） | [投影结果](../../../crates/kfrc-cfg-ir/src/build.rs#L3299)缺 metadata 种类，[Offset](../../../crates/kfrc-cfg-ir/src/build.rs#L2725)可猜步长，[SROA](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L811)又用零大小表示退役。投影保留元数据和真实元素步长；槽存活单独判定。 | **2b、4**：嵌套引用/子切片保长，空切片合法；相同下标步进对 `u32` 为 4B、对 ZST 为 0；取址 `repr(align(64))` 的 ZST 仍非空且 64B 对齐。 |
+| **L49 · LIR 编辑消费封口**（P1） | [快慢路径拆分](../../../crates/kfrc-cfg-opt/src/module_opt.rs#L1734)和[函数合并](../../../crates/kfrc-cfg-ir/src/summary.rs#L2185)可改 opcode 和边实参；仅首次 seal 或 debug 复验，不能保证实际发射的函数合法。按[封口协议](ir-and-simd.md)编辑并对最后版本重验。 | **3**：release 关闭两个 verify 开关，先 seal 成功，再注入高层 opcode 或错类型边实参。两者在 isel 前失败，未改写的合法函数仍可发射。 |
+| **L50 · 汇编引用何时齐全**（P1） | [IR 枚举显式符号](../../../crates/kfrc-cfg/src/pipeline.rs#L115)，[裸文本依赖晚至编码才可见](../../../crates/kfrc-cfg-x64/src/inline_asm_encode.rs#L640)。对不完整的范围，早期 DCE、冻结及改名均需保守保护；最后的逐片 ELF 检查继续保留。 | **5**：Fat 中跨单元、仅由文本汇编引用的隐藏定义可链接运行；汇编改写静态后的读值与关闭冻结时一致。 |
+| **L51 · ELF 弱未定义引用**（P1） | L39 只修[对象的 weak 位](../../../crates/kfrc-object/src/lib.rs#L367)还不够：[地址 fact](../../../crates/kfrc-cfg-opt/src/lattice.rs#L454)和[直接折叠 niche](../../../crates/kfrc-cfg-opt/src/forward/reduce.rs#L199)均须允许未解析、零加数的弱引用地址为零。弱定义去重另行处理。 | **5**：同一个调用方分别链接有/无定义的对象，检查弱未定义项的 ELF binding 及两次运行的非空/空分支。未支持的前端形式继续明确拒绝。 |
+| **L52 · 入口值与软 hint**（相邻约束） | [bridge](../../../crates/kfrc-cfg-x64/src/wimmer/bridge.rs#L1188)用寄存器偏好为缺定义的使用选入口值。分开 ABI 入口绑定、显式允许的 undef 和软 hint；缺定义报错。 | **1–2a**：输入指定 RDI、返回偏好 RAX，删除或打乱软 hint 后保持同一结果；未绑定的入口使用须拒绝。 |
+| **L53 · 调用返回与显式 trap**（相邻约束） | [isel](../../../crates/kfrc-cfg-x64/src/isel/block.rs#L432)从相邻 `Trap/Unreachable` 推断发散。对可观察的 `Trap`，只有独立的 callee 不返回证明才能省略；单独处理 `Unreachable`。 | **2a、3**：`Call(may_return); Trap` 在返回路径必 trap；对已证明发散的调用保留省略后续死路径的优化。 |
+
+<a name="history-gates"></a>
+
+### 从 Antigravity 历史故障反推门禁
+
+这里的现象来自历史会话；已能核对到公开修复的单独给出提交。以下行为用于选择回归输入，不表示 v2 已经跑过这些项目。
+
+| 历史观察 | v2 必须观察什么 |
+| --- | --- |
+| 原生 host `-O0` 编译的 `serde_core 1.0.228` 构建脚本生成 `__private`，LLVM 对照为 `__private228`。双地址减法在 `dst == rhs == R11` 时覆写输入的具体错误[已修](https://github.com/Shomvel/kimi-fast-rustc/commit/526233f896580d4bc81e5b6046750651fc3149fc)。 | Stage 0 对比 host 脚本的实际生成文件；保留非交换指令寄存器重叠用例。仅比较 target 或 `rg --version` 不能覆盖。 |
+| 共享类型表后构建脚本异常；`Select` 条件位置写错，以及 `itoa` 窄化后残留高半字挤占下一实参。 | L47 查 ID 的发号者；L41 逐 opcode 核验操作数字段、目标宽度和扩展，并在后面再放一个可辨认的 ABI 实参。 |
+| 内联 `Range::next(&mut self)` 后迭代器读被错误外提，循环不再前进；`base64` 子切片丢长度，`adler2` 把元素步长当字节。 | L42/L43 对比内联开关下的迭代次数与最终值；L48 检查嵌套投影的长度和非字节元素的实际地址。 |
+| `base64` 的 `23usize.saturating_sub(26)` 因重物化破坏 CF 而回绕；join 穿透后也出现过引用已跳过块中定义的边实参。 | L32/L45 保留同块饱和减法并扩展到共享尾块；L49 对最后一次图改写验证支配与边类型。 |
+| `ripgrep` 能显示版本，实际搜索在冷块的可返回调用上出错；旧 Cranelift 路径已[显式传递变参的隐藏输入](https://github.com/Shomvel/kimi-fast-rustc/commit/b77ceb8e1e11d8abec42cccfe583088fad334457)。 | L52/L53 以真实搜索检验调用前后的活值和终态；L44 在当前后端单独验证变参，旧后端的结果不作新后端验收。 |
+| Fat 裁剪漏 TLS 引用、Safe ICF 漏合并描述符数据重定位，[已有定向修复](https://github.com/Shomvel/kimi-fast-rustc/commit/39f878991144336bff8d4db2469addfed50f89e3)。 | 保留两项显式边回归；L50 另查「引用尚未知就已删定义或冻结」的先后次序。 |
+
+## 4. 按 Stage 索引的清雷执行表（切入每阶段前直接核对）
+
+| 迁移阶段 | 基线清单（L1–L40） | 重点前置回归 | 类型边界补充（见 §3） |
+| :--- | :--- | :--- | :--- |
+| **Stage 1** | **L1–L5**（Float 误编译）、**L13**（`lattice` Float）、**L18–L20**（Pair `i32`/`NonZeroI32`/`f16`-`f128`）、**L22–L25**（容器别名传染/`Opaque` 逃逸/`DivExact` `PINNED`/`summary` `nocapture`）、**L31–L34**（TLS `r12` SIB、`flags_live`、`peephole` `zext32`、`asm_x86` XMM clobber + `terminators.rs`）、**L37–L39**（`calls.rs`/`shell_entry`/`ShapeKey`/`env::var`） | `r12` TLS、`lea`/`inc` 保 EFLAGS、`asm!` `zext32` + `clobber_abi("C")`、`black_box(&mut x)`、`&*mut u64`、NaN/`-0.0`/`autovec [f64]`、`NonZeroI32` transmute | L41–L45、L47、L52：先验标量和现有调用路径 |
+| **Stage 2a** | **L6–L12**（`sroa` `Float/Int` 分离、`CanonView` `Cast`/`Float`、`isel` 跨 Bank `Transmute`/`Neg`/`Abs`/`CopySign`/`Select`/`Const`/`LoadFloat(4B/8B)`/`ParallelCopy`/7 libm `CallDirect`/`PackWords`-`ExtractWord`/透明 `Adt`）、**L17**（`CallIndirect` `Cast` 浮点返回、`Cast`/`ScalarPair` `>8` 浮点、TCO `ret` 校验） | `f32`/`f64` 跨 Bank `from_bits`/`to_bits`、`Option<f64>`/`(f64, f64)`/`struct Meters(f64)`、`Select(c, f1, f2)`、`CallIndirect -> Point`、`fmod`/`floor`/`fma` | L41、L52、L53：Bank 1 切换前 |
+| **Stage 2b** | **L13**（`lattice.rs:787` `Bitmask*`）、**L14**（`remap_ty` 补 `unions`/`maybe_uninit`/`abi_pairs` 等）、**L16**（16B 枚举/`Vec128` `.rodata`）、**L20**（`simd_cast` 浮点）、**L21**（`fastpath` `Vec128`）、**L8/L10/L11/L12**（`Vec` 部分） | 跨 crate 内联 `union`/`MaybeUninit`、`vpmovmskb` 256-bit `lattice`、16B 枚举 `.rodata`、`f32x4 <-> i32x4` `simd_cast` | L44、L47、L48：宽栈参、跨表导入与 Place |
+| **Stage 3** | **§1 全部 `verify_sir` / `verify_lir` 硬不变量**、**L15**（16B Niche `VariantPayload` & `Field` 真实偏移）、**L30**（`Cast` `SIGNED` 统一） | `Option<&str>`/`struct { a: u8, b: u64 }`、`verify` 负例（跨 Bank `Copy`、越界 `TyId`、缺 `PINNED`） | L46、L49、L53：可空分配、最终封口与 trap |
+| **Stage 4** | **L21**（`promote` 1/2/4B ADT）、**L26–L29**（LICM 3 处、`promote`/`copy_fwd` `HeapFree`、Copy-Pair 中间 `Load` & trapping `BinOp`、`cfg_simplify:2077` 边实参、`devirt` `Escape`） | 空切片循环头 `BoundsCheck+Load`、`dst[0]=src[0]; x=dst[0]; dst[1]=src[1]`、`HeapFree` UAF/WAF | L42、L43、L48：换图、回边、活 ZST |
+| **Stage 5** | **L35–L36**（`address_taken` 补码内 `SymbolAddr` & `adapter_targets`、`fat_lazy` 支持 `cdylib`/`dylib`/`proc-macro`/`staticlib`）、**L38–L39**（`CodeCache`、`extern_weak`、`link_section`、`store_release` 桩） | 码内取址 `let a = f1 as fn(); let b = f2 as fn(); assert_ne!(a, b)` Safe ICF、`cdylib` `fat_lazy` 链接 | L43、L50、L51：跨调用摘要、待解汇编与弱引用 |
+| **Stage 6b / 7** | 复用已建立的门禁 | Tier A4 验 ZST 不消去元素下标；Tier B2 启用真实 allocator 前验失败与 zeroed 路径 | L46、L48 |

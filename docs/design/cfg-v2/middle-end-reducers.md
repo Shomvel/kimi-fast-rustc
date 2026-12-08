@@ -38,20 +38,22 @@ flowchart LR
 
 **`CopyingPhase` 即时终结符折叠、活槽紧缩与 `InliningReducer` 递归重入语义（P0 修正）**：
 - **即时终结符折叠（废除 `deferred_terms`）**：基线 [forward/mod.rs:404-991, 994-1315](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L994-L1315) 把终结符折叠推迟到全部 RPO 块跑完之后，导致 `BranchElim` 折死某分支后，`InliningReducer` 仍会继续访问死后继块并贪婪内联（浪费 L1I 预算、膨胀 `slots` 与 `data_objects`）。`CopyingPhase` 必须在每个基本块末尾**即时折叠终结符并维护动态可达块集合**（沿用 `forward/inline.rs:333-542` 的工作方式），未达块直接跳过；
-- **活 `StackSlot` 紧缩重排**：SROA/NRVO/DSE 通过置 `slot.size = 0` 消除槽位但不回收槽表；`CopyingPhase` 拷贝到 `Output SirFunction` 时自动紧缩重排 `size > 0` 的活槽并重写 `SlotAddr` 索引，杜绝 3–6 轮内联后死槽撑爆 `InlinePolicy` `<= 56` 护栏与 `AliasDomain::MAX_TRACKED_LOCALS = 63`；
+- **活槽与域同时重排（L42、L48）**：由可达使用或显式退役标记决定可删的槽。`size` 保留 Rust 布局含义；仍被取址的对齐 ZST 是活槽。内联和紧缩共用一张旧槽 → 新槽映射，重写 `SlotAddr`、`StackSlotDecl.alias` 及指令中的 `Local(k)`，重建按旧槽编号的逃逸集合和内存缓存。槽预算按活槽计，超过可追踪域时保守降级。
+- **访问域与结果来源分别查询（L22、L42）**：`access_domain(inst)` 描述这次读写的地址；`pointer_origin(value)` 描述结果指针。`Load` 可从 `Frozen` 容器读出指向可写内存的裸指针。内联以实参的指针来源替换形参域；没有证明时，实际访存必须用 `SHARED_UNKNOWN`，不得把表示「无访存」的 `NONE` 交给别名判定。
+- **先求来源再发布 `nocapture`（L24、L43）**：按指令传递来源，边实参按位置并入目标 `BlockParam`，回边迭代至稳定；再对返回值、外部存储及调用应用捕获规则。未知来源保守处理。单块 `q = FieldAddr(p, 8); return q` 已足以说明先读终结符会漏掉 `p`；模块调用图的不动点不能补回漏算的本地来源。
 - **`InliningReducer` 递归重入**：展开多块 callee 时递归驱动整套 `CopyingPhase` + Reducer 栈（沿用 [forward/mod.rs:279](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L279) `block_tail` 与块级作用域栈），确保 callee 内部控制流不会污染外层 `MemCache` / `ScopedGvnTable` / `ScopedFacts`。
 
-> 所有现存 ~40 个优化 Pass 的逐个归属、波次与改造细节见 [pass-by-pass-migration.md](pass-by-pass-migration.md)。
+> 所有现存 ~40 个优化 Pass 的逐个归属、波次与改造细节见 [pass-by-pass-migration.md](pass-by-pass-migration.md)；面向 `httparse`/`semver`/`regex_automata` 的 7 项 Rust 高阶语义增强（`tcx.is_freeze`、`inhabited_variants`/`scalar_validity`/对齐 `KnownBits`、`SliceLen` 上界、`Offset`/`Unchecked`、`StorageLive`/`Dead`、字段借用权限与 `GlobalAlloc`）详见 [rust-semantics.md](rust-semantics.md)。
 
 ### 1.2 桶 2：`Canonicalize`（单调规范化，零启发式，永远有益）
 
 所有规范化 Reducer 均保证**结果严格更小或更精确，绝不引入代码膨胀或策略分支**：
 1. **`InstSimplifyReducer`**（拆分自 `forward/reduce.rs` + `algebra.rs` + `idioms.rs`）：常量/代数/位运算折叠、`Dead-Overflow Downgrade`、`DemandedBits`、`endian` 读合并、单用 `VecUnary`/`VecBinOp` 恒等归约；
 2. **`BranchElimReducer`**（拆分自 `forward/cfg_simplify.rs`）：空块穿透、`KnownVariant` 穿透、无符号区间折叠 `(x - lo) <= (hi - lo)`、菱形分支化简、不可达臂剪枝；
-3. **`LoadElimReducer`**（拆分自 `forward/path_mem.rs`）：基于 `AliasDomain` 的支配树作用域 `MemCache`（含多前驱交集继承、`mem_access_bytes` 32B/64B 精确失效区间，以及 **`MemLocKey` 同宽 `TypeShape::Simd` 位兼容转发**）；
+3. **`LoadElimReducer`**（拆分自 `forward/path_mem.rs`）：基于 `AliasDomain` 的支配树作用域 `MemCache`（含多前驱交集继承、`mem_access_bytes` 32B/64B 精确失效区间，以及 **`MemLocKey` 同宽 SIMD 转发后按目标 `TyId` 重解释**）；
 4. **`ValueNumberingReducer`**：支配树作用域 GVN，自动覆盖所有 `is_pure_for_gvn() == true` 的 `VecUnary`/`VecBinOp` 及 `ConstData::VecZero`，并为 `VecOp3` 扩展第 3 操作数字段 `c: u32` 按 `extra[a..a+3]` 哈希（绝不哈希 arena 偏移 `rec.a`）；
 5. **收口 `reducers/dse.rs`（同模块两套正交算法，合并死槽 DSE）**：
-   - **`dead_slot_dse`**（全函数流不敏感局部槽死写消除）：合并原 `copy_fwd::run_dead_slot_write_dse` 与 `abi.rs::eliminate_dead_local_slot_stores` 为唯一实现，同时取齐 `IndexAddr` + `Cast(PtrToPtr)` + `CopyBytes` + RPO 可达块 + 6 轮不动点 + 置 `slot.size = 0`，供 S-IR 与 `post_lir` 共用；
+   - **`dead_slot_dse`**（全函数流不敏感局部槽死写消除）：合并原 `copy_fwd::run_dead_slot_write_dse` 与 `abi.rs::eliminate_dead_local_slot_stores` 为唯一实现，同时取齐 `IndexAddr` + `Cast(PtrToPtr)` + `CopyBytes` + RPO 可达块 + 6 轮不动点；独立标记已证明无剩余使用的退役槽，供 S-IR 与 `post_lir` 共用；
    - **`straight_line_overwrite_dse`**（块内流敏感字节区间覆写消除，覆盖 `&mut`/堆/逃逸指针）：保留独立算法，并将 `VecUnary`/`VecBinOp`/`VecOp3` 补入 [inplace_nrvo.rs:809-835](../../../crates/kfrc-cfg-opt/src/memcpyopt/inplace_nrvo.rs#L809-L835) 纯指令白名单（否则任意 `Vec*` 会清空 `pending` 队列！）；
 6. **收口 `reducers/store_coalesce.rs`（相邻写合并，明确冲突 flush 规则与顺序）**：
    - 单模块共享窗口基础设施，显式区分两类 flush 策略：**Copy-Pair 窗口**（使用 `PtrBase::Indexed` 且允许跨 `Load` 保持窗口）与 **Const / Splat / Endian 写窗口**（遇别名 `Load` 必须 flush，且 Const 优先于 Splat 避免退化为 5 条算术指令），并把 `Vec*` 加入全部透明纯指令白名单；
@@ -85,7 +87,7 @@ flowchart LR
 3. **禁止 16B Pair-Splitting 对 `Vec128` 发射 `ExtractWord`/`PackWords`（P0 误编译！）**：
    - [sroa.rs:305-377](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L305-L377) 对任意 16B 重叠访问发射 `ExtractWord`/`PackWords`，会直接违反 [ir-and-simd.md](ir-and-simd.md) §2.2 的向量不变量！必须在 L312 与 L353 显式排除 `func.vec_width_bits(ty).is_some()`。
 4. **同步更新两处 `types_compatible`（含 cold-branch PEA）**：
-   - 除 [sroa.rs:1005-1015](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1005-L1015) 外，cold-branch PEA（[sroa.rs:923-931](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L923-L931)）存在独立的 `types_compatible` 副本，两处均须对同总位宽的 `TypeShape::Simd` 放行位兼容提升。
+   - 除 [sroa.rs:1005-1015](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1005-L1015) 外，cold-branch PEA（[sroa.rs:923-931](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L923-L931)）存在独立的 `types_compatible` 副本，两处均须对同总位宽的 `TypeShape::Simd` 放行位兼容提升；以目标语义类型产出显式位重解释，不沿用源类型专有的 facts（L41）。
 5. **补全 `Post-Inline SROA` 触发条件**：
    - `func.has_slots() && (stats.calls_inlined > 0 || stats.branches_folded > 0 || stats.index_addrs_folded > 0 || stats.loops_unrolled > 0)`。
 6. **修复 `can_fill_undef`（[sroa.rs:1146](../../../crates/kfrc-cfg-opt/src/forward/sroa.rs#L1146)）以真实支持向量槽 `VecZero`**：
@@ -122,7 +124,7 @@ flowchart LR
 2. **显式禁止内联标记**：`#[inline(never)]`、`#[cold]` callee、`dod_hints.is_cold_preserve_most`、`protect_exported_sole_wrappers`；
 3. **递归保护**：直接自递归（`callee_sym == caller_sym`）与互递归深度上限（`inline_depth <= MAX_INLINE_DEPTH`）；
 4. **ABI / 签名匹配**：拒绝 `callee.abi.c_variadic` 或 `args.len() != callee.param_values.len()`（前置在任何 `out.slots`/`out.data_objects` 变更之前，消除 [forward/inline.rs:204-231](../../../crates/kfrc-cfg-opt/src/forward/inline.rs#L204-L231) 失败半写回滚漏洞；同步为 `FunctionSummary` 补齐 `slot_count`/`slot_bytes`/`c_variadic`/`has_non_numeric_asm_labels` 字段）；
-5. **栈帧与 `AliasDomain` 槽位护栏**：`caller_slot_bytes + callee_slot_bytes <= MAX_INLINED_FRAME_BYTES`（如 4096B）且常规路径满足 `caller_live_slots + callee_live_slots <= 56`（依赖 `CopyingPhase` 活槽紧缩避免死 `size == 0` 槽误触发，并防止把 caller 推过 [alias.rs:29-31](../../../crates/kfrc-cfg-ir/src/alias.rs#L29-L31) `MAX_TRACKED_LOCALS = 63` 退化为 `LOCAL_OVERFLOW`）；对 `callee.is_always_inline` 且仅含 1–2 个纯临时非逃逸微槽（`callee_slot_bytes <= 64`，如 `_mm256_*` 或小迭代器辅助）豁免 `<= 56` 槽位计数限制；
+5. **栈帧与 `AliasDomain` 槽位护栏**：`caller_slot_bytes + callee_slot_bytes <= MAX_INLINED_FRAME_BYTES`（如 4096B）且常规路径满足 `caller_live_slots + callee_live_slots <= 56`（由 `CopyingPhase` 排除退役槽，仍被取址的 ZST 计为活槽，并防止把 caller 推过 [alias.rs:29-31](../../../crates/kfrc-cfg-ir/src/alias.rs#L29-L31) `MAX_TRACKED_LOCALS = 63` 退化为 `LOCAL_OVERFLOW`）；对 `callee.is_always_inline` 且仅含 1–2 个纯临时非逃逸微槽（`callee_slot_bytes <= 64`，如 `_mm256_*` 或小迭代器辅助）豁免 `<= 56` 槽位计数限制；
 6. **`InlineAsm` 局部标签保护**：含非数字局部标签的内联汇编，若 callee 非内部（导出/取址/会被保留定义）则**禁止内联（哪怕一次也会与保留的 callee 撞标签！）**，若为内部单调用点则仅禁止多点重复内联（同步在 `loop_ext.rs:1167` `run_peel` 中拒绝克隆含 `InlineAsm` 的循环）；
 7. **跨 Crate 局部 `DataObject` 地址身份护栏（与 [program-graph.md](program-graph.md) §4 统一！）**：callee 引用的跨 crate `Local` 数据对象须已作为可外部链接符号登记进 `ProgramGraph`，或**严格满足 `unnamed_address && !writable && !thread_local && bytes <= 1024` 随体拷贝契约**（同步修复现网 [forward/inline.rs:204-212](../../../crates/kfrc-cfg-opt/src/forward/inline.rs#L204-L212) 漏检 `obj.unnamed_address` 的既有缺陷！凡 `!unnamed_address` 的具名局部静态量严禁随体复制）；
 8. **强制放行特例（仅在 #1–#7 全部通过后生效）**：`caller_has_target_feature && callee.is_always_inline` 的 SIMD helper（如 `_mm256_*` 封装）强制通过。
