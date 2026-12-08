@@ -1,6 +1,6 @@
 # `cfg v2` 全程序图 `ProgramGraph` 规范
 
-本文档细化独立 crate `kfrc-cfg2-program` 的核心数据结构 `ProgramGraph`（概念 2 / Stage 5），将分散在 `cfg_backend.rs`、`inmem_lto.rs`、`cross_crate.rs`、`pipeline.rs` 中的 **18+ 个并行符号/数据集合**收敛为唯一事实源，并补全代码库审计发现的 ELF 可见性、阶段演进、多波次并发合成与后端隐式引用缺口（**严格维持核心工作区零第三方依赖，不引入 `bitflags` / `rayon`**）。
+本文档细化 `kfrc-cfg::program`（置于现有 Tier 3 crate `kfrc-cfg` 内，不再多拆薄壳 crate）的核心数据结构 `ProgramGraph`（概念 2 / Stage 5），将分散在 `cfg_backend.rs`、`inmem_lto.rs`、`cross_crate.rs`、`pipeline.rs` 中的 **18+ 个并行符号/数据集合**收敛为唯一事实源，以 `GlobalSymId` 密集表保证 100% 确定性遍历序（取代原 `pipeline.rs`/`cross_crate.rs` 的 `HashMap` 无序迭代），并严格维持核心工作区**零第三方依赖**（不引入 `bitflags` / `rayon`）。
 
 ---
 
@@ -11,14 +11,14 @@
 **修订后的完整模型**：
 
 ```rust
-// crates/kfrc-cfg2-program/src/graph.rs
+// crates/kfrc-cfg/src/program/graph.rs
 
-/// 全局唯一符号 ID，明确区分于函数内本地 `kfrc_cfg2_ir::SymbolId`
+/// 全局唯一符号 ID，明确区分于函数内本地 `kfrc_cfg_ir::SymbolId`
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct GlobalSymId(pub u32);
 
 pub struct ProgramGraph {
-    pub nodes: Vec<SymbolNode>,                 // 以 GlobalSymId.0 密集索引
+    pub nodes: Vec<SymbolNode>,                 // 以 GlobalSymId.0 密集索引（所有模块级遍历按此确定性顺序执行！）
     pub by_name: FxHashMap<String, GlobalSymId>,
     pub roots: BitSet,                          // 外部入口 / #[no_mangle] / #[used] / InlineAsm / opaque_pins / WeakRoot
     pub opaque_pins: BitSet,                    // 非 RAM / 非 sysroot 静态库 ELF 扫描到的外部引用
@@ -134,7 +134,7 @@ sequenceDiagram
 
 ## 4. 统一跨 Crate 模式（`off` / `thin` / `fat` / `fat_lazy`）
 
-4 种编译模式在主优化管线开始后**代码路径 100% 相同**，唯一区别仅在于 `kfrc-cfg2-program::assemble` 如何构造初始 `ProgramGraph`：
+4 种编译模式在主优化管线开始后**代码路径 100% 相同**，唯一区别仅在于 `kfrc-cfg::program::assemble` 如何构造初始 `ProgramGraph`：
 
 | 模式 | `ProgramGraph` 初始组装规则 |
 | :--- | :--- |

@@ -1,6 +1,6 @@
 # `cfg v2` 后端：纯 Isel、Wimmer 多宽分配器与 x64 编码规范
 
-本文档细化 `kfrc-cfg2-regalloc`（目标无关 Wimmer 分配器）与 `kfrc-cfg2-x64`（纯指令选择 + `GapResolver` + 编码器）的完整工程规格，**全面吸收了针对 `82b2a3a` 的全部 P0/P1 后端审计修复**。
+本文档细化 `kfrc-cfg-regalloc`（唯一新拆叶 Crate：目标无关 Wimmer 分配器）与 `kfrc-cfg-x64`（纯指令选择 + `GapResolver` + 编码器）的完整工程规格，**全面吸收了针对 `82b2a3a` 的全部 P0/P1 后端审计与细粒度代码审查修复**。
 
 ---
 
@@ -8,13 +8,13 @@
 
 ```mermaid
 flowchart LR
-    LIR["LirFunction<br/>(零高阶 S-IR 残留)"] --> ISEL["kfrc-cfg2-x64::isel<br/>纯指令选择: 仅产 VReg + 固定 ABI/ISA 约束 + rhs_mem 融合<br/>(零物理缓存, 净删 ~3,100 LOC)"]
+    LIR["LirFunction<br/>(零高阶 S-IR 残留)"] --> ISEL["kfrc-cfg-x64::isel<br/>纯指令选择: 仅产 VReg + 固定 ABI/ISA 约束 + rhs_mem 融合<br/>(零物理缓存, 净删 ~3,100 LOC)"]
     ISEL --> MIR["MFunc (MIR)<br/>vreg_classes: Vec&lt;RegClass&gt;<br/>分离的 PReg(0..15) 与 XmmReg(0..15)"]
-    MIR --> BRIDGE["ra_bridge::to_ra_func<br/>Bank 0/1 固定约束 + Call XMM clobber + InlineAsmRendered"]
-    BRIDGE --> WIM["kfrc-cfg2-regalloc (目标无关)<br/>Wimmer Multi-Bank Allocator<br/>Int(1u) / Float(1u) / Vec128(2u) / Vec256(4u) / Vec512(8u)"]
+    MIR --> BRIDGE["ra_bridge::to_ra_func<br/>Bank 0/1 固定约束 + Call XMM clobber + InlineAsmRendered<br/>(零 mfunc.clone(), 缓存 KFRC_DUMP_WIMMER)"]
+    BRIDGE --> WIM["kfrc-cfg-regalloc (唯一新拆叶 Crate)<br/>Wimmer Multi-Bank Allocator<br/>Int(1u) / Float(1u) / Vec128(2u) / Vec256(4u) / Vec512(8u)"]
     WIM --> GAP["ra_bridge::GapResolver<br/>强制非对齐 vmovdqu/vmovdqu64<br/>8B Float 访存 + Stack→Stack 分块向量拷贝"]
-    GAP --> POST["post_ra: Peephole (纯 GPR) + PostCfg + ShrinkWrap"]
-    POST --> ENC["codegen::encode<br/>零隐式 xmm0..2 clobber + uses_wide_vec 统一 VEX + vzeroupper"]
+    GAP --> POST["post_ra: Peephole (纯 GPR) + DeadSpillDSE + PostCfg + ShrinkWrap"]
+    POST --> ENC["codegen::encode<br/>零隐式 xmm0..2 clobber + AVX 门控 VEX + SHA-NI 豁免 + vzeroupper"]
 ```
 
 ---
@@ -23,7 +23,7 @@ flowchart LR
 
 在将任何 Bank-1 `VReg` 接入 Wimmer 之前，以下 **6 项 P0 底座工作**必须全部清零并通过多宽随机压力测试：
 
-### 2.1 抽出 `kfrc-cfg2-regalloc` 并修复全部 Wimmer 多宽度隐患
+### 2.1 抽出 `kfrc-cfg-regalloc` 并修复全部 Wimmer 多宽度隐患
 
 1. **扩展 `RegClass`**（原 [wimmer/reg.rs:21-53](../../../crates/kfrc-cfg-x64/src/wimmer/reg.rs#L21-L53)）：
    ```rust
@@ -113,7 +113,10 @@ flowchart LR
 
 1. 为 [mir.rs:185-194](../../../crates/kfrc-cfg-x64/src/mir.rs#L185-L194) `MInlineAsm` 新增 `xmm_clobber_mask: u16`，在 [isel/inst.rs:2281-2433](../../../crates/kfrc-cfg-x64/src/isel/inst.rs#L2281-L2433) 保留 `in_xmm_mask | out_xmm_mask`、显式 XMM clobber 及 `clobber_abi_c` 对应的全 16 XMM clobber；
 2. 在 `ra_bridge` 支持 `MInst::InlineAsmRendered(_)`（保留 `can_use_rsp_frame = false`），取消 [bridge.rs:1522-1528](../../../crates/kfrc-cfg-x64/src/wimmer/bridge.rs#L1522-L1528) 的回退错误；
-3. 将 [regalloc/mod.rs:73-94](../../../crates/kfrc-cfg-x64/src/regalloc/mod.rs#L73-L94) 对 Wimmer `Err` 静默回退到旧 GPR-only 线性扫描的逻辑改为 **fail-fast**（旧线性扫描在 Stage 2b 完成后整体删除）。
+3. 将 [regalloc/mod.rs:73-94](../../../crates/kfrc-cfg-x64/src/regalloc/mod.rs#L73-L94) 对 Wimmer `Err` 静默回退到旧 GPR-only 线性扫描的逻辑改为 **fail-fast**，并**立即删除 [regalloc/mod.rs:80](../../../crates/kfrc-cfg-x64/src/regalloc/mod.rs#L80) 每个函数分配前的整份 `mfunc.clone()`**（消除全程序每函数一次 `MFunc` 深拷贝）；旧线性扫描在 Stage 2b 完成后整体删除；
+4. **细粒度审查热路径/卫生清理**：
+   - 将 [bridge.rs:1737, 1942](../../../crates/kfrc-cfg-x64/src/wimmer/bridge.rs#L1737) 每函数调用 2 次的未缓存 `std::env::var_os("KFRC_DUMP_WIMMER")` 收口进 `PassEnv` `OnceLock`；
+   - 清理 [wimmer/regalloc.rs:1](../../../crates/kfrc-cfg-x64/src/wimmer/regalloc.rs#L1) 整文件 `#![allow(dead_code)]` 与 L308/314/1528/1535 遗留 `FORGE_*` 环境变量开关。
 
 ---
 
@@ -129,6 +132,6 @@ flowchart LR
 3. **精准拆分并删除**：先将 [isel/xmm.rs:501-862](../../../crates/kfrc-cfg-x64/src/isel/xmm.rs#L501-L862) 的 ~360 行通用标量/ABI 辅助（`alloc_vreg`、`vreg_of`、`is_128_int`、`match_shrd64_or`、`emit_sext_from_bits`、`emit_canonicalize_*`、`expand_call_args_abi`）迁入 `isel/mod.rs` / `isel/abi.rs`，再**整体删除** `LoopXmmPlan` 与 `isel/xmm.rs` 前 ~500 行 XMM 缓存代码。
 
 ### Stage 2b：一等 SSA `Vec256`/`Vec512` + 删除 `LoopVecPlan`（净删 ~2,600 + 3,830 行，兑现 `SlimAVX2<3>`）
-1. 落地 [ir-and-simd.md](ir-and-simd.md) 全部 IR 与中端 12 处 `<=16B` 修复（`TypeShape::Simd`、`build.rs` `can_be_pure_ssa`/`InlineAsm`、5 个 `Vec*` 操作码、`mem_access_bytes`、`sroa.rs >64B` 与位兼容、`loops/promote.rs`、`memcpyopt`、`eval.rs`、`abi.rs`、`CanonView`）；
+1. 落地 [ir-and-simd.md](ir-and-simd.md) 全部 IR 与中端 12 处 `<=16B` 修复（`TypeShape::Simd`、`build.rs` `can_be_pure_ssa`/`InlineAsm`、3 个静态形态 `Vec*` 操作码、`mem_access_bytes`、`sroa.rs >64B` 与位兼容、`loops/promote.rs`、`memcpyopt`、`eval.rs`、`abi.rs`、`CanonView`）；
 2. 虚拟化 `LoadVecWide`、`StoreVecWide`、`MovVecWide`、`BroadcastVec256`、`SimdWideXmm`（保留单用 `Load(Vec) -> VecBinOp` 的 `rhs_mem` reg-mem 融合），确保 Bank-1 宽向量 `Edit` 触发 `uses_wide_vec`（发射 `vzeroupper` + 受 AVX 门控的统一 VEX 128-bit 编码 + 栈溢出强制 `vmovdqu`/`vmovdqu64`）；
 3. **整体删除**：`LoopVecPlan`、`isel/slots.rs` 宽向量钉扎规划（~1,400 行）、`isel/simd.rs` `vec_slots` LRU 缓存与 `flush_*`（~1,000 行）、`isel/block.rs` `detour` 重载跳板（~200 行）、以及旧线性扫描 `regalloc/{mod,rewrite}.rs`（-3,830 行）。

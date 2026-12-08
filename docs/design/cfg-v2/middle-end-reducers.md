@@ -1,6 +1,6 @@
 # `cfg v2` 中端：Turboshaft Reducer 栈、双点 SROA 与 `InlinePolicy`
 
-本文档细化 `kfrc-cfg2-opt` 的中端架构设计：参考 V8 Turboshaft 的 `CopyingPhase + Reducer Stack` 架构，把所有中端逻辑按数学性质拆入 **3 个正交桶（`Canonicalize` / `AnalysisCache` / `Cost-Guided`）**，并在保留单趟双缓冲极速执行的同时，修补代码库审计中发现的 SROA、常量循环展开与内联代价模型缺陷。
+本文档细化 `kfrc-cfg-opt` 的中端架构设计：参考 V8 Turboshaft 的 `CopyingPhase + Reducer Stack` 架构，把所有中端逻辑按数学性质拆入 **3 个正交桶（`Canonicalize` / `AnalysisCache` / `Cost-Guided`）**，并在保留单趟双缓冲极速执行的同时，整合 **DSE 3 合 1、写合并 3 合 1、5 套循环展开收口为 2 入口 `LoopSpineCloner`、`fsched` 后移 L-IR** 等结构简化与 9 维度细粒度代码审查清理。
 
 ---
 
@@ -25,10 +25,11 @@ flowchart LR
 
 ### 1.1 桶 1：`AnalysisCache` 与统一 5 维脏纪元（防静默失效）
 
-当前 v1 在 [kfrc-cfg-opt/src/lib.rs:58-115](../../../crates/kfrc-cfg-opt/src/lib.rs#L58-L115) 已引入 5 维 `OptEpochs`（`cfg_epoch`、`mem_epoch`、`slot_epoch`、`heap_epoch`、`non_dce_epoch`）跳过冗余 pass，但在单轮优化内仍把 `DomTree` 与 `predecessors` 重复计算 4–5 次。`kfrc-cfg2-ir::analysis::AnalysisCache` 将 `OptEpochs` 与分析结果缓存统一：
+当前 v1 在 [kfrc-cfg-opt/src/lib.rs:58-115](../../../crates/kfrc-cfg-opt/src/lib.rs#L58-L115) 已引入 5 维 `OptEpochs`（`cfg_epoch`、`mem_epoch`、`slot_epoch`、`heap_epoch`、`non_dce_epoch`）跳过冗余 pass，但在单轮优化内仍把 `DomTree`（全仓 25 处 `DomTree::build`）、`predecessors`（25 处）与 `compute_rpo`（26 处）重复计算 4–5 次。`kfrc-cfg-ir::analysis::AnalysisCache` 将 `OptEpochs` 与分析结果缓存统一：
 - `cfg_epoch: u32`：基本块/终结符变更时递增，控制 `DomTree`、`Preds`、`RpoOrder`、`LoopForest` 的缓存命中；
-- `def_epoch` / `mem_epoch` / `slot_epoch` / `heap_epoch: u32`：指令/内存/槽位/堆操作变更时递增，控制 `EscapeState`、`AliasAnalysis`、`FactLattice` 及 `memcpyopt`/`dse`/`store_merge` 跳过判定；
-- **防静默失效护栏（P1 审计补全）**：将 `FunctionData` 的底层 `blocks`/`insts`/`slots` 设为私有，仅经 `blocks_mut()`/`insts_mut()`/`slots_mut()` 等受控访问器自动递增对应纪元（杜绝原地 pass 漏写 `bump_*` 导致读取过期 `DomTree`），并在 `KFRC_VERIFY=1` 模式下对缓存命中执行一次全量重算交叉比对。
+- `def_epoch` / `mem_epoch` / `slot_epoch` / `heap_epoch: u32`：指令/内存/槽位/堆操作变更时递增，控制 `EscapeState`、`AliasAnalysis`、`FactLattice` 及 `dse`/`store_coalesce`/`memcpy_opt` 跳过判定；
+- **防静默失效护栏**：将 `FunctionData` 的底层 `InstTable`（封装 `insts`/`tys`/`facts` 平行数组）与 `blocks`/`slots` 设为私有，仅经 `blocks_mut()`/`insts_mut()`/`slots_mut()` 自动递增对应纪元，并在 `KFRC_VERIFY=1` 模式下对缓存命中执行全量重算交叉比对；
+- **消除热路径非确定性 SipHash 与重复工具**：将 [devirt.rs:20](../../../crates/kfrc-cfg-opt/src/devirt.rs#L20)、[slp.rs:16](../../../crates/kfrc-cfg-opt/src/slp.rs#L16)、[fsched.rs:17](../../../crates/kfrc-cfg-opt/src/fsched.rs#L17)、[loop_ext.rs:15](../../../crates/kfrc-cfg-opt/src/loop_ext.rs#L15)、[module_opt.rs:16](../../../crates/kfrc-cfg-opt/src/module_opt.rs#L16) 中的 `std::collections::{HashMap, HashSet}` 全部统一替换为零随机种子的 `kfrc_body::fx_hash`；将重复的 `const_scalar_of`、`for_each_term_operand`、`peel_copy_cast`、`trace_base_offset` 收口至唯一真值源，并将 `forward/*` 5 处 `too_many_arguments` 散参数收敛进 `CopyingContext`。
 
 **`InliningReducer` 递归重入语义说明**：
 - `InliningReducer` 并非简单的线性管道第 1 级——当展开多块 callee 时，它会**递归驱动整套 `CopyingPhase` + Reducer 栈**（`BranchElim` / `LoadElim` / `InstSimplify` / `GVN` 与受深度限制的嵌套内联），并沿用 [forward/mod.rs:279](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L279) 的 `block_tail` 映射与块级作用域栈，确保 callee 内部控制流（菱形/循环）不会污染外层 `MemCache` / `ScopedGvnTable` / `ScopedFacts`。
@@ -38,17 +39,18 @@ flowchart LR
 ### 1.2 桶 2：`Canonicalize`（单调规范化，零启发式，永远有益）
 
 所有规范化 Reducer 均保证**结果严格更小或更精确，绝不引入代码膨胀或策略分支**：
-1. **`InstSimplifyReducer`**（拆分自 `forward/reduce.rs` + `algebra.rs` + `idioms.rs`）：常量/代数/位运算折叠、`Dead-Overflow Downgrade`、`DemandedBits`、单用 `VecSplat`/`VecBinOp` 恒等归约；
+1. **`InstSimplifyReducer`**（拆分自 `forward/reduce.rs` + `algebra.rs` + `idioms.rs`）：常量/代数/位运算折叠、`Dead-Overflow Downgrade`、`DemandedBits`、`endian` 读合并、单用 `VecUnary`/`VecBinOp` 恒等归约；
 2. **`BranchElimReducer`**（拆分自 `forward/cfg_simplify.rs`）：空块穿透、`KnownVariant` 穿透、无符号区间折叠 `(x - lo) <= (hi - lo)`、菱形分支化简、不可达臂剪枝；
-3. **`LoadElimReducer`**（拆分自 `forward/path_mem.rs` + `memcpyopt/`）：基于 `AliasDomain` 的支配树作用域 `MemCache`（含多前驱交集继承与 `mem_access_bytes` 32B/64B 精确失效区间）；
-4. **`ValueNumberingReducer`**：支配树作用域 GVN，自动覆盖所有 `is_pure_for_gvn() == true` 的 `VecUnary`/`VecBinOp`/`VecSplat`/`VecBitmask`（合并重复 `VecSplat(0x0f)` 等 AVX2 常量广播）；
-5. **双点 SROA**（见 §2）；
-6. **紧上限常量小循环完全展开**（见 §3）。
+3. **`LoadElimReducer`**（拆分自 `forward/path_mem.rs`）：基于 `AliasDomain` 的支配树作用域 `MemCache`（含多前驱交集继承与 `mem_access_bytes` 32B/64B 精确失效区间）；
+4. **`ValueNumberingReducer`**：支配树作用域 GVN，自动覆盖所有 `is_pure_for_gvn() == true` 的 `VecUnary`/`VecBinOp`/`VecOp3`（合并重复 `VecUnary(Splat8)` 等 AVX2 常量广播）；
+5. **3 合 1 `reducers/dse.rs`**：合并原 `run_dead_slot_write_dse`、`abi.rs::eliminate_dead_local_slot_stores`（统一为 S-IR/L-IR 共用 `dead_slot_dse` 且清零 `slot.size = 0`）与 `run_straight_line_overwrite_dse`；
+6. **3 合 1 `reducers/store_coalesce.rs`**：单趟块内连续写窗口扫描，统一覆盖常量写合并、同字节广播写（吸收 `run_splat_store_coalesce`）、Copy-Pair 合并与端序写合并；
+7. **双点 SROA**（见 §2）与 **紧上限常量小循环完全展开**（见 §3）。
 
 ### 1.3 桶 3：`Cost-Guided Transforms`（全中端仅 2 处做体积/速度权衡）
 
 1. **`policy::InlinePolicy`**（见 §4）：独立于 `InliningReducer` 机制，全部内联策略集中于此；
-2. **`loops::LoopOptimizer`**：仅在 `HotLoop` Tier 执行 `Rotate → LICM → BCE → Unroll → AutoVec / SLP / Idiom`。因 `Vec*` 已是一等 SSA 且复用 `Load`/`Store`，标准 `licm_bce.rs` 自动覆盖 AVX2 常量广播与 `.rodata` 只读掩码外提。
+2. **`loops::LoopOptimizer`**：仅在 `HotLoop` Tier 执行 `Rotate → BCE/LICM → Promote(标量+向量) → Rotate2 → Idiom → AutoVec → 2入口 LoopSpineCloner(FullUnrollOrPeel / RuntimeUnroll) → Bump`。因 `Vec*` 已是一等 SSA 且复用 `Load`/`Store`，标准 `licm_bce.rs` 自动覆盖 AVX2 常量广播与 `.rodata` 只读掩码外提；同时**移除生产路径中仅由 1 个单测消费的死统计扫描 `analyze_guardless_vectorizable_loops`**（[loops/mod.rs:194](../../../crates/kfrc-cfg-opt/src/loops/mod.rs#L194)），并将 `heapfwd`/`perceus`/`heap2stack` 冻结收口到独立 `loops/heap_opt.rs`（`HAS_HEAP_OPS` O(1) 门控）。
 
 ---
 
@@ -89,7 +91,7 @@ flowchart LR
 
 ## 4. `policy::InlinePolicy`：完整硬护栏 + 预测总大小连续代价模型（Stage 6）
 
-将 [forward/mod.rs:528-861](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L528-L861) 中十余个互相覆盖的布尔开关整体抽离到 `kfrc-cfg2-opt::policy::inline`，严格分为 **3 个顺序阶段**：
+将 [forward/mod.rs:528-861](../../../crates/kfrc-cfg-opt/src/forward/mod.rs#L528-L861) 中十余个互相覆盖的布尔开关整体抽离到 `kfrc-cfg-opt::policy::inline`，严格分为 **3 个顺序阶段**：
 
 ### 4.1 阶段 A：硬安全护栏（置于代价模型之前，任何数值不可覆盖！）
 
