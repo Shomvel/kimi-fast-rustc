@@ -4,6 +4,7 @@ pub mod encode;
 pub mod isel;
 pub mod regalloc;
 pub mod runtime;
+pub mod wimmer;
 
 use kfrc_body::EncodedFunction;
 

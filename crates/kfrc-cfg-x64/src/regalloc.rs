@@ -56,7 +56,35 @@ struct Interval {
 
 /// Allocate physical x86-64 registers in place on `mfunc`, rewriting all `Reg::Virt`
 /// operands into `Reg::Phys` and expanding `ParallelCopy` / `Call` / `Div` constraints.
+///
+/// Uses Forge's Wimmer live-range splitting SSA allocator by default (Issue #29 Part 1.1).
+/// Set `KFRC_REGALLOC=legacy` to force the legacy non-splitting allocator for A/B benchmarking.
 pub fn allocate_registers(mfunc: &mut MFunc) -> RegAllocStats {
+    static USE_LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_legacy = *USE_LEGACY.get_or_init(|| {
+        std::env::var("KFRC_REGALLOC")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("legacy") || v == "0")
+    });
+    if !use_legacy {
+        let mut cloned = mfunc.clone();
+        match crate::wimmer::bridge::allocate_registers_wimmer(&mut cloned) {
+            Ok(stats) => {
+                *mfunc = cloned;
+                return stats;
+            }
+            Err(_err) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "kfrc-cfg-x64: wimmer regalloc fallback on `{}`: {_err}",
+                    mfunc.symbol
+                );
+            }
+        }
+    }
+    allocate_registers_legacy(mfunc)
+}
+
+fn allocate_registers_legacy(mfunc: &mut MFunc) -> RegAllocStats {
     coalesce_block_parallel_copies(mfunc);
     let n_vregs = mfunc.vreg_count as usize;
     let n_blocks = mfunc.blocks.len();
@@ -1597,7 +1625,7 @@ fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
 /// intra-block spill reloads to registers, many spill stores become completely dead (0 remaining
 /// reads on any reachable path, or overwritten before any read). Removing them directly eliminates
 /// Store-Queue saturation in high-pressure loops (e.g. `base64`, `semver`, `ryu`).
-fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
+pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
     let n_blocks = mfunc.blocks.len();
     let n_spills = spill_offsets.len();
     if n_blocks == 0 || n_spills == 0 {
@@ -1856,7 +1884,7 @@ fn eliminate_dead_spill_stores(mfunc: &mut MFunc, spill_offsets: &[i32]) {
 /// 1. For 0-epilogue leaf functions (`total_frame_bytes == 0 && used_callee_saved.is_empty() && !has_calls`),
 ///    replace `Jmp { target: ret_blk }` where `ret_blk` is `[Ret]` (1B) directly with `Ret`!
 /// 2. Merge byte-identical physical tail blocks (`Trap`, `Ret`, `TailCallDirect`, `Jmp` up to 10 insts).
-fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
+pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     let zero_epilogue = mfunc.total_frame_bytes == 0
         && mfunc.used_callee_saved.is_empty()
         && !mfunc.has_calls;
@@ -2317,7 +2345,7 @@ fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
 /// Fast local physical-register peephole after allocation:
 /// removes redundant `mov a, a`, `mov a, b; mov b, a`, duplicate `mov`, and folds
 /// `mov_imm/lea_sym/load %tmp; mov %tmp, %dst` when `%tmp` is a scratch or dead right before `Call`.
-fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_frame: bool) {
+pub(crate) fn peephole_phys_block(insts: &mut Vec<MInst>, r10_is_scratch: bool, rbp_is_frame: bool) {
     let is_scratch = |r: Reg| -> bool {
         r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
     };
