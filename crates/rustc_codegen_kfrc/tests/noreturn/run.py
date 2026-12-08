@@ -42,7 +42,7 @@ for arm in ["llvm", "kfrc"]:
     backend_flags = [] if arm == "llvm" else ["-Zcodegen-backend=" + str(backend)]
     run(folder, "library", [*rustc, *flags, *backend_flags, "--crate-type=rlib",
         "--crate-name=noreturn_representation", str(here / "library.rs"), "--out-dir=" + str(folder)],
-        run_env=dict(env, KFRC_VERIFY="full", KFRC_CRANELIFT_VERIFY="1", KFRC_SPECIALIZATION_STATS="1"))
+        run_env=dict(env, KFRC_VERIFY="1"))
     library = folder / "libnoreturn_representation.rlib"
     run(folder, "driver", [*rustc, *flags, str(here / "driver.rs"),
         "--extern=noreturn_representation=" + str(library), "-o", str(folder / "driver")])

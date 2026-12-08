@@ -1,0 +1,18 @@
+//! `kfrc-cfg-ir`: Target-independent semantic CFG-SSA IR core.
+//!
+//! Owns the flat 16B RPO instruction arena (`ir`), static alias domains (`alias`),
+//! `kfrc-body` → S-IR builder (`build`), interprocedural summaries & `CodeCache` (`summary`),
+//! layout/ABI lowering (`abi`), verifier (`verify`), reference interpreter (`eval`),
+//! text dumper (`dump`), and shared diagnostic switches (`pass_env`).
+
+pub mod abi;
+pub mod alias;
+pub mod build;
+pub mod dump;
+pub mod eval;
+pub mod ir;
+pub mod pass_env;
+pub mod summary;
+pub mod verify;
+
+pub use pass_env::PassEnv;

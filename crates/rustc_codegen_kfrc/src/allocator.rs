@@ -3,8 +3,8 @@
 //! Custom global allocator implementations are already emitted as mono items.
 //! Only rustc's requested default allocator/error-handler methods need wrappers.
 
+use kfrc_body::{CodeRelocation, CodeRelocationKind, EncodedFunction};
 use kfrc_object::{ObjectFunction, SymbolBinding};
-use kfrc_x86::{MachineFunction, MachineInstr};
 use rustc_ast::expand::allocator::{NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name};
 use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_contents};
 use rustc_codegen_ssa::{CompiledModule, ModuleKind};
@@ -20,18 +20,33 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
     for method in allocator_shim_contents(tcx, kind) {
         let name = mangle_internal_symbol(tcx, &global_fn_name(method.name));
         let target = mangle_internal_symbol(tcx, &default_fn_name(method.name));
-        let mut function = MachineFunction::new(name);
-        function.symbols.push(target);
-        // Every allocator input is a usize/pointer (Layout is two usizes),
-        // and every allocator return is a pointer, unit, or never. Passing
-        // the argument registers unchanged exactly preserves that ABI.
-        function.instructions = vec![MachineInstr::Call { target: 0 }, MachineInstr::Ret];
-        functions.push(shim(tcx, &function));
+        // Tail-jump (`jmp rel32`) forwards all SysV argument registers and preserves
+        // 16-byte stack alignment for the callee with zero frame overhead.
+        functions.push(ObjectFunction {
+            function: EncodedFunction {
+                symbol: name,
+                bytes: vec![0xe9, 0x00, 0x00, 0x00, 0x00],
+                align: 16,
+                relocations: vec![CodeRelocation {
+                    offset: 1,
+                    target,
+                    addend: -4,
+                    kind: CodeRelocationKind::Call,
+                }],
+            },
+            binding: SymbolBinding::Global { hidden: true },
+        });
     }
 
-    let mut marker = MachineFunction::new(mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE));
-    marker.instructions.push(MachineInstr::Ret);
-    functions.push(shim(tcx, &marker));
+    functions.push(ObjectFunction {
+        function: EncodedFunction {
+            symbol: mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE),
+            bytes: vec![0xc3], // ret
+            align: 16,
+            relocations: Vec::new(),
+        },
+        binding: SymbolBinding::Global { hidden: true },
+    });
 
     let name = CodegenUnitNameBuilder::new(tcx)
         .build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"))
@@ -58,13 +73,4 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
         llvm_ir: None,
         links_from_incr_cache: Vec::new(),
     })
-}
-
-/// A hidden global symbol with the hand-assembled forwarding code.
-fn shim(tcx: TyCtxt<'_>, function: &MachineFunction) -> ObjectFunction {
-    ObjectFunction {
-        function: crate::machine::encode(function)
-            .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: allocator shim: {error}"))),
-        binding: SymbolBinding::Global { hidden: true },
-    }
 }

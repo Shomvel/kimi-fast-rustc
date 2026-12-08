@@ -5,7 +5,7 @@
 //! projections, and call targets are resolved to concrete instances whose
 //! linker symbols and `PassMode`s come from rustc (so mixed linking with
 //! rustc-compiled std is ABI-correct). Types are recorded with rustc's
-//! layouts into the Body's `RecordedTypes`; the SoN never sees `Ty<'tcx>`.
+//! layouts into the Body's `RecordedTypes`; `kfrc-cfg` never sees `Ty<'tcx>`.
 //!
 //! This converter is throwaway PoC code: what it cannot express is a gap in
 //! the Body contract, recorded rather than worked around.
@@ -22,7 +22,6 @@ use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
 
 mod calls;
 mod casts;
-pub mod definition;
 mod intrinsics;
 mod places;
 mod rvalues;

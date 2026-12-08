@@ -1,6 +1,4 @@
-//! Opt-in `KFRC_BACKEND=cfg` pipeline driving `kfrc-cfg` directly from rustc MIR.
-//!
-//! Bypasses Sea-of-Nodes (`kfrc-son`) and Cranelift (`kfrc-cranelift`) completely:
+//! CFG-SSA codegen pipeline driving `kfrc-cfg` directly from rustc MIR:
 //! `rustc MIR -> kfrc_body::Body -> parallel kfrc-cfg (flat RPO CFG-SSA + fused opt + direct x86-64)
 //!   -> live-relocation dead internal function pruning -> kfrc-object (ELF)`.
 
@@ -27,8 +25,8 @@ use crate::{
 };
 
 enum RuntimeSpec {
-    Atomic(kfrc_cranelift::AtomicOperation, u8, bool),
-    Volatile(kfrc_cranelift::VolatileOperation, u8, bool),
+    Atomic(kfrc_cfg::runtime::AtomicOperation, u8, bool),
+    Volatile(kfrc_cfg::runtime::VolatileOperation, u8, bool),
     VolatileCopy,
     Clmul,
 }
@@ -56,7 +54,7 @@ struct AsyncCfgJob {
     hint_inline_symbols: HashSet<String>,
     target_feature_masks: HashMap<String, u32>,
     root_symbols: BTreeSet<String>,
-    adapters: BTreeMap<String, crate::machine::CompiledFunction>,
+    adapters: BTreeMap<String, crate::shell_entry::CompiledFunction>,
     all_data: HashMap<String, kfrc_body::DataObject>,
     data_order: Vec<String>,
 }
@@ -106,17 +104,17 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let mut exact_atomic_symbols: HashMap<String, kfrc_cfg::ir::AtomicCallKind> =
         HashMap::default();
     exact_atomic_symbols.insert(
-        crate::atomic::symbol(tcx, kfrc_cranelift::AtomicOperation::Fence, 64, false),
+        crate::atomic::symbol(tcx, kfrc_cfg::runtime::AtomicOperation::Fence, 64, false),
         kfrc_cfg::ir::AtomicCallKind::Fence,
     );
     for (bits, bytes) in [(8u8, 1u8), (16, 2), (32, 4), (64, 8)] {
         for signed in [false, true] {
             exact_atomic_symbols.insert(
-                crate::atomic::symbol(tcx, kfrc_cranelift::AtomicOperation::Load, bits, signed),
+                crate::atomic::symbol(tcx, kfrc_cfg::runtime::AtomicOperation::Load, bits, signed),
                 kfrc_cfg::ir::AtomicCallKind::Load { bytes, signed },
             );
             exact_atomic_symbols.insert(
-                crate::atomic::symbol(tcx, kfrc_cranelift::AtomicOperation::Store, bits, signed),
+                crate::atomic::symbol(tcx, kfrc_cfg::runtime::AtomicOperation::Store, bits, signed),
                 kfrc_cfg::ir::AtomicCallKind::Store {
                     bytes,
                     seq_cst: true,
@@ -393,10 +391,11 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     // main thread so the entire optimization, codegen, and object emission pipeline can run on a
     // background coordinator thread in parallel with `rustc`'s `.rmeta` encoding!
     let mut runtime_specs: Vec<(String, RuntimeSpec)> = Vec::with_capacity(128);
-    for &operation in kfrc_cranelift::AtomicOperation::ALL {
+    for &operation in kfrc_cfg::runtime::AtomicOperation::ALL {
         for bits in [8u8, 16, 32, 64] {
             for signed in [false, true] {
-                if operation == kfrc_cranelift::AtomicOperation::Fence && (bits != 64 || signed) {
+                if operation == kfrc_cfg::runtime::AtomicOperation::Fence && (bits != 64 || signed)
+                {
                     continue;
                 }
                 let sym = crate::atomic::symbol(tcx, operation, bits, signed);
@@ -404,7 +403,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
             }
         }
     }
-    for &operation in kfrc_cranelift::VolatileOperation::ALL {
+    for &operation in kfrc_cfg::runtime::VolatileOperation::ALL {
         for bits in [8u8, 16, 32, 64] {
             for signed in [false, true] {
                 let sym = crate::volatile::symbol(tcx, operation, bits, signed);
@@ -1264,16 +1263,15 @@ fn finish_cfg_codegen(
             {
                 let func = match spec {
                     RuntimeSpec::Atomic(operation, bits, signed) => {
-                        crate::machine::atomic_runtime(&sym, operation, bits, signed)
+                        kfrc_cfg::runtime::lower_atomic_runtime(&sym, operation, bits, signed)
                             .map_err(|e| format!("kfrc-cfg: atomic runtime {sym}: {e}"))?
                     }
                     RuntimeSpec::Volatile(operation, bits, signed) => {
-                        crate::machine::volatile_runtime(&sym, operation, bits, signed)
+                        kfrc_cfg::runtime::lower_volatile_runtime(&sym, operation, bits, signed)
                             .map_err(|e| format!("kfrc-cfg: volatile runtime {sym}: {e}"))?
                     }
-                    RuntimeSpec::VolatileCopy => crate::machine::volatile_copy_runtime(&sym)
-                        .map_err(|e| format!("kfrc-cfg: volatile copy runtime {sym}: {e}"))?,
-                    RuntimeSpec::Clmul => kfrc_cranelift::lower_clmul_u64(&sym),
+                    RuntimeSpec::VolatileCopy => kfrc_cfg::runtime::lower_volatile_copy(&sym),
+                    RuntimeSpec::Clmul => kfrc_cfg::runtime::lower_clmul_u64(&sym),
                 };
                 encoded_map.insert(sym.clone(), func);
                 internal_symbols.insert(sym.clone());

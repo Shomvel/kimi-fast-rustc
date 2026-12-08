@@ -202,8 +202,7 @@ impl<'tcx> Converter<'tcx> {
             // + AVX-SSE transition stalls inside `httparse`'s AVX2 loop!). Note: the caller may
             // be an `#[inline(always)]` helper (like `httparse::match_header_value_char_32_avx`)
             // that inherits `avx2` from its caller, while the callee itself IS `avx2`-gated.
-            if self.is_cfg_backend()
-                && let Some(cont_bb) = target.as_ref().map(block)
+            if let Some(cont_bb) = target.as_ref().map(block)
                 && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
                 && self.tcx.def_path_str(instance.def_id()).contains("arch::")
             {

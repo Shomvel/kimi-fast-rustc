@@ -236,10 +236,6 @@ impl WorkPool {
         }
     }
 
-    pub(crate) fn threads(&self) -> usize {
-        self.limit
-    }
-
     /// Execute one shared parallel closure across the caller and all admitted
     /// persistent workers. Blocks until every worker finishes the epoch.
     pub(crate) fn run_epoch(&self, task: EpochTask) {

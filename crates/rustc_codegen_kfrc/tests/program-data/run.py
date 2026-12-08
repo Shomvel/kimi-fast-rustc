@@ -80,9 +80,7 @@ for arm, cgus in [("llvm", 16), ("kfrc-cgu1", 1), ("kfrc-cgu16", 16)]:
     folder = work / arm
     folder.mkdir()
     backend_flags = [] if arm == "llvm" else ["-Zcodegen-backend=" + str(backend)]
-    library_env = dict(env, KFRC_VERIFY="full", KFRC_CRANELIFT_VERIFY="1")
-    if arm != "llvm":
-        library_env["KFRC_CGSCC_STATS"] = "1"
+    library_env = dict(env, KFRC_VERIFY="1")
     for name, source in [("program_shared", "shared.rs"), ("program_left", "branch.rs"),
                          ("program_right", "branch.rs")]:
         command = [*rustc, *flags, *backend_flags, "-Ccodegen-units=" + str(cgus),

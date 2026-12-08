@@ -1,34 +1,32 @@
-//! `kfrc-cfg`: First-principles semantic CFG-SSA Rust backend (fusing Issue #24).
-//!
-//! Architecture summary:
-//! - **Flat RPO CFG-SSA + Block Arguments** (`ir.rs`): 16-byte fixed `InstRec`, no
-//!   bidirectional use-lists (1-byte saturating refcount), zero Sea-of-Nodes scheduling tax.
-//! - **Value-First Rust Semantics + O(1) Static Alias Domains** (`alias.rs`, `build.rs`):
-//!   Aggregates, enums, and slices stay first-class SSA values; borrowck provenance maps to
-//!   1-byte `AliasDomain` + flow-sensitive per-block `EscapeState` bitsets.
-//! - **Unified Combined Optimistic Lattice + Double-Buffered Fused Forward Reducer**
-//!   (`opt/lattice.rs`, `opt/forward.rs`): Joint SCCP/Range/KnownBits/Enum-Variant-Mask +
-//!   on-the-fly partial-evaluation inlining + scoped dominator GVN + alias-domain forwarding +
-//!   cold tailmerge + linear DCE.
-//! - **Hot-Loop-Only Beyond-O3 Quartet** (`opt/loops.rs`): Semantic BCE, Alias-Domain LICM,
-//!   Guardless SIMD vectorization proof, and Ownership Heap-to-Stack Elision + Perceus
-//!   in-place heap reuse.
-//! - **Tracked Query Closure (F14) + Shape Polymorphism + CodeCache** (`summary.rs`, `abi.rs`).
-//! - **Direct Native x86-64 Machine Layer** (`codegen/`): Hot/Cold `FuncTier` selection,
-//!   cold-path block reordering, custom internal ABI (`InternalFast` / `DualChannelResult`),
-//!   tiered linear-scan / loop-weighted rematerializing RegAlloc, and direct ELF-ready
-//!   binary encoding with zero Cranelift/LLVM middle layer.
+//! `kfrc-cfg`: Thin facade combining the 3-layer semantic CFG-SSA Rust backend:
+//! - [`kfrc_cfg_ir`] (`ir`, `alias`, `build`, `summary`, `abi`, `verify`, `eval`, `dump`, `PassEnv`):
+//!   target-independent flat 16B RPO CFG-SSA IR core and layout/ABI lowering.
+//! - [`kfrc_cfg_opt`] (`opt`): target-independent optimization passes (combined lattice,
+//!   fused forward reducer, idioms, memcpyopt, hot-loop quartet, i128 legalization).
+//! - [`kfrc_cfg_x64`] (`codegen`, `runtime`): direct native x86-64 instruction selection,
+//!   register allocation, binary encoding, and runtime stubs.
 
-pub mod abi;
-pub mod alias;
-pub mod build;
-pub mod codegen;
-pub mod dump;
-pub mod eval;
-pub mod ir;
-pub mod opt;
-pub mod summary;
-pub mod verify;
+pub use kfrc_cfg_ir::{PassEnv, alias, build, dump, eval, ir, summary, verify};
+pub use kfrc_cfg_opt as opt;
+pub use kfrc_cfg_x64 as codegen;
+pub use kfrc_cfg_x64::runtime;
+
+/// Layout and calling-convention lowering with post-layout CFG cleanup wired to `kfrc-cfg-opt`.
+pub mod abi {
+    pub use kfrc_cfg_ir::abi::*;
+
+    /// Lower semantic S-IR into layout-explicit L-IR and run `kfrc_cfg_opt::forward::cleanup_layout_cfg`.
+    pub fn lower_layout(
+        func: &mut kfrc_cfg_ir::ir::Function,
+        summaries: &kfrc_body::fx_hash::HashMap<String, kfrc_cfg_ir::summary::FunctionSummary>,
+    ) -> kfrc_cfg_ir::summary::QueryDeps {
+        kfrc_cfg_ir::abi::lower_layout_with_cleanup(
+            func,
+            summaries,
+            kfrc_cfg_opt::forward::cleanup_layout_cfg,
+        )
+    }
+}
 
 use std::fmt;
 

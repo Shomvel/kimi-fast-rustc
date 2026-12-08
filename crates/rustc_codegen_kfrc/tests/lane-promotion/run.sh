@@ -39,7 +39,7 @@ for arm in "${arms[@]}"; do
         if [ "$arm" = control ]; then selected=$control; fi
         backend_flags=(-Zcodegen-backend="$selected")
     fi
-    run "$arm-library" "${clean[@]}" KFRC_MACHINE=cranelift KFRC_CRANELIFT_VERIFY=1 \
+    run "$arm-library" "${clean[@]}" \
         rustc +"$toolchain" "${flags[@]}" "${backend_flags[@]}" \
         --crate-type=rlib --crate-name=lane_promotion "$here/library.rs" --out-dir="$work/$arm"
     run "$arm-driver" "${clean[@]}" rustc +"$toolchain" "${flags[@]}" "$here/driver.rs" \

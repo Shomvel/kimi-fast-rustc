@@ -2,13 +2,9 @@
 
 `kfrc` is an experimental Rust compiler backend. The pinned rustc 1.94.1 frontend
 provides typed MIR; the backend retains Rust aggregate, variant, pointer and
-memory semantics, then explicitly lowers to x86-64 SysV and ELF objects.
-Semantic IR is the sole production pipeline. There is no function-level LLVM fallback.
-
-Eligible generic definitions now enter an immutable R graph once and specialize
-on demand. Remaining constructs enter semantic S through concrete typed input;
-coverage is reported explicitly. Answer-key deduplication and incremental caches
-are still in progress.
+memory semantics in a flat CFG-SSA IR (`kfrc-cfg`), then lowers directly to
+x86-64 SysV machine code and ELF objects (`kfrc-object`).
+`kfrc-cfg` is the sole production pipeline. There is no function-level LLVM fallback.
 Supported scope and measured results are recorded in
 [scope](docs/plan/poc/scope.md) and [semantic status](docs/plan/poc/semantic-ir-status.md).
 Passing correctness tests does not establish LLVM performance parity.
@@ -40,28 +36,22 @@ entry to a second compiler IR. Its historical benchmark results remain in eviden
 ## Implementation
 
 ```text
-rustc definition MIR → semantic R graph → demand-driven specialization → S
-rustc concrete MIR → Typed Body → semantic S graph
-  → aggregate/variant/scalar rules, memory promotion, semantic inlining
-  → explicit layout L graph → byte storage / ABI lanes → Cranelift → ELF
+rustc concrete MIR → Typed Body (`kfrc-body`) → flat RPO CFG-SSA (`kfrc-cfg`)
+  → combined lattice + fused forward optimization + loop/SIMD/memcpyopt passes
+  → direct x86-64 isel, regalloc & binary encoding → ELF (`kfrc-object`)
 ```
 
 `crates/kfrc-body` owns frontend-neutral typed input and type facts;
-`crates/kfrc-son` owns the semantic graph, verifier, interpreter and transforms;
-`crates/kfrc-cranelift` owns the default machine layer: storage and ABI lanes,
-then Cranelift optimization, instruction selection, register allocation and
-encoding. `crates/kfrc-object` writes ELF. `KFRC_MACHINE=x86` selects the
-original machine layer for differential validation.
-The rustc shell links rustc-private APIs. The separate LLVM profiling wrapper
-also links them to measure the unchanged reference backend; it is not a kfrc
-code-generation fallback.
-R/S/L are stages of the same IR design, not alternative compiler pipelines.
-The [representation contract](docs/design/ir/representation.md) keeps whole
-ABI values as bytes and gives indirect results their final destination.
-Crate-wide [program data](docs/design/ir/program-data.md) separates optimizer
-visibility from CGU placement. A single prepared body supplies inlining and
-emission; [residual pricing](docs/design/ir/inline-residual-cost.md) replaces
-semantic node-count profitability in the default backend.
+`crates/kfrc-cfg-ir` owns the target-independent semantic CFG-SSA IR, verifier,
+interpreter, summaries, and layout/ABI lowering; `crates/kfrc-cfg-opt` owns the
+target-independent optimization pipeline; `crates/kfrc-cfg-x64` owns direct
+native x86-64 instruction selection, register allocation, binary encoding, and
+runtime stubs; `crates/kfrc-cfg` is the thin facade combining the three layers;
+`crates/kfrc-object` writes ELF relocatable objects.
+`crates/rustc_codegen_kfrc` links rustc-private APIs to drive `kfrc-cfg` as a
+`-Zcodegen-backend` plugin. The separate LLVM profiling wrapper
+(`crates/rustc_codegen_llvm_profile`) also links them to measure the unchanged
+reference backend; it is not a kfrc code-generation fallback.
 
 The implementation work follows the concrete programs and findings in
 [W01–W10](docs/research/walkthroughs/README.md). The goal is to avoid creating

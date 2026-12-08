@@ -7,12 +7,13 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use kfrc_cfg::opt::OptConfig;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::mir;
 use rustc_middle::mir::mono::MonoItem;
 use rustc_middle::ty::{self, Instance, TyCtxt};
 
-use crate::{codegen, constants, definitions, permissions, shell_entry};
+use crate::{constants, convert, shell_entry};
 
 pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
     let name = tcx.crate_name(LOCAL_CRATE);
@@ -28,12 +29,21 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
     });
     let mut record =
         |kind: &str, symbol: &str, item: &str, status: &str, message: &str| {
-            writeln!(report,
-            "{{\"kind\":{},\"crate\":{},\"symbol\":{},\"item\":{},\"status\":{},\"message\":{}}}",
-            json(kind), json(name.as_str()), json(symbol), json(item), json(status), json(message)
-        ).and_then(|()| report.flush()).unwrap_or_else(|error| {
-            tcx.dcx().fatal(format!("kfrc survey: writing report: {error}"))
-        });
+            writeln!(
+                report,
+                "{{\"kind\":{},\"crate\":{},\"symbol\":{},\"item\":{},\"status\":{},\"message\":{}}}",
+                json(kind),
+                json(name.as_str()),
+                json(symbol),
+                json(item),
+                json(status),
+                json(message)
+            )
+            .and_then(|()| report.flush())
+            .unwrap_or_else(|error| {
+                tcx.dcx()
+                    .fatal(format!("kfrc survey: writing report: {error}"))
+            });
         };
     record(
         "begin",
@@ -53,10 +63,6 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
             None
         }
     };
-    let mut definitions = definitions::Definitions::default();
-    let mut permissions = permissions::PermissionTotals::default();
-    let empty = codegen::CrateGraphs::default();
-    let provider = codegen::CrateProvider { all: &empty };
     let mut seen = BTreeSet::new();
     let mut total = usize::from(entry_failed);
     let mut failures = usize::from(entry_failed);
@@ -101,22 +107,14 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
                                 );
                             }
                         }
-                        rustc_middle::ty::print::with_no_trimmed_paths!(
-                            crate::try_prepare_instance_input(
-                                tcx,
-                                instance,
-                                &mut definitions,
-                                &mut permissions
-                            )
-                        )
-                        .and_then(|job| {
-                            // Only the owned graph pipeline is isolated: it
-                            // cannot poison rustc queries or the shared R cache.
-                            // Do not catch fatal rustc diagnostics/conversion.
+                        rustc_middle::ty::print::with_no_trimmed_paths!(convert::convert_instance(
+                            tcx, instance
+                        ))
+                        .and_then(|body| {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                codegen::prepare_graph(job).and_then(|graph| {
-                                    codegen::compile_function(graph, &provider, true)
-                                })
+                                kfrc_cfg::compile_body(&body, OptConfig::default())
+                                    .map(|_| ())
+                                    .map_err(|error| error.to_string())
                             }))
                             .unwrap_or_else(|payload| {
                                 let message = payload
@@ -124,16 +122,9 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
                                     .map(String::as_str)
                                     .or_else(|| payload.downcast_ref::<&str>().copied())
                                     .unwrap_or("non-string panic payload");
-                                Err(codegen::CompileError {
-                                    symbol: symbol.clone(),
-                                    message: format!(
-                                        "compiler panic in owned graph pipeline: {message}"
-                                    ),
-                                })
+                                Err(format!("compiler panic in kfrc-cfg pipeline: {message}"))
                             })
                         })
-                        .map(|_| ())
-                        .map_err(|error| error.message)
                     };
                     ("function", symbol, label, result)
                 }

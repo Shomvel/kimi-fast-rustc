@@ -2,7 +2,7 @@
 //! `TypeOracle` seam (`docs/plan/poc/architecture.md`).
 //!
 //! Producers: the PoC's MIR → Body converter (in `rustc_codegen_kfrc`) and,
-//! later, kfrc's own front end. Consumers: the SoN builder in `kfrc-son`.
+//! later, kfrc's own front end. Consumers: the CFG-SSA builder in `kfrc-cfg`.
 //! Nothing here depends on rustc; types are `TyId`s answered by a
 //! `TypeOracle`.
 

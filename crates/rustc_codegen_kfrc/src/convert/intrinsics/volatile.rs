@@ -3,7 +3,7 @@ use kfrc_body::{
     BlockId, Callee, CastKind, Constant, ConstantKind, FunctionAbi, LocalDecl, Mutability, Operand,
     PassMode, Place, Rvalue, StatementKind, Terminator, UnwindAction,
 };
-use kfrc_cranelift::VolatileOperation;
+use kfrc_cfg::runtime::VolatileOperation;
 use rustc_middle::ty::{self, Instance, Ty};
 
 pub(crate) fn volatile_operation_of_name(name: &str) -> Option<VolatileOperation> {
@@ -188,7 +188,7 @@ impl<'tcx> Converter<'tcx> {
 #[cfg(test)]
 mod tests {
     use super::volatile_operation_of_name;
-    use kfrc_cranelift::VolatileOperation;
+    use kfrc_cfg::runtime::VolatileOperation;
 
     #[test]
     fn maps_volatile_load_and_store_intrinsics() {

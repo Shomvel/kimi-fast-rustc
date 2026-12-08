@@ -3,7 +3,7 @@ use kfrc_body::{
     BlockId, Callee, Constant, ConstantKind, FunctionAbi, Operand, PassMode, Place, Terminator,
     UnwindAction,
 };
-use kfrc_cranelift::AtomicOperation;
+use kfrc_cfg::runtime::AtomicOperation;
 use rustc_middle::ty::{self, Instance};
 
 pub(crate) fn atomic_operation_of_name(name: &str) -> Option<AtomicOperation> {
@@ -95,7 +95,7 @@ impl<'tcx> Converter<'tcx> {
             (bits as u8, matches!(ty.kind(), ty::Int(_)))
         };
         let fn_ty = self.ty(self.tcx.types.unit);
-        let sym = if operation == AtomicOperation::Store && self.is_cfg_backend() {
+        let sym = if operation == AtomicOperation::Store {
             // `core::intrinsics::AtomicOrdering`: Relaxed=0, Release=1, Acquire=2, AcqRel=3, SeqCst=4.
             // Note: rustc represents enum const generics as `ValTree::Branch(&[ValTree::Leaf(discr)])`!
             // On x86-64 TSO, Relaxed/Release atomic stores need only an aligned `mov` (no `mfence`).
@@ -151,7 +151,7 @@ impl<'tcx> Converter<'tcx> {
 #[cfg(test)]
 mod tests {
     use super::atomic_operation_of_name;
-    use kfrc_cranelift::AtomicOperation;
+    use kfrc_cfg::runtime::AtomicOperation;
 
     #[test]
     fn maps_all_supported_atomic_intrinsics_including_bitwise_minmax_and_fences() {

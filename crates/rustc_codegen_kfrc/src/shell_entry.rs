@@ -1,21 +1,22 @@
 //! The platform entry point. This follows rustc's `main -> lang_start`
 //! contract, including runtime initialization and `Termination::report`.
 
-use crate::machine::CompiledFunction;
+use kfrc_body::{
+    BodyBuilder, CodeRelocation, CodeRelocationKind, ConstantKind, DataObject, EncodedFunction,
+    FunctionAbi, PassMode, RecordedTypes,
+};
 use kfrc_object::{ObjectFunction, SymbolBinding};
-use kfrc_x86::machine::x86::Operand;
-use kfrc_x86::{MachineFunction, MachineInstr, Reg};
 use rustc_hir::LangItem;
-use rustc_middle::ty::{self, Instance, TyCtxt};
+use rustc_middle::mir::{self, interpret::AllocId};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_session::config::EntryFnType;
 use rustc_span::DUMMY_SP;
-
-use kfrc_body::{BodyBuilder, ConstantKind, DataObject, FunctionAbi, PassMode, RecordedTypes};
-use rustc_middle::mir::{self, interpret::AllocId};
-use rustc_middle::ty::{Ty, TypingEnv};
 use rustc_span::def_id::DefId;
 
-/// The PoC implements the compiler-generated unit-main adapter in the shell.
+/// One emitted adapter function and the data objects it owns.
+pub(crate) type CompiledFunction = (EncodedFunction, Vec<DataObject>);
+
+/// The compiler-generated unit/ExitCode `main` adapter in the shell.
 /// The process runtime itself remains the real `std::rt::lang_start_internal`.
 /// Vtable bytes and method symbols are rustc's recorded answers, rather than
 /// a second, hard-coded trait-object layout.
@@ -149,13 +150,8 @@ impl<'tcx> UnitEntryPlan<'tcx> {
         tcx: TyCtxt<'tcx>,
         instance: Instance<'tcx>,
     ) -> Option<CompiledFunction> {
-        let encode = |function: MachineFunction| {
-            crate::machine::encode(&function)
-                .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: unit entry: {error}")))
-        };
         if instance == self.start {
-            let (function, data) = self.compile_start(tcx);
-            return Some((encode(function), data));
+            return Some(self.compile_start(tcx));
         }
         let is_closure = instance.def_id() == self.closure
             || instance.args.iter().any(|arg| {
@@ -175,7 +171,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                 tcx.dcx()
                     .fatal(format!("kfrc: unit entry closure ABI: {error:?}"))
             });
-        let mut function = MachineFunction::new(symbol);
+        let mut bytes = Vec::with_capacity(24);
         if abi.ret.layout.ty.is_unit() {
             // The capture is a function pointer, so its drop glue is empty.
             if !matches!(instance.def, ty::InstanceKind::DropGlue(..)) {
@@ -183,7 +179,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                     "kfrc: unsupported unit entry closure helper `{instance}`"
                 ));
             }
-            function.instructions.push(MachineInstr::Ret);
+            bytes.push(0xc3); // ret
         } else {
             if abi.ret.layout.ty != tcx.types.i32
                 || abi.args.is_empty()
@@ -201,47 +197,42 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                     "kfrc: unsupported unit entry closure helper ABI `{instance}`"
                 ));
             }
+            bytes.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]); // push %rbp; mov %rsp, %rbp
             match abi.args[0].layout.ty.kind() {
                 ty::Ref(..) | ty::RawPtr(..) => {
-                    function.instructions.push(MachineInstr::LoadIndirect {
-                        dst: Reg::Rax,
-                        address: Reg::Rdi,
-                        offset: 0,
-                        bytes: 8,
-                    })
+                    bytes.extend_from_slice(&[0x48, 0x8b, 0x07]); // movq (%rdi), %rax
                 }
                 ty::Closure(def_id, _) if *def_id == self.closure => {
-                    function.instructions.push(MachineInstr::Mov {
-                        dst: Reg::Rax,
-                        src: Reg::Rdi,
-                    })
+                    bytes.extend_from_slice(&[0x48, 0x89, 0xf8]); // movq %rdi, %rax
                 }
                 _ => tcx.dcx().fatal(format!(
                     "kfrc: unsupported receiver of unit entry helper `{instance}`"
                 )),
             }
-            function.instructions.push(MachineInstr::CallIndirect { target: Reg::Rax });
+            bytes.extend_from_slice(&[0xff, 0xd0]); // call *%rax
             match self.ret_kind {
                 MainRetKind::Unit => {
-                    function.instructions.push(MachineInstr::MovImm {
-                        dst: Reg::Rax,
-                        value: 0,
-                    });
+                    bytes.extend_from_slice(&[0x31, 0xc0]); // xorl %eax, %eax
                 }
                 MainRetKind::ExitCode => {
-                    function.instructions.push(MachineInstr::And {
-                        dst: Reg::Rax,
-                        src: Operand::Imm(0xff),
-                    });
+                    bytes.extend_from_slice(&[0x25, 0xff, 0x00, 0x00, 0x00]); // andl $0xff, %eax
                 }
                 MainRetKind::Other => unreachable!(),
             }
-            function.instructions.push(MachineInstr::Ret);
+            bytes.extend_from_slice(&[0x5d, 0xc3]); // pop %rbp; ret
         }
-        Some((encode(function), Vec::new()))
+        Some((
+            EncodedFunction {
+                symbol,
+                bytes,
+                align: 16,
+                relocations: Vec::new(),
+            },
+            Vec::new(),
+        ))
     }
 
-    fn compile_start(&self, tcx: TyCtxt<'tcx>) -> (MachineFunction, Vec<DataObject>) {
+    fn compile_start(&self, tcx: TyCtxt<'tcx>) -> CompiledFunction {
         let symbol = tcx.symbol_name(self.start).name.to_owned();
         let mut builder = BodyBuilder::new(
             &symbol,
@@ -264,42 +255,43 @@ impl<'tcx> UnitEntryPlan<'tcx> {
             tcx.dcx()
                 .fatal("kfrc: unit entry vtable did not produce a symbol address");
         };
-        let mut function = MachineFunction::new(symbol);
-        function.stack_slots = 1;
-        function.symbols = vec![
-            vtable_symbol,
-            tcx.symbol_name(self.internal).name.to_owned(),
-        ];
-        function.instructions = vec![
-            MachineInstr::Store {
-                slot: kfrc_x86::StackSlot(0),
-                src: Reg::Rdi,
+        let internal_symbol = tcx.symbol_name(self.internal).name.to_owned();
+        let mut bytes = Vec::with_capacity(48);
+        let mut relocations = Vec::with_capacity(2);
+        bytes.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]); // push %rbp; mov %rsp, %rbp
+        bytes.extend_from_slice(&[0x48, 0x83, 0xec, 0x10]); // sub $16, %rsp
+        bytes.extend_from_slice(&[0x48, 0x89, 0x7d, 0xf8]); // movq %rdi, -8(%rbp)
+        bytes.extend_from_slice(&[0x49, 0x89, 0xc8]); // movq %rcx, %r8
+        bytes.extend_from_slice(&[0x48, 0x89, 0xd1]); // movq %rdx, %rcx
+        bytes.extend_from_slice(&[0x48, 0x89, 0xf2]); // movq %rsi, %rdx
+        let lea_off = bytes.len();
+        bytes.extend_from_slice(&[0x48, 0x8d, 0x35, 0x00, 0x00, 0x00, 0x00]); // leaq vtable(%rip), %rsi
+        relocations.push(CodeRelocation {
+            offset: (lea_off + 3) as u64,
+            target: vtable_symbol,
+            addend: addend - 4,
+            kind: CodeRelocationKind::PcRelative,
+        });
+        bytes.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xf8]); // leaq -8(%rbp), %rdi
+        let call_off = bytes.len();
+        bytes.extend_from_slice(&[0xe8, 0x00, 0x00, 0x00, 0x00]); // call lang_start_internal
+        relocations.push(CodeRelocation {
+            offset: (call_off + 1) as u64,
+            target: internal_symbol,
+            addend: -4,
+            kind: CodeRelocationKind::Call,
+        });
+        bytes.extend_from_slice(&[0x48, 0x83, 0xc4, 0x10]); // add $16, %rsp
+        bytes.extend_from_slice(&[0x5d, 0xc3]); // pop %rbp; ret
+        (
+            EncodedFunction {
+                symbol,
+                bytes,
+                align: 16,
+                relocations,
             },
-            MachineInstr::Mov {
-                dst: Reg::R8,
-                src: Reg::Rcx,
-            },
-            MachineInstr::Mov {
-                dst: Reg::Rcx,
-                src: Reg::Rdx,
-            },
-            MachineInstr::Mov {
-                dst: Reg::Rdx,
-                src: Reg::Rsi,
-            },
-            MachineInstr::SymbolAddress {
-                dst: Reg::Rsi,
-                symbol: 0,
-                addend,
-            },
-            MachineInstr::StackAddress {
-                dst: Reg::Rdi,
-                offset: -8,
-            },
-            MachineInstr::Call { target: 1 },
-            MachineInstr::Ret,
-        ];
-        (function, builder.finish().data_objects)
+            builder.finish().data_objects,
+        )
     }
 }
 
@@ -341,109 +333,41 @@ pub(crate) fn prepare_entry_wrapper<'tcx>(
     let start_symbol = tcx.symbol_name(start_instance).name.to_owned();
     let entry_name = tcx.sess.target.options.entry_name.to_string();
 
-    let mut function = MachineFunction::new(entry_name.clone());
-    function.symbols = vec![main_symbol, start_symbol];
-    function.instructions = vec![
-        MachineInstr::Mov {
-            dst: Reg::Rdx,
-            src: Reg::Rsi,
-        },
-        MachineInstr::Mov {
-            dst: Reg::Rsi,
-            src: Reg::Rdi,
-        },
-        MachineInstr::SymbolAddress {
-            dst: Reg::Rdi,
-            symbol: 0,
-            addend: 0,
-        },
-        MachineInstr::MovImm {
-            dst: Reg::Rcx,
-            value: i64::from(sigpipe),
-        },
-        MachineInstr::Call { target: 1 },
-        MachineInstr::Ret,
-    ];
+    // SysV x86-64: C main(argc, argv) arrives in rdi/rsi. Move both arguments
+    // before loading the Rust main function address into rdi.
+    let mut bytes = Vec::with_capacity(32);
+    let mut relocations = Vec::with_capacity(2);
+    bytes.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]); // push %rbp; mov %rsp, %rbp
+    bytes.extend_from_slice(&[0x48, 0x89, 0xf2]); // movq %rsi, %rdx
+    bytes.extend_from_slice(&[0x48, 0x89, 0xfe]); // movq %rdi, %rsi
+    let lea_off = bytes.len();
+    bytes.extend_from_slice(&[0x48, 0x8d, 0x3d, 0x00, 0x00, 0x00, 0x00]); // leaq main(%rip), %rdi
+    relocations.push(CodeRelocation {
+        offset: (lea_off + 3) as u64,
+        target: main_symbol,
+        addend: -4,
+        kind: CodeRelocationKind::PcRelative,
+    });
+    bytes.push(0xb9); // movl $sigpipe, %ecx
+    bytes.extend_from_slice(&u32::from(sigpipe).to_le_bytes());
+    let call_off = bytes.len();
+    bytes.extend_from_slice(&[0xe8, 0x00, 0x00, 0x00, 0x00]); // call lang_start
+    relocations.push(CodeRelocation {
+        offset: (call_off + 1) as u64,
+        target: start_symbol,
+        addend: -4,
+        kind: CodeRelocationKind::Call,
+    });
+    bytes.extend_from_slice(&[0x5d, 0xc3]); // pop %rbp; ret
+
     let wrapper = ObjectFunction {
-        function: crate::machine::encode(&function)
-            .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: entry wrapper: {error}"))),
+        function: EncodedFunction {
+            symbol: entry_name.clone(),
+            bytes,
+            align: 16,
+            relocations,
+        },
         binding: SymbolBinding::Global { hidden: false },
     };
     Some((local_main, entry_name, wrapper))
-}
-
-/// Emit the wrapper beside the Rust entry function, once per executable.
-pub(crate) fn entry_wrapper<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    is_primary_cgu: bool,
-    functions: &[ObjectFunction],
-) -> Option<ObjectFunction> {
-    let (main_def_id, EntryFnType::Main { sigpipe }) = tcx.entry_fn(())?;
-    let main_instance = Instance::mono(tcx, main_def_id);
-    let main_symbol = tcx.symbol_name(main_instance).name.to_owned();
-    if main_def_id.is_local() {
-        if !functions
-            .iter()
-            .any(|code| code.function.symbol == main_symbol)
-        {
-            return None;
-        }
-    } else if !is_primary_cgu {
-        return None;
-    }
-
-    let main_ret_ty = tcx.fn_sig(main_def_id).no_bound_vars().unwrap().output();
-    let main_ret_ty = tcx.normalize_erasing_regions(
-        ty::TypingEnv::fully_monomorphized(),
-        main_ret_ty.no_bound_vars().unwrap(),
-    );
-    let start_def_id = tcx.require_lang_item(LangItem::Start, DUMMY_SP);
-    let start_instance = Instance::expect_resolve(
-        tcx,
-        ty::TypingEnv::fully_monomorphized(),
-        start_def_id,
-        tcx.mk_args(&[main_ret_ty.into()]),
-        DUMMY_SP,
-    );
-    let start_symbol = tcx.symbol_name(start_instance).name.to_owned();
-    let entry_name = tcx.sess.target.options.entry_name.to_string();
-    if functions
-        .iter()
-        .any(|code| code.function.symbol == entry_name)
-    {
-        tcx.dcx().fatal(format!(
-            "kfrc: entry symbol `{entry_name}` is already defined"
-        ));
-    }
-
-    // SysV x86-64: C main(argc, argv) arrives in rdi/rsi. Move both
-    // arguments before loading the function address into rdi.
-    let mut function = MachineFunction::new(entry_name);
-    function.symbols = vec![main_symbol, start_symbol];
-    function.instructions = vec![
-        MachineInstr::Mov {
-            dst: Reg::Rdx,
-            src: Reg::Rsi,
-        },
-        MachineInstr::Mov {
-            dst: Reg::Rsi,
-            src: Reg::Rdi,
-        },
-        MachineInstr::SymbolAddress {
-            dst: Reg::Rdi,
-            symbol: 0,
-            addend: 0,
-        },
-        MachineInstr::MovImm {
-            dst: Reg::Rcx,
-            value: i64::from(sigpipe),
-        },
-        MachineInstr::Call { target: 1 },
-        MachineInstr::Ret,
-    ];
-    Some(ObjectFunction {
-        function: crate::machine::encode(&function)
-            .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: entry wrapper: {error}"))),
-        binding: SymbolBinding::Global { hidden: false },
-    })
 }

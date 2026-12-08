@@ -1,0 +1,10 @@
+[package]
+name = "kfrc-cfg-ir"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Semantic CFG-SSA IR core, static alias domains, MIR builder, verifier, interpreter, summaries, ABI/layout lowering, and diagnostic pass environment"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+kfrc-body = { path = "../kfrc-body" }

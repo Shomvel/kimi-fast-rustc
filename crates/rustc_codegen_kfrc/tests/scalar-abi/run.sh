@@ -31,7 +31,7 @@ sha256sum "$backend" "$here/foreign.rs" "$here/library.rs" "$here/driver.rs" "$h
 run shims cc -c "$here/shims.S" -o "$work/shims.o"
 run foreign "${clean[@]}" rustc +"$toolchain" "${flags[@]}" --crate-type=rlib \
     --crate-name=scalar_abi_foreign "$here/foreign.rs" --out-dir="$work"
-arms=(llvm candidate1 candidate4 candidate-x86 legacy)
+arms=(llvm candidate1 candidate4)
 if [ -n "$control" ]; then
     control=$(realpath "$control")
     sha256sum "$control" >> "$work/inputs.sha256"
@@ -46,10 +46,8 @@ for arm in "${arms[@]}"; do
         selected=$backend
         if [ "$arm" = control ]; then selected=$control; fi
         backend_flags=(-Zcodegen-backend="$selected")
-        config=(KFRC_MACHINE=cranelift KFRC_VERIFY=full KFRC_CRANELIFT_VERIFY=1 KFRC_CODEGEN_THREADS=1)
+        config=(KFRC_VERIFY=1 KFRC_CODEGEN_THREADS=1)
         if [ "$arm" = candidate4 ]; then config+=(KFRC_CODEGEN_THREADS=4); fi
-        if [ "$arm" = candidate-x86 ]; then config+=(KFRC_MACHINE=x86); fi
-        if [ "$arm" = legacy ]; then config+=(KFRC_SCALAR_ABI=legacy); fi
     fi
     run "$arm-library" "${clean[@]}" "${config[@]}" rustc +"$toolchain" "${flags[@]}" "${backend_flags[@]}" \
         --crate-type=rlib --crate-name=scalar_abi_candidate "$here/library.rs" \

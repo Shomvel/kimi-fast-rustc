@@ -43,7 +43,7 @@ impl<'tcx> Converter<'tcx> {
             return Err("SIMD shuffle index count disagrees with result lanes".to_owned());
         }
         // Native AVX2 `vperm2i128` / `vpalignr` and SSSE3 `palignr` fast paths for `simd_shuffle`!
-        if self.is_cfg_backend() && input.lanes == result.lanes {
+        if input.lanes == result.lanes {
             let total_bits = input.lanes.saturating_mul(u64::from(input.bits));
             if total_bits == 256 && self.cfg_supports_simd_wide(256) {
                 let half = (input.lanes / 2) as usize;

@@ -543,14 +543,17 @@ main:
     fn links_direct_object_and_runs_without_assembler() {
         let root = TempDirectory::create(&env::temp_dir()).unwrap();
         let output = root.path.join("program");
-        let mut function = kfrc_x86::MachineFunction::new("main");
-        function.instructions = vec![
-            kfrc_x86::MachineInstr::MovImm { dst: kfrc_x86::Reg::Rax, value: 42 },
-            kfrc_x86::MachineInstr::Ret,
-        ];
-        let object = kfrc_x86::write_object(&[kfrc_x86::FunctionCode {
-            function, binding: kfrc_x86::SymbolBinding::Global { hidden: false },
-        }]).unwrap();
+        let object = kfrc_object::write_object(&[kfrc_object::ObjectFunction {
+            function: kfrc_body::EncodedFunction {
+                symbol: "main".to_owned(),
+                // movl $42, %eax; ret
+                bytes: vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3],
+                align: 16,
+                relocations: Vec::new(),
+            },
+            binding: kfrc_object::SymbolBinding::Global { hidden: false },
+        }])
+        .unwrap();
         let driver = NativeDriver::new()
             .with_tools(root.path.join("missing-as"), "gcc")
             .with_temp_root(&root.path);

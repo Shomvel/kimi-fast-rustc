@@ -8,7 +8,7 @@ import sys
 backend = str(Path(sys.argv[1]).resolve())
 work = Path(sys.argv[2]).resolve()
 here = Path(__file__).resolve().parent
-env = dict(os.environ, RUSTC_BOOTSTRAP="1", KFRC_MACHINE="cranelift", KFRC_CRANELIFT_VERIFY="1")
+env = dict(os.environ, RUSTC_BOOTSTRAP="1")
 env.pop("KFRC_GAP_SURVEY", None)
 outputs = []
 for arm in ("llvm", "kfrc"):

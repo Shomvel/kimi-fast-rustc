@@ -1,0 +1,11 @@
+[package]
+name = "kfrc-cfg-x64"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Direct native x86-64 instruction selection, register allocation, binary encoding, and runtime stubs for kfrc-cfg-ir"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+kfrc-body = { path = "../kfrc-body" }
+kfrc-cfg-ir = { path = "../kfrc-cfg-ir" }

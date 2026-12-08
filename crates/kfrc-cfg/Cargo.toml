@@ -3,13 +3,14 @@ name = "kfrc-cfg"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "First-principles semantic CFG-SSA Rust backend: flat 16B RPO arena, static alias domains, fused single-pass optimization, shape sharing, internal fast ABI, and direct x86-64 codegen"
+description = "Facade crate combining kfrc-cfg-ir, kfrc-cfg-opt, and kfrc-cfg-x64 into a complete semantic CFG-SSA Rust backend"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
 kfrc-body = { path = "../kfrc-body" }
+kfrc-cfg-ir = { path = "../kfrc-cfg-ir" }
+kfrc-cfg-opt = { path = "../kfrc-cfg-opt" }
+kfrc-cfg-x64 = { path = "../kfrc-cfg-x64" }
 
 [dev-dependencies]
 kfrc-object = { path = "../kfrc-object" }
-kfrc-son = { path = "../kfrc-son" }
-kfrc-x86 = { path = "../kfrc-x86" }

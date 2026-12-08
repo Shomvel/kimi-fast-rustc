@@ -1,5 +1,5 @@
 //! End-to-end tests, structured differential fuzzing (Issue #24 P0.5), ELF emission checks,
-//! and head-to-head benchmarks comparing `kfrc-cfg` against `kfrc-son` + `kfrc-x86`.
+//! and compile-speed benchmarks for `kfrc-cfg`.
 
 use std::time::Instant;
 
@@ -1058,30 +1058,18 @@ fn test_structured_differential_fuzzer_100_random_programs() {
 }
 
 #[test]
-fn test_head_to_head_benchmark_cfg_vs_son_and_x86() {
-    // Compare `kfrc-cfg` vs `kfrc-son` + `kfrc-x86` on the exact same `kfrc_body::Body`!
+fn test_benchmark_cfg_sum_loop() {
     let body = build_sum_loop_body("bench_sum_loop");
 
-    // 1. Correctness check across both backends for n = 0, 1, 10, 100.
+    // 1. Correctness check for n = 0, 1, 10, 50, 100.
     let cfg_out = compile_body(&body, OptConfig::default()).unwrap();
-    let mut son_graph = kfrc_son::build_graph(&body).unwrap();
-    kfrc_son::verify_graph(&mut son_graph).unwrap();
-    let _ = kfrc_son::optimize_graph(&mut son_graph);
-    kfrc_son::verify_graph(&mut son_graph).unwrap();
-    let _ = kfrc_son::lower_layout(&mut son_graph).unwrap();
-    kfrc_son::verify_graph(&mut son_graph).unwrap();
-    let son_x86 = kfrc_x86::lower_function(&son_graph).unwrap();
-    let son_encoded = kfrc_x86::encode_function(&son_x86).unwrap();
-
     for n in [0u64, 1, 10, 50, 100] {
         let expected = n * n; // sum_{i=0}^{n-1} (2*i + 1) == n^2
         let (cfg_res, _) = eval_machine(&cfg_out.machine.mfunc, &[n]).unwrap();
-        let son_res = kfrc_x86::machine::eval::evaluate(&son_x86, &[n as i64]).unwrap() as u64;
         assert_eq!(cfg_res, expected);
-        assert_eq!(son_res, expected);
     }
 
-    // 2. Measure 200 cold compiles of each pipeline (same Body input) + warm cache compiles.
+    // 2. Measure 200 cold compiles.
     const ITERS: usize = 200;
     let t_cfg = Instant::now();
     for _ in 0..ITERS {
@@ -1089,37 +1077,17 @@ fn test_head_to_head_benchmark_cfg_vs_son_and_x86() {
     }
     let cfg_us = t_cfg.elapsed().as_micros() as f64 / ITERS as f64;
 
-    let t_son = Instant::now();
-    for _ in 0..ITERS {
-        let mut g = kfrc_son::build_graph(&body).unwrap();
-        kfrc_son::verify_graph(&mut g).unwrap();
-        let _ = kfrc_son::optimize_graph(&mut g);
-        kfrc_son::verify_graph(&mut g).unwrap();
-        let _ = kfrc_son::lower_layout(&mut g).unwrap();
-        kfrc_son::verify_graph(&mut g).unwrap();
-        let mf = kfrc_x86::lower_function(&g).unwrap();
-        let _ = kfrc_x86::encode_function(&mf).unwrap();
-    }
-    let son_us = t_son.elapsed().as_micros() as f64 / ITERS as f64;
-
     eprintln!(
-        "=== Head-to-Head (`bench_sum_loop`, {ITERS} cold compiles) ===\n\
-         kfrc-cfg: {:.1} us/compile | .text = {} B | insts = {}\n\
-         kfrc-son+x86: {:.1} us/compile | .text = {} B | nodes = {}\n\
-         speedup (cfg vs son+x86): {:.2}x | text ratio (cfg/son): {:.2}x",
+        "=== Benchmark (`bench_sum_loop`, {ITERS} cold compiles) ===\n\
+         kfrc-cfg: {:.1} us/compile | .text = {} B | insts = {}",
         cfg_us,
         cfg_out.machine.encoded.bytes.len(),
         cfg_out.ir.live_inst_count(),
-        son_us,
-        son_encoded.bytes.len(),
-        son_graph.len(),
-        son_us / cfg_us.max(0.001),
-        cfg_out.machine.encoded.bytes.len() as f64 / son_encoded.bytes.len().max(1) as f64,
     );
 
     // Ensure valid non-empty x86-64 code and sensible text size.
     assert!(!cfg_out.machine.encoded.bytes.is_empty());
-    assert!(cfg_out.machine.encoded.bytes.len() <= son_encoded.bytes.len() * 2);
+    assert!(cfg_out.machine.encoded.bytes.len() <= 256);
 }
 
 #[test]

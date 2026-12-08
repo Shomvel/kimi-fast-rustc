@@ -191,7 +191,7 @@ impl<'tcx> Converter<'tcx> {
                         kind: ConstantKind::Function(Callee::Function {
                             symbol: crate::atomic::symbol(
                                 self.tcx,
-                                kfrc_cranelift::AtomicOperation::Fence,
+                                kfrc_cfg::runtime::AtomicOperation::Fence,
                                 64,
                                 false,
                             ),

@@ -114,14 +114,7 @@ impl<'tcx> Converter<'tcx> {
         }
     }
 
-    pub(in super::super) fn is_cfg_backend(&self) -> bool {
-        std::env::var_os("KFRC_BACKEND").as_deref() == Some(std::ffi::OsStr::new("cfg"))
-    }
-
     pub(in super::super) fn cfg_supports_simd_wide(&self, bits: u16) -> bool {
-        if !self.is_cfg_backend() {
-            return false;
-        }
         let attrs = self.tcx.codegen_fn_attrs(self.instance.def_id());
         match bits {
             256 => attrs
@@ -209,7 +202,7 @@ impl<'tcx> Converter<'tcx> {
         // - 128-bit (`pairs == 1`, SSE PCLMULQDQ): single `Simd128(Pclmul*)`
         if let Some(imm_bits) = self.resolve_const_scalar(args[2]) {
             let op = kfrc_body::Simd128Op::from_pclmul_imm(imm_bits as u8);
-            if self.is_cfg_backend() && (pairs == 2 || pairs == 4) {
+            if pairs == 2 || pairs == 4 {
                 let bits = (pairs as u16) * 128;
                 self.builder.push_statement(StatementKind::Assign(
                     destination,
@@ -414,7 +407,7 @@ impl<'tcx> Converter<'tcx> {
             ));
         }
         // Native 256-bit AVX2 `vpshufb ymm, ymm, ymm` when lowering `llvm.x86.avx2.pshuf.b`.
-        if self.is_cfg_backend() && total_lanes == 32 {
+        if total_lanes == 32 {
             self.builder.push_statement(StatementKind::Assign(
                 destination,
                 Rvalue::SimdWide {

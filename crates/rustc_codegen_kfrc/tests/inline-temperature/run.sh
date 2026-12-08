@@ -42,7 +42,7 @@ for arm in "${arms[@]}"; do
     fi
     policy=()
     if [ "$arm" = uniform32 ]; then policy=(KFRC_INLINE_COST_MODEL=residual KFRC_INLINE_RESIDUAL_UNITS=32); fi
-    run "$arm-library" "${clean[@]}" "${policy[@]}" KFRC_MACHINE=cranelift KFRC_CRANELIFT_VERIFY=1 \
+    run "$arm-library" "${clean[@]}" "${policy[@]}" \
         rustc +"$toolchain" "${flags[@]}" "${backend_flags[@]}" \
         --crate-type=rlib --crate-name=inline_temperature "$here/library.rs" --out-dir="$work/$arm"
     run "$arm-driver" "${clean[@]}" rustc +"$toolchain" "${flags[@]}" "$here/driver.rs" \
