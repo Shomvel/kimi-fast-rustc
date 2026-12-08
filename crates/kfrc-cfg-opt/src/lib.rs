@@ -9,12 +9,15 @@
 
 pub mod algebra;
 pub mod forward;
+pub mod fsched;
 pub mod idioms;
 pub mod lattice;
 pub mod legalize;
+pub mod loop_ext;
 pub mod loops;
 pub mod memcpyopt;
 pub mod scalar_ext;
+pub mod slp;
 
 pub use kfrc_cfg_ir::PassEnv;
 
@@ -38,6 +41,9 @@ pub struct OptStats {
     pub loops: LoopOptStats,
     pub legalize: LegalizeStats,
     pub scalar_ext: scalar_ext::ScalarExtStats,
+    pub loop_ext: loop_ext::LoopExtStats,
+    pub slp: slp::SlpStats,
+    pub fsched: fsched::FschedStats,
 }
 
 /// Static 3-Tier compilation budget (Tier 0 Cold/Glue, Tier 1 Standard, Tier 2 Hot Compute).
@@ -297,6 +303,17 @@ pub fn optimize_function(
             env.post_pass(&reduced, "tagsplit");
         }
     }
+    if cfg.run_loops
+        && flags.has(FuncFlags::HAS_LOOPS)
+        && !reduced.data_objects.is_empty()
+        && !env.is_disabled("peel")
+    {
+        let pl = loop_ext::run_peel(&mut reduced);
+        if pl > 0 {
+            stats.loop_ext.rodata_loops_peeled += pl;
+            env.post_pass(&reduced, "peel");
+        }
+    }
     if cfg.run_loops && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS) {
         let lstats = optimize_loops_and_heap_with_callees(&mut reduced, callees);
         stats.loops = lstats;
@@ -332,6 +349,13 @@ pub fn optimize_function(
                 env.post_pass(&reduced, "store_merge");
             }
         }
+        if !env.is_disabled("slp") {
+            let slp_st = slp::run_slp(&mut reduced);
+            if slp_st.store_packs_vectorized > 0 {
+                stats.slp.store_packs_vectorized += slp_st.store_packs_vectorized;
+                env.post_pass(&reduced, "slp");
+            }
+        }
     }
 
     // Phase 2.5: Standalone 128-bit Integer Legalization (gated by `cfg.run_loops` & `FuncFlags::HAS_I128`).
@@ -362,7 +386,9 @@ pub fn optimize_function(
             || stats.memcpyopt.dead_slot_writes_removed > 0
             || stats.legalize.ops_legalized > 0
             || stats.scalar_ext.heap_copies_forwarded > 0
-            || stats.scalar_ext.tag_regions_split > 0)
+            || stats.scalar_ext.tag_regions_split > 0
+            || stats.loop_ext.rodata_loops_peeled > 0
+            || stats.slp.store_packs_vectorized > 0)
     {
         if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced) {
             panic!("verify post-loops `{}` failed: {e}", reduced.symbol);
@@ -420,6 +446,20 @@ pub fn optimize_function(
             if sc > 0 {
                 stats.scalar_ext.smallcopies_inlined += sc;
                 env.post_pass(&reduced, "smallcopy");
+            }
+        }
+        if late_flags.has(FuncFlags::HAS_LOOPS) && !env.is_disabled("bump") {
+            let bp = loop_ext::run_bump(&mut reduced);
+            if bp > 0 {
+                stats.loop_ext.bump_rewrites += bp;
+                env.post_pass(&reduced, "bump");
+            }
+        }
+        if !env.is_disabled("fsched") {
+            let fs = fsched::run_fsched(&mut reduced);
+            if fs.constants_sunk > 0 || fs.increments_sunk > 0 || fs.blocks_scheduled > 0 {
+                stats.fsched = fs;
+                env.post_pass(&reduced, "fsched");
             }
         }
     }
