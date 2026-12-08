@@ -1236,7 +1236,13 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     let target = targets[0];
 
     // 4. Compute `rest`: all blocks reachable from `target`. Ensure `rest` never re-enters `kept`
-    //    (zero shared/duplicated blocks) and contains at least one `Call`/`CallIndirect`.
+    //    except possibly a trivial 0-inst `Return` merge block (duplicating a bare `ret` into
+    //    `f.slow` costs 0 instructions!) and contains at least one `Call`/`CallIndirect`.
+    let is_trivial_ret = |b: BlockId| -> bool {
+        let blk = &func.blocks[b.index()];
+        blk.insts.iter().all(|&v| func.inst(v).is_dead())
+            && matches!(blk.term, Terminator::Return(_))
+    };
     let mut rest = vec![false; n];
     let mut rest_order: Vec<BlockId> = Vec::new();
     let mut rstack = vec![target];
@@ -1244,8 +1250,8 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     while let Some(b) = rstack.pop() {
         rest_order.push(b);
         for t in term_targets(&func.blocks[b.index()].term) {
-            if kept[t.block.index()] {
-                // Slow path loops back into fast path -> skip to keep `MAX_SHARED == 0`.
+            if kept[t.block.index()] && !is_trivial_ret(t.block) {
+                // Slow path loops back into non-trivial fast path -> skip (`MAX_SHARED == 0`).
                 return None;
             }
             if !rest[t.block.index()] {
@@ -1573,8 +1579,11 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     };
     func.blocks[target.index()].term = Terminator::Return(ret_val);
 
-    // Clear all other `rest` blocks (they are now unreachable in `func`).
+    // Clear all non-shared `rest` blocks (they are now unreachable in `func`).
     for &old_b in rest_order.iter().skip(1) {
+        if kept[old_b.index()] {
+            continue;
+        }
         for &old_v in &func.blocks[old_b.index()].insts {
             func.insts[old_v.index()].mark_dead();
         }

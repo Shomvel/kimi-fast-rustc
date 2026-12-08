@@ -203,7 +203,9 @@ pub fn optimize_and_lower_prepared_function(
         && func.compute_flags().has_any(
             crate::ir::FuncFlags::HAS_LOOPS
                 | crate::ir::FuncFlags::HAS_HEAP_OPS
-                | crate::ir::FuncFlags::HAS_I128,
+                | crate::ir::FuncFlags::HAS_I128
+                | crate::ir::FuncFlags::HAS_SWITCH
+                | crate::ir::FuncFlags::HAS_COPY_BYTES,
         );
 
     let (mut opt_func, calls_inlined) =
