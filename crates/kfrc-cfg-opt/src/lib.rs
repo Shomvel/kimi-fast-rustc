@@ -8,6 +8,7 @@
 //!   Vectorization Proof, Ownership Heap-to-Stack Elision + Perceus In-Place Heap Reuse).
 
 pub mod algebra;
+pub mod devirt;
 pub mod forward;
 pub mod fsched;
 pub mod idioms;
@@ -16,6 +17,7 @@ pub mod legalize;
 pub mod loop_ext;
 pub mod loops;
 pub mod memcpyopt;
+pub mod module_opt;
 pub mod scalar_ext;
 pub mod slp;
 
@@ -44,6 +46,70 @@ pub struct OptStats {
     pub loop_ext: loop_ext::LoopExtStats,
     pub slp: slp::SlpStats,
     pub fsched: fsched::FschedStats,
+    pub devirt: devirt::DevirtStats,
+    /// Number of redundant pass invocations skipped by multi-dimensional `OptEpochs`.
+    pub epochs_skipped: u32,
+}
+
+/// Forge-inspired multi-dimensional dirty-epoch tracker for `optimize_function`.
+///
+/// Tracks independent modification epochs across CFG structure, memory/slot state, heap ops,
+/// and non-DCE value changes so follow-up passes (`memcpyopt`, `lattice`, `dse`, `store_merge`,
+/// `post_loops_cleanup`) skip in O(1) whenever their relevant dimension has not changed!
+#[derive(Clone, Debug)]
+struct OptEpochs {
+    cfg_epoch: u32,
+    mem_epoch: u32,
+    slot_epoch: u32,
+    heap_epoch: u32,
+    non_dce_epoch: u32,
+    lattice_clean_non_dce: u32,
+    memcpyopt_clean_mem: u32,
+    dse_clean_mem: u32,
+    store_merge_clean_mem: u32,
+    skipped: u32,
+}
+
+impl Default for OptEpochs {
+    fn default() -> Self {
+        Self {
+            cfg_epoch: 0,
+            mem_epoch: 0,
+            slot_epoch: 0,
+            heap_epoch: 0,
+            non_dce_epoch: 0,
+            lattice_clean_non_dce: u32::MAX,
+            memcpyopt_clean_mem: u32::MAX,
+            dse_clean_mem: u32::MAX,
+            store_merge_clean_mem: u32::MAX,
+            skipped: 0,
+        }
+    }
+}
+
+impl OptEpochs {
+    fn bump_cfg(&mut self) {
+        self.cfg_epoch = self.cfg_epoch.wrapping_add(1);
+        self.non_dce_epoch = self.non_dce_epoch.wrapping_add(1);
+    }
+
+    fn bump_mem(&mut self) {
+        self.mem_epoch = self.mem_epoch.wrapping_add(1);
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
+        self.non_dce_epoch = self.non_dce_epoch.wrapping_add(1);
+    }
+
+    fn bump_all(&mut self) {
+        self.cfg_epoch = self.cfg_epoch.wrapping_add(1);
+        self.mem_epoch = self.mem_epoch.wrapping_add(1);
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
+        self.heap_epoch = self.heap_epoch.wrapping_add(1);
+        self.non_dce_epoch = self.non_dce_epoch.wrapping_add(1);
+    }
+
+    fn bump_non_dce(&mut self) {
+        self.non_dce_epoch = self.non_dce_epoch.wrapping_add(1);
+    }
 }
 
 /// Static 3-Tier compilation budget (Tier 0 Cold/Glue, Tier 1 Standard, Tier 2 Hot Compute).
@@ -164,6 +230,8 @@ pub fn optimize_function(
             OptTier::HotCompute => cfg.max_forward_rounds,
         }
     };
+    let mut epochs = OptEpochs::default();
+
     let skip_trivial_lattice = func.blocks.len() == 1
         && func.insts.len() <= 24
         && !matches!(func.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. })
@@ -176,6 +244,7 @@ pub fn optimize_function(
     } else {
         let l = solve_combined_lattice(&mut func);
         stats.lattice_rounds = l.iterations;
+        epochs.lattice_clean_non_dce = epochs.non_dce_epoch;
         env.post_pass(&func, "lattice");
         Some(l)
     };
@@ -188,10 +257,44 @@ pub fn optimize_function(
         if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&r) {
             panic!("verify post-round0 `{}` failed: {e}", r.symbol);
         }
+        if fstats.calls_inlined > 0 {
+            epochs.bump_all();
+        } else {
+            if fstats.branches_folded > 0 || fstats.cold_tails_merged > 0 {
+                epochs.bump_cfg();
+            }
+            if fstats.loads_forwarded > 0 {
+                epochs.bump_mem();
+            }
+            if fstats.constants_folded > 0
+                || fstats.aggregates_folded > 0
+                || fstats.variants_folded > 0
+                || fstats.gvn_hits > 0
+                || fstats.calls_devirtualized > 0
+            {
+                epochs.bump_non_dce();
+            }
+        }
         env.post_pass(&r, "forward");
         stats.forward = fstats;
         r
     };
+
+    // Phase 1b.5: Intra-function join/vtable devirtualization (`devirt`) before follow-up rounds
+    // so newly devirtualized direct calls can immediately inline in round 1!
+    if !env.is_disabled("devirt")
+        && reduced.compute_flags().has(FuncFlags::HAS_CALLS)
+    {
+        let dv = devirt::run_devirt(&mut reduced, None);
+        if dv.calls_devirtualized > 0 || dv.vtable_loads_folded > 0 || dv.uniform_params_replaced > 0 {
+            stats.devirt.calls_devirtualized += dv.calls_devirtualized;
+            stats.devirt.vtable_loads_folded += dv.vtable_loads_folded;
+            stats.devirt.uniform_params_replaced += dv.uniform_params_replaced;
+            stats.forward.calls_devirtualized += dv.calls_devirtualized;
+            epochs.bump_non_dce();
+            env.post_pass(&reduced, "devirt");
+        }
+    }
 
     // Phase 1c: Rust `memcpyopt` (Splat Store Coalescing + Copy Forwarding + Build-in-Place + Narrow Copies).
     if !env.is_disabled("memcpyopt")
@@ -206,8 +309,10 @@ pub fn optimize_function(
         stats.memcpyopt.narrow_or_inplace_copies += mc.narrow_or_inplace_copies;
         stats.memcpyopt.dead_slot_writes_removed += mc.dead_slot_writes_removed;
         if mc_progress {
+            epochs.bump_mem();
             env.post_pass(&reduced, "memcpyopt");
         }
+        epochs.memcpyopt_clean_mem = epochs.mem_epoch;
     }
 
     // Follow-up fused rounds: fold newly exposed GVN / Mem2Reg / nested wrappers.
@@ -231,8 +336,13 @@ pub fn optimize_function(
                 && !matches!(reduced.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. });
             let lat_mid = if env.is_disabled("lattice") || skip_mid_lat {
                 None
+            } else if epochs.lattice_clean_non_dce == epochs.non_dce_epoch {
+                epochs.skipped += 1;
+                None
             } else {
-                Some(solve_combined_lattice(&mut reduced))
+                let l = solve_combined_lattice(&mut reduced);
+                epochs.lattice_clean_non_dce = epochs.non_dce_epoch;
+                Some(l)
             };
             let (mut reduced2, f2) =
                 fused_forward_reduce(reduced, lat_mid.as_ref(), callees, allow_inline);
@@ -243,21 +353,45 @@ pub fn optimize_function(
                     reduced2.symbol
                 );
             }
+            if f2.calls_inlined > 0 {
+                epochs.bump_all();
+            } else {
+                if f2.branches_folded > 0 || f2.cold_tails_merged > 0 {
+                    epochs.bump_cfg();
+                }
+                if f2.loads_forwarded > 0 {
+                    epochs.bump_mem();
+                }
+                if f2.constants_folded > 0
+                    || f2.aggregates_folded > 0
+                    || f2.variants_folded > 0
+                    || f2.gvn_hits > 0
+                    || f2.calls_devirtualized > 0
+                {
+                    epochs.bump_non_dce();
+                }
+            }
             env.post_pass(&reduced2, "forward");
             let mut mc_changed = false;
             if !env.is_disabled("memcpyopt")
                 && (reduced2.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
                     || reduced2.slots.iter().any(|s| s.size >= 16))
             {
-                let mc2 = run_memcpyopt(&mut reduced2);
-                mc_changed = mc2.copies_forwarded > 0
-                    || mc2.narrow_or_inplace_copies > 0
-                    || mc2.dead_slot_writes_removed > 0;
-                stats.memcpyopt.copies_forwarded += mc2.copies_forwarded;
-                stats.memcpyopt.narrow_or_inplace_copies += mc2.narrow_or_inplace_copies;
-                stats.memcpyopt.dead_slot_writes_removed += mc2.dead_slot_writes_removed;
-                if mc_changed {
-                    env.post_pass(&reduced2, "memcpyopt");
+                if epochs.memcpyopt_clean_mem == epochs.mem_epoch {
+                    epochs.skipped += 1;
+                } else {
+                    let mc2 = run_memcpyopt(&mut reduced2);
+                    mc_changed = mc2.copies_forwarded > 0
+                        || mc2.narrow_or_inplace_copies > 0
+                        || mc2.dead_slot_writes_removed > 0;
+                    stats.memcpyopt.copies_forwarded += mc2.copies_forwarded;
+                    stats.memcpyopt.narrow_or_inplace_copies += mc2.narrow_or_inplace_copies;
+                    stats.memcpyopt.dead_slot_writes_removed += mc2.dead_slot_writes_removed;
+                    if mc_changed {
+                        epochs.bump_mem();
+                        env.post_pass(&reduced2, "memcpyopt");
+                    }
+                    epochs.memcpyopt_clean_mem = epochs.mem_epoch;
                 }
             }
             prev_inlined = allow_inline && f2.calls_inlined > 0;
@@ -330,10 +464,16 @@ pub fn optimize_function(
             }
         }
         if !env.is_disabled("dse") {
-            let dse = memcpyopt::run_straight_line_overwrite_dse(&mut reduced);
-            if dse > 0 {
-                stats.memcpyopt.dead_slot_writes_removed += dse;
-                env.post_pass(&reduced, "straight_line_dse");
+            if epochs.dse_clean_mem == epochs.mem_epoch {
+                epochs.skipped += 1;
+            } else {
+                let dse = memcpyopt::run_straight_line_overwrite_dse(&mut reduced);
+                if dse > 0 {
+                    stats.memcpyopt.dead_slot_writes_removed += dse;
+                    epochs.bump_mem();
+                    env.post_pass(&reduced, "straight_line_dse");
+                }
+                epochs.dse_clean_mem = epochs.mem_epoch;
             }
         }
         if !env.is_disabled("memcpyopt") {
@@ -341,18 +481,26 @@ pub fn optimize_function(
             if id.endian_loads_combined > 0 || id.endian_stores_combined > 0 {
                 stats.idioms.endian_loads_combined += id.endian_loads_combined;
                 stats.idioms.endian_stores_combined += id.endian_stores_combined;
+                epochs.bump_mem();
                 env.post_pass(&reduced, "endian_combine");
             }
-            let merged = crate::memcpyopt::run_store_merge(&mut reduced);
-            if merged > 0 {
-                stats.memcpyopt.narrow_or_inplace_copies += merged;
-                env.post_pass(&reduced, "store_merge");
+            if epochs.store_merge_clean_mem == epochs.mem_epoch {
+                epochs.skipped += 1;
+            } else {
+                let merged = crate::memcpyopt::run_store_merge(&mut reduced);
+                if merged > 0 {
+                    stats.memcpyopt.narrow_or_inplace_copies += merged;
+                    epochs.bump_mem();
+                    env.post_pass(&reduced, "store_merge");
+                }
+                epochs.store_merge_clean_mem = epochs.mem_epoch;
             }
         }
         if !env.is_disabled("slp") {
             let slp_st = slp::run_slp(&mut reduced);
             if slp_st.store_packs_vectorized > 0 {
                 stats.slp.store_packs_vectorized += slp_st.store_packs_vectorized;
+                epochs.bump_mem();
                 env.post_pass(&reduced, "slp");
             }
         }
@@ -412,13 +560,21 @@ pub fn optimize_function(
         stats.forward.cold_tails_merged += f2.cold_tails_merged;
         stats.forward.dead_insts_removed += f2.dead_insts_removed;
         reduced = cleaned;
-        // Wave F1: Re-run `run_store_merge` after `post_loops_cleanup` so newly unrolled,
-        // BCE-eliminated, GVN-deduplicated straight-line blocks merge contiguous LUT/copy pairs!
+        // Wave F1: Re-run `run_store_merge` after `post_loops_cleanup` only when memory changed!
+        if f2.loads_forwarded > 0 || f2.branches_folded > 0 {
+            epochs.bump_mem();
+        }
         if cfg.run_loops && !env.is_disabled("memcpyopt") {
-            let merged2 = crate::memcpyopt::run_store_merge(&mut reduced);
-            if merged2 > 0 {
-                stats.memcpyopt.narrow_or_inplace_copies += merged2;
-                env.post_pass(&reduced, "store_merge_post");
+            if epochs.store_merge_clean_mem == epochs.mem_epoch {
+                epochs.skipped += 1;
+            } else {
+                let merged2 = crate::memcpyopt::run_store_merge(&mut reduced);
+                if merged2 > 0 {
+                    stats.memcpyopt.narrow_or_inplace_copies += merged2;
+                    epochs.bump_mem();
+                    env.post_pass(&reduced, "store_merge_post");
+                }
+                epochs.store_merge_clean_mem = epochs.mem_epoch;
             }
         }
     }
@@ -464,6 +620,7 @@ pub fn optimize_function(
         }
     }
 
+    stats.epochs_skipped = epochs.skipped;
     stats.flags = reduced.compute_flags();
     (reduced, stats)
 }

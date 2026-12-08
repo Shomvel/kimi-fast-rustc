@@ -878,6 +878,58 @@ fn finish_cfg_codegen(
         }
     }
 
+    // Phase 1.75: Module-wide Devirtualization (`devirt` with `.rodata` vtables),
+    // Interprocedural Constant & Symbol Propagation (`ipcp`), and Caller Private-Slot
+    // Pointer Facts (`argfacts`) right before final Phase 2a optimization!
+    let pass_env = kfrc_cfg::PassEnv::get();
+    if optimize {
+        let mut mod_opt_touched: HashSet<String> = HashSet::default();
+        if !pass_env.is_disabled("devirt") {
+            for (sym, func) in &mut s_irs {
+                let dv = kfrc_cfg::opt::devirt::run_devirt(func, Some(&all_data));
+                if dv.calls_devirtualized > 0
+                    || dv.vtable_loads_folded > 0
+                    || dv.uniform_params_replaced > 0
+                {
+                    mod_opt_touched.insert(sym.clone());
+                }
+            }
+        }
+        if !pass_env.is_disabled("ipcp") {
+            let st = kfrc_cfg::opt::module_opt::run_module_ipcp(
+                &mut s_irs,
+                &internal_symbols,
+                &address_taken,
+            );
+            for sym in st.touched_funcs {
+                if !pass_env.is_disabled("devirt")
+                    && let Some(func) = s_irs.get_mut(&sym)
+                {
+                    let _ = kfrc_cfg::opt::devirt::run_devirt(func, Some(&all_data));
+                }
+                mod_opt_touched.insert(sym);
+            }
+        }
+        if !pass_env.is_disabled("argfacts") {
+            let st = kfrc_cfg::opt::module_opt::run_module_argfacts(
+                &mut s_irs,
+                &internal_symbols,
+                &address_taken,
+            );
+            for sym in st.touched_funcs {
+                mod_opt_touched.insert(sym);
+            }
+        }
+        if !mod_opt_touched.is_empty() {
+            for sym in &mod_opt_touched {
+                if let Some(f) = s_irs.get(sym) {
+                    summaries.insert(sym.clone(), FunctionSummary::compute(f));
+                }
+            }
+            kfrc_cfg::summary::compute_module_fnattrs(&s_irs, &mut summaries);
+        }
+    }
+
     let (sole_caller_map, dual_small_sites, final_caller_counts) = compute_call_graph_info(
         &s_irs,
         &summaries,
@@ -1160,6 +1212,23 @@ fn finish_cfg_codegen(
                     }
                 }
                 lowered_map.insert(wsym, wfn);
+            }
+        }
+        if !pass_env.is_disabled("fastpath") {
+            let live_order_fp: Vec<String> = work_symbols
+                .iter()
+                .filter(|s| live_lir.contains(*s))
+                .cloned()
+                .collect();
+            let (slow_fns, _) =
+                kfrc_cfg::opt::module_opt::run_module_fastpath(&mut lowered_map, &live_order_fp);
+            for slow in slow_fns {
+                let slow_sym = slow.symbol.clone();
+                internal_symbols.insert(slow_sym.clone());
+                all_fns.push((slow_sym.clone(), SymbolBinding::Global { hidden: true }));
+                live_lir.insert(slow_sym.clone());
+                work_symbols.push(slow_sym.clone());
+                lowered_map.insert(slow_sym, slow);
             }
         }
         live_lir_for_encode = Some(live_lir);
