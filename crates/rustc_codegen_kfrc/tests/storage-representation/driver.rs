@@ -16,9 +16,9 @@ fn checked_storage_matrix() {
             for a in [$ty::MIN, $ty::MAX, 0, 1, 7, 17, 0x55u8 as $ty] {
                 for b in [$ty::MIN, $ty::MAX, 0, 1, 3, 17, 0xaau8 as $ty] {
                     for (store, expected) in [
-                        ($module::add as fn(&mut ($ty, bool), $ty, $ty), a.overflowing_add(b)),
-                        ($module::sub, a.overflowing_sub(b)),
-                        ($module::mul, a.overflowing_mul(b)),
+                        (storage_representation::$module::add as fn(&mut ($ty, bool), $ty, $ty), a.overflowing_add(b)),
+                        (storage_representation::$module::sub, a.overflowing_sub(b)),
+                        (storage_representation::$module::mul, a.overflowing_mul(b)),
                     ] {
                         let mut out = (0, !expected.1);
                         store(&mut out, a, b);
