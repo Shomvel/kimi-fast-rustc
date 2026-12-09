@@ -1,6 +1,7 @@
 use semantic_values::diamond_values_probe::*;
 
 pub fn check() {
+    check_intervals();
     let mut trace = 0u64;
     let mut expected_trace = 0u64;
     for value in 0..=u8::MAX {
@@ -40,4 +41,31 @@ pub fn check() {
         "diamond-values bytes=256 words={} trace={trace}",
         samples.len()
     );
+}
+
+fn check_intervals() {
+    let limits = [i16::MIN, -1, 0, 1, i16::MAX];
+    let intervals: Vec<_> = limits
+        .iter()
+        .flat_map(|&lo| limits.map(|hi| (lo, hi)))
+        .collect();
+    for x in limits {
+        let expected = intervals
+            .iter()
+            .fold(0, |m, &(lo, hi)| 2 * m + u64::from(x < lo && x <= hi));
+        assert_eq!(signed_range_mask(&intervals, x), expected);
+    }
+    let limits = [f64::NAN, f64::NEG_INFINITY, -0.0, 0.0, 1.0, f64::INFINITY];
+    let intervals: Vec<_> = limits
+        .iter()
+        .flat_map(|&lo| limits.map(|hi| (lo, hi)))
+        .collect();
+    for x in limits {
+        let expected = intervals.iter().fold(0, |m, &(lo, hi)| {
+            let unordered = hi.is_nan() || x.is_nan();
+            let keep = unordered || ((lo.is_nan() || x < lo) && x <= hi);
+            2 * m + u64::from(keep)
+        });
+        assert_eq!(float_range_mask(&intervals, x), expected);
+    }
 }

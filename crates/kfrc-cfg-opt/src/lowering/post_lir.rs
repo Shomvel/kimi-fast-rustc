@@ -513,6 +513,91 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
     cfg_changed
 }
 
+/// Distribute a word selection over a boolean selection with a constant arm.
+/// Both comparisons can then feed conditional moves directly. Do this after
+/// linear block merging, which exposes the nested condition behind a phi copy.
+fn distribute_loop_selects(func: &mut Function) -> bool {
+    let mut changed = false;
+    for bi in 0..func.blocks.len() {
+        if func.blocks[bi].loop_depth == 0 || func.blocks[bi].is_cold {
+            continue;
+        }
+        let mut pos = 0;
+        while pos < func.blocks[bi].insts.len() {
+            let v = func.blocks[bi].insts[pos];
+            pos += 1;
+            let sel = func.inst(v);
+            if sel.op != Opcode::Select
+                || sel.is_dead()
+                || sel.is_pinned()
+                || !func
+                    .scalar_int_info(func.ty(v))
+                    .is_some_and(|(w, _)| (16..=64).contains(&w))
+            {
+                continue;
+            }
+            let mut pred = ValueId(sel.aux);
+            // Block merging can leave a short chain of phi copies.
+            for _ in 0..4 {
+                if func.inst(pred).op != Opcode::Copy || func.inst(pred).uses > 1 {
+                    break;
+                }
+                pred = ValueId(func.inst(pred).a);
+            }
+            let nested = func.inst(pred);
+            if nested.op != Opcode::Select
+                || nested.uses > 1
+                || !matches!(func.types.shape(func.ty(pred)), TypeShape::Bool)
+            {
+                continue;
+            }
+            let (guard_true, constant, condition) =
+                if let Some(c) = scalar_const_u64(func, ValueId(nested.a)) {
+                    (true, c, ValueId(nested.b))
+                } else if let Some(c) = scalar_const_u64(func, ValueId(nested.b)) {
+                    (false, c, ValueId(nested.a))
+                } else {
+                    continue;
+                };
+            let is_compare = |v| {
+                let r = func.inst(v);
+                r.op == Opcode::BinOp
+                    && matches!(
+                        decode_binop(r.aux),
+                        BinaryOp::Eq
+                            | BinaryOp::Ne
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                    )
+                    && func
+                        .scalar_int_info(func.ty(ValueId(r.a)))
+                        .is_some_and(|(w, _)| w <= 64)
+            };
+            if constant > 1 || !is_compare(ValueId(nested.aux)) || !is_compare(condition) {
+                continue;
+            }
+            let conditional = func.alloc_inst(
+                InstRec::new(Opcode::Select, AliasDomain::NONE, condition.0, sel.a, sel.b),
+                func.ty(v),
+                ValueFact::Unknown,
+            );
+            func.blocks[bi].insts.insert(pos - 1, conditional);
+            pos += 1;
+            let fixed = if constant == 0 { sel.b } else { sel.a };
+            let (t, e) = if guard_true {
+                (fixed, conditional.0)
+            } else {
+                (conditional.0, fixed)
+            };
+            *func.inst_mut(v) = InstRec::new(Opcode::Select, AliasDomain::NONE, nested.aux, t, e);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Run the full 3-step L2 `post_lir` sequence on unsealed L-IR `func`.
 pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Step 1: RPO copy/pack/i128 constant & identity cleanup + shared dead-slot DSE + linear DCE.
@@ -534,6 +619,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     let env = PassEnv::get();
     // Widen related loop-carried lanes exposed by ABI lowering and CFG cleanup.
     if optimize && !env.is_disabled("slp") && crate::slp::recurrence::run(func) {
+        lir_cleanup(func);
+    }
+    if optimize && func.has_loops && distribute_loop_selects(func) {
         lir_cleanup(func);
     }
     crate::fsched::run_sink_constants(func);
