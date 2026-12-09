@@ -165,11 +165,58 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
         }
 
         let u64_ty = get_u64_ty(func, &mut u64_ty_cache);
+        let u8_ty = func.types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W8,
+                signed: false,
+            },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        let unit_ty = func
+            .types
+            .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let has_avx2 = func.target_features.has_avx2();
         let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
         for (last_pos, base_ptr, val, alias, chunks, dead_stores) in plans {
             for dv in dead_stores {
                 func.insts_mut()[dv.index()].mark_dead();
                 stats.dead_slot_writes_removed += 1;
+            }
+            let entry = insert_at.entry(last_pos).or_default();
+            // Emit a native Bank-1 `VecUnary(Splat8)` + single vector `Store` when coalescing
+            // 16B (SSE2) or 32B (AVX2) contiguous byte splats (e.g. `_mm_set1_epi8` /
+            // `_mm256_set1_epi8`). This eliminates 20-cycle Zen 4 STLF stalls from 4x 8-byte
+            // stores followed by a 32-byte `vmovdqu` load AND enables direct `forward` load
+            // forwarding + LICM hoisting!
+            let is_contig_32 = has_avx2
+                && chunks.len() == 4
+                && chunks[1] == chunks[0].saturating_add(8)
+                && chunks[2] == chunks[0].saturating_add(16)
+                && chunks[3] == chunks[0].saturating_add(24);
+            let is_contig_16 = chunks.len() == 2 && chunks[1] == chunks[0].saturating_add(8);
+            if (is_contig_32 || is_contig_16)
+                && func.scalar_int_info(func.ty(val)).is_some()
+            {
+                let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
+                let splat = func.alloc_inst(
+                    InstRec::new(
+                        Opcode::VecUnary,
+                        AliasDomain::NONE,
+                        kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
+                        val.0,
+                        0,
+                    ),
+                    vec_ty,
+                    ValueFact::Unknown,
+                );
+                let st = func.alloc_inst(
+                    InstRec::new(Opcode::Store, alias, chunks[0], base_ptr.0, splat.0),
+                    unit_ty,
+                    ValueFact::Unknown,
+                );
+                entry.extend([splat, st]);
+                stats.narrow_or_inplace_copies += 1;
+                continue;
             }
             let widened = func.alloc_inst(
                 InstRec::new(
@@ -216,7 +263,6 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                 u64_ty,
                 ValueFact::Unknown,
             );
-            let entry = insert_at.entry(last_pos).or_default();
             entry.extend([widened, mask_c, masked, mult_c, word]);
             for off in chunks {
                 let st = func.alloc_inst(
