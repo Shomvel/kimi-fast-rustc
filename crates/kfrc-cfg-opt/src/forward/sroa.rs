@@ -1839,3 +1839,6 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     promoted_any
 }
 
+#[cfg(test)]
+#[path = "sroa_copy_tests.rs"]
+mod copy_tests;
