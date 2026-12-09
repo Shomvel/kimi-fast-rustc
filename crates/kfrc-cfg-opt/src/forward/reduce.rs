@@ -2067,7 +2067,9 @@ pub(super) fn reduce_single_inst(
                 }
             }
             let addr_dom = out.value_ptr_alias(addr);
-            let reader_dom = if rec.alias.is_none()
+            let reader_dom = if indexed_literal_load(out, addr) {
+                AliasDomain::READONLY_CONST
+            } else if rec.alias.is_none()
                 || addr_dom == AliasDomain::SHARED_UNKNOWN
                 || out.inst(addr).op == Opcode::Load
             {

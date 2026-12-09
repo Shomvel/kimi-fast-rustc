@@ -1616,7 +1616,7 @@ mod tests {
                 thread_local: false,
                 unnamed_address: false,
                 align: 8,
-                bytes: 123u64.to_le_bytes().to_vec(),
+                bytes: 123u64.to_le_bytes().to_vec().into(),
                 relocations: Vec::new(),
             },
         );
@@ -1629,7 +1629,7 @@ mod tests {
                 thread_local: false,
                 unnamed_address: false,
                 align: 8,
-                bytes: 0u64.to_le_bytes().to_vec(),
+                bytes: 0u64.to_le_bytes().to_vec().into(),
                 relocations: Vec::new(),
             },
         );

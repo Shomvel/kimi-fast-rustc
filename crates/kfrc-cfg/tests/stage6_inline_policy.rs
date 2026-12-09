@@ -362,7 +362,7 @@ fn test_stage6_local_named_data_object_rejected_before_mutating_caller() {
     let mut callee = make_chain_fn("callee_named_static", 2);
     callee.data_objects.push(DataObject {
         symbol: "named_static_obj".into(),
-        bytes: vec![1, 2, 3, 4],
+        bytes: vec![1, 2, 3, 4].into(),
         align: 4,
         writable: false,
         unnamed_address: false,

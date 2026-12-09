@@ -233,7 +233,7 @@ pub(super) fn inline_callee_partial_eval(
             && (!obj.unnamed_address
                 || obj.writable
                 || obj.thread_local
-                || obj.bytes.len() > 1024)
+                || (obj.bytes.len() > 1024 && !obj.shareable_table()))
         {
             return None;
         }
@@ -246,7 +246,7 @@ pub(super) fn inline_callee_partial_eval(
         if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
             continue;
         }
-        if !obj.writable && !obj.thread_local && obj.bytes.len() <= 1024 {
+        if !obj.writable && !obj.thread_local && (obj.bytes.len() <= 1024 || obj.shareable_table()) {
             out.data_objects.push(obj.clone());
         }
     }

@@ -218,13 +218,8 @@ fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
         return false;
     };
     if rec.alias == AliasDomain::READONLY_CONST
-        && matches!(
-            func.types.shape(func.ty(root)),
-            TypeShape::Reference {
-                mutability: kfrc_body::Mutability::Not,
-                ..
-            }
-        )
+        && let TypeShape::Reference { mutability: kfrc_body::Mutability::Not, pointee } = func.types.shape(func.ty(root))
+        && func.types.is_freeze(*pointee)
     {
         return true;
     }

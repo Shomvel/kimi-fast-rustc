@@ -424,7 +424,7 @@ impl InlinePolicy {
                 && (!obj.unnamed_address
                     || obj.writable
                     || obj.thread_local
-                    || obj.bytes.len() > 1024)
+                    || (obj.bytes.len() > 1024 && !obj.shareable_table()))
             {
                 return Err(InlineRejectReason::AddressSensitiveLocalData);
             }

@@ -816,7 +816,7 @@ mod tests {
         let mut f = Function::new("peel_rodata", test_abi(0, true), u64_ty, types);
         f.data_objects.push(DataObject {
             symbol: ".Lconst_bytes".into(),
-            bytes: vec![10, 20, 30, 0], // NUL-terminated constant string
+            bytes: vec![10, 20, 30, 0].into(), // NUL-terminated constant string
             align: 1,
             writable: false,
             thread_local: false,

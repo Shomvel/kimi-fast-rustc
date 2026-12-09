@@ -138,7 +138,7 @@ pub enum DataBinding {
 pub struct DataObject {
     pub symbol: String,
     pub binding: DataBinding,
-    pub bytes: Vec<u8>,
+    pub bytes: std::sync::Arc<Vec<u8>>,
     pub align: u64,
     /// Writable target storage, including mutable statics and interior mutability.
     /// The default is read-only, even when relocations require load-time fixups.
@@ -150,6 +150,15 @@ pub struct DataObject {
     /// local objects with this property may be duplicated into another output.
     pub unnamed_address: bool,
     pub relocations: Vec<DataRelocation>,
+}
+
+impl DataObject {
+    /// Literal tables have neither observable address identity nor a local
+    /// relocation graph to import. Their bytes are shared across inlined IRs.
+    pub fn shareable_table(&self) -> bool {
+        self.binding == DataBinding::Local && self.unnamed_address
+            && !self.writable && !self.thread_local && self.relocations.is_empty()
+    }
 }
 
 /// What a call resolves to.
