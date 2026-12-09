@@ -477,3 +477,77 @@ fn test_stage6_continuous_l1i_penalty_and_projected_insts_prefix_blindness() {
         "Large caller at block 0 (projected=650, penalty>2.5) must NOT suffer prefix blindness"
     );
 }
+
+#[test]
+fn wrapper_exposes_leaf_only_in_a_compatible_feature_context() {
+    let caller = make_caller_calling("outer", "wrapper");
+    let mut wrapper = make_caller_calling("wrapper", "leaf");
+    // Ordinary calls plus arithmetic are expensive enough to keep this
+    // multi-site wrapper out of a large non-loop caller without a discount.
+    let bb = kfrc_cfg::ir::BlockId(0);
+    let Terminator::Return(Some(mut result)) = wrapper.blocks[0].term else {
+        unreachable!()
+    };
+    let param = wrapper.param_values[0];
+    for _ in 0..24 {
+        result = wrapper.append_inst(
+            bb,
+            InstRec::binop(BinaryOp::Add, false, result.0, param.0),
+            wrapper.ty(param),
+            ValueFact::Unknown,
+        );
+    }
+    wrapper.set_term(bb, Terminator::Return(Some(result)));
+    let leaf = make_chain_fn("leaf", 4);
+    let bodies = HashMap::from_iter([("wrapper".into(), wrapper.clone()), ("leaf".into(), leaf)]);
+    let summaries: HashMap<_, _> = bodies
+        .iter()
+        .map(|(name, body): (&String, &Function)| (name.clone(), FunctionSummary::compute(body)))
+        .collect();
+    let hints = HashSet::from_iter(["wrapper".to_string()]);
+    let counts = HashMap::from_iter([("wrapper".to_string(), 5usize)]);
+    let ctx = InlineSiteContext {
+        caller: &caller,
+        callee_sym: "wrapper",
+        callee_fn: &wrapper,
+        summary: &summaries["wrapper"],
+        args: &caller.param_values,
+        arg_const_mask: 0,
+        arg_slot_mask: 0,
+        arg_fn_mask: 0,
+        in_loop: false,
+        in_cold: false,
+        in_rare_arm: false,
+        inline_depth: 0,
+        repeat_count: 0,
+        projected_insts: 700,
+        hot_growth_used: 0,
+        ord_growth_used: 0,
+        priority_approved: None,
+        pruned_residual_preview: None,
+    };
+    for (feature, expected) in [("pclmulqdq", true), ("avx2", false)] {
+        let mut leaf_features = TargetFeatureSet::default();
+        leaf_features.enable("pclmulqdq");
+        let mut outer_features = TargetFeatureSet::default();
+        outer_features.enable(feature);
+        let features = HashMap::from_iter([
+            ("leaf".into(), leaf_features),
+            ("outer".into(), outer_features),
+        ]);
+        let provider = MapCalleeProvider {
+            bodies: &bodies,
+            summaries: &summaries,
+            sole_call_sites: None,
+            no_inline: None,
+            always_inline: None,
+            hint_inline: Some(&hints),
+            target_features: Some(&features),
+            caller_counts: Some(&counts),
+        };
+        assert_eq!(
+            InlinePolicy::evaluate(&ctx, &provider, PassEnv::get()).should_inline(),
+            expected
+        );
+    }
+}
