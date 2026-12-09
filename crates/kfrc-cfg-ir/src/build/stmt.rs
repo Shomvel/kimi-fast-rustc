@@ -469,6 +469,7 @@ impl<'a> BlockLowerCtx<'a> {
                             // `__rust_dealloc`) directly as semantic `HeapAlloc`/`HeapFree`,
                             // preserving fallible `ValueFact::Unknown`, zeroed flag `aux = 1`,
                             // and all 3 `__rust_dealloc(ptr, size, align)` arguments!
+                            let frontend_decl = self.body.call_heap_alloc(self.src_bb);
                             let is_std_alloc = symbol == "__rust_alloc"
                                 || (symbol.contains("___rustc")
                                     && symbol.ends_with("12___rust_alloc"));
@@ -476,7 +477,10 @@ impl<'a> BlockLowerCtx<'a> {
                                 || (symbol.contains("___rustc")
                                     && symbol.ends_with("19___rust_alloc_zeroed"));
                             let is_exchange_malloc = symbol.ends_with("exchange_malloc");
-                            if (is_std_alloc || is_std_alloc_zeroed || is_exchange_malloc)
+                            if (frontend_decl.is_some()
+                                || is_std_alloc
+                                || is_std_alloc_zeroed
+                                || is_exchange_malloc)
                                 && args.len() == 2
                                 && abi.ret == PassMode::Direct
                             {
@@ -484,12 +488,6 @@ impl<'a> BlockLowerCtx<'a> {
                                 let al = self.lower_operand(&args[1])?;
                                 let dom = AliasDomain::unique(*self.unique_counter);
                                 *self.unique_counter = self.unique_counter.saturating_add(1);
-                                let is_zeroed = is_std_alloc_zeroed;
-                                let kind = if is_exchange_malloc {
-                                    crate::ir::HeapAllocKind::BoxedObject
-                                } else {
-                                    crate::ir::HeapAllocKind::RawBytes
-                                };
                                 let sym_id = if symbol != "__rust_alloc"
                                     && symbol != "__rust_alloc_zeroed"
                                 {
@@ -497,14 +495,26 @@ impl<'a> BlockLowerCtx<'a> {
                                 } else {
                                     None
                                 };
-                                let hid = self.func.add_heap_alloc(crate::ir::HeapAllocDecl {
-                                    kind,
-                                    elem_ty: None,
-                                    zeroed: is_zeroed,
-                                    elem_needs_drop: false,
-                                    elidable_std_alloc: true,
-                                    alloc_sym: sym_id,
-                                });
+                                let decl = if let Some(mut d) = frontend_decl {
+                                    d.alloc_sym = sym_id;
+                                    d
+                                } else {
+                                    let is_zeroed = is_std_alloc_zeroed;
+                                    let kind = if is_exchange_malloc {
+                                        crate::ir::HeapAllocKind::BoxedObject
+                                    } else {
+                                        crate::ir::HeapAllocKind::RawBytes
+                                    };
+                                    crate::ir::HeapAllocDecl {
+                                        kind,
+                                        elem_ty: None,
+                                        zeroed: is_zeroed,
+                                        elem_needs_drop: false,
+                                        elidable_std_alloc: true,
+                                        alloc_sym: sym_id,
+                                    }
+                                };
+                                let hid = self.func.add_heap_alloc(decl);
                                 let res = self.func.append_inst(
                                     self.bb,
                                     InstRec::new(Opcode::HeapAlloc, dom, hid, sz.0, al.0),

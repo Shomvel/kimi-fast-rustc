@@ -12,6 +12,51 @@ use kfrc_cfg_ir::ir::{
 
 use crate::forward::CalleeProvider;
 
+/// Check if `ptr` transitively derives from an entry parameter marked in `mask`.
+fn ptr_from_param_mask(func: &Function, mut ptr: ValueId, mask: u64) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    for _ in 0..8 {
+        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
+            return false;
+        }
+        let rec = func.inst(ptr);
+        match rec.op {
+            Opcode::Param => {
+                let pi = rec.aux as usize;
+                return pi < 64 && (mask & (1u64 << pi)) != 0;
+            }
+            Opcode::Copy | Opcode::SlicePtr | Opcode::FieldAddr | Opcode::IndexAddr => {
+                ptr = ValueId(rec.a);
+            }
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                ptr = ValueId(rec.a);
+            }
+            Opcode::Field
+                if func
+                    .types
+                    .size_align(func.ty(ptr))
+                    .is_some_and(|sa| sa.size == 8)
+                    && func
+                        .types
+                        .aggregate(func.ty(ValueId(rec.a)))
+                        .and_then(|agg| agg.fields.get(rec.aux as usize))
+                        .is_some_and(|f| f.offset == 0) =>
+            {
+                ptr = ValueId(rec.a);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// 4. `heapfwd`: Forward read-only heap clones (`HeapAlloc` + `CopyBytes` + read-only uses + `HeapFree`)
 ///    directly to the source pointer and eliminate the temporary allocation + copy + free.
 pub fn run_heapfwd(func: &mut Function) -> u32 {
@@ -135,7 +180,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                         break;
                     }
                 }
-            } else if copy_idx.is_some()
+            } else if let Some((_, _, src_v)) = copy_idx
                 && free_idx.is_none()
                 && matches!(
                     rec.op,
@@ -147,8 +192,13 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                         | Opcode::HeapFree
                 )
             {
-                // Any intervening side-effecting memory write could mutate `src`.
-                src_modified_after_copy = true;
+                // Pillar 3 (`frozen_ref_params` / `AliasDomain::Frozen`): an immutable `&T`
+                // (`T: Freeze`) cannot be mutated by intervening writes or calls!
+                let src_frozen = func.ptr_access_alias(src_v).is_frozen_or_const()
+                    || ptr_from_param_mask(func, src_v, func.frozen_ref_params);
+                if !src_frozen {
+                    src_modified_after_copy = true;
+                }
             }
         }
 
@@ -609,53 +659,15 @@ pub fn run_loop_carried_perceus(
             break;
         };
 
-        // --- Transform: Hoist `(buf_ptr, buf_cap)` seeded with a 128B local `StackSlot` ---
+        // --- Transform: Hoist `(buf_ptr, buf_cap)` seeded either from a preheader-freed
+        //     `owned_move_params` heap buffer (zero preheader free + zero stack scratch!) or
+        //     from a 128B local `StackSlot` ---
         let alloc_rec = func.inst(alloc_v);
+        let free_rec = func.inst(free_v);
+        let dealloc_aux = free_rec.aux;
         let alloc_ty = func.ty(alloc_v);
         let usize_ty = func.ty(sz_v);
         let bool_ty = func.types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-        let u8_ty = func.types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W8,
-                signed: false,
-            },
-            Some(SizeAlign { size: 1, align: 1 }),
-        );
-        let scratch_arr_ty = func.types.intern(
-            TypeShape::Array {
-                element: u8_ty,
-                length: u64::from(LOOP_PERCEUS_SCRATCH_BYTES),
-            },
-            Some(SizeAlign {
-                size: u64::from(LOOP_PERCEUS_SCRATCH_BYTES),
-                align: u64::from(al.max(16)),
-            }),
-        );
-        let slot_idx = func.slots.len() as u32;
-        let slot_alias = AliasDomain::local(slot_idx);
-        let scratch_slot = func.add_slot(StackSlotDecl {
-            ty: scratch_arr_ty,
-            size: LOOP_PERCEUS_SCRATCH_BYTES,
-            align: al.max(16),
-            alias: slot_alias,
-            is_indirect_ret: false,
-        });
-
-        // 1. Preheader initialization: `init_ptr = SlotAddr(scratch_slot)` (cast to `alloc_ty`),
-        //    `init_cap = Const(128)`, `al_const = Const(al)`.
-        let raw_slot_ptr = func.append_inst(
-            preheader,
-            InstRec::new(Opcode::SlotAddr, slot_alias, scratch_slot.0, 0, 0),
-            alloc_ty,
-            ValueFact::NonNull,
-        );
-        let cap_cid = func.add_const(ConstData::Scalar(u128::from(LOOP_PERCEUS_SCRATCH_BYTES)));
-        let init_cap = func.append_inst(
-            preheader,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cap_cid.0, 0, 0),
-            usize_ty,
-            ValueFact::Const(u64::from(LOOP_PERCEUS_SCRATCH_BYTES)),
-        );
         let al_cid = func.add_const(ConstData::Scalar(u128::from(al)));
         let al_const = func.append_inst(
             preheader,
@@ -664,11 +676,158 @@ pub fn run_loop_carried_perceus(
             ValueFact::Const(u64::from(al)),
         );
 
+        // Pillar 3 (`owned_move_params`): check if `preheader` frees an exclusively-owned
+        // incoming heap buffer (`HeapFree([owned_ptr, owned_sz, owned_al])`) with matching
+        // alignment and dealloc symbol that is dead after the free; if so, recycle it directly
+        // as the initial loop-carried `(buf_ptr, buf_cap)` instead of freeing & re-allocating!
+        let mut owned_seed: Option<(ValueId, ValueId, ValueId)> = None;
+        if func.owned_move_params != 0 {
+            let ph_insts = &func.blocks[preheader.index()].insts;
+            for (pos, &pv) in ph_insts.iter().enumerate() {
+                let pr = func.inst(pv);
+                if pr.is_dead() || pr.op != Opcode::HeapFree || pr.aux != dealloc_aux {
+                    continue;
+                }
+                let args = func.extra_slice(pr.a, pr.b);
+                if args.len() < 3 {
+                    continue;
+                }
+                let f_ptr = ValueId(args[0]);
+                let f_sz = ValueId(args[1]);
+                let f_al = ValueId(args[2]);
+                if lp_const_u64(func, f_al) != Some(u64::from(al))
+                    || !lp_const_u64(func, f_sz).is_some_and(|s| s > 0)
+                    || !ptr_from_param_mask(func, f_ptr, func.owned_move_params)
+                {
+                    continue;
+                }
+                // Verify `f_ptr` is not used anywhere after `pv` (neither in `preheader` tail
+                // nor in any other block).
+                let mut used_elsewhere = false;
+                for &later in &ph_insts[pos + 1..] {
+                    if func.inst(later).is_dead() {
+                        continue;
+                    }
+                    func.for_each_operand(later, |op| {
+                        if op == f_ptr {
+                            used_elsewhere = true;
+                        }
+                    });
+                }
+                if !used_elsewhere {
+                    for (bi, blk) in func.blocks.iter().enumerate() {
+                        if bi != preheader.index() {
+                            for &iv in &blk.insts {
+                                if func.inst(iv).is_dead() {
+                                    continue;
+                                }
+                                func.for_each_operand(iv, |op| {
+                                    if op == f_ptr {
+                                        used_elsewhere = true;
+                                    }
+                                });
+                            }
+                        }
+                        if let Terminator::Return(Some(rv)) = blk.term
+                            && rv == f_ptr
+                        {
+                            used_elsewhere = true;
+                        }
+                        blk.term.for_each_target(|t| {
+                            if func.edge_arg_slice(t.args).contains(&f_ptr) {
+                                used_elsewhere = true;
+                            }
+                        });
+                        if used_elsewhere {
+                            break;
+                        }
+                    }
+                }
+                if !used_elsewhere {
+                    owned_seed = Some((pv, f_ptr, f_sz));
+                    break;
+                }
+            }
+        }
+
+        // 1. Preheader initialization: either recycled owned heap seed (`sentinel = null`)
+        //    or 128B local `StackSlot` (`sentinel = raw_slot_ptr`).
+        let (init_ptr, init_cap, raw_slot_ptr) = if let Some((free_pre_v, owned_ptr, owned_sz)) =
+            owned_seed
+        {
+            func.mark_dead(free_pre_v);
+            let seeded_ptr = if func.ty(owned_ptr) == alloc_ty {
+                owned_ptr
+            } else {
+                func.append_inst(
+                    preheader,
+                    InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::SHARED_UNKNOWN,
+                        encode_cast(CastKind::PtrToPtr),
+                        owned_ptr.0,
+                        0,
+                    ),
+                    alloc_ty,
+                    ValueFact::NonNull,
+                )
+            };
+            let null_cid = func.add_const(ConstData::Scalar(0));
+            let null_sentinel = func.append_inst(
+                preheader,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, null_cid.0, 0, 0),
+                alloc_ty,
+                ValueFact::Const(0),
+            );
+            (seeded_ptr, owned_sz, null_sentinel)
+        } else {
+            let u8_ty = func.types.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W8,
+                    signed: false,
+                },
+                Some(SizeAlign { size: 1, align: 1 }),
+            );
+            let scratch_arr_ty = func.types.intern(
+                TypeShape::Array {
+                    element: u8_ty,
+                    length: u64::from(LOOP_PERCEUS_SCRATCH_BYTES),
+                },
+                Some(SizeAlign {
+                    size: u64::from(LOOP_PERCEUS_SCRATCH_BYTES),
+                    align: u64::from(al.max(16)),
+                }),
+            );
+            let slot_idx = func.slots.len() as u32;
+            let slot_alias = AliasDomain::local(slot_idx);
+            let scratch_slot = func.add_slot(StackSlotDecl {
+                ty: scratch_arr_ty,
+                size: LOOP_PERCEUS_SCRATCH_BYTES,
+                align: al.max(16),
+                alias: slot_alias,
+                is_indirect_ret: false,
+            });
+            let slot_ptr = func.append_inst(
+                preheader,
+                InstRec::new(Opcode::SlotAddr, slot_alias, scratch_slot.0, 0, 0),
+                alloc_ty,
+                ValueFact::NonNull,
+            );
+            let cap_cid = func.add_const(ConstData::Scalar(u128::from(LOOP_PERCEUS_SCRATCH_BYTES)));
+            let cap_val = func.append_inst(
+                preheader,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cap_cid.0, 0, 0),
+                usize_ty,
+                ValueFact::Const(u64::from(LOOP_PERCEUS_SCRATCH_BYTES)),
+            );
+            (slot_ptr, cap_val, slot_ptr)
+        };
+
         // 2. Add loop-carried BlockParams `(bp_ptr, bp_cap)` to `header`, and append
-        //    `(raw_slot_ptr, init_cap)` to `preheader -> header` edge args.
+        //    `(init_ptr, init_cap)` to `preheader -> header` edge args.
         let bp_ptr = func.add_block_param(header, alloc_ty);
         let bp_cap = func.add_block_param(header, usize_ty);
-        append_edge_args_to_target(func, preheader, header, &[raw_slot_ptr, init_cap]);
+        append_edge_args_to_target(func, preheader, header, &[init_ptr, init_cap]);
 
         // 3. Split `alloc_bb` at `alloc_pos`:
         //    - `alloc_bb` computes `fits = sz_v <= bp_cap` and branches to `bb_reuse` / `bb_grow`.
@@ -766,7 +925,13 @@ pub fn run_loop_carried_perceus(
             .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
         func.append_inst(
             bb_free_old,
-            InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, 0, fo_s, fo_l),
+            InstRec::new(
+                Opcode::HeapFree,
+                AliasDomain::SHARED_UNKNOWN,
+                dealloc_aux,
+                fo_s,
+                fo_l,
+            ),
             unit_ty_pre,
             ValueFact::Unknown,
         );
@@ -888,7 +1053,13 @@ pub fn run_loop_carried_perceus(
                 let (ef_s, ef_l) = func.push_extra(&[exit_ptr.0, exit_cap.0, al_const.0]);
                 func.append_inst(
                     bb_clean_free,
-                    InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, 0, ef_s, ef_l),
+                    InstRec::new(
+                        Opcode::HeapFree,
+                        AliasDomain::SHARED_UNKNOWN,
+                        dealloc_aux,
+                        ef_s,
+                        ef_l,
+                    ),
                     unit_ty,
                     ValueFact::Unknown,
                 );

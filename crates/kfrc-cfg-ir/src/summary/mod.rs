@@ -277,7 +277,9 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
     // Pass 2: Evaluate writes, traps, and captures using the converged `param_origin`.
     let mut local_writes = false;
     let mut local_traps = false;
-    let mut local_captured = 0u64;
+    // Any parameter passed by owned move (`Box<T>`) transfers heap-deallocation ownership
+    // to the callee, so a caller must NEVER stack-promote it across a non-inlined call!
+    let mut local_captured = func.owned_move_params;
     let mut has_fence_or_atomic = false;
     let mut has_general_call = false;
     let mut has_any_call = false;
@@ -315,8 +317,16 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                         local_writes = true;
                     }
                 }
-                Opcode::HeapAlloc | Opcode::HeapFree => {
+                Opcode::HeapAlloc => {
                     local_writes = true;
+                }
+                Opcode::HeapFree => {
+                    local_writes = true;
+                    // `HeapFree(ptr, sz, al)` consumes/deallocates `ptr`: it MUST capture `ptr`
+                    // so callers never stack-promote a heap allocation passed into a freeing callee!
+                    for &raw in func.extra_slice(rec.a, rec.b) {
+                        local_captured |= origin_of(&param_origin, raw);
+                    }
                 }
                 Opcode::BoundsCheck => local_traps = true,
                 Opcode::BinOp | Opcode::CheckedBinOp => {

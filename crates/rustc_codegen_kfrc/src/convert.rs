@@ -169,6 +169,7 @@ fn convert_instance_inner<'tcx>(
         local_map: HashMap::default(),
         pending_blocks: Vec::new(),
         original_blocks: mir.basic_blocks.len(),
+        current_block: kfrc_body::BlockId(0),
         builder: BodyBuilder::new(symbol, abi, init_types),
     };
     converter.builder.set_cold(is_cold);
@@ -382,6 +383,7 @@ fn convert_instance_inner<'tcx>(
     };
     let res: Result<(), String> = (|| {
         for (index, block) in mir.basic_blocks.iter_enumerated() {
+            converter.current_block = kfrc_body::BlockId(index.as_u32());
             let is_reachable = if let Some(ref mr) = mono_reach {
                 mr.contains(index)
             } else if let Some(ref sr) = simple_reach {
@@ -441,6 +443,7 @@ struct Converter<'tcx> {
     caller_location: Option<LocalId>,
     pending_blocks: Vec<(Vec<StatementKind>, Terminator)>,
     original_blocks: usize,
+    current_block: kfrc_body::BlockId,
     local_map: HashMap<mir::Local, LocalId>,
     builder: BodyBuilder,
 }

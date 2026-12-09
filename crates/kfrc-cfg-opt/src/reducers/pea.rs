@@ -45,6 +45,8 @@ pub struct PeaStats {
     pub frees_eliminated: u32,
     pub loads_forwarded: u32,
     pub loop_rewalk_aborts: u32,
+    pub owned_param_loads_forwarded: u32,
+    pub owned_param_dead_stores: u32,
 }
 
 impl std::ops::AddAssign for PeaStats {
@@ -55,6 +57,8 @@ impl std::ops::AddAssign for PeaStats {
         self.frees_eliminated += rhs.frees_eliminated;
         self.loads_forwarded += rhs.loads_forwarded;
         self.loop_rewalk_aborts += rhs.loop_rewalk_aborts;
+        self.owned_param_loads_forwarded += rhs.owned_param_loads_forwarded;
+        self.owned_param_dead_stores += rhs.owned_param_dead_stores;
     }
 }
 
@@ -413,6 +417,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
     callees: &C,
 ) -> PeaStats {
     let mut stats = PeaStats::default();
+    let mut any_changed = run_owned_move_param_opt(func, callees, &mut stats);
 
     // 1. Collect S1-eligible `HeapAlloc` candidates.
     let mut candidates = Vec::new();
@@ -450,12 +455,17 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         }
     }
     if candidates.is_empty() {
+        if any_changed {
+            func.recompute_uses();
+            func.analyze_cfg_and_escapes();
+            func.bump_def_epoch();
+            func.bump_mem_epoch();
+        }
         return stats;
     }
     func.recompute_uses();
 
     let mut promoted_stack_bytes = 0u32;
-    let mut any_changed = false;
 
     for cand in candidates {
         // Re-check candidate liveness (earlier transformation could have touched the block).
@@ -1367,4 +1377,385 @@ fn remap_term_operands(func: &mut Function, bb: BlockId, remap: &HashMap<ValueId
         }
     }
     func.blocks[bb.index()].term = term;
+}
+
+/// Collect pointers transitively derived from an exclusively-owned `owned_move_params`
+/// entry parameter (`Box<T>` / `PassMode::Indirect` unique pointer), unwrapping zero-offset
+/// 8-byte wrapper aggregates (`Box` -> `Unique` -> `NonNull` -> `*const T`).
+fn collect_owned_param_derived(
+    func: &Function,
+    param_v: ValueId,
+) -> HashMap<ValueId, DerivedPtr> {
+    let mut map: HashMap<ValueId, DerivedPtr> = HashMap::default();
+    map.insert(
+        param_v,
+        DerivedPtr {
+            offset: Some(0),
+            ty: func.ty(param_v),
+            def_bb: BlockId(0),
+        },
+    );
+
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            for &v in &blk.insts {
+                if map.contains_key(&v) {
+                    continue;
+                }
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                let base_info = match rec.op {
+                    Opcode::Copy => map.get(&ValueId(rec.a)).copied().map(|d| d.offset),
+                    Opcode::Cast => {
+                        let ck = decode_cast(rec.aux);
+                        if ck == CastKind::PtrToPtr
+                            || (ck == CastKind::Transmute
+                                && func
+                                    .types
+                                    .size_align(func.ty(v))
+                                    .is_some_and(|sa| sa.size == 8))
+                        {
+                            map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
+                        } else {
+                            None
+                        }
+                    }
+                    Opcode::Field
+                        if func
+                            .types
+                            .size_align(func.ty(v))
+                            .is_some_and(|sa| sa.size == 8)
+                            && func
+                                .types
+                                .aggregate(func.ty(ValueId(rec.a)))
+                                .and_then(|agg| agg.fields.get(rec.aux as usize))
+                                .is_some_and(|f| f.offset == 0) =>
+                    {
+                        map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
+                    }
+                    Opcode::FieldAddr => map
+                        .get(&ValueId(rec.a))
+                        .copied()
+                        .map(|d| d.offset.and_then(|o| o.checked_add(rec.aux))),
+                    Opcode::IndexAddr => map.get(&ValueId(rec.a)).copied().map(|d| {
+                        let idx_off = const_u64(func, ValueId(rec.b))
+                            .and_then(|idx| idx.checked_mul(u64::from(rec.aux)))
+                            .and_then(|o| u32::try_from(o).ok());
+                        d.offset.zip(idx_off).and_then(|(b, i)| b.checked_add(i))
+                    }),
+                    _ => None,
+                };
+                if let Some(off) = base_info {
+                    map.insert(
+                        v,
+                        DerivedPtr {
+                            offset: off,
+                            ty: func.ty(v),
+                            def_bb: bb,
+                        },
+                    );
+                    grew = true;
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Active Pillar 3 consumer for `Function::owned_move_params`:
+/// Since an `owned_move_params` entry parameter (`Box<T>`) is exclusively owned upon entry
+/// with zero external aliases until its first escape point:
+/// 1. Forward `Store(param + off, val)` -> `Load(param + off)` even across unrelated
+///    `SHARED_UNKNOWN` stores and non-touching external calls while unescaped.
+/// 2. Eliminate dead/overwritten stores to `param + off` that precede `HeapFree(param, ...)`
+///    with no intervening observation or escape.
+fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
+    func: &mut Function,
+    callees: &C,
+    stats: &mut PeaStats,
+) -> bool {
+    if func.owned_move_params == 0 || func.blocks.is_empty() {
+        return false;
+    }
+
+    let rpo = func.compute_rpo();
+    let preds = func.predecessors();
+    let mut rpo_pos = vec![u32::MAX; func.blocks.len()];
+    for (pos, &bb) in rpo.iter().enumerate() {
+        rpo_pos[bb.index()] = pos as u32;
+    }
+
+    let mut any_changed = false;
+    let param_count = func.param_values.len().min(64);
+
+    for pi in 0..param_count {
+        if (func.owned_move_params & (1u64 << pi)) == 0 {
+            continue;
+        }
+        let param_v = func.param_values[pi];
+        if !func
+            .types
+            .size_align(func.ty(param_v))
+            .is_some_and(|sa| sa.size == 8)
+        {
+            continue;
+        }
+        let derived = collect_owned_param_derived(func, param_v);
+
+        let inst_escapes = |func: &Function, v: ValueId| -> bool {
+            let rec = func.inst(v);
+            if rec.is_dead() || derived.contains_key(&v) {
+                return false;
+            }
+            let mut uses_d = false;
+            func.for_each_operand(v, |op| {
+                if derived.contains_key(&op) {
+                    uses_d = true;
+                }
+            });
+            if !uses_d {
+                return false;
+            }
+            match rec.op {
+                Opcode::Load => false,
+                Opcode::Store => derived.contains_key(&ValueId(rec.b)),
+                Opcode::HeapFree => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    args.is_empty() || !derived.contains_key(&ValueId(args[0]))
+                }
+                Opcode::CopyBytes => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    args.get(2)
+                        .is_some_and(|&raw| derived.contains_key(&ValueId(raw)))
+                }
+                Opcode::Call => {
+                    let sym = &func.callees[rec.aux as usize].symbol;
+                    let nocap = callees
+                        .get_summary(sym)
+                        .map_or(0, |s| s.nocapture_mask);
+                    let args = func.extra_slice(rec.a, rec.b);
+                    args.iter().enumerate().any(|(i, &raw)| {
+                        derived.contains_key(&ValueId(raw))
+                            && (i >= 64 || (nocap & (1u64 << i)) == 0)
+                    })
+                }
+                Opcode::BinOp if classify_null_check(func, v, &derived).is_some() => false,
+                _ => true,
+            }
+        };
+
+        // Pass 1: Flow-sensitive monotone escape fixpoint (`bool`) over RPO.
+        let n_blks = func.blocks.len();
+        let mut esc_in = vec![false; n_blks];
+        let mut esc_out = vec![false; n_blks];
+        let mut fp_changed = true;
+        while fp_changed {
+            fp_changed = false;
+            for &bb in &rpo {
+                let mut ein = false;
+                for &p in &preds[bb.index()] {
+                    if rpo_pos[p.index()] != u32::MAX && esc_out[p.index()] {
+                        ein = true;
+                        break;
+                    }
+                }
+                let mut eout = ein;
+                if !eout {
+                    for &v in &func.blocks[bb.index()].insts {
+                        if inst_escapes(func, v) {
+                            eout = true;
+                            break;
+                        }
+                    }
+                }
+                if !eout {
+                    let term = &func.blocks[bb.index()].term;
+                    if let Terminator::Return(Some(rv)) = term
+                        && derived.contains_key(rv)
+                    {
+                        eout = true;
+                    }
+                    term.for_each_target(|t| {
+                        if func
+                            .edge_arg_slice(t.args)
+                            .iter()
+                            .any(|a| derived.contains_key(a))
+                        {
+                            eout = true;
+                        }
+                    });
+                }
+                if esc_in[bb.index()] != ein || esc_out[bb.index()] != eout {
+                    esc_in[bb.index()] = ein;
+                    esc_out[bb.index()] = eout;
+                    fp_changed = true;
+                }
+            }
+        }
+
+        // Pass 2: Forward unescaped stores to loads across `SHARED_UNKNOWN` writes / calls,
+        // and eliminate dead stores strictly overwritten or followed by `HeapFree(param_v)`.
+        let mut out_fields: Vec<Option<Vec<FieldEntry>>> = vec![None; n_blks];
+        for &bb in &rpo {
+            if esc_in[bb.index()] {
+                continue;
+            }
+            let valid_preds: Vec<BlockId> = preds[bb.index()]
+                .iter()
+                .copied()
+                .filter(|p| rpo_pos[p.index()] != u32::MAX)
+                .collect();
+            let mut fields = if valid_preds.len() == 1
+                && let Some(prev) = &out_fields[valid_preds[0].index()]
+            {
+                prev.clone()
+            } else {
+                Vec::new()
+            };
+
+            let mut pending_stores: Vec<(ValueId, u32, u32)> = Vec::new();
+            let mut escaped = false;
+            let insts_snapshot = func.blocks[bb.index()].insts.clone();
+
+            for v in insts_snapshot {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                if inst_escapes(func, v) {
+                    escaped = true;
+                    fields.clear();
+                    pending_stores.clear();
+                    break;
+                }
+                match rec.op {
+                    Opcode::Store => {
+                        if let Some(dp) = derived.get(&ValueId(rec.a)).copied() {
+                            let val = ValueId(rec.b);
+                            let val_ty = func.ty(val);
+                            if let (Some(off), Some(len)) =
+                                (dp.offset, scalar_byte_size(func, val_ty))
+                            {
+                                let end = off.saturating_add(len);
+                                let mut kept = Vec::with_capacity(pending_stores.len() + 1);
+                                for (st_v, p_off, p_len) in pending_stores.drain(..) {
+                                    let p_end = p_off.saturating_add(p_len);
+                                    if p_off >= off && p_end <= end {
+                                        func.mark_dead(st_v);
+                                        stats.owned_param_dead_stores += 1;
+                                        any_changed = true;
+                                    } else if p_end <= off || p_off >= end {
+                                        kept.push((st_v, p_off, p_len));
+                                    }
+                                }
+                                kept.push((v, off, len));
+                                pending_stores = kept;
+                                fields.retain(|f| {
+                                    f.off.saturating_add(f.len) <= off || f.off >= end
+                                });
+                                fields.push(FieldEntry {
+                                    off,
+                                    len,
+                                    val,
+                                    ty: val_ty,
+                                });
+                            } else {
+                                fields.clear();
+                                pending_stores.clear();
+                            }
+                        }
+                        // Unrelated `Store` (even `SHARED_UNKNOWN`) cannot alias unescaped
+                        // `owned_move_params` -> keep `fields` and `pending_stores` intact!
+                    }
+                    Opcode::Load => {
+                        if let Some(dp) = derived.get(&ValueId(rec.a)).copied() {
+                            let load_ty = func.ty(v);
+                            if let (Some(off), Some(len)) =
+                                (dp.offset, scalar_byte_size(func, load_ty))
+                            {
+                                if let Some(fe) = fields
+                                    .iter()
+                                    .find(|f| f.off == off && f.len == len && f.ty == load_ty)
+                                    .copied()
+                                {
+                                    *func.inst_mut(v) = InstRec::new(
+                                        Opcode::Copy,
+                                        AliasDomain::NONE,
+                                        0,
+                                        fe.val.0,
+                                        0,
+                                    );
+                                    func.set_fact(v, func.fact(fe.val));
+                                    stats.owned_param_loads_forwarded += 1;
+                                    any_changed = true;
+                                } else {
+                                    let end = off.saturating_add(len);
+                                    pending_stores.retain(|&(_, p_off, p_len)| {
+                                        p_off.saturating_add(p_len) <= off || p_off >= end
+                                    });
+                                }
+                            } else {
+                                pending_stores.clear();
+                            }
+                        }
+                    }
+                    Opcode::HeapFree => {
+                        let args = func.extra_slice(rec.a, rec.b);
+                        if !args.is_empty() && derived.contains_key(&ValueId(args[0])) {
+                            for (st_v, _, _) in pending_stores.drain(..) {
+                                func.mark_dead(st_v);
+                                stats.owned_param_dead_stores += 1;
+                                any_changed = true;
+                            }
+                            fields.clear();
+                            escaped = true;
+                            break;
+                        }
+                    }
+                    Opcode::CopyBytes => {
+                        let args = func.extra_slice(rec.a, rec.b);
+                        if args.len() >= 2 {
+                            if derived.contains_key(&ValueId(args[0])) {
+                                fields.clear();
+                                pending_stores.clear();
+                            } else if derived.contains_key(&ValueId(args[1])) {
+                                pending_stores.clear();
+                            }
+                        }
+                    }
+                    Opcode::Call => {
+                        let args = func.extra_slice(rec.a, rec.b);
+                        let touches_d = args
+                            .iter()
+                            .any(|&raw| derived.contains_key(&ValueId(raw)));
+                        if touches_d {
+                            // `nocapture` callee may read or mutate `derived`.
+                            fields.clear();
+                            pending_stores.clear();
+                        } else if !func.is_nounwind {
+                            // Unwind landing pad could drop `param_v` if this call panics.
+                            pending_stores.clear();
+                        }
+                    }
+                    Opcode::BoundsCheck => {
+                        if !func.is_nounwind {
+                            pending_stores.clear();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if !escaped {
+                out_fields[bb.index()] = Some(fields);
+            }
+        }
+    }
+
+    any_changed
 }

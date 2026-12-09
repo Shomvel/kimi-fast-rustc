@@ -215,15 +215,60 @@ pub fn optimize_loops_and_heap_with_callees(
     stats
 }
 
-/// Perceus In-Place Heap Slot Reuse (Koka / Lean 4, Issue #24 P1.4):
+/// Check if `ptr` transitively derives from an entry parameter marked in `func.owned_move_params`.
+fn is_owned_move_param_ptr(func: &Function, mut ptr: ValueId) -> bool {
+    if func.owned_move_params == 0 {
+        return false;
+    }
+    for _ in 0..8 {
+        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
+            return false;
+        }
+        let rec = func.inst(ptr);
+        match rec.op {
+            Opcode::Param => {
+                let pi = rec.aux as usize;
+                return pi < 64 && (func.owned_move_params & (1u64 << pi)) != 0;
+            }
+            Opcode::Copy => ptr = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(
+                    kfrc_cfg_ir::ir::decode_cast(rec.aux),
+                    kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
+                ) =>
+            {
+                ptr = ValueId(rec.a);
+            }
+            Opcode::Field
+                if func
+                    .types
+                    .size_align(func.ty(ptr))
+                    .is_some_and(|sa| sa.size == 8)
+                    && func
+                        .types
+                        .aggregate(func.ty(ValueId(rec.a)))
+                        .and_then(|agg| agg.fields.get(rec.aux as usize))
+                        .is_some_and(|f| f.offset == 0) =>
+            {
+                ptr = ValueId(rec.a);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Perceus In-Place Heap Slot Reuse (Koka / Lean 4, Issue #24 P1.4 + Backend v3 M4):
 /// Within a basic block, if `HeapFree([ptr, size, align])` is followed by
 /// `HeapAlloc(same_size, same_align)` (non-zeroed, L46!) with no intervening use of `ptr`
-/// or fence/call, reuse `ptr` in place and mark both dead (replacing `HeapAlloc` with `Copy(ptr)`).
+/// or fence/call (or across non-touching calls in a `nounwind` function when `ptr` comes
+/// from an exclusively owned `owned_move_params` argument!), reuse `ptr` in place and mark
+/// both dead (replacing `HeapAlloc` with `Copy(ptr)`).
 fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
     for bi in 0..func.blocks.len() {
         let insts = func.blocks[bi].insts.clone();
-        // Map exact `(size, align)` -> `(free_inst_id, freed_ptr_val)` (never reuse 8B for 64B!).
-        let mut available_freed: HashMap<(u64, u64), (ValueId, ValueId)> = HashMap::default();
+        // Map exact `(size, align)` -> `(free_inst_id, freed_ptr_val, is_owned_param)`.
+        let mut available_freed: HashMap<(u64, u64), (ValueId, ValueId, bool)> = HashMap::default();
 
         for &v in &insts {
             let rec = func.inst(v);
@@ -240,7 +285,8 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                         if let (Some(sz), Some(al)) =
                             (const_u64(func, size_val), const_u64(func, align_val))
                         {
-                            available_freed.insert((sz, al), (v, ptr));
+                            let is_owned = is_owned_move_param_ptr(func, ptr);
+                            available_freed.insert((sz, al), (v, ptr, is_owned));
                         }
                     }
                 }
@@ -255,7 +301,7 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                     let align_val = ValueId(rec.b);
                     if let (Some(sz), Some(al)) =
                         (const_u64(func, size_val), const_u64(func, align_val))
-                        && let Some((free_id, ptr)) = available_freed.remove(&(sz, al))
+                        && let Some((free_id, ptr, _)) = available_freed.remove(&(sz, al))
                     {
                         // Reuse `ptr` in place! Zero malloc/free calls!
                         func.inst_mut(free_id).mark_dead();
@@ -265,14 +311,27 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                         stats.perceus_reuses += 1;
                     }
                 }
-                Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
+                Opcode::Call => {
+                    // Under `nounwind`, an exclusively owned `owned_move_params` buffer whose
+                    // `HeapFree` is being elided cannot be aliased by a call that does not take
+                    // `ptr` as an argument!
+                    if func.is_nounwind && !available_freed.is_empty() {
+                        let call_args = func.extra_slice(rec.a, rec.b);
+                        available_freed.retain(|_, &mut (_, ptr, is_owned)| {
+                            is_owned && !call_args.iter().any(|&raw| ValueId(raw) == ptr)
+                        });
+                    } else {
+                        available_freed.clear();
+                    }
+                }
+                Opcode::CallIndirect | Opcode::InlineAsm => {
                     available_freed.clear();
                 }
                 _ => {
                     // If any intervening instruction touches a freed pointer, invalidate it.
                     if !available_freed.is_empty() {
                         func.for_each_operand(v, |op| {
-                            available_freed.retain(|_, &mut (_, ptr)| ptr != op);
+                            available_freed.retain(|_, &mut (_, ptr, _)| ptr != op);
                         });
                     }
                 }

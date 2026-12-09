@@ -2,7 +2,8 @@
 
 use super::Converter;
 use kfrc_body::{
-    Callee, Constant, ConstantKind, FieldIndex, Operand, Place, ProjectionElem, Rvalue, Terminator,
+    Callee, Constant, ConstantKind, FieldIndex, HeapAllocDecl, HeapAllocKind, Operand, PassMode,
+    Place, ProjectionElem, Rvalue, Terminator,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, InstanceKind, TypingEnv};
@@ -432,6 +433,14 @@ impl<'tcx> Converter<'tcx> {
                     abi.args.len()
                 ));
             }
+            self.maybe_record_heap_alloc_decl(
+                instance,
+                symbol,
+                *destination,
+                &mir.local_decls,
+                converted.len(),
+                abi.ret,
+            );
             let ty = self.ty(function_ty);
             let callee = Operand::Constant(self.builder.add_constant(Constant {
                 ty,
@@ -469,5 +478,105 @@ impl<'tcx> Converter<'tcx> {
             target: target.as_ref().map(block),
             unwind: self.unwind(unwind),
         })
+    }
+
+    /// Inject authoritative `rustc` allocator metadata (`LangItem::ExchangeMalloc`,
+    /// `RawVec`/`Vec`/`String` -> `HeapAllocKind::GrowableBuf`, `elem_ty`, and
+    /// `Ty::needs_drop(tcx, TypingEnv::fully_monomorphized())`) onto the current
+    /// block's `Call` terminator so `kfrc-cfg-ir` does not rely on brittle symbol
+    /// matching or placeholder `elem_needs_drop: false` defaults.
+    fn maybe_record_heap_alloc_decl(
+        &mut self,
+        callee_inst: Instance<'tcx>,
+        symbol: &str,
+        destination: mir::Place<'tcx>,
+        local_decls: &mir::LocalDecls<'tcx>,
+        arg_count: usize,
+        ret_mode: PassMode,
+    ) {
+        if arg_count != 2 || ret_mode != PassMode::Direct {
+            return;
+        }
+        let is_exchange_malloc = self
+            .tcx
+            .is_lang_item(callee_inst.def_id(), rustc_hir::LangItem::ExchangeMalloc)
+            || symbol.ends_with("exchange_malloc");
+        let is_std_alloc = symbol == "__rust_alloc"
+            || (symbol.contains("___rustc") && symbol.ends_with("12___rust_alloc"));
+        let is_std_alloc_zeroed = symbol == "__rust_alloc_zeroed"
+            || (symbol.contains("___rustc") && symbol.ends_with("19___rust_alloc_zeroed"));
+        if !is_exchange_malloc && !is_std_alloc && !is_std_alloc_zeroed {
+            return;
+        }
+
+        let enclosing_path = self.tcx.def_path_str(self.instance.def_id());
+        let is_growable_buf = enclosing_path.contains("raw_vec::")
+            || enclosing_path.contains("RawVec")
+            || enclosing_path.contains("alloc::vec::")
+            || enclosing_path.contains("alloc::string::");
+        let kind = if is_exchange_malloc {
+            HeapAllocKind::BoxedObject
+        } else if is_growable_buf {
+            HeapAllocKind::GrowableBuf
+        } else {
+            HeapAllocKind::RawBytes
+        };
+
+        let is_allocator_ty = |t: ty::Ty<'tcx>| -> bool {
+            if let ty::Adt(adt_def, _) = *t.kind() {
+                let p = self.tcx.def_path_str(adt_def.did());
+                return p == "alloc::alloc::Global"
+                    || p.ends_with("::Global")
+                    || p.contains("alloc::alloc::");
+            }
+            false
+        };
+
+        let mut elem_rustc_ty: Option<ty::Ty<'tcx>> = None;
+        if enclosing_path.contains("alloc::string::String") {
+            elem_rustc_ty = Some(self.tcx.types.u8);
+        } else if is_exchange_malloc || is_growable_buf {
+            for t in self.instance.args.types() {
+                let mono_t = self.monomorphize(t);
+                if !is_allocator_ty(mono_t) {
+                    elem_rustc_ty = Some(mono_t);
+                    break;
+                }
+            }
+        }
+        if elem_rustc_ty.is_none() {
+            let dst_ty = self.monomorphize(destination.ty(local_decls, self.tcx).ty);
+            if let Some(inner) = dst_ty.boxed_ty() {
+                elem_rustc_ty = Some(inner);
+            } else if let ty::RawPtr(inner, _) = *dst_ty.kind()
+                && inner != self.tcx.types.u8
+            {
+                elem_rustc_ty = Some(inner);
+            }
+        }
+
+        let typing_env = TypingEnv::fully_monomorphized();
+        let (elem_ty, elem_needs_drop) = match elem_rustc_ty {
+            Some(et) => {
+                let needs_drop = et.needs_drop(self.tcx, typing_env);
+                let tid = self.ty(et);
+                (Some(tid), needs_drop)
+            }
+            // Type-erased `RawVecInner` has no visible `T`: conservatively treat as
+            // `elem_needs_drop = true` so Loop-Carried Perceus (S3) never drops live elements.
+            None => (None, kind == HeapAllocKind::GrowableBuf),
+        };
+
+        self.builder.record_call_heap_alloc(
+            self.current_block,
+            HeapAllocDecl {
+                kind,
+                elem_ty,
+                zeroed: is_std_alloc_zeroed,
+                elem_needs_drop,
+                elidable_std_alloc: true,
+                alloc_sym: None,
+            },
+        );
     }
 }

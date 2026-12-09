@@ -469,6 +469,176 @@ impl Function {
         }
     }
 
+    /// Propagate frontend-proven `frozen_ref_params` (`&T` where `T: Freeze`) and
+    /// `owned_move_params` (exclusively owned `Box<T>`) onto `param_values` and all
+    /// directly derived address / `Load` / `Store` instructions whose alias domain is
+    /// still `SHARED_UNKNOWN` or `NONE`, then refresh flow-sensitive `EscapeState`.
+    pub fn propagate_param_alias_domains(&mut self) {
+        if self.frozen_ref_params == 0 && self.owned_move_params == 0 {
+            return;
+        }
+        let mut next_unique: u32 = 0;
+        let mut next_frozen: u32 = 0;
+        for i in 0..self.inst_table.len() {
+            let al = self.inst_table.get(ValueId(i as u32)).alias;
+            if let Some(u) = al.unique_index() {
+                next_unique = next_unique.max(u32::from(u) + 1);
+            } else if al.0 >= 128 && al.0 < 192 {
+                next_frozen = next_frozen.max(u32::from(al.0 - 128) + 1);
+            }
+        }
+
+        // Map derived pointer SSA value -> `(domain, is_frozen)`.
+        let mut derived: kfrc_body::fx_hash::HashMap<ValueId, (AliasDomain, bool)> =
+            kfrc_body::fx_hash::HashMap::default();
+        let mut stamped_unique = false;
+
+        for (pi, &pv) in self.param_values.iter().take(64).enumerate() {
+            if pv.index() >= self.inst_table.len() {
+                continue;
+            }
+            let bit = 1u64 << pi;
+            let cur = self.inst_table.get(pv).alias;
+            if (self.frozen_ref_params & bit) != 0 {
+                let dom = if cur.is_frozen_or_const() {
+                    cur
+                } else if cur.is_shared_unknown() || cur.is_none() {
+                    let d = AliasDomain::frozen(next_frozen);
+                    next_frozen = next_frozen.saturating_add(1);
+                    self.inst_table.get_mut(pv).alias = d;
+                    d
+                } else {
+                    continue;
+                };
+                derived.insert(pv, (dom, true));
+            } else if (self.owned_move_params & bit) != 0 {
+                let is_word_ptr = self
+                    .types
+                    .size_align(self.ty(pv))
+                    .is_some_and(|sa| sa.size == 8);
+                if !is_word_ptr {
+                    continue;
+                }
+                let dom = if cur.unique_index().is_some() {
+                    cur
+                } else if cur.is_shared_unknown() || cur.is_none() {
+                    let d = AliasDomain::unique(next_unique);
+                    next_unique = next_unique.saturating_add(1);
+                    if d.unique_index().is_none() {
+                        continue;
+                    }
+                    self.inst_table.get_mut(pv).alias = d;
+                    stamped_unique = true;
+                    d
+                } else {
+                    continue;
+                };
+                derived.insert(pv, (dom, false));
+            }
+        }
+
+        if derived.is_empty() {
+            return;
+        }
+
+        let rpo = self.compute_rpo();
+        for &bb in &rpo {
+            let insts_len = self.blocks[bb.index()].insts.len();
+            for ii in 0..insts_len {
+                let v = self.blocks[bb.index()].insts[ii];
+                let rec = self.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::Copy => {
+                        if let Some(&(dom, is_frozen)) = derived.get(&ValueId(rec.a)) {
+                            if rec.alias.is_shared_unknown() || rec.alias.is_none() {
+                                self.inst_table.get_mut(v).alias = dom;
+                            }
+                            derived.insert(v, (dom, is_frozen));
+                        }
+                    }
+                    Opcode::Cast => {
+                        if let Some(&(dom, is_frozen)) = derived.get(&ValueId(rec.a)) {
+                            let ck = crate::ir::decode_cast(rec.aux);
+                            let ok = ck == kfrc_body::CastKind::PtrToPtr
+                                || (!is_frozen
+                                    && ck == kfrc_body::CastKind::Transmute
+                                    && self
+                                        .types
+                                        .size_align(self.ty(v))
+                                        .is_some_and(|sa| sa.size == 8));
+                            if ok {
+                                if rec.alias.is_shared_unknown() || rec.alias.is_none() {
+                                    self.inst_table.get_mut(v).alias = dom;
+                                }
+                                derived.insert(v, (dom, is_frozen));
+                            }
+                        }
+                    }
+                    Opcode::SlicePtr => {
+                        if let Some(&(dom, is_frozen)) = derived.get(&ValueId(rec.a))
+                            && is_frozen
+                        {
+                            if rec.alias.is_shared_unknown() || rec.alias.is_none() {
+                                self.inst_table.get_mut(v).alias = dom;
+                            }
+                            derived.insert(v, (dom, true));
+                        }
+                    }
+                    Opcode::Field => {
+                        // Unwrap zero-offset 8-byte pointer newtypes (`Box<T>` -> `Unique<T>` ->
+                        // `NonNull<T>` -> `*const T`) for owned move parameters only.
+                        if let Some(&(dom, false)) = derived.get(&ValueId(rec.a))
+                            && self
+                                .types
+                                .size_align(self.ty(v))
+                                .is_some_and(|sa| sa.size == 8)
+                            && self
+                                .types
+                                .aggregate(self.ty(ValueId(rec.a)))
+                                .and_then(|agg| agg.fields.get(rec.aux as usize))
+                                .is_some_and(|f| f.offset == 0)
+                        {
+                            if rec.alias.is_shared_unknown() || rec.alias.is_none() {
+                                self.inst_table.get_mut(v).alias = dom;
+                            }
+                            derived.insert(v, (dom, false));
+                        }
+                    }
+                    Opcode::FieldAddr | Opcode::IndexAddr => {
+                        if let Some(&(dom, is_frozen)) = derived.get(&ValueId(rec.a)) {
+                            if rec.alias.is_shared_unknown() || rec.alias.is_none() {
+                                self.inst_table.get_mut(v).alias = dom;
+                            }
+                            derived.insert(v, (dom, is_frozen));
+                        }
+                    }
+                    Opcode::Load => {
+                        if let Some(&(dom, _)) = derived.get(&ValueId(rec.a))
+                            && rec.alias.is_shared_unknown()
+                        {
+                            self.inst_table.get_mut(v).alias = dom;
+                        }
+                    }
+                    Opcode::Store => {
+                        if let Some(&(dom, false)) = derived.get(&ValueId(rec.a))
+                            && rec.alias.is_shared_unknown()
+                        {
+                            self.inst_table.get_mut(v).alias = dom;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if stamped_unique {
+            self.analyze_cfg_and_escapes();
+        }
+    }
+
     /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions.
     pub fn compute_flags(&self) -> FuncFlags {
         let mut flags = FuncFlags::EMPTY;

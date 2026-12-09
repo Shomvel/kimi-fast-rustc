@@ -1061,3 +1061,566 @@ fn test_v3_m4_loop_carried_perceus_128b_scratch_and_s3_guards() {
         "> 128B iterations must allocate once on iter 0 and reuse across all 20 iterations!"
     );
 }
+
+#[test]
+fn test_v3_m4_owned_move_params_pea_forward_and_dse() {
+    let (types, u64_ty, ptr_u64, _, _, unit_ty) = make_m4_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("owned_move_param_box_opt", abi, u64_ty, types);
+    // Param 0: owned `Box<(u64, u64)>` (`owned_move_params = 1 << 0`), initially `SHARED_UNKNOWN`.
+    // Param 1: arbitrary external `*mut u64` (`SHARED_UNKNOWN`).
+    let p_box = f.add_param(ptr_u64, ValueFact::NonNull, 0);
+    let p_ext = f.add_param(ptr_u64, ValueFact::Unknown, 1);
+    f.inst_mut(p_box).alias = AliasDomain::SHARED_UNKNOWN;
+    f.inst_mut(p_ext).alias = AliasDomain::SHARED_UNKNOWN;
+    f.owned_move_params = 1u64 << 0;
+    f.is_nounwind = true;
+
+    let bb0 = f.new_block();
+    let c42 = f.add_const(ConstData::Scalar(42));
+    let v42 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c42.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(42),
+    );
+    let c99 = f.add_const(ConstData::Scalar(99));
+    let v99 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c99.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(99),
+    );
+    let c777 = f.add_const(ConstData::Scalar(777));
+    let v777 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c777.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(777),
+    );
+    let c16 = f.add_const(ConstData::Scalar(16));
+    let sz16 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c16.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(16),
+    );
+    let c8 = f.add_const(ConstData::Scalar(8));
+    let al8 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c8.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(8),
+    );
+
+    // 1. Write `p_box.0 = 42`
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p_box.0, v42.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    // 2. Intervening `SHARED_UNKNOWN` write `*p_ext = 99` — must NOT block owned_move_params!
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p_ext.0, v99.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    // 3. Read `p_box.0` -> forwarded directly to `42`!
+    let loaded = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p_box.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    // 4. Write `p_box.1 = 777` right before `HeapFree(p_box)` -> dead store!
+    let p_box_8 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::FieldAddr, AliasDomain::SHARED_UNKNOWN, 8, p_box.0, 0),
+        ptr_u64,
+        ValueFact::NonNull,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p_box_8.0, v777.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let (fs, fl) = f.push_extra(&[p_box.0, sz16.0, al8.0]);
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, 0, fs, fl),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
+    f.analyze_cfg_and_escapes();
+    f.recompute_uses();
+
+    // First verify `propagate_param_alias_domains` upgrades `p_box` and its memory ops to `Unique`.
+    f.propagate_param_alias_domains();
+    assert!(
+        f.inst(p_box).alias.unique_index().is_some(),
+        "owned_move_params pointer param must acquire Unique AliasDomain"
+    );
+
+    let pea_stats = run_partial_escape_analysis(&mut f, &NoCallees);
+    assert_eq!(
+        pea_stats.owned_param_loads_forwarded, 1,
+        "load from owned_move_params must forward across SHARED_UNKNOWN store"
+    );
+    assert_eq!(
+        pea_stats.owned_param_dead_stores, 2,
+        "both unobserved stores to owned_move_params before HeapFree must be eliminated"
+    );
+    verify_function(&f).expect("owned_move_params PEA IR valid");
+    // Only the external `*p_ext = 99` store should remain alive!
+    let live_stores = f
+        .insts()
+        .iter()
+        .filter(|r| !r.is_dead() && r.op == Opcode::Store)
+        .count();
+    assert_eq!(live_stores, 1, "only external store to p_ext must survive");
+}
+
+#[test]
+fn test_v3_m4_owned_move_params_loop_carried_perceus_preheader_seed() {
+    let (types, u64_ty, ptr_u64, _, bool_ty, unit_ty) = make_m4_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("owned_seed_loop_perceus", abi, u64_ty, types);
+    f.compile_tier = CompileTier::Tier2Hot;
+    f.is_nounwind = true;
+    // Param 0: owned incoming 256B heap buffer; Param 1: loop trip count `n`.
+    let p_owned = f.add_param(ptr_u64, ValueFact::NonNull, 0);
+    let n = f.add_param(u64_ty, ValueFact::Unknown, 1);
+    f.owned_move_params = 1u64 << 0;
+
+    let bb_pre = f.new_block();
+    let bb_hdr = f.new_block();
+    let bb_body = f.new_block();
+    let bb_exit = f.new_block();
+
+    let c0 = f.add_const(ConstData::Scalar(0));
+    let zero = f.append_inst(
+        bb_pre,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(0),
+    );
+    let c1 = f.add_const(ConstData::Scalar(1));
+    let one = f.append_inst(
+        bb_pre,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(1),
+    );
+    let c256 = f.add_const(ConstData::Scalar(256));
+    let sz256 = f.append_inst(
+        bb_pre,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c256.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(256),
+    );
+    let c8 = f.add_const(ConstData::Scalar(8));
+    let al8 = f.append_inst(
+        bb_pre,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c8.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(8),
+    );
+    // Preheader frees the incoming owned 256B buffer right before entering the loop!
+    let (pfs, pfl) = f.push_extra(&[p_owned.0, sz256.0, al8.0]);
+    let pre_free = f.append_inst(
+        bb_pre,
+        InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, 0, pfs, pfl),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let pre_args = f.push_edge_args(&[zero, zero]);
+    f.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget {
+        block: bb_hdr,
+        args: pre_args,
+    });
+
+    let i_bp = f.add_block_param(bb_hdr, u64_ty);
+    let acc_bp = f.add_block_param(bb_hdr, u64_ty);
+    let cmp = f.append_inst(
+        bb_hdr,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Lt),
+            i_bp.0,
+            n.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    let exit_args = f.push_edge_args(&[acc_bp]);
+    f.blocks[bb_hdr.index()].term = Terminator::Branch {
+        cond: cmp,
+        then_target: JumpTarget {
+            block: bb_body,
+            args: RangeU32::EMPTY,
+        },
+        else_target: JumpTarget {
+            block: bb_exit,
+            args: exit_args,
+        },
+    };
+
+    let hid = f.add_heap_alloc(HeapAllocDecl {
+        kind: HeapAllocKind::GrowableBuf,
+        elem_ty: Some(u64_ty),
+        zeroed: false,
+        elem_needs_drop: false,
+        elidable_std_alloc: true,
+        alloc_sym: None,
+    });
+    let buf = f.append_inst(
+        bb_body,
+        InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(1), hid, sz256.0, al8.0),
+        ptr_u64,
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        bb_body,
+        InstRec::new(Opcode::Store, AliasDomain::unique(1), 0, buf.0, i_bp.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let v = f.append_inst(
+        bb_body,
+        InstRec::new(Opcode::Load, AliasDomain::unique(1), 0, buf.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let (fs, fl) = f.push_extra(&[buf.0, sz256.0, al8.0]);
+    f.append_inst(
+        bb_body,
+        InstRec::new(Opcode::HeapFree, AliasDomain::unique(1), 0, fs, fl),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let next_acc = f.append_inst(
+        bb_body,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            acc_bp.0,
+            v.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let next_i = f.append_inst(
+        bb_body,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            i_bp.0,
+            one.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let back_args = f.push_edge_args(&[next_i, next_acc]);
+    f.blocks[bb_body.index()].term = Terminator::Goto(JumpTarget {
+        block: bb_hdr,
+        args: back_args,
+    });
+
+    let res_bp = f.add_block_param(bb_exit, u64_ty);
+    f.blocks[bb_exit.index()].term = Terminator::Return(Some(res_bp));
+    f.analyze_cfg_and_escapes();
+    f.recompute_uses();
+
+    let hoisted = run_loop_carried_perceus(&mut f, &NoCallees);
+    assert_eq!(hoisted, 1, "loop must recycle preheader-freed owned buffer");
+    assert!(
+        f.inst(pre_free).is_dead(),
+        "preheader HeapFree of owned_move_param must be eliminated when recycled as loop seed"
+    );
+    assert_eq!(
+        f.live_slot_count(),
+        0,
+        "recycled owned_move_param seed must not allocate a 128B stack scratch slot"
+    );
+    verify_function(&f).expect("owned-seed Loop-Carried Perceus IR valid");
+}
+
+#[test]
+fn test_v3_m4_frozen_ref_params_alias_propagation_and_heapfwd() {
+    let (mut types, u64_ty, ptr_u64, _, _, unit_ty) = make_m4_types();
+    let opaque_adt = types.intern(
+        TypeShape::Adt {
+            name: "OpaqueFreezeStruct".to_owned(),
+        },
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    let ref_opaque = types.intern(
+        TypeShape::Reference {
+            pointee: opaque_adt,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("frozen_ref_heapfwd", abi, u64_ty, types);
+    // Param 0: `&OpaqueFreezeStruct` (builder gave `SHARED_UNKNOWN`, frontend proves `Freeze`!).
+    let p_frozen = f.add_param(ref_opaque, ValueFact::NonNull, 0);
+    let p_ext = f.add_param(ptr_u64, ValueFact::Unknown, 1);
+    f.inst_mut(p_frozen).alias = AliasDomain::SHARED_UNKNOWN;
+    f.inst_mut(p_ext).alias = AliasDomain::SHARED_UNKNOWN;
+    f.frozen_ref_params = 1u64 << 0;
+
+    let bb0 = f.new_block();
+    let c8 = f.add_const(ConstData::Scalar(8));
+    let sz8 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c8.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(8),
+    );
+    let c7 = f.add_const(ConstData::Scalar(7));
+    let v7 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c7.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(7),
+    );
+    // Derived field address and load from `p_frozen` (initially `SHARED_UNKNOWN`).
+    let f_addr = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::FieldAddr, AliasDomain::SHARED_UNKNOWN, 8, p_frozen.0, 0),
+        ptr_u64,
+        ValueFact::NonNull,
+    );
+    let direct_ld = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, f_addr.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    // Temporary heap clone of `f_addr` with an intervening `SHARED_UNKNOWN` store `*p_ext = 7`!
+    let tmp = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(0), 0, sz8.0, sz8.0),
+        ptr_u64,
+        ValueFact::Unknown,
+    );
+    let (cs, cl) = f.push_extra(&[tmp.0, f_addr.0, sz8.0]);
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, cs, cl),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p_ext.0, v7.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let clone_ld = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::unique(0), 0, tmp.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let (fs, fl) = f.push_extra(&[tmp.0, sz8.0, sz8.0]);
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::HeapFree, AliasDomain::unique(0), 0, fs, fl),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let sum = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            direct_ld.0,
+            clone_ld.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.blocks[bb0.index()].term = Terminator::Return(Some(sum));
+    f.analyze_cfg_and_escapes();
+    f.recompute_uses();
+
+    f.propagate_param_alias_domains();
+    assert!(f.inst(p_frozen).alias.is_frozen_or_const());
+    assert!(f.inst(f_addr).alias.is_frozen_or_const());
+    assert!(f.inst(direct_ld).alias.is_frozen_or_const());
+
+    let fwd = kfrc_cfg::opt::loops::heap_opt::run_heapfwd(&mut f);
+    assert_eq!(
+        fwd, 1,
+        "heapfwd must forward frozen_ref_params clone even across intervening SHARED_UNKNOWN store"
+    );
+    verify_function(&f).expect("frozen_ref_params heapfwd IR valid");
+}
+
+#[test]
+fn test_v3_m4_frontend_call_heap_allocs_growable_buf_and_needs_drop() {
+    use kfrc_body::{
+        BodyBuilder, Callee, Constant, ConstantKind, LocalDecl, LocalId, Operand, Place,
+        Terminator as BodyTerm,
+    };
+
+    let (mut types, u64_ty, _, ptr_u8, _, _) = make_m4_types();
+    let drop_elem_ty = types.intern(
+        TypeShape::Adt {
+            name: "alloc::string::String".to_owned(),
+        },
+        Some(SizeAlign { size: 24, align: 8 }),
+    );
+    let fn_ty = types.intern(
+        TypeShape::FunctionItem {
+            name: "__rust_alloc".to_owned(),
+        },
+        Some(SizeAlign { size: 0, align: 1 }),
+    );
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut b = BodyBuilder::new("raw_vec_string_alloc", abi.clone(), types);
+    let ret_local = b.add_local(LocalDecl {
+        ty: ptr_u8,
+        mutability: Mutability::Mut,
+        name: None,
+    });
+    let sz_local = b.add_local(LocalDecl {
+        ty: u64_ty,
+        mutability: Mutability::Not,
+        name: None,
+    });
+    let al_local = b.add_local(LocalDecl {
+        ty: u64_ty,
+        mutability: Mutability::Not,
+        name: None,
+    });
+    b.set_arg_count(2);
+
+    let alloc_callee = b.add_constant(Constant {
+        ty: fn_ty,
+        kind: ConstantKind::Function(Callee::Function {
+            symbol: "__rust_alloc".to_owned(),
+            abi,
+        }),
+    });
+    // Inject authoritative frontend `HeapAllocDecl` for `RawVec<String>` (`GrowableBuf`,
+    // `elem_ty: Some(String)`, `elem_needs_drop: true`) on block 0.
+    let expected_decl = HeapAllocDecl {
+        kind: HeapAllocKind::GrowableBuf,
+        elem_ty: Some(drop_elem_ty),
+        zeroed: false,
+        elem_needs_drop: true,
+        elidable_std_alloc: true,
+        alloc_sym: None,
+    };
+    b.record_call_heap_alloc(kfrc_body::BlockId(0), expected_decl);
+    b.finish_block(
+        BodyTerm::Call {
+            callee: Operand::Constant(alloc_callee),
+            args: vec![
+                Operand::Copy(Place::local(sz_local)),
+                Operand::Copy(Place::local(al_local)),
+            ],
+            destination: Place::local(ret_local),
+            target: Some(kfrc_body::BlockId(1)),
+            unwind: kfrc_body::UnwindAction::Unreachable,
+        },
+        false,
+    );
+    b.finish_block(BodyTerm::Return, false);
+    assert_eq!(ret_local, LocalId(0));
+
+    let body = b.finish();
+    let func = kfrc_cfg::build::build_function(&body).expect("build_function");
+    verify_function(&func).expect("built IR valid");
+
+    let alloc_rec = func
+        .insts()
+        .iter()
+        .find(|r| !r.is_dead() && r.op == Opcode::HeapAlloc)
+        .expect("must emit Opcode::HeapAlloc");
+    let got_decl = func.heap_alloc_decl(alloc_rec.aux);
+    assert_eq!(got_decl.kind, HeapAllocKind::GrowableBuf);
+    assert_eq!(got_decl.elem_ty, Some(drop_elem_ty));
+    assert!(
+        got_decl.elem_needs_drop,
+        "frontend Ty::needs_drop=true must survive build_function into HeapAllocDecl"
+    );
+    assert!(got_decl.elidable_std_alloc);
+}
+
+#[test]
+fn test_v3_m4_heap_free_and_owned_move_params_disable_nocapture() {
+    let (types, u64_ty, ptr_u64, _, _, unit_ty) = make_m4_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut callee = Function::new("consume_and_free_box", abi, u64_ty, types);
+    let p = callee.add_param(ptr_u64, ValueFact::NonNull, 0);
+    let bb0 = callee.new_block();
+    let c16 = callee.add_const(ConstData::Scalar(16));
+    let sz16 = callee.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c16.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(16),
+    );
+    let c8 = callee.add_const(ConstData::Scalar(8));
+    let al8 = callee.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c8.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(8),
+    );
+    let v = callee.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let (fs, fl) = callee.push_extra(&[p.0, sz16.0, al8.0]);
+    callee.append_inst(
+        bb0,
+        InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, 0, fs, fl),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    callee.blocks[bb0.index()].term = Terminator::Return(Some(v));
+    callee.analyze_cfg_and_escapes();
+    callee.recompute_uses();
+
+    let sum = FunctionSummary::compute(&callee);
+    assert_eq!(
+        sum.nocapture_mask & (1u64 << 0),
+        0,
+        "callee calling HeapFree(param0) MUST NOT mark param0 as nocapture (prevents free(stack_slot)!)"
+    );
+}
