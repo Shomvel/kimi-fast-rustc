@@ -159,6 +159,60 @@ pub struct InlineSiteContext<'a> {
     pub pruned_residual_preview: Option<(u32, u32)>,
 }
 
+/// Shape accepted by the nested inliner, before checking the actual call's ABI
+/// and other hard guardrails.
+pub(crate) fn tiny_nested_leaf(s: &FunctionSummary, always_inline: bool) -> bool {
+    !s.calls_external
+        && s.atomic_or_leaf_dispatcher
+        && !s.has_loops
+        && !s.is_cold_heavy_slowpath
+        && s.block_count <= 2
+        && s.live_insts <= if always_inline { 24 } else { 16 }
+}
+
+/// Moving a small wrapper into its caller can make previously incompatible
+/// target-feature leaf calls eligible for nested inlining. Check actual call
+/// instructions; the callee declaration table can contain dead references.
+fn exposes_feature_leaves(ctx: &InlineSiteContext<'_>, callees: &dyn CalleeProvider) -> bool {
+    if ctx.in_cold
+        || ctx.in_rare_arm
+        || ctx.summary.has_loops
+        || ctx.summary.live_insts > 48
+        || ctx.callee_fn.blocks.len() > 2
+        || !callees.is_hint_inline(ctx.callee_sym)
+        || !callees.caller_has_target_features(&ctx.caller.symbol)
+    {
+        return false;
+    }
+    let mut found = false;
+    for block in &ctx.callee_fn.blocks {
+        for &v in &block.insts {
+            let inst = ctx.callee_fn.inst(v);
+            if inst.is_dead() {
+                continue;
+            }
+            if inst.op == Opcode::CallIndirect {
+                return false;
+            }
+            if inst.op != Opcode::Call {
+                continue;
+            }
+            let sym = &ctx.callee_fn.callees[inst.aux as usize].symbol;
+            if callees.are_target_features_compatible(ctx.callee_sym, sym)
+                || !callees.are_target_features_compatible(&ctx.caller.symbol, sym)
+                || !callees.may_inline(sym)
+                || !callees
+                    .get_summary(sym)
+                    .is_some_and(|s| tiny_nested_leaf(s, callees.is_always_inline(sym)))
+            {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 /// Stateless 3-stage `InlinePolicy` entrypoint.
 pub struct InlinePolicy;
 
@@ -585,7 +639,8 @@ impl InlinePolicy {
             || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
             || is_tiny_always_inline
             || is_tiny_leaf
-            || (is_micro_reader && ctx.repeat_count < if in_loop { 16 } else { 8 });
+            || (is_micro_reader && ctx.repeat_count < if in_loop { 16 } else { 8 })
+            || exposes_feature_leaves(ctx, callees);
 
         // Per-caller repeat cap
         let repeat_max = if is_micro_reader {

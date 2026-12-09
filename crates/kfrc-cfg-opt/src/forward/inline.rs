@@ -948,14 +948,7 @@ fn try_inline_tiny_leaf_call(
     }
     let summary = callees.get_summary(&cdecl.symbol)?;
     let is_always = callees.is_always_inline(&cdecl.symbol);
-    let max_insts = if is_always { 24 } else { 16 };
-    if summary.calls_external
-        || !summary.atomic_or_leaf_dispatcher
-        || summary.has_loops
-        || summary.is_cold_heavy_slowpath
-        || summary.live_insts > max_insts
-        || summary.block_count > 2
-    {
+    if !crate::policy::inline::tiny_nested_leaf(summary, is_always) {
         return None;
     }
     if callees.is_no_inline(&cdecl.symbol)
