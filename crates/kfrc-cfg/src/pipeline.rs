@@ -155,6 +155,32 @@ fn scalar_argument_mask(func: &Function, args: &[u32]) -> u8 {
     })
 }
 
+/// Repeatedly passing pair-valued call results to the same helper can hide
+/// their second word from IPSCCP. Preparing the caller folds the producers
+/// first (e.g. returning a slice of a constant length).
+fn repeats_pair_call_result(func: &Function) -> bool {
+    let mut counts = HashMap::<u32, u8>::default();
+    for block in &func.blocks {
+        for &v in &block.insts {
+            let inst = func.inst(v);
+            if inst.is_dead() || inst.op != Opcode::Call {
+                continue;
+            }
+            let callee = &func.callees[inst.aux as usize];
+            if func.extra_slice(inst.a, inst.b).iter().zip(&callee.abi.args)
+                .any(|(&arg, mode)| mode.is_pair() && func.inst(ValueId(arg)).op == Opcode::Call)
+            {
+                let count = counts.entry(inst.aux).or_default();
+                *count += 1;
+                if *count == 3 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Compute sole-call-site & dual-small crate-internal non-address-taken callees for guaranteed
 /// zero-bloat inlining, plus exact reachable per-callee call counts for multi-caller throttling.
 fn compute_call_graph_info(
@@ -746,7 +772,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         let mut phase15_updated_any = false;
         while !ready_sccs.is_empty() && prep_work_used < max_prep_work {
             let cur_sccs = std::mem::take(&mut ready_sccs);
-            let mut wave: Vec<String> = Vec::new();
+            let mut wave = Vec::new();
             for &sid in &cur_sccs {
                 for &u in &scc_nodes[sid] {
                     if adj[u].is_empty() {
@@ -755,8 +781,12 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     let sym = &work_symbols[u];
                     let sum = &summaries[sym];
                     let is_internal = internal_symbols.contains(sym);
+                    let prep_pair_args = is_internal
+                        && (161..=1000).contains(&sum.live_insts)
+                        && s_irs[sym].num_insts() <= 2000
+                        && repeats_pair_call_result(&s_irs[sym]);
                     let eligible = if is_internal {
-                        sum.live_insts <= 160
+                        sum.live_insts <= 160 || prep_pair_args
                     } else {
                         always_inline_symbols.contains(sym)
                             && !no_inline_symbols.contains(sym)
@@ -765,7 +795,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     };
                     if eligible {
                         prep_work_used += sum.live_insts as usize;
-                        wave.push(sym.clone());
+                        wave.push((sym.clone(), prep_pair_args));
                     }
                 }
             }
@@ -791,7 +821,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     let snap_hint_inline = snap_hint_inline.clone();
                     let snap_target_features = snap_target_features.clone();
                     let snap_caller_counts = shared_init_counts.clone();
-                    move |sym| {
+                    move |(sym, prep_pair_args)| {
                         let func = snap_irs[&sym].clone();
                         let has_call = func.callees.iter().any(|c| {
                             c.symbol != func.symbol
@@ -817,7 +847,10 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                             OptConfig::pre_inline_fast(),
                         );
                         let new_sum = FunctionSummary::compute(&opt_f);
-                        if new_sum.residual_hot_cost > 200 || new_sum.live_insts > 260 {
+                        // Keep larger prepared callers only for pair-argument propagation;
+                        // the crate-wide work cap still applies to the entire wave.
+                        let (hot_cap, live_cap) = if prep_pair_args { (1000, 1200) } else { (200, 260) };
+                        if new_sum.residual_hot_cost > hot_cap || new_sum.live_insts > live_cap {
                             return (sym, None);
                         }
                         (sym, Some((opt_f, new_sum)))
