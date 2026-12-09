@@ -82,3 +82,20 @@ pub fn signed_order_tag(key: u32, lo: u32, hi: u32) -> i32 {
     let ordering = if key < lo { Less } else if key > hi { Greater } else { Equal };
     (ordering as i8) as i32
 }
+
+#[inline(never)]
+pub fn checked_range(start: i32, step: i32, count: u32) -> (i32, bool, i32) {
+    // The full fixed-width initializer and its two signed field updates must
+    // preserve both bit patterns, including the negative high word.
+    let mut bounds = [17i32, -31];
+    let mut any_overflow = false;
+    let mut remaining = count;
+    while remaining != 0 {
+        let next = start.overflowing_add(bounds[0]);
+        bounds[0] = next.0;
+        any_overflow |= next.1;
+        bounds[1] = bounds[1].overflowing_sub(step).0;
+        remaining -= 1;
+    }
+    (bounds[0], any_overflow, bounds[1])
+}

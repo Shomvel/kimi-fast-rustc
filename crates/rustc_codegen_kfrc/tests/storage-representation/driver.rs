@@ -14,6 +14,20 @@ fn main() {
         let expected = if key < 1 { -1 } else if key > 10 { 1 } else { 0 };
         assert_eq!(signed_order_tag(key, 1, 10), expected);
     }
+    for start in [i32::MIN, -9, 0, 7, i32::MAX] {
+        for step in [i32::MIN, -1, 0, i32::MAX] {
+            for count in [0, 1, 2, 5, 37] {
+                let (mut a, mut overflow) = (17i32, false);
+                for _ in 0..count {
+                    let wide = i64::from(a) + i64::from(start);
+                    overflow |= i32::try_from(wide).is_err();
+                    a = wide as i32;
+                }
+                let b = (-31i64 - i64::from(step) * i64::from(count)) as i32;
+                assert_eq!(checked_range(start, step, count), (a, overflow, b));
+            }
+        }
+    }
     for _ in 0..4096 {
         state ^= state << 13;
         state ^= state >> 7;
