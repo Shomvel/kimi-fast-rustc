@@ -457,20 +457,16 @@ fn test_c6_and_p1_post_lir_const_fold_and_l41_guards() {
             args: RangeU32::EMPTY,
         },
     };
-    let r_t = f.append_inst(
+    // Verify `bb_t` (dead branch) using `or_v` / `v0` does not cause DCE to kill live `v0`
+    // that is still returned on the surviving `bb_e` branch!
+    let dead_use = f.append_inst(
         bb_t,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
+        InstRec::binop(BinaryOp::Add, false, v0.0, v0.0),
         u64_ty,
-        ValueFact::Const(1),
+        ValueFact::Unknown,
     );
-    f.blocks[bb_t.index()].term = Terminator::Return(Some(r_t));
-    let r_e = f.append_inst(
-        bb_e,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    f.blocks[bb_e.index()].term = Terminator::Return(Some(r_e));
+    f.blocks[bb_t.index()].term = Terminator::Return(Some(dead_use));
+    f.blocks[bb_e.index()].term = Terminator::Return(Some(v0));
     f.analyze_cfg_and_escapes();
 
     let cfg_changed = lir_cleanup(&mut f);
@@ -479,6 +475,7 @@ fn test_c6_and_p1_post_lir_const_fold_and_l41_guards() {
         matches!(f.blocks[bb0.index()].term, Terminator::Goto(t) if t.block == bb_e),
         "P1: `0 > (0 | u64::MAX) || 1i64 < 0i64` must fold to false -> Goto(bb_e)"
     );
+    verify_function(&f).expect("P1: DCE after Branch(Const) -> Goto must not kill live values");
 }
 
 #[test]

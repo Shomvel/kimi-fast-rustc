@@ -451,12 +451,24 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
     crate::memcpyopt::run_dead_slot_dse(func);
 
     // Reverse-RPO linear DCE (sweeps dead half-words, dead stores, dead tags/constants).
+    // IMPORTANT: Must use post-terminator-fold RPO matching `recompute_uses()`! Iterating the
+    // stale pre-fold RPO would visit newly-unreachable blocks whose uses were NOT counted by
+    // `recompute_uses()`, double-decrementing live values defined in dominating blocks!
     func.recompute_uses();
+    let dce_rpo = if cfg_changed {
+        func.compute_rpo()
+    } else {
+        rpo
+    };
     let mut worklist: Vec<ValueId> = Vec::new();
-    for &bb in rpo.iter().rev() {
+    for &bb in dce_rpo.iter().rev() {
         for &v in func.blocks[bb.index()].insts.iter().rev() {
             let rec = func.inst(v);
-            if !rec.is_dead() && !rec.is_pinned() && rec.uses == 0 {
+            if !rec.is_dead()
+                && !rec.is_pinned()
+                && !matches!(rec.op, Opcode::Param | Opcode::BlockParam)
+                && rec.uses == 0
+            {
                 worklist.push(v);
             }
         }
@@ -464,7 +476,11 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
     let n_now = func.num_insts();
     while let Some(v) = worklist.pop() {
         let rec = func.inst(v);
-        if rec.is_dead() || rec.is_pinned() || rec.uses != 0 {
+        if rec.is_dead()
+            || rec.is_pinned()
+            || matches!(rec.op, Opcode::Param | Opcode::BlockParam)
+            || rec.uses != 0
+        {
             continue;
         }
         func.inst_mut(v).mark_dead();
@@ -484,7 +500,10 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                 let r = func.inst_mut(op);
                 if !r.is_dead() && r.uses < u8::MAX {
                     r.uses = r.uses.saturating_sub(1);
-                    if r.uses == 0 && !r.is_pinned() {
+                    if r.uses == 0
+                        && !r.is_pinned()
+                        && !matches!(r.op, Opcode::Param | Opcode::BlockParam)
+                    {
                         worklist.push(op);
                     }
                 }

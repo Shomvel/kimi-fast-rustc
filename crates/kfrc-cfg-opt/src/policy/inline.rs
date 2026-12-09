@@ -308,7 +308,8 @@ impl InlinePolicy {
         // `_mm256_*` out-of-line on every 32-byte chunk (10x slowdown).
         let tf_simd_exemption = caller_has_tf
             && (is_always_inline
-                || (callees.is_hint_inline(callee_sym) && callees.is_sole_call_site(callee_sym)))
+                || (callees.is_hint_inline(callee_sym)
+                    && (callees.is_sole_call_site(callee_sym) || !summary.has_loops)))
             && summary.slot_bytes <= 2048;
         let combined_bytes = caller_slot_bytes.saturating_add(summary.slot_bytes);
         if summary.slot_bytes > 0
@@ -617,8 +618,19 @@ impl InlinePolicy {
             };
             sole_base + (savings as f64)
         } else if in_loop {
+            let tf_hint_simd_bonus = if caller_has_tf
+                && is_hint_inline
+                && !summary.has_loops
+                && !summary.is_cold_heavy_slowpath
+                && summary.live_insts <= 320
+            {
+                180.0
+            } else {
+                0.0
+            };
             (inline_cfg.inline_hot as f64)
                 + (savings as f64)
+                + tf_hint_simd_bonus
                 + if is_always_inline {
                     80.0
                 } else if is_hint_inline {
