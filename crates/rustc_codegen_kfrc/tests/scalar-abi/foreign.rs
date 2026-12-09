@@ -48,6 +48,13 @@ pub struct Pair {
     pub predicate: bool,
 }
 
+pub type BoundaryFn = fn(u64, u64, u64, u64, u64, Pair, u64) -> u64;
+
+#[inline(never)]
+pub fn pair_boundary(a: u64, b: u64, c: u64, d: u64, e: u64, p: Pair, tail: u64) -> u64 {
+    a ^ b ^ c ^ d ^ e ^ (p.number as u16 as u64) ^ ((p.predicate as u64) << 32) ^ tail
+}
+
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct SignedByte(pub i8);

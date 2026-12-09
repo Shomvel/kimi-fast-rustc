@@ -2,6 +2,43 @@ use kfrc_cfg_regalloc::RegClass;
 
 use super::*;
 
+pub(super) enum PairArgLoc {
+    Gpr(PReg),
+    Xmm(u8),
+    Stack,
+}
+
+/// rustc expands a Pair into two independent scalar parameters before the
+/// platform ABI assigns registers. This differs from a single i128 or Cast
+/// aggregate, which must fit as a unit.
+pub(super) fn pair_arg_locs(
+    mode: PassMode,
+    gpr: &mut usize,
+    xmm: &mut u8,
+) -> [(Option<ScalarAbi>, PairArgLoc); 2] {
+    let scalars = match mode {
+        PassMode::Pair => [None; 2],
+        PassMode::ScalarPair(pair) => pair.map(Some),
+        _ => unreachable!("expected pair ABI"),
+    };
+    scalars.map(|scalar| {
+        let loc = if scalar.is_some_and(|s| s.is_float) {
+            if *xmm < 8 {
+                *xmm += 1;
+                PairArgLoc::Xmm(*xmm - 1)
+            } else {
+                PairArgLoc::Stack
+            }
+        } else if let Some(&r) = SYSV_ARG_REGS.get(*gpr) {
+            *gpr += 1;
+            PairArgLoc::Gpr(PReg::from_u8(r))
+        } else {
+            PairArgLoc::Stack
+        };
+        (scalar, loc)
+    })
+}
+
 /// Result of expanding call arguments according to the target ABI.
 pub(super) struct ExpandedCallArgs {
     /// Register-passed GPR arguments (`<= 6`, mapped to `rdi, rsi, rdx, rcx, r8, r9`).
@@ -481,7 +518,7 @@ impl<'a> IselCtx<'a> {
     /// - Keeps GPR register args (`<= 6`), Bank-1 XMM/YMM/ZMM register args (`<= 8`), and
     ///   aligned `CallStackArg`s strictly separated so `>8` vectors/floats never steal `%rdi..%r9`.
     /// - Propagates >16B stack-arg alignment to `self.max_local_slot_align` (L44).
-    /// - Enforces the all-or-nothing rule for 2-lane `ScalarPair` / `Cast` / `Pair` / 128-bit ints.
+    /// - Allocates scalar-pair lanes independently; whole `Cast` arguments and i128 require a fit.
     pub(super) fn expand_call_args_abi(
         &mut self,
         raw_args: &[u32],
@@ -612,42 +649,35 @@ impl<'a> IselCtx<'a> {
                         }
                     }
                 }
-                Some(PassMode::ScalarPair(p)) => {
-                    let need_xmm = usize::from(p[0].is_float) + usize::from(p[1].is_float);
-                    let need_gpr = 2 - need_xmm;
-                    let fits_regs = gpr_args.len() + need_gpr <= SYSV_ARG_REGS.len()
-                        && usize::from(xmm_idx) + need_xmm <= 8;
-                    if fits_regs {
-                        if p[0].is_float {
-                            let fv = self.ensure_float_vreg(av, p[0].bits == 32, out);
-                            xmm_args.push((xmm_idx, XmmOperand::Virt(fv)));
-                            xmm_idx += 1;
+                Some(pair @ (PassMode::Pair | PassMode::ScalarPair(_))) => {
+                    let mut gp = gpr_args.len();
+                    let locations = pair_arg_locs(pair, &mut gp, &mut xmm_idx);
+                    for (word, (scalar, loc)) in locations.into_iter().enumerate() {
+                        let raw = if word == 0 {
+                            self.ensure_gpr_vreg(av, out)
                         } else {
-                            let lo = self.ensure_gpr_vreg(av, out);
-                            let reg = self.maybe_extend_outgoing_scalar(lo, p[0], out);
-                            gpr_args.push(reg);
+                            self.ensure_gpr_hi_vreg(av, out)
+                        };
+                        match loc {
+                            PairArgLoc::Xmm(index) => {
+                                let fx = self.alloc_xmm_vreg(RegClass::Float);
+                                out.push(MInst::MovToXmm {
+                                    xmm: XmmOperand::Virt(fx),
+                                    src: Reg::Virt(raw),
+                                    is_f32: scalar.is_some_and(|s| s.bits == 32),
+                                });
+                                xmm_args.push((index, XmmOperand::Virt(fx)));
+                            }
+                            PairArgLoc::Gpr(_) | PairArgLoc::Stack => {
+                                let reg = scalar.map_or(Reg::Virt(raw), |s| {
+                                    self.maybe_extend_outgoing_scalar(raw, s, out)
+                                });
+                                match loc {
+                                    PairArgLoc::Gpr(_) => gpr_args.push(reg),
+                                    _ => push_stack_gpr(&mut stack_args, &mut stack_off, reg),
+                                }
+                            }
                         }
-                        let hi_g = self.ensure_gpr_hi_vreg(av, out);
-                        if p[1].is_float {
-                            let fx = self.alloc_xmm_vreg(RegClass::Float);
-                            out.push(MInst::MovToXmm {
-                                xmm: XmmOperand::Virt(fx),
-                                src: Reg::Virt(hi_g),
-                                is_f32: p[1].bits == 32,
-                            });
-                            xmm_args.push((xmm_idx, XmmOperand::Virt(fx)));
-                            xmm_idx += 1;
-                        } else {
-                            let reg = self.maybe_extend_outgoing_scalar(hi_g, p[1], out);
-                            gpr_args.push(reg);
-                        }
-                    } else {
-                        let lo = self.ensure_gpr_vreg(av, out);
-                        let reg0 = self.maybe_extend_outgoing_scalar(lo, p[0], out);
-                        push_stack_gpr(&mut stack_args, &mut stack_off, reg0);
-                        let hi = self.ensure_gpr_hi_vreg(av, out);
-                        let reg1 = self.maybe_extend_outgoing_scalar(hi, p[1], out);
-                        push_stack_gpr(&mut stack_args, &mut stack_off, reg1);
                     }
                 }
                 Some(PassMode::Direct) if self.is_128_int(self.func.ty(av)).is_some() => {
@@ -684,8 +714,7 @@ impl<'a> IselCtx<'a> {
                         push_stack_gpr(&mut stack_args, &mut stack_off, reg);
                     }
                 }
-                Some(PassMode::Pair)
-                | Some(PassMode::DirectScalar(ScalarAbi {
+                Some(PassMode::DirectScalar(ScalarAbi {
                     is_float: false,
                     bits: 128,
                     ..

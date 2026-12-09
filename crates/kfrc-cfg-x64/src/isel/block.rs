@@ -231,68 +231,35 @@ impl<'a> IselCtx<'a> {
                             stack_off += 8;
                         }
                     }
-                    PassMode::ScalarPair(p) => {
-                        let need_xmm = usize::from(p[0].is_float) + usize::from(p[1].is_float);
-                        let need_gpr = 2 - need_xmm;
-                        let fits_regs = abi_reg_idx + need_gpr <= SYSV_ARG_REGS.len()
-                            && usize::from(abi_xmm_idx) + need_xmm <= 8;
-                        if fits_regs {
-                            if p[0].is_float {
-                                if live {
-                                    let dst = self.vreg_of(pv);
-                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
-                                    xmm_entries.push((
-                                        XmmOperand::Virt(tmp_x),
-                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                    ));
-                                    xmm_to_gpr_entries.push((dst, tmp_x, p[0].bits == 32));
+                    pair @ (PassMode::Pair | PassMode::ScalarPair(_)) => {
+                        let locations = abi::pair_arg_locs(pair, &mut abi_reg_idx, &mut abi_xmm_idx);
+                        let words = [Some(self.vreg_of(pv)), self.val_to_vreg_hi[pv.index()]];
+                        for (dst, (scalar, loc)) in words.into_iter().zip(locations) {
+                            let dst = dst.filter(|_| live);
+                            match loc {
+                                abi::PairArgLoc::Gpr(pr) => {
+                                    if let Some(v) = dst {
+                                        reg_entries.push((Reg::Virt(v), Reg::Phys(pr)));
+                                    }
                                 }
-                                abi_xmm_idx += 1;
-                            } else {
-                                if live {
-                                    let dst = self.vreg_of(pv);
-                                    let pr = SYSV_ARG_REGS[abi_reg_idx];
-                                    reg_entries.push((
-                                        Reg::Virt(dst),
-                                        Reg::Phys(PReg::from_u8(pr)),
-                                    ));
+                                abi::PairArgLoc::Xmm(index) => {
+                                    if let Some(v) = dst {
+                                        let x = self.alloc_xmm_vreg(RegClass::Float);
+                                        xmm_entries.push((XmmOperand::Virt(x), XmmOperand::Phys(XmmReg(index))));
+                                        xmm_to_gpr_entries.push((v, x, scalar.is_some_and(|s| s.bits == 32)));
+                                    }
                                 }
-                                abi_reg_idx += 1;
-                            }
-                            if p[1].is_float {
-                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
-                                    xmm_entries.push((
-                                        XmmOperand::Virt(tmp_x),
-                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                    ));
-                                    xmm_to_gpr_entries.push((hi, tmp_x, p[1].bits == 32));
-                                }
-                                abi_xmm_idx += 1;
-                            } else {
-                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    let pr = SYSV_ARG_REGS[abi_reg_idx];
-                                    reg_entries.push((
-                                        Reg::Virt(hi),
-                                        Reg::Phys(PReg::from_u8(pr)),
-                                    ));
-                                }
-                                abi_reg_idx += 1;
-                            }
-                        } else {
-                            stack_off = align_up(stack_off, 8);
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
-                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
+                                abi::PairArgLoc::Stack => {
+                                    stack_off = align_up(stack_off, 8);
+                                    if let Some(v) = dst {
+                                        stack_gpr_entries.push((v, 16 + stack_off as i32));
+                                    }
+                                    stack_off += 8;
                                 }
                             }
-                            stack_off += 16;
                         }
                     }
-                    PassMode::Pair
-                    | PassMode::DirectScalar(ScalarAbi {
+                    PassMode::DirectScalar(ScalarAbi {
                         is_float: false,
                         bits: 128,
                         ..
