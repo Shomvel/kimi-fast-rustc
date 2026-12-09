@@ -161,3 +161,123 @@ fn keep_fragmented_copy_without_losing_unpromoted_bytes() {
         }
     }
 }
+
+/// Store the pair, then overwrite one field and read the other. Changing the
+/// source order or silently losing the upper bits changes the returned value.
+#[test]
+fn reordered_word_fields_are_promoted_in_physical_order() {
+    use kfrc_body::{AggregateLayout, FieldLayout};
+    for offsets in [[0u64, 8], [8, 0]] {
+        for read_high in [false, true] {
+            let mut tys = RecordedTypes::new();
+            let size = 16;
+            let lane = tys.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W64,
+                    signed: false,
+                },
+                Some(SizeAlign { size: 8, align: 8 }),
+            );
+            let reference = tys.intern(
+                TypeShape::Reference {
+                    mutability: Mutability::Not,
+                    pointee: lane,
+                },
+                Some(SizeAlign { size: 8, align: 8 }),
+            );
+            let aggregate = tys.intern(
+                TypeShape::Tuple(vec![reference, lane]),
+                Some(SizeAlign {
+                    size,
+                    align: size / 2,
+                }),
+            );
+            tys.aggregates.insert(
+                aggregate,
+                AggregateLayout {
+                    fields: vec![
+                        FieldLayout {
+                            offset: offsets[0],
+                            ty: reference,
+                        },
+                        FieldLayout {
+                            offset: offsets[1],
+                            ty: lane,
+                        },
+                    ],
+                    variants: vec![],
+                },
+            );
+            let ptr = tys.intern(
+                TypeShape::PlaceAddress { pointee: aggregate },
+                Some(SizeAlign { size: 8, align: 8 }),
+            );
+            let unit = tys.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+            let mut f = Function::new(
+                "mixed_width",
+                FunctionAbi {
+                    args: vec![PassMode::Direct; 2],
+                    ret: PassMode::Direct,
+                    c_variadic: false,
+                },
+                lane,
+                tys,
+            );
+            let a = f.add_param(reference, ValueFact::NonNull, 0);
+            let b = f.add_param(lane, ValueFact::Unknown, 0);
+            let bb = f.new_block();
+            let alias = AliasDomain::local(0);
+            let slot = f.add_slot(StackSlotDecl {
+                ty: aggregate,
+                size: size as u32,
+                align: (size / 2) as u32,
+                alias,
+                is_indirect_ret: false,
+            });
+            let addr = f.append_inst(
+                bb,
+                InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                ptr,
+                ValueFact::Unknown,
+            );
+            let (start, len) = f.push_extra(&[a.0, b.0]);
+            let init = f.append_inst(
+                bb,
+                InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len),
+                aggregate,
+                ValueFact::Unknown,
+            );
+            f.append_inst(
+                bb,
+                InstRec::new(Opcode::Store, alias, 0, addr.0, init.0),
+                unit,
+                ValueFact::Unknown,
+            );
+            let offset = if read_high { size as u32 / 2 } else { 0 };
+            f.append_inst(
+                bb,
+                InstRec::new(Opcode::Store, alias, size as u32 / 2 - offset, addr.0, a.0),
+                unit,
+                ValueFact::Unknown,
+            );
+            let r = f.append_inst(
+                bb,
+                InstRec::new(Opcode::Load, alias, offset, addr.0, 0),
+                lane,
+                ValueFact::Unknown,
+            );
+            f.set_term(bb, Terminator::Return(Some(r)));
+            f.recompute_uses();
+            promote_local_slots(&mut f, &mut ForwardStats::default());
+            f.recompute_uses();
+            verify_function(&f).unwrap();
+            assert!(f.is_slot_retired(slot));
+            let args = [EvalValue::Scalar(37), EvalValue::Scalar(53)];
+            let value =
+                eval_function_with_memory(&f, &args, &Default::default(), &mut Memory::new())
+                    .unwrap()
+                    .value;
+            assert_eq!(value, args[usize::from(offsets[0] != u64::from(offset))]);
+        }
+    }
+}
