@@ -347,7 +347,6 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         func.types.clone(),
     );
     slow.calling_conv = CallingConv::SysV;
-    slow.compile_tier = kfrc_cfg_ir::ir::CompileTier::Tier0Cold;
     slow.is_nounwind = func.is_nounwind;
     slow.consts = func.consts.clone();
     slow.slots = func.slots.clone();
@@ -359,6 +358,10 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     slow.target_features = func.target_features.clone();
 
     slow.inline_asms = func.inline_asms.clone();
+    slow.heap_allocs = func.heap_allocs.clone();
+    slow.owned_move_params = func.owned_move_params;
+    slow.frozen_ref_params = func.frozen_ref_params;
+    slow.local_alias_domains = func.local_alias_domains.clone();
     let u8_ty = slow.types.intern(
         TypeShape::Int {
             width: kfrc_body::IntegerWidth::W8,
@@ -587,8 +590,14 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         slow.blocks[nb.index()].term = nterm;
     }
 
-    slow.compile_tier = kfrc_cfg_ir::ir::CompileTier::Tier0Cold;
     slow.analyze_cfg_and_escapes();
+    slow.compile_tier = if slow.has_loops {
+        kfrc_cfg_ir::ir::CompileTier::Tier2Hot
+    } else if slow.blocks.first().is_some_and(|b| b.is_cold) {
+        kfrc_cfg_ir::ir::CompileTier::Tier0Cold
+    } else {
+        kfrc_cfg_ir::ir::CompileTier::Tier1Warm
+    };
     slow.recompute_uses();
     if kfrc_cfg_ir::verify::verify_function(&slow).is_err() {
         return None;

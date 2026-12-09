@@ -590,12 +590,28 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                         ));
                     }
                 }
-                Opcode::BoundsCheck | Opcode::HeapAlloc => {
+                Opcode::BoundsCheck => {
                     if !rec.is_pinned() {
                         return Err(err(
                             Some(bb),
                             Some(v),
                             format!("{:?} must be PINNED", rec.op),
+                        ));
+                    }
+                }
+                Opcode::HeapAlloc => {
+                    if !rec.is_pinned() {
+                        return Err(err(Some(bb), Some(v), "HeapAlloc must be PINNED"));
+                    }
+                    if rec.aux >= 2 && (rec.aux as usize) >= func.heap_allocs.len() {
+                        return Err(err(
+                            Some(bb),
+                            Some(v),
+                            format!(
+                                "HeapAlloc aux id {} out of range (heap_allocs len {})",
+                                rec.aux,
+                                func.heap_allocs.len()
+                            ),
                         ));
                     }
                 }

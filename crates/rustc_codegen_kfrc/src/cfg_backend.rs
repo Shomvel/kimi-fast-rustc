@@ -318,8 +318,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             }
                             let dod_hints = crate::dod_bridge::extract_dod_hints(
                                 tcx,
-                                instance.def_id(),
+                                instance,
                                 &symbol,
+                                body.abi.ret == kfrc_body::PassMode::Indirect,
                             );
                             if is_cold_fn || dod_hints.is_lazy_cold_only {
                                 lazy_cold_only_symbols.insert(symbol.clone());

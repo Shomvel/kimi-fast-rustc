@@ -8,7 +8,7 @@ use std::fmt::{self, Write as _};
 use std::ops::Range;
 
 use crate::oracle::{PassMode, RecordedTypes, TypeOracle};
-use crate::types::{Mutability, TyId};
+use crate::types::{HeapAllocDecl, Mutability, TyId};
 
 macro_rules! index_type {
     ($($(#[$meta:meta])* $name:ident;)*) => {$(
@@ -1060,6 +1060,10 @@ pub struct Body {
     pub abi: FunctionAbi,
     pub types: RecordedTypes,
     pub callee_hints: std::collections::BTreeMap<String, CalleeHints>,
+    /// Authoritative frontend heap-allocation metadata keyed by MIR `BlockId`
+    /// (`LangItem::ExchangeMalloc`, `RawVec`/`Vec`/`String` -> `GrowableBuf`,
+    /// `elem_ty`, and `Ty::needs_drop(tcx)`).
+    pub call_heap_allocs: Vec<(BlockId, HeapAllocDecl)>,
     pub is_cold: bool,
 }
 
@@ -1087,6 +1091,14 @@ impl Body {
 
     pub fn return_ty(&self) -> TyId {
         self.locals[0].ty
+    }
+
+    /// Look up frontend-certified `HeapAllocDecl` metadata for the `Terminator::Call`
+    /// in `block`, if any.
+    pub fn call_heap_alloc(&self, block: BlockId) -> Option<HeapAllocDecl> {
+        self.call_heap_allocs
+            .iter()
+            .find_map(|&(bb, decl)| (bb == block).then_some(decl))
     }
 
     /// Predecessor lists over normal edges.
@@ -1123,6 +1135,7 @@ impl BodyBuilder {
                 abi,
                 types,
                 callee_hints: std::collections::BTreeMap::new(),
+                call_heap_allocs: Vec::new(),
                 is_cold: false,
             },
             open_statements: Vec::new(),
@@ -1151,6 +1164,19 @@ impl BodyBuilder {
             let entry = self.body.callee_hints.entry(symbol).or_default();
             entry.noreturn |= hints.noreturn;
             entry.cold |= hints.cold;
+        }
+    }
+
+    pub fn record_call_heap_alloc(&mut self, block: BlockId, decl: HeapAllocDecl) {
+        if let Some((_, existing)) = self
+            .body
+            .call_heap_allocs
+            .iter_mut()
+            .find(|(bb, _)| *bb == block)
+        {
+            *existing = decl;
+        } else {
+            self.body.call_heap_allocs.push((block, decl));
         }
     }
 

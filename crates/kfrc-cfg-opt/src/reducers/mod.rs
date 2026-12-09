@@ -21,11 +21,13 @@ use kfrc_cfg_ir::ir::{
 };
 
 
+pub mod pea;
 pub mod slice_cmp;
 pub mod smallcopy;
 pub mod switch_lut;
 pub mod tagsplit;
 
+pub use pea::{PeaStats, run_partial_escape_analysis};
 pub use slice_cmp::run_slice_cmp;
 pub use smallcopy::run_smallcopy;
 pub use switch_lut::run_switch_lut;

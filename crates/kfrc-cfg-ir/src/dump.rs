@@ -195,15 +195,16 @@ pub fn dump_function(func: &Function) -> String {
                     let _ = write!(out, "bounds_check v{} < v{}", rec.a, rec.b);
                 }
                 Opcode::HeapAlloc => {
-                    let kind = if rec.aux == 1 {
+                    let decl = func.heap_alloc_decl(rec.aux);
+                    let kind = if decl.zeroed {
                         "heap_alloc_zeroed"
                     } else {
                         "heap_alloc"
                     };
                     let _ = write!(
                         out,
-                        "{kind}(size=v{}, align=v{}) [{}]",
-                        rec.a, rec.b, rec.alias
+                        "{kind}<{:?}>(size=v{}, align=v{}) [{}]",
+                        decl.kind, rec.a, rec.b, rec.alias
                     );
                 }
                 Opcode::HeapFree => {

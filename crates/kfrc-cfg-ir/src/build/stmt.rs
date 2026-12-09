@@ -469,7 +469,18 @@ impl<'a> BlockLowerCtx<'a> {
                             // `__rust_dealloc`) directly as semantic `HeapAlloc`/`HeapFree`,
                             // preserving fallible `ValueFact::Unknown`, zeroed flag `aux = 1`,
                             // and all 3 `__rust_dealloc(ptr, size, align)` arguments!
-                            if (symbol == "__rust_alloc" || symbol == "__rust_alloc_zeroed")
+                            let frontend_decl = self.body.call_heap_alloc(self.src_bb);
+                            let is_std_alloc = symbol == "__rust_alloc"
+                                || (symbol.contains("___rustc")
+                                    && symbol.ends_with("12___rust_alloc"));
+                            let is_std_alloc_zeroed = symbol == "__rust_alloc_zeroed"
+                                || (symbol.contains("___rustc")
+                                    && symbol.ends_with("19___rust_alloc_zeroed"));
+                            let is_exchange_malloc = symbol.ends_with("exchange_malloc");
+                            if (frontend_decl.is_some()
+                                || is_std_alloc
+                                || is_std_alloc_zeroed
+                                || is_exchange_malloc)
                                 && args.len() == 2
                                 && abi.ret == PassMode::Direct
                             {
@@ -477,25 +488,59 @@ impl<'a> BlockLowerCtx<'a> {
                                 let al = self.lower_operand(&args[1])?;
                                 let dom = AliasDomain::unique(*self.unique_counter);
                                 *self.unique_counter = self.unique_counter.saturating_add(1);
-                                let is_zeroed = u32::from(symbol == "__rust_alloc_zeroed");
+                                let sym_id = if symbol != "__rust_alloc"
+                                    && symbol != "__rust_alloc_zeroed"
+                                {
+                                    Some(self.func.intern_symbol(symbol).0)
+                                } else {
+                                    None
+                                };
+                                let decl = if let Some(mut d) = frontend_decl {
+                                    d.alloc_sym = sym_id;
+                                    d
+                                } else {
+                                    let is_zeroed = is_std_alloc_zeroed;
+                                    let kind = if is_exchange_malloc {
+                                        crate::ir::HeapAllocKind::BoxedObject
+                                    } else {
+                                        crate::ir::HeapAllocKind::RawBytes
+                                    };
+                                    crate::ir::HeapAllocDecl {
+                                        kind,
+                                        elem_ty: None,
+                                        zeroed: is_zeroed,
+                                        elem_needs_drop: false,
+                                        elidable_std_alloc: true,
+                                        alloc_sym: sym_id,
+                                    }
+                                };
+                                let hid = self.func.add_heap_alloc(decl);
                                 let res = self.func.append_inst(
                                     self.bb,
-                                    InstRec::new(Opcode::HeapAlloc, dom, is_zeroed, sz.0, al.0),
+                                    InstRec::new(Opcode::HeapAlloc, dom, hid, sz.0, al.0),
                                     dst_ty,
                                     ValueFact::Unknown,
                                 );
                                 self.write_place(*destination, res)?;
                                 return Ok(());
                             }
-                            if symbol == "__rust_dealloc" && args.len() == 3 {
+                            let is_std_dealloc = symbol == "__rust_dealloc"
+                                || (symbol.contains("___rustc")
+                                    && symbol.ends_with("14___rust_dealloc"));
+                            if is_std_dealloc && args.len() == 3 {
                                 let ptr = self.lower_operand(&args[0])?;
                                 let sz = self.lower_operand(&args[1])?;
                                 let al = self.lower_operand(&args[2])?;
                                 let dom = self.func.ptr_access_alias(ptr);
                                 let (s, l) = self.func.push_extra(&[ptr.0, sz.0, al.0]);
+                                let dealloc_aux = if symbol == "__rust_dealloc" {
+                                    0
+                                } else {
+                                    self.func.intern_symbol(symbol).0 + 1
+                                };
                                 self.func.append_inst(
                                     self.bb,
-                                    InstRec::new(Opcode::HeapFree, dom, 0, s, l),
+                                    InstRec::new(Opcode::HeapFree, dom, dealloc_aux, s, l),
                                     self.unit_ty,
                                     ValueFact::Unknown,
                                 );
@@ -1032,17 +1077,31 @@ impl<'a> BlockLowerCtx<'a> {
                 dst_ty,
                 ValueFact::Unknown,
             ))),
-            "__rust_alloc" | "kfrc_heap_alloc" | "__rust_alloc_zeroed" if args.len() == 2 => {
-                // Semantic heap allocation: gets its own Unique alias domain and is eligible
-                // for Phase 2 Heap-to-Stack Elision if non-escaping.
+            "__rust_alloc" | "kfrc_heap_alloc" | "__rust_alloc_zeroed" | "exchange_malloc"
+                if args.len() == 2 =>
+            {
+                // Semantic heap allocation: gets its own Unique alias domain and a structured
+                // `HeapAllocDecl` in `Function::heap_allocs` (Backend v3 M4).
                 // L46: `GlobalAlloc` is fallible and may return null; NEVER stamp `ValueFact::NonNull`!
-                // `aux = 0` => `__rust_alloc`, `aux = 1` => `__rust_alloc_zeroed`.
                 let dom = AliasDomain::unique(*self.unique_counter);
                 *self.unique_counter = self.unique_counter.saturating_add(1);
-                let is_zeroed = u32::from(short == "__rust_alloc_zeroed");
+                let is_zeroed = short == "__rust_alloc_zeroed";
+                let kind = if short == "exchange_malloc" {
+                    crate::ir::HeapAllocKind::BoxedObject
+                } else {
+                    crate::ir::HeapAllocKind::RawBytes
+                };
+                let hid = self.func.add_heap_alloc(crate::ir::HeapAllocDecl {
+                    kind,
+                    elem_ty: None,
+                    zeroed: is_zeroed,
+                    elem_needs_drop: false,
+                    elidable_std_alloc: true,
+                    alloc_sym: None,
+                });
                 Ok(Some(self.func.append_inst(
                     self.bb,
-                    InstRec::new(Opcode::HeapAlloc, dom, is_zeroed, args[0].0, args[1].0),
+                    InstRec::new(Opcode::HeapAlloc, dom, hid, args[0].0, args[1].0),
                     dst_ty,
                     ValueFact::Unknown,
                 )))

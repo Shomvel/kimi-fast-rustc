@@ -54,6 +54,7 @@ pub struct OptStats {
     pub loop_ext: loop_ext::LoopExtStats,
     pub slp: slp::SlpStats,
     pub fsched: fsched::FschedStats,
+    pub pea: reducers::PeaStats,
     pub devirt: devirt::DevirtStats,
     /// Number of redundant pass invocations skipped by multi-dimensional `OptEpochs`.
     pub epochs_skipped: u32,
@@ -577,6 +578,24 @@ pub fn optimize_function_with_cha(
         cache.mark_memcpyopt_fresh(&reduced);
     }
 
+    // Phase 1c.5: Backend v3 M4 Two-Phase Partial Escape Analysis (PEA) & Allocation Sinking.
+    // Runs right after round-0 inlining + memcpyopt and BEFORE follow-up forward/SROA rounds so
+    // scalarized or stack-promoted `Box<T>` allocations collapse into pure SSA registers!
+    if !env.is_disabled("pea") && reduced.compute_flags().has(FuncFlags::HAS_HEAP_OPS) {
+        let pea_st = reducers::run_partial_escape_analysis(&mut reduced, callees);
+        let pea_progress = pea_st.scalarized > 0
+            || pea_st.stack_promoted > 0
+            || pea_st.sunk_allocs > 0
+            || pea_st.loads_forwarded > 0;
+        stats.pea += pea_st;
+        if pea_progress {
+            if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced) {
+                panic!("verify post-pea `{}` failed: {e}", reduced.symbol);
+            }
+            env.post_pass(&reduced, "pea");
+        }
+    }
+
     // Follow-up fused rounds: fold newly exposed GVN / Mem2Reg / nested wrappers.
     let mut prev_progress = (cfg.inline && stats.forward.calls_inlined > 0)
         || stats.forward.calls_devirtualized > 0
@@ -584,7 +603,10 @@ pub fn optimize_function_with_cha(
         || stats.forward.loads_forwarded > 0
         || stats.memcpyopt.copies_forwarded > 0
         || stats.memcpyopt.narrow_or_inplace_copies > 0
-        || stats.memcpyopt.dead_slot_writes_removed > 0;
+        || stats.memcpyopt.dead_slot_writes_removed > 0
+        || stats.pea.scalarized > 0
+        || stats.pea.stack_promoted > 0
+        || stats.pea.sunk_allocs > 0;
     let mut prev_inlined = cfg.inline && stats.forward.calls_inlined > 0;
     if !env.is_disabled("forward") {
         for _round in 0..max_rounds {
@@ -617,6 +639,25 @@ pub fn optimize_function_with_cha(
             }
             env.post_pass(&reduced2, "forward");
             let mut mc_changed = false;
+            if !env.is_disabled("pea") && reduced2.compute_flags().has(FuncFlags::HAS_HEAP_OPS) {
+                let pea2 = reducers::run_partial_escape_analysis(&mut reduced2, callees);
+                if pea2.scalarized > 0
+                    || pea2.stack_promoted > 0
+                    || pea2.sunk_allocs > 0
+                    || pea2.loads_forwarded > 0
+                {
+                    stats.pea += pea2;
+                    mc_changed = true;
+                    if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced2) {
+                        panic!(
+                            "verify post-pea-round{} `{}` failed: {e}",
+                            _round + 1,
+                            reduced2.symbol
+                        );
+                    }
+                    env.post_pass(&reduced2, "pea");
+                }
+            }
             if !env.is_disabled("memcpyopt")
                 && (reduced2.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
                     || reduced2.slots.iter().any(|s| s.size >= 16))

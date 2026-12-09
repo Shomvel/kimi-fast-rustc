@@ -1872,15 +1872,28 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                 }
 
                 Opcode::HeapAlloc => {
-                    // L46: Preserve exact allocator entrypoint (`__rust_alloc` vs `__rust_alloc_zeroed`)
+                    // L46 + Backend v3 M4: Read `HeapAllocDecl` from `Function::heap_allocs`
+                    // (preserving exact v0-mangled Rust 1.94+ allocator shim symbols when present)
                     // and fallible nullable contract (`ValueFact::Unknown`).
-                    let symbol = if rec.aux == 1 {
-                        "__rust_alloc_zeroed"
+                    let decl = func.heap_alloc_decl(rec.aux);
+                    let symbol = if let Some(sid) = decl.alloc_sym {
+                        func.symbols
+                            .get(sid as usize)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if decl.zeroed {
+                                    "__rust_alloc_zeroed".to_owned()
+                                } else {
+                                    "__rust_alloc".to_owned()
+                                }
+                            })
+                    } else if decl.zeroed {
+                        "__rust_alloc_zeroed".to_owned()
                     } else {
-                        "__rust_alloc"
+                        "__rust_alloc".to_owned()
                     };
                     let callee_id = func.add_callee(CalleeDecl {
-                        symbol: symbol.to_owned(),
+                        symbol,
                         abi: FunctionAbi {
                             args: vec![PassMode::Direct, PassMode::Direct],
                             ret: PassMode::Direct,
@@ -1921,8 +1934,16 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                             align_v.0,
                         )
                     };
+                    let dealloc_symbol = if rec.aux >= 1 {
+                        func.symbols
+                            .get((rec.aux - 1) as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "__rust_dealloc".to_owned())
+                    } else {
+                        "__rust_dealloc".to_owned()
+                    };
                     let callee_id = func.add_callee(CalleeDecl {
-                        symbol: "__rust_dealloc".to_owned(),
+                        symbol: dealloc_symbol,
                         abi: FunctionAbi {
                             args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
                             ret: PassMode::Ignore,
