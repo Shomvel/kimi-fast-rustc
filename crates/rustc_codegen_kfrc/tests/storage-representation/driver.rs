@@ -10,6 +10,10 @@ fn bytes(words: [u64; 2]) -> [u8; 16] {
 fn main() {
     let mut state = 0x0123_4567_89ab_cdefu64;
     let mut checksum = 0u64;
+    for key in [0, 1, 10, 11, 17, u32::MAX] {
+        let expected = if key < 1 { -1 } else if key > 10 { 1 } else { 0 };
+        assert_eq!(signed_order_tag(key, 1, 10), expected);
+    }
     for _ in 0..4096 {
         state ^= state << 13;
         state ^= state >> 7;

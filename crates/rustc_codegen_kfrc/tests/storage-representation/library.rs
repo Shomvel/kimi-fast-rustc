@@ -74,3 +74,11 @@ pub fn forward_parameter(value: Result<[u64; 3], (u64, u8)>) -> Result<[u64; 3],
 pub fn forward_raw(value: MaybeUninit<[u64; 3]>) -> MaybeUninit<[u64; 3]> {
     value
 }
+
+/// Three signed tag values join before widening to the externally visible result.
+#[inline(never)]
+pub fn signed_order_tag(key: u32, lo: u32, hi: u32) -> i32 {
+    use std::cmp::Ordering::*;
+    let ordering = if key < lo { Less } else if key > hi { Greater } else { Equal };
+    (ordering as i8) as i32
+}

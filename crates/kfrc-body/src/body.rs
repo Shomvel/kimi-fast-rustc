@@ -479,10 +479,13 @@ pub enum Simd128Op {
     Extract128(u8),
     /// AVX2 zero-extend 128-bit `xmm` into 256-bit `ymm` (`vmovdqa xmm, xmm`).
     ZeroExt128To256,
+    /// Interleave low bytes or words in each 128-bit lane.
+    UnpackLo8,
+    UnpackLo16,
 }
 
 impl Simd128Op {
-    pub const ALL: [Self; 69] = [
+    pub const ALL: [Self; 71] = [
         Self::BitAnd,
         Self::BitOr,
         Self::BitXor,
@@ -552,6 +555,8 @@ impl Simd128Op {
         Self::ScalarToVecZero,
         Self::ExtractLane0,
         Self::ZeroExt128To256,
+        Self::UnpackLo8,
+        Self::UnpackLo16,
     ];
 
     pub fn to_payload(self) -> u32 {
@@ -625,6 +630,8 @@ impl Simd128Op {
             Self::ScalarToVecZero => 66,
             Self::ExtractLane0 => 67,
             Self::ZeroExt128To256 => 68,
+            Self::UnpackLo8 => 69,
+            Self::UnpackLo16 => 70,
             Self::Palignr(imm) => 0x0100 | u32::from(imm),
             Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
             Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),

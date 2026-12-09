@@ -842,6 +842,16 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             }
                             set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
                         }
+                        kfrc_body::Simd128Op::UnpackLo8 | kfrc_body::Simd128Op::UnpackLo16 => {
+                            let width = if *op == kfrc_body::Simd128Op::UnpackLo8 { 1 } else { 2 };
+                            let (a,b) = (a128.to_le_bytes(),b128.to_le_bytes());
+                            let mut out = [0u8;16];
+                            for i in (0..8).step_by(width) {
+                                out[2*i..2*i+width].copy_from_slice(&a[i..i+width]);
+                                out[2*i+width..2*i+2*width].copy_from_slice(&b[i..i+width]);
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
                         kfrc_body::Simd128Op::PunpcklQdq => {
                             let lo = a128 as u64;
                             let hi = b128 as u64;
@@ -1072,6 +1082,16 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                                 for lane in (0..len).step_by(16) {
                                     for i in 0..(16 - sh) {
                                         out[lane + i] = ab[lane + i + sh];
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::UnpackLo8 | kfrc_body::Simd128Op::UnpackLo16 => {
+                                let width = if *op == kfrc_body::Simd128Op::UnpackLo8 { 1 } else { 2 };
+                                for lane in (0..len).step_by(16) {
+                                    for i in (0..8).step_by(width) {
+                                        let (d,s) = (lane+2*i,lane+i);
+                                        out[d..d+width].copy_from_slice(&ab[s..s+width]);
+                                        out[d+width..d+2*width].copy_from_slice(&bb[s..s+width]);
                                     }
                                 }
                             }

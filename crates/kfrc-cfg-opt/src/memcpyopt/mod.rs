@@ -16,6 +16,7 @@
 
 mod copy_fwd;
 mod inplace_nrvo;
+mod return_place;
 mod store_merge;
 
 pub use self::copy_fwd::run_dead_slot_dse;
@@ -58,6 +59,9 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
     stats.narrow_or_inplace_copies += run_store_merge(func);
 
     if flags.has(FuncFlags::HAS_COPY_BYTES) {
+        if return_place::forward_return_stores(func) {
+            stats.narrow_or_inplace_copies += 1;
+        }
         run_copy_forwarding(func, &mut stats);
         run_dead_slot_write_dse(func, &mut stats);
         run_sret_nrvo(func, &mut stats);
