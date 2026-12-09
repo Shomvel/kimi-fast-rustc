@@ -1673,3 +1673,56 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
     }
 }
 
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+    use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    #[test]
+    fn threading_preserves_literals_on_parallel_edges_and_in_successors() {
+        let mut types = RecordedTypes::new();
+        let word = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false },
+            Some(SizeAlign { size: 8, align: 8 }));
+        let mut f = Function::new("two_edges", FunctionAbi {
+            args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
+        }, word, types);
+        let input = f.add_param(word, ValueFact::Unknown, 0);
+        let [entry, left, right, join, end] = std::array::from_fn(|_| f.new_block());
+        let flag = f.add_block_param(join, word);
+        let phi = f.add_block_param(end, word);
+        let literal = |f: &mut Function, bb, n: u64| {
+            let c = f.add_const(ConstData::Scalar(n.into()));
+            f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                word, ValueFact::Const(n))
+        };
+        let edge = |f: &mut Function, block, args: &[ValueId]| JumpTarget {
+            block, args: f.push_edge_args(args),
+        };
+        let l = edge(&mut f, left, &[]);
+        let r = edge(&mut f, right, &[]);
+        f.set_term(entry, Terminator::Branch { cond: input, then_target: l, else_target: r });
+        for (bb, n) in [(left, 1), (right, 0)] {
+            let value = literal(&mut f, bb, n);
+            let dest = edge(&mut f, join, &[value]);
+            f.set_term(bb, Terminator::Goto(dest));
+        }
+        let a = literal(&mut f, join, 1097);
+        let b = literal(&mut f, join, 1100);
+        let first = edge(&mut f, end, &[a]);
+        let second = edge(&mut f, end, &[b]);
+        f.set_term(join, Terminator::Branch { cond: flag, then_target: first, else_target: second });
+        let total = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, phi.0, a.0),
+            word, ValueFact::Unknown);
+        f.set_term(end, Terminator::Return(Some(total)));
+
+        thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());
+        f.recompute_uses();
+        kfrc_cfg_ir::verify::verify_function(&f).unwrap();
+        assert!(!f.compute_rpo().contains(&join));
+        for (input, expected) in [(1, 2194), (0, 2197)] {
+            assert_eq!(eval_function(&f, &[EvalValue::Scalar(input)], &Default::default())
+                .unwrap().value, EvalValue::Scalar(expected));
+        }
+    }
+}

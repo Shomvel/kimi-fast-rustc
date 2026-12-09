@@ -134,3 +134,7 @@ pub(super) fn sink_result_lanes(f: &mut Function) {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "sret_edge_tests.rs"]
+mod tests;
