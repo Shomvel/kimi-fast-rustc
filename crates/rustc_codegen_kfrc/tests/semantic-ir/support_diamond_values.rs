@@ -64,3 +64,33 @@ pub fn signed_guarded_unchecked(value: i64) -> i64 {
         unsafe { value.unchecked_add(1) }
     }
 }
+
+/// The two comparisons overlap at the endpoints. The fallback comparison also
+/// runs when the first comparison is false, including for inverted intervals.
+#[inline(never)]
+pub fn signed_range_mask(intervals: &[(i16, i16)], needle: i16) -> u64 {
+    let mut mask = 0;
+    for &(lo, hi) in intervals {
+        let keep = if lo <= needle && needle <= hi {
+            false
+        } else {
+            hi >= needle
+        };
+        mask = std::hint::select_unpredictable(keep, (mask << 1) | 1, mask << 1);
+    }
+    mask
+}
+
+#[inline(never)]
+pub fn float_range_mask(intervals: &[(f64, f64)], needle: f64) -> u64 {
+    let mut mask = 0;
+    for &(lo, hi) in intervals {
+        let keep = if lo <= needle && needle <= hi {
+            false
+        } else {
+            !(hi < needle)
+        };
+        mask = std::hint::select_unpredictable(keep, (mask << 1) | 1, mask << 1);
+    }
+    mask
+}

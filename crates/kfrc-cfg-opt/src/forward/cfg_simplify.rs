@@ -777,6 +777,78 @@ pub(super) fn is_single_reg_scalar_or_ptr(func: &Function, ty: TyId) -> bool {
     ) && func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
 }
 
+/// A short-circuit expression can repeat the branch comparison on a shared arm:
+/// `if c { join(false) } else { shared: join(c) }`. Use the fact from this
+/// edge only; other predecessors of the shared arm may still need the comparison.
+fn equivalent_comparison_arm(
+    f: &Function,
+    cond: ValueId,
+    on_true: bool,
+    arm: JumpTarget,
+    direct: JumpTarget,
+) -> bool {
+    let block = &f.blocks[arm.block.index()];
+    let Terminator::Goto(join) = block.term else {
+        return false;
+    };
+    if join.block != direct.block || !block.params.is_empty() || arm.block == direct.block {
+        return false;
+    }
+    let mut live = block
+        .insts
+        .iter()
+        .copied()
+        .filter(|&v| !f.inst(v).is_dead());
+    let Some(test) = live.next() else {
+        return false;
+    };
+    if live.next().is_some() {
+        return false;
+    }
+    let (a, b) = (f.inst(cond), f.inst(test));
+    if a.op != Opcode::BinOp
+        || b.op != Opcode::BinOp
+        || b.is_pinned()
+        || a.is_signed() != b.is_signed()
+    {
+        return false;
+    }
+    let (a_op, b_op) = (decode_binop(a.aux), decode_binop(b.aux));
+    if invert_cmp_op(b_op).is_none()
+        || !matches!(
+            f.types.shape(f.ty(ValueId(a.a))),
+            TypeShape::Int { .. } | TypeShape::Char | TypeShape::Bool
+        )
+        || f.ty(ValueId(a.a)) != f.ty(ValueId(a.b))
+    {
+        return false;
+    }
+    let Some(inverted) = invert_cmp_op(a_op) else {
+        return false;
+    };
+    let fact = if on_true { a_op } else { inverted };
+    let fact = if a.a == b.a && a.b == b.b {
+        fact
+    } else if a.a == b.b && a.b == b.a {
+        swap_cmp_op(fact)
+    } else {
+        return false;
+    };
+    let Some(result) = cmp_implies(fact, b_op) else {
+        return false;
+    };
+    let args = f.edge_arg_slice(join.args);
+    let other = f.edge_arg_slice(direct.args);
+    args.len() == other.len()
+        && args.iter().zip(other).all(|(&v, &w)| {
+            if v == test {
+                const_scalar_of(f, w) == Some(u64::from(result))
+            } else {
+                v == w
+            }
+        })
+}
+
 /// Collapse empty/const/tiny-pure diamond branches (`Branch(cond, bb_t -> join(a), bb_e -> join(b))`)
 /// directly into `Goto(join, [Select(cond, a, b), ...])` (or `Copy(cond)` for `1`/`0`).
 pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut ForwardStats) {
@@ -917,6 +989,20 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
             } => (cond, then_target, else_target),
             _ => continue,
         };
+        if func.blocks[bb.index()].loop_depth != 0 {
+            let direct = if equivalent_comparison_arm(func, cond, true, then_t, else_t) {
+                Some(else_t)
+            } else if equivalent_comparison_arm(func, cond, false, else_t, then_t) {
+                Some(then_t)
+            } else {
+                None
+            };
+            if let Some(target) = direct {
+                func.set_term(bb, Terminator::Goto(target));
+                stats.branches_folded += 1;
+                continue;
+            }
+        }
         let Some((t_join, t_args, t_insts)) = resolve_arm(func, &preds, then_t) else {
             continue;
         };
