@@ -1,0 +1,543 @@
+//! 3-step L2 `post_lir` cleanup and scheduling pipeline (ir-and-simd.md §2.4):
+//!
+//! 1. `lir_cleanup`: 1-pass RPO `Copy` / `ExtractWord(PackWords)` chain folding,
+//!    post-`legalize_i128` scalar constant folding (`Const op Const`, `UnaryOp(Const)`,
+//!    `Cast(Const)`, `Select(Const, ...)`, `Branch(Const)`, `Switch(Const)`),
+//!    2-way `Switch -> Branch`, algebraic identity folding (`x ^ 0 -> x`, `x | 0 -> x`,
+//!    `x & 0 -> 0`, `x + 0 -> x`, `Select(c, k, k) -> k`), shared `dead_slot_dse`,
+//!    and reverse-RPO linear DCE.
+//! 2. `cleanup_layout_cfg`: empty-block threading & linear block merging (refreshing `loop_depth`).
+//! 3. `fsched`: unconditional `sink_constants` (absorbing `abi::sink_single_use_constants`,
+//!    including hot→cold cross-loop-depth sinking) + `optimize`-gated `sink_increments` &
+//!    list scheduling, followed by final post-`fsched` single-block slot lifetime extraction
+//!    and `StorageLive`/`StorageDead` erasure (C3).
+
+use kfrc_body::{BinaryOp, CastKind, TypeShape, UnaryOp};
+use kfrc_cfg_ir::PassEnv;
+use kfrc_cfg_ir::alias::AliasDomain;
+use kfrc_cfg_ir::ir::{
+    ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    decode_cast, decode_unop,
+};
+use kfrc_cfg_ir::pointer::scalar_const_u64;
+
+#[inline]
+fn bit_mask(bits: u8) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else if bits == 0 {
+        0
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+#[inline]
+fn sign_extend(val: u64, bits: u8) -> i64 {
+    if bits >= 64 {
+        val as i64
+    } else if bits == 0 {
+        0
+    } else {
+        let shift = 64 - u32::from(bits);
+        ((val << shift) as i64) >> shift
+    }
+}
+
+/// Evaluate a scalar integer `BinOp` on two 64-bit constants without ever folding a trap.
+fn eval_const_scalar_binop(
+    bop: BinaryOp,
+    signed: bool,
+    op_bits: u8,
+    dst_bits: u8,
+    ca: u64,
+    cb: u64,
+) -> Option<u64> {
+    if op_bits == 0 || op_bits > 64 || dst_bits == 0 || dst_bits > 64 {
+        return None;
+    }
+    let op_m = bit_mask(op_bits);
+    let ua = ca & op_m;
+    let ub = cb & op_m;
+    match bop {
+        BinaryOp::Eq => return Some(u64::from(ua == ub)),
+        BinaryOp::Ne => return Some(u64::from(ua != ub)),
+        BinaryOp::Lt => {
+            let r = if signed {
+                sign_extend(ua, op_bits) < sign_extend(ub, op_bits)
+            } else {
+                ua < ub
+            };
+            return Some(u64::from(r));
+        }
+        BinaryOp::Le => {
+            let r = if signed {
+                sign_extend(ua, op_bits) <= sign_extend(ub, op_bits)
+            } else {
+                ua <= ub
+            };
+            return Some(u64::from(r));
+        }
+        BinaryOp::Gt => {
+            let r = if signed {
+                sign_extend(ua, op_bits) > sign_extend(ub, op_bits)
+            } else {
+                ua > ub
+            };
+            return Some(u64::from(r));
+        }
+        BinaryOp::Ge => {
+            let r = if signed {
+                sign_extend(ua, op_bits) >= sign_extend(ub, op_bits)
+            } else {
+                ua >= ub
+            };
+            return Some(u64::from(r));
+        }
+        _ => {}
+    }
+
+    if op_bits != dst_bits {
+        return None;
+    }
+    let dst_m = bit_mask(dst_bits);
+    let raw = match bop {
+        BinaryOp::Add | BinaryOp::AddUnchecked => ua.wrapping_add(ub),
+        BinaryOp::Sub | BinaryOp::SubUnchecked => ua.wrapping_sub(ub),
+        BinaryOp::Mul | BinaryOp::MulUnchecked => ua.wrapping_mul(ub),
+        BinaryOp::BitAnd => ua & ub,
+        BinaryOp::BitOr | BinaryOp::BitOrDisjoint => ua | ub,
+        BinaryOp::BitXor => ua ^ ub,
+        BinaryOp::Shl | BinaryOp::ShlUnchecked => {
+            if ub >= u64::from(dst_bits) {
+                return None;
+            }
+            ua.wrapping_shl(ub as u32)
+        }
+        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+            if ub >= u64::from(dst_bits) {
+                return None;
+            }
+            if signed {
+                (sign_extend(ua, dst_bits) >> (ub as u32)) as u64
+            } else {
+                ua >> (ub as u32)
+            }
+        }
+        BinaryOp::Div | BinaryOp::DivExact => {
+            if ub == 0 {
+                return None;
+            }
+            if signed {
+                let sa = sign_extend(ua, dst_bits);
+                let sb = sign_extend(ub, dst_bits);
+                let min_s = -(1i64 << (dst_bits - 1));
+                if sa == min_s && sb == -1 {
+                    return None;
+                }
+                sa.wrapping_div(sb) as u64
+            } else {
+                ua / ub
+            }
+        }
+        BinaryOp::Rem => {
+            if ub == 0 {
+                return None;
+            }
+            if signed {
+                let sa = sign_extend(ua, dst_bits);
+                let sb = sign_extend(ub, dst_bits);
+                let min_s = -(1i64 << (dst_bits - 1));
+                if sa == min_s && sb == -1 {
+                    return None;
+                }
+                sa.wrapping_rem(sb) as u64
+            } else {
+                ua % ub
+            }
+        }
+        _ => return None,
+    };
+    Some(raw & dst_m)
+}
+
+#[inline]
+fn fold_to_scalar_const(func: &mut Function, v: ValueId, val: u64) {
+    let cid = func.add_const(ConstData::Scalar(u128::from(val)));
+    *func.inst_mut(v) = InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
+    func.set_fact(v, ValueFact::Const(val));
+}
+
+/// Step 1: Single RPO cleanup & constant-folding sweep + shared dead-slot DSE + linear reverse-RPO DCE.
+/// Returns `true` if any terminator was simplified (e.g. `Branch(Const) -> Goto`).
+pub fn lir_cleanup(func: &mut Function) -> bool {
+    let n = func.num_insts();
+    let mut alias_map: Vec<ValueId> = (0..n).map(|i| ValueId(i as u32)).collect();
+    let rpo = func.compute_rpo();
+
+    for &bb in &rpo {
+        let insts = func.blocks[bb.index()].insts.clone();
+        for v in insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Copy => {
+                    let src = alias_map[rec.a as usize];
+                    if func.same_bank_and_scalar_width(func.ty(v), func.ty(src)) {
+                        alias_map[v.index()] = src;
+                    }
+                }
+                Opcode::Cast if !rec.is_pinned() => {
+                    let kind = decode_cast(rec.aux);
+                    let src = alias_map[rec.a as usize];
+                    let dst_ty = func.ty(v);
+                    let src_ty = func.ty(src);
+                    if kind == CastKind::IntToInt && dst_ty == src_ty {
+                        // Fold identity `Cast(IntToInt)` (e.g. `u64 -> u64` emitted by `legalize_i128`).
+                        *func.inst_mut(v) = InstRec::new(
+                            Opcode::Copy,
+                            func.value_ptr_alias(src),
+                            0,
+                            src.0,
+                            0,
+                        );
+                        alias_map[v.index()] = src;
+                    } else if kind == CastKind::IntToInt
+                        && let Some(c) = scalar_const_u64(func, src)
+                        && let Some((src_bits, src_signed)) = func.scalar_int_info(src_ty)
+                        && let Some((dst_bits, _)) = func.scalar_int_info(dst_ty)
+                        && src_bits <= 64
+                        && dst_bits <= 64
+                    {
+                        let folded = if dst_bits <= src_bits {
+                            c & bit_mask(dst_bits)
+                        } else if src_signed {
+                            (sign_extend(c, src_bits) as u64) & bit_mask(dst_bits)
+                        } else {
+                            c & bit_mask(src_bits)
+                        };
+                        fold_to_scalar_const(func, v, folded);
+                    }
+                }
+                Opcode::UnaryOp if !rec.is_pinned() => {
+                    let dst_ty = func.ty(v);
+                    if matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
+                        || func.vec_width_bits(dst_ty).is_some()
+                    {
+                        continue;
+                    }
+                    let a = alias_map[rec.a as usize];
+                    if let Some(ca) = scalar_const_u64(func, a)
+                        && let Some((dst_bits, _)) = func.scalar_int_info(dst_ty)
+                        && dst_bits <= 64
+                    {
+                        let folded = match decode_unop(rec.aux) {
+                            UnaryOp::Not => {
+                                if matches!(func.types.shape(dst_ty), TypeShape::Bool) {
+                                    Some(u64::from((ca & 1) == 0))
+                                } else {
+                                    Some((!ca) & bit_mask(dst_bits))
+                                }
+                            }
+                            UnaryOp::Neg => Some(ca.wrapping_neg() & bit_mask(dst_bits)),
+                            UnaryOp::PtrMetadata => None,
+                        };
+                        if let Some(res) = folded {
+                            fold_to_scalar_const(func, v, res);
+                        }
+                    }
+                }
+                Opcode::ExtractWord if !rec.is_pinned() && rec.aux <= 1 => {
+                    let src = alias_map[rec.a as usize];
+                    let srec = func.inst(src);
+                    if !srec.is_dead() && srec.op == Opcode::PackWords {
+                        let cand = if rec.aux == 0 {
+                            alias_map[srec.a as usize]
+                        } else {
+                            alias_map[srec.b as usize]
+                        };
+                        if func.same_bank_and_scalar_width(func.ty(v), func.ty(cand)) {
+                            alias_map[v.index()] = cand;
+                        }
+                    }
+                }
+                Opcode::Select if !rec.is_pinned() => {
+                    let cond = alias_map[rec.aux as usize];
+                    let t = alias_map[rec.a as usize];
+                    let e = alias_map[rec.b as usize];
+                    if let Some(cc) = scalar_const_u64(func, cond) {
+                        let chosen = if cc != 0 { t } else { e };
+                        if func.same_bank_and_scalar_width(func.ty(v), func.ty(chosen)) {
+                            alias_map[v.index()] = chosen;
+                            continue;
+                        }
+                    }
+                    if t == e && func.same_bank_and_scalar_width(func.ty(v), func.ty(t)) {
+                        alias_map[v.index()] = t;
+                    } else if let (Some(ct), Some(ce)) =
+                        (scalar_const_u64(func, t), scalar_const_u64(func, e))
+                        && ct == ce
+                        && !matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
+                        && func.vec_width_bits(func.ty(v)).is_none()
+                    {
+                        fold_to_scalar_const(func, v, ct);
+                    }
+                }
+                Opcode::BinOp if !rec.is_pinned() => {
+                    // Lightweight constant & algebraic identity folding for post-`legalize_i128` half-words.
+                    let dst_ty = func.ty(v);
+                    if matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
+                        || func.vec_width_bits(dst_ty).is_some()
+                    {
+                        continue;
+                    }
+                    let a = alias_map[rec.a as usize];
+                    let b = alias_map[rec.b as usize];
+                    let ca = scalar_const_u64(func, a);
+                    let cb = scalar_const_u64(func, b);
+                    let bop = decode_binop(rec.aux);
+                    if let (Some(va), Some(vb)) = (ca, cb)
+                        && let Some((op_bits, _)) = func.scalar_int_info(func.ty(a))
+                        && let Some((op_bits_b, _)) = func.scalar_int_info(func.ty(b))
+                        && op_bits == op_bits_b
+                        && let Some((dst_bits, _)) = func.scalar_int_info(dst_ty)
+                        && let Some(res) =
+                            eval_const_scalar_binop(bop, rec.is_signed(), op_bits, dst_bits, va, vb)
+                    {
+                        fold_to_scalar_const(func, v, res);
+                        continue;
+                    }
+                    match bop {
+                        BinaryOp::BitXor | BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::Add => {
+                            if cb == Some(0) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
+                                alias_map[v.index()] = a;
+                            } else if ca == Some(0)
+                                && func.same_bank_and_scalar_width(dst_ty, func.ty(b))
+                            {
+                                alias_map[v.index()] = b;
+                            } else if matches!(bop, BinaryOp::BitOr | BinaryOp::BitOrDisjoint)
+                                && let Some((dst_bits, _)) = func.scalar_int_info(dst_ty)
+                                && dst_bits <= 64
+                            {
+                                let all_ones = bit_mask(dst_bits);
+                                if ca == Some(all_ones) || cb == Some(all_ones) {
+                                    fold_to_scalar_const(func, v, all_ones);
+                                }
+                            }
+                        }
+                        BinaryOp::Sub => {
+                            if cb == Some(0) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
+                                alias_map[v.index()] = a;
+                            } else if a == b
+                                && func.scalar_int_info(dst_ty).is_some_and(|(bits, _)| bits <= 64)
+                            {
+                                fold_to_scalar_const(func, v, 0);
+                            }
+                        }
+                        BinaryOp::BitAnd => {
+                            if ca == Some(0) || cb == Some(0) {
+                                fold_to_scalar_const(func, v, 0);
+                            } else if let Some((dst_bits, _)) = func.scalar_int_info(dst_ty)
+                                && dst_bits <= 64
+                            {
+                                let all_ones = bit_mask(dst_bits);
+                                if cb == Some(all_ones)
+                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(a))
+                                {
+                                    alias_map[v.index()] = a;
+                                } else if ca == Some(all_ones)
+                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(b))
+                                {
+                                    alias_map[v.index()] = b;
+                                }
+                            }
+                        }
+                        BinaryOp::Mul | BinaryOp::MulUnchecked => {
+                            if ca == Some(0) || cb == Some(0) {
+                                fold_to_scalar_const(func, v, 0);
+                            } else if cb == Some(1)
+                                && func.same_bank_and_scalar_width(dst_ty, func.ty(a))
+                            {
+                                alias_map[v.index()] = a;
+                            } else if ca == Some(1)
+                                && func.same_bank_and_scalar_width(dst_ty, func.ty(b))
+                            {
+                                alias_map[v.index()] = b;
+                            }
+                        }
+                        BinaryOp::Shl | BinaryOp::Shr | BinaryOp::ShlUnchecked | BinaryOp::ShrUnchecked => {
+                            if cb == Some(0) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
+                                alias_map[v.index()] = a;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let any_remapped = alias_map
+        .iter()
+        .enumerate()
+        .any(|(i, &m)| m.index() != i);
+    if any_remapped {
+        func.remap_all_operands(|v| {
+            if v.is_valid() && v.index() < alias_map.len() {
+                alias_map[v.index()]
+            } else {
+                v
+            }
+        });
+    }
+
+    // Fold constant `Branch`/`Switch` terminators and 2-way Switches (`[0 => a, 1 => b] -> Branch`).
+    let mut cfg_changed = false;
+    for &bb in &rpo {
+        let replacement = match &func.blocks[bb.index()].term {
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => scalar_const_u64(func, *cond).map(|c| {
+                Terminator::Goto(if c != 0 { *then_target } else { *else_target })
+            }),
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                let d = *discriminant;
+                if let Some(dv) = scalar_const_u64(func, d) {
+                    let chosen = cases
+                        .iter()
+                        .find(|&&(k, _)| k == dv)
+                        .map_or(*otherwise, |&(_, t)| t);
+                    Some(Terminator::Goto(chosen))
+                } else {
+                    let other_blk = &func.blocks[otherwise.block.index()];
+                    let other_is_unreach = other_blk.insts.iter().all(|&v| func.inst(v).is_dead())
+                        && matches!(other_blk.term, Terminator::Unreachable);
+                    if cases.len() == 2 && other_is_unreach {
+                        let (k0, t0) = cases[0];
+                        let (k1, t1) = cases[1];
+                        if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
+                            let (else_t, then_t) = if k0 == 0 { (t0, t1) } else { (t1, t0) };
+                            Some(Terminator::Branch {
+                                cond: d,
+                                then_target: then_t,
+                                else_target: else_t,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(new_term) = replacement {
+            func.blocks[bb.index()].term = new_term;
+            cfg_changed = true;
+        }
+    }
+
+    // Shared dead-slot DSE (eliminates unread temporary slots created by lowering or Assume erasure).
+    crate::memcpyopt::run_dead_slot_dse(func);
+
+    // Reverse-RPO linear DCE (sweeps dead half-words, dead stores, dead tags/constants).
+    // IMPORTANT: Must use post-terminator-fold RPO matching `recompute_uses()`! Iterating the
+    // stale pre-fold RPO would visit newly-unreachable blocks whose uses were NOT counted by
+    // `recompute_uses()`, double-decrementing live values defined in dominating blocks!
+    func.recompute_uses();
+    let dce_rpo = if cfg_changed {
+        func.compute_rpo()
+    } else {
+        rpo
+    };
+    let mut worklist: Vec<ValueId> = Vec::new();
+    for &bb in dce_rpo.iter().rev() {
+        for &v in func.blocks[bb.index()].insts.iter().rev() {
+            let rec = func.inst(v);
+            if !rec.is_dead()
+                && !rec.is_pinned()
+                && !matches!(rec.op, Opcode::Param | Opcode::BlockParam)
+                && rec.uses == 0
+            {
+                worklist.push(v);
+            }
+        }
+    }
+    let n_now = func.num_insts();
+    while let Some(v) = worklist.pop() {
+        let rec = func.inst(v);
+        if rec.is_dead()
+            || rec.is_pinned()
+            || matches!(rec.op, Opcode::Param | Opcode::BlockParam)
+            || rec.uses != 0
+        {
+            continue;
+        }
+        func.inst_mut(v).mark_dead();
+        let mut ops = [ValueId::NONE; 4];
+        let mut n = 0usize;
+        let mut extra_ops: Vec<ValueId> = Vec::new();
+        func.for_each_operand(v, |op| {
+            if n < ops.len() {
+                ops[n] = op;
+                n += 1;
+            } else {
+                extra_ops.push(op);
+            }
+        });
+        for &op in ops[..n].iter().chain(extra_ops.iter()) {
+            if op.is_valid() && op.index() < n_now {
+                let r = func.inst_mut(op);
+                if !r.is_dead() && r.uses < u8::MAX {
+                    r.uses = r.uses.saturating_sub(1);
+                    if r.uses == 0
+                        && !r.is_pinned()
+                        && !matches!(r.op, Opcode::Param | Opcode::BlockParam)
+                    {
+                        worklist.push(op);
+                    }
+                }
+            }
+        }
+    }
+    cfg_changed
+}
+
+/// Run the full 3-step L2 `post_lir` sequence on unsealed L-IR `func`.
+pub fn run_post_lir(func: &mut Function, optimize: bool) {
+    // Step 1: RPO copy/pack/i128 constant & identity cleanup + shared dead-slot DSE + linear DCE.
+    let term_folded = lir_cleanup(func);
+
+    // Step 1.5 (C3): Erase non-single-block `StorageLive`/`StorageDead` markers before CFG layout
+    // cleanup so cross-block markers never block empty-block threading.
+    super::abi_lower::erase_non_single_block_storage_markers(func);
+
+    // Step 2: Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
+    let before_blocks = func.blocks.len();
+    crate::forward::cleanup_layout_cfg(func);
+    if term_folded || func.blocks.len() != before_blocks || func.has_loops {
+        func.analyze_cfg_and_escapes();
+    }
+
+    // Step 3: `fsched` — unconditional `sink_constants` (even at `-O0`, including hot→cold sinking),
+    // plus `optimize`-gated `sink_increments` + critical-path list scheduling.
+    let env = PassEnv::get();
+    crate::fsched::run_sink_constants(func);
+    if optimize && !env.is_disabled("fsched") {
+        crate::fsched::run_fsched_post_sink(func);
+    }
+
+    // Step 4 (C3): Extract exact post-lowering/post-`fsched` single-block slot lifetimes and
+    // erase every remaining `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
+    super::abi_lower::extract_and_erase_storage_lifetimes(func);
+}

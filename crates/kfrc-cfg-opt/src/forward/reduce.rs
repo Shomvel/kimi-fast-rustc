@@ -23,7 +23,27 @@ pub(super) fn reduce_single_inst(
     let fact = input.fact(old_v);
 
     match rec.op {
-        Opcode::Copy => resolve_val(val_map, ValueId(rec.a)),
+        Opcode::Copy => {
+            let src = resolve_val(val_map, ValueId(rec.a));
+            // L6 + Stage 2b: Never silently strip cross-bank (`Float <-> Int`, `Vec* <-> Int`,
+            // or mismatched vector width) Copy; emit explicit Transmute!
+            let dst_is_float = matches!(out.types.shape(ty), TypeShape::Float { .. });
+            let src_is_float = matches!(out.types.shape(out.ty(src)), TypeShape::Float { .. });
+            let dst_vec = out.vec_width_bits(ty);
+            let src_vec = out.vec_width_bits(out.ty(src));
+            if dst_is_float != src_is_float || dst_vec != src_vec {
+                let nrec = InstRec::new(
+                    Opcode::Cast,
+                    AliasDomain::NONE,
+                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                    src.0,
+                    0,
+                );
+                out.append_inst(bb, nrec, ty, ValueFact::Unknown)
+            } else {
+                src
+            }
+        }
 
         Opcode::Const => {
             let data = input.consts[rec.aux as usize].clone();
@@ -43,6 +63,29 @@ pub(super) fn reduce_single_inst(
                 } else {
                     emit_const_scalar(out, bb, c as u64, ty, gvn)
                 }
+            } else if matches!(data, ConstData::VecZero) {
+                let key = GvnKey {
+                    op: Opcode::Const as u8,
+                    flags: 0xFF,
+                    aux: u32::MAX,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    ty: ty.0,
+                };
+                if let Some(&existing) = gvn.get(&key) {
+                    stats.gvn_hits += 1;
+                    return existing;
+                }
+                let cid = out.add_const(ConstData::VecZero);
+                let v = out.append_inst(
+                    bb,
+                    InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
+                    ty,
+                    ValueFact::Unknown,
+                );
+                gvn.insert(key, v);
+                v
             } else {
                 let is_sym_addr = matches!(data, ConstData::SymbolAddress { .. });
                 let cid = out.add_const(data);
@@ -53,6 +96,7 @@ pub(super) fn reduce_single_inst(
                         aux: cid.0,
                         a: 0,
                         b: 0,
+                        c: 0,
                         ty: ty.0,
                     };
                     if let Some(&existing) = gvn.get(&key) {
@@ -83,14 +127,20 @@ pub(super) fn reduce_single_inst(
             let base = resolve_val(val_map, ValueId(rec.a));
             let brec = out.inst(base);
             if (brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords) && rec.aux <= 1 {
-                stats.aggregates_folded += 1;
-                return ValueId(if rec.aux == 0 { brec.a } else { brec.b });
+                let chosen = ValueId(if rec.aux == 0 { brec.a } else { brec.b });
+                if let Some(coerced) = coerce_extracted_value(out, bb, chosen, ty, gvn, stats) {
+                    stats.aggregates_folded += 1;
+                    return coerced;
+                }
             }
             if brec.op == Opcode::MakeAggregate {
                 let fields = out.extra_slice(brec.a, brec.b);
-                if let Some(&raw) = fields.get(rec.aux as usize) {
+                if let Some(&raw) = fields.get(rec.aux as usize)
+                    && let Some(coerced) =
+                        coerce_extracted_value(out, bb, ValueId(raw), ty, gvn, stats)
+                {
                     stats.aggregates_folded += 1;
-                    return ValueId(raw);
+                    return coerced;
                 }
             }
             if brec.op == Opcode::UpdateField {
@@ -196,11 +246,13 @@ pub(super) fn reduce_single_inst(
             }
             // Fold `Discriminant(non_null_niche_enum)` (e.g. `Option<&u8>` from `.rodata`
             // `Const(SymbolAddress)` or `NonNull` value where 0 is the sole niche variant)!
+            // L51: Never assume `NonNull` for a weak undefined extern symbol with zero addend!
             let base_is_nonnull = out.fact(base) == ValueFact::NonNull
                 || (out.inst(base).op == Opcode::Const
                     && matches!(
                         out.consts.get(out.inst(base).aux as usize),
-                        Some(ConstData::SymbolAddress { .. })
+                        Some(ConstData::SymbolAddress { symbol, addend })
+                            if !(*addend == 0 && out.is_weak_extern_symbol(*symbol))
                     ));
             if base_is_nonnull {
                 let base_ty = out.ty(base);
@@ -265,12 +317,17 @@ pub(super) fn reduce_single_inst(
                     && out.types.size_align(ty).is_some_and(|sa| sa.size == 8)
                 {
                     let cid = out.add_const(ConstData::SymbolAddress { symbol, addend });
+                    let pfact = if addend == 0 && out.is_weak_extern_symbol(symbol) {
+                        ValueFact::Unknown
+                    } else {
+                        ValueFact::NonNull
+                    };
                     stats.variants_folded += 1;
                     return out.append_inst(
                         bb,
                         InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                         ty,
-                        ValueFact::NonNull,
+                        pfact,
                     );
                 }
             }
@@ -709,13 +766,19 @@ pub(super) fn reduce_single_inst(
                                 {
                                     stats.constants_folded += 1;
                                     let c_val = emit_const_scalar(out, bb, new_rhs, ty, gvn);
-                                    let nrec = InstRec::new(
+                                    let mut nrec = InstRec::new(
                                         Opcode::BinOp,
                                         AliasDomain::NONE,
                                         encode_binop(op),
                                         lrec.a,
                                         c_val.0,
                                     );
+                                    if matches!(
+                                        op,
+                                        BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem
+                                    ) {
+                                        nrec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+                                    }
                                     return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                                 }
                                 _ => {}
@@ -935,12 +998,50 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     BinaryOp::BitAnd => {
+                        // P6: Fold redundant `x & mask` when `x` is already proven to have zero
+                        // bits outside `mask` (via `UnsignedRange`, `KnownBits`, prior `BitAnd`,
+                        // or unsigned zero-extending `Cast(IntToInt)`).
+                        let redundant_mask = if out.same_bank_and_scalar_width(ty, out.ty(l)) {
+                            let by_fact = match out.fact(l) {
+                                ValueFact::UnsignedRange { max, .. } => {
+                                    (rc & rc.wrapping_add(1)) == 0 && max <= rc
+                                }
+                                _ => false,
+                            };
+                            let by_cast = {
+                                let lrec = out.inst(l);
+                                lrec.op == Opcode::Cast
+                                    && decode_cast(lrec.aux) == CastKind::IntToInt
+                                    && out
+                                        .scalar_int_info(out.ty(ValueId(lrec.a)))
+                                        .is_some_and(|(sb, signed)| {
+                                            !signed
+                                                && sb > 0
+                                                && sb < 64
+                                                && (((1u64 << sb) - 1) & !rc) == 0
+                                        })
+                            };
+                            by_fact || by_cast
+                        } else {
+                            false
+                        };
+                        if redundant_mask {
+                            stats.constants_folded += 1;
+                            return l;
+                        }
                         let lrec = out.inst(l);
                         if lrec.op == Opcode::BinOp
                             && decode_binop(lrec.aux) == BinaryOp::BitAnd
                             && let Some(prev_c) = const_scalar_of(out, ValueId(lrec.b))
                         {
-                            let mask_val = emit_const_scalar(out, bb, prev_c & rc, ty, gvn);
+                            let combined = prev_c & rc;
+                            if combined == prev_c
+                                && out.same_bank_and_scalar_width(ty, out.ty(l))
+                            {
+                                stats.constants_folded += 1;
+                                return l;
+                            }
+                            let mask_val = emit_const_scalar(out, bb, combined, ty, gvn);
                             let nrec = InstRec::new(
                                 Opcode::BinOp,
                                 AliasDomain::NONE,
@@ -1220,6 +1321,70 @@ pub(super) fn reduce_single_inst(
                     _ => {}
                 }
             }
+            // A4 (`rust-semantics.md`):
+            // - `Offset(p, 0) -> p`
+            // - `Eq/Ne(Offset(p, a), Offset(p, b)) -> Eq/Ne(a, b)` ONLY when both have identical base `p`
+            //   and known NON-ZERO element stride (`elem_size > 0`, NEVER for ZST `elem_size == 0`!)
+            // - `ShlUnchecked(x, s & (bits - 1))` / `ShrUnchecked(x, s & (bits - 1))` -> strip mask
+            if op == BinaryOp::Offset && const_scalar_of(out, r) == Some(0) {
+                stats.constants_folded += 1;
+                return l;
+            }
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                let lrec = out.inst(l);
+                let rrec = out.inst(r);
+                if lrec.op == Opcode::BinOp
+                    && rrec.op == Opcode::BinOp
+                    && decode_binop(lrec.aux) == BinaryOp::Offset
+                    && decode_binop(rrec.aux) == BinaryOp::Offset
+                    && lrec.a == rrec.a
+                    && out.ty(ValueId(lrec.b)) == out.ty(ValueId(rrec.b))
+                {
+                    let base_ty = out.ty(ValueId(lrec.a));
+                    let elem_size = match out.types.shape(base_ty) {
+                        TypeShape::RawPointer { pointee, .. }
+                        | TypeShape::Reference { pointee, .. }
+                        | TypeShape::PlaceAddress { pointee } => {
+                            out.types.size_align(*pointee).map(|sa| sa.size)
+                        }
+                        _ => None,
+                    };
+                    // STRICT ZST GUARD: For ZST (`elem_size == 0`), `p.add(1) == p.add(2)` is true;
+                    // NEVER fold to `1 == 2`!
+                    if elem_size.is_some_and(|sz| sz > 0) {
+                        let cmp_rec = InstRec::new(
+                            Opcode::BinOp,
+                            AliasDomain::NONE,
+                            encode_binop(op),
+                            lrec.b,
+                            rrec.b,
+                        );
+                        stats.constants_folded += 1;
+                        return emit_gvn_inst(out, bb, cmp_rec, ty, fact, gvn, stats);
+                    }
+                }
+            }
+            if matches!(op, BinaryOp::ShlUnchecked | BinaryOp::ShrUnchecked)
+                && let Some((bits, _)) = out.scalar_int_info(ty)
+                && bits.is_power_of_two()
+            {
+                let rrec = out.inst(r);
+                if rrec.op == Opcode::BinOp
+                    && decode_binop(rrec.aux) == BinaryOp::BitAnd
+                    && const_scalar_of(out, ValueId(rrec.b)) == Some(u64::from(bits - 1))
+                {
+                    let mut nrec = InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(op),
+                        l.0,
+                        rrec.a,
+                    );
+                    nrec.flags = rec.flags;
+                    stats.constants_folded += 1;
+                    return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                }
+            }
             // Modular cancellation identities (100% sound in two's-complement integer arithmetic!):
             // `(x + y) - x -> y`, `(y + x) - x -> y`, `x - (x - y) -> y`, `(x - y) + y -> x`!
             // Directly folds `SliceLen(&buf[i..i + 32]) = (i + 32) - i -> 32`, crushing chunk BCE!
@@ -1331,8 +1496,12 @@ pub(super) fn reduce_single_inst(
                 return if cv != 0 { t } else { e };
             }
             // Fold `Select(bool_c, 1, 0) -> bool_c` and `Select(bool_c, 0, 1) -> !bool_c`!
-            // Eliminates 18B `xor+mov+cmp+mov+cmov` in favor of 7B `cmp+setcc`!
-            if is_zero_or_one_val(out, c)
+            // L3: Require scalar integer/bool result type (never Cast(IntToInt) to Float!)
+            // and never invert IEEE-754 float comparisons (NaN breaks `!(a < b) == (a >= b)`).
+            let dst_is_int_or_bool = out.scalar_int_info(ty).is_some()
+                || matches!(out.types.shape(ty), TypeShape::Bool);
+            if dst_is_int_or_bool
+                && is_zero_or_one_val(out, c)
                 && let (Some(tc), Some(ec)) = (const_scalar_of(out, t), const_scalar_of(out, e))
             {
                 if tc == 1 && ec == 0 {
@@ -1351,7 +1520,10 @@ pub(super) fn reduce_single_inst(
                 }
                 if tc == 0 && ec == 1 {
                     let crec = out.inst(c);
+                    let cmp_is_float = crec.op == Opcode::BinOp
+                        && matches!(out.types.shape(out.ty(ValueId(crec.a))), TypeShape::Float { .. });
                     if crec.op == Opcode::BinOp
+                        && !cmp_is_float
                         && let Some(inv_op) = match decode_binop(crec.aux) {
                             BinaryOp::Eq => Some(BinaryOp::Ne),
                             BinaryOp::Ne => Some(BinaryOp::Eq),
@@ -1428,13 +1600,73 @@ pub(super) fn reduce_single_inst(
                 stats.loads_forwarded += 1;
                 return cached.val;
             }
+            // Stage 2b: Same-width Bank-1 `TypeShape::Simd` bit-compatible forwarding
+            // (e.g. store `__m256i`, load `i8x32` at the exact same `(norm_base, norm_off)`).
+            if let Some(bits) = out.vec_width_bits(ty) {
+                if let Some(cval) = mem_cache.iter().find_map(|(ckey, cached)| {
+                    (ckey.base == norm_base
+                        && ckey.offset == norm_off
+                        && out.vec_width_bits(out.ty(cached.val)) == Some(bits))
+                    .then_some(cached.val)
+                }) {
+                    stats.loads_forwarded += 1;
+                    if out.ty(cval) == ty {
+                        return cval;
+                    }
+                    let nrec = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                        cval.0,
+                        0,
+                    );
+                    return emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats);
+                }
+            }
+            // Stage 2c: Vector-to-scalar Lane-0 forwarding (`Store(Vec128/Vec256) -> Load(scalar at +0)`).
+            // Eliminates XMM -> stack -> GPR/float STLF stalls (e.g. `half` F16C transmute extract).
+            let is_extractable_scalar = out
+                .scalar_int_info(ty)
+                .is_some_and(|(bits, _)| bits <= 64)
+                || matches!(out.types.shape(ty), TypeShape::Float { bits: 32 | 64 });
+            if is_extractable_scalar {
+                let has_avx2 = out.target_features.has_avx2();
+                if let Some(cval) = mem_cache.iter().find_map(|(ckey, cached)| {
+                    (ckey.base == norm_base
+                        && ckey.offset == norm_off
+                        && match out.vec_width_bits(out.ty(cached.val)) {
+                            Some(128) => true,
+                            Some(256) => has_avx2,
+                            _ => false,
+                        })
+                    .then_some(cached.val)
+                }) {
+                    stats.loads_forwarded += 1;
+                    let crec = out.inst(cval);
+                    if crec.op == Opcode::VecUnary
+                        && kfrc_cfg_ir::ir::decode_simd_op(crec.aux)
+                            == kfrc_body::Simd128Op::ScalarToVecZero
+                        && out.ty(ValueId(crec.a)) == ty
+                    {
+                        return ValueId(crec.a);
+                    }
+                    let nrec = InstRec::new(
+                        Opcode::VecUnary,
+                        AliasDomain::NONE,
+                        kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::ExtractLane0),
+                        cval.0,
+                        0,
+                    );
+                    return emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats);
+                }
+            }
             // Sub-word & width-combining load forwarding (little-endian x86-64):
             // 1) Extract narrow scalar (`1/2/4`B) from wider cached constant OR non-constant scalar
             //    store at the same normalized base (with zero-cost unpacking of `lo32 | (hi32 << 32)`!).
             // 2) Combine two contiguous cached 4-byte scalar stores into an 8-byte load
             //    (`zext(lo32) | (zext(hi32) << 32)`), eliminating 20-cycle STLF stalls on `[u32; 4]`
             //    copies (e.g. `adler2::U32X4`)!
-            if let Some((bits, is_signed)) = out.scalar_int_info(ty)
+            if let Some((bits, _is_signed)) = out.scalar_int_info(ty)
                 && bits <= 64
             {
                 let load_bytes = bits.div_ceil(8) as u32;
@@ -1546,16 +1778,13 @@ pub(super) fn reduce_single_inst(
                                 if out.ty(picked) == ty {
                                     return picked;
                                 }
-                                let mut crec = InstRec::new(
+                                let crec = InstRec::new(
                                     Opcode::Cast,
                                     AliasDomain::NONE,
                                     kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
                                     picked.0,
                                     0,
                                 );
-                                if is_signed {
-                                    crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                                }
                                 return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
                             }
                         }
@@ -1593,16 +1822,13 @@ pub(super) fn reduce_single_inst(
                         );
                         emit_gvn_inst(out, bb, srec, u64_ty, ValueFact::Unknown, gvn, stats)
                     };
-                    let mut crec = InstRec::new(
+                    let crec = InstRec::new(
                         Opcode::Cast,
                         AliasDomain::NONE,
                         kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
                         shifted.0,
                         0,
                     );
-                    if is_signed {
-                        crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                    }
                     stats.loads_forwarded += 1;
                     return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
                 }
@@ -1729,8 +1955,11 @@ pub(super) fn reduce_single_inst(
                     }
                 }
             }
-            let addr_dom = out.inst(addr).alias;
-            let reader_dom = if rec.alias.is_none() || addr_dom == AliasDomain::SHARED_UNKNOWN {
+            let addr_dom = out.value_ptr_alias(addr);
+            let reader_dom = if rec.alias.is_none()
+                || addr_dom == AliasDomain::SHARED_UNKNOWN
+                || out.inst(addr).op == Opcode::Load
+            {
                 AliasDomain::SHARED_UNKNOWN
             } else {
                 rec.alias
@@ -1756,9 +1985,12 @@ pub(super) fn reduce_single_inst(
             let addr = resolve_val(val_map, ValueId(rec.a));
             let val = resolve_val(val_map, ValueId(rec.b));
             // Storing a pointer value into memory escapes its pointed-to domain!
-            cur_escape.mark_escaped(out.inst(val).alias);
-            let addr_dom = out.inst(addr).alias;
-            let writer_dom = if rec.alias.is_none() || addr_dom == AliasDomain::SHARED_UNKNOWN {
+            cur_escape.mark_escaped(out.value_ptr_alias(val));
+            let addr_dom = out.value_ptr_alias(addr);
+            let writer_dom = if rec.alias.is_none()
+                || addr_dom == AliasDomain::SHARED_UNKNOWN
+                || out.inst(addr).op == Opcode::Load
+            {
                 AliasDomain::SHARED_UNKNOWN
             } else {
                 rec.alias
@@ -1802,7 +2034,7 @@ pub(super) fn reduce_single_inst(
         Opcode::Escape => {
             let ptr = resolve_val(val_map, ValueId(rec.a));
             cur_escape.mark_escaped(rec.alias);
-            cur_escape.mark_escaped(out.inst(ptr).alias);
+            cur_escape.mark_escaped(out.value_ptr_alias(ptr));
             let nrec = InstRec::new(Opcode::Escape, rec.alias, rec.aux, ptr.0, 0);
             out.append_inst(bb, nrec, ty, fact)
         }
@@ -1824,18 +2056,55 @@ pub(super) fn reduce_single_inst(
             )
         }
 
-        Opcode::Simd128 => {
-            let mut mapped: Vec<u32> = input
-                .extra_slice(rec.a, rec.b)
-                .iter()
-                .map(|&raw| resolve_val(val_map, ValueId(raw)).0)
-                .collect();
-            let sop = kfrc_cfg_ir::ir::decode_simd128(rec.aux);
-            // Algebraic fold: `Bitmask8(CmpLtS8(x, 0))` / `Bitmask8(CmpGtS8(0, x))` -> `Bitmask8(x)`!
-            // Both produce 0xFF iff bit 7 (MSB) of each byte lane is set, which is literally what
-            // `pmovmskb` (`Bitmask8`) already extracts directly!
-            if sop == kfrc_body::Simd128Op::Bitmask8 && mapped.len() == 1 {
-                let mut cur = ValueId(mapped[0]);
+        Opcode::VecUnary => {
+            let mut src = resolve_val(val_map, ValueId(rec.a));
+            let sop = kfrc_cfg_ir::ir::decode_simd_op(rec.aux);
+            if sop == kfrc_body::Simd128Op::ExtractLane0 {
+                let srec = out.inst(src);
+                if srec.op == Opcode::VecUnary
+                    && kfrc_cfg_ir::ir::decode_simd_op(srec.aux)
+                        == kfrc_body::Simd128Op::ScalarToVecZero
+                    && out.ty(ValueId(srec.a)) == ty
+                {
+                    stats.constants_folded += 1;
+                    return ValueId(srec.a);
+                }
+                if srec.op == Opcode::Const {
+                    match out.consts.get(srec.aux as usize) {
+                        Some(ConstData::VecZero) => {
+                            stats.constants_folded += 1;
+                            return emit_const_scalar(out, bb, 0, ty, gvn);
+                        }
+                        Some(&ConstData::Scalar(c))
+                            if out.scalar_int_info(ty).is_some_and(|(b, _)| b <= 64) =>
+                        {
+                            let (bits, _) = out.scalar_int_info(ty).unwrap();
+                            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                            stats.constants_folded += 1;
+                            return emit_const_scalar(out, bb, (c as u64) & mask, ty, gvn);
+                        }
+                        _ => {}
+                    }
+                }
+            } else if sop == kfrc_body::Simd128Op::ScalarToVecZero {
+                let srec = out.inst(src);
+                if srec.op == Opcode::Const
+                    && matches!(out.consts.get(srec.aux as usize), Some(ConstData::Scalar(0)))
+                {
+                    let zcid = out.add_const(ConstData::VecZero);
+                    stats.constants_folded += 1;
+                    return out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
+                        ty,
+                        ValueFact::Unknown,
+                    );
+                }
+            }
+            // Algebraic fold (all widths 128/256/512): `Bitmask8(CmpLtS8(x, 0))` /
+            // `Bitmask8(CmpGtS8(0, x))` -> `Bitmask8(x)`!
+            if sop == kfrc_body::Simd128Op::Bitmask8 {
+                let mut cur = src;
                 for _ in 0..4 {
                     let cr = out.inst(cur);
                     if cr.op == Opcode::Copy
@@ -1850,6 +2119,76 @@ pub(super) fn reduce_single_inst(
                         break;
                     }
                 }
+                let is_zero_rodata_ptr = |f: &Function, mut addr: ValueId, req_bytes: usize| -> bool {
+                    let mut total_off: i64 = 0;
+                    for _ in 0..6 {
+                        if !addr.is_valid() || addr.index() >= f.num_insts() {
+                            return false;
+                        }
+                        let r = f.inst(addr);
+                        match r.op {
+                            Opcode::Copy => addr = ValueId(r.a),
+                            Opcode::Cast
+                                if matches!(
+                                    decode_cast(r.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                ) =>
+                            {
+                                addr = ValueId(r.a);
+                            }
+                            Opcode::FieldAddr => {
+                                total_off = total_off.saturating_add(i64::from(r.aux));
+                                addr = ValueId(r.a);
+                            }
+                            Opcode::SymbolAddr => {
+                                let Some(sym) = f.symbols.get(r.aux as usize) else {
+                                    return false;
+                                };
+                                if total_off < 0 {
+                                    return false;
+                                }
+                                let off = total_off as usize;
+                                return f.data_objects.iter().any(|o| {
+                                    o.symbol == *sym
+                                        && !o.writable
+                                        && !o.thread_local
+                                        && o.relocations.is_empty()
+                                        && off.checked_add(req_bytes).is_some_and(|end| {
+                                            end <= o.bytes.len()
+                                                && o.bytes[off..end].iter().all(|&b| b == 0)
+                                        })
+                                });
+                            }
+                            Opcode::Const => {
+                                let Some(&ConstData::SymbolAddress { symbol, addend }) =
+                                    f.consts.get(r.aux as usize)
+                                else {
+                                    return false;
+                                };
+                                let Some(sym) = f.symbols.get(symbol.index()) else {
+                                    return false;
+                                };
+                                let off_i64 = total_off.saturating_add(addend);
+                                if off_i64 < 0 {
+                                    return false;
+                                }
+                                let off = off_i64 as usize;
+                                return f.data_objects.iter().any(|o| {
+                                    o.symbol == *sym
+                                        && !o.writable
+                                        && !o.thread_local
+                                        && o.relocations.is_empty()
+                                        && off.checked_add(req_bytes).is_some_and(|end| {
+                                            end <= o.bytes.len()
+                                                && o.bytes[off..end].iter().all(|&b| b == 0)
+                                        })
+                                });
+                            }
+                            _ => return false,
+                        }
+                    }
+                    false
+                };
                 let is_zero_vec = |out: &Function, mut v: ValueId| -> bool {
                     for _ in 0..4 {
                         let vr = out.inst(v);
@@ -1866,20 +2205,31 @@ pub(super) fn reduce_single_inst(
                             Opcode::Const => {
                                 return matches!(
                                     out.consts.get(vr.aux as usize),
-                                    Some(ConstData::Scalar(0))
+                                    Some(ConstData::VecZero | ConstData::Scalar(0))
                                 );
                             }
                             Opcode::PackWords => {
                                 return const_scalar_of(out, ValueId(vr.a)) == Some(0)
                                     && const_scalar_of(out, ValueId(vr.b)) == Some(0);
                             }
-                            Opcode::Simd128 => {
-                                let inner = kfrc_cfg_ir::ir::decode_simd128(vr.aux);
+                            Opcode::VecUnary => {
+                                let inner = kfrc_cfg_ir::ir::decode_simd_op(vr.aux);
                                 if inner.splat_bits().is_some() {
-                                    let ops = out.extra_slice(vr.a, vr.b);
-                                    return ops
-                                        .first()
-                                        .is_some_and(|&r| const_scalar_of(out, ValueId(r)) == Some(0));
+                                    return const_scalar_of(out, ValueId(vr.a)) == Some(0);
+                                }
+                                return false;
+                            }
+                            Opcode::VecBinOp => {
+                                let inner = kfrc_cfg_ir::ir::decode_simd_op(vr.aux);
+                                return inner == kfrc_body::Simd128Op::BitXor && vr.a == vr.b;
+                            }
+                            Opcode::Load => {
+                                if let Some(bits) = out.vec_width_bits(out.ty(v)) {
+                                    return is_zero_rodata_ptr(
+                                        out,
+                                        ValueId(vr.a),
+                                        usize::from(bits / 8),
+                                    );
                                 }
                                 return false;
                             }
@@ -1889,45 +2239,95 @@ pub(super) fn reduce_single_inst(
                     false
                 };
                 let cr = out.inst(cur);
-                if cr.op == Opcode::Simd128 {
-                    let inner_op = kfrc_cfg_ir::ir::decode_simd128(cr.aux);
-                    let cops = out.extra_slice(cr.a, cr.b);
-                    if cops.len() == 2 {
-                        if inner_op == kfrc_body::Simd128Op::CmpLtS8
-                            && is_zero_vec(out, ValueId(cops[1]))
-                        {
-                            mapped[0] = cops[0];
-                            stats.constants_folded += 1;
-                        } else if inner_op == kfrc_body::Simd128Op::CmpGtS8
-                            && is_zero_vec(out, ValueId(cops[0]))
-                        {
-                            mapped[0] = cops[1];
-                            stats.constants_folded += 1;
-                        }
+                if cr.op == Opcode::VecBinOp {
+                    let inner_op = kfrc_cfg_ir::ir::decode_simd_op(cr.aux);
+                    if inner_op == kfrc_body::Simd128Op::CmpLtS8
+                        && is_zero_vec(out, ValueId(cr.b))
+                    {
+                        src = ValueId(cr.a);
+                        stats.constants_folded += 1;
+                    } else if inner_op == kfrc_body::Simd128Op::CmpGtS8
+                        && is_zero_vec(out, ValueId(cr.a))
+                    {
+                        src = ValueId(cr.b);
+                        stats.constants_folded += 1;
                     }
                 }
             }
+            // #4 + L13: Derive Bitmask* upper bound from source vector width (`128/256/512 / lane_bits`)!
+            let src_bits = out.vec_width_bits(out.ty(src)).unwrap_or(128);
+            let mask_max = |lane_bits: u16| -> u64 {
+                let lanes = src_bits / lane_bits;
+                if lanes >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << lanes) - 1
+                }
+            };
             let out_fact = match sop {
-                kfrc_body::Simd128Op::Bitmask8 => ValueFact::UnsignedRange { min: 0, max: 0xFFFF },
-                kfrc_body::Simd128Op::Bitmask16 => ValueFact::UnsignedRange { min: 0, max: 0xFF },
-                kfrc_body::Simd128Op::Bitmask32 => ValueFact::UnsignedRange { min: 0, max: 0xF },
-                kfrc_body::Simd128Op::Bitmask64 => ValueFact::UnsignedRange { min: 0, max: 0x3 },
+                kfrc_body::Simd128Op::Bitmask8 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(8),
+                },
+                kfrc_body::Simd128Op::Bitmask16 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(16),
+                },
+                kfrc_body::Simd128Op::Bitmask32 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(32),
+                },
+                kfrc_body::Simd128Op::Bitmask64 => ValueFact::UnsignedRange {
+                    min: 0,
+                    max: mask_max(64),
+                },
                 _ => fact,
             };
-            let (start, len) = out.push_extra(&mapped);
-            out.append_inst(
+            let nrec = InstRec::new(Opcode::VecUnary, AliasDomain::NONE, rec.aux, src.0, 0);
+            emit_gvn_inst(out, bb, nrec, ty, out_fact, gvn, stats)
+        }
+
+        Opcode::VecBinOp => {
+            let lhs = resolve_val(val_map, ValueId(rec.a));
+            let rhs = resolve_val(val_map, ValueId(rec.b));
+            let nrec = InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, rec.aux, lhs.0, rhs.0);
+            emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats)
+        }
+
+        Opcode::VecOp3 => {
+            let ops = input.extra_slice(rec.a, rec.b);
+            let a = resolve_val(val_map, ValueId(ops[0]));
+            let b = resolve_val(val_map, ValueId(ops[1]));
+            let c = resolve_val(val_map, ValueId(ops[2]));
+            let key = GvnKey {
+                op: Opcode::VecOp3 as u8,
+                flags: 0,
+                aux: rec.aux,
+                a: a.0,
+                b: b.0,
+                c: c.0,
+                ty: ty.0,
+            };
+            if let Some(&existing) = gvn.get(&key) {
+                stats.gvn_hits += 1;
+                return existing;
+            }
+            let (start, len) = out.push_extra(&[a.0, b.0, c.0]);
+            let id = out.append_inst(
                 bb,
-                InstRec::new(Opcode::Simd128, AliasDomain::NONE, rec.aux, start, len),
+                InstRec::new(Opcode::VecOp3, AliasDomain::NONE, rec.aux, start, len),
                 ty,
-                out_fact,
-            )
+                fact,
+            );
+            gvn.insert(key, id);
+            id
         }
 
         // --- Generic remapping for all remaining ops ---
         _ => {
             let mut nrec = rec;
             if rec.op.uses_extra_slice() {
-                let mut mapped: Vec<u32> = input
+                let mapped: Vec<u32> = input
                     .extra_slice(rec.a, rec.b)
                     .iter()
                     .map(|&raw| resolve_val(val_map, ValueId(raw)).0)
@@ -2093,8 +2493,8 @@ pub(super) fn reduce_single_inst(
                 } else if rec.op == Opcode::CopyBytes {
                     let dst_dom = mapped
                         .first()
-                        .map(|&r| out.inst(ValueId(r)).alias)
-                        .unwrap_or(AliasDomain::NONE);
+                        .map(|&r| out.ptr_access_alias(ValueId(r)))
+                        .unwrap_or(AliasDomain::SHARED_UNKNOWN);
                     let unescaped_local_dst =
                         dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
                     let w_dom = if unescaped_local_dst {
@@ -2114,6 +2514,14 @@ pub(super) fn reduce_single_inst(
                                     cached.domain,
                                     *cur_escape,
                                 ))
+                    });
+                } else if rec.op == Opcode::HeapFree {
+                    mem_cache.retain(|_, cached| {
+                        !write_may_clobber_read(
+                            AliasDomain::SHARED_UNKNOWN,
+                            cached.domain,
+                            *cur_escape,
+                        )
                     });
                 } else if rec.op == Opcode::IntIntrinsic {
                     // P1-2: Propagate `PathFacts` (`x != 0`) and `ValueFact` non-zero proofs to
@@ -2174,323 +2582,9 @@ pub(super) fn reduce_single_inst(
                             stats.constants_folded += 1;
                         }
                     }
-                } else if rec.op == Opcode::SimdWide {
-                    let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                    // P0-2: Fold 256/512-bit `Bitmask8(CmpGtS8(0, x))` / `Bitmask8(CmpLtS8(x, 0))` -> `Bitmask8(x)`!
-                    // For all 256 `i8` values: `(0 >s x)` iff `(x <s 0)` iff `(x & 0x80) != 0` — exact MSB identity!
-                    if sop == kfrc_body::Simd128Op::Bitmask8 && mapped.len() == 1 {
-                        let resolve_local_slot = |f: &Function, mut v: ValueId| -> Option<u32> {
-                            for _ in 0..6 {
-                                if !v.is_valid() || v.index() >= f.insts.len() {
-                                    return None;
-                                }
-                                let r = f.inst(v);
-                                match r.op {
-                                    Opcode::SlotAddr => return Some(r.aux),
-                                    Opcode::Copy => v = ValueId(r.a),
-                                    Opcode::Cast
-                                        if matches!(
-                                            decode_cast(r.aux),
-                                            CastKind::PtrToPtr | CastKind::Transmute
-                                        ) =>
-                                    {
-                                        v = ValueId(r.a);
-                                    }
-                                    Opcode::FieldAddr if r.aux == 0 => v = ValueId(r.a),
-                                    _ => return None,
-                                }
-                            }
-                            None
-                        };
-                        let is_zero_rodata_ptr = |f: &Function, mut addr: ValueId, req_bytes: usize| -> bool {
-                            let mut total_off: i64 = 0;
-                            for _ in 0..6 {
-                                if !addr.is_valid() || addr.index() >= f.insts.len() {
-                                    return false;
-                                }
-                                let r = f.inst(addr);
-                                match r.op {
-                                    Opcode::Copy => addr = ValueId(r.a),
-                                    Opcode::Cast
-                                        if matches!(
-                                            decode_cast(r.aux),
-                                            CastKind::PtrToPtr | CastKind::Transmute
-                                        ) =>
-                                    {
-                                        addr = ValueId(r.a);
-                                    }
-                                    Opcode::FieldAddr => {
-                                        total_off = total_off.saturating_add(i64::from(r.aux));
-                                        addr = ValueId(r.a);
-                                    }
-                                    Opcode::SymbolAddr => {
-                                        let Some(sym) = f.symbols.get(r.aux as usize) else {
-                                            return false;
-                                        };
-                                        if total_off < 0 {
-                                            return false;
-                                        }
-                                        let off = total_off as usize;
-                                        return f.data_objects.iter().any(|o| {
-                                            o.symbol == *sym
-                                                && !o.writable
-                                                && !o.thread_local
-                                                && o.relocations.is_empty()
-                                                && off.checked_add(req_bytes).is_some_and(|end| {
-                                                    end <= o.bytes.len()
-                                                        && o.bytes[off..end].iter().all(|&b| b == 0)
-                                                })
-                                        });
-                                    }
-                                    Opcode::Const => {
-                                        let Some(&ConstData::SymbolAddress { symbol, addend }) =
-                                            f.consts.get(r.aux as usize)
-                                        else {
-                                            return false;
-                                        };
-                                        let Some(sym) = f.symbols.get(symbol.index()) else {
-                                            return false;
-                                        };
-                                        let off_i64 = total_off.saturating_add(addend);
-                                        if off_i64 < 0 {
-                                            return false;
-                                        }
-                                        let off = off_i64 as usize;
-                                        return f.data_objects.iter().any(|o| {
-                                            o.symbol == *sym
-                                                && !o.writable
-                                                && !o.thread_local
-                                                && o.relocations.is_empty()
-                                                && off.checked_add(req_bytes).is_some_and(|end| {
-                                                    end <= o.bytes.len()
-                                                        && o.bytes[off..end].iter().all(|&b| b == 0)
-                                                })
-                                        });
-                                    }
-                                    _ => return false,
-                                }
-                            }
-                            false
-                        };
-                        let req_bytes = if is_512 { 64usize } else { 32usize };
-                        let is_zero_wide_at = |f: &Function, bb_insts: &[ValueId], before_idx: usize, ptr_v: ValueId| -> bool {
-                            if is_zero_rodata_ptr(f, ptr_v, req_bytes) {
-                                return true;
-                            }
-                            let Some(z_slot) = resolve_local_slot(f, ptr_v) else {
-                                return false;
-                            };
-                            if f.slots.get(z_slot as usize).is_none_or(|s| s.size != req_bytes as u32) {
-                                return false;
-                            }
-                            let mut steps = 0usize;
-                            for &pv in bb_insts[..before_idx].iter().rev() {
-                                steps += 1;
-                                if steps > 24 {
-                                    break;
-                                }
-                                let pr = f.inst(pv);
-                                if pr.is_dead() {
-                                    continue;
-                                }
-                                match pr.op {
-                                    Opcode::SimdWide => {
-                                        let (p512, psop) = kfrc_cfg_ir::ir::decode_simd_wide(pr.aux);
-                                        if psop.is_bitmask() {
-                                            continue;
-                                        }
-                                        let pops = f.extra_slice(pr.a, pr.b);
-                                        if let Some(&pdst) = pops.first()
-                                            && resolve_local_slot(f, ValueId(pdst)) == Some(z_slot)
-                                        {
-                                            if p512 != is_512 {
-                                                return false;
-                                            }
-                                            if psop.splat_bits().is_some() && pops.len() >= 2 {
-                                                return const_scalar_of(f, ValueId(pops[1])) == Some(0);
-                                            }
-                                            if psop == kfrc_body::Simd128Op::BitXor
-                                                && pops.len() >= 3
-                                                && pops[1] == pops[2]
-                                            {
-                                                return true;
-                                            }
-                                            return false;
-                                        }
-                                    }
-                                    Opcode::CopyBytes => {
-                                        let pops = f.extra_slice(pr.a, pr.b);
-                                        if pops.len() >= 3
-                                            && resolve_local_slot(f, ValueId(pops[0])) == Some(z_slot)
-                                        {
-                                            let c_ok = const_scalar_of(f, ValueId(pops[2]))
-                                                .and_then(|c| c.checked_mul(u64::from(pr.aux)))
-                                                == Some(req_bytes as u64);
-                                            return c_ok && is_zero_rodata_ptr(f, ValueId(pops[1]), req_bytes);
-                                        }
-                                    }
-                                    Opcode::Store => {
-                                        if resolve_local_slot(f, ValueId(pr.a)) == Some(z_slot) {
-                                            return false;
-                                        }
-                                    }
-                                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
-                                        return false;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            false
-                        };
-                        if let Some(cmp_slot) = resolve_local_slot(out, ValueId(mapped[0]))
-                            && out
-                                .slots
-                                .get(cmp_slot as usize)
-                                .is_some_and(|s| s.size == req_bytes as u32)
-                        {
-                            let bb_insts = &out.blocks[bb.index()].insts;
-                            let mut found_replacement: Option<u32> = None;
-                            let mut steps = 0usize;
-                            for (rev_off, &pv) in bb_insts.iter().enumerate().rev() {
-                                steps += 1;
-                                if steps > 24 {
-                                    break;
-                                }
-                                let pr = out.inst(pv);
-                                if pr.is_dead() {
-                                    continue;
-                                }
-                                match pr.op {
-                                    Opcode::SimdWide => {
-                                        let (p512, psop) = kfrc_cfg_ir::ir::decode_simd_wide(pr.aux);
-                                        if psop.is_bitmask() {
-                                            continue;
-                                        }
-                                        let pops = out.extra_slice(pr.a, pr.b);
-                                        if let Some(&pdst) = pops.first()
-                                            && resolve_local_slot(out, ValueId(pdst)) == Some(cmp_slot)
-                                        {
-                                            if p512 == is_512 && pops.len() == 3 {
-                                                let cand_x = if psop == kfrc_body::Simd128Op::CmpGtS8
-                                                    && is_zero_wide_at(out, bb_insts, rev_off, ValueId(pops[1]))
-                                                {
-                                                    Some(pops[2])
-                                                } else if psop == kfrc_body::Simd128Op::CmpLtS8
-                                                    && is_zero_wide_at(out, bb_insts, rev_off, ValueId(pops[2]))
-                                                {
-                                                    Some(pops[1])
-                                                } else {
-                                                    None
-                                                };
-                                                if let Some(x_raw) = cand_x {
-                                                    // Verify `x_raw` was not clobbered between `rev_off` and now.
-                                                    let x_slot = resolve_local_slot(out, ValueId(x_raw));
-                                                    let x_safe = bb_insts[rev_off + 1..].iter().all(|&mv| {
-                                                        let mr = out.inst(mv);
-                                                        if mr.is_dead() {
-                                                            return true;
-                                                        }
-                                                        match mr.op {
-                                                            Opcode::SimdWide => {
-                                                                let (_, msop) =
-                                                                    kfrc_cfg_ir::ir::decode_simd_wide(mr.aux);
-                                                                if msop.is_bitmask() {
-                                                                    return true;
-                                                                }
-                                                                let mops = out.extra_slice(mr.a, mr.b);
-                                                                match (x_slot, mops.first().and_then(|&d| resolve_local_slot(out, ValueId(d)))) {
-                                                                    (Some(xs), Some(ds)) => xs != ds,
-                                                                    _ => false,
-                                                                }
-                                                            }
-                                                            Opcode::CopyBytes => {
-                                                                let mops = out.extra_slice(mr.a, mr.b);
-                                                                match (x_slot, mops.first().and_then(|&d| resolve_local_slot(out, ValueId(d)))) {
-                                                                    (Some(xs), Some(ds)) => xs != ds,
-                                                                    _ => false,
-                                                                }
-                                                            }
-                                                            Opcode::Store => {
-                                                                match (x_slot, resolve_local_slot(out, ValueId(mr.a))) {
-                                                                    (Some(xs), Some(ds)) => xs != ds,
-                                                                    _ => false,
-                                                                }
-                                                            }
-                                                            Opcode::Call
-                                                            | Opcode::CallIndirect
-                                                            | Opcode::InlineAsm => false,
-                                                            _ => true,
-                                                        }
-                                                    });
-                                                    if x_safe {
-                                                        found_replacement = Some(x_raw);
-                                                    }
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    Opcode::CopyBytes => {
-                                        let pops = out.extra_slice(pr.a, pr.b);
-                                        if pops.first().and_then(|&d| resolve_local_slot(out, ValueId(d)))
-                                            == Some(cmp_slot)
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Opcode::Store => {
-                                        if resolve_local_slot(out, ValueId(pr.a)) == Some(cmp_slot) {
-                                            break;
-                                        }
-                                    }
-                                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
-                                        break;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(x_raw) = found_replacement {
-                                mapped[0] = x_raw;
-                                let (new_start, new_len) = out.push_extra(&mapped);
-                                nrec.a = new_start;
-                                nrec.b = new_len;
-                                stats.constants_folded += 1;
-                            }
-                        }
-                    }
-                    if !sop.is_bitmask() {
-                        let dst_dom = mapped
-                            .first()
-                            .map(|&r| out.inst(ValueId(r)).alias)
-                            .unwrap_or(AliasDomain::NONE);
-                        let w_dom = if rec.alias.is_none() {
-                            AliasDomain::SHARED_UNKNOWN
-                        } else {
-                            rec.alias
-                        };
-                        mem_cache.retain(|_, cached| {
-                            !write_may_clobber_read(w_dom, cached.domain, *cur_escape)
-                                && (dst_dom.is_none()
-                                    || !write_may_clobber_read(
-                                        dst_dom,
-                                        cached.domain,
-                                        *cur_escape,
-                                    ))
-                        });
-                    }
                 }
                 let out_fact = if rec.op == Opcode::MakeVariant {
                     ValueFact::KnownVariant(rec.aux)
-                } else if rec.op == Opcode::SimdWide {
-                    let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                    if sop == kfrc_body::Simd128Op::Bitmask8 && !is_512 {
-                        ValueFact::UnsignedRange {
-                            min: 0,
-                            max: u64::from(u32::MAX),
-                        }
-                    } else {
-                        fact
-                    }
                 } else if rec.op == Opcode::Call && fact == ValueFact::Unknown {
                     let csym = &out.callees[nrec.aux as usize].symbol;
                     callees
@@ -2541,13 +2635,21 @@ pub(super) fn reduce_single_inst(
                         let mut cur = base;
                         for _ in 0..6 {
                             let crec = out.inst(cur);
-                            if crec.op == Opcode::Copy
-                                || (crec.op == Opcode::Cast
-                                    && matches!(
-                                        decode_cast(crec.aux),
-                                        CastKind::PtrToPtr | CastKind::Transmute
-                                    ))
+                            if crec.op == Opcode::Copy {
+                                if out.vec_width_bits(out.ty(ValueId(crec.a))).is_some() {
+                                    break;
+                                }
+                                cur = ValueId(crec.a);
+                            } else if crec.op == Opcode::Cast
+                                && matches!(
+                                    decode_cast(crec.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                )
                             {
+                                // Stage 2b: Never strip Transmute onto a Bank-1 `Vec*` for GPR ExtractWord!
+                                if out.vec_width_bits(out.ty(ValueId(crec.a))).is_some() {
+                                    break;
+                                }
                                 cur = ValueId(crec.a);
                             } else {
                                 break;
@@ -2557,18 +2659,43 @@ pub(super) fn reduce_single_inst(
                         if (crec.op == Opcode::PackWords || crec.op == Opcode::MakeSlice)
                             && rec.aux <= 1
                         {
-                            stats.aggregates_folded += 1;
-                            return ValueId(if rec.aux == 0 { crec.a } else { crec.b });
+                            let chosen = ValueId(if rec.aux == 0 { crec.a } else { crec.b });
+                            if let Some(coerced) =
+                                coerce_extracted_value(out, bb, chosen, ty, gvn, stats)
+                            {
+                                stats.aggregates_folded += 1;
+                                return coerced;
+                            }
                         }
                         if crec.op == Opcode::MakeAggregate
                             && crec.b == 2
                             && rec.aux <= 1
                         {
+                            // L15: Map `ExtractWord(word_idx)` to a `MakeAggregate` field ONLY
+                            // when the recorded layout confirms exact byte offsets `(0, 8)`.
+                            let agg_ty = out.ty(cur);
+                            let off0 = kfrc_cfg_ir::abi::field_byte_offset_in(
+                                &out.types, agg_ty, None, 0,
+                            );
+                            let off1 = kfrc_cfg_ir::abi::field_byte_offset_in(
+                                &out.types, agg_ty, None, 1,
+                            );
                             let fs = out.extra_slice(crec.a, crec.b);
                             let f0_sz = out.types.size_align(out.ty(ValueId(fs[0]))).map(|s| s.size);
-                            if f0_sz == Some(8) {
+                            let chosen_opt = match (off0, off1) {
+                                (Some(0), Some(8)) => Some(ValueId(fs[rec.aux as usize])),
+                                (Some(8), Some(0)) => Some(ValueId(fs[1 - rec.aux as usize])),
+                                (None, None) if f0_sz == Some(8) => {
+                                    Some(ValueId(fs[rec.aux as usize]))
+                                }
+                                _ => None,
+                            };
+                            if let Some(chosen) = chosen_opt
+                                && let Some(coerced) =
+                                    coerce_extracted_value(out, bb, chosen, ty, gvn, stats)
+                            {
                                 stats.aggregates_folded += 1;
-                                return ValueId(fs[rec.aux as usize]);
+                                return coerced;
                             }
                         }
                         if crec.op == Opcode::Const
@@ -2605,7 +2732,6 @@ pub(super) fn reduce_single_inst(
                     | Opcode::UpdateField
                     | Opcode::MakeSlice
                     | Opcode::HeapAlloc
-                    | Opcode::HeapFree
                     | Opcode::PackWords => {
                         nrec.a = resolve_val(val_map, ValueId(rec.a)).0;
                         nrec.b = resolve_val(val_map, ValueId(rec.b)).0;
@@ -2622,4 +2748,64 @@ pub(super) fn reduce_single_inst(
         }
     }
 }
+
+/// L41-safe scalar/vector coercion helper shared by `Field`/`ExtractWord` folding and
+/// `forward/inline.rs` return paths (C8): preserves register bank and emits an explicit
+/// `Cast(IntToInt)` whenever scalar integer widths differ (e.g. `u64` -> `u32` / `char`).
+pub(super) fn coerce_extracted_value(
+    out: &mut Function,
+    bb: BlockId,
+    chosen: ValueId,
+    dst_ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    stats: &mut ForwardStats,
+) -> Option<ValueId> {
+    let src_ty = out.ty(chosen);
+    if src_ty == dst_ty {
+        return Some(chosen);
+    }
+    let dst_vec = out.vec_width_bits(dst_ty);
+    let src_vec = out.vec_width_bits(src_ty);
+    if dst_vec != src_vec {
+        return None;
+    }
+    let dst_is_float = matches!(out.types.shape(dst_ty), TypeShape::Float { .. });
+    let src_is_float = matches!(out.types.shape(src_ty), TypeShape::Float { .. });
+    if dst_is_float != src_is_float {
+        return None;
+    }
+    if dst_is_float {
+        return (out.types.shape(dst_ty) == out.types.shape(src_ty)).then_some(chosen);
+    }
+    let dst_int = out.scalar_int_info(dst_ty);
+    let src_int = out.scalar_int_info(src_ty);
+    if let (Some((db, _)), Some((sb, _))) = (dst_int, src_int) {
+        if db == sb {
+            return Some(chosen);
+        }
+        if db <= 64 && sb <= 64 {
+            let nrec = InstRec::new(
+                Opcode::Cast,
+                AliasDomain::NONE,
+                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
+                chosen.0,
+                0,
+            );
+            return Some(emit_gvn_inst(
+                out,
+                bb,
+                nrec,
+                dst_ty,
+                ValueFact::Unknown,
+                gvn,
+                stats,
+            ));
+        }
+        return None;
+    }
+    let dst_sz = out.types.size_align(dst_ty).map(|s| s.size);
+    let src_sz = out.types.size_align(src_ty).map(|s| s.size);
+    (dst_sz.is_some() && dst_sz == src_sz).then_some(chosen)
+}
+
 

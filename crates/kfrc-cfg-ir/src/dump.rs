@@ -5,16 +5,16 @@ use std::fmt::Write as _;
 use kfrc_body::TypeOracle as _;
 
 use crate::ir::{
-    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast, decode_unop,
+    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast,
+    decode_simd_op, decode_unop,
 };
 
 pub fn dump_function(func: &Function) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "fn {}({:?}, {:?}, loops={}) -> {} {{",
+        "fn {}({:?}, loops={}) -> {} {{",
         func.symbol,
-        func.stage,
         func.calling_conv,
         func.has_loops,
         func.types.describe(func.return_ty)
@@ -71,6 +71,9 @@ pub fn dump_function(func: &Function) -> String {
                     ConstData::Scalar(c) => {
                         let _ = write!(out, "const {c}");
                     }
+                    ConstData::VecZero => {
+                        let _ = write!(out, "const vec_zero");
+                    }
                     ConstData::ZeroSized => {
                         let _ = write!(out, "const zst");
                     }
@@ -104,6 +107,29 @@ pub fn dump_function(func: &Function) -> String {
                 }
                 Opcode::Select => {
                     let _ = write!(out, "select v{}, v{}, v{}", rec.aux, rec.a, rec.b);
+                }
+                Opcode::VecUnary => {
+                    let _ = write!(out, "vec_unary.{:?} v{}", decode_simd_op(rec.aux), rec.a);
+                }
+                Opcode::VecBinOp => {
+                    let _ = write!(
+                        out,
+                        "vec_binop.{:?} v{}, v{}",
+                        decode_simd_op(rec.aux),
+                        rec.a,
+                        rec.b
+                    );
+                }
+                Opcode::VecOp3 => {
+                    let ops = func.extra_slice(rec.a, rec.b);
+                    let _ = write!(out, "vec_op3.{:?}(", decode_simd_op(rec.aux));
+                    for (i, &op) in ops.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "v{op}");
+                    }
+                    out.push(')');
                 }
                 Opcode::MakeAggregate => {
                     let _ = write!(out, "make_agg(");
@@ -169,10 +195,28 @@ pub fn dump_function(func: &Function) -> String {
                     let _ = write!(out, "bounds_check v{} < v{}", rec.a, rec.b);
                 }
                 Opcode::HeapAlloc => {
-                    let _ = write!(out, "heap_alloc(size=v{}, align=v{}) [{}]", rec.a, rec.b, rec.alias);
+                    let kind = if rec.aux == 1 {
+                        "heap_alloc_zeroed"
+                    } else {
+                        "heap_alloc"
+                    };
+                    let _ = write!(
+                        out,
+                        "{kind}(size=v{}, align=v{}) [{}]",
+                        rec.a, rec.b, rec.alias
+                    );
                 }
                 Opcode::HeapFree => {
-                    let _ = write!(out, "heap_free(v{}, size=v{}) [{}]", rec.a, rec.b, rec.alias);
+                    let ops = func.extra_slice(rec.a, rec.b);
+                    if ops.len() >= 3 {
+                        let _ = write!(
+                            out,
+                            "heap_free(v{}, size=v{}, align=v{}) [{}]",
+                            ops[0], ops[1], ops[2], rec.alias
+                        );
+                    } else {
+                        let _ = write!(out, "heap_free({ops:?}) [{}]", rec.alias);
+                    }
                 }
                 Opcode::Call => {
                     let callee = &func.callees[rec.aux as usize];

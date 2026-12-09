@@ -6,7 +6,7 @@ use kfrc_cfg_ir::ir::{BlockId, ConstData, DomTree, Function, Opcode, ValueFact, 
 
 /// Extract a compile-time `u64` scalar constant from `v` (up to 8 bytes wide).
 pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
-    if !v.is_valid() || v.index() >= func.insts.len() {
+    if !v.is_valid() || v.index() >= func.num_insts() {
         return None;
     }
     if let ValueFact::Const(c) = func.fact(v) {

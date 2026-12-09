@@ -86,7 +86,7 @@ pub struct InMemCrateUnit {
     pub no_inline_symbols: HashSet<String>,
     pub always_inline_symbols: HashSet<String>,
     pub hint_inline_symbols: HashSet<String>,
-    pub target_feature_masks: HashMap<String, u32>,
+    pub target_feature_masks: HashMap<String, kfrc_cfg_ir::TargetFeatureSet>,
     /// Crate-private atomic/volatile/clmul runtime routines belonging to this crate.
     pub runtime_specs: Vec<(String, RuntimeRoutineSpec)>,
     /// True if this crate skipped native codegen under `KFRC_INMEM_LAZY_LIBS=1`.
@@ -146,7 +146,11 @@ fn collect_thin_rodata_dag(
     if obj.binding != DataBinding::Local {
         return true;
     }
-    if obj.writable
+    // Stage 5 (`program-graph.md` §4): ONLY `unnamed_address && !writable && !thread_local`
+    // Local `.rodata` may be copied into a downstream crate; named address-sensitive Local
+    // statics (`!obj.unnamed_address`, e.g. `&up_X`) must NEVER be duplicated!
+    if !obj.unnamed_address
+        || obj.writable
         || obj.thread_local
         || obj.bytes.len() > THIN_IMPORT_INLINE_RODATA_MAX
         || total_bytes.saturating_add(obj.bytes.len()) > THIN_IMPORT_RODATA_BUDGET
@@ -321,11 +325,11 @@ pub fn apply_inmem_thin_import(
                 input.hint_inline_symbols.insert(sym.clone());
             }
         }
-        for (sym, &mask) in &dep.target_feature_masks {
+        for (sym, tf) in &dep.target_feature_masks {
             input
                 .target_feature_masks
                 .entry(sym.clone())
-                .or_insert(mask);
+                .or_insert_with(|| tf.clone());
         }
     }
 
@@ -389,8 +393,11 @@ pub fn apply_inmem_thin_import(
                             if dep.hint_inline_symbols.contains(&hsym) {
                                 input.hint_inline_symbols.insert(hsym.clone());
                             }
-                            if let Some(&mask) = dep.target_feature_masks.get(&hsym) {
-                                input.target_feature_masks.entry(hsym.clone()).or_insert(mask);
+                            if let Some(tf) = dep.target_feature_masks.get(&hsym) {
+                                input
+                                    .target_feature_masks
+                                    .entry(hsym.clone())
+                                    .or_insert_with(|| tf.clone());
                             }
                             input.internal_symbols.insert(hsym.clone());
                             input.work_symbols.push(hsym.clone());
@@ -477,10 +484,18 @@ pub fn merge_whole_program_lto(
             .then_with(|| a.crate_name.cmp(&b.crate_name))
     });
 
-    // 1. Build canonical owner tables for dependency functions and data objects.
-    //    Local binary definitions always win; among deps, Global beats Weak/Discardable.
+    // 1. Build canonical owner tables for dependency functions and data objects following
+    //    strict ELF strong-beats-weak semantics across BOTH local crate and linked dependencies
+    //    (`program-graph.md` §4): `Global` strictly beats `Weak`/`Discardable` for BOTH `Func`
+    //    and `Data`; `Weak` vs `Weak` breaks ties deterministically by `(crate_id, crate_name)`.
+    let local_fn_binding: HashMap<String, CrossCrateBinding> = all_fns
+        .iter()
+        .map(|(s, b)| (s.clone(), *b))
+        .collect();
+    let mut local_weak_fn_overridden: HashSet<String> = HashSet::default();
+    let mut local_weak_data_overridden: HashSet<String> = HashSet::default();
     let mut dep_fn_owner: HashMap<&str, (usize, CrossCrateBinding)> = HashMap::default();
-    let mut dep_data_owner: HashMap<&str, usize> = HashMap::default();
+    let mut dep_data_owner: HashMap<&str, (usize, DataBinding)> = HashMap::default();
     let mut total_dep_fns = 0usize;
 
     for (di, dep) in sorted_deps.iter().enumerate() {
@@ -495,18 +510,30 @@ pub fn merge_whole_program_lto(
             .collect();
         for sym in dep.s_irs.keys() {
             total_dep_fns += 1;
-            if pipeline_input.s_irs.contains_key(sym) {
-                stats.deduped_weak_fns += 1;
-                continue;
-            }
             let bind = binding_map
                 .get(sym.as_str())
                 .copied()
                 .unwrap_or(CrossCrateBinding::Global { hidden: false });
+            let new_is_global = matches!(bind, CrossCrateBinding::Global { .. });
+            if pipeline_input.s_irs.contains_key(sym) {
+                let local_is_global = local_fn_binding
+                    .get(sym)
+                    .is_some_and(|b| matches!(b, CrossCrateBinding::Global { .. }));
+                let local_is_weak = local_fn_binding
+                    .get(sym)
+                    .is_some_and(|b| matches!(b, CrossCrateBinding::Weak { .. }))
+                    || discardable_symbols.contains(sym);
+                if new_is_global && local_is_weak && !local_is_global {
+                    // Strong dependency definition strictly beats local weak definition!
+                    local_weak_fn_overridden.insert(sym.clone());
+                } else {
+                    stats.deduped_weak_fns += 1;
+                    continue;
+                }
+            }
             if let Some(existing) = dep_fn_owner.get_mut(sym.as_str()) {
                 stats.deduped_weak_fns += 1;
                 let existing_is_global = matches!(existing.1, CrossCrateBinding::Global { .. });
-                let new_is_global = matches!(bind, CrossCrateBinding::Global { .. });
                 if new_is_global && !existing_is_global {
                     *existing = (di, bind);
                 }
@@ -514,12 +541,44 @@ pub fn merge_whole_program_lto(
                 dep_fn_owner.insert(sym.as_str(), (di, bind));
             }
         }
-        for sym in dep.all_data.keys() {
-            if all_data.contains_key(sym) {
-                continue;
+        for (sym, dep_obj) in &dep.all_data {
+            let new_is_global = matches!(dep_obj.binding, DataBinding::Global { .. });
+            if let Some(local_obj) = all_data.get(sym) {
+                let local_is_weak = matches!(local_obj.binding, DataBinding::Weak { .. });
+                if new_is_global && local_is_weak {
+                    // Strong dependency data strictly beats local weak data!
+                    local_weak_data_overridden.insert(sym.clone());
+                } else {
+                    continue;
+                }
             }
-            dep_data_owner.entry(sym.as_str()).or_insert(di);
+            if let Some(existing) = dep_data_owner.get_mut(sym.as_str()) {
+                let existing_is_global = matches!(existing.1, DataBinding::Global { .. });
+                if new_is_global && !existing_is_global {
+                    *existing = (di, dep_obj.binding);
+                }
+            } else {
+                dep_data_owner.insert(sym.as_str(), (di, dep_obj.binding));
+            }
         }
+    }
+    // Remove local weak definitions that were overridden by a strong dependency definition.
+    if !local_weak_fn_overridden.is_empty() {
+        for sym in &local_weak_fn_overridden {
+            pipeline_input.s_irs.remove(sym);
+            pipeline_input.summaries.remove(sym);
+            discardable_symbols.remove(sym);
+        }
+        pipeline_input
+            .work_symbols
+            .retain(|s| !local_weak_fn_overridden.contains(s));
+        all_fns.retain(|(s, _)| !local_weak_fn_overridden.contains(s));
+    }
+    if !local_weak_data_overridden.is_empty() {
+        for sym in &local_weak_data_overridden {
+            all_data.remove(sym);
+        }
+        data_order.retain(|s| !local_weak_data_overridden.contains(s));
     }
 
     // Pin all opaque-boundary symbols in roots so they are never internalized or pruned.
@@ -564,7 +623,9 @@ pub fn merge_whole_program_lto(
         for (sym, obj) in &dep.all_data {
             if obj.binding != DataBinding::Local
                 && !dep.rust_private_symbols.contains(sym)
-                && dep_data_owner.get(sym.as_str()) == Some(&di)
+                && dep_data_owner
+                    .get(sym.as_str())
+                    .is_some_and(|&(owner, _)| owner == di)
             {
                 pipeline_input.root_symbols.insert(sym.clone());
                 seed(sym);
@@ -597,7 +658,7 @@ pub fn merge_whole_program_lto(
                     bfs.push(r.target.clone());
                 }
             }
-        } else if let Some(&di) = dep_data_owner.get(sym.as_str())
+        } else if let Some(&(di, _)) = dep_data_owner.get(sym.as_str())
             && let Some(obj) = sorted_deps[di].all_data.get(&sym)
         {
             for r in &obj.relocations {
@@ -616,7 +677,11 @@ pub fn merge_whole_program_lto(
     for (di, dep) in sorted_deps.iter().enumerate() {
         // Merge live data objects in deterministic crate order.
         for dsym in &dep.data_order {
-            if !live_syms.contains(dsym) || dep_data_owner.get(dsym.as_str()) != Some(&di) {
+            if !live_syms.contains(dsym)
+                || !dep_data_owner
+                    .get(dsym.as_str())
+                    .is_some_and(|&(owner, _)| owner == di)
+            {
                 continue;
             }
             if let Some(obj) = dep.all_data.get(dsym) {
@@ -691,10 +756,10 @@ pub fn merge_whole_program_lto(
             if dep.hint_inline_symbols.contains(sym) {
                 pipeline_input.hint_inline_symbols.insert(sym.clone());
             }
-            if let Some(&mask) = dep.target_feature_masks.get(sym) {
+            if let Some(tf) = dep.target_feature_masks.get(sym) {
                 pipeline_input
                     .target_feature_masks
-                    .insert(sym.clone(), mask);
+                    .insert(sym.clone(), tf.clone());
             }
         }
     }
@@ -777,7 +842,7 @@ pub fn freeze_unwritten_statics(
     let mut disqualified: HashSet<String> = HashSet::default();
     for func in s_irs.values() {
         // Track which SSA values directly hold the address of a candidate static.
-        let mut val_sym: Vec<Option<&str>> = vec![None; func.insts.len()];
+        let mut val_sym: Vec<Option<&str>> = vec![None; func.num_insts()];
         let mut any_cand_in_fn = false;
 
         // Propagate static-address provenance to fixpoint (handles arbitrary block order).
@@ -950,7 +1015,7 @@ pub fn freeze_unwritten_statics(
     // frozen `DataObject`s to `func.data_objects` so `path_mem.rs` folds reads to constants!
     let mut downgraded = 0usize;
     for func in s_irs.values_mut() {
-        let mut val_frozen: Vec<Option<String>> = vec![None; func.insts.len()];
+        let mut val_frozen: Vec<Option<String>> = vec![None; func.num_insts()];
         let mut touched_syms: HashSet<String> = HashSet::default();
         loop {
             let mut changed = false;
@@ -1025,7 +1090,7 @@ pub fn freeze_unwritten_statics(
                 if rec.op == Opcode::Load
                     && val_frozen.get(rec.a as usize).is_some_and(Option::is_some)
                 {
-                    func.insts[v.index()].alias = AliasDomain::READONLY_CONST;
+                    func.insts_mut()[v.index()].alias = AliasDomain::READONLY_CONST;
                 } else if rec.op == Opcode::Call
                     && matches!(
                         func.callees.get(rec.aux as usize).and_then(|c| c.atomic_kind),
@@ -1038,14 +1103,14 @@ pub fn freeze_unwritten_statics(
                             .get(args[0] as usize)
                             .is_some_and(Option::is_some)
                     {
-                        func.insts[v.index()] = InstRec::new(
+                        func.insts_mut()[v.index()] = InstRec::new(
                             Opcode::Load,
                             AliasDomain::READONLY_CONST,
                             0,
                             args[0],
                             0,
                         );
-                        func.facts[v.index()] = ValueFact::Unknown;
+                        func.facts_mut()[v.index()] = ValueFact::Unknown;
                         downgraded += 1;
                     }
                 }
@@ -1361,9 +1426,11 @@ mod tests {
                 dep.rust_private_symbols.insert(name.into());
             }
         }
-        // Mark `dep_avx2_leaf` as requiring AVX2 (non-zero mask) so baseline caller must NOT inline it.
+        // Mark `dep_avx2_leaf` as requiring AVX2 so baseline caller must NOT inline it.
+        let mut avx2_tf = kfrc_cfg_ir::TargetFeatureSet::baseline();
+        avx2_tf.enable("avx2");
         dep.target_feature_masks
-            .insert("dep_avx2_leaf".into(), 1 << 6);
+            .insert("dep_avx2_leaf".into(), avx2_tf);
         let dep = Arc::new(dep);
 
         // Binary crate calls `dep_pub_wrap` (baseline) and `dep_avx2_leaf` (baseline -> AVX2!).
@@ -1585,7 +1652,9 @@ mod tests {
             &crate::opt::forward::NoCallees,
             crate::opt::OptConfig::default(),
         );
-        let enc = crate::encode_lowered_function(&opt_reader);
+        let lir_reader = crate::opt::lowering::lower_sir_to_lir(crate::SirFunction::new(opt_reader))
+            .expect("reader should lower to LirFunction");
+        let enc = crate::encode_lowered_function(&lir_reader);
         assert!(
             enc.relocations.is_empty(),
             "expected frozen atomic static load to fold to constant 123, got relocs: {:?}",

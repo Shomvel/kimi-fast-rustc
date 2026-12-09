@@ -1,0 +1,178 @@
+//! Direct x86-64 binary encoder (`MFunc` -> `kfrc_body::EncodedFunction`) and
+//! machine-level reference evaluator (`eval_machine`).
+//!
+//! Organized into 4 focused submodules:
+//! - [`frame`]: frame layout analysis (RBP/RSP/realign/shrink-wrap/shared epilogue) + prologue/epilogue
+//! - [`flags`]: L32 + L45 inter-block backward EFLAGS liveness fixpoint
+//! - [`inst`]: per-instruction `MInst` machine-code emission (`emit_minst`)
+//! - `mod.rs`: `EncodeCtx` + 2-pass `rel8` short-branch relaxation driver (`encode_x86_64`)
+
+mod flags;
+mod frame;
+mod inst;
+
+use kfrc_body::fx_hash::HashMap;
+use kfrc_body::{CodeRelocation, EncodedFunction};
+
+pub use crate::eval::eval_machine;
+use crate::mir::{MFunc, MInst};
+use super::encode_gpr::{emit_mov_rr, emit_nop_padding};
+pub(crate) use super::encode_gpr::phys;
+
+use self::flags::compute_block_flags_live;
+use self::frame::FrameLayout;
+use self::inst::emit_minst;
+
+pub(super) struct EncodeCtx<'a> {
+    pub mfunc: &'a MFunc,
+    pub frame: &'a FrameLayout,
+    pub bytes: Vec<u8>,
+    pub relocations: Vec<CodeRelocation>,
+    pub label_offsets: HashMap<u32, usize>,
+    pub fixups: Vec<(usize, u32, usize, bool)>,
+    pub jump_tables: Vec<(usize, Vec<u32>)>,
+    pub use_long_branch: Vec<bool>,
+    pub branch_idx: usize,
+    pub rets_seen: usize,
+}
+
+/// Encode a register-allocated `MFunc` directly into x86-64 bytes + ELF relocations.
+pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
+    let frame = FrameLayout::analyze(mfunc);
+    let block_flags_live = compute_block_flags_live(mfunc, frame.sw_bb0_insts.as_deref());
+
+    let mut ctx = EncodeCtx {
+        mfunc,
+        frame: &frame,
+        bytes: Vec::with_capacity(mfunc.blocks.len() * 20 + 16),
+        relocations: Vec::new(),
+        label_offsets: HashMap::default(),
+        fixups: Vec::new(),
+        jump_tables: Vec::new(),
+        use_long_branch: vec![false; frame.branch_count],
+        branch_idx: 0,
+        rets_seen: 0,
+    };
+
+    loop {
+        ctx.bytes.clear();
+        ctx.relocations.clear();
+        ctx.label_offsets.clear();
+        ctx.fixups.clear();
+        ctx.jump_tables.clear();
+        ctx.branch_idx = 0;
+        ctx.rets_seen = 0;
+
+        // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
+        if frame.prologue_at_bi.is_none() {
+            frame.emit_prologue_body(mfunc, &mut ctx.bytes);
+        }
+
+        for (bi, block) in mfunc.blocks.iter().enumerate() {
+            if let Some(want_align) = frame.block_want_align[bi] {
+                let rem = ctx.bytes.len() & (want_align - 1);
+                if rem != 0 {
+                    let pad = want_align - rem;
+                    if pad <= 8 || block.loop_depth == frame.max_loop_depth {
+                        emit_nop_padding(&mut ctx.bytes, pad);
+                    }
+                }
+            }
+            ctx.label_offsets.insert(block.label, ctx.bytes.len());
+            if frame.prologue_at_bi == Some(bi) {
+                frame.emit_prologue_body(mfunc, &mut ctx.bytes);
+                if let Some(ref sw) = frame.shrink_wrap {
+                    for &(cs, arg) in &sw.sunk_entry_moves {
+                        emit_mov_rr(&mut ctx.bytes, cs, arg);
+                    }
+                }
+            }
+            let block_insts: &[MInst] = if bi == 0
+                && let Some(ref sw_insts) = frame.sw_bb0_insts
+            {
+                sw_insts
+            } else {
+                &block.insts
+            };
+            let flags_live = &block_flags_live[bi];
+            for (inst_idx, inst) in block_insts.iter().enumerate() {
+                emit_minst(&mut ctx, bi, block.is_cold, inst, flags_live[inst_idx]);
+            }
+        }
+
+        // Patch branch displacements; if any short `rel8` overflows i8, widen it and re-encode!
+        let mut widened = false;
+        for &(patch_off, target_lbl, bidx, is_long) in &ctx.fixups {
+            let Some(&target_off) = ctx.label_offsets.get(&target_lbl) else {
+                panic!(
+                    "kfrc-cfg encode: unresolved branch label {target_lbl:#x} in {}",
+                    mfunc.symbol
+                );
+            };
+            if is_long {
+                let rel = (target_off as isize - (patch_off + 4) as isize) as i32;
+                ctx.bytes[patch_off..patch_off + 4].copy_from_slice(&rel.to_le_bytes());
+            } else {
+                let rel = target_off as isize - (patch_off + 1) as isize;
+                if let Ok(rel8) = i8::try_from(rel) {
+                    ctx.bytes[patch_off] = rel8 as u8;
+                } else {
+                    ctx.use_long_branch[bidx] = true;
+                    widened = true;
+                }
+            }
+        }
+        if !widened {
+            // Emit inline 4-byte-aligned PC-relative jump tables at the tail of `.text` (0 relocs!).
+            for (lea_patch, targets) in &ctx.jump_tables {
+                while (ctx.bytes.len() & 3) != 0 {
+                    ctx.bytes.push(0x90);
+                }
+                let jt_off = ctx.bytes.len();
+                let lea_rel = (jt_off as isize - (*lea_patch + 4) as isize) as i32;
+                ctx.bytes[*lea_patch..*lea_patch + 4].copy_from_slice(&lea_rel.to_le_bytes());
+                for &target_lbl in targets {
+                    let Some(&target_off) = ctx.label_offsets.get(&target_lbl) else {
+                        panic!(
+                            "kfrc-cfg encode: unresolved jump table label {target_lbl:#x} in {}",
+                            mfunc.symbol
+                        );
+                    };
+                    let rel = (target_off as isize - jt_off as isize) as i32;
+                    ctx.bytes.extend_from_slice(&rel.to_le_bytes());
+                }
+            }
+            break;
+        }
+    }
+
+    let has_simd128 = mfunc.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i,
+                MInst::Simd128Xmm { .. } | MInst::LoadXmm128 { .. } | MInst::StoreXmm128 { .. }
+            )
+        })
+    });
+    let align = if mfunc.blocks.first().is_some_and(|b| b.is_cold) {
+        1
+    } else if frame.max_loop_depth > 0 || frame.uses_wide_vec || has_simd128 {
+        fn_align()
+    } else if ctx.bytes.len() <= 32 {
+        4
+    } else {
+        fn_align().min(16)
+    };
+    EncodedFunction {
+        symbol: mfunc.symbol.clone(),
+        bytes: ctx.bytes,
+        align,
+        relocations: ctx.relocations,
+    }
+}
+
+/// Configurable universal function alignment (from `PassEnv::fn_align`, default `32`).
+#[inline]
+fn fn_align() -> u64 {
+    kfrc_cfg_ir::PassEnv::get().fn_align
+}

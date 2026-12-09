@@ -223,21 +223,22 @@ impl<'tcx> Converter<'tcx> {
                     ));
                     return Ok(());
                 }
+                let vec128_id = self.simd_vec128_ty_id();
                 let ms = self.simd_read_chunks_128(args[0], mask, chunks);
                 let ls = self.simd_read_chunks_128(args[1], result, chunks);
                 let rs = self.simd_read_chunks_128(args[2], result, chunks);
                 let mut out = Vec::with_capacity(chunks);
                 for ((m, l), r) in ms.into_iter().zip(ls).zip(rs) {
-                    let diff = self.intrinsic_temp(
-                        self.tcx.types.u128,
+                    let diff = self.intrinsic_temp_id(
+                        vec128_id,
                         Rvalue::Simd128(kfrc_body::Simd128Op::BitXor, vec![l, r]),
                     );
-                    let masked = self.intrinsic_temp(
-                        self.tcx.types.u128,
+                    let masked = self.intrinsic_temp_id(
+                        vec128_id,
                         Rvalue::Simd128(kfrc_body::Simd128Op::BitAnd, vec![m, diff]),
                     );
-                    let chosen = self.intrinsic_temp(
-                        self.tcx.types.u128,
+                    let chosen = self.intrinsic_temp_id(
+                        vec128_id,
                         Rvalue::Simd128(kfrc_body::Simd128Op::BitXor, vec![r, masked]),
                     );
                     out.push(chosen);

@@ -14,7 +14,7 @@
 //!    memory/effect ordering.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::{BinaryOp, FloatIntrinsic};
 use kfrc_cfg_ir::ir::{
@@ -101,10 +101,11 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         | Opcode::FieldAddr
         | Opcode::IndexAddr
         | Opcode::SymbolAddr
-        | Opcode::TlsAddr
         | Opcode::IntIntrinsic
         | Opcode::FloatIntrinsic
-        | Opcode::Simd128
+        | Opcode::VecUnary
+        | Opcode::VecBinOp
+        | Opcode::VecOp3
         | Opcode::ExtractWord
         | Opcode::PackWords => true,
         Opcode::BinOp => {
@@ -122,6 +123,7 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         Opcode::Param
         | Opcode::BlockParam
         | Opcode::Opaque
+        | Opcode::TlsAddr
         | Opcode::Load
         | Opcode::Store
         | Opcode::CopyBytes
@@ -133,7 +135,8 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
         | Opcode::InlineAsm
         | Opcode::HeapAlloc
         | Opcode::HeapFree
-        | Opcode::SimdWide => false,
+        | Opcode::StorageLive
+        | Opcode::StorageDead => false,
     }
 }
 
@@ -185,7 +188,7 @@ fn dom_lca(dom: &DomTree, mut a: BlockId, mut b: BlockId) -> BlockId {
 }
 
 fn sink_constants(func: &mut Function) -> u32 {
-    let nv = func.insts.len();
+    let nv = func.num_insts();
     if nv == 0 {
         return 0;
     }
@@ -227,7 +230,13 @@ fn sink_constants(func: &mut Function) -> u32 {
         if !dom.dominates(orig_bb, target) {
             continue;
         }
-        if func.blocks[target.index()].loop_depth > func.blocks[orig_bb.index()].loop_depth {
+        let def_cold = func.blocks[orig_bb.index()].is_cold;
+        let target_cold = func.blocks[target.index()].is_cold;
+        // Never sink from outside a loop into a hot loop; sinking from a hot block into a cold
+        // panic/error block is always a win (absorbs old `abi::sink_single_use_constants`).
+        if func.blocks[target.index()].loop_depth > func.blocks[orig_bb.index()].loop_depth
+            && (def_cold || !target_cold)
+        {
             continue;
         }
         // Remove from `orig_bb` and insert before first use in `target` (or at end of `target`).
@@ -321,7 +330,7 @@ fn sink_constants(func: &mut Function) -> u32 {
 }
 
 fn sink_increments(func: &mut Function) -> u32 {
-    let nv = func.insts.len();
+    let nv = func.num_insts();
     if nv == 0 {
         return 0;
     }
@@ -427,7 +436,8 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
         return false;
     }
 
-    let mut pos: HashMap<ValueId, usize> = HashMap::with_capacity(n);
+    let mut pos: HashMap<ValueId, usize> = HashMap::default();
+    pos.reserve(n);
     for (k, &v) in insts.iter().enumerate() {
         pos.insert(v, k);
     }
@@ -529,6 +539,23 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
     true
 }
 
+/// Unconditional constant/address sinking (runs in `post_lir` even at `-O0`).
+pub fn run_sink_constants(func: &mut Function) -> u32 {
+    sink_constants(func)
+}
+
+/// Optional `fsched` passes after `sink_constants`: increment sinking + list scheduling.
+pub fn run_fsched_post_sink(func: &mut Function) -> FschedStats {
+    let mut stats = FschedStats::default();
+    stats.increments_sunk = sink_increments(func);
+    for bi in 0..func.blocks.len() {
+        if schedule_block(func, BlockId(bi as u32)) {
+            stats.blocks_scheduled += 1;
+        }
+    }
+    stats
+}
+
 /// Run the full `fsched` pass (constant sinking + increment sinking + critical-path scheduling).
 pub fn run_fsched(func: &mut Function) -> FschedStats {
     let mut stats = FschedStats::default();
@@ -610,12 +637,16 @@ mod tests {
         let c3 = emit_const(&mut f, bb1, 3, u64_ty);
         let c5 = emit_const(&mut f, bb1, 5, u64_ty);
         let d1_num = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p0.0, c_only_bb1.0), u64_ty, ValueFact::Unknown);
-        let d1 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d1_num.0, c3.0), u64_ty, ValueFact::Unknown);
+        let mut d1_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d1_num.0, c3.0);
+        d1_rec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        let d1 = f.append_inst(bb1, d1_rec, u64_ty, ValueFact::Unknown);
         // Unrelated non-head work between the two divs:
         let u1 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), d1.0, c1.0), u64_ty, ValueFact::Unknown);
         let u2 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Mul), u1.0, c3.0), u64_ty, ValueFact::Unknown);
         let d2_num = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p1.0, c5.0), u64_ty, ValueFact::Unknown);
-        let d2 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d2_num.0, c5.0), u64_ty, ValueFact::Unknown);
+        let mut d2_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d2_num.0, c5.0);
+        d2_rec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        let d2 = f.append_inst(bb1, d2_rec, u64_ty, ValueFact::Unknown);
         let sum = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), u2.0, d2.0), u64_ty, ValueFact::Unknown);
         f.blocks[bb1.index()].term = Terminator::Return(Some(sum));
 

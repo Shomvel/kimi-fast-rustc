@@ -175,9 +175,7 @@ fn record_abi<'tcx>(
     if abi.c_variadic && !allow_c_variadic {
         return Err("C-variadic function definitions are not implemented".to_owned());
     }
-    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let legacy = *LEGACY
-        .get_or_init(|| std::env::var_os("KFRC_SCALAR_ABI").is_some_and(|value| value == "legacy"));
+    let legacy = crate::config::get().legacy_scalar_abi;
     if abi.c_variadic {
         for argument in abi.args.iter().chain(std::iter::once(&abi.ret)) {
             if uses_float_or_vector_repr(&argument.layout.backend_repr) {
@@ -244,7 +242,7 @@ fn pass_mode<'tcx>(
         callconv::PassMode::Direct(attributes) if !legacy => match argument.layout.backend_repr {
             rustc_abi::BackendRepr::Scalar(scalar) => {
                 let scalar = scalar_abi(tcx, scalar, attributes)?;
-                if scalar.bits < 32 || scalar.is_float {
+                if scalar.bits < 64 || scalar.is_float {
                     PassMode::DirectScalar(scalar)
                 } else {
                     PassMode::Direct
@@ -262,7 +260,7 @@ fn pass_mode<'tcx>(
                 return Err("ScalarPair ABI without two scalar layouts".to_owned());
             };
             let scalars = [scalar_abi(tcx, a, first)?, scalar_abi(tcx, b, second)?];
-            if scalars.iter().any(|scalar| scalar.bits < 32 || scalar.is_float) {
+            if scalars.iter().any(|scalar| scalar.bits < 64 || scalar.is_float) {
                 PassMode::ScalarPair(scalars)
             } else {
                 PassMode::Pair

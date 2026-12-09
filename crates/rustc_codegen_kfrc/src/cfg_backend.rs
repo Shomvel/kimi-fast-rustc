@@ -71,7 +71,8 @@ struct AsyncCfgJob {
     no_inline_symbols: HashSet<String>,
     always_inline_symbols: HashSet<String>,
     hint_inline_symbols: HashSet<String>,
-    target_feature_masks: HashMap<String, u32>,
+    target_feature_masks: HashMap<String, kfrc_cfg::TargetFeatureSet>,
+    crate_base_features: kfrc_cfg::TargetFeatureSet,
     root_symbols: BTreeSet<String>,
     adapters: BTreeMap<String, crate::shell_entry::CompiledFunction>,
     all_data: HashMap<String, kfrc_body::DataObject>,
@@ -108,8 +109,8 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let optimize = cfg.optimize_override.unwrap_or(opt_from_sess);
     let inline = cfg.inline_override.unwrap_or(optimize);
     let (_active_guard, active_crates) = ActiveCrateGuard::enter();
-    let in_server = std::env::var_os("KFRC_SERVER_ACTIVE").is_some();
-    let under_jobserver = std::env::var_os("CARGO_MAKEFLAGS").is_some();
+    let in_server = cfg.in_server;
+    let under_jobserver = cfg.under_jobserver;
     let effective_max = if in_server {
         let dynamic_budget = (max_threads / active_crates).max(2);
         if fn_count_est < 64 {
@@ -178,7 +179,11 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let mut no_inline_symbols = HashSet::default();
     let mut always_inline_symbols = HashSet::default();
     let mut hint_inline_symbols = HashSet::default();
-    let mut target_feature_masks: HashMap<String, u32> = HashMap::default();
+    let crate_base_features = kfrc_cfg::TargetFeatureSet::from_cpu_and_features(
+        tcx.sess.opts.cg.target_cpu.as_deref(),
+        &tcx.sess.opts.cg.target_feature,
+    );
+    let mut target_feature_masks: HashMap<String, kfrc_cfg::TargetFeatureSet> = HashMap::default();
     let mut root_symbols = BTreeSet::new();
     if let Some(entry) = &entry_symbol {
         root_symbols.insert(entry.clone());
@@ -250,52 +255,15 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             {
                                 rust_private_symbols.insert(symbol.clone());
                             }
-                            if !fn_attrs.target_features.is_empty() {
-                                let mut mask = 0u32;
-                                // x86-64 SysV baseline always includes SSE2 (`0`), and higher SIMD
-                                // tiers imply all lower tiers so `avx2` callers can inline `sse2`/`avx`
-                                // helpers (e.g. `memchr`, `aho-corasick`, `regex-automata`)!
-                                const SSE3: u32 = 1 << 1;
-                                const SSSE3: u32 = (1 << 2) | SSE3;
-                                const SSE41: u32 = (1 << 3) | SSSE3;
-                                const SSE42: u32 = (1 << 4) | SSE41;
-                                const AVX: u32 = (1 << 5) | SSE42;
-                                const AVX2: u32 = (1 << 6) | AVX;
-                                const AVX512F: u32 = (1 << 7) | AVX2;
-                                for tf in &fn_attrs.target_features {
-                                    mask |= match tf.name.as_str() {
-                                        "sse2" => 0,
-                                        "sse3" => SSE3,
-                                        "ssse3" => SSSE3,
-                                        "sse4.1" => SSE41,
-                                        "sse4.2" => SSE42,
-                                        "avx" => AVX,
-                                        "avx2" => AVX2,
-                                        "avx512f" => AVX512F,
-                                        "avx512bw" => (1 << 8) | AVX512F,
-                                        "avx512vl" => (1 << 9) | AVX512F,
-                                        "pclmulqdq" => 1 << 10,
-                                        "vpclmulqdq" => (1 << 11) | (1 << 10) | AVX512F,
-                                        "bmi1" => 1 << 12,
-                                        "bmi2" => 1 << 13,
-                                        "popcnt" => 1 << 14,
-                                        "lzcnt" => 1 << 15,
-                                        "fma" => (1 << 16) | AVX,
-                                        "aes" => 1 << 17,
-                                        "sha" => 1 << 18,
-                                        "f16c" => (1 << 19) | AVX,
-                                        "adx" => 1 << 20,
-                                        "rdseed" => 1 << 21,
-                                        "rdrand" => 1 << 22,
-                                        "sse4a" => 1 << 23,
-                                        "avx512dq" => (1 << 24) | AVX512F,
-                                        "avx512cd" => (1 << 25) | AVX512F,
-                                        "vaes" => (1 << 26) | (1 << 17) | AVX,
-                                        _ => 1 << 31,
-                                    };
+                            if !fn_attrs.target_features.is_empty()
+                                || crate_base_features.has_non_baseline()
+                            {
+                                let mut tf = crate_base_features.clone();
+                                for feat in &fn_attrs.target_features {
+                                    tf.enable(feat.name.as_str());
                                 }
-                                if mask != 0 {
-                                    target_feature_masks.insert(symbol.clone(), mask);
+                                if tf.has_non_baseline() {
+                                    target_feature_masks.insert(symbol.clone(), tf);
                                 }
                             }
                             let is_cold_fn = fn_attrs
@@ -422,6 +390,14 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                 }
                 let sym = crate::atomic::symbol(tcx, operation, bits, signed);
                 runtime_specs.push((sym, RuntimeRoutineSpec::Atomic(operation, bits, signed)));
+                if operation == kfrc_cfg::runtime::AtomicOperation::Store {
+                    // L39: Also register store_release fallback stub!
+                    let rel_sym = crate::atomic::store_release_symbol(tcx, bits, signed);
+                    runtime_specs.push((
+                        rel_sym,
+                        RuntimeRoutineSpec::Atomic(operation, bits, signed),
+                    ));
+                }
             }
         }
     }
@@ -443,6 +419,9 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     ));
 
     let inmem_plan = inmem_lto::plan_for_crate(tcx, optimize);
+    if let Some(ref stale_err) = inmem_plan.stale_deferred_error {
+        tcx.dcx().fatal(stale_err.clone());
+    }
 
     let precomputed_entry = if tcx.crate_types().contains(&CrateType::Executable) {
         shell_entry::prepare_entry_wrapper(tcx)
@@ -491,6 +470,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         always_inline_symbols,
         hint_inline_symbols,
         target_feature_masks,
+        crate_base_features,
         root_symbols,
         adapters,
         all_data,
@@ -560,6 +540,7 @@ fn finish_cfg_codegen(
         always_inline_symbols,
         hint_inline_symbols,
         target_feature_masks,
+        crate_base_features,
         mut root_symbols,
         mut adapters,
         mut all_data,
@@ -593,9 +574,13 @@ fn finish_cfg_codegen(
         }
     }
 
+    let shared_target_features = Arc::new(target_feature_masks.clone());
+    let shared_base_features = crate_base_features;
     let built = pool.map(extracted, {
         let crate_types = crate_types.clone();
         let atomic_syms = shared_atomic_symbols.clone();
+        let tf_map = Arc::clone(&shared_target_features);
+        let base_tf = shared_base_features.clone();
         move |(mut body, dod_hints)| {
             body.types = kfrc_body::RecordedTypes::with_base(Arc::clone(&crate_types));
             if dump_body {
@@ -603,6 +588,7 @@ fn finish_cfg_codegen(
             }
             let sym = body.symbol.clone();
             let mut func = build_function(&body).map_err(|e| format!("{sym}: {e}"))?;
+            func.target_features = tf_map.get(&sym).cloned().unwrap_or_else(|| base_tf.clone());
             crate::dod_bridge::apply_dod_hints(&mut func, &dod_hints);
             for callee in &mut func.callees {
                 if let Some(&kind) = atomic_syms.get(&callee.symbol) {

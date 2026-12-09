@@ -1,14 +1,48 @@
 use super::*;
 
-/// Semantic Bounds-Check Elimination (BCE, Issue #24 P1.4):
-/// Collects dominating `<` / `<=` branch guards `(idx, limit)` along the dominator tree.
-/// Inside any dominated block (including loop bodies guarded by `i < slice.len`), every
-/// `BoundsCheck(idx, limit)` where `idx < limit` is already proven by a dominating `Branch`
-/// is eliminated immediately!
+/// Semantic Bounds-Check Elimination (BCE, Issue #24 P1.4 + Gap 4):
+/// 1. Collects dominating unsigned `<`/`<=`/`>`/`>=`/`==`/`!=` branch guards along the dominator
+///    tree, tracking both dynamic `(idx, len)` proofs and constant lower bounds `len >= K`.
+/// 2. Coalesces straight-line runs of constant-index `BoundsCheck(Const(k_i), len)` on the same
+///    `len` with zero intervening side effects into a single `BoundsCheck(Const(k_max), len)`
+///    (e.g. `base64::decode_chunk_8` `chunk[0..8]`), and propagates `len >= k_max + 1` downward.
 pub(super) fn run_semantic_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
     let mut active_lt_guards: HashSet<(ValueId, ValueId)> = HashSet::default();
+    let mut active_len_min: HashMap<ValueId, u64> = HashMap::default();
     let preds = func.predecessors();
-    bce_dfs(func, dom, &preds, BlockId(0), &mut active_lt_guards, stats);
+    bce_dfs(
+        func,
+        dom,
+        &preds,
+        BlockId(0),
+        &mut active_lt_guards,
+        &mut active_len_min,
+        stats,
+    );
+}
+
+fn const_u64_of(func: &Function, v: ValueId) -> Option<u64> {
+    match func.fact(v) {
+        ValueFact::Const(c) => Some(c),
+        _ => {
+            let r = func.inst(v);
+            if r.op == Opcode::Const
+                && let Some(&ConstData::Scalar(c)) = func.consts.get(r.aux as usize)
+            {
+                Some(c as u64)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn upper_bound_of(func: &Function, v: ValueId) -> Option<u64> {
+    match func.fact(v) {
+        ValueFact::Const(c) => Some(c),
+        ValueFact::UnsignedRange { max, .. } => Some(max),
+        _ => const_u64_of(func, v),
+    }
 }
 
 pub(super) fn bce_dfs(
@@ -17,9 +51,24 @@ pub(super) fn bce_dfs(
     preds: &[Vec<BlockId>],
     bb: BlockId,
     guards: &mut HashSet<(ValueId, ValueId)>,
+    len_min: &mut HashMap<ValueId, u64>,
     stats: &mut LoopOptStats,
 ) {
-    // Eliminate any BoundsCheck(idx, len) already proven by dominating guards.
+    let mut saved_len_min: Vec<(ValueId, Option<u64>)> = Vec::new();
+    let record_len_min = |len: ValueId,
+                          min_val: u64,
+                          lm: &mut HashMap<ValueId, u64>,
+                          saved: &mut Vec<(ValueId, Option<u64>)>| {
+        let prev = lm.get(&len).copied();
+        if prev.is_none_or(|p| min_val > p) {
+            saved.push((len, prev));
+            lm.insert(len, min_val);
+        }
+    };
+
+    // Pass 1: Eliminate any BoundsCheck(idx, len) already proven by dominating guards, facts, or
+    // `len_min` lower bounds, and record proven `len >= c + 1` from surviving checks!
+    let mut has_surviving_const_bc = false;
     for &v in &func.blocks[bb.index()].insts {
         let rec = func.inst(v);
         if rec.is_dead() || rec.op != Opcode::BoundsCheck {
@@ -27,44 +76,266 @@ pub(super) fn bce_dfs(
         }
         let idx = ValueId(rec.a);
         let len = ValueId(rec.b);
-        let proven = guards.contains(&(idx, len)) || proven_lt_via_facts(func, idx, len);
+        let proven_by_min = upper_bound_of(func, idx)
+            .zip(len_min.get(&len).copied())
+            .is_some_and(|(imax, lmin)| imax < lmin);
+        let proven = guards.contains(&(idx, len))
+            || proven_by_min
+            || proven_lt_via_facts(func, idx, len);
         if proven {
-            func.insts[v.index()].mark_dead();
+            func.inst_table.get_mut(v).mark_dead();
             stats.bounds_checks_eliminated += 1;
+        } else if let Some(ic) = const_u64_of(func, idx) {
+            has_surviving_const_bc = true;
+            record_len_min(len, ic.saturating_add(1), len_min, &mut saved_len_min);
         }
     }
 
-    // Check if this block ends in a conditional branch on `idx < len` (unsigned or non-negative)
-    // and propagate that proof strictly to the `then` child (when `bb` is the sole predecessor of `then`).
-    let branch_guard = if let Terminator::Branch {
+    // Pass 2: Coalesce straight-line ascending constant-index `BoundsCheck(Const(k), len)` runs
+    // on the same `len` with zero intervening side effects (e.g. `chunk[0]..chunk[7]` -> single
+    // `BoundsCheck(7, len)` at the first check's position)!
+    if has_surviving_const_bc {
+        let old_insts = func.blocks[bb.index()].insts.clone();
+        // Run state for active `len`: `(first_pos, first_v, max_k, max_v_list_to_kill)`.
+        let mut active: Option<(usize, ValueId, ValueId, u64, Vec<ValueId>)> = None;
+        let mut coalesces: Vec<(usize, ValueId, u64, Vec<ValueId>)> = Vec::new();
+        let flush = |active: &mut Option<(usize, ValueId, ValueId, u64, Vec<ValueId>)>,
+                     out: &mut Vec<(usize, ValueId, u64, Vec<ValueId>)>| {
+            if let Some((first_pos, first_v, _len, max_k, to_kill)) = active.take()
+                && !to_kill.is_empty()
+            {
+                out.push((first_pos, first_v, max_k, to_kill));
+            }
+        };
+        for (pos, &v) in old_insts.iter().enumerate() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::BoundsCheck => {
+                    let idx = ValueId(rec.a);
+                    let len = ValueId(rec.b);
+                    if let Some(ic) = const_u64_of(func, idx) {
+                        if let Some((_, _, alen, ref mut max_k, ref mut to_kill)) = active
+                            && alen == len
+                        {
+                            if ic > *max_k {
+                                *max_k = ic;
+                            }
+                            to_kill.push(v);
+                        } else {
+                            flush(&mut active, &mut coalesces);
+                            active = Some((pos, v, len, ic, Vec::new()));
+                        }
+                    } else {
+                        flush(&mut active, &mut coalesces);
+                    }
+                }
+                // Pure/read-only ops that cannot cause observable side effects before a trap.
+                Opcode::Const
+                | Opcode::Copy
+                | Opcode::Cast
+                | Opcode::UnaryOp
+                | Opcode::Select
+                | Opcode::SlotAddr
+                | Opcode::FieldAddr
+                | Opcode::IndexAddr
+                | Opcode::SymbolAddr
+                | Opcode::SlicePtr
+                | Opcode::SliceLen
+                | Opcode::MakeSlice
+                | Opcode::MakeAggregate
+                | Opcode::MakeVariant
+                | Opcode::Field
+                | Opcode::Discriminant
+                | Opcode::VariantPayload
+                | Opcode::PackWords
+                | Opcode::ExtractWord
+                | Opcode::Load
+                | Opcode::VecUnary
+                | Opcode::VecBinOp
+                | Opcode::VecOp3
+                | Opcode::Assume
+                | Opcode::Escape
+                | Opcode::StorageLive
+                | Opcode::StorageDead => {}
+                Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
+                _ => {
+                    flush(&mut active, &mut coalesces);
+                }
+            }
+        }
+        flush(&mut active, &mut coalesces);
+
+        if !coalesces.is_empty() {
+            let mut insert_before: HashMap<usize, ValueId> = HashMap::default();
+            for (first_pos, first_v, max_k, to_kill) in coalesces {
+                let idx_ty = func.ty(ValueId(func.inst(first_v).a));
+                let cid = func.add_const(ConstData::Scalar(u128::from(max_k)));
+                let k_val = func.alloc_inst(
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                    idx_ty,
+                    ValueFact::Const(max_k),
+                );
+                func.inst_table.get_mut(first_v).a = k_val.0;
+                insert_before.insert(first_pos, k_val);
+                for kv in to_kill {
+                    func.inst_table.get_mut(kv).mark_dead();
+                    stats.bounds_checks_eliminated += 1;
+                }
+            }
+            let mut new_insts = Vec::with_capacity(old_insts.len() + insert_before.len());
+            for (pos, v) in old_insts.into_iter().enumerate() {
+                if let Some(kv) = insert_before.remove(&pos) {
+                    new_insts.push(kv);
+                }
+                if !func.inst(v).is_dead() {
+                    new_insts.push(v);
+                }
+            }
+            func.blocks[bb.index()].insts = new_insts;
+        }
+    }
+
+    // Check if this block ends in a conditional branch on an unsigned scalar integer comparison
+    // and propagate both dynamic `(idx < len)` and constant `len >= K` proofs strictly to the
+    // dominated `then` or `else` child (when `bb` is its sole predecessor).
+    // C2 soundness: NEVER accept signed comparisons or float/vector comparisons!
+    let mut then_lt: Option<(BlockId, (ValueId, ValueId))> = None;
+    let mut else_lt: Option<(BlockId, (ValueId, ValueId))> = None;
+    let mut then_min: Option<(BlockId, ValueId, u64)> = None;
+    let mut else_min: Option<(BlockId, ValueId, u64)> = None;
+    if let Terminator::Branch {
         cond,
         then_target,
-        ..
+        else_target,
     } = &func.blocks[bb.index()].term
     {
         let crec = func.inst(*cond);
-        if crec.op == Opcode::BinOp && decode_binop(crec.aux) == BinaryOp::Lt {
-            Some((then_target.block, (ValueId(crec.a), ValueId(crec.b))))
-        } else {
-            None
+        if !crec.is_dead() && crec.op == Opcode::BinOp && !crec.is_signed() {
+            let lhs = ValueId(crec.a);
+            let rhs = ValueId(crec.b);
+            let lhs_ty = func.ty(lhs);
+            let rhs_ty = func.ty(rhs);
+            if func.vec_width_bits(lhs_ty).is_none()
+                && func.vec_width_bits(rhs_ty).is_none()
+                && func.scalar_int_info(lhs_ty).is_some()
+                && func.scalar_int_info(rhs_ty).is_some()
+            {
+                let lc = const_u64_of(func, lhs);
+                let rc = const_u64_of(func, rhs);
+                match decode_binop(crec.aux) {
+                    BinaryOp::Lt => {
+                        then_lt = Some((then_target.block, (lhs, rhs)));
+                        if let Some(c) = lc {
+                            then_min = Some((then_target.block, rhs, c.saturating_add(1)));
+                        }
+                        if let Some(c) = rc {
+                            else_min = Some((else_target.block, lhs, c));
+                        }
+                    }
+                    BinaryOp::Le => {
+                        else_lt = Some((else_target.block, (rhs, lhs)));
+                        if let Some(c) = lc {
+                            then_min = Some((then_target.block, rhs, c));
+                        }
+                        if let Some(c) = rc {
+                            else_min = Some((else_target.block, lhs, c.saturating_add(1)));
+                        }
+                    }
+                    BinaryOp::Gt => {
+                        then_lt = Some((then_target.block, (rhs, lhs)));
+                        if let Some(c) = rc {
+                            then_min = Some((then_target.block, lhs, c.saturating_add(1)));
+                        }
+                        if let Some(c) = lc {
+                            else_min = Some((else_target.block, rhs, c));
+                        }
+                    }
+                    BinaryOp::Ge => {
+                        else_lt = Some((else_target.block, (lhs, rhs)));
+                        if let Some(c) = rc {
+                            then_min = Some((then_target.block, lhs, c));
+                        }
+                        if let Some(c) = lc {
+                            else_min = Some((else_target.block, rhs, c.saturating_add(1)));
+                        }
+                    }
+                    BinaryOp::Eq => {
+                        if let Some(c) = rc {
+                            then_min = Some((then_target.block, lhs, c));
+                        } else if let Some(c) = lc {
+                            then_min = Some((then_target.block, rhs, c));
+                        }
+                    }
+                    BinaryOp::Ne => {
+                        if let Some(c) = rc {
+                            else_min = Some((else_target.block, lhs, c));
+                        } else if let Some(c) = lc {
+                            else_min = Some((else_target.block, rhs, c));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
-    } else {
-        None
-    };
+    }
 
     let children = dom.children[bb.index()].clone();
     for child in children {
-        let mut added = None;
-        if let Some((then_bb, pair)) = branch_guard
-            && child == then_bb
-            && preds[child.index()].len() == 1
-            && guards.insert(pair)
-        {
-            added = Some(pair);
+        let single_pred = preds[child.index()].len() == 1;
+        let mut added_lt = None;
+        let mut child_saved_min: Option<(ValueId, Option<u64>)> = None;
+        if single_pred {
+            if let Some((tbb, pair)) = then_lt
+                && child == tbb
+                && guards.insert(pair)
+            {
+                added_lt = Some(pair);
+            } else if let Some((ebb, pair)) = else_lt
+                && child == ebb
+                && guards.insert(pair)
+            {
+                added_lt = Some(pair);
+            }
+            let min_opt = if let Some((tbb, len, k)) = then_min
+                && child == tbb
+            {
+                Some((len, k))
+            } else if let Some((ebb, len, k)) = else_min
+                && child == ebb
+            {
+                Some((len, k))
+            } else {
+                None
+            };
+            if let Some((len, k)) = min_opt {
+                let prev = len_min.get(&len).copied();
+                if prev.is_none_or(|p| k > p) {
+                    child_saved_min = Some((len, prev));
+                    len_min.insert(len, k);
+                }
+            }
         }
-        bce_dfs(func, dom, preds, child, guards, stats);
-        if let Some(pair) = added {
+        bce_dfs(func, dom, preds, child, guards, len_min, stats);
+        if let Some(pair) = added_lt {
             guards.remove(&pair);
+        }
+        if let Some((len, prev)) = child_saved_min {
+            if let Some(p) = prev {
+                len_min.insert(len, p);
+            } else {
+                len_min.remove(&len);
+            }
+        }
+    }
+
+    for (len, prev) in saved_len_min.into_iter().rev() {
+        if let Some(p) = prev {
+            len_min.insert(len, p);
+        } else {
+            len_min.remove(&len);
         }
     }
 }
@@ -94,7 +365,7 @@ pub(super) fn run_alias_licm(
 ) {
     let preds = func.predecessors();
     // Map every ValueId -> defining BlockId.
-    let mut def_block = vec![BlockId::NONE; func.insts.len()];
+    let mut def_block = vec![BlockId::NONE; func.num_insts()];
     for &p in &func.param_values {
         def_block[p.index()] = BlockId(0);
     }
@@ -158,12 +429,6 @@ pub(super) fn run_alias_licm(
                     Opcode::Store | Opcode::CopyBytes => {
                         written_domains.push(rec.alias);
                     }
-                    Opcode::SimdWide => {
-                        let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                        if !sop.is_bitmask() {
-                            written_domains.push(rec.alias);
-                        }
-                    }
                     Opcode::Call => {
                         let cdecl = &func.callees[rec.aux as usize];
                         let is_no_write = cdecl.atomic_kind.is_none()
@@ -176,6 +441,15 @@ pub(super) fn run_alias_licm(
                     Opcode::CallIndirect | Opcode::InlineAsm => {
                         loop_has_call_or_fence = true;
                         written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                    }
+                    Opcode::HeapFree => {
+                        // L26: HeapFree invalidates heap memory; treat as write + call barrier.
+                        loop_has_call_or_fence = true;
+                        written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                    }
+                    Opcode::HeapAlloc => {
+                        // L26: HeapAlloc invokes the allocator; prevent read-only loop assumptions.
+                        loop_has_call_or_fence = true;
                     }
                     _ => {}
                 }
@@ -209,7 +483,7 @@ pub(super) fn run_alias_licm(
         if loop_is_read_only || loop_has_frozen_load {
             let norm_ptr = |f: &Function, mut p: ValueId, mut off: u32| -> (ValueId, u32) {
                 for _ in 0..6 {
-                    if !p.is_valid() || p.index() >= f.insts.len() {
+                    if !p.is_valid() || p.index() >= f.num_insts() {
                         break;
                     }
                     let pr = f.inst(p);
@@ -234,18 +508,60 @@ pub(super) fn run_alias_licm(
                 }
                 (p, off)
             };
-            for &db in &dom.rpo {
-                if !dom.dominates(db, preheader) {
-                    continue;
+            // L26: Walk strict dominator chain from entry -> preheader in dominance order
+            // and invalidate non-stack/non-rodata deref proofs whenever a `HeapFree` or
+            // potentially freeing call/asm occurs between the dominating Load and `preheader`!
+            let mut dom_chain = Vec::new();
+            let mut cur = preheader;
+            while cur.is_valid() {
+                dom_chain.push(cur);
+                if cur == BlockId(0) {
+                    break;
                 }
+                let next = dom.idom[cur.index()];
+                if !next.is_valid() || next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            dom_chain.reverse();
+            for db in dom_chain {
                 for &v in &func.blocks[db.index()].insts {
                     let r = func.inst(v);
-                    if !r.is_dead()
-                        && r.op == Opcode::Load
-                        && let Some(sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size)
-                    {
-                        let (bp, bo) = norm_ptr(func, ValueId(r.a), r.aux);
-                        dom_deref_loads.insert((bp, bo, sz));
+                    if r.is_dead() {
+                        continue;
+                    }
+                    match r.op {
+                        Opcode::Load => {
+                            if let Some(sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size) {
+                                let (bp, bo) = norm_ptr(func, ValueId(r.a), r.aux);
+                                dom_deref_loads.insert((bp, bo, sz));
+                            }
+                        }
+                        Opcode::HeapFree | Opcode::CallIndirect | Opcode::InlineAsm => {
+                            dom_deref_loads.retain(|&(bp, _, _)| {
+                                bp.index() < func.num_insts()
+                                    && matches!(
+                                        func.inst(bp).op,
+                                        Opcode::SlotAddr | Opcode::SymbolAddr
+                                    )
+                            });
+                        }
+                        Opcode::Call => {
+                            let cdecl = &func.callees[r.aux as usize];
+                            let is_no_write = cdecl.atomic_kind.is_none()
+                                && callees.get_summary(&cdecl.symbol).is_some_and(|s| s.no_write);
+                            if !is_no_write {
+                                dom_deref_loads.retain(|&(bp, _, _)| {
+                                    bp.index() < func.num_insts()
+                                        && matches!(
+                                            func.inst(bp).op,
+                                            Opcode::SlotAddr | Opcode::SymbolAddr
+                                        )
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -261,7 +577,7 @@ pub(super) fn run_alias_licm(
             let mut p = ValueId(r.a);
             let mut off = r.aux;
             for _ in 0..6 {
-                if !p.is_valid() || p.index() >= f.insts.len() {
+                if !p.is_valid() || p.index() >= f.num_insts() {
                     break;
                 }
                 let pr = f.inst(p);
@@ -296,17 +612,33 @@ pub(super) fn run_alias_licm(
                 let mut remaining = Vec::with_capacity(lb_insts.len());
                 let mut lb_changed = false;
 
+                // L26: Inside the loop header, a potentially trapping instruction (`Load`,
+                // `Div`/`Rem`/`DivExact`) may only be hoisted before any earlier trap/call/barrier
+                // in the same block (otherwise an empty-slice `BoundsCheck` followed by `Load`
+                // would hoist the `Load` above the `BoundsCheck` and SIGSEGV!).
+                let mut header_seen_barrier = false;
+
                 for v in lb_insts {
                     let rec = func.inst(v);
                     if rec.is_dead() {
                         continue;
                     }
-                    let may_trap_pure =
-                        rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap();
+                    let may_trap_pure = rec.op == Opcode::BinOp
+                        && (decode_binop(rec.aux).may_trap()
+                            || matches!(
+                                decode_binop(rec.aux),
+                                BinaryOp::AddUnchecked
+                                    | BinaryOp::SubUnchecked
+                                    | BinaryOp::MulUnchecked
+                                    | BinaryOp::ShlUnchecked
+                                    | BinaryOp::ShrUnchecked
+                                    | BinaryOp::Offset
+                            ));
+                    let header_safe = is_header && preheader_is_uncond && !header_seen_barrier;
                     let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
-                        !may_trap_pure || (is_header && preheader_is_uncond)
+                        !may_trap_pure || header_safe
                     } else if rec.op == Opcode::Load
-                        && ((is_header && preheader_is_uncond)
+                        && (header_safe
                             || load_is_proven_deref_safe(func, v)
                             || ((loop_is_read_only || rec.alias.is_frozen_or_const())
                                 && load_dom_deref(func, v)))
@@ -347,6 +679,23 @@ pub(super) fn run_alias_licm(
                             lb_changed = true;
                             continue;
                         }
+                    }
+                    if is_header
+                        && (matches!(
+                            rec.op,
+                            Opcode::BoundsCheck
+                                | Opcode::Call
+                                | Opcode::CallIndirect
+                                | Opcode::InlineAsm
+                                | Opcode::HeapAlloc
+                                | Opcode::HeapFree
+                                | Opcode::Opaque
+                                | Opcode::Store
+                                | Opcode::CopyBytes
+                        ) || rec.is_pinned()
+                            || may_trap_pure)
+                    {
+                        header_seen_barrier = true;
                     }
                     remaining.push(v);
                 }
@@ -484,7 +833,7 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
                 remap_block_operands(func, BlockId(bi as u32), &copy_subst);
             }
             for &v in copy_subst.keys() {
-                func.insts[v.index()].mark_dead();
+                func.insts_mut()[v.index()].mark_dead();
             }
         }
         // Re-read header terminator in case `exit_edge.args` or `cond` was updated by `copy_subst`.
@@ -580,7 +929,7 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             let mut new_exit_args = func.edge_arg_slice(exit_edge.args).to_vec();
             for &hp in &lcssa_hps {
                 let ep = func.add_block_param(exit_edge.block, func.ty(hp));
-                func.facts[ep.index()] = func.fact(hp);
+                func.facts_mut()[ep.index()] = func.fact(hp);
                 lcssa_map.insert(hp, ep);
                 new_exit_args.push(hp);
             }
@@ -601,8 +950,8 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         for &hp in &h_params {
             let ty = func.ty(hp);
             let nbp = func.add_block_param(body, ty);
-            func.facts[nbp.index()] = func.fact(hp);
-            func.insts[nbp.index()].alias = func.inst(hp).alias;
+            func.facts_mut()[nbp.index()] = func.fact(hp);
+            func.insts_mut()[nbp.index()].alias = func.inst(hp).alias;
             param_remap.insert(hp, nbp);
             new_body_params.push(nbp);
         }

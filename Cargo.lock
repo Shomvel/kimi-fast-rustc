@@ -85,11 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kfrc-cfg-regalloc"
+version = "0.1.0"
+
+[[package]]
 name = "kfrc-cfg-x64"
 version = "0.1.0"
 dependencies = [
  "kfrc-body",
  "kfrc-cfg-ir",
+ "kfrc-cfg-regalloc",
 ]
 
 [[package]]

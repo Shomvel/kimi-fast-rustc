@@ -54,7 +54,7 @@ pub struct CratePipelineInput {
     pub no_inline_symbols: HashSet<String>,
     pub always_inline_symbols: HashSet<String>,
     pub hint_inline_symbols: HashSet<String>,
-    pub target_feature_masks: HashMap<String, u32>,
+    pub target_feature_masks: HashMap<String, kfrc_cfg_ir::TargetFeatureSet>,
     pub root_symbols: BTreeSet<String>,
     /// Symbols directly referenced by external adapters (e.g. entry shims) that must stay live.
     pub adapter_targets: HashSet<String>,
@@ -324,6 +324,43 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         enable_merge_functions,
     } = input;
 
+    // L35: Unify `address_taken` across ALL function bodies (`SymbolAddr`, `ConstData::SymbolAddress`,
+    // `InlineAsm::{SymFn, SymStatic}`) AND `adapter_targets` so `Safe ICF` never merges two
+    // address-taken functions (`let a = f1 as fn(); let b = f2 as fn(); assert_ne!(a, b)`) and
+    // never leaves dangling adapter relocations!
+    for target in &adapter_targets {
+        address_taken.insert(target.clone());
+    }
+    for func in s_irs.values() {
+        for c in &func.consts {
+            if let kfrc_cfg_ir::ir::ConstData::SymbolAddress { symbol, .. } = c
+                && let Some(name) = func.symbols.get(symbol.index())
+            {
+                address_taken.insert(name.clone());
+            }
+        }
+        for asm in &func.inline_asms {
+            for op in &asm.operands {
+                if let kfrc_cfg_ir::ir::IrAsmOperand::SymFn(s)
+                | kfrc_cfg_ir::ir::IrAsmOperand::SymStatic(s) = op
+                {
+                    address_taken.insert(s.clone());
+                }
+            }
+        }
+        for blk in &func.blocks {
+            for &v in &blk.insts {
+                let rec = func.inst(v);
+                if !rec.is_dead()
+                    && matches!(rec.op, Opcode::SymbolAddr | Opcode::TlsAddr)
+                    && let Some(name) = func.symbols.get(rec.aux as usize)
+                {
+                    address_taken.insert(name.clone());
+                }
+            }
+        }
+    }
+
     // Phase 1.5: Levelized Bottom-Up CGSCC Pre-Inlining Waves (parallel across threads).
     if optimize && inline {
         let (initial_sole_map, _init_dual, initial_call_counts) = compute_call_graph_info(
@@ -498,7 +535,13 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let pass_env = crate::PassEnv::get();
     let mut frozen_statics = 0usize;
     let mut atomic_loads_downgraded = 0usize;
+    // L50: If any function contains a Pending raw inline-assembly template whose symbol writes
+    // are not yet resolved into structured operands, conservatively skip static freezing!
+    let has_pending_asm = s_irs
+        .values()
+        .any(crate::program::has_pending_raw_asm_template);
     if optimize
+        && !has_pending_asm
         && !freeze_private_statics.is_empty()
         && let Some(data_map) = all_data.as_deref_mut()
     {
@@ -583,7 +626,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
 
     // Phase 2a: Demand-Driven Root-First Lowering with zero-clone ownership move for un-inlinable
     // initial-frontier roots.
-    let mut lowered_map: HashMap<String, Function> = HashMap::default();
+    let mut lowered_map: HashMap<String, crate::LirFunction> = HashMap::default();
     let mut total_inlined = 0u32;
     let mut initial_syms: Vec<String> = Vec::new();
     let mut queued: HashSet<String> = HashSet::default();
@@ -659,10 +702,10 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             batch.sort_by(|(a_sym, a_fn), (b_sym, b_fn)| {
                 let a_sz = a_fn
                     .as_ref()
-                    .map_or_else(|| shared_irs.get(a_sym).map_or(0, |f| f.insts.len()), |f| f.insts.len());
+                    .map_or_else(|| shared_irs.get(a_sym).map_or(0, |f| f.num_insts()), |f| f.num_insts());
                 let b_sz = b_fn
                     .as_ref()
-                    .map_or_else(|| shared_irs.get(b_sym).map_or(0, |f| f.insts.len()), |f| f.insts.len());
+                    .map_or_else(|| shared_irs.get(b_sym).map_or(0, |f| f.num_insts()), |f| f.num_insts());
                 b_sz.cmp(&a_sz)
             });
         }
@@ -779,13 +822,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         let merged_groups = merge_parameterized_functions(&lowered_map, &live_order);
         for grp in merged_groups {
             let helper_sym = grp.helper.symbol.clone();
+            let sealed_helper = crate::LirFunction::try_seal(grp.helper)
+                .map_err(|e| format!("kfrc-cfg: {helper_sym}: {e}"))?;
             internal_symbols.insert(helper_sym.clone());
             merged_helpers.push(helper_sym.clone());
             live_lir.insert(helper_sym.clone());
             work_symbols.push(helper_sym.clone());
-            lowered_map.insert(helper_sym, grp.helper);
+            lowered_map.insert(helper_sym, sealed_helper);
             shape_dedup += grp.wrappers.len().saturating_sub(1);
             for (wsym, wfn, desc_obj) in grp.wrappers {
+                let sealed_wrapper = crate::LirFunction::try_seal(wfn)
+                    .map_err(|e| format!("kfrc-cfg: {wsym}: {e}"))?;
                 if let Some(obj) = desc_obj {
                     for r in &obj.relocations {
                         address_taken.insert(r.target.clone());
@@ -794,7 +841,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                         merged_data_objects.push(obj);
                     }
                 }
-                lowered_map.insert(wsym, wfn);
+                lowered_map.insert(wsym, sealed_wrapper);
             }
         }
         if !pass_env.is_disabled("fastpath") {
@@ -804,7 +851,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 .cloned()
                 .collect();
             let (slow_fns, _) =
-                crate::opt::module_opt::run_module_fastpath(&mut lowered_map, &live_order_fp);
+                crate::opt::module_opt::run_module_fastpath_lir(&mut lowered_map, &live_order_fp)
+                    .map_err(|e| format!("kfrc-cfg: fastpath: {e}"))?;
             for slow in slow_fns {
                 let slow_sym = slow.symbol.clone();
                 internal_symbols.insert(slow_sym.clone());
@@ -818,7 +866,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     }
 
     // Phase 2c: Parallel x86-64 Encoding & Safe ICF (LPT-sorted largest first).
-    let mut encode_list: Vec<(String, Function)> = work_symbols
+    let mut encode_list: Vec<(String, crate::LirFunction)> = work_symbols
         .into_iter()
         .filter(|s| {
             live_lir_for_encode
@@ -882,7 +930,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         }
     }
     if encode_list.len() > 2 {
-        encode_list.sort_by(|(_, a), (_, b)| b.insts.len().cmp(&a.insts.len()));
+        encode_list.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
     }
     let compiled_results = exec.par_map(encode_list, |(sym, func)| {
         let encoded = crate::encode_lowered_function(&func);

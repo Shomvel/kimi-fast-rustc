@@ -22,24 +22,23 @@ impl<Token> Drop for FinishAdmission<Token> {
 
 pub(crate) fn thread_limit() -> Result<usize, String> {
     let limit = std::thread::available_parallelism().map_or(1, usize::from);
-    match std::env::var("KFRC_CODEGEN_THREADS") {
-        Err(std::env::VarError::NotPresent) => {
+    let cfg = crate::config::get();
+    match &cfg.codegen_threads {
+        None => {
             // Avoid massive N*N thread oversubscription when Cargo runs many `rustc` processes
             // concurrently under its jobserver (`CARGO_MAKEFLAGS` contains `--jobserver`).
-            let under_cargo_jobserver = std::env::var("CARGO_MAKEFLAGS")
-                .map(|v| v.contains("jobserver"))
-                .unwrap_or(false);
-            if under_cargo_jobserver && limit > 4 {
+            if cfg.cargo_makeflags_has_jobserver && limit > 4 {
                 Ok((limit / 2).clamp(2, 4))
             } else {
                 Ok(limit)
             }
         }
-        Ok(value) => value
-            .parse::<std::num::NonZeroUsize>()
+        Some(Ok(value)) => value
+            .to_str()
+            .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
             .map(|requested| requested.get().min(limit))
-            .map_err(|_| "KFRC_CODEGEN_THREADS must be a positive integer".into()),
-        Err(_) => Err("KFRC_CODEGEN_THREADS must be a positive integer".into()),
+            .ok_or_else(|| "KFRC_CODEGEN_THREADS must be a positive integer".into()),
+        Some(Err(())) => Err("KFRC_CODEGEN_THREADS must be a positive integer".into()),
     }
 }
 

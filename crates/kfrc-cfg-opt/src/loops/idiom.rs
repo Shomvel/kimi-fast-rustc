@@ -298,9 +298,9 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 continue;
             }
             for &v in &func.blocks[bi].insts {
-                func.insts[v.index()].mark_dead();
+                func.inst_table.get_mut(v).mark_dead();
             }
-            func.insts[iv.index()].mark_dead();
+            func.inst_table.get_mut(iv).mark_dead();
             func.blocks[bi].params.clear();
             func.blocks[bi].insts.clear();
             let (es, el) = func.push_extra(&[dst_base.0, src_base.0, limit.0]);
@@ -336,9 +336,9 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             );
             let dst_ty = func.ty(dst_base);
             for &v in &func.blocks[bi].insts {
-                func.insts[v.index()].mark_dead();
+                func.inst_table.get_mut(v).mark_dead();
             }
-            func.insts[iv.index()].mark_dead();
+            func.inst_table.get_mut(iv).mark_dead();
             func.blocks[bi].params.clear();
             func.blocks[bi].insts.clear();
             let val_u32 = func.append_inst(

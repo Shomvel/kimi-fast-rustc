@@ -9,12 +9,18 @@
 
 pub mod abi;
 pub mod alias;
+pub mod analysis;
 pub mod build;
 pub mod dump;
 pub mod eval;
 pub mod ir;
 pub mod pass_env;
+pub mod pointer;
+pub mod stage;
 pub mod summary;
+pub mod target_features;
 pub mod verify;
 
 pub use pass_env::PassEnv;
+pub use stage::{LirFunction, SirFunction};
+pub use target_features::TargetFeatureSet;

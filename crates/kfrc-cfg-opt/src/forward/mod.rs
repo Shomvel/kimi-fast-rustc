@@ -17,6 +17,7 @@
 //!    `write_may_clobber_read(writer, reader, escape_state)`.
 //! 6. **Branch/Switch Folding, Jump Threading of Trivial Blocks, Cold TailMerge, and Linear DCE**.
 
+mod block_param_opt;
 mod cfg_simplify;
 mod inline;
 mod path_mem;
@@ -24,15 +25,16 @@ mod reduce;
 mod sroa;
 
 pub use self::cfg_simplify::{cleanup_layout_cfg, merge_linear_blocks};
+pub use self::sroa::promote_local_slots;
+use self::block_param_opt::*;
 use self::cfg_simplify::*;
 use self::inline::*;
 use self::path_mem::*;
 use self::reduce::*;
-use self::sroa::*;
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    AggregateLayout, BinaryOp, CastKind, FieldLayout, TyId, TypeOracle, TypeShape, UnaryOp,
+    BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp,
 };
 
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, write_may_clobber_read};
@@ -41,8 +43,12 @@ use kfrc_cfg_ir::ir::{
     TrapKind, ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
 };
 use crate::lattice::LatticeResult;
+use crate::policy::inline::{
+    InlineDecision, InlinePolicy, InlineSiteContext, count_real_live_insts, is_counted_inst,
+    projected_insts,
+};
 use kfrc_cfg_ir::PassEnv;
-use kfrc_cfg_ir::summary::{FunctionSummary, LoopProfile};
+use kfrc_cfg_ir::summary::FunctionSummary;
 
 /// Program-level callee provider for on-the-fly partial-evaluation inlining.
 pub trait CalleeProvider {
@@ -79,6 +85,18 @@ pub trait CalleeProvider {
     fn caller_count(&self, _symbol: &str) -> usize {
         1
     }
+    /// True if `symbol` has internal (crate-local, non-exported, non-address-taken) linkage.
+    fn is_internal_callee(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// True if `symbol` carries a `cold_preserve_most` hint and must stay out-of-line.
+    fn is_cold_preserve_most(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// True if `symbol` is an exported sole-wrapper protected from being absorbed.
+    fn protect_exported_sole_wrappers(&self, _symbol: &str) -> bool {
+        false
+    }
     /// Fast pre-check: true if `symbol` has a body available and is not forbidden from inlining.
     fn may_inline(&self, symbol: &str) -> bool {
         !self.is_no_inline(symbol) && self.get_body(symbol).is_some()
@@ -104,7 +122,7 @@ pub struct MapCalleeProvider<'a> {
     pub no_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub always_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub hint_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
-    pub target_features: Option<&'a HashMap<String, u32>>,
+    pub target_features: Option<&'a HashMap<String, kfrc_cfg_ir::TargetFeatureSet>>,
     pub caller_counts: Option<&'a HashMap<String, usize>>,
 }
 
@@ -132,18 +150,26 @@ impl CalleeProvider for MapCalleeProvider<'_> {
         let Some(map) = self.target_features else {
             return true;
         };
-        let caller_f = map.get(caller).copied().unwrap_or(0);
-        let callee_f = map.get(callee).copied().unwrap_or(0);
-        (callee_f & !caller_f) == 0
+        let Some(callee_f) = map.get(callee) else {
+            return true;
+        };
+        if callee_f.is_baseline() {
+            return true;
+        }
+        map.get(caller)
+            .is_some_and(|caller_f| callee_f.is_subset_of(caller_f))
     }
     fn caller_has_target_features(&self, caller: &str) -> bool {
         self.target_features
-            .is_some_and(|map| map.get(caller).copied().unwrap_or(0) != 0)
+            .is_some_and(|map| map.get(caller).is_some_and(|tf| tf.has_non_baseline()))
     }
     fn caller_count(&self, symbol: &str) -> usize {
         self.caller_counts
             .and_then(|m| m.get(symbol).copied())
             .unwrap_or(1)
+    }
+    fn is_internal_callee(&self, symbol: &str) -> bool {
+        self.is_sole_call_site(symbol)
     }
 }
 
@@ -185,6 +211,7 @@ struct GvnKey {
     aux: u32,
     a: u32,
     b: u32,
+    c: u32,
     ty: u32,
 }
 
@@ -223,19 +250,21 @@ pub fn fused_forward_reduce(
         input.return_ty,
         std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
-    out.stage = input.stage;
     out.calling_conv = input.calling_conv;
     out.slots = std::mem::take(&mut input.slots);
+    out.retired_slots = std::mem::take(&mut input.retired_slots);
     out.symbols = std::mem::take(&mut input.symbols);
     out.indirect_abis = std::mem::take(&mut input.indirect_abis);
     out.inline_asms = std::mem::take(&mut input.inline_asms);
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);
+    out.target_features = std::mem::take(&mut input.target_features);
+    out.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
     let input = &input;
 
     // Map old ValueId -> new ValueId in `out`.
-    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.insts.len()];
+    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.num_insts()];
     for (i, &old_p) in input.param_values.iter().enumerate() {
         let rec = input.inst(old_p);
         let ty = input.ty(old_p);
@@ -260,7 +289,7 @@ pub fn fused_forward_reduce(
         block_map[old_bb.index()] = Some(new_bb);
         for &old_bp in &input.blocks[old_bb.index()].params {
             let new_bp = out.add_block_param(new_bb, input.ty(old_bp));
-            out.facts[new_bp.index()] = input.fact(old_bp);
+            out.facts_mut()[new_bp.index()] = input.fact(old_bp);
             val_map[old_bp.index()] = new_bp;
         }
     }
@@ -273,8 +302,13 @@ pub fn fused_forward_reduce(
     let mut path_by_block: Vec<PathFacts> = vec![PathFacts::default(); out.blocks.len()];
     // Track canonical shared cold trap blocks for Cold TailMerge (Issue #24 P1.5).
     let mut cold_trap_blocks: HashMap<TrapKind, BlockId> = HashMap::default();
-    // Deferred terminators (wired after all block params and inlined continuations exist).
-    let mut deferred_terms: Vec<(BlockId, BlockId)> = Vec::new();
+    // Dynamic reachability & live incoming forward edges for immediate terminator folding:
+    // dead successor blocks of folded branches are NEVER visited and NEVER trigger inlining!
+    let mut reachable = vec![false; input.blocks.len()];
+    if !reachable.is_empty() {
+        reachable[0] = true;
+    }
+    let mut live_fwd_preds: Vec<Vec<BlockId>> = vec![Vec::new(); input.blocks.len()];
     // Tracks the actual exit block for each old block (changes if inlining splits the block!).
     let mut block_tail: Vec<Option<BlockId>> = block_map.clone();
     // Tracks old blocks aborted by statically-false `Assume(0)` so dominated successors
@@ -309,106 +343,39 @@ pub fn fused_forward_reduce(
         }
     }
     let mut inlined_per_callee: HashMap<String, u32> = HashMap::default();
-    // Intra-function callsite priority pre-pass: when a caller has multiple non-free direct
-    // calls, reserve shared hot/ordinary growth budgets in strict `Priority` order so hot-loop
-    // and high-SROA/const-discount calls never starve behind earlier ordinary calls!
+    // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
     let priority_budget_allowed: Option<kfrc_body::fx_hash::HashSet<u32>> = if enable_inline {
-        let mut cands: Vec<(u64, u32, u32, bool)> = Vec::new(); // (priority, old_v, net_growth, in_loop)
-        for &old_bb in &dom.rpo {
-            let blk = &input.blocks[old_bb.index()];
-            if blk.is_cold {
-                continue;
-            }
-            let in_loop = blk.loop_depth > 0;
-            for &old_v in &blk.insts {
-                let rec = input.inst(old_v);
-                if rec.is_dead() || rec.op != Opcode::Call {
-                    continue;
-                }
-                let sym = &input.callees[rec.aux as usize].symbol;
-                if sym == &out.symbol
-                    || callees.is_no_inline(sym)
-                    || !callees.are_target_features_compatible(&out.symbol, sym)
-                {
-                    continue;
-                }
-                let Some(sum) = callees.get_summary(sym) else {
-                    continue;
-                };
-                if callees.is_sole_call_site(sym) {
-                    continue;
-                }
-                let raw_args = input.extra_slice(rec.a, rec.b);
-                let mut cmask = 0u8;
-                let mut smask = 0u8;
-                let mut fmask = 0u8;
-                for (ai, &raw) in raw_args.iter().take(8).enumerate() {
-                    let av = ValueId(raw);
-                    if matches!(input.fact(av), ValueFact::Const(_) | ValueFact::KnownVariant(_)) {
-                        cmask |= 1u8 << ai;
-                    }
-                    let arec = input.inst(av);
-                    if arec.op == Opcode::SlotAddr || arec.alias.is_local() {
-                        smask |= 1u8 << ai;
-                    }
-                    if arec.op == Opcode::SymbolAddr {
-                        fmask |= 1u8 << ai;
-                    }
-                }
-                let (ng, sav) = sum.call_site_net_growth(cmask, smask, fmask, in_loop);
-                if ng == 0 {
-                    continue;
-                }
-                let temp_w: u64 = if in_loop {
-                    8u64 << blk.loop_depth.min(3)
-                } else {
-                    1
-                };
-                let attr_boost: u64 = if callees.is_always_inline(sym) {
-                    4
-                } else if callees.is_hint_inline(sym) {
-                    2
-                } else {
-                    1
-                };
-                let prio = (temp_w * attr_boost * u64::from(sav + 1) * 16) / u64::from(ng + 4);
-                cands.push((prio, old_v.0, ng, in_loop));
-            }
-        }
-        if cands.len() >= 2 {
-            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            let mut hot_used = 0u32;
-            let mut ord_used = 0u32;
-            let mut approved = kfrc_body::fx_hash::HashSet::default();
-            for &(_, raw_v, ng, in_loop) in &cands {
-                if in_loop {
-                    if hot_used + ng <= inline_cfg.inline_hot_total {
-                        hot_used += ng;
-                        approved.insert(raw_v);
-                    }
-                } else if ord_used + ng <= inline_cfg.inline_ord_total {
-                    ord_used += ng;
-                    approved.insert(raw_v);
-                }
-            }
-            Some(approved)
-        } else {
-            None
-        }
+        InlinePolicy::prescan_call_priorities(input, &dom, callees, inline_cfg)
     } else {
         None
     };
     let mut hot_growth_used = 0u32;
     let mut ord_growth_used = 0u32;
+    // Stage C exact projected-size accounting (`middle-end-reducers.md` §4.3):
+    // `projected_insts = input_live_insts.saturating_add_signed(net_added_so_far)`.
+    // Measured ONCE at the top-level RPO sweep (never double-counted inside recursive inlining).
+    let input_live_insts = count_real_live_insts(input);
+    let mut net_added_so_far: i32 = 0;
 
     for &old_bb in &dom.rpo {
         let Some(start_bb) = block_map[old_bb.index()] else {
             continue;
         };
-        if old_bb != BlockId(0)
-            && dom.idom[old_bb.index()].is_valid()
-            && aborted_old_block[dom.idom[old_bb.index()].index()]
+        if !reachable[old_bb.index()]
+            || (old_bb != BlockId(0)
+                && dom.idom[old_bb.index()].is_valid()
+                && aborted_old_block[dom.idom[old_bb.index()].index()])
         {
+            // Deduct pruned dead-block real instructions so `projected_insts` reflects pruning!
+            let skipped = input.blocks[old_bb.index()]
+                .insts
+                .iter()
+                .filter(|&&v| {
+                    let r = input.inst(v);
+                    !r.is_dead() && is_counted_inst(r.op)
+                })
+                .count();
+            net_added_so_far = net_added_so_far.saturating_sub(skipped as i32);
             aborted_old_block[old_bb.index()] = true;
             out.blocks[start_bb.index()].params.clear();
             out.blocks[start_bb.index()].term = Terminator::Unreachable;
@@ -429,10 +396,20 @@ pub fn fused_forward_reduce(
         };
 
         // Cross-block alias-domain memory cache & single-predecessor edge refinement!
+        // Forward predecessors must have emitted a live folded edge to `old_bb`; back-edges
+        // (not yet visited in RPO) are conservatively kept live.
+        let my_rpo = dom.rpo_pos[old_bb.index()];
         let reachable_preds: Vec<BlockId> = input_preds[old_bb.index()]
             .iter()
             .copied()
-            .filter(|p| block_map[p.index()].is_some())
+            .filter(|&p| {
+                block_map[p.index()].is_some()
+                    && if dom.rpo_pos[p.index()] < my_rpo {
+                        live_fwd_preds[old_bb.index()].contains(&p)
+                    } else {
+                        true
+                    }
+            })
             .collect();
         let mut mem_cache: HashMap<MemLocKey, CachedMemVal> = if reachable_preds.len() == 1
             && let Some(p_new) = block_map[reachable_preds[0].index()]
@@ -486,12 +463,14 @@ pub fn fused_forward_reduce(
         }
         let mut aborted_unreachable = false;
 
-        for &old_v in &input.blocks[old_bb.index()].insts {
+        for (inst_pos, &old_v) in input.blocks[old_bb.index()].insts.iter().enumerate() {
             let rec = input.inst(old_v);
             if rec.is_dead() {
                 continue;
             }
             let ty = input.ty(old_v);
+            let old_counted: i32 = i32::from(is_counted_inst(rec.op));
+            let before_out_len = out.num_insts();
 
             // 0. Statically false `Assume(0)` -> immediate `Unreachable`!
             //    Eliminates Rust `core::ub_checks::precondition_check` blocks when UB checks are off.
@@ -501,6 +480,14 @@ pub fn fused_forward_reduce(
                 if const_scalar_of(&out, cond) == Some(0)
                     || path_facts.known_bool_of(cond) == Some(false)
                 {
+                    let tail_skipped = input.blocks[old_bb.index()].insts[inst_pos + 1..]
+                        .iter()
+                        .filter(|&&v| {
+                            let r = input.inst(v);
+                            !r.is_dead() && is_counted_inst(r.op)
+                        })
+                        .count();
+                    net_added_so_far = net_added_so_far.saturating_sub(tail_skipped as i32);
                     aborted_unreachable = true;
                     stats.branches_folded += 1;
                     break;
@@ -517,12 +504,17 @@ pub fn fused_forward_reduce(
                 && out.scalar_int_info(ty).is_some()
             {
                 let new_v = emit_const_scalar(&mut out, cur_bb, c, ty, &mut gvn);
+                let emitted = out.insts()[before_out_len..]
+                    .iter()
+                    .filter(|r| !r.is_dead() && is_counted_inst(r.op))
+                    .count() as i32;
+                net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
                 val_map[old_v.index()] = new_v;
                 stats.constants_folded += 1;
                 continue;
             }
 
-            // 2. On-the-fly Partial-Evaluation Inlining (Issue #24 P0.3)!
+            // 2. On-the-fly Partial-Evaluation Inlining governed by 3-stage `policy::InlinePolicy`!
             //    Also devirtualizes `CallIndirect(SymbolAddr(sym), args)` on the fly so closures
             //    (e.g. `hashbrown` key-equality) inline in the VERY SAME pass!
             let direct_callee_sym: Option<(String, Vec<ValueId>)> = if !enable_inline {
@@ -552,381 +544,171 @@ pub fn fused_forward_reduce(
             } else {
                 None
             };
-            if let Some((callee_sym, args)) = direct_callee_sym {
-                if callee_sym != out.symbol
-                    && !callees.is_no_inline(&callee_sym)
-                    && callees.are_target_features_compatible(&out.symbol, &callee_sym)
-                    && let Some(callee_fn) = callees.get_body(&callee_sym)
-                {
-                    let mut arg_const_mask = 0u8;
-                    let mut arg_slot_mask = 0u8;
-                    let mut arg_fn_mask = 0u8;
-                    for (ai, &a) in args.iter().take(8).enumerate() {
-                        let bit = 1u8 << ai;
-                        if matches!(
-                            out.fact(a),
-                            ValueFact::Const(_) | ValueFact::KnownVariant(_)
-                        ) {
-                            arg_const_mask |= bit;
-                        }
-                        if out.inst(a).op == Opcode::SlotAddr
-                            || out.value_ptr_alias(a).is_local()
-                        {
-                            arg_slot_mask |= bit;
-                        }
-                        if resolve_static_callee_symbol(&out, a).is_some() {
-                            arg_fn_mask |= bit;
-                        }
-                    }
-                    let has_const_or_variant = arg_const_mask != 0;
-                    let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
-                    let in_cold = input.blocks[old_bb.index()].is_cold;
-                    let in_rare_arm = rare_blocks[old_bb.index()];
-                    let is_drop_glue = callee_sym.contains("drop_in_place");
-                    let owned_summary;
-                    let summary = if let Some(s) = callees.get_summary(&callee_sym) {
-                        s
-                    } else {
-                        owned_summary = FunctionSummary::compute(callee_fn);
-                        &owned_summary
-                    };
-
-                    let is_always_inline = callees.is_always_inline(&callee_sym);
-                    let is_hint_inline = callees.is_hint_inline(&callee_sym);
-                    let caller_has_tf = callees.caller_has_target_features(&out.symbol);
-                    let is_tf_always_inline = caller_has_tf && is_always_inline && !in_cold;
-                    let is_tiny_always_inline = is_always_inline
-                        && !summary.has_loops
-                        && !summary.is_cold_heavy_slowpath
-                        && if in_loop || caller_has_tf {
-                            summary.live_insts <= 48 && summary.block_count <= 4
-                        } else {
-                            summary.live_insts <= 32
-                                && summary.block_count <= 4
-                                && summary.residual_cold_cost <= 12
-                        };
-                    let is_sole = callees.is_sole_call_site(&callee_sym);
-                    let call_sites_total = callees.caller_count(&callee_sym);
-                    let (mut net_growth, _savings) = summary.call_site_net_growth(
-                        arg_const_mask,
-                        arg_slot_mask,
-                        arg_fn_mask,
-                        in_loop,
-                    );
-
-                    // Stage S2: Cold/slow-path barrier — forbid absorbing cold-heavy slow paths
-                    // (`OnceLock`/`Arc`/`RawVec::grow_one`, panic/error formatters) across hot->cold boundaries!
-                    // Under Fat LTO, many cold error/init helpers become `is_sole`; keep them out-of-line
-                    // unless both caller and callee are tiny.
-                    let slowpath_blocked = summary.is_cold_heavy_slowpath
-                        && !in_cold
-                        && !is_always_inline
-                        && !(is_sole && out.insts.len() <= 80 && summary.live_insts <= 40);
-                    // Compact `#[inline]` loop helper called inside a hot loop
-                    // (e.g. `httparse::simd::swar::offsetnz` with `if block == 0 { return 8; }`
-                    // and a tiny `Iterator::next` byte loop whose expanded CFG has >6 blocks):
-                    // inlining eliminates per-iteration call overhead and exposes the early-exit fast path.
-                    let is_fast_exit_hint = in_loop
-                        && !in_cold
-                        && is_hint_inline
-                        && !summary.is_cold_heavy_slowpath
-                        && summary.residual_hot_cost <= 28
-                        && summary.live_insts <= 96
-                        && summary.block_count <= 20
-                        && (summary.fast_exit.is_some() || summary.atomic_or_leaf_dispatcher);
-                    // Stage S2: Multi-caller generic parser throttle (e.g. `bitflags` 10x `from_str_radix`,
-                    // `mime::parse`) — require heavy const-pruning when called at >= 3 sites!
-                    let multi_caller_heavy = !is_sole
-                        && !is_tf_always_inline
-                        && !is_tiny_always_inline
-                        && !is_fast_exit_hint
-                        && call_sites_total >= 3
-                        && (summary.has_loops
-                            || summary.residual_hot_cost > if in_loop { 28 } else { 22 });
-
-                    // Four-tier temperature & loop-profile `NetBenefitInliner` policy!
-                    let loop_allowed = !slowpath_blocked
-                        && match summary.loop_profile {
-                            LoopProfile::None => true,
-                            LoopProfile::SingleSmallLoop { body_insts, is_simd } => {
-                                if in_cold {
-                                    false
-                                } else if is_tf_always_inline || is_fast_exit_hint {
-                                    true
-                                } else if is_sole {
-                                    out.insts.len() <= 600 || (in_loop && body_insts <= 32)
-                                } else if in_loop {
-                                    is_simd
-                                        || body_insts <= 32
-                                        || (is_hint_inline
-                                            && body_insts <= 48
-                                            && summary.live_insts <= 80)
-                                } else {
-                                    (is_always_inline && (is_simd || body_insts <= 40))
-                                        || net_growth == 0
-                                }
-                            }
-                            LoopProfile::MultiOrLargeLoop => {
-                                !in_cold
-                                    && (is_fast_exit_hint
-                                        || (is_sole
-                                            && ((in_loop
-                                                && out.insts.len() <= 400
-                                                && summary.live_insts <= 260)
-                                                || (!in_loop
-                                                    && out.insts.len() <= 100
-                                                    && summary.live_insts <= 200)))
-                                        || (is_tf_always_inline && summary.live_insts <= 600)
-                                        || (is_always_inline && summary.live_insts <= 180))
-                            }
-                        };
-
-                    let mut site_threshold: u32 = if in_cold {
-                        6
-                    } else if is_sole {
-                        if in_loop { 260 } else { 180 }
-                    } else if is_tf_always_inline {
-                        600
-                    } else if is_tiny_always_inline {
-                        64
-                    } else if in_loop {
-                        inline_cfg.inline_hot
-                            + if is_always_inline {
-                                80
-                            } else if is_hint_inline {
-                                32
-                            } else {
-                                0
-                            }
-                    } else {
-                        inline_cfg.inline_ordinary
-                            + if is_always_inline {
-                                20
-                            } else if is_hint_inline {
-                                6
-                            } else {
-                                0
-                            }
-                            // Wave F1: Eliminating a >= 16B `sret` ABI stack round-trip at
-                            // rare call sites (e.g. `div_rem_1e16` in `itoa::u128::fmt`) removes
-                            // 24B+ stack writes/reads and enables full register allocation.
-                            + if summary.sret_bytes >= 16
-                                && !summary.has_loops
-                                && !summary.is_cold_heavy_slowpath
-                                && call_sites_total <= 2
-                                && summary.block_count <= 8
+            if let Some((callee_sym, args)) = direct_callee_sym
+                && let Some(callee_fn) = callees.get_body(&callee_sym)
+            {
+                let mut arg_const_mask = 0u8;
+                let mut arg_slot_mask = 0u8;
+                let mut arg_fn_mask = 0u8;
+                for (ai, &a) in args.iter().take(8).enumerate() {
+                    let bit = 1u8 << ai;
+                    let mut cur = a;
+                    let mut has_const_slice_len = false;
+                    for _ in 0..4 {
+                        let arec = out.inst(cur);
+                        match arec.op {
+                            Opcode::Copy => cur = ValueId(arec.a),
+                            Opcode::Cast
+                                if matches!(
+                                    decode_cast(arec.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                ) =>
                             {
-                                32
-                            } else {
-                                0
+                                cur = ValueId(arec.a);
                             }
-                    };
-                    // Wave 1A: Downgrade rare multi-way switch arms and non-tiny `drop_in_place`.
-                    if !in_loop && !is_tf_always_inline {
-                        if in_rare_arm {
-                            site_threshold = site_threshold.min(6);
-                        }
-                        if is_drop_glue && summary.live_insts > 14 {
-                            site_threshold = site_threshold.min(6);
+                            Opcode::MakeSlice | Opcode::PackWords => {
+                                has_const_slice_len =
+                                    const_scalar_of(&out, ValueId(arec.b)).is_some();
+                                break;
+                            }
+                            _ => break,
                         }
                     }
-                    if multi_caller_heavy {
+                    if matches!(
+                        out.fact(a),
+                        ValueFact::Const(_) | ValueFact::KnownVariant(_)
+                    ) || has_const_slice_len
+                    {
+                        arg_const_mask |= bit;
+                    }
+                    if out.inst(a).op == Opcode::SlotAddr || out.value_ptr_alias(a).is_local() {
+                        arg_slot_mask |= bit;
+                    }
+                    if arg_has_static_fn_or_vtable(&out, a) {
+                        arg_fn_mask |= bit;
+                    }
+                }
+                let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
+                let in_cold = input.blocks[old_bb.index()].is_cold;
+                let in_rare_arm = rare_blocks[old_bb.index()];
+                let owned_summary;
+                let summary = if let Some(s) = callees.get_summary(&callee_sym) {
+                    s
+                } else {
+                    owned_summary = FunctionSummary::compute(callee_fn);
+                    &owned_summary
+                };
+                let cur_projected = projected_insts(input_live_insts, net_added_so_far);
+                let repeat_count = inlined_per_callee.get(&callee_sym).copied().unwrap_or(0);
+                let priority_approved = priority_budget_allowed
+                    .as_ref()
+                    .map(|set| set.contains(&old_v.0));
+
+                // First evaluate without dry-run preview; if rejected purely by CostExceedsBenefit
+                // and arguments have constants/variants, run the lightweight dry-run preview!
+                let mut site_ctx = InlineSiteContext {
+                    caller: &out,
+                    callee_sym: &callee_sym,
+                    callee_fn,
+                    summary,
+                    args: &args,
+                    arg_const_mask,
+                    arg_slot_mask,
+                    arg_fn_mask,
+                    in_loop,
+                    in_cold,
+                    in_rare_arm,
+                    inline_depth: 0,
+                    repeat_count,
+                    projected_insts: cur_projected,
+                    hot_growth_used,
+                    ord_growth_used,
+                    priority_approved,
+                    pruned_residual_preview: None,
+                };
+                let mut decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
+                if matches!(
+                    decision,
+                    InlineDecision::Reject(
+                        crate::policy::inline::InlineRejectReason::CostExceedsBenefit
+                            | crate::policy::inline::InlineRejectReason::ColdSlowpathBarrier
+                    )
+                ) && arg_const_mask != 0
+                    && let Some(pruned_res) =
+                        preview_const_pruned_residual_cost(callee_fn, &out, &args)
+                {
+                    site_ctx.pruned_residual_preview = Some(pruned_res);
+                    decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
+                }
+
+                if inline_cfg.inline_stats {
+                    eprintln!(
+                        "inline_eval caller={} callee={} in_loop={} in_cold={} proj={} decision={:?}",
+                        out.symbol, callee_sym, in_loop, in_cold, cur_projected, decision
+                    );
+                }
+
+                if let InlineDecision::Inline {
+                    is_free,
+                    is_sole,
+                    net_growth,
+                    ..
+                } = decision
+                    && let Some((cont_bb, ret_val)) = inline_callee_partial_eval(
+                        &mut out,
+                        cur_bb,
+                        callee_fn,
+                        &args,
+                        ty,
+                        &mut gvn,
+                        &mut cur_escape,
+                        callees,
+                        0,
+                        &mut stats,
+                    )
+                {
+                    let emitted = out.insts()[before_out_len..]
+                        .iter()
+                        .filter(|r| !r.is_dead() && is_counted_inst(r.op))
+                        .count() as i32;
+                    net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
+                    *inlined_per_callee.entry(callee_sym.clone()).or_insert(0) += 1;
+                    if !is_free && !is_sole && !in_cold {
                         if in_loop {
-                            if !is_always_inline && summary.has_loops {
-                                site_threshold = site_threshold.min(28);
-                            }
+                            hot_growth_used = hot_growth_used.saturating_add(net_growth);
                         } else {
-                            // Non-loop multi-caller heavy callee: only inline if const-pruning
-                            // collapses it down to near-zero growth!
-                            site_threshold = site_threshold.min(if is_always_inline { 12 } else { 4 });
+                            ord_growth_used = ord_growth_used.saturating_add(net_growth);
                         }
                     }
-
-                    // Lightweight zero-allocation Dry-Run preview in the grey zone
-                    // (`threshold < net_growth <= 2 * threshold`, or multi-caller const-specialized)!
-                    if loop_allowed
-                        && !is_sole
-                        && has_const_or_variant
-                        && net_growth > site_threshold
-                        && (net_growth <= site_threshold.saturating_mul(2)
-                            || (multi_caller_heavy && net_growth <= 64))
-                        && let Some(pruned_res) =
-                            preview_const_pruned_residual_cost(callee_fn, &out, &args)
-                    {
-                        let pruned_growth = pruned_res.saturating_sub(_savings);
-                        if pruned_growth < net_growth {
-                            net_growth = pruned_growth;
-                        }
+                    cur_bb = cont_bb;
+                    if gvn_by_block.len() < out.blocks.len() {
+                        gvn_by_block.resize_with(out.blocks.len(), HashMap::default);
                     }
-
-                    let is_tiny_leaf = !summary.calls_external
-                        && summary.atomic_or_leaf_dispatcher
-                        && !summary.has_loops
-                        && !summary.is_cold_heavy_slowpath
-                        && if in_loop || caller_has_tf {
-                            summary.live_insts <= 20
-                                && summary.block_count <= 5
-                                && summary.residual_cold_cost <= 12
-                        } else {
-                            summary.live_insts <= 10
-                                && summary.block_count <= 3
-                                && summary.residual_cold_cost <= 6
-                        };
-                    let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
-                        || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
-                        || is_tiny_always_inline
-                        || is_tiny_leaf;
-                    // Wave 1A: Per-caller repeat cap (`REPEAT_MAX`) prevents parser/state-machine
-                    // callers from expanding the same non-trivial helper across 10+ match arms.
-                    let repeat_count = inlined_per_callee.get(&callee_sym).copied().unwrap_or(0);
-                    let repeat_max = if in_loop { 8 } else { 4 };
-                    let repeat_blocked = !is_tf_always_inline
-                        && !is_tiny_leaf
-                        && repeat_count >= repeat_max
-                        && summary.live_insts > 10
-                        && net_growth > 2;
-                    // Wave 1A: Big-caller footprint gate (`BIG_CALLER`) stops already-large
-                    // functions from absorbing unspecialized shared helpers outside loops.
-                    let big_caller_blocked = !in_loop
-                        && !is_tf_always_inline
-                        && !is_tiny_leaf
-                        && out.insts.len() >= 450
-                        && net_growth > 4;
-                    let caller_hard_cap = if is_tf_always_inline
-                        || (caller_has_tf && is_tiny_leaf)
-                    {
-                        4800
-                    } else if is_sole {
-                        if in_loop { 1200 } else { 900 }
-                    } else if is_free_site {
-                        if in_loop || caller_has_tf { 2400 } else { 1200 }
-                    } else if in_loop {
-                        if caller_has_tf || is_always_inline {
-                            2800
-                        } else {
-                            1600
-                        }
+                    if summary.may_write_memory {
+                        mem_cache.retain(|_, cached| {
+                            cached.domain.is_frozen_or_const()
+                                || (!cached.domain.is_escaped(cur_escape)
+                                    && (cached.domain.is_local()
+                                        || cached.domain.unique_index().is_some())
+                                    && !args
+                                        .iter()
+                                        .any(|&a| out.value_ptr_alias(a) == cached.domain))
+                        });
                     } else {
-                        600
-                    };
-
-                    let budget_ok = if is_free_site || is_sole || is_tf_always_inline {
-                        true
-                    } else if in_cold {
-                        true
-                    } else if let Some(ref approved) = priority_budget_allowed {
-                        // Prefer priority-reserved sites, while also allowing newly exposed or
-                        // grey-zone-discounted sites if shared budget remains!
-                        approved.contains(&old_v.0)
-                            || (if in_loop {
-                                hot_growth_used + net_growth <= inline_cfg.inline_hot_total
-                            } else {
-                                ord_growth_used + net_growth <= inline_cfg.inline_ord_total
-                            })
-                    } else if in_loop {
-                        hot_growth_used + net_growth <= inline_cfg.inline_hot_total
-                    } else {
-                        ord_growth_used + net_growth <= inline_cfg.inline_ord_total
-                    };
-
-                    let profitable = loop_allowed
-                        && !repeat_blocked
-                        && !big_caller_blocked
-                        && out.insts.len() <= caller_hard_cap
-                        && if is_free_site {
-                            true
-                        } else if in_cold {
-                            (is_sole && summary.live_insts <= 16 && summary.block_count <= 3)
-                                || net_growth <= 4
-                        } else if is_sole {
-                            out.insts.len() + (summary.live_insts as usize) <= 1400
-                                && if in_loop {
-                                    summary.live_insts <= 260
-                                        && summary.block_count <= 48
-                                        && (out.insts.len() <= 600
-                                            || (summary.live_insts <= 64 && !summary.has_loops))
-                                } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
-                                    summary.live_insts <= 32 && summary.block_count <= 6
-                                } else {
-                                    (out.insts.len() <= 100
-                                        && summary.live_insts <= 180
-                                        && summary.block_count <= 36)
-                                        || (out.insts.len() <= 500
-                                            && summary.live_insts <= 80
-                                            && summary.block_count <= 18)
-                                        || (summary.live_insts <= 32 && summary.block_count <= 8)
-                                }
-                        } else {
-                            net_growth <= site_threshold && budget_ok
-                        };
-                    if inline_cfg.inline_stats {
-                        eprintln!(
-                            "inline_eval caller={} callee={} in_loop={} in_cold={} sole={} ng={} thresh={} ok={}",
-                            out.symbol,
-                            callee_sym,
-                            in_loop,
-                            in_cold,
-                            is_sole,
-                            net_growth,
-                            site_threshold,
-                            profitable
-                        );
+                        mem_cache.retain(|_, cached| {
+                            !write_may_clobber_read(
+                                AliasDomain::SHARED_UNKNOWN,
+                                cached.domain,
+                                cur_escape,
+                            )
+                        });
                     }
-                    if profitable
-                        && let Some((cont_bb, ret_val)) = inline_callee_partial_eval(
-                            &mut out,
-                            cur_bb,
-                            callee_fn,
-                            &args,
-                            ty,
-                            &mut gvn,
-                            &mut cur_escape,
-                            callees,
-                            0,
-                            &mut stats,
-                        )
-                    {
-                        *inlined_per_callee.entry(callee_sym.clone()).or_insert(0) += 1;
-                        if !is_free_site && !is_sole && !in_cold {
-                            if in_loop {
-                                hot_growth_used = hot_growth_used.saturating_add(net_growth);
-                            } else {
-                                ord_growth_used = ord_growth_used.saturating_add(net_growth);
-                            }
-                        }
-                        cur_bb = cont_bb;
-                        // Resize gvn_by_block if inlining added new blocks.
-                        if gvn_by_block.len() < out.blocks.len() {
-                            gvn_by_block.resize_with(out.blocks.len(), HashMap::default);
-                        }
-                        if summary.may_write_memory {
-                            // Asymmetric Opt #1: Never drop `Frozen`/`ReadOnlyConst` or unescaped
-                            // non-argument `Local`/`Unique` loads across inlined calls!
-                            mem_cache.retain(|_, cached| {
-                                cached.domain.is_frozen_or_const()
-                                    || (!cached.domain.is_escaped(cur_escape)
-                                        && (cached.domain.is_local()
-                                            || cached.domain.unique_index().is_some())
-                                        && !args
-                                            .iter()
-                                            .any(|&a| out.value_ptr_alias(a) == cached.domain))
-                            });
-                        } else {
-                            mem_cache.retain(|_, cached| {
-                                !write_may_clobber_read(
-                                    AliasDomain::SHARED_UNKNOWN,
-                                    cached.domain,
-                                    cur_escape,
-                                )
-                            });
-                        }
-                        val_map[old_v.index()] = ret_val;
-                        if rec.op == Opcode::CallIndirect {
-                            stats.calls_devirtualized += 1;
-                        }
-                        stats.calls_inlined += 1;
-                        continue;
+                    val_map[old_v.index()] = ret_val;
+                    if rec.op == Opcode::CallIndirect {
+                        stats.calls_devirtualized += 1;
                     }
+                    stats.calls_inlined += 1;
+                    continue;
                 }
             }
 
@@ -946,7 +728,12 @@ pub fn fused_forward_reduce(
                 callees,
                 &mut stats,
             );
-            let nocapture_mask = if new_v.index() < out.insts.len()
+            let emitted = out.insts()[before_out_len..]
+                .iter()
+                .filter(|r| !r.is_dead() && is_counted_inst(r.op))
+                .count() as i32;
+            net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
+            let nocapture_mask = if new_v.index() < out.num_insts()
                 && out.inst(new_v).op == Opcode::Call
             {
                 let cid = out.inst(new_v).aux as usize;
@@ -985,17 +772,23 @@ pub fn fused_forward_reduce(
         if aborted_unreachable {
             aborted_old_block[old_bb.index()] = true;
             out.blocks[cur_bb.index()].term = Terminator::Unreachable;
-        } else {
-            deferred_terms.push((old_bb, cur_bb));
+            continue;
         }
-    }
 
-    // Wire terminators with constant-branch folding and Cold TailMerge!
-    for (old_bb, cur_bb) in deferred_terms {
-        let map_target = |out: &mut Function, t: JumpTarget| -> JumpTarget {
+        // Immediate terminator folding & Cold TailMerge at block end (Stage 4 CopyingPhase):
+        // folds constant/path-known branches immediately and marks ONLY live targets reachable
+        // so folded dead arms are skipped without triggering inlining!
+        let map_and_mark = |out: &mut Function,
+                            t: JumpTarget,
+                            merge_trap: bool,
+                            cold_trap_blocks: &mut HashMap<TrapKind, BlockId>,
+                            reachable: &mut [bool],
+                            live_fwd_preds: &mut [Vec<BlockId>],
+                            stats: &mut ForwardStats|
+         -> JumpTarget {
             let dst = block_map[t.block.index()].expect("live target block mapped");
             let old_args = input.edge_arg_slice(t.args);
-            if old_args.is_empty() || out.blocks[dst.index()].params.is_empty() {
+            let mapped_t = if old_args.is_empty() || out.blocks[dst.index()].params.is_empty() {
                 JumpTarget {
                     block: dst,
                     args: RangeU32::EMPTY,
@@ -1010,13 +803,40 @@ pub fn fused_forward_reduce(
                     block: dst,
                     args: range,
                 }
+            };
+            let final_t = if merge_trap {
+                maybe_merge_cold_trap_input(
+                    input,
+                    out,
+                    t.block,
+                    mapped_t,
+                    cold_trap_blocks,
+                    stats,
+                )
+            } else {
+                mapped_t
+            };
+            if final_t.block == dst {
+                reachable[t.block.index()] = true;
+                if dom.rpo_pos[old_bb.index()] < dom.rpo_pos[t.block.index()] {
+                    live_fwd_preds[t.block.index()].push(old_bb);
+                }
             }
+            final_t
         };
 
         let new_term = match &input.blocks[old_bb.index()].term {
             Terminator::Goto(t) => {
                 if block_map[t.block.index()].is_some() {
-                    Terminator::Goto(map_target(&mut out, *t))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *t,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else {
                     Terminator::Unreachable
                 }
@@ -1027,7 +847,6 @@ pub fn fused_forward_reduce(
                 else_target,
             } => {
                 let c = resolve_val(&val_map, *cond);
-                let start_bb = block_map[old_bb.index()].unwrap();
                 let path_known = path_by_block
                     .get(start_bb.index())
                     .and_then(|pf| pf.known_bool_of(c))
@@ -1038,16 +857,40 @@ pub fn fused_forward_reduce(
                     stats.branches_folded += 1;
                     let chosen = if cv != 0 { *then_target } else { *else_target };
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(map_target(&mut out, chosen))
+                        Terminator::Goto(map_and_mark(
+                            &mut out,
+                            chosen,
+                            false,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        ))
                     } else {
                         Terminator::Unreachable
                     }
                 } else if t_live && !e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_target(&mut out, *then_target))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *then_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else if !t_live && e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_target(&mut out, *else_target))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *else_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else if !t_live && !e_live {
                     stats.branches_folded += 1;
                     Terminator::Unreachable
@@ -1056,16 +899,35 @@ pub fn fused_forward_reduce(
                         == input.edge_arg_slice(else_target.args)
                 {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_target(&mut out, *then_target))
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *then_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else {
-                    let mut tt = map_target(&mut out, *then_target);
-                    let mut et = map_target(&mut out, *else_target);
-                    // Cold TailMerge: collapse identical empty Trap target blocks into one shared cold trap!
-                    tt = maybe_merge_cold_trap(&mut out, tt, &mut cold_trap_blocks, &mut stats);
-                    et = maybe_merge_cold_trap(&mut out, et, &mut cold_trap_blocks, &mut stats);
+                    let tt = map_and_mark(
+                        &mut out,
+                        *then_target,
+                        true,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    );
+                    let et = map_and_mark(
+                        &mut out,
+                        *else_target,
+                        true,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    );
                     // 1) Unwrap widening `Cast(IntToInt, inner)` (e.g. `bool -> isize/u8/u64`):
-                    //    `x != 0` iff `zext/sext(x) != 0`! Eliminates `setne + movzx + test` on
-                    //    every Rust `Option`/`Result`/iterator branch!
                     let c_unwrapped = if out.inst(c).op == Opcode::Cast
                         && decode_cast(out.inst(c).aux) == CastKind::IntToInt
                     {
@@ -1083,8 +945,7 @@ pub fn fused_forward_reduce(
                     } else {
                         c
                     };
-                    // 2) `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`! Eliminates 27B of
-                    // `Ordering` materialization (`seta/setb/sub/and/test`) in `binary_search`!
+                    // 2) `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`!
                     let final_cond = if out.inst(c_unwrapped).op == Opcode::BinOp
                         && decode_binop(out.inst(c_unwrapped).aux) == BinaryOp::Cmp
                     {
@@ -1121,7 +982,6 @@ pub fn fused_forward_reduce(
                 otherwise,
             } => {
                 let d = resolve_val(&val_map, *discriminant);
-                let start_bb = block_map[old_bb.index()].unwrap();
                 let path_dv = path_by_block
                     .get(start_bb.index())
                     .and_then(|pf| pf.known_const_of(d));
@@ -1132,14 +992,20 @@ pub fn fused_forward_reduce(
                         .find(|&&(k, _)| k == dv)
                         .map_or(*otherwise, |&(_, t)| t);
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(map_target(&mut out, chosen))
+                        Terminator::Goto(map_and_mark(
+                            &mut out,
+                            chosen,
+                            false,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        ))
                     } else {
                         Terminator::Unreachable
                     }
                 } else {
                     let start_pf = path_by_block.get(start_bb.index());
-                    // `BinaryOp::Cmp` (`Ordering`) only yields `{-1 (0xff), 0, 1}` — prune
-                    // impossible niche switch cases (e.g. `Option<Ordering>::None == 2`)!
                     let d_is_three_way_cmp = {
                         let mut cur = d;
                         let mut found = false;
@@ -1152,7 +1018,8 @@ pub fn fused_forward_reduce(
                                 }
                                 Opcode::Copy => cur = ValueId(r.a),
                                 Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
-                                    if out.scalar_int_info(out.ty(cur)).is_some_and(|(b, _)| b >= 8) {
+                                    if out.scalar_int_info(out.ty(cur)).is_some_and(|(b, _)| b >= 8)
+                                    {
                                         cur = ValueId(r.a);
                                     } else {
                                         break;
@@ -1181,10 +1048,17 @@ pub fn fused_forward_reduce(
                                     || matches!(k, 0 | 1 | 0xff | 0xffff | 0xffff_ffff | u64::MAX))
                         })
                         .map(|&(k, t)| {
-                            let mt = map_target(&mut out, t);
                             (
                                 k,
-                                maybe_merge_cold_trap(&mut out, mt, &mut cold_trap_blocks, &mut stats),
+                                map_and_mark(
+                                    &mut out,
+                                    t,
+                                    true,
+                                    &mut cold_trap_blocks,
+                                    &mut reachable,
+                                    &mut live_fwd_preds,
+                                    &mut stats,
+                                ),
                             )
                         })
                         .collect();
@@ -1194,22 +1068,6 @@ pub fn fused_forward_reduce(
                         matches!(ob.term, Terminator::Unreachable)
                             && ob.insts.iter().all(|&v| input.inst(v).is_dead())
                     };
-                    let mut mo = if otherwise_live {
-                        let m = map_target(&mut out, *otherwise);
-                        maybe_merge_cold_trap(&mut out, m, &mut cold_trap_blocks, &mut stats)
-                    } else if let Some((_, last_t)) = mapped_cases.pop() {
-                        stats.branches_folded += 1;
-                        last_t
-                    } else {
-                        // All targets proven unreachable by lattice!
-                        out.blocks[cur_bb.index()].term = Terminator::Unreachable;
-                        continue;
-                    };
-
-                    // Exhaustive Switch simplification:
-                    // If `otherwise` is an empty `Unreachable` block, OR if `mapped_cases` covers
-                    // the entire known `[min, max]` range of `d` (e.g. `bool`/`[0,1]`, `x & 3`, enums),
-                    // promote the last case to `otherwise` so the impossible default disappears!
                     let range_covered = if is_zero_or_one_val(&out, d) {
                         (0..=1u64).all(|val| {
                             mapped_cases.iter().any(|&(k, _)| k == val)
@@ -1231,10 +1089,33 @@ pub fn fused_forward_reduce(
                     } else {
                         false
                     };
-                    if otherwise_live && (otherwise_unreachable || range_covered) && !mapped_cases.is_empty() {
-                        mo = mapped_cases.pop().unwrap().1;
+                    let mut mo = if otherwise_live && !(otherwise_unreachable || range_covered) {
+                        map_and_mark(
+                            &mut out,
+                            *otherwise,
+                            true,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        )
+                    } else if let Some((_, last_t)) = mapped_cases.pop() {
                         stats.branches_folded += 1;
-                    }
+                        last_t
+                    } else if otherwise_live {
+                        map_and_mark(
+                            &mut out,
+                            *otherwise,
+                            true,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        )
+                    } else {
+                        out.blocks[cur_bb.index()].term = Terminator::Unreachable;
+                        continue;
+                    };
 
                     // Drop any case whose target is identical to `otherwise`!
                     let mo_args = out.edge_arg_slice(mo.args).to_vec();
@@ -1255,7 +1136,6 @@ pub fn fused_forward_reduce(
                             _ => None,
                         }
                     {
-                        // Fold `Switch(Cmp(a, b), [(val, t)], otherwise: o)` into `Branch(cmp_op(a, b), t, o)`!
                         let crec = out.inst(d);
                         let bool_ty = out.types.intern(
                             kfrc_body::TypeShape::Bool,
@@ -1279,7 +1159,6 @@ pub fn fused_forward_reduce(
                             else_target: mo,
                         }
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {
-                        // `Switch(d, [(0, t0)], otherwise: t_nz)` == `Branch(d != 0 ? t_nz : t0)`!
                         stats.branches_folded += 1;
                         Terminator::Branch {
                             cond: d,
@@ -1297,6 +1176,7 @@ pub fn fused_forward_reduce(
                             else_target: mo,
                         }
                     } else {
+                        let _ = &mut mo;
                         Terminator::Switch {
                             discriminant: d,
                             cases: mapped_cases,
@@ -1356,13 +1236,13 @@ pub fn fused_forward_reduce(
                 && rec.op != Opcode::Param
                 && rec.op != Opcode::BlockParam
             {
-                out.insts[v.index()].mark_dead();
+                out.insts_mut()[v.index()].mark_dead();
                 // Decrement operand refcounts so cascading dead chains vanish in ONE sweep!
                 let mut ops = Vec::new();
                 out.for_each_operand(v, |op| ops.push(op));
                 for op in ops {
-                    if op.is_valid() && op.index() < out.insts.len() {
-                        out.insts[op.index()].dec_use();
+                    if op.is_valid() && op.index() < out.num_insts() {
+                        out.insts_mut()[op.index()].dec_use();
                     }
                 }
                 stats.dead_insts_removed += 1;
@@ -1428,14 +1308,112 @@ pub fn fused_forward_reduce(
     promote_local_slots(&mut out, &mut stats);
     chk(&out, "promote_local_slots");
 
+    // 10. L42/L48 Live-Slot Compaction: compact genuinely retired slots while preserving
+    //     live addressable ZSTs (e.g. `#[repr(align(64))]`) and rewriting `SlotAddr`,
+    //     `StackSlotDecl.alias`, and instruction `AliasDomain::Local(k)` with one unified map!
+    compact_live_slots(&mut out);
+    chk(&out, "compact_live_slots");
+
     out.analyze_cfg_and_escapes();
     out.recompute_uses();
     (out, stats)
 }
 
+/// Compact genuinely retired stack slots while keeping all live non-retired slots (including
+/// addressable ZSTs with `size == 0`, L48) and rewriting `SlotAddr`, `StackSlotDecl.alias`,
+/// and every instruction's `AliasDomain::Local(k)` through one consistent remap (L42).
+pub fn compact_live_slots(func: &mut Function) {
+    let n_slots = func.slots.len();
+    if n_slots == 0 {
+        return;
+    }
+    let any_retired = (0..n_slots).any(|i| func.is_slot_retired(kfrc_cfg_ir::ir::SlotId(i as u32)));
+    if !any_retired {
+        return;
+    }
+    // Keep any slot that is NOT retired, OR is `is_indirect_ret`, OR is still referenced by a live `SlotAddr`.
+    let mut keep = vec![false; n_slots];
+    for i in 0..n_slots {
+        let sid = kfrc_cfg_ir::ir::SlotId(i as u32);
+        if !func.is_slot_retired(sid) || func.slots[i].is_indirect_ret {
+            keep[i] = true;
+        }
+    }
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let r = func.inst(v);
+            if !r.is_dead() && r.op == Opcode::SlotAddr && (r.aux as usize) < n_slots {
+                keep[r.aux as usize] = true;
+            }
+        }
+    }
+    if keep.iter().all(|&k| k) {
+        return;
+    }
 
-fn maybe_merge_cold_trap(
+    let mut old_to_new: Vec<Option<u32>> = vec![None; n_slots];
+    let mut new_slots = Vec::with_capacity(n_slots);
+    let mut new_retired = Vec::with_capacity(n_slots);
+    for (old_i, slot) in func.slots.drain(..).enumerate() {
+        if keep[old_i] {
+            let new_i = new_slots.len() as u32;
+            let mut s = slot;
+            s.alias = AliasDomain::local(new_i);
+            old_to_new[old_i] = Some(new_i);
+            new_slots.push(s);
+            new_retired.push(func.retired_slots.get(old_i).copied().unwrap_or(false));
+        }
+    }
+    func.slots = new_slots;
+    func.retired_slots = new_retired;
+    func.bump_slot_epoch();
+
+    // Rewrite every instruction's `SlotAddr.aux` AND `AliasDomain::Local(k)` with the same map!
+    for v_idx in 0..func.num_insts() {
+        let mut rec = func.insts()[v_idx];
+        if rec.is_dead() {
+            continue;
+        }
+        let mut changed = false;
+        if matches!(
+            rec.op,
+            Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead
+        ) && (rec.aux as usize) < old_to_new.len()
+        {
+            match old_to_new[rec.aux as usize] {
+                Some(new_i) if rec.aux != new_i => {
+                    rec.aux = new_i;
+                    changed = true;
+                }
+                None if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) => {
+                    rec.mark_dead();
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(old_loc) = rec.alias.local_index()
+            && (old_loc as usize) < old_to_new.len()
+        {
+            let new_dom = match old_to_new[old_loc as usize] {
+                Some(new_i) => AliasDomain::local(new_i),
+                None => AliasDomain::SHARED_UNKNOWN,
+            };
+            if rec.alias != new_dom {
+                rec.alias = new_dom;
+                changed = true;
+            }
+        }
+        if changed {
+            func.insts_mut()[v_idx] = rec;
+        }
+    }
+}
+
+fn maybe_merge_cold_trap_input(
+    input: &Function,
     out: &mut Function,
+    old_target: BlockId,
     target: JumpTarget,
     canonical: &mut HashMap<TrapKind, BlockId>,
     stats: &mut ForwardStats,
@@ -1443,10 +1421,10 @@ fn maybe_merge_cold_trap(
     if !target.args.is_empty() {
         return target;
     }
-    let b = &out.blocks[target.block.index()];
-    if b.params.is_empty()
-        && b.insts.is_empty()
-        && let Terminator::Trap { reason } = b.term
+    let old_b = &input.blocks[old_target.index()];
+    if old_b.params.is_empty()
+        && old_b.insts.iter().all(|&v| input.inst(v).is_dead())
+        && let Terminator::Trap { reason } = old_b.term
     {
         if let Some(&canon_bb) = canonical.get(&reason) {
             if canon_bb != target.block {
@@ -1457,6 +1435,7 @@ fn maybe_merge_cold_trap(
                 };
             }
         } else {
+            out.blocks[target.block.index()].term = Terminator::Trap { reason };
             canonical.insert(reason, target.block);
         }
     }
@@ -1473,7 +1452,7 @@ fn resolve_val(map: &[ValueId], v: ValueId) -> ValueId {
 }
 
 fn is_zero_or_one_val(func: &Function, v: ValueId) -> bool {
-    if !v.is_valid() || v.index() >= func.insts.len() {
+    if !v.is_valid() || v.index() >= func.num_insts() {
         return false;
     }
     if matches!(func.types.shape(func.ty(v)), TypeShape::Bool) {
@@ -1507,6 +1486,7 @@ fn emit_const_scalar(
         aux: rec.aux,
         a: 0,
         b: 0,
+        c: 0,
         ty: ty.0,
     };
     if let Some(&existing) = gvn.get(&key) {
@@ -1532,6 +1512,7 @@ fn emit_gvn_inst(
         aux: rec.aux,
         a: rec.a,
         b: rec.b,
+        c: 0,
         ty: ty.0,
     };
     if let Some(&existing) = gvn.get(&key) {
@@ -1564,7 +1545,7 @@ fn is_commutative(op: BinaryOp) -> bool {
 /// `Opcode::SymbolAddr` or `ConstData::SymbolAddress { addend: 0 }` (through `Copy` / `Cast`).
 fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<String> {
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.insts.len() {
+        if !v.is_valid() || v.index() >= func.num_insts() {
             return None;
         }
         let rec = func.inst(v);
@@ -1595,6 +1576,44 @@ fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<Strin
     None
 }
 
+/// Returns `true` if `v` is a statically known function pointer OR a fat pointer
+/// (`MakeSlice`/`PackWords`/`MakeAggregate`) whose metadata/vtable word is a static symbol
+/// (e.g. `&mut dyn FnMut` passed to `hashbrown::RawTableInner::find_inner`).
+fn arg_has_static_fn_or_vtable(func: &Function, mut v: ValueId) -> bool {
+    if resolve_static_callee_symbol(func, v).is_some() {
+        return true;
+    }
+    for _ in 0..4 {
+        if !v.is_valid() || v.index() >= func.num_insts() {
+            return false;
+        }
+        let rec = func.inst(v);
+        match rec.op {
+            Opcode::Copy => v = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                v = ValueId(rec.a);
+            }
+            Opcode::MakeSlice | Opcode::PackWords => {
+                return resolve_static_callee_symbol(func, ValueId(rec.b)).is_some()
+                    || resolve_static_callee_symbol(func, ValueId(rec.a)).is_some();
+            }
+            Opcode::MakeAggregate if rec.b >= 1 && rec.b <= 4 => {
+                return func
+                    .extra_slice(rec.a, rec.b)
+                    .iter()
+                    .any(|&raw| resolve_static_callee_symbol(func, ValueId(raw)).is_some());
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Derive an intrinsic `ValueFact` from a Rust type (used on `Load` and promoted `BlockParam`s).
 pub(crate) fn type_value_fact(func: &Function, ty: TyId) -> ValueFact {
     if crate::util::is_thin_non_null_type(func, ty) {
@@ -1622,7 +1641,7 @@ fn eval_fast_exit_proven(
             return Some(v);
         };
         for _ in 0..4 {
-            if !v.is_valid() || v.index() >= out.insts.len() {
+            if !v.is_valid() || v.index() >= out.num_insts() {
                 return None;
             }
             let r = out.inst(v);
@@ -1656,11 +1675,30 @@ fn eval_fast_exit_proven(
     let Some(lhs_v) = resolve_arg_word(rule.lhs_param, rule.lhs_word) else {
         return false;
     };
+    // L5: Never evaluate integer FastExitRule on float arguments; sign-extend narrow signed ints.
+    if matches!(out.types.shape(out.ty(lhs_v)), TypeShape::Float { .. }) {
+        return false;
+    }
+    let norm_signed = |val: u64, v: ValueId| -> Option<u64> {
+        if !rule.signed {
+            return Some(val);
+        }
+        let (bits, _) = out.scalar_int_info(out.ty(v))?;
+        if bits < 64 {
+            let sh = 64 - bits;
+            Some((((val as i64) << sh) >> sh) as u64)
+        } else {
+            Some(val)
+        }
+    };
 
     match rule.rhs {
         FastExitRhs::Const(c) => {
             if let Some(a) = const_scalar_of(out, lhs_v) {
-                return rule.op.eval(a, c, rule.signed);
+                let Some(an) = norm_signed(a, lhs_v) else {
+                    return false;
+                };
+                return rule.op.eval(an, c, rule.signed);
             }
             if !rule.signed
                 && let Some((lo, hi)) = unsigned_range(lhs_v)
@@ -1680,11 +1718,17 @@ fn eval_fast_exit_proven(
             let Some(rhs_v) = resolve_arg_word(idx, word) else {
                 return false;
             };
+            if matches!(out.types.shape(out.ty(rhs_v)), TypeShape::Float { .. }) {
+                return false;
+            }
             if lhs_v == rhs_v {
                 return matches!(rule.op, FastExitCmp::Eq | FastExitCmp::Le | FastExitCmp::Ge);
             }
             if let (Some(a), Some(b)) = (const_scalar_of(out, lhs_v), const_scalar_of(out, rhs_v)) {
-                return rule.op.eval(a, b, rule.signed);
+                let (Some(an), Some(bn)) = (norm_signed(a, lhs_v), norm_signed(b, rhs_v)) else {
+                    return false;
+                };
+                return rule.op.eval(an, bn, rule.signed);
             }
             if !rule.signed
                 && let (Some((lo1, hi1)), Some((lo2, hi2))) =

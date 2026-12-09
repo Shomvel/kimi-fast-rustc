@@ -196,6 +196,129 @@ fn convert_instance_inner<'tcx>(
         }
     }
     converter.builder.set_arg_count(definition.parts.len());
+    // Fast-path AVX2 stdarch wrappers themselves into single `Rvalue::SimdWide` bodies so
+    // non-AVX2 `#[inline(always)]` callers (`httparse`, `aho-corasick`, `ppv-lite86`) can keep
+    // legal calls standalone while still inlining to single AVX2 instructions in AVX2 callers!
+    if matches!(
+            tcx.crate_name(instance.def_id().krate).as_str(),
+            "core" | "std" | "core_arch"
+        )
+        && let Some(item_name) = tcx.opt_item_name(instance.def_id())
+        && tcx.def_path_str(instance.def_id()).contains("arch::")
+        && definition.spread_local.is_none()
+        && matches!(definition.parts.len(), 1 | 2)
+    {
+        let imm8_const = || {
+            instance
+                .args
+                .first()
+                .and_then(|a| a.as_const())
+                .and_then(|c| converter.monomorphize(c).try_to_leaf())
+                .and_then(|s| u8::try_from(s.to_bits_unchecked()).ok())
+        };
+        let arg0 = Operand::Copy(Place::local(LocalId(1)));
+        let rval_opt = if definition.parts.len() == 1 {
+            let op_128 = match item_name.as_str() {
+                "_mm_shuffle_epi32" => imm8_const().map(kfrc_body::Simd128Op::Pshufd),
+                "_mm_bslli_si128" | "_mm_slli_si128" => {
+                    imm8_const().map(kfrc_body::Simd128Op::Pslldq)
+                }
+                "_mm_bsrli_si128" | "_mm_srli_si128" => {
+                    imm8_const().map(kfrc_body::Simd128Op::Psrldq)
+                }
+                "_mm_srli_epi16" => imm8_const().map(kfrc_body::Simd128Op::ShrU16Imm),
+                "_mm_slli_epi16" => imm8_const().map(kfrc_body::Simd128Op::Shl16Imm),
+                "_mm_srli_epi32" => imm8_const().map(kfrc_body::Simd128Op::ShrU32Imm),
+                "_mm_slli_epi32" => imm8_const().map(kfrc_body::Simd128Op::Shl32Imm),
+                "_mm_srli_epi64" => imm8_const().map(kfrc_body::Simd128Op::ShrU64Imm),
+                "_mm_slli_epi64" => imm8_const().map(kfrc_body::Simd128Op::Shl64Imm),
+                _ => None,
+            };
+            if let Some(op) = op_128 {
+                Some(Rvalue::Simd128(op, vec![arg0]))
+            } else if converter.cfg_supports_simd_wide(256) {
+                let op = match item_name.as_str() {
+                    "_mm256_set1_epi8" => Some(kfrc_body::Simd128Op::Splat8),
+                    "_mm256_srli_epi16" => imm8_const().map(kfrc_body::Simd128Op::ShrU16Imm),
+                    "_mm256_slli_epi16" => imm8_const().map(kfrc_body::Simd128Op::Shl16Imm),
+                    "_mm256_srli_epi32" => imm8_const().map(kfrc_body::Simd128Op::ShrU32Imm),
+                    "_mm256_slli_epi32" => imm8_const().map(kfrc_body::Simd128Op::Shl32Imm),
+                    "_mm256_srli_epi64" => imm8_const().map(kfrc_body::Simd128Op::ShrU64Imm),
+                    "_mm256_slli_epi64" => imm8_const().map(kfrc_body::Simd128Op::Shl64Imm),
+                    "_mm256_shuffle_epi32" => imm8_const().map(kfrc_body::Simd128Op::Pshufd),
+                    "_mm256_bslli_epi128" | "_mm256_slli_si256" => {
+                        imm8_const().map(kfrc_body::Simd128Op::Pslldq)
+                    }
+                    "_mm256_bsrli_epi128" | "_mm256_srli_si256" => {
+                        imm8_const().map(kfrc_body::Simd128Op::Psrldq)
+                    }
+                    "_mm256_extracti128_si256" | "_mm256_extractf128_si256" => {
+                        imm8_const().map(|imm| kfrc_body::Simd128Op::Extract128(imm & 1))
+                    }
+                    "_mm256_castsi128_si256" | "_mm256_zextsi128_si256" => {
+                        Some(kfrc_body::Simd128Op::ZeroExt128To256)
+                    }
+                    _ => None,
+                };
+                op.map(|op| Rvalue::SimdWide {
+                    bits: 256,
+                    op,
+                    args: vec![arg0],
+                })
+            } else {
+                None
+            }
+        } else {
+            let arg1 = Operand::Copy(Place::local(LocalId(2)));
+            let op_128 = match item_name.as_str() {
+                "_mm_unpacklo_epi64" => Some(kfrc_body::Simd128Op::PunpcklQdq),
+                "_mm_unpackhi_epi64" => Some(kfrc_body::Simd128Op::PunpckhQdq),
+                _ => None,
+            };
+            if let Some(op) = op_128 {
+                Some(Rvalue::Simd128(op, vec![arg0, arg1]))
+            } else if converter.cfg_supports_simd_wide(256) {
+                let op = match item_name.as_str() {
+                    "_mm256_max_epu8" => Some(kfrc_body::Simd128Op::MaxU8),
+                    "_mm256_min_epu8" => Some(kfrc_body::Simd128Op::MinU8),
+                    "_mm256_max_epi8" => Some(kfrc_body::Simd128Op::MaxS8),
+                    "_mm256_min_epi8" => Some(kfrc_body::Simd128Op::MinS8),
+                    "_mm256_unpacklo_epi64" => Some(kfrc_body::Simd128Op::PunpcklQdq),
+                    "_mm256_unpackhi_epi64" => Some(kfrc_body::Simd128Op::PunpckhQdq),
+                    "_mm256_inserti128_si256" | "_mm256_insertf128_si256" => {
+                        imm8_const().map(|imm| kfrc_body::Simd128Op::Insert128(imm & 1))
+                    }
+                    "_mm256_permute2x128_si256" | "_mm256_permute2f128_si256" => {
+                        imm8_const().map(kfrc_body::Simd128Op::Perm2x128)
+                    }
+                    "_mm256_alignr_epi8" => imm8_const()
+                        .filter(|&imm| imm < 16)
+                        .map(kfrc_body::Simd128Op::Palignr),
+                    _ => None,
+                };
+                op.map(|op| Rvalue::SimdWide {
+                    bits: 256,
+                    op,
+                    args: vec![arg0, arg1],
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(rval) = rval_opt {
+            converter
+                .builder
+                .push_statement(StatementKind::Assign(Place::local(ret), rval));
+            converter.builder.finish_block(Terminator::Return, false);
+            let mut body = converter.builder.finish();
+            if use_shared_types {
+                let mut c = cache.borrow_mut();
+                c.shared_types = std::mem::take(&mut body.types);
+                c.shared_ty_ids = converter.types;
+            }
+            return Ok(body);
+        }
+    }
     let need_names = crate::config::get().dump_body;
     for (local, declaration) in mir.local_decls.iter_enumerated() {
         if converter.local_map.contains_key(&local) {

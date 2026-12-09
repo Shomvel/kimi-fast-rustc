@@ -1,0 +1,1663 @@
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn next_graph_id() -> u64 {
+    NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+use kfrc_body::{
+    AsmOptions, AsmRegSpec, AsmTemplatePiece, CastKind, DataObject, FunctionAbi, IntegerIntrinsic,
+    RecordedTypes, TyId, TypeOracle, TypeShape,
+};
+
+use crate::alias::{AliasDomain, EscapeState};
+use super::{
+    BlockId, CalleeId, ConstId, InstRec, InstTable, Opcode, SlotId, SymbolId, ValueFact, ValueId,
+    decode_cast,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackSlotDecl {
+    pub ty: TyId,
+    pub size: u32,
+    pub align: u32,
+    pub alias: AliasDomain,
+    pub is_indirect_ret: bool,
+}
+
+/// Exact compiler-synthesized atomic intrinsic identity (set only by the frontend
+/// on exact crate-private runtime symbols, never inferred from user symbol names).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtomicCallKind {
+    Fence,
+    Load { bytes: u8, signed: bool },
+    Store { bytes: u8, seq_cst: bool },
+}
+
+/// Target of a direct call in S-IR/L-IR.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CalleeDecl {
+    pub symbol: String,
+    pub abi: FunctionAbi,
+    pub calling_conv: CallingConv,
+    pub atomic_kind: Option<AtomicCallKind>,
+}
+
+/// Calling convention selected for a function.
+///
+/// Public / `extern` / address-taken functions use `SysV`. Crate-internal functions
+/// can opt into `InternalFast` (up to 6 GPR arg words + 4 GPR return words, zero stack
+/// spilling for medium aggregates) or `DualChannelResult` (Ok value in hot registers,
+/// tag in dedicated register/flag, Err written to cold out-slot).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CallingConv {
+    #[default]
+    SysV,
+    /// Specialized internal convention for `Result<T, E>`-shaped returns.
+    DualChannelResult {
+        ok_variant: u32,
+        err_variant: u32,
+    },
+}
+
+/// Constant payload stored in `Function::consts`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConstData {
+    Scalar(u128),
+    /// All-zero first-class SSA SIMD vector (`Vec128` / `Vec256` / `Vec512`); width from `func.ty(v)`.
+    VecZero,
+    ZeroSized,
+    SymbolAddress { symbol: SymbolId, addend: i64 },
+}
+
+/// Jump target with explicit SSA block arguments (`edge_args[args.start..args.end]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JumpTarget {
+    pub block: BlockId,
+    pub args: RangeU32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RangeU32 {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl RangeU32 {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn new(start: u32, len: u32) -> Self {
+        Self { start, len }
+    }
+
+    #[inline]
+    pub const fn as_usize_range(self) -> Range<usize> {
+        self.start as usize..(self.start + self.len) as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Control-flow terminator at the end of a basic block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Terminator {
+    /// Unconditional branch passing block arguments.
+    Goto(JumpTarget),
+    /// Conditional branch on boolean/integer `cond != 0`.
+    Branch {
+        cond: ValueId,
+        then_target: JumpTarget,
+        else_target: JumpTarget,
+    },
+    /// Multi-way integer switch.
+    Switch {
+        discriminant: ValueId,
+        cases: Vec<(u64, JumpTarget)>,
+        otherwise: JumpTarget,
+    },
+    /// Return optional SSA value (`None` for unit/ZST).
+    Return(Option<ValueId>),
+    /// Explicit trap / panic abort (always classified as cold).
+    Trap { reason: TrapKind },
+    /// Statically unreachable (source UB if reached).
+    Unreachable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrapKind {
+    BoundsCheck,
+    Overflow,
+    DivByZero,
+    AssertFailed,
+    UnwindAbort,
+}
+
+impl Terminator {
+    pub fn for_each_target(&self, mut f: impl FnMut(JumpTarget)) {
+        match self {
+            Self::Goto(t) => f(*t),
+            Self::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                f(*then_target);
+                f(*else_target);
+            }
+            Self::Switch {
+                cases, otherwise, ..
+            } => {
+                for &(_, t) in cases {
+                    f(t);
+                }
+                f(*otherwise);
+            }
+            Self::Return(_) | Self::Trap { .. } | Self::Unreachable => {}
+        }
+    }
+
+    pub fn for_each_target_mut(&mut self, mut f: impl FnMut(&mut JumpTarget)) {
+        match self {
+            Self::Goto(t) => f(t),
+            Self::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                f(then_target);
+                f(else_target);
+            }
+            Self::Switch {
+                cases, otherwise, ..
+            } => {
+                for (_, t) in cases {
+                    f(t);
+                }
+                f(otherwise);
+            }
+            Self::Return(_) | Self::Trap { .. } | Self::Unreachable => {}
+        }
+    }
+
+    pub fn is_cold_exit(&self) -> bool {
+        matches!(self, Self::Trap { .. } | Self::Unreachable)
+    }
+}
+
+/// Metadata for one basic block. Instructions are contiguous in `Function::insts`.
+#[derive(Clone, Debug)]
+pub struct BlockData {
+    /// Block parameter `ValueId`s (all `Opcode::BlockParam`).
+    pub params: Vec<ValueId>,
+    /// Ordered body instruction `ValueId`s (contiguous after RPO compaction).
+    pub insts: Vec<ValueId>,
+    pub term: Terminator,
+    /// Loop nesting depth (`0` = outside loops).
+    pub loop_depth: u16,
+    /// Cold path flag (panics, bounds check failure, unlikely error blocks).
+    pub is_cold: bool,
+    /// Flow-sensitive escape state at block entry and exit.
+    pub escape_in: EscapeState,
+    pub escape_out: EscapeState,
+}
+
+impl BlockData {
+    pub fn new() -> Self {
+        Self {
+            params: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Unreachable,
+            loop_depth: 0,
+            is_cold: false,
+            escape_in: EscapeState::EMPTY,
+            escape_out: EscapeState::EMPTY,
+        }
+    }
+}
+
+impl Default for BlockData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Operand metadata for an IR `Opcode::InlineAsm` instruction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IrAsmOperand {
+    /// Input-only register operand (`in_extra_idx` indexes into the instruction's `extra` slice).
+    In {
+        reg: AsmRegSpec,
+        extra_idx: u16,
+        bytes: u8,
+        is_float: bool,
+        /// True if `extra[extra_idx]` holds a `SlotAddr` (used for 16B/32B SIMD operands).
+        is_slot: bool,
+    },
+    /// Output-only register operand (or pure clobber when `extra_idx` is `None`).
+    Out {
+        reg: AsmRegSpec,
+        late: bool,
+        /// Index into `extra` holding the output `SlotAddr`, or `None` if discarded (`_`).
+        extra_idx: Option<u16>,
+        bytes: u8,
+        is_float: bool,
+    },
+    /// Input+output register operand (`in_extra_idx` is input value/slot, `out_extra_idx` is optional output slot).
+    InOut {
+        reg: AsmRegSpec,
+        late: bool,
+        in_extra_idx: u16,
+        in_bytes: u8,
+        in_is_float: bool,
+        in_is_slot: bool,
+        out_extra_idx: Option<u16>,
+        out_bytes: u8,
+        out_is_float: bool,
+    },
+    Const(String),
+    SymFn(String),
+    SymStatic(String),
+}
+
+/// Auxiliary declaration for one `Opcode::InlineAsm` instruction in `Function::inline_asms`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InlineAsmDecl {
+    pub template: Vec<AsmTemplatePiece>,
+    pub operands: Vec<IrAsmOperand>,
+    pub options: AsmOptions,
+}
+
+/// Complete CFG-SSA function stored in flat arena pools.
+///
+/// Stage (L1 S-IR vs L2 L-IR) is enforced at compile time via [`crate::SirFunction`]
+/// and [`crate::LirFunction`]; there is no runtime `IrStage` tag.
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub symbol: String,
+    pub calling_conv: CallingConv,
+    pub abi: FunctionAbi,
+    pub return_ty: TyId,
+    pub param_values: Vec<ValueId>,
+    pub param_tys: Vec<TyId>,
+    pub types: RecordedTypes,
+
+    // Flat columnar pools (16B InstRec + tys + facts encapsulated in `InstTable` SoA)
+    pub inst_table: InstTable,
+    pub extra: Vec<u32>,
+    pub edge_args: Vec<ValueId>,
+    pub blocks: Vec<BlockData>,
+
+    // Auxiliary tables
+    pub consts: Vec<ConstData>,
+    pub slots: Vec<StackSlotDecl>,
+    pub callees: Vec<CalleeDecl>,
+    pub indirect_abis: Vec<FunctionAbi>,
+    pub intrinsics: Vec<IntegerIntrinsic>,
+    pub symbols: Vec<String>,
+    pub data_objects: Vec<DataObject>,
+    pub inline_asms: Vec<InlineAsmDecl>,
+
+    /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
+    pub has_loops: bool,
+    /// Guaranteed dereferenceable byte count for each entry parameter (`0` if unknown).
+    /// Populated from Rust `&T`, `&mut T`, `PassMode::Indirect`, and `sret` layouts.
+    pub deref_args: Vec<u32>,
+    /// Effective x86-64 target features for this function (crate base features
+    /// unioned with per-function `#[target_feature]` attributes). Shared truth
+    /// source for inlining compatibility and backend ISA legality.
+    pub target_features: crate::target_features::TargetFeatureSet,
+    /// Unique monotonic identifier for this IR graph instance (guards `AnalysisCache`
+    /// against reusing `ValueId`-indexed facts across double-buffered `CopyingPhase` swaps).
+    pub graph_id: u64,
+    /// 5-dimensional dirty epochs for `AnalysisCache` (CFG, value defs, memory, slots, heap).
+    pub cfg_epoch: u32,
+    pub def_epoch: u32,
+    pub mem_epoch: u32,
+    pub slot_epoch: u32,
+    pub heap_epoch: u32,
+    /// Explicit per-slot retirement bits (L48: separates retired slots from live
+    /// zero-sized addressable slots such as `#[repr(align(64))] struct Zst;`).
+    pub retired_slots: Vec<bool>,
+    /// External undefined symbols with `STB_WEAK` linkage (`#[linkage = "extern_weak"]`, L51):
+    /// unresolved weak references with zero addend may evaluate to null (0), so `SymbolAddr`
+    /// and `ConstData::SymbolAddress { addend: 0 }` must NOT be treated as `NonNull`.
+    pub weak_extern_symbols: kfrc_body::fx_hash::HashSet<String>,
+    /// Verified single-block lifetime `(block_idx, start_inst_pos, end_inst_pos)` extracted
+    /// from paired `StorageLive`/`StorageDead` markers on unescaped slots before L-IR lowering
+    /// (`rust-semantics.md` §A5). `None` conservatively falls back to full dataflow liveness.
+    pub slot_single_block_lifetime: Vec<Option<(u32, u32, u32)>>,
+}
+
+/// 16-bit function feature flags computed in one O(N) linear scan (inspired by `forge-opt`
+/// `FuncFlags`), allowing irrelevant optimization passes to skip in O(1) with zero overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FuncFlags(pub u16);
+
+impl FuncFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const HAS_LOOPS: u16 = 1 << 0;
+    pub const HAS_COPY_BYTES: u16 = 1 << 1;
+    pub const HAS_I128: u16 = 1 << 2;
+    pub const HAS_SIMD: u16 = 1 << 3;
+    pub const HAS_HEAP_OPS: u16 = 1 << 4;
+    pub const HAS_BOUNDS_CHECK: u16 = 1 << 5;
+    pub const HAS_CALLS: u16 = 1 << 6;
+    pub const HAS_SWITCH: u16 = 1 << 7;
+    pub const HAS_MEMOPS: u16 = 1 << 8;
+
+    #[inline]
+    pub const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub const fn has_any(self, mask: u16) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, bit: u16) {
+        self.0 |= bit;
+    }
+}
+
+/// Stage-neutral alias for `Function` backing [`crate::SirFunction`] and [`crate::LirFunction`].
+pub type FunctionData = Function;
+
+impl Function {
+    pub fn new(
+        symbol: impl Into<String>,
+        abi: FunctionAbi,
+        return_ty: TyId,
+        types: RecordedTypes,
+    ) -> Self {
+        Self {
+            symbol: symbol.into(),
+            calling_conv: CallingConv::SysV,
+            abi,
+            return_ty,
+            param_values: Vec::new(),
+            param_tys: Vec::new(),
+            types,
+            inst_table: InstTable::new(),
+            extra: Vec::new(),
+            edge_args: Vec::new(),
+            blocks: Vec::new(),
+            consts: Vec::new(),
+            slots: Vec::new(),
+            callees: Vec::new(),
+            indirect_abis: Vec::new(),
+            intrinsics: Vec::new(),
+            symbols: Vec::new(),
+            data_objects: Vec::new(),
+            inline_asms: Vec::new(),
+            has_loops: false,
+            deref_args: Vec::new(),
+            target_features: crate::target_features::TargetFeatureSet::baseline(),
+            graph_id: next_graph_id(),
+            cfg_epoch: 0,
+            def_epoch: 0,
+            mem_epoch: 0,
+            slot_epoch: 0,
+            heap_epoch: 0,
+            retired_slots: Vec::new(),
+            weak_extern_symbols: kfrc_body::fx_hash::HashSet::default(),
+            slot_single_block_lifetime: Vec::new(),
+        }
+    }
+
+    /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions.
+    pub fn compute_flags(&self) -> FuncFlags {
+        let mut flags = FuncFlags::EMPTY;
+        if self.has_loops {
+            flags.set(FuncFlags::HAS_LOOPS);
+        }
+        for &pv in &self.param_values {
+            if matches!(
+                self.types.shape(self.ty(pv)),
+                TypeShape::Int { width, .. } if width.bits(64) == 128
+            ) {
+                flags.set(FuncFlags::HAS_I128);
+            }
+        }
+        for block in &self.blocks {
+            for &pv in &block.params {
+                if matches!(
+                    self.types.shape(self.ty(pv)),
+                    TypeShape::Int { width, .. } if width.bits(64) == 128
+                ) {
+                    flags.set(FuncFlags::HAS_I128);
+                }
+            }
+            for &v in &block.insts {
+                let rec = self.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::CopyBytes => flags.set(FuncFlags::HAS_COPY_BYTES),
+                    Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
+                        flags.set(FuncFlags::HAS_SIMD)
+                    }
+                    Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
+                    Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
+                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
+                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
+                    _ => {}
+                }
+                if matches!(
+                    self.types.shape(self.ty(v)),
+                    TypeShape::Int { width, .. } if width.bits(64) == 128
+                ) {
+                    flags.set(FuncFlags::HAS_I128);
+                }
+            }
+            if matches!(block.term, Terminator::Switch { .. }) {
+                flags.set(FuncFlags::HAS_SWITCH);
+            }
+        }
+        flags
+    }
+
+    #[inline]
+    pub fn bump_cfg_epoch(&mut self) {
+        self.cfg_epoch = self.cfg_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_def_epoch(&mut self) {
+        self.def_epoch = self.def_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_mem_epoch(&mut self) {
+        self.mem_epoch = self.mem_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_slot_epoch(&mut self) {
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_heap_epoch(&mut self) {
+        self.heap_epoch = self.heap_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn bump_all_epochs(&mut self) {
+        self.bump_cfg_epoch();
+        self.bump_def_epoch();
+        self.bump_mem_epoch();
+        self.bump_slot_epoch();
+        self.bump_heap_epoch();
+    }
+
+    /// Semantic mutator: replace a block's terminator and bump `cfg_epoch`.
+    #[inline]
+    pub fn set_term(&mut self, bb: BlockId, term: Terminator) {
+        self.blocks[bb.index()].term = term;
+        self.bump_cfg_epoch();
+    }
+
+    /// Semantic mutator: update a single CFG edge argument in place and bump `cfg_epoch`.
+    #[inline]
+    pub fn set_edge_arg(&mut self, edge_idx: usize, val: ValueId) {
+        self.edge_args[edge_idx] = val;
+        self.bump_cfg_epoch();
+    }
+
+    /// Semantic mutator: update a single `extra` operand in place and bump `def_epoch`.
+    #[inline]
+    pub fn set_extra_arg(&mut self, extra_idx: usize, val: u32) {
+        self.extra[extra_idx] = val;
+        self.bump_def_epoch();
+    }
+
+    /// Semantic mutator: mark an instruction dead and bump the relevant dirty epochs.
+    #[inline]
+    pub fn mark_dead(&mut self, v: ValueId) {
+        let rec = self.inst_table.get_mut(v);
+        if rec.is_dead() {
+            return;
+        }
+        let op = rec.op;
+        rec.mark_dead();
+        self.bump_def_epoch();
+        if matches!(
+            op,
+            Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect
+        ) {
+            self.bump_mem_epoch();
+        }
+        if matches!(op, Opcode::HeapAlloc | Opcode::HeapFree) {
+            self.bump_heap_epoch();
+            self.bump_mem_epoch();
+        }
+    }
+
+    /// Retire a local stack slot without erasing its Rust layout `size` (L48).
+    #[inline]
+    pub fn retire_slot(&mut self, slot: SlotId) {
+        let idx = slot.index();
+        if idx < self.slots.len() {
+            if self.retired_slots.len() < self.slots.len() {
+                self.retired_slots.resize(self.slots.len(), false);
+            }
+            if !self.retired_slots[idx] {
+                self.retired_slots[idx] = true;
+                self.bump_slot_epoch();
+                self.bump_mem_epoch();
+            }
+            if let Some(lt) = self.slot_single_block_lifetime.get_mut(idx) {
+                *lt = None;
+            }
+        }
+    }
+
+    /// Erase all `StorageDead(slot)` markers for `slot` across the function (sound whenever
+    /// a pass extends `slot`'s lifetime past a `StorageDead` boundary).
+    pub fn erase_slot_storage_dead(&mut self, slot: SlotId) {
+        let target = slot.0;
+        let mut erased = false;
+        for blk in &self.blocks {
+            for &v in &blk.insts {
+                let rec = self.inst_table.get_mut(v);
+                if !rec.is_dead() && rec.op == Opcode::StorageDead && rec.aux == target {
+                    rec.mark_dead();
+                    erased = true;
+                }
+            }
+        }
+        if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
+            *lt = None;
+        }
+        if erased {
+            self.bump_mem_epoch();
+        }
+    }
+
+    /// Erase all `StorageLive(slot)` and `StorageDead(slot)` markers for `slot`.
+    pub fn erase_slot_storage_markers(&mut self, slot: SlotId) {
+        let target = slot.0;
+        let mut erased = false;
+        for blk in &self.blocks {
+            for &v in &blk.insts {
+                let rec = self.inst_table.get_mut(v);
+                if !rec.is_dead()
+                    && matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
+                    && rec.aux == target
+                {
+                    rec.mark_dead();
+                    erased = true;
+                }
+            }
+        }
+        if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
+            *lt = None;
+        }
+        if erased {
+            self.bump_mem_epoch();
+        }
+    }
+
+    /// Retire `slot` and erase any lingering `StorageLive`/`StorageDead` markers referencing it.
+    #[inline]
+    pub fn retire_slot_and_erase_markers(&mut self, slot: SlotId) {
+        self.retire_slot(slot);
+        self.erase_slot_storage_markers(slot);
+    }
+
+    /// L41 canonical check: true iff `src_ty` can directly replace `dst_ty` without an explicit
+    /// `Cast` (same register bank and identical scalar/vector bit-width or byte size).
+    pub fn same_bank_and_scalar_width(&self, dst_ty: TyId, src_ty: TyId) -> bool {
+        if dst_ty == src_ty {
+            return true;
+        }
+        let dv = self.vec_width_bits(dst_ty);
+        let sv = self.vec_width_bits(src_ty);
+        if dv.is_some() || sv.is_some() {
+            return dv == sv;
+        }
+        match (self.types.shape(dst_ty), self.types.shape(src_ty)) {
+            (TypeShape::Float { bits: a }, TypeShape::Float { bits: b }) => a == b,
+            (TypeShape::Float { .. }, _) | (_, TypeShape::Float { .. }) => false,
+            (TypeShape::Int { width: a, .. }, TypeShape::Int { width: b, .. }) => {
+                a.bits(64) == b.bits(64)
+            }
+            (TypeShape::Bool, TypeShape::Int { width, .. })
+            | (TypeShape::Int { width, .. }, TypeShape::Bool) => width.bits(64) == 8,
+            (TypeShape::Char, TypeShape::Int { width, .. })
+            | (TypeShape::Int { width, .. }, TypeShape::Char) => width.bits(64) == 32,
+            (TypeShape::Bool, TypeShape::Char) | (TypeShape::Char, TypeShape::Bool) => false,
+            _ => {
+                let ds = self.types.size_align(dst_ty).map(|s| s.size);
+                let ss = self.types.size_align(src_ty).map(|s| s.size);
+                ds.is_some() && ds == ss
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_slot_retired(&self, slot: SlotId) -> bool {
+        self.retired_slots.get(slot.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn live_slot_count(&self) -> usize {
+        (0..self.slots.len())
+            .filter(|&i| !self.is_slot_retired(SlotId(i as u32)))
+            .count()
+    }
+
+    #[inline]
+    pub fn new_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(BlockData::new());
+        self.bump_cfg_epoch();
+        id
+    }
+
+    #[inline]
+    pub fn push_extra(&mut self, values: &[u32]) -> (u32, u32) {
+        let start = self.extra.len() as u32;
+        self.extra.extend_from_slice(values);
+        self.bump_def_epoch();
+        (start, values.len() as u32)
+    }
+
+    #[inline]
+    pub fn extra_slice(&self, start: u32, len: u32) -> &[u32] {
+        &self.extra[start as usize..(start + len) as usize]
+    }
+
+    #[inline]
+    pub fn push_edge_args(&mut self, args: &[ValueId]) -> RangeU32 {
+        let start = self.edge_args.len() as u32;
+        self.edge_args.extend_from_slice(args);
+        self.bump_cfg_epoch();
+        RangeU32::new(start, args.len() as u32)
+    }
+
+    #[inline]
+    pub fn edge_arg_slice(&self, range: RangeU32) -> &[ValueId] {
+        &self.edge_args[range.as_usize_range()]
+    }
+
+    #[inline]
+    pub fn add_const(&mut self, data: ConstData) -> ConstId {
+        if let Some(pos) = self.consts.iter().position(|c| *c == data) {
+            return ConstId(pos as u32);
+        }
+        let id = ConstId(self.consts.len() as u32);
+        self.consts.push(data);
+        id
+    }
+
+    #[inline]
+    pub fn is_weak_extern_symbol(&self, sid: SymbolId) -> bool {
+        self.symbols
+            .get(sid.index())
+            .is_some_and(|name| self.weak_extern_symbols.contains(name))
+    }
+
+    #[inline]
+    pub fn intern_symbol(&mut self, name: &str) -> SymbolId {
+        if let Some(pos) = self.symbols.iter().position(|s| s == name) {
+            return SymbolId(pos as u32);
+        }
+        let id = SymbolId(self.symbols.len() as u32);
+        self.symbols.push(name.to_owned());
+        id
+    }
+
+    #[inline]
+    pub fn add_callee(&mut self, callee: CalleeDecl) -> CalleeId {
+        if let Some(pos) = self.callees.iter().position(|c| *c == callee) {
+            return CalleeId(pos as u32);
+        }
+        let id = CalleeId(self.callees.len() as u32);
+        self.callees.push(callee);
+        id
+    }
+
+    #[inline]
+    pub fn add_intrinsic(&mut self, intr: kfrc_body::IntegerIntrinsic) -> u32 {
+        if let Some(pos) = self.intrinsics.iter().position(|i| *i == intr) {
+            return pos as u32;
+        }
+        let id = self.intrinsics.len() as u32;
+        self.intrinsics.push(intr);
+        id
+    }
+
+    #[inline]
+    pub fn add_slot(&mut self, decl: StackSlotDecl) -> SlotId {
+        let id = SlotId(self.slots.len() as u32);
+        self.slots.push(decl);
+        if self.retired_slots.len() < self.slots.len() {
+            self.retired_slots.resize(self.slots.len(), false);
+        }
+        self.bump_slot_epoch();
+        id
+    }
+
+    #[inline]
+    pub fn alloc_inst(&mut self, rec: InstRec, ty: TyId, fact: ValueFact) -> ValueId {
+        self.bump_def_epoch();
+        if matches!(
+            rec.op,
+            Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect
+        ) {
+            self.bump_mem_epoch();
+        }
+        if matches!(rec.op, Opcode::HeapAlloc | Opcode::HeapFree) {
+            self.bump_heap_epoch();
+            self.bump_mem_epoch();
+        }
+        self.inst_table.push(rec, ty, fact)
+    }
+
+    #[inline]
+    pub fn num_insts(&self) -> usize {
+        self.inst_table.len()
+    }
+
+    #[inline]
+    pub fn insts(&self) -> &[InstRec] {
+        self.inst_table.recs()
+    }
+
+    #[inline]
+    pub fn insts_mut(&mut self) -> &mut [InstRec] {
+        self.inst_table.recs_mut()
+    }
+
+    #[inline]
+    pub fn tys(&self) -> &[TyId] {
+        self.inst_table.tys()
+    }
+
+    #[inline]
+    pub fn facts(&self) -> &[ValueFact] {
+        self.inst_table.facts()
+    }
+
+    #[inline]
+    pub fn facts_mut(&mut self) -> &mut [ValueFact] {
+        self.inst_table.facts_mut()
+    }
+
+    #[inline]
+    pub fn append_inst(
+        &mut self,
+        block: BlockId,
+        rec: InstRec,
+        ty: TyId,
+        fact: ValueFact,
+    ) -> ValueId {
+        let id = self.alloc_inst(rec, ty, fact);
+        self.blocks[block.index()].insts.push(id);
+        id
+    }
+
+    #[inline]
+    pub fn add_block_param(&mut self, block: BlockId, ty: TyId) -> ValueId {
+        let idx = self.blocks[block.index()].params.len() as u32;
+        let rec = InstRec::new(Opcode::BlockParam, AliasDomain::NONE, idx, block.0, 0);
+        let id = self.alloc_inst(rec, ty, ValueFact::Unknown);
+        self.blocks[block.index()].params.push(id);
+        id
+    }
+
+    /// Append a new entry parameter, keeping `param_values`, `param_tys`, and `deref_args` in sync.
+    #[inline]
+    pub fn add_param(&mut self, ty: TyId, fact: ValueFact, deref_bytes: u32) -> ValueId {
+        let idx = self.param_values.len() as u32;
+        let id = self.alloc_inst(
+            InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
+            ty,
+            fact,
+        );
+        self.param_values.push(id);
+        self.param_tys.push(ty);
+        if !self.deref_args.is_empty() || deref_bytes > 0 {
+            self.deref_args.resize(idx as usize, 0);
+            self.deref_args.push(deref_bytes);
+        }
+        id
+    }
+
+    #[inline]
+    pub fn inst(&self, v: ValueId) -> InstRec {
+        self.inst_table.get(v)
+    }
+
+    #[inline]
+    pub fn inst_mut(&mut self, v: ValueId) -> &mut InstRec {
+        self.inst_table.get_mut(v)
+    }
+
+    #[inline]
+    pub fn ty(&self, v: ValueId) -> TyId {
+        self.inst_table.ty(v)
+    }
+
+    #[inline]
+    pub fn set_ty(&mut self, v: ValueId, ty: TyId) {
+        self.inst_table.set_ty(v, ty);
+    }
+
+    #[inline]
+    pub fn fact(&self, v: ValueId) -> ValueFact {
+        self.inst_table.fact(v)
+    }
+
+    #[inline]
+    pub fn set_fact(&mut self, v: ValueId, fact: ValueFact) {
+        self.inst_table.set_fact(v, fact);
+    }
+
+    /// Count of live (non-dead) instructions across all blocks.
+    pub fn live_inst_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| {
+                b.params.len()
+                    + b.insts
+                        .iter()
+                        .filter(|&&v| !self.inst(v).is_dead())
+                        .count()
+            })
+            .sum()
+    }
+
+    /// Iterate all operand `ValueId`s referenced by instruction `v`.
+    pub fn for_each_operand(&self, v: ValueId, mut f: impl FnMut(ValueId)) {
+        let rec = self.inst(v);
+        match rec.op {
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::SymbolAddr
+            | Opcode::TlsAddr
+            | Opcode::SlotAddr
+            | Opcode::StorageLive
+            | Opcode::StorageDead => {}
+            Opcode::Copy
+            | Opcode::Opaque
+            | Opcode::UnaryOp
+            | Opcode::Cast
+            | Opcode::VecUnary
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::FieldAddr
+            | Opcode::Load
+            | Opcode::Escape
+            | Opcode::Assume
+            | Opcode::ExtractWord => {
+                f(ValueId(rec.a));
+            }
+            Opcode::BinOp
+            | Opcode::CheckedBinOp
+            | Opcode::VecBinOp
+            | Opcode::UpdateField
+            | Opcode::MakeSlice
+            | Opcode::IndexAddr
+            | Opcode::Store
+            | Opcode::BoundsCheck
+            | Opcode::HeapAlloc
+            | Opcode::PackWords => {
+                f(ValueId(rec.a));
+                f(ValueId(rec.b));
+            }
+            Opcode::Select => {
+                f(ValueId(rec.aux));
+                f(ValueId(rec.a));
+                f(ValueId(rec.b));
+            }
+            Opcode::IntIntrinsic
+            | Opcode::FloatIntrinsic
+            | Opcode::VecOp3
+            | Opcode::MakeAggregate
+            | Opcode::MakeVariant
+            | Opcode::CopyBytes
+            | Opcode::HeapFree
+            | Opcode::Call
+            | Opcode::CallIndirect
+            | Opcode::InlineAsm => {
+                for &raw in self.extra_slice(rec.a, rec.b) {
+                    f(ValueId(raw));
+                }
+            }
+        }
+    }
+
+    /// Rewrite every operand `ValueId` referenced by instruction `v` in place.
+    /// Single source of truth mirroring `for_each_operand`.
+    pub fn remap_inst_operands(&mut self, v: ValueId, mut f: impl FnMut(ValueId) -> ValueId) {
+        let mut rec = self.inst(v);
+        match rec.op {
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::SymbolAddr
+            | Opcode::TlsAddr
+            | Opcode::SlotAddr
+            | Opcode::StorageLive
+            | Opcode::StorageDead => return,
+            Opcode::Copy
+            | Opcode::Opaque
+            | Opcode::UnaryOp
+            | Opcode::Cast
+            | Opcode::VecUnary
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::FieldAddr
+            | Opcode::Load
+            | Opcode::Escape
+            | Opcode::Assume
+            | Opcode::ExtractWord => {
+                rec.a = f(ValueId(rec.a)).0;
+            }
+            Opcode::BinOp
+            | Opcode::CheckedBinOp
+            | Opcode::VecBinOp
+            | Opcode::UpdateField
+            | Opcode::MakeSlice
+            | Opcode::IndexAddr
+            | Opcode::Store
+            | Opcode::BoundsCheck
+            | Opcode::HeapAlloc
+            | Opcode::PackWords => {
+                rec.a = f(ValueId(rec.a)).0;
+                rec.b = f(ValueId(rec.b)).0;
+            }
+            Opcode::Select => {
+                rec.aux = f(ValueId(rec.aux)).0;
+                rec.a = f(ValueId(rec.a)).0;
+                rec.b = f(ValueId(rec.b)).0;
+            }
+            Opcode::IntIntrinsic
+            | Opcode::FloatIntrinsic
+            | Opcode::VecOp3
+            | Opcode::MakeAggregate
+            | Opcode::MakeVariant
+            | Opcode::CopyBytes
+            | Opcode::HeapFree
+            | Opcode::Call
+            | Opcode::CallIndirect
+            | Opcode::InlineAsm => {
+                let start = rec.a as usize;
+                let end = start + rec.b as usize;
+                for slot in &mut self.extra[start..end] {
+                    *slot = f(ValueId(*slot)).0;
+                }
+                return;
+            }
+        }
+        *self.inst_mut(v) = rec;
+    }
+
+    /// Rewrite every operand `ValueId` referenced by block `bb`'s terminator (and its edge args).
+    pub fn remap_term_operands(&mut self, bb: BlockId, mut f: impl FnMut(ValueId) -> ValueId) {
+        let block = &mut self.blocks[bb.index()];
+        match &mut block.term {
+            Terminator::Branch { cond, .. } => *cond = f(*cond),
+            Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
+            Terminator::Return(Some(v)) => *v = f(*v),
+            _ => {}
+        }
+        let edge_args = &mut self.edge_args;
+        block.term.for_each_target(|t| {
+            let s = t.args.start as usize;
+            let e = s + t.args.len as usize;
+            for arg in &mut edge_args[s..e] {
+                if arg.is_valid() {
+                    *arg = f(*arg);
+                }
+            }
+        });
+    }
+
+    /// Rewrite every operand across all live instructions, terminators, and edge arguments.
+    pub fn remap_all_operands(&mut self, mut f: impl FnMut(ValueId) -> ValueId) {
+        for i in 0..self.num_insts() {
+            let v = ValueId(i as u32);
+            if !self.inst(v).is_dead() {
+                self.remap_inst_operands(v, &mut f);
+            }
+        }
+        for arg in &mut self.edge_args {
+            if arg.is_valid() {
+                *arg = f(*arg);
+            }
+        }
+        for block in &mut self.blocks {
+            match &mut block.term {
+                Terminator::Branch { cond, .. } => *cond = f(*cond),
+                Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
+                Terminator::Return(Some(v)) => *v = f(*v),
+                _ => {}
+            }
+        }
+    }
+
+    /// Recompute exact saturating 1-byte use counts for all live instructions and terminators.
+    pub fn recompute_uses(&mut self) {
+        let rpo = self.compute_rpo();
+        let mut counts = vec![0u8; self.num_insts()];
+        for &bb in &rpo {
+            let block = &self.blocks[bb.index()];
+            for &v in &block.insts {
+                if self.inst(v).is_dead() {
+                    continue;
+                }
+                self.for_each_operand(v, |op| {
+                    if op.is_valid() && op.index() < counts.len() {
+                        counts[op.index()] = counts[op.index()].saturating_add(1);
+                    }
+                });
+            }
+            match &block.term {
+                Terminator::Branch { cond, .. } => {
+                    if cond.is_valid() {
+                        counts[cond.index()] = counts[cond.index()].saturating_add(1);
+                    }
+                }
+                Terminator::Switch { discriminant, .. } => {
+                    if discriminant.is_valid() {
+                        counts[discriminant.index()] =
+                            counts[discriminant.index()].saturating_add(1);
+                    }
+                }
+                Terminator::Return(Some(v)) => {
+                    if v.is_valid() {
+                        counts[v.index()] = counts[v.index()].saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+            block.term.for_each_target(|t| {
+                for &arg in self.edge_arg_slice(t.args) {
+                    if arg.is_valid() {
+                        counts[arg.index()] = counts[arg.index()].saturating_add(1);
+                    }
+                }
+            });
+        }
+        for (rec, c) in self.insts_mut().iter_mut().zip(counts) {
+            rec.uses = c;
+        }
+    }
+
+    /// Compute Reverse Post-Order (RPO) of reachable blocks starting from `BlockId(0)`.
+    pub fn compute_rpo(&self) -> Vec<BlockId> {
+        if self.blocks.is_empty() {
+            return Vec::new();
+        }
+        let n = self.blocks.len();
+        let mut visited = vec![false; n];
+        let mut postorder = Vec::with_capacity(n);
+        let mut stack: Vec<(BlockId, usize)> = vec![(BlockId(0), 0)];
+        visited[0] = true;
+
+        let mut succs_cache: Vec<Vec<BlockId>> = Vec::with_capacity(n);
+        for b in &self.blocks {
+            let mut s = Vec::new();
+            b.term.for_each_target(|t| s.push(t.block));
+            succs_cache.push(s);
+        }
+
+        while let Some((bb, idx)) = stack.last_mut() {
+            let cur = *bb;
+            let succs = &succs_cache[cur.index()];
+            if *idx < succs.len() {
+                let next = succs[*idx];
+                *idx += 1;
+                if !visited[next.index()] {
+                    visited[next.index()] = true;
+                    stack.push((next, 0));
+                }
+            } else {
+                postorder.push(cur);
+                stack.pop();
+            }
+        }
+        postorder.reverse();
+        postorder
+    }
+
+    /// Compute predecessor lists for all blocks.
+    pub fn predecessors(&self) -> Vec<Vec<BlockId>> {
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        for (i, b) in self.blocks.iter().enumerate() {
+            let src = BlockId(i as u32);
+            b.term.for_each_target(|t| {
+                preds[t.block.index()].push(src);
+            });
+        }
+        preds
+    }
+
+    /// Flow-sensitive forward dataflow pass computing `escape_in`/`escape_out` bitsets
+    /// and classifying cold blocks + loop detection.
+    pub fn analyze_cfg_and_escapes(&mut self) {
+        let rpo = self.compute_rpo();
+        let mut rpo_pos = vec![u32::MAX; self.blocks.len()];
+        for (pos, &bb) in rpo.iter().enumerate() {
+            rpo_pos[bb.index()] = pos as u32;
+        }
+
+        // 1. Detect back-edges (`succ_rpo <= cur_rpo`) and loop headers.
+        let mut has_loops = false;
+        for bb in &mut self.blocks {
+            bb.loop_depth = 0;
+        }
+        let mut back_edges: Vec<(BlockId, BlockId)> = Vec::new();
+        for &bb in &rpo {
+            let cur_pos = rpo_pos[bb.index()];
+            self.blocks[bb.index()].term.for_each_target(|t| {
+                let succ_pos = rpo_pos[t.block.index()];
+                if succ_pos <= cur_pos {
+                    has_loops = true;
+                    back_edges.push((bb, t.block));
+                }
+            });
+        }
+        self.has_loops = has_loops;
+
+        let preds = self.predecessors();
+
+        // Mark natural loop bodies by walking predecessors from back-edge tail to header.
+        if has_loops {
+            for (tail, header) in back_edges {
+                let mut in_loop = vec![false; self.blocks.len()];
+                in_loop[header.index()] = true;
+                let mut work = Vec::new();
+                if !in_loop[tail.index()] {
+                    in_loop[tail.index()] = true;
+                    work.push(tail);
+                }
+                while let Some(node) = work.pop() {
+                    for &p in &preds[node.index()] {
+                        if rpo_pos[p.index()] != u32::MAX && !in_loop[p.index()] {
+                            in_loop[p.index()] = true;
+                            work.push(p);
+                        }
+                    }
+                }
+                for (i, &member) in in_loop.iter().enumerate() {
+                    if member {
+                        self.blocks[i].loop_depth = self.blocks[i].loop_depth.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 2. Flow-sensitive escape dataflow (monotone bitwise OR over RPO until fixpoint).
+        for b in &mut self.blocks {
+            b.escape_in = EscapeState::EMPTY;
+            b.escape_out = EscapeState::EMPTY;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &bb in &rpo {
+                let mut ein = EscapeState::EMPTY;
+                for &p in &preds[bb.index()] {
+                    if rpo_pos[p.index()] != u32::MAX {
+                        ein = ein.merge(self.blocks[p.index()].escape_out);
+                    }
+                }
+                let mut eout = ein;
+                for &v in &self.blocks[bb.index()].insts {
+                    let rec = self.inst(v);
+                    if !rec.is_dead() {
+                        self.mark_inst_escapes(v, &mut eout);
+                    }
+                }
+                self.mark_term_escapes(bb, &mut eout);
+                let b = &mut self.blocks[bb.index()];
+                if b.escape_in != ein || b.escape_out != eout {
+                    b.escape_in = ein;
+                    b.escape_out = eout;
+                    changed = true;
+                }
+            }
+        }
+
+        // 3. Cold-path propagation (backward pass: any block whose every successor is cold
+        //    or that ends in Trap/Unreachable is marked cold).
+        for b in &mut self.blocks {
+            b.is_cold = b.term.is_cold_exit();
+        }
+        for &bb in rpo.iter().rev() {
+            if self.blocks[bb.index()].is_cold {
+                continue;
+            }
+            let mut has_succ = false;
+            let mut all_cold = true;
+            self.blocks[bb.index()].term.for_each_target(|t| {
+                has_succ = true;
+                if !self.blocks[t.block.index()].is_cold {
+                    all_cold = false;
+                }
+            });
+            if has_succ && all_cold {
+                self.blocks[bb.index()].is_cold = true;
+            }
+        }
+    }
+
+    /// Return the pointer-provenance `AliasDomain` carried by SSA value `v`.
+    /// Memory ops (`Load`/`Store`/`CopyBytes`/`SimdWide`) record the *accessed address's*
+    /// domain in `InstRec::alias`, NOT the provenance of their result value, so reading a
+    /// value or pointer from a `Local`/`Unique`/`Frozen` container never leaks the
+    /// container's own alias domain onto the loaded value!
+    #[inline]
+    pub fn value_ptr_alias(&self, v: ValueId) -> AliasDomain {
+        let idx = v.index();
+        if idx < self.num_insts() {
+            let r = self.inst(v);
+            if matches!(r.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes) {
+                AliasDomain::NONE
+            } else {
+                r.alias
+            }
+        } else {
+            AliasDomain::NONE
+        }
+    }
+
+    /// Return the memory-access `AliasDomain` when dereferencing SSA pointer `v`
+    /// (`Load`, `Store`, `CopyBytes`, `FieldAddr`, `IndexAddr`, etc.).
+    /// Never returns `AliasDomain::NONE` (maps unknown provenance — including any
+    /// pointer loaded from memory — to `AliasDomain::SHARED_UNKNOWN`).
+    #[inline]
+    pub fn ptr_access_alias(&self, v: ValueId) -> AliasDomain {
+        let dom = self.value_ptr_alias(v);
+        if dom.is_none() {
+            AliasDomain::SHARED_UNKNOWN
+        } else {
+            dom
+        }
+    }
+
+    /// Single source of truth for flow-sensitive escape transitions:
+    /// whenever a `Local(i)` or `Unique(i)` pointer escapes into memory, a call,
+    /// an aggregate/fat-pointer/enum/slice, a non-preserving cast, or a domain-laundering op,
+    /// mark its `AliasDomain` escaped in `esc`.
+    pub fn mark_inst_escapes(&self, v: ValueId, esc: &mut EscapeState) {
+        self.mark_inst_escapes_with_nocapture(v, esc, 0);
+    }
+
+    /// Like `mark_inst_escapes`, but for `Opcode::Call` skips marking argument `i` escaped
+    /// when bit `i` of `nocapture_mask` is set (proven non-capturing by interprocedural `fnattr`).
+    pub fn mark_inst_escapes_with_nocapture(
+        &self,
+        v: ValueId,
+        esc: &mut EscapeState,
+        nocapture_mask: u64,
+    ) {
+        if !v.is_valid() || v.index() >= self.num_insts() {
+            return;
+        }
+        let rec = self.inst(v);
+        if rec.is_dead() {
+            return;
+        }
+        let alias_of = |raw: u32| -> AliasDomain { self.value_ptr_alias(ValueId(raw)) };
+        match rec.op {
+            Opcode::Escape => {
+                esc.mark_escaped(rec.alias);
+                esc.mark_escaped(alias_of(rec.a));
+            }
+            Opcode::Opaque => {
+                // L23: `black_box(&mut x)` is an opaque barrier that can observe or leak `rec.a`.
+                esc.mark_escaped(alias_of(rec.a));
+            }
+            Opcode::Store => {
+                esc.mark_escaped(alias_of(rec.b));
+            }
+            Opcode::Call => {
+                for (ai, &raw) in self.extra_slice(rec.a, rec.b).iter().enumerate() {
+                    if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
+                        let dom = alias_of(raw);
+                        if dom.is_local() && self.is_freeze_shared_ref_val(ValueId(raw)) {
+                            esc.mark_ro_escaped(dom);
+                        } else {
+                            esc.mark_escaped(dom);
+                        }
+                    }
+                }
+            }
+            Opcode::CallIndirect | Opcode::InlineAsm | Opcode::MakeAggregate | Opcode::MakeVariant => {
+                for &raw in self.extra_slice(rec.a, rec.b) {
+                    esc.mark_escaped(alias_of(raw));
+                }
+            }
+            Opcode::PackWords | Opcode::MakeSlice | Opcode::UpdateField => {
+                esc.mark_escaped(alias_of(rec.a));
+                esc.mark_escaped(alias_of(rec.b));
+            }
+            Opcode::Cast => {
+                let src_dom = alias_of(rec.a);
+                if rec.alias != src_dom || decode_cast(rec.aux) != CastKind::PtrToPtr {
+                    esc.mark_escaped(src_dom);
+                }
+            }
+            Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                let src_dom = alias_of(rec.a);
+                if rec.alias != src_dom {
+                    esc.mark_escaped(src_dom);
+                }
+            }
+            Opcode::Select => {
+                let t_dom = alias_of(rec.a);
+                let e_dom = alias_of(rec.b);
+                if rec.alias != t_dom {
+                    esc.mark_escaped(t_dom);
+                }
+                if rec.alias != e_dom {
+                    esc.mark_escaped(e_dom);
+                }
+            }
+            Opcode::BinOp | Opcode::CheckedBinOp | Opcode::VecBinOp => {
+                let a_dom = alias_of(rec.a);
+                let b_dom = alias_of(rec.b);
+                if rec.alias != a_dom {
+                    esc.mark_escaped(a_dom);
+                }
+                if rec.alias != b_dom {
+                    esc.mark_escaped(b_dom);
+                }
+            }
+            Opcode::UnaryOp | Opcode::VecUnary => {
+                let a_dom = alias_of(rec.a);
+                if rec.alias != a_dom {
+                    esc.mark_escaped(a_dom);
+                }
+            }
+            Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::VecOp3 => {
+                for &raw in self.extra_slice(rec.a, rec.b) {
+                    let dom = alias_of(raw);
+                    if rec.alias != dom {
+                        esc.mark_escaped(dom);
+                    }
+                }
+            }
+            Opcode::Param
+            | Opcode::BlockParam
+            | Opcode::Const
+            | Opcode::SymbolAddr
+            | Opcode::TlsAddr
+            | Opcode::SlotAddr
+            | Opcode::Load
+            | Opcode::CopyBytes
+            | Opcode::Field
+            | Opcode::Discriminant
+            | Opcode::VariantPayload
+            | Opcode::SlicePtr
+            | Opcode::SliceLen
+            | Opcode::ExtractWord
+            | Opcode::BoundsCheck
+            | Opcode::Assume
+            | Opcode::HeapAlloc
+            | Opcode::HeapFree
+            | Opcode::StorageLive
+            | Opcode::StorageDead => {}
+        }
+    }
+
+    /// True if `v` has type `&T` where `T: Freeze` (guaranteed immutable shared borrow,
+    /// eligible for `EscapeState::mark_ro_escaped`, `rust-semantics.md` §B1).
+    pub fn is_freeze_shared_ref_val(&self, v: ValueId) -> bool {
+        if !v.is_valid() || v.index() >= self.num_insts() {
+            return false;
+        }
+        let ty = self.ty(v);
+        if let TypeShape::Reference {
+            mutability: kfrc_body::Mutability::Not,
+            pointee,
+        } = self.types.shape(ty)
+        {
+            self.is_type_guaranteed_freeze(*pointee)
+        } else {
+            false
+        }
+    }
+
+    /// True if `ty` is proven `Freeze` (via `RecordedTypes::is_freeze` or structural primitives).
+    pub fn is_type_guaranteed_freeze(&self, ty: TyId) -> bool {
+        if self.types.is_freeze(ty) {
+            return true;
+        }
+        match self.types.shape(ty) {
+            TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::Int { .. }
+            | TypeShape::Float { .. }
+            | TypeShape::Unit
+            | TypeShape::Str
+            | TypeShape::Reference { .. }
+            | TypeShape::RawPointer { .. } => true,
+            TypeShape::Array { element, .. }
+            | TypeShape::Slice { element }
+            | TypeShape::Simd { element, .. } => self.is_type_guaranteed_freeze(*element),
+            TypeShape::Tuple(elems) => elems.iter().all(|&e| self.is_type_guaranteed_freeze(e)),
+            _ => false,
+        }
+    }
+
+    pub fn mark_term_escapes(&self, bb: BlockId, esc: &mut EscapeState) {
+        let term = &self.blocks[bb.index()].term;
+        term.for_each_target(|t| {
+            let args = self.edge_arg_slice(t.args);
+            let params = &self.blocks[t.block.index()].params;
+            for (&arg, &param) in args.iter().zip(params.iter()) {
+                if arg.is_valid()
+                    && arg.index() < self.num_insts()
+                    && param.is_valid()
+                    && param.index() < self.num_insts()
+                {
+                    let a_dom = self.value_ptr_alias(arg);
+                    let p_dom = self.value_ptr_alias(param);
+                    if a_dom != p_dom {
+                        esc.mark_escaped(a_dom);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Scalar integer/pointer width in bits and signedness, if `ty` is a scalar integer/pointer.
+    pub fn scalar_int_info(&self, ty: TyId) -> Option<(u8, bool)> {
+        scalar_int_info_in(&self.types, ty)
+    }
+
+    /// Return `Some(128 | 256 | 512)` iff `ty` is a first-class SSA `TypeShape::Simd` vector.
+    /// Non-standard `#[repr(simd)]` widths (e.g. 64-bit `i8x8`) return `None`.
+    #[inline]
+    pub fn vec_width_bits(&self, ty: TyId) -> Option<u16> {
+        vec_width_bits_in(&self.types, ty)
+    }
+
+    #[inline]
+    pub fn vec_width_bits_in(types: &RecordedTypes, ty: TyId) -> Option<u16> {
+        vec_width_bits_in(types, ty)
+    }
+
+    /// Intern a synthetic (non-nominal) `TypeShape::Simd` vector type (e.g. for `autovec`/`slp`).
+    pub fn intern_simd_ty(&mut self, element: TyId, lanes: u16) -> TyId {
+        let layout = self.types.size_align(element).and_then(|sa| {
+            let size = sa.size.checked_mul(u64::from(lanes))?;
+            let align = size.next_power_of_two().clamp(1, 64);
+            Some(kfrc_body::SizeAlign { size, align })
+        });
+        let ty = self.types.intern(
+            TypeShape::Simd {
+                element,
+                lanes,
+                nominal: None,
+            },
+            layout,
+        );
+        self.types.record_vector(
+            ty,
+            kfrc_body::VectorLayout {
+                element,
+                lanes: u32::from(lanes),
+            },
+        );
+        ty
+    }
+}
+
+/// Return `Some(128 | 256 | 512)` iff `ty` is a first-class SSA `TypeShape::Simd` vector.
+pub fn vec_width_bits_in(types: &RecordedTypes, ty: TyId) -> Option<u16> {
+    if let TypeShape::Simd { element, lanes, .. } = types.shape(ty) {
+        let elem_bits = match types.shape(*element) {
+            TypeShape::Int { width, .. } => u16::from(width.bits(64)),
+            TypeShape::Float { bits } => u16::from(*bits),
+            TypeShape::Bool => 8,
+            _ => (types.size_align(*element)?.size * 8) as u16,
+        };
+        let total = elem_bits.checked_mul(*lanes)?;
+        if matches!(total, 128 | 256 | 512) {
+            return Some(total);
+        }
+    }
+    None
+}
+
+/// Scalar integer/pointer width in bits and signedness from a `RecordedTypes` table.
+pub fn scalar_int_info_in(types: &RecordedTypes, ty: TyId) -> Option<(u8, bool)> {
+    match types.shape(ty) {
+        TypeShape::Bool => Some((1, false)),
+        TypeShape::Char => Some((32, false)),
+        TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),
+        TypeShape::Reference { .. }
+        | TypeShape::RawPointer { .. }
+        | TypeShape::PlaceAddress { .. } => {
+            if types.semantic().is_product(ty) {
+                None
+            } else {
+                Some((64, false))
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Function {
+}
+
+/// Cooper-Harvey-Kennedy fast iterative dominator tree over RPO blocks.
+#[derive(Clone, Debug)]
+pub struct DomTree {
+    pub rpo: Vec<BlockId>,
+    pub rpo_pos: Vec<u32>,
+    /// Immediate dominator (`BlockId::NONE` for entry or unreachable).
+    pub idom: Vec<BlockId>,
+    /// Dominator tree children per block.
+    pub children: Vec<Vec<BlockId>>,
+}
+
+impl DomTree {
+    pub fn build(func: &Function) -> Self {
+        let n = func.blocks.len();
+        let rpo = func.compute_rpo();
+        let mut rpo_pos = vec![u32::MAX; n];
+        for (i, &bb) in rpo.iter().enumerate() {
+            rpo_pos[bb.index()] = i as u32;
+        }
+        let preds = func.predecessors();
+        let mut idom = vec![BlockId::NONE; n];
+        if !rpo.is_empty() {
+            idom[rpo[0].index()] = rpo[0];
+        }
+
+        let intersect = |mut b1: BlockId, mut b2: BlockId, idom: &[BlockId]| -> BlockId {
+            while b1 != b2 {
+                while rpo_pos[b1.index()] > rpo_pos[b2.index()] {
+                    b1 = idom[b1.index()];
+                }
+                while rpo_pos[b2.index()] > rpo_pos[b1.index()] {
+                    b2 = idom[b2.index()];
+                }
+            }
+            b1
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &bb in rpo.iter().skip(1) {
+                let mut new_idom = BlockId::NONE;
+                for &p in &preds[bb.index()] {
+                    if rpo_pos[p.index()] == u32::MAX || !idom[p.index()].is_valid() {
+                        continue;
+                    }
+                    new_idom = if !new_idom.is_valid() {
+                        p
+                    } else {
+                        intersect(p, new_idom, &idom)
+                    };
+                }
+                if new_idom.is_valid() && idom[bb.index()] != new_idom {
+                    idom[bb.index()] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+
+        let mut children = vec![Vec::new(); n];
+        for &bb in rpo.iter().skip(1) {
+            let parent = idom[bb.index()];
+            if parent.is_valid() && parent != bb {
+                children[parent.index()].push(bb);
+            }
+        }
+        if !rpo.is_empty() {
+            idom[rpo[0].index()] = BlockId::NONE;
+        }
+
+        Self {
+            rpo,
+            rpo_pos,
+            idom,
+            children,
+        }
+    }
+
+    pub fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {
+        if self.rpo_pos[a.index()] == u32::MAX || self.rpo_pos[b.index()] == u32::MAX {
+            return false;
+        }
+        while b.is_valid() {
+            if b == a {
+                return true;
+            }
+            if self.rpo_pos[b.index()] < self.rpo_pos[a.index()] {
+                return false;
+            }
+            b = self.idom[b.index()];
+        }
+        false
+    }
+}
+

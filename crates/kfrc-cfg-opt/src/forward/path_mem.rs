@@ -66,6 +66,12 @@ impl PathFacts {
             let op = decode_binop(rec.aux);
             let a = ValueId(rec.a);
             let b = ValueId(rec.b);
+            // L2: IEEE-754 float comparisons have NaN and -0.0 == +0.0 semantics; never record integer bit facts.
+            if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
+                || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
+            {
+                return;
+            }
             let signed = rec.is_signed();
             if matches!(
                 op,
@@ -100,6 +106,12 @@ impl PathFacts {
             let op = decode_binop(rec.aux);
             let a = ValueId(rec.a);
             let b = ValueId(rec.b);
+            // L2: `!(a < b)` does NOT imply `a >= b` for IEEE-754 floats (NaN)!
+            if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
+                || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
+            {
+                return;
+            }
             let signed = rec.is_signed();
             if let Some(neg_op) = invert_cmp_op(op) {
                 if neg_op == BinaryOp::Eq {
@@ -164,6 +176,9 @@ impl PathFacts {
     }
 
     pub(super) fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
+        if matches!(out.types.shape(out.ty(v)), TypeShape::Float { .. }) {
+            return None;
+        }
         if let Some(c) = const_scalar_of(out, v) {
             return Some(c);
         }
@@ -266,6 +281,12 @@ impl PathFacts {
         a: ValueId,
         b: ValueId,
     ) -> Option<bool> {
+        // L2: Never fold IEEE-754 float comparisons via integer path facts.
+        if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
+            || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
+        {
+            return None;
+        }
         let a_const = const_scalar_of(out, a);
         let b_const = const_scalar_of(out, b);
 
@@ -593,12 +614,12 @@ pub(super) fn refine_path_facts_from_edge(
         } => {
             if then_target.block == dst_old && else_target.block != dst_old {
                 let c = resolve_val(val_map, *cond);
-                if c.is_valid() && c.index() < out.insts.len() {
+                if c.is_valid() && c.index() < out.num_insts() {
                     facts.record_true(out, c);
                 }
             } else if else_target.block == dst_old && then_target.block != dst_old {
                 let c = resolve_val(val_map, *cond);
-                if c.is_valid() && c.index() < out.insts.len() {
+                if c.is_valid() && c.index() < out.num_insts() {
                     facts.record_false(out, c);
                 }
             }
@@ -615,13 +636,13 @@ pub(super) fn refine_path_facts_from_edge(
                 .collect();
             if matching.len() == 1 && otherwise.block != dst_old {
                 let d = resolve_val(val_map, *discriminant);
-                if d.is_valid() && d.index() < out.insts.len() {
+                if d.is_valid() && d.index() < out.num_insts() {
                     facts.record_const(d, matching[0]);
                 }
             } else if matching.is_empty() && otherwise.block == dst_old {
                 // On the `otherwise` edge of a `Switch`, `d` is provably NOT equal to any case key!
                 let d = resolve_val(val_map, *discriminant);
-                if d.is_valid() && d.index() < out.insts.len() {
+                if d.is_valid() && d.index() < out.num_insts() {
                     for &(k, _) in cases {
                         facts.record_not_const(d, k);
                     }
@@ -637,7 +658,7 @@ pub(super) fn refine_path_facts_from_edge(
 /// `Option::None`, `Result::Err(0)`, `size_hint` constants) directly into `Const` / `PackWords`!
 pub(super) fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off: u32) -> (ValueId, u32) {
     for _ in 0..8 {
-        if !addr.is_valid() || addr.index() >= out.insts.len() {
+        if !addr.is_valid() || addr.index() >= out.num_insts() {
             break;
         }
         let rec = out.inst(addr);
@@ -765,6 +786,11 @@ pub(super) fn fold_rodata_bytes(
     if byte_off < 0 {
         return None;
     }
+    // L16 + Stage 2b: Never fold Bank-1 SIMD vectors into scalar PackWords; keep vector
+    // `.rodata` loads as `Load(SymbolAddr)` (`AliasDomain::ReadOnlyConst` -> LICM hoists them).
+    if out.vec_width_bits(ty).is_some() || out.types.semantic().is_vector(ty) {
+        return None;
+    }
     let off = byte_off as usize;
 
     enum RodataFold {
@@ -862,21 +888,14 @@ pub(super) fn fold_rodata_bytes(
                 });
             }
             if sa.size > 8 && sa.size <= 16 {
-                let w0 = if let Some(el) = out.types.enum_layout(ty)
-                    && matches!(
-                        el.encoding,
-                        kfrc_body::TagEncoding::Direct { .. }
-                            | kfrc_body::TagEncoding::Niche { .. }
-                    )
-                    && let Some(tag_field) = el.tag
-                    && tag_field.offset == 0
-                {
-                    let tag_sz = out.types.size_align(tag_field.ty)?.size as usize;
-                    read_le(off, tag_sz)?
-                } else if matches!(
-                    out.types.shape(ty),
-                    TypeShape::Adt { .. } | TypeShape::Tuple(_)
-                ) && !out.types.enum_layout(ty).is_some()
+                // L16: Always read the full 8-byte low word (`w0`) for 9..=16B enums so payload
+                // bytes packed in bytes `1..8` alongside a 1/2/4-byte tag are never zeroed!
+                let w0 = if (out.types.enum_layout(ty).is_some()
+                    || matches!(
+                        out.types.shape(ty),
+                        TypeShape::Adt { .. } | TypeShape::Tuple(_)
+                    ))
+                    && !matches!(out.types.shape(ty), TypeShape::Simd { .. })
                 {
                     read_le(off, 8)?
                 } else {

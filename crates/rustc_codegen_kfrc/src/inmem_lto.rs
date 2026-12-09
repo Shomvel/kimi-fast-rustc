@@ -37,17 +37,14 @@ pub(crate) enum InMemLtoMode {
 
 impl InMemLtoMode {
     pub(crate) fn from_env() -> Self {
-        match std::env::var("KFRC_INMEM_LTO")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
+        let cfg = crate::config::get();
+        match cfg.inmem_lto.as_deref().map(str::trim) {
             Some("0" | "off" | "OFF" | "false" | "FALSE") => Self::Off,
             Some("thin" | "THIN") => Self::Thin,
             Some("fat" | "FAT") => Self::Fat,
             Some("auto" | "AUTO" | "1" | "true" | "TRUE") => Self::Auto,
             _ => {
-                if std::env::var_os("KFRC_SERVER_ACTIVE").is_some() {
+                if cfg.in_server {
                     Self::Auto
                 } else {
                     Self::Off
@@ -62,10 +59,7 @@ impl InMemLtoMode {
 }
 
 pub(crate) fn lazy_libs_enabled() -> bool {
-    matches!(
-        std::env::var("KFRC_INMEM_LAZY_LIBS").ok().as_deref(),
-        Some("1" | "true" | "TRUE")
-    )
+    crate::config::get().inmem_lazy_libs
 }
 
 /// Maximum number of crates retained in the process-global RAM store (FIFO eviction).
@@ -177,6 +171,44 @@ pub(crate) struct InMemCratePlan {
     pub(crate) opaque_pins: HashSet<String>,
     /// Temporary directory / prefix for materializing any deferred stubs if Fat LTO is not used.
     pub(crate) fallback_obj_dir: Option<PathBuf>,
+    /// Stage 5 Plan B fail-fast error if a linked `.rlib` carries a stale/evicted deferred stub.
+    pub(crate) stale_deferred_error: Option<String>,
+}
+
+/// Per-process session nonce embedded in `fat_lazy` deferred stub markers (`program-graph.md` §4 Plan B)
+/// so stale stubs from a previous `kfrc-server` process or evicted cache entries fail fast!
+pub(crate) fn server_session_nonce() -> u64 {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let pid = u64::from(std::process::id());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ nanos.rotate_left(17) ^ 0x4B46_5243_5632_0005
+    })
+}
+
+/// Scan an `.rlib` archive for any `__kfrc_inmem_deferred_<crate_id>[_<nonce>]` stub marker.
+pub(crate) fn scan_rlib_deferred_marker(rlib_path: &Path) -> Option<(u64, Option<u64>)> {
+    let bytes = fs::read(rlib_path).ok()?;
+    let prefix = b"__kfrc_inmem_deferred_";
+    let pos = bytes
+        .windows(prefix.len())
+        .position(|w| w == prefix)?;
+    let tail = &bytes[pos + prefix.len()..];
+    let end = tail
+        .iter()
+        .position(|&b| !(b.is_ascii_hexdigit() || b == b'_'))
+        .unwrap_or(tail.len());
+    let text = std::str::from_utf8(&tail[..end]).ok()?;
+    if let Some((cid_s, nonce_s)) = text.split_once('_') {
+        let cid = u64::from_str_radix(cid_s, 16).ok()?;
+        let nonce = u64::from_str_radix(nonce_s, 16).ok()?;
+        Some((cid, Some(nonce)))
+    } else {
+        let cid = u64::from_str_radix(text, 16).ok()?;
+        Some((cid, None))
+    }
 }
 
 impl InMemCratePlan {
@@ -190,6 +222,7 @@ impl InMemCratePlan {
             inmem_deps: Vec::new(),
             opaque_pins: HashSet::default(),
             fallback_obj_dir: None,
+            stale_deferred_error: None,
         }
     }
 }
@@ -198,12 +231,61 @@ impl InMemCratePlan {
 pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan {
     let crate_id = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
     let mode = InMemLtoMode::from_env();
-    if !mode.is_enabled() || !optimize {
-        return InMemCratePlan::disabled(crate_id);
-    }
-
     let crate_types = tcx.crate_types();
     let is_exe = crate_types.contains(&CrateType::Executable);
+    // L36: Any crate type that links `.rlib` dependencies (`exe`, `cdylib`, `dylib`,
+    // `proc-macro`, `staticlib`) MUST materialize deferred stubs even at `-Copt-level=0`!
+    let needs_link_deps = is_exe
+        || crate_types.iter().any(|ct| {
+            matches!(
+                ct,
+                CrateType::Cdylib | CrateType::Dylib | CrateType::ProcMacro | CrateType::Staticlib
+            )
+        });
+    if !mode.is_enabled() || !optimize {
+        // Even at `-O0` or `mode == Off`, check if any linked `.rlib` is a `fat_lazy` deferred stub!
+        let mut plan = InMemCratePlan::disabled(crate_id);
+        if needs_link_deps {
+            let cur_nonce = server_session_nonce();
+            let mut seen_ids: HashSet<u64> = HashSet::default();
+            for &cnum in tcx.crates(()) {
+                let dep_id = tcx.stable_crate_id(cnum).as_u64();
+                let src = tcx.used_crate_source(cnum);
+                let Some(rlib_path) = src.rlib.as_deref() else {
+                    continue;
+                };
+                if let Some((stub_cid, stub_nonce)) = scan_rlib_deferred_marker(rlib_path) {
+                    let nonce_ok = stub_nonce.is_none_or(|n| n == cur_nonce);
+                    if nonce_ok
+                        && let Some(unit) = store().lookup(dep_id, Some(rlib_path))
+                    {
+                        if seen_ids.insert(unit.crate_id) {
+                            plan.inmem_deps.push(unit);
+                        }
+                    } else {
+                        plan.stale_deferred_error = Some(format!(
+                            "kfrc-inmem-lto: stale or evicted fat_lazy deferred stub `{}` (crate_id={stub_cid:016x}, stub_nonce={stub_nonce:?}, session_nonce={cur_nonce:016x}); rebuild upstream rlib",
+                            rlib_path.display()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if !plan.inmem_deps.is_empty() {
+                plan.fallback_obj_dir = tcx
+                    .output_filenames(())
+                    .temp_path_for_cgu(
+                        OutputType::Object,
+                        "kfrc_deferred_probe",
+                        tcx.sess.invocation_temp.as_deref(),
+                    )
+                    .parent()
+                    .map(Path::to_path_buf);
+            }
+        }
+        return plan;
+    }
+
     let is_rlib = crate_types.contains(&CrateType::Rlib) && !is_exe;
     let is_pure_rlib = crate_types == [CrateType::Rlib];
     let is_compiler_builtins = tcx.is_compiler_builtins(LOCAL_CRATE);
@@ -252,6 +334,8 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
     let mut seen_ids: HashSet<u64> = HashSet::default();
     let mut opaque_pins: HashSet<String> = HashSet::default();
     let mut can_fat = want_fat;
+    let mut stale_deferred_error: Option<String> = None;
+    let cur_nonce = server_session_nonce();
 
     for &cnum in tcx.crates(()) {
         if let Some(list) = exe_format {
@@ -277,10 +361,33 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
         let rlib_path = src.rlib.as_deref();
 
         if let Some(unit) = store().lookup(dep_id, rlib_path) {
+            // Plan B: verify stub nonce matches current session when stub marker is present!
+            if let Some(rlib) = rlib_path
+                && let Some((stub_cid, Some(stub_nonce))) = scan_rlib_deferred_marker(rlib)
+                && stub_nonce != cur_nonce
+            {
+                stale_deferred_error = Some(format!(
+                    "kfrc-inmem-lto: stale fat_lazy stub `{}` (crate_id={stub_cid:016x}, stub_nonce={stub_nonce:016x}, session_nonce={cur_nonce:016x}); rebuild upstream rlib",
+                    rlib.display()
+                ));
+                break;
+            }
             if seen_ids.insert(unit.crate_id) {
                 inmem_deps.push(unit);
             }
             continue;
+        }
+
+        // Not in RAM: if this `.rlib` carries a `fat_lazy` deferred stub marker, fail fast!
+        if needs_link_deps
+            && let Some(rlib) = rlib_path
+            && let Some((stub_cid, stub_nonce)) = scan_rlib_deferred_marker(rlib)
+        {
+            stale_deferred_error = Some(format!(
+                "kfrc-inmem-lto: evicted/cross-process fat_lazy deferred stub `{}` (crate_id={stub_cid:016x}, stub_nonce={stub_nonce:?}, session_nonce={cur_nonce:016x}); rebuild upstream rlib",
+                rlib.display()
+            ));
+            break;
         }
 
         // Not in RAM: if we want Fat LTO for an Executable, check whether this crate is an
@@ -304,7 +411,9 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
     }
 
     let run_fat_lto = can_fat && !inmem_deps.is_empty();
-    let fallback_obj_dir = if is_exe && !run_fat_lto {
+    // L36: Materialize deferred stubs for ANY linking crate type (`exe`, `cdylib`, `dylib`,
+    // `proc-macro`, `staticlib`) whenever Fat LTO is not absorbing them!
+    let fallback_obj_dir = if needs_link_deps && !run_fat_lto {
         tcx.output_filenames(())
             .temp_path_for_cgu(
                 OutputType::Object,
@@ -326,6 +435,7 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
         inmem_deps,
         opaque_pins,
         fallback_obj_dir,
+        stale_deferred_error,
     }
 }
 
@@ -351,7 +461,8 @@ pub(crate) fn emit_deferred_stub_object(
     shard_name: String,
     shard_path: PathBuf,
 ) -> Result<CompiledModule, String> {
-    let stub_sym = format!("__kfrc_inmem_deferred_{crate_id:016x}");
+    let nonce = server_session_nonce();
+    let stub_sym = format!("__kfrc_inmem_deferred_{crate_id:016x}_{nonce:016x}");
     let stub_fn = ObjectFunction {
         function: kfrc_body::EncodedFunction {
             symbol: stub_sym,
@@ -394,6 +505,14 @@ pub(crate) fn materialize_deferred_unit(
         if *bind != CrossCrateBinding::Local && !unit.discardable_symbols.contains(sym) {
             root_symbols.insert(sym.clone());
         }
+    }
+    for (sym, obj) in &unit.all_data {
+        if obj.binding != kfrc_body::DataBinding::Local {
+            root_symbols.insert(sym.clone());
+        }
+    }
+    for sym in &unit.asm_symbols {
+        root_symbols.insert(sym.clone());
     }
     let mut data_reloc_targets: HashMap<String, Vec<String>> = HashMap::default();
     for (sym, obj) in &unit.all_data {

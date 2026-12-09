@@ -53,7 +53,6 @@ pub(super) fn run_tiny_self_loop_unroll(
                    
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
-                    | Opcode::SimdWide
             )
         });
         if !all_unrollable {
@@ -177,7 +176,7 @@ pub(super) fn run_tiny_self_loop_unroll(
 /// Helper: peel `Copy` / `Cast(PtrToPtr | Transmute)` to find the underlying SSA value.
 pub(super) fn peel_ptr_copy(func: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..4 {
-        if !v.is_valid() || v.index() >= func.insts.len() {
+        if !v.is_valid() || v.index() >= func.num_insts() {
             break;
         }
         let r = func.inst(v);
@@ -316,38 +315,8 @@ pub(super) fn simulate_const_trip_count(
     }
 }
 
-/// Linear cold-trap spine representation: a single-entry linear chain of blocks
-/// `spine[0] -> spine[1] -> ... -> spine[k]` where every intermediate `spine[i]` (`i < k`)
-/// branches between `spine[i+1]` and a diverging cold trap block `cold_bb` (e.g. bounds checks!).
-pub(super) struct ColdTrapSpine {
-    /// Ordered hot blocks from first body block to latch.
-    spine: Vec<BlockId>,
-    /// For each `i < spine.len() - 1`: `(cond_val, cold_bb, next_is_then)`.
-    side_exits: Vec<(ValueId, BlockId, bool)>,
-    /// Live instructions for each spine block.
-    spine_insts: Vec<Vec<ValueId>>,
-    /// Live instructions for each side cold block.
-    cold_insts: Vec<Vec<ValueId>>,
-    /// Total live instruction count across `spine`.
-    total_spine_insts: usize,
-    /// True if any spine block has a cold-trap branch or explicit `BoundsCheck`.
-    has_bounds_guard: bool,
-}
+use super::cloner::ColdTrapSpine;
 
-pub(super) fn is_diverging_cold_trap_block(func: &Function, preds: &[Vec<BlockId>], bb: BlockId, parent: BlockId) -> bool {
-    let blk = &func.blocks[bb.index()];
-    if !blk.is_cold || !blk.params.is_empty() || preds[bb.index()].len() != 1 || preds[bb.index()][0] != parent {
-        return false;
-    }
-    if !matches!(blk.term, Terminator::Trap { .. } | Terminator::Unreachable) {
-        return false;
-    }
-    let live_cnt = blk.insts.iter().filter(|&&v| !func.inst(v).is_dead()).count();
-    live_cnt <= 8
-}
-
-/// Walk a linear cold-trap spine starting at `first_bb` until reaching the latch block whose
-/// terminator jumps back to `header`. Returns `None` if the loop has non-trivial internal control flow.
 pub(super) fn collect_cold_trap_spine(
     func: &Function,
     dom: &DomTree,
@@ -356,196 +325,70 @@ pub(super) fn collect_cold_trap_spine(
     header: BlockId,
     max_spine_blocks: usize,
 ) -> Option<ColdTrapSpine> {
-    let mut spine = Vec::new();
-    let mut side_exits = Vec::new();
-    let mut spine_insts = Vec::new();
-    let mut cold_insts = Vec::new();
-    let mut seen: HashSet<BlockId> = HashSet::default();
-    let mut total_spine_insts = 0usize;
-    let mut has_bounds_guard = false;
-    let mut cur = first_bb;
-
-    loop {
-        if spine.len() >= max_spine_blocks
-            || !seen.insert(cur)
-            || func.blocks[cur.index()].is_cold
-            || !dom.dominates(header, cur)
-        {
-            return None;
-        }
-        if cur != first_bb {
-            let rpreds: Vec<BlockId> = preds[cur.index()]
-                .iter()
-                .copied()
-                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-                .collect();
-            if rpreds.len() != 1 || !func.blocks[cur.index()].params.is_empty() {
-                return None;
-            }
-        }
-        let live: Vec<ValueId> = func.blocks[cur.index()]
-            .insts
-            .iter()
-            .copied()
-            .filter(|&v| !func.inst(v).is_dead())
-            .collect();
-        for &v in &live {
-            let op = func.inst(v).op;
-            if op == Opcode::BoundsCheck {
-                has_bounds_guard = true;
-            }
-            if matches!(
-                op,
-                Opcode::Call
-                    | Opcode::CallIndirect
-                    | Opcode::InlineAsm
-                    | Opcode::HeapAlloc
-                    | Opcode::HeapFree
-                   
-                    | Opcode::SlotAddr
-                    | Opcode::CopyBytes
-                    | Opcode::SimdWide
-            ) {
-                return None;
-            }
-        }
-        total_spine_insts += live.len();
-        spine.push(cur);
-        spine_insts.push(live);
-
-        match func.blocks[cur.index()].term {
-            Terminator::Goto(t) if t.block == header => {
-                // Reached latch of a top-tested loop!
-                break;
-            }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                if then_target.block == header || else_target.block == header {
-                    // Reached latch of a bottom-tested `do-while` loop!
-                    break;
-                }
-                if then_target.args.is_empty()
-                    && else_target.args.is_empty()
-                    && is_diverging_cold_trap_block(func, preds, else_target.block, cur)
-                {
-                    let clive: Vec<ValueId> = func.blocks[else_target.block.index()]
-                        .insts
-                        .iter()
-                        .copied()
-                        .filter(|&v| !func.inst(v).is_dead())
-                        .collect();
-                    side_exits.push((cond, else_target.block, true));
-                    cold_insts.push(clive);
-                    has_bounds_guard = true;
-                    cur = then_target.block;
-                } else if then_target.args.is_empty()
-                    && else_target.args.is_empty()
-                    && is_diverging_cold_trap_block(func, preds, then_target.block, cur)
-                {
-                    let clive: Vec<ValueId> = func.blocks[then_target.block.index()]
-                        .insts
-                        .iter()
-                        .copied()
-                        .filter(|&v| !func.inst(v).is_dead())
-                        .collect();
-                    side_exits.push((cond, then_target.block, false));
-                    cold_insts.push(clive);
-                    has_bounds_guard = true;
-                    cur = else_target.block;
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-
-    Some(ColdTrapSpine {
-        spine,
-        side_exits,
-        spine_insts,
-        cold_insts,
-        total_spine_insts,
-        has_bounds_guard,
-    })
+    super::cloner::LoopSpineCloner::collect_spine(func, dom, preds, first_bb, header, max_spine_blocks)
 }
 
-/// Clone one iteration of a `ColdTrapSpine` starting in `entry_bb`, chaining through fresh
-/// blocks + cloned diverging cold-trap side-exits, returning the final latch `BlockId` and
-/// the value map after this iteration.
 pub(super) fn clone_spine_iteration(
     func: &mut Function,
     cs: &ColdTrapSpine,
     entry_bb: BlockId,
     skip_latch_inst: Option<ValueId>,
-    mut map: HashMap<ValueId, ValueId>,
+    map: HashMap<ValueId, ValueId>,
 ) -> (BlockId, HashMap<ValueId, ValueId>) {
-    let mut cur_bb = entry_bb;
-    let last_idx = cs.spine.len() - 1;
-    for si in 0..cs.spine.len() {
-        let orig_bb = cs.spine[si];
-        let depth = func.blocks[orig_bb.index()].loop_depth.saturating_sub(1);
-        for &iv in &cs.spine_insts[si] {
-            if si == last_idx && skip_latch_inst == Some(iv) {
-                continue;
-            }
-            let cloned = clone_inst_into_block(func, cur_bb, iv, &map);
-            map.insert(iv, cloned);
-        }
-        if si < last_idx {
-            let (side_cond, orig_cold_bb, next_is_then) = cs.side_exits[si];
-            let next_bb = func.new_block();
-            func.blocks[next_bb.index()].loop_depth = depth;
-            func.blocks[next_bb.index()].is_cold = false;
-            let new_cold = func.new_block();
-            func.blocks[new_cold.index()].loop_depth = 0;
-            func.blocks[new_cold.index()].is_cold = true;
-            let mut cold_map = map.clone();
-            for &civ in &cs.cold_insts[si] {
-                let cloned = clone_inst_into_block(func, new_cold, civ, &cold_map);
-                cold_map.insert(civ, cloned);
-            }
-            func.blocks[new_cold.index()].term = func.blocks[orig_cold_bb.index()].term.clone();
-            let mapped_cond = *map.get(&side_cond).unwrap_or(&side_cond);
-            let next_t = JumpTarget {
-                block: next_bb,
-                args: RangeU32::EMPTY,
-            };
-            let cold_t = JumpTarget {
-                block: new_cold,
-                args: RangeU32::EMPTY,
-            };
-            func.blocks[cur_bb.index()].term = if next_is_then {
-                Terminator::Branch {
-                    cond: mapped_cond,
-                    then_target: next_t,
-                    else_target: cold_t,
-                }
-            } else {
-                Terminator::Branch {
-                    cond: mapped_cond,
-                    then_target: cold_t,
-                    else_target: next_t,
-                }
-            };
-            cur_bb = next_bb;
+    super::cloner::LoopSpineCloner::clone_iteration(func, cs, entry_bb, skip_latch_inst, map)
+}
+
+/// Unified Entrypoint 1 (`FullUnroll`): constant-trip + optional bounded-division full unrolling,
+/// parameterized by [`FullUnrollBudget`] (`HOT_LOOP` vs tight `PRE_OPT_FAST`).
+pub fn run_full_unroll(
+    func: &mut Function,
+    budget: super::cloner::FullUnrollBudget,
+    include_bounded_div: bool,
+    stats: &mut LoopOptStats,
+) {
+    run_const_trip_full_unroll_with_budget(func, budget, stats);
+    if include_bounded_div {
+        run_bounded_div_loop_unroll(func, stats);
+    }
+}
+
+/// Unified Entrypoint 2 (`RuntimeUnroll`): 4x runtime main-loop unrolling (`run_4x`) plus
+/// fallback 2x tiny self-loop unrolling (`run_tiny`), preserving independent `"runroll"`/`"unroll"`
+/// disable gates while sharing [`LoopSpineCloner`].
+pub fn run_runtime_unroll(
+    func: &mut Function,
+    dom: &DomTree,
+    run_4x: bool,
+    run_tiny: bool,
+    runrolled_headers: &mut HashSet<BlockId>,
+    stats: &mut LoopOptStats,
+) {
+    let mut local_dom_dirty = false;
+    if run_4x {
+        let prev_r = stats.loops_runrolled;
+        run_runtime_unroll_4x(func, runrolled_headers, stats);
+        if stats.loops_runrolled > prev_r {
+            func.analyze_cfg_and_escapes();
+            local_dom_dirty = true;
         }
     }
-    (cur_bb, map)
+    if run_tiny {
+        if local_dom_dirty {
+            let fresh_dom = DomTree::build(func);
+            run_tiny_self_loop_unroll(func, &fresh_dom, runrolled_headers, stats);
+        } else {
+            run_tiny_self_loop_unroll(func, dom, runrolled_headers, stats);
+        }
+    }
 }
 
 /// Constant-Trip Full Loop Unrolling (Phase D + Wave F1):
 /// Fully unrolls small single-block OR linear cold-trap spine loops (both incrementing and
-/// decrementing, both top-tested and bottom-tested) whose exact trip count `2 <= N <= 16`
-/// is statically known from constant integer bounds (`0..16`, `(1..4).rev()`) OR pointer-range
-/// bounds (`end == ptr0 + 16`, e.g. `slice::chunks_exact(16)` in `adler2`!) with ZERO loop branches!
-/// Allows bounds-check cold traps inside small `trip_count <= 8` loops so constant-folded indices
-/// eliminate all bounds checks in `post_loops_cleanup` and unlock `run_store_merge`!
-pub(super) fn run_const_trip_full_unroll(
+/// decrementing, both top-tested and bottom-tested) whose exact trip count is statically known
+/// within `budget`.
+pub(super) fn run_const_trip_full_unroll_with_budget(
     func: &mut Function,
+    budget_cfg: super::cloner::FullUnrollBudget,
     stats: &mut LoopOptStats,
 ) {
     if func.blocks.len() > 140 {
@@ -559,7 +402,7 @@ pub(super) fn run_const_trip_full_unroll(
         let resolve_single_pred_val = |func: &Function, mut v: ValueId| -> ValueId {
             for _ in 0..6 {
                 v = peel_ptr_copy(func, v);
-                if !v.is_valid() || v.index() >= func.insts.len() {
+                if !v.is_valid() || v.index() >= func.num_insts() {
                     break;
                 }
                 if func.inst(v).op == Opcode::BlockParam {
@@ -763,8 +606,12 @@ pub(super) fn run_const_trip_full_unroll(
             }
 
             // Match loop-back condition (unsigned `<, <=, >, >=, ==, !=` in either operand order!).
+            // L13: Exclude IEEE-754 float comparisons (which also have `is_signed() == false`).
             let crec = func.inst(cond);
-            if crec.op != Opcode::BinOp || crec.is_signed() {
+            if crec.op != Opcode::BinOp
+                || crec.is_signed()
+                || matches!(func.types.shape(func.ty(ValueId(crec.a))), TypeShape::Float { .. })
+            {
                 continue;
             }
             let cmp_op = decode_binop(crec.aux);
@@ -810,9 +657,9 @@ pub(super) fn run_const_trip_full_unroll(
             let init_root = resolve_single_pred_val(func, pre_init_args[iv_idx]);
             let lim_root = resolve_single_pred_val(func, limit);
             let max_trips: u64 = if cs.has_bounds_guard || cs.spine.len() > 1 {
-                8
+                budget_cfg.max_trips_spine
             } else {
-                16
+                budget_cfg.max_trips_simple
             };
             let trip_count = if let (Some(c0), Some(c1)) =
                 (const_u64(func, init_root), const_u64(func, lim_root))
@@ -851,8 +698,16 @@ pub(super) fn run_const_trip_full_unroll(
             let Some(trip_count) = trip_count else {
                 continue;
             };
-            let budget = if cs.has_bounds_guard { 260 } else { 160 };
-            if real_spine_insts * (trip_count as usize) > budget {
+            let budget = if cs.has_bounds_guard {
+                budget_cfg.max_unrolled_insts_bounds
+            } else {
+                budget_cfg.max_unrolled_insts
+            };
+            let added = real_spine_insts.saturating_mul(trip_count as usize);
+            if added > budget
+                || (budget_cfg.max_total_insts < usize::MAX
+                    && func.live_inst_count().saturating_add(added) > budget_cfg.max_total_insts)
+            {
                 continue;
             }
 
@@ -916,12 +771,12 @@ pub(super) fn run_const_trip_full_unroll(
 
             // Mark original header & old spine instructions dead (old spine blocks become unreachable).
             for ov in old_header_insts {
-                func.insts[ov.index()].mark_dead();
+                func.insts_mut()[ov.index()].mark_dead();
             }
             for &sb in &cs.spine {
                 if sb != header {
                     for &ov in &func.blocks[sb.index()].insts {
-                        func.insts[ov.index()].mark_dead();
+                        func.inst_table.get_mut(ov).mark_dead();
                     }
                     func.blocks[sb.index()].insts.clear();
                     func.blocks[sb.index()].term = Terminator::Unreachable;
@@ -929,7 +784,7 @@ pub(super) fn run_const_trip_full_unroll(
             }
             for &(_, cb, _) in &cs.side_exits {
                 for &ov in &func.blocks[cb.index()].insts {
-                    func.insts[ov.index()].mark_dead();
+                    func.inst_table.get_mut(ov).mark_dead();
                 }
                 func.blocks[cb.index()].insts.clear();
                 func.blocks[cb.index()].term = Terminator::Unreachable;
@@ -1247,7 +1102,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                 let mut new_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
                 for &hp in &lcssa_hps {
                     let ep = func.add_block_param(exit_t.block, func.ty(hp));
-                    func.facts[ep.index()] = func.fact(hp);
+                    func.facts_mut()[ep.index()] = func.fact(hp);
                     lcssa_map.insert(hp, ep);
                     new_exit_args.push(hp);
                 }
@@ -1356,18 +1211,18 @@ pub(super) fn run_bounded_div_loop_unroll(
 
             // Clean up original loop blocks (all now unreachable).
             for ov in old_header_insts {
-                func.insts[ov.index()].mark_dead();
+                func.insts_mut()[ov.index()].mark_dead();
             }
             for &sb in &cs.spine {
                 for &ov in &func.blocks[sb.index()].insts {
-                    func.insts[ov.index()].mark_dead();
+                    func.inst_table.get_mut(ov).mark_dead();
                 }
                 func.blocks[sb.index()].insts.clear();
                 func.blocks[sb.index()].term = Terminator::Unreachable;
             }
             for &(_, cb, _) in &cs.side_exits {
                 for &ov in &func.blocks[cb.index()].insts {
-                    func.insts[ov.index()].mark_dead();
+                    func.inst_table.get_mut(ov).mark_dead();
                 }
                 func.blocks[cb.index()].insts.clear();
                 func.blocks[cb.index()].term = Terminator::Unreachable;
@@ -1484,17 +1339,20 @@ pub(super) fn run_runtime_unroll_4x(
                         kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                     ))
         };
-        let has_simd128 = live_insts
-            .iter()
-            .any(|&v| func.inst(v).op == Opcode::Simd128);
+        let has_simd = live_insts.iter().any(|&v| {
+            matches!(
+                func.inst(v).op,
+                Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3
+            )
+        });
         let non_noop_len = live_insts
             .iter()
             .filter(|&&v| !is_zero_cost_noop(v))
             .count();
-        let unroll_factor: u64 = if has_simd128 { 2 } else { 4 };
+        let unroll_factor: u64 = if has_simd { 2 } else { 4 };
         if live_insts.is_empty()
-            || (has_simd128 && (non_noop_len > 18 || live_insts.len() > 48))
-            || (!has_simd128 && live_insts.len() > 22)
+            || (has_simd && (non_noop_len > 18 || live_insts.len() > 48))
+            || (!has_simd && live_insts.len() > 22)
         {
             continue;
         }
@@ -1504,7 +1362,7 @@ pub(super) fn run_runtime_unroll_4x(
         let has_mem_op = live_insts
             .iter()
             .any(|&v| matches!(func.inst(v).op, Opcode::Load | Opcode::Store));
-        if !has_mem_op && !has_simd128 && stats.scalars_promoted == 0 && live_insts.len() < 8 {
+        if !has_mem_op && !has_simd && stats.scalars_promoted == 0 && live_insts.len() < 8 {
             continue;
         }
         let all_unrollable = live_insts.iter().all(|&v| {
@@ -1518,7 +1376,6 @@ pub(super) fn run_runtime_unroll_4x(
                    
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
-                    | Opcode::SimdWide
                     | Opcode::BoundsCheck
             )
         });
@@ -1900,10 +1757,10 @@ pub(super) fn run_runtime_unroll_4x(
                             acc_ty,
                             ValueFact::Unknown,
                         );
-                        func.insts[a1.index()].mark_dead();
-                        func.insts[a2.index()].mark_dead();
-                        func.insts[a3.index()].mark_dead();
-                        func.insts[a4.index()].mark_dead();
+                        func.insts_mut()[a1.index()].mark_dead();
+                        func.insts_mut()[a2.index()].mark_dead();
+                        func.insts_mut()[a3.index()].mark_dead();
+                        func.insts_mut()[a4.index()].mark_dead();
                         cur_in[pi] = a4_new;
                         for v_mut in last_map.values_mut() {
                             if *v_mut == a4 {

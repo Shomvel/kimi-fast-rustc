@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "numeric-types-audit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+kfrc-body = { path = "../../../../crates/kfrc-body" }
+kfrc-cfg-ir = { path = "../../../../crates/kfrc-cfg-ir" }
+
+[[example]]
+name = "numeric-types"
+path = "numeric_types.rs"

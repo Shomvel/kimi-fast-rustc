@@ -1,0 +1,461 @@
+use super::*;
+
+impl<'a> IselCtx<'a> {
+    pub(super) fn emit_load_exact(&mut self, dst: Reg, mem: MemOp, size: u64, out: &mut Vec<MInst>) {
+        match size {
+            0 => {
+                out.push(MInst::MovImm { dst, imm: 0 });
+            }
+            1 | 2 | 4 | 8 => {
+                out.push(MInst::Load {
+                    dst,
+                    mem,
+                    bytes: size as u8,
+                });
+            }
+            _ => {
+                // Decompose non-power-of-two sizes (3, 5, 6, 7) into exact non-overlapping chunks
+                // so we never read past the end of the object or pull garbage into high bits.
+                let mut offset = 0u64;
+                let mut rem = size.min(8);
+                let mut first = true;
+                while rem > 0 {
+                    let chunk = if rem >= 4 {
+                        4
+                    } else if rem >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    let mut m = mem;
+                    m.disp = mem.disp.wrapping_add(offset as i32);
+                    if first {
+                        out.push(MInst::Load {
+                            dst,
+                            mem: m,
+                            bytes: chunk as u8,
+                        });
+                        first = false;
+                    } else {
+                        let part = self.alloc_vreg();
+                        out.push(MInst::Load {
+                            dst: Reg::Virt(part),
+                            mem: m,
+                            bytes: chunk as u8,
+                        });
+                        out.push(MInst::AluRI {
+                            op: AluOp::Shl,
+                            dst: Reg::Virt(part),
+                            lhs: Reg::Virt(part),
+                            imm: (offset * 8) as i32,
+                            is_32: false,
+                        });
+                        out.push(MInst::AluRR {
+                            op: AluOp::Or,
+                            dst,
+                            lhs: dst,
+                            rhs: Reg::Virt(part),
+                            is_32: false,
+                        });
+                    }
+                    offset += chunk;
+                    rem -= chunk;
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_store_exact(&mut self, mem: MemOp, src: Reg, size: u64, out: &mut Vec<MInst>) {
+        match size {
+            0 => {}
+            1 | 2 | 4 | 8 => {
+                out.push(MInst::Store {
+                    mem,
+                    src,
+                    bytes: size as u8,
+                });
+            }
+            _ => {
+                // Decompose non-power-of-two sizes (3, 5, 6, 7) into exact non-overlapping stores
+                // so we never overwrite neighboring fields or stack bytes.
+                let mut offset = 0u64;
+                let mut rem = size.min(8);
+                while rem > 0 {
+                    let chunk = if rem >= 4 {
+                        4
+                    } else if rem >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    let mut m = mem;
+                    m.disp = mem.disp.wrapping_add(offset as i32);
+                    let chunk_src = if offset == 0 {
+                        src
+                    } else {
+                        let shifted = self.alloc_vreg();
+                        out.push(MInst::AluRI {
+                            op: AluOp::Shr,
+                            dst: Reg::Virt(shifted),
+                            lhs: src,
+                            imm: (offset * 8) as i32,
+                            is_32: false,
+                        });
+                        Reg::Virt(shifted)
+                    };
+                    out.push(MInst::Store {
+                        mem: m,
+                        src: chunk_src,
+                        bytes: chunk as u8,
+                    });
+                    offset += chunk;
+                    rem -= chunk;
+                }
+            }
+        }
+    }
+
+
+    pub(super) fn lower_load_inst(&mut self, v: ValueId, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
+                let mem = self.select_mem_op(ValueId(rec.a), rec.aux as i32);
+                let ty = self.func.ty(v);
+                if let Some(is_f32) = self.float_bits_of_ty(ty) {
+                    let dst = self.vreg_of(v);
+                    out.push(MInst::LoadFloat {
+                        dst: XmmOperand::Virt(dst),
+                        mem,
+                        is_f32,
+                    });
+                    return;
+                }
+                if let Some(cls) = self.vec_class_of_ty(ty) {
+                    let dst_x = self.vreg_of(v);
+                    match cls {
+                        RegClass::Vec128 => {
+                            if !self.ptr_is_narrow_written_slot(ValueId(rec.a)) {
+                                out.push(MInst::LoadXmm128 {
+                                    xmm: XmmOperand::Virt(dst_x),
+                                    mem,
+                                });
+                            } else {
+                                // Avoid STLF stall on narrow-written slots: load two 8B halves into GPR
+                                // and pack into Bank-1 `Vec128`.
+                                let lo_g = self.alloc_vreg();
+                                let hi_g = self.alloc_vreg();
+                                out.push(MInst::Load {
+                                    dst: Reg::Virt(lo_g),
+                                    mem,
+                                    bytes: 8,
+                                });
+                                let mut mem_hi = mem;
+                                mem_hi.disp = mem.disp.wrapping_add(8);
+                                out.push(MInst::Load {
+                                    dst: Reg::Virt(hi_g),
+                                    mem: mem_hi,
+                                    bytes: 8,
+                                });
+                                let lo_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                                let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                                out.push(MInst::MovToXmm {
+                                    xmm: XmmOperand::Virt(lo_x),
+                                    src: Reg::Virt(lo_g),
+                                    is_f32: false,
+                                });
+                                out.push(MInst::MovHiToXmm {
+                                    dst: XmmOperand::Virt(dst_x),
+                                    lo: XmmOperand::Virt(lo_x),
+                                    src: Reg::Virt(hi_g),
+                                    tmp: XmmOperand::Virt(tmp_x),
+                                });
+                            }
+                        }
+                        RegClass::Vec256 => {
+                            out.push(MInst::LoadVecWide {
+                                reg: XmmOperand::Virt(dst_x),
+                                mem,
+                                is_512: false,
+                            });
+                        }
+                        RegClass::Vec512 => {
+                            out.push(MInst::LoadVecWide {
+                                reg: XmmOperand::Virt(dst_x),
+                                mem,
+                                is_512: true,
+                            });
+                        }
+                        _ => unreachable!(),
+                    }
+                    return;
+                }
+                let sa_size = self.func.types.size_align(ty).map_or(8, |sa| sa.size);
+                let dst = self.vreg_of(v);
+                if sa_size == 0 {
+                    self.remat_consts.insert(dst, 0);
+                    out.push(MInst::MovImm {
+                        dst: Reg::Virt(dst),
+                        imm: 0,
+                    });
+                } else if sa_size > 8 && sa_size <= 16 {
+                    // 2-word load (`&[T]`, `&str`, 16B enum/struct/tuple): load lo @ +0 and hi @ +8!
+                    out.push(MInst::Load {
+                        dst: Reg::Virt(dst),
+                        mem,
+                        bytes: 8,
+                    });
+                    let hi = self.alloc_vreg();
+                    self.val_to_vreg_hi[v.index()] = Some(hi);
+                    let mut mem_hi = mem;
+                    mem_hi.disp = mem.disp.wrapping_add(8);
+                    self.emit_load_exact(Reg::Virt(hi), mem_hi, sa_size - 8, out);
+                } else if let Some((bits, signed)) = self.func.scalar_int_info(ty) {
+                    let bytes = (bits.div_ceil(8)).clamp(1, 8);
+                    out.push(MInst::Load {
+                        dst: Reg::Virt(dst),
+                        mem,
+                        bytes,
+                    });
+                    if signed && bits < 64 {
+                        let shift = (64 - bits) as i32;
+                        out.push(MInst::AluRI {
+                            op: AluOp::Shl,
+                            dst: Reg::Virt(dst),
+                            lhs: Reg::Virt(dst),
+                            imm: shift,
+                            is_32: false,
+                        });
+                        out.push(MInst::AluRI {
+                            op: AluOp::Sar,
+                            dst: Reg::Virt(dst),
+                            lhs: Reg::Virt(dst),
+                            imm: shift,
+                            is_32: false,
+                        });
+                    }
+                } else {
+                    self.emit_load_exact(Reg::Virt(dst), mem, sa_size.min(8), out);
+                }
+    }
+
+    pub(super) fn lower_store_inst(&mut self, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
+                let mem = self.select_mem_op(ValueId(rec.a), rec.aux as i32);
+                let val_id = ValueId(rec.b);
+                let val_ty = self.func.ty(val_id);
+                if let Some(is_f32) = self.float_bits_of_ty(val_ty) {
+                    let src = self.vreg_of(val_id);
+                    out.push(MInst::StoreFloat {
+                        src: XmmOperand::Virt(src),
+                        mem,
+                        is_f32,
+                    });
+                    return;
+                }
+                if let Some(cls) = self.vec_class_of_ty(val_ty) {
+                    let src_x = self.vreg_of(val_id);
+                    match cls {
+                        RegClass::Vec128 => out.push(MInst::StoreXmm128 {
+                            mem,
+                            xmm: XmmOperand::Virt(src_x),
+                        }),
+                        RegClass::Vec256 => out.push(MInst::StoreVecWide {
+                            mem,
+                            reg: XmmOperand::Virt(src_x),
+                            is_512: false,
+                        }),
+                        RegClass::Vec512 => out.push(MInst::StoreVecWide {
+                            mem,
+                            reg: XmmOperand::Virt(src_x),
+                            is_512: true,
+                        }),
+                        _ => unreachable!(),
+                    }
+                    return;
+                }
+                let sa_size = self.func.types.size_align(val_ty).map_or(8, |sa| sa.size);
+                if sa_size == 0 {
+                    return;
+                }
+                if sa_size > 8 && sa_size <= 16 {
+                    let lo = self.ensure_gpr_vreg(val_id, out);
+                    let hi = self.ensure_gpr_hi_vreg(val_id, out);
+                    out.push(MInst::Store {
+                        mem,
+                        src: Reg::Virt(lo),
+                        bytes: 8,
+                    });
+                    let mut mem_hi = mem;
+                    mem_hi.disp = mem.disp.wrapping_add(8);
+                    self.emit_store_exact(mem_hi, Reg::Virt(hi), sa_size - 8, out);
+                } else if let Some((bits, _)) = self.func.scalar_int_info(val_ty) {
+                    let bytes = (bits.div_ceil(8)).clamp(1, 8);
+                    if let Some(imm) = self.const_i32(val_id) {
+                        out.push(MInst::StoreImm { mem, imm, bytes });
+                    } else {
+                        let val = self.ensure_gpr_vreg(val_id, out);
+                        out.push(MInst::Store {
+                            mem,
+                            src: Reg::Virt(val),
+                            bytes,
+                        });
+                    }
+                } else {
+                    let sz = sa_size.min(8);
+                    if matches!(sz, 1 | 2 | 4 | 8)
+                        && let Some(imm) = self.const_i32(val_id)
+                    {
+                        out.push(MInst::StoreImm {
+                            mem,
+                            imm,
+                            bytes: sz as u8,
+                        });
+                    } else {
+                        let val = self.ensure_gpr_vreg(val_id, out);
+                        self.emit_store_exact(mem, Reg::Virt(val), sz, out);
+                    }
+                }
+    }
+
+    pub(super) fn lower_copy_bytes(&mut self, v: ValueId, out: &mut Vec<MInst>) {
+        let rec = self.func.inst(v);
+        let slice = self.func.extra_slice(rec.a, rec.b);
+        if slice.len() < 3 {
+            return;
+        }
+        let dst_id = ValueId(slice[0]);
+        let src_id = ValueId(slice[1]);
+        let cnt_id = ValueId(slice[2]);
+        let elem_sz = rec.aux as u64;
+        if elem_sz == 0 {
+            return;
+        }
+        let dst = self.vreg_of(dst_id);
+        let src = self.vreg_of(src_id);
+        if let Some(cnt_c) = self.const_i32(cnt_id)
+            && cnt_c >= 0
+            && let Some(total) = (cnt_c as u64).checked_mul(elem_sz)
+        {
+            if total == 0 {
+                return;
+            }
+            let inline_limit = if self.cur_block_is_cold { 16 } else { 64 };
+            if total <= inline_limit {
+                let has_simd = self.has_simd;
+                let allows_avx2 = self
+                    .func
+                    .target_features
+                    .has(kfrc_cfg_ir::TargetFeatureSet::AVX2);
+                let allows_avx512f = self
+                    .func
+                    .target_features
+                    .has(kfrc_cfg_ir::TargetFeatureSet::AVX512F);
+                if has_simd && total == 64 && allows_avx512f {
+                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec512);
+                    out.push(MInst::LoadVecWide {
+                        reg: XmmOperand::Virt(tmp_x),
+                        mem: self.select_mem_op(src_id, 0),
+                        is_512: true,
+                    });
+                    out.push(MInst::StoreVecWide {
+                        mem: self.select_mem_op(dst_id, 0),
+                        reg: XmmOperand::Virt(tmp_x),
+                        is_512: true,
+                    });
+                    return;
+                }
+                if has_simd && total == 32 && (allows_avx2 || allows_avx512f) {
+                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec256);
+                    out.push(MInst::LoadVecWide {
+                        reg: XmmOperand::Virt(tmp_x),
+                        mem: self.select_mem_op(src_id, 0),
+                        is_512: false,
+                    });
+                    out.push(MInst::StoreVecWide {
+                        mem: self.select_mem_op(dst_id, 0),
+                        reg: XmmOperand::Virt(tmp_x),
+                        is_512: false,
+                    });
+                    return;
+                }
+                // Inline constant copies up to 64B in hot/normal blocks (covers `Vec`, `String`,
+                // `&[T]`, `Result`, `__m256i`, `__m512i` without `call memcpy@plt` overhead and
+                // caller-saved register clobbering!). Use 16B XMM `movdqu` for `>= 48B` or
+                // non-slot `>= 32B` copies, and 8B GPR for `<= 32B` slot copies (zero STLF).
+                let mut off = 0u64;
+                let mut rem = total;
+                let is_slot_copy = matches!(
+                    self.func.inst(src_id).op,
+                    Opcode::SlotAddr | Opcode::FieldAddr
+                ) || matches!(
+                    self.func.inst(dst_id).op,
+                    Opcode::SlotAddr | Opcode::FieldAddr
+                );
+                if (total >= 32 && !is_slot_copy) || total >= 48 {
+                    while rem >= 16 {
+                        let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                        out.push(MInst::LoadXmm128 {
+                            xmm: XmmOperand::Virt(tmp_x),
+                            mem: self.select_mem_op(src_id, off as i32),
+                        });
+                        out.push(MInst::StoreXmm128 {
+                            mem: self.select_mem_op(dst_id, off as i32),
+                            xmm: XmmOperand::Virt(tmp_x),
+                        });
+                        off += 16;
+                        rem -= 16;
+                    }
+                }
+                while rem > 0 {
+                    let chunk = if rem >= 8 {
+                        8
+                    } else if rem >= 4 {
+                        4
+                    } else if rem >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    let tmp = self.alloc_vreg();
+                    out.push(MInst::Load {
+                        dst: Reg::Virt(tmp),
+                        mem: self.select_mem_op(src_id, off as i32),
+                        bytes: chunk,
+                    });
+                    out.push(MInst::Store {
+                        mem: self.select_mem_op(dst_id, off as i32),
+                        src: Reg::Virt(tmp),
+                        bytes: chunk,
+                    });
+                    off += u64::from(chunk);
+                    rem -= u64::from(chunk);
+                }
+                return;
+            }
+        }
+        let cnt = self.vreg_of(cnt_id);
+        let total_v = if elem_sz == 1 {
+            cnt
+        } else {
+            let tv = self.alloc_vreg();
+            out.push(MInst::AluRI {
+                op: AluOp::Imul,
+                dst: Reg::Virt(tv),
+                lhs: Reg::Virt(cnt),
+                imm: elem_sz as i32,
+                is_32: false,
+            });
+            tv
+        };
+        self.has_calls = true;
+        out.push(MInst::CallDirect {
+            symbol: "memcpy".to_owned(),
+            args: vec![Reg::Virt(dst), Reg::Virt(src), Reg::Virt(total_v)],
+            stack_args: Vec::new(),
+            ret: None,
+            ret2: None,
+            xmm_args: Vec::new(),
+            xmm_rets: Vec::new(),
+            has_wide_vec_arg: false,
+            varargs_al: None,
+        });
+    }
+
+}

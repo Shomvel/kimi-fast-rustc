@@ -7,18 +7,42 @@ pub(super) fn preview_const_pruned_residual_cost(
     callee: &Function,
     caller: &Function,
     args: &[ValueId],
-) -> Option<u32> {
-    if callee.blocks.is_empty() || callee.blocks.len() > 64 || callee.insts.len() > 512 {
+) -> Option<(u32, u32)> {
+    if callee.blocks.is_empty() || callee.blocks.len() > 64 || callee.num_insts() > 512 {
         return None;
     }
-    let mut const_vals: Vec<Option<u64>> = vec![None; callee.insts.len()];
-    let mut var_vals: Vec<Option<u32>> = vec![None; callee.insts.len()];
+    let mut const_vals: Vec<Option<u64>> = vec![None; callee.num_insts()];
+    let mut var_vals: Vec<Option<u32>> = vec![None; callee.num_insts()];
+    let mut slice_len_vals: Vec<Option<u64>> = vec![None; callee.num_insts()];
     for (pi, &pv) in callee.param_values.iter().enumerate() {
         if let Some(&actual) = args.get(pi) {
             match caller.fact(actual) {
                 ValueFact::Const(c) => const_vals[pv.index()] = Some(c),
                 ValueFact::KnownVariant(vi) => var_vals[pv.index()] = Some(vi),
-                _ => {}
+                _ => {
+                    let mut cur = actual;
+                    for _ in 0..4 {
+                        let arec = caller.inst(cur);
+                        match arec.op {
+                            Opcode::Copy => cur = ValueId(arec.a),
+                            Opcode::Cast
+                                if matches!(
+                                    decode_cast(arec.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                ) =>
+                            {
+                                cur = ValueId(arec.a);
+                            }
+                            Opcode::MakeSlice | Opcode::PackWords => {
+                                if let Some(len_c) = const_scalar_of(caller, ValueId(arec.b)) {
+                                    slice_len_vals[pv.index()] = Some(len_c);
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
             }
         }
     }
@@ -51,12 +75,28 @@ pub(super) fn preview_const_pruned_residual_cost(
                 Opcode::Copy => {
                     const_vals[v.index()] = const_vals[r.a as usize];
                     var_vals[v.index()] = var_vals[r.a as usize];
+                    slice_len_vals[v.index()] = slice_len_vals[r.a as usize];
                     continue;
+                }
+                Opcode::SliceLen => {
+                    if let Some(lc) = slice_len_vals[r.a as usize] {
+                        const_vals[v.index()] = Some(lc);
+                        continue;
+                    }
+                }
+                Opcode::ExtractWord if r.aux == 1 => {
+                    if let Some(lc) = slice_len_vals[r.a as usize] {
+                        const_vals[v.index()] = Some(lc);
+                        continue;
+                    }
                 }
                 Opcode::Cast => {
                     if let Some(c) = const_vals[r.a as usize] {
                         const_vals[v.index()] = Some(c);
                         continue;
+                    }
+                    if let Some(lc) = slice_len_vals[r.a as usize] {
+                        slice_len_vals[v.index()] = Some(lc);
                     }
                 }
                 Opcode::Discriminant => {
@@ -156,7 +196,7 @@ pub(super) fn preview_const_pruned_residual_cost(
             Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
         }
     }
-    Some(hot_cost + cold_cost / 4)
+    Some((hot_cost, cold_cost))
 }
 
 /// On-the-fly Partial-Evaluation Inlining (Issue #24 P0.3).
@@ -179,34 +219,34 @@ pub(super) fn inline_callee_partial_eval(
 ) -> Option<(BlockId, ValueId)> {
     let callee_dom = DomTree::build(callee);
     let rpo = &callee_dom.rpo;
-    if rpo.is_empty() {
+    if rpo.is_empty() || callee.abi.c_variadic || args.len() != callee.param_values.len() {
         return None;
     }
 
-    // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base!
-    let shared_base_len = if out.types.shares_base(&callee.types) {
-        out.types.base_len()
-    } else {
-        0
-    };
-    let mut ty_cache: Vec<Option<TyId>> = vec![
-        None;
-        if shared_base_len > 0 {
-            callee.types.overlay_len()
-        } else {
-            callee.types.total_len()
-        }
-    ];
-    // Propagate immutable non-TLS `.rodata` constants (<= 1024B, including relocated
-    // `core::panic::Location` / filename strings / small lookup tables) from `callee` into `out`
-    // so `try_fold_rodata_load`, `isel::is_zero_rodata_vec`, and cross-crate Thin-Import work
-    // seamlessly even when the callee references crate-private `.rodata` DAGs.
+    // Pre-validate every `callee.data_objects` entry BEFORE mutating `out.data_objects` or
+    // `out.slots` so a rejected callsite NEVER leaves half-written state in `out`!
     for obj in &callee.data_objects {
-        if !obj.writable
-            && !obj.thread_local
-            && obj.bytes.len() <= 1024
-            && !out.data_objects.iter().any(|o| o.symbol == obj.symbol)
+        if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
+            continue;
+        }
+        if obj.binding == kfrc_body::DataBinding::Local
+            && (!obj.unnamed_address
+                || obj.writable
+                || obj.thread_local
+                || obj.bytes.len() > 1024)
         {
+            return None;
+        }
+    }
+
+    // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base;
+    // otherwise `import_ty` caches and migrates all 14 RecordedTypes side tables atomically (L14 + L47).
+    let mut ty_cache: HashMap<TyId, TyId> = HashMap::default();
+    for obj in &callee.data_objects {
+        if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
+            continue;
+        }
+        if !obj.writable && !obj.thread_local && obj.bytes.len() <= 1024 {
             out.data_objects.push(obj.clone());
         }
     }
@@ -215,25 +255,30 @@ pub(super) fn inline_callee_partial_eval(
     // Clear `is_indirect_ret` because the inlined callee returns via SSA `cont_ret_param`
     // rather than the caller's hidden sret pointer — enabling SROA, Mem2Reg, DSE, and slot coloring!
     let slot_base = out.slots.len() as u32;
-    for slot in &callee.slots {
+    for (ci, slot) in callee.slots.iter().enumerate() {
         let mut s = slot.clone();
         let new_idx = out.slots.len() as u32;
         s.alias = AliasDomain::local(new_idx);
         s.is_indirect_ret = false;
         s.ty = remap_ty(callee, out, &mut ty_cache, s.ty);
-        out.slots.push(s);
+        let new_sid = out.add_slot(s);
+        if callee.is_slot_retired(kfrc_cfg_ir::ir::SlotId(ci as u32)) {
+            out.retire_slot(new_sid);
+        }
     }
 
     // Value mapping from callee ValueId -> caller ValueId.
-    let mut cmap: Vec<ValueId> = vec![ValueId::NONE; callee.insts.len()];
+    let mut cmap: Vec<ValueId> = vec![ValueId::NONE; callee.num_insts()];
     for (i, &cp) in callee.param_values.iter().enumerate() {
         cmap[cp.index()] = *args.get(i)?;
     }
 
     // Remap every callee AliasDomain into the caller's namespace!
     // - `Local(k)` -> `Local(slot_base + k)`
-    // - `Unique(u)` / `Frozen(f)` belonging to `callee.param_values[i]` -> `out.inst(args[i]).alias`
-    // - Any other `Unique`/`Frozen` (e.g. internal `HeapAlloc`) -> `SHARED_UNKNOWN`
+    // - `Unique(u)` / `Frozen(f)` belonging to `callee.param_values[i]` -> `out.value_ptr_alias(args[i])`
+    // - B1 (`rust-semantics.md`): Any OTHER callee internal `Unique(u)` (e.g. callee `HeapAlloc`)
+    //   allocates a fresh distinct `Unique` ID in `out` while `< MAX_TRACKED_UNIQUES` rather than
+    //   downgrading to `SHARED_UNKNOWN`!
     let mut alias_map = [AliasDomain::SHARED_UNKNOWN; 256];
     alias_map[AliasDomain::NONE.0 as usize] = AliasDomain::NONE;
     alias_map[AliasDomain::READONLY_CONST.0 as usize] = AliasDomain::READONLY_CONST;
@@ -241,12 +286,16 @@ pub(super) fn inline_callee_partial_eval(
     for k in 0..AliasDomain::MAX_TRACKED_LOCALS {
         alias_map[AliasDomain::local(k).0 as usize] = AliasDomain::local(slot_base + k);
     }
+    let mut param_bound_domains = [false; 256];
     for (i, &cp) in callee.param_values.iter().enumerate() {
         let c_dom = callee.inst(cp).alias;
-        let a_dom = out.inst(args[i]).alias;
+        // L42: Use `value_ptr_alias`, NEVER raw `inst().alias`, so a pointer loaded
+        // from a `Frozen`/`Local`/`Unique` container does NOT inherit the container's domain!
+        let a_dom = out.value_ptr_alias(args[i]);
         if c_dom.unique_index().is_some()
             || (c_dom.is_frozen_or_const() && c_dom != AliasDomain::READONLY_CONST)
         {
+            param_bound_domains[c_dom.0 as usize] = true;
             alias_map[c_dom.0 as usize] = if a_dom.is_none() {
                 AliasDomain::SHARED_UNKNOWN
             } else {
@@ -255,6 +304,26 @@ pub(super) fn inline_callee_partial_eval(
         } else if a_dom.is_local() || a_dom.unique_index().is_some() {
             // Argument passed to an untagged/raw/shared callee param escapes its caller domain.
             caller_escape.mark_escaped(a_dom);
+        }
+    }
+    // Find next unused `Unique` ID in caller so callee internal `Unique` domains stay distinct!
+    let mut next_caller_unique: u32 = 0;
+    for r in out.insts() {
+        if !r.is_dead()
+            && let Some(u) = r.alias.unique_index()
+        {
+            next_caller_unique = next_caller_unique.max(u32::from(u) + 1);
+        }
+    }
+    for r in callee.insts() {
+        if !r.is_dead()
+            && r.alias.unique_index().is_some()
+            && !param_bound_domains[r.alias.0 as usize]
+            && alias_map[r.alias.0 as usize].is_shared_unknown()
+            && next_caller_unique < AliasDomain::MAX_TRACKED_UNIQUES
+        {
+            alias_map[r.alias.0 as usize] = AliasDomain::unique(next_caller_unique);
+            next_caller_unique += 1;
         }
     }
 
@@ -310,7 +379,10 @@ pub(super) fn inline_callee_partial_eval(
         }
         *caller_escape = caller_escape.merge(esc);
         let ret_val = match ret_opt {
-            Some(rv) => resolve_val(&cmap, *rv),
+            Some(rv) => {
+                let raw = resolve_val(&cmap, *rv);
+                coerce_inlined_return(out, cur_bb, raw, ret_ty, gvn, stats)
+            }
             None => emit_const_scalar(out, cur_bb, 0, ret_ty, gvn),
         };
         return Some((cur_bb, ret_val));
@@ -421,7 +493,7 @@ pub(super) fn inline_callee_partial_eval(
             let mut ensure_block =
                 |out: &mut Function,
                  cmap: &mut [ValueId],
-                 ty_cache: &mut [Option<TyId>],
+                 ty_cache: &mut HashMap<TyId, TyId>,
                  target_cbb: BlockId|
                  -> BlockId {
                     if let Some(existing) = cblock_map[target_cbb.index()] {
@@ -517,7 +589,10 @@ pub(super) fn inline_callee_partial_eval(
                 }
                 Terminator::Return(rv) => {
                     let val = match rv {
-                        Some(v) => resolve_val(&cmap, *v),
+                        Some(v) => {
+                            let raw = resolve_val(&cmap, *v);
+                            coerce_inlined_return(out, out_bb, raw, ret_ty, &mut local_gvn, stats)
+                        }
                         None => emit_const_scalar(out, out_bb, 0, ret_ty, &mut local_gvn),
                     };
                     let r = out.push_edge_args(&[val]);
@@ -544,109 +619,43 @@ pub(super) fn inline_callee_partial_eval(
     Some((cont_bb, cont_ret_param))
 }
 
+/// C8: L41-safe coercion for inlined callee return values (both single-block and multi-block).
+/// Emits `Cast(IntToInt)` for mismatched scalar integer widths, or `Cast(Transmute)` when
+/// register banks differ for equal-sized scalar values (e.g. `u32 <-> f32`).
+fn coerce_inlined_return(
+    out: &mut Function,
+    bb: BlockId,
+    raw: ValueId,
+    ret_ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    stats: &mut ForwardStats,
+) -> ValueId {
+    if let Some(coerced) = super::reduce::coerce_extracted_value(out, bb, raw, ret_ty, gvn, stats) {
+        return coerced;
+    }
+    let src_ty = out.ty(raw);
+    let dst_sz = out.types.size_align(ret_ty).map(|s| s.size);
+    let src_sz = out.types.size_align(src_ty).map(|s| s.size);
+    if dst_sz.is_some() && dst_sz == src_sz {
+        let nrec = InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+            raw.0,
+            0,
+        );
+        return emit_gvn_inst(out, bb, nrec, ret_ty, ValueFact::Unknown, gvn, stats);
+    }
+    raw
+}
+
 pub(super) fn remap_ty(
     callee: &Function,
     out: &mut Function,
-    cache: &mut [Option<TyId>],
+    cache: &mut HashMap<TyId, TyId>,
     ty: TyId,
 ) -> TyId {
-    let shared_base = out.types.shares_base(&callee.types);
-    let base_len = if shared_base {
-        out.types.base_len()
-    } else {
-        0
-    };
-    if shared_base && ty.0 < base_len {
-        return ty;
-    }
-    let idx = (ty.0 - base_len) as usize;
-    if idx < cache.len()
-        && let Some(mapped) = cache[idx]
-    {
-        return mapped;
-    }
-    let shape = match callee.types.shape(ty) {
-        TypeShape::Tuple(elems) => {
-            let mapped = elems
-                .iter()
-                .map(|&e| remap_ty(callee, out, cache, e))
-                .collect();
-            TypeShape::Tuple(mapped)
-        }
-        TypeShape::Array { element, length } => TypeShape::Array {
-            element: remap_ty(callee, out, cache, *element),
-            length: *length,
-        },
-        TypeShape::Slice { element } => TypeShape::Slice {
-            element: remap_ty(callee, out, cache, *element),
-        },
-        TypeShape::Reference {
-            mutability,
-            pointee,
-        } => TypeShape::Reference {
-            mutability: *mutability,
-            pointee: remap_ty(callee, out, cache, *pointee),
-        },
-        TypeShape::RawPointer {
-            mutability,
-            pointee,
-        } => TypeShape::RawPointer {
-            mutability: *mutability,
-            pointee: remap_ty(callee, out, cache, *pointee),
-        },
-        TypeShape::PlaceAddress { pointee } => TypeShape::PlaceAddress {
-            pointee: remap_ty(callee, out, cache, *pointee),
-        },
-        other => other.clone(),
-    };
-    let layout = callee.types.size_align(ty);
-    let new_ty = out.types.intern(shape, layout);
-    if idx < cache.len() {
-        cache[idx] = Some(new_ty);
-    }
-    // Copy aggregate/enum facts when not already present in caller's type table.
-    if !out.types.aggregate(new_ty).is_some()
-        && let Some(agg) = callee.types.aggregate(ty)
-    {
-        let mapped_agg = AggregateLayout {
-            fields: agg
-                .fields
-                .iter()
-                .map(|fl| FieldLayout {
-                    ty: remap_ty(callee, out, cache, fl.ty),
-                    offset: fl.offset,
-                })
-                .collect(),
-            variants: agg
-                .variants
-                .iter()
-                .map(|vf| {
-                    vf.iter()
-                        .map(|fl| FieldLayout {
-                            ty: remap_ty(callee, out, cache, fl.ty),
-                            offset: fl.offset,
-                        })
-                        .collect()
-                })
-                .collect(),
-        };
-        out.types.record_aggregate(new_ty, mapped_agg);
-    }
-    if !out.types.enum_layout(new_ty).is_some()
-        && let Some(el) = callee.types.enum_layout(ty)
-    {
-        let mut el_cloned = el.clone();
-        if let Some(tag) = &mut el_cloned.tag {
-            tag.ty = remap_ty(callee, out, cache, tag.ty);
-        }
-        out.types.enums.insert(new_ty, el_cloned);
-    }
-    if out.types.semantic_discriminants(new_ty).is_none()
-        && let Some(discs) = callee.types.semantic_discriminants(ty)
-    {
-        out.types.record_semantic_enum(new_ty, discs.to_vec());
-    }
-    new_ty
+    out.types.import_ty(&callee.types, ty, cache)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,7 +667,7 @@ pub(super) fn reduce_inlined_inst(
     slot_base: u32,
     alias_map: &[AliasDomain; 256],
     cmap: &[ValueId],
-    ty_cache: &mut [Option<TyId>],
+    ty_cache: &mut HashMap<TyId, TyId>,
     gvn: &mut HashMap<GvnKey, ValueId>,
     mem_cache: &mut HashMap<MemLocKey, CachedMemVal>,
     esc: &mut EscapeState,
@@ -678,6 +687,16 @@ pub(super) fn reduce_inlined_inst(
                 ValueFact::NonNull,
             );
         }
+        Opcode::StorageLive | Opcode::StorageDead => {
+            let new_slot = slot_base + rec.aux;
+            let alias = AliasDomain::local(new_slot);
+            return out.append_inst(
+                bb,
+                InstRec::new(rec.op, alias, new_slot, 0, 0),
+                mapped_ty,
+                ValueFact::Unknown,
+            );
+        }
         Opcode::Const => {
             let mut is_wide_scalar = false;
             let data = match &callee.consts[rec.aux as usize] {
@@ -694,6 +713,10 @@ pub(super) fn reduce_inlined_inst(
                     }
                 }
                 ConstData::ZeroSized => ConstData::ZeroSized,
+                ConstData::VecZero => {
+                    is_wide_scalar = true;
+                    ConstData::VecZero
+                }
                 ConstData::SymbolAddress { symbol, addend } => {
                     let new_sym = out.intern_symbol(&callee.symbols[symbol.index()]);
                     ConstData::SymbolAddress {
@@ -740,7 +763,7 @@ pub(super) fn reduce_inlined_inst(
                 callee.fact(cv),
             );
         }
-        Opcode::FloatIntrinsic | Opcode::Simd128 => {
+        Opcode::FloatIntrinsic | Opcode::VecOp3 => {
             let mapped_ops: Vec<u32> = callee
                 .extra_slice(rec.a, rec.b)
                 .iter()
@@ -764,7 +787,7 @@ pub(super) fn reduce_inlined_inst(
                 .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
                 .collect();
             for &arg_raw in &mapped_ops {
-                esc.mark_escaped(out.inst(ValueId(arg_raw)).alias);
+                esc.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
             }
             let (s, l) = out.push_extra(&mapped_ops);
             mem_cache.retain(|_, cached| {
@@ -787,7 +810,7 @@ pub(super) fn reduce_inlined_inst(
                 .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
                 .collect();
             for &arg_raw in &mapped_ops {
-                esc.mark_escaped(out.inst(ValueId(arg_raw)).alias);
+                esc.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
             }
             let (s, l) = out.push_extra(&mapped_ops);
             mem_cache.retain(|_, cached| {
@@ -803,7 +826,7 @@ pub(super) fn reduce_inlined_inst(
         _ => {}
     }
     let empty_path = PathFacts::default();
-    let prev_len = out.insts.len();
+    let prev_len = out.num_insts();
     let nv = reduce_single_inst(
         callee,
         out,
@@ -823,11 +846,11 @@ pub(super) fn reduce_inlined_inst(
     // TyId!), while NEVER mutating the type of a pre-existing dominating value returned by folding
     // (e.g. a nullable `*mut ()` from `ExtractWord` before a null check must NOT become `&T`!).
     if nv.index() >= prev_len
-        && nv.index() < out.tys.len()
+        && nv.index() < out.tys().len()
         && out.inst(nv).op != Opcode::Param
         && out.inst(nv).op != Opcode::BlockParam
     {
-        out.tys[nv.index()] = mapped_ty;
+        out.set_ty(nv, mapped_ty);
     }
     nv
 }
@@ -843,7 +866,7 @@ fn try_inline_tiny_leaf_call(
     out_bb: BlockId,
     cv: ValueId,
     cmap: &[ValueId],
-    ty_cache: &mut [Option<TyId>],
+    ty_cache: &mut HashMap<TyId, TyId>,
     gvn: &mut HashMap<GvnKey, ValueId>,
     esc: &mut EscapeState,
     callees: &dyn CalleeProvider,
@@ -888,7 +911,19 @@ fn try_inline_tiny_leaf_call(
         .iter()
         .map(|&raw| resolve_val(cmap, ValueId(raw)))
         .collect();
-    if sub_args.len() != sub_fn.param_values.len() {
+    // Enforce full Stage A hard safety guardrails on nested tiny-leaf inlining as well!
+    if crate::policy::inline::InlinePolicy::check_hard_guardrails(
+        out,
+        &cdecl.symbol,
+        sub_fn,
+        summary,
+        &sub_args,
+        next_depth,
+        0,
+        callees,
+    )
+    .is_err()
+    {
         return None;
     }
     let mapped_ret_ty = remap_ty(callee, out, ty_cache, callee.ty(cv));

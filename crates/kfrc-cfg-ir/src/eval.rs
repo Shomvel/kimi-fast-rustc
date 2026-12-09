@@ -19,6 +19,8 @@ pub enum EvalValue {
     Unit,
     Scalar(u64),
     Scalar128(u128),
+    Vec256([u8; 32]),
+    Vec512([u8; 64]),
     Aggregate(Vec<EvalValue>),
     Variant {
         variant: u32,
@@ -35,6 +37,8 @@ impl EvalValue {
         match self {
             Self::Scalar(v) => Ok(*v),
             Self::Scalar128(v) => Ok(*v as u64),
+            Self::Vec256(b) => Ok(u64::from_le_bytes(b[0..8].try_into().unwrap())),
+            Self::Vec512(b) => Ok(u64::from_le_bytes(b[0..8].try_into().unwrap())),
             Self::Unit => Ok(0),
             other => Err(EvalError::TypeMismatch(format!(
                 "expected scalar, got {other:?}"
@@ -46,6 +50,8 @@ impl EvalValue {
         match self {
             Self::Scalar128(v) => Ok(*v),
             Self::Scalar(v) => Ok(u128::from(*v)),
+            Self::Vec256(b) => Ok(u128::from_le_bytes(b[0..16].try_into().unwrap())),
+            Self::Vec512(b) => Ok(u128::from_le_bytes(b[0..16].try_into().unwrap())),
             Self::Aggregate(f) if f.len() == 2 => {
                 let lo = f[0].as_u64()?;
                 let hi = f[1].as_u64()?;
@@ -54,6 +60,47 @@ impl EvalValue {
             Self::Unit => Ok(0),
             other => Err(EvalError::TypeMismatch(format!(
                 "expected 128-bit scalar, got {other:?}"
+            ))),
+        }
+    }
+
+    pub fn to_vec_bytes(&self, len: usize) -> Result<Vec<u8>, EvalError> {
+        match (self, len) {
+            (Self::Vec512(b), 64) => Ok(b.to_vec()),
+            (Self::Vec256(b), 32) => Ok(b.to_vec()),
+            (_, 16) => Ok(self.as_u128()?.to_le_bytes().to_vec()),
+            (Self::Scalar(v), l) => {
+                let mut out = vec![0u8; l];
+                let bs = v.to_le_bytes();
+                let n = l.min(8);
+                out[..n].copy_from_slice(&bs[..n]);
+                Ok(out)
+            }
+            (other, _) => Err(EvalError::TypeMismatch(format!(
+                "expected {len}-byte vector, got {other:?}"
+            ))),
+        }
+    }
+
+    pub fn from_vec_bytes(bytes: &[u8]) -> Result<Self, EvalError> {
+        match bytes.len() {
+            16 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(bytes);
+                Ok(Self::Scalar128(u128::from_le_bytes(b)))
+            }
+            32 => {
+                let mut b = [0u8; 32];
+                b.copy_from_slice(bytes);
+                Ok(Self::Vec256(b))
+            }
+            64 => {
+                let mut b = [0u8; 64];
+                b.copy_from_slice(bytes);
+                Ok(Self::Vec512(b))
+            }
+            n => Err(EvalError::Unsupported(format!(
+                "unsupported vector byte width {n}"
             ))),
         }
     }
@@ -204,7 +251,7 @@ fn eval_with_memory(
     if depth > 128 {
         return Err(EvalError::StepLimitExceeded);
     }
-    let mut vals: Vec<Option<EvalValue>> = vec![None; func.insts.len()];
+    let mut vals: Vec<Option<EvalValue>> = vec![None; func.num_insts()];
     for (i, &p) in func.param_values.iter().enumerate() {
         vals[p.index()] = Some(args.get(i).cloned().unwrap_or(EvalValue::Scalar(0)));
     }
@@ -250,13 +297,20 @@ fn eval_with_memory(
             let result = match rec.op {
                 Opcode::Const => match &func.consts[rec.aux as usize] {
                     ConstData::Scalar(c) => {
-                        if matches!(func.scalar_int_info(func.ty(v)), Some((128, _))) {
+                        if matches!(func.scalar_int_info(func.ty(v)), Some((128, _)))
+                            || func.vec_width_bits(func.ty(v)) == Some(128)
+                        {
                             EvalValue::Scalar128(*c)
                         } else {
                             EvalValue::Scalar(*c as u64)
                         }
                     }
                     ConstData::ZeroSized => EvalValue::Unit,
+                    ConstData::VecZero => match func.vec_width_bits(func.ty(v)) {
+                        Some(256) => EvalValue::Vec256([0u8; 32]),
+                        Some(512) => EvalValue::Vec512([0u8; 64]),
+                        _ => EvalValue::Scalar128(0),
+                    },
                     ConstData::SymbolAddress { symbol, addend } => {
                         let base = func
                             .symbols
@@ -349,6 +403,21 @@ fn eval_with_memory(
                             } else if let Some((bits, signed)) = dst_info {
                                 let x = src_val.as_u64()?;
                                 EvalValue::Scalar(mask_or_sext(x, bits, signed))
+                            } else {
+                                EvalValue::Scalar(src_val.as_u64()?)
+                            }
+                        }
+                        CastKind::Transmute => {
+                            if let Some(bits) = func.vec_width_bits(func.ty(v)) {
+                                let bytes = src_val.to_vec_bytes(usize::from(bits / 8))?;
+                                EvalValue::from_vec_bytes(&bytes)?
+                            } else if matches!(dst_info, Some((128, _)))
+                                || func
+                                    .types
+                                    .size_align(func.ty(v))
+                                    .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
+                            {
+                                EvalValue::Scalar128(src_val.as_u128()?)
                             } else {
                                 EvalValue::Scalar(src_val.as_u64()?)
                             }
@@ -496,7 +565,9 @@ fn eval_with_memory(
                             let mut buf = [0u8; 16];
                             buf.copy_from_slice(bs);
                             let raw = u128::from_le_bytes(buf);
-                            if matches!(func.scalar_int_info(load_ty), Some((128, _))) {
+                            if matches!(func.scalar_int_info(load_ty), Some((128, _)))
+                                || func.vec_width_bits(load_ty) == Some(128)
+                            {
                                 EvalValue::Scalar128(raw)
                             } else {
                                 EvalValue::Aggregate(vec![
@@ -504,6 +575,14 @@ fn eval_with_memory(
                                     EvalValue::Scalar((raw >> 64) as u64),
                                 ])
                             }
+                        }
+                        32 if func.vec_width_bits(load_ty) == Some(256) => {
+                            let bs = mem.read_bytes(addr, 32)?;
+                            EvalValue::from_vec_bytes(bs)?
+                        }
+                        64 if func.vec_width_bits(load_ty) == Some(512) => {
+                            let bs = mem.read_bytes(addr, 64)?;
+                            EvalValue::from_vec_bytes(bs)?
                         }
                         _ => EvalValue::Scalar(mem.read_u64(addr)?),
                     }
@@ -523,6 +602,14 @@ fn eval_with_memory(
                         16 => {
                             let raw = val.as_u128()?;
                             mem.write_bytes(addr, &raw.to_le_bytes())?;
+                        }
+                        32 if func.vec_width_bits(store_ty) == Some(256) => {
+                            let bs = val.to_vec_bytes(32)?;
+                            mem.write_bytes(addr, &bs)?;
+                        }
+                        64 if func.vec_width_bits(store_ty) == Some(512) => {
+                            let bs = val.to_vec_bytes(64)?;
+                            mem.write_bytes(addr, &bs)?;
                         }
                         _ => mem.write_u64(addr, val.as_u64()?)?,
                     }
@@ -564,7 +651,9 @@ fn eval_with_memory(
                     let align = get(ValueId(rec.b), &vals)?.as_u64()? as usize;
                     EvalValue::Scalar(mem.alloc(size, align))
                 }
-                Opcode::HeapFree | Opcode::Escape => EvalValue::Unit,
+                Opcode::HeapFree | Opcode::Escape | Opcode::StorageLive | Opcode::StorageDead => {
+                    EvalValue::Unit
+                }
                 Opcode::Call => {
                     stats.calls_executed += 1;
                     let callee_name = &func.callees[rec.aux as usize].symbol;
@@ -680,82 +769,67 @@ fn eval_with_memory(
                     };
                     EvalValue::Scalar(res)
                 }
-                Opcode::Simd128 => {
-                    let sop = crate::ir::decode_simd128(rec.aux);
-                    let ops = func.extra_slice(rec.a, rec.b);
-                    let a = get(ValueId(ops[0]), &vals)?;
-                    let b = ops.get(1).map(|&id| get(ValueId(id), &vals)).transpose()?;
-                    let a128 = a.as_u128().unwrap_or_else(|_| u128::from(a.as_u64().unwrap_or(0)));
-                    let b128 = b
-                        .as_ref()
-                        .map(|v| v.as_u128().unwrap_or_else(|_| u128::from(v.as_u64().unwrap_or(0))))
-                        .unwrap_or(0);
-                    let lane_op = |w: usize, f: fn(u64, u64) -> u64| -> u128 {
-                        let ab = a128.to_le_bytes();
-                        let bb = b128.to_le_bytes();
-                        let mut out = [0u8; 16];
-                        for off in (0..16).step_by(w) {
-                            let mut la = [0u8; 8];
-                            let mut lb = [0u8; 8];
-                            la[..w].copy_from_slice(&ab[off..off + w]);
-                            lb[..w].copy_from_slice(&bb[off..off + w]);
-                            let r = f(u64::from_le_bytes(la), u64::from_le_bytes(lb)).to_le_bytes();
-                            out[off..off + w].copy_from_slice(&r[..w]);
+                Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
+                    let sop = crate::ir::decode_simd_op(rec.aux);
+                    let (a_id, b_id, c_id) = match rec.op {
+                        Opcode::VecUnary => (ValueId(rec.a), None, None),
+                        Opcode::VecBinOp => (ValueId(rec.a), Some(ValueId(rec.b)), None),
+                        Opcode::VecOp3 => {
+                            let ops = func.extra_slice(rec.a, rec.b);
+                            (
+                                ValueId(ops[0]),
+                                ops.get(1).copied().map(ValueId),
+                                ops.get(2).copied().map(ValueId),
+                            )
                         }
-                        u128::from_le_bytes(out)
+                        _ => unreachable!(),
                     };
-                    match sop {
-                        kfrc_body::Simd128Op::BitAnd => EvalValue::Scalar128(a128 & b128),
-                        kfrc_body::Simd128Op::BitOr => EvalValue::Scalar128(a128 | b128),
-                        kfrc_body::Simd128Op::BitXor => EvalValue::Scalar128(a128 ^ b128),
-                        kfrc_body::Simd128Op::Add8 => EvalValue::Scalar128(lane_op(1, u64::wrapping_add)),
-                        kfrc_body::Simd128Op::Add16 => EvalValue::Scalar128(lane_op(2, u64::wrapping_add)),
-                        kfrc_body::Simd128Op::Add32 => EvalValue::Scalar128(lane_op(4, u64::wrapping_add)),
-                        kfrc_body::Simd128Op::Add64 => EvalValue::Scalar128(lane_op(8, u64::wrapping_add)),
-                        kfrc_body::Simd128Op::Sub8 => EvalValue::Scalar128(lane_op(1, u64::wrapping_sub)),
-                        kfrc_body::Simd128Op::Sub16 => EvalValue::Scalar128(lane_op(2, u64::wrapping_sub)),
-                        kfrc_body::Simd128Op::Sub32 => EvalValue::Scalar128(lane_op(4, u64::wrapping_sub)),
-                        kfrc_body::Simd128Op::Sub64 => EvalValue::Scalar128(lane_op(8, u64::wrapping_sub)),
-                        kfrc_body::Simd128Op::CmpEq8 => EvalValue::Scalar128(lane_op(1, |x, y| if x == y { 0xff } else { 0 })),
-                        kfrc_body::Simd128Op::Bitmask8 => {
-                            let ab = a128.to_le_bytes();
-                            let mut mask = 0u64;
-                            for (i, &byte) in ab.iter().enumerate() {
-                                if (byte & 0x80) != 0 {
-                                    mask |= 1u64 << i;
-                                }
-                            }
-                            EvalValue::Scalar(mask)
-                        }
-                        kfrc_body::Simd128Op::PsadBw => {
-                            let ab = a128.to_le_bytes();
-                            let bb = b128.to_le_bytes();
-                            let lo: u64 = (0..8).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
-                            let hi: u64 = (8..16).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
-                            EvalValue::Scalar128(u128::from(lo) | (u128::from(hi) << 64))
-                        }
-                        kfrc_body::Simd128Op::Splat8 => {
-                            let byte = (a128 as u8) as u64;
-                            let w = byte * 0x0101_0101_0101_0101u64;
-                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
-                        }
-                        kfrc_body::Simd128Op::Splat16 => {
-                            let h = (a128 as u16) as u64;
-                            let w = h | (h << 16) | (h << 32) | (h << 48);
-                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
-                        }
-                        kfrc_body::Simd128Op::Splat32 => {
-                            let d = (a128 as u32) as u64;
-                            let w = d | (d << 32);
-                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
-                        }
-                        kfrc_body::Simd128Op::Splat64 => {
-                            let w = a128 as u64;
-                            EvalValue::Scalar128(u128::from(w) | (u128::from(w) << 64))
-                        }
-                        other => {
-                            return Err(EvalError::Unsupported(format!("simd128 op {other:?}")));
-                        }
+                    let width_bits = if sop.is_scalar_result() {
+                        func.vec_width_bits(func.ty(a_id)).unwrap_or(128)
+                    } else {
+                        func.vec_width_bits(func.ty(v))
+                            .or_else(|| func.vec_width_bits(func.ty(a_id)))
+                            .unwrap_or(128)
+                    };
+                    let width_bytes = usize::from(width_bits / 8);
+                    let a_val = get(a_id, &vals)?;
+                    let b_val = b_id.map(|id| get(id, &vals)).transpose()?;
+                    let c_val = c_id.map(|id| get(id, &vals)).transpose()?;
+                    if sop == kfrc_body::Simd128Op::ScalarToVecZero {
+                        let raw = a_val.as_u64()?;
+                        let src_bytes = crate::summary::mem_access_bytes(func, func.ty(a_id))
+                            .clamp(1, 8) as usize;
+                        let mut out = vec![0u8; width_bytes];
+                        let bs = raw.to_le_bytes();
+                        out[..src_bytes].copy_from_slice(&bs[..src_bytes]);
+                        EvalValue::from_vec_bytes(&out)?
+                    } else if sop == kfrc_body::Simd128Op::ExtractLane0 {
+                        let ab = a_val.to_vec_bytes(width_bytes)?;
+                        let dst_bytes = crate::summary::mem_access_bytes(func, func.ty(v))
+                            .clamp(1, 8) as usize;
+                        let mut le = [0u8; 8];
+                        le[..dst_bytes].copy_from_slice(&ab[..dst_bytes]);
+                        EvalValue::Scalar(u64::from_le_bytes(le))
+                    } else if sop == kfrc_body::Simd128Op::ZeroExt128To256 {
+                        let ab = a_val.to_vec_bytes(16)?;
+                        let mut out = vec![0u8; 32];
+                        out[0..16].copy_from_slice(&ab);
+                        EvalValue::from_vec_bytes(&out)?
+                    } else if let kfrc_body::Simd128Op::Extract128(imm) = sop {
+                        let ab = a_val.to_vec_bytes(32)?;
+                        let base = if (imm & 1) == 0 { 0 } else { 16 };
+                        EvalValue::from_vec_bytes(&ab[base..base + 16])?
+                    } else if let kfrc_body::Simd128Op::Insert128(imm) = sop {
+                        let mut out = a_val.to_vec_bytes(32)?;
+                        let bb = b_val
+                            .as_ref()
+                            .ok_or_else(|| EvalError::Unsupported("Insert128 missing rhs".into()))?
+                            .to_vec_bytes(16)?;
+                        let base = if (imm & 1) == 0 { 0 } else { 16 };
+                        out[base..base + 16].copy_from_slice(&bb);
+                        EvalValue::from_vec_bytes(&out)?
+                    } else {
+                        eval_simd_op(sop, width_bytes, &a_val, b_val.as_ref(), c_val.as_ref())?
                     }
                 }
                 other => {
@@ -1089,4 +1163,286 @@ fn eval_binop_128(op: BinaryOp, l: u128, r: u128, signed: bool) -> Result<EvalVa
         }
         BinaryOp::Offset => EvalValue::Scalar128(l.wrapping_add(r)),
     })
+}
+
+fn eval_simd_op(
+    sop: kfrc_body::SimdOp,
+    width_bytes: usize,
+    a: &EvalValue,
+    b: Option<&EvalValue>,
+    _c: Option<&EvalValue>,
+) -> Result<EvalValue, EvalError> {
+    use kfrc_body::Simd128Op;
+    match sop {
+        Simd128Op::Splat8 => {
+            let byte = a.as_u64()? as u8;
+            return EvalValue::from_vec_bytes(&vec![byte; width_bytes]);
+        }
+        Simd128Op::Splat16 => {
+            let bs = (a.as_u64()? as u16).to_le_bytes();
+            let mut out = vec![0u8; width_bytes];
+            for ch in out.chunks_exact_mut(2) {
+                ch.copy_from_slice(&bs);
+            }
+            return EvalValue::from_vec_bytes(&out);
+        }
+        Simd128Op::Splat32 => {
+            let bs = (a.as_u64()? as u32).to_le_bytes();
+            let mut out = vec![0u8; width_bytes];
+            for ch in out.chunks_exact_mut(4) {
+                ch.copy_from_slice(&bs);
+            }
+            return EvalValue::from_vec_bytes(&out);
+        }
+        Simd128Op::Splat64 => {
+            let bs = a.as_u64()?.to_le_bytes();
+            let mut out = vec![0u8; width_bytes];
+            for ch in out.chunks_exact_mut(8) {
+                ch.copy_from_slice(&bs);
+            }
+            return EvalValue::from_vec_bytes(&out);
+        }
+        Simd128Op::Bitmask8 => {
+            let ab = a.to_vec_bytes(width_bytes)?;
+            let mut mask = 0u64;
+            for (i, &byte) in ab.iter().enumerate() {
+                if (byte & 0x80) != 0 {
+                    mask |= 1u64 << i;
+                }
+            }
+            return Ok(EvalValue::Scalar(mask));
+        }
+        Simd128Op::Bitmask16 => {
+            let ab = a.to_vec_bytes(width_bytes)?;
+            let mut mask = 0u64;
+            for (i, ch) in ab.chunks_exact(2).enumerate() {
+                if (ch[1] & 0x80) != 0 {
+                    mask |= 1u64 << i;
+                }
+            }
+            return Ok(EvalValue::Scalar(mask));
+        }
+        Simd128Op::Bitmask32 => {
+            let ab = a.to_vec_bytes(width_bytes)?;
+            let mut mask = 0u64;
+            for (i, ch) in ab.chunks_exact(4).enumerate() {
+                if (ch[3] & 0x80) != 0 {
+                    mask |= 1u64 << i;
+                }
+            }
+            return Ok(EvalValue::Scalar(mask));
+        }
+        Simd128Op::Bitmask64 => {
+            let ab = a.to_vec_bytes(width_bytes)?;
+            let mut mask = 0u64;
+            for (i, ch) in ab.chunks_exact(8).enumerate() {
+                if (ch[7] & 0x80) != 0 {
+                    mask |= 1u64 << i;
+                }
+            }
+            return Ok(EvalValue::Scalar(mask));
+        }
+        _ => {}
+    }
+
+    let ab = a.to_vec_bytes(width_bytes)?;
+    let bb = match b {
+        Some(v) => v.to_vec_bytes(width_bytes)?,
+        None => vec![0u8; width_bytes],
+    };
+    let lane_op = |w: usize, f: fn(u64, u64) -> u64| -> Vec<u8> {
+        let mut out = vec![0u8; width_bytes];
+        for off in (0..width_bytes).step_by(w) {
+            let mut la = [0u8; 8];
+            let mut lb = [0u8; 8];
+            la[..w].copy_from_slice(&ab[off..off + w]);
+            lb[..w].copy_from_slice(&bb[off..off + w]);
+            let r = f(u64::from_le_bytes(la), u64::from_le_bytes(lb)).to_le_bytes();
+            out[off..off + w].copy_from_slice(&r[..w]);
+        }
+        out
+    };
+    let out = match sop {
+        Simd128Op::BitAnd => ab.iter().zip(bb.iter()).map(|(&x, &y)| x & y).collect(),
+        Simd128Op::BitOr => ab.iter().zip(bb.iter()).map(|(&x, &y)| x | y).collect(),
+        Simd128Op::BitXor => ab.iter().zip(bb.iter()).map(|(&x, &y)| x ^ y).collect(),
+        Simd128Op::Add8 => lane_op(1, u64::wrapping_add),
+        Simd128Op::Add16 => lane_op(2, u64::wrapping_add),
+        Simd128Op::Add32 => lane_op(4, u64::wrapping_add),
+        Simd128Op::Add64 => lane_op(8, u64::wrapping_add),
+        Simd128Op::Sub8 => lane_op(1, u64::wrapping_sub),
+        Simd128Op::Sub16 => lane_op(2, u64::wrapping_sub),
+        Simd128Op::Sub32 => lane_op(4, u64::wrapping_sub),
+        Simd128Op::Sub64 => lane_op(8, u64::wrapping_sub),
+        Simd128Op::CmpEq8 => lane_op(1, |x, y| if x == y { 0xff } else { 0 }),
+        Simd128Op::CmpEq16 => lane_op(2, |x, y| if x == y { 0xffff } else { 0 }),
+        Simd128Op::CmpEq32 => lane_op(4, |x, y| if x == y { 0xffff_ffff } else { 0 }),
+        Simd128Op::CmpEq64 => lane_op(8, |x, y| if x == y { u64::MAX } else { 0 }),
+        Simd128Op::CmpGtS8 => lane_op(1, |x, y| if (x as i8) > (y as i8) { 0xff } else { 0 }),
+        Simd128Op::CmpGtS16 => lane_op(2, |x, y| if (x as i16) > (y as i16) { 0xffff } else { 0 }),
+        Simd128Op::CmpGtS32 => {
+            lane_op(4, |x, y| if (x as i32) > (y as i32) { 0xffff_ffff } else { 0 })
+        }
+        Simd128Op::CmpLtS8 => lane_op(1, |x, y| if (x as i8) < (y as i8) { 0xff } else { 0 }),
+        Simd128Op::CmpLtS16 => lane_op(2, |x, y| if (x as i16) < (y as i16) { 0xffff } else { 0 }),
+        Simd128Op::CmpLtS32 => {
+            lane_op(4, |x, y| if (x as i32) < (y as i32) { 0xffff_ffff } else { 0 })
+        }
+        Simd128Op::CmpGtU8 => lane_op(1, |x, y| if (x as u8) > (y as u8) { 0xff } else { 0 }),
+        Simd128Op::CmpGtU16 => lane_op(2, |x, y| if (x as u16) > (y as u16) { 0xffff } else { 0 }),
+        Simd128Op::CmpGtU32 => {
+            lane_op(4, |x, y| if (x as u32) > (y as u32) { 0xffff_ffff } else { 0 })
+        }
+        Simd128Op::CmpLtU8 => lane_op(1, |x, y| if (x as u8) < (y as u8) { 0xff } else { 0 }),
+        Simd128Op::CmpLtU16 => lane_op(2, |x, y| if (x as u16) < (y as u16) { 0xffff } else { 0 }),
+        Simd128Op::CmpLtU32 => {
+            lane_op(4, |x, y| if (x as u32) < (y as u32) { 0xffff_ffff } else { 0 })
+        }
+        Simd128Op::MinU8 => lane_op(1, |x, y| (x as u8).min(y as u8) as u64),
+        Simd128Op::MaxU8 => lane_op(1, |x, y| (x as u8).max(y as u8) as u64),
+        Simd128Op::MinS8 => lane_op(1, |x, y| ((x as i8).min(y as i8) as u8) as u64),
+        Simd128Op::MaxS8 => lane_op(1, |x, y| ((x as i8).max(y as i8) as u8) as u64),
+        Simd128Op::Pshufb => {
+            let mut res = vec![0u8; width_bytes];
+            for lane_base in (0..width_bytes).step_by(16) {
+                for i in 0..16 {
+                    let ctl = bb[lane_base + i];
+                    res[lane_base + i] = if (ctl & 0x80) != 0 {
+                        0
+                    } else {
+                        ab[lane_base + usize::from(ctl & 0x0f)]
+                    };
+                }
+            }
+            res
+        }
+        Simd128Op::PsadBw => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(8) {
+                let s: u64 = (0..8).map(|i| u64::from(ab[off + i].abs_diff(bb[off + i]))).sum();
+                res[off..off + 8].copy_from_slice(&s.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::ShrU16Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(2) {
+                let v = u16::from_le_bytes([ab[off], ab[off + 1]]);
+                let r = if imm >= 16 { 0 } else { v >> imm };
+                res[off..off + 2].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::Shl16Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(2) {
+                let v = u16::from_le_bytes([ab[off], ab[off + 1]]);
+                let r = if imm >= 16 { 0 } else { v << imm };
+                res[off..off + 2].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::ShrU32Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(4) {
+                let v = u32::from_le_bytes([ab[off], ab[off + 1], ab[off + 2], ab[off + 3]]);
+                let r = if imm >= 32 { 0 } else { v >> imm };
+                res[off..off + 4].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::Shl32Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(4) {
+                let v = u32::from_le_bytes([ab[off], ab[off + 1], ab[off + 2], ab[off + 3]]);
+                let r = if imm >= 32 { 0 } else { v << imm };
+                res[off..off + 4].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::ShrU64Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(8) {
+                let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                let r = if imm >= 64 { 0 } else { v >> imm };
+                res[off..off + 8].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::Shl64Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(8) {
+                let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                let r = if imm >= 64 { 0 } else { v << imm };
+                res[off..off + 8].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::Palignr(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            let sh = usize::from(imm);
+            for lane_base in (0..width_bytes).step_by(16) {
+                let mut cat = [0u8; 32];
+                cat[0..16].copy_from_slice(&bb[lane_base..lane_base + 16]);
+                cat[16..32].copy_from_slice(&ab[lane_base..lane_base + 16]);
+                for i in 0..16 {
+                    res[lane_base + i] = if i + sh < 32 { cat[i + sh] } else { 0 };
+                }
+            }
+            res
+        }
+        Simd128Op::Pshufd(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for lane_base in (0..width_bytes).step_by(16) {
+                for dst_dw in 0..4usize {
+                    let src_dw = usize::from((imm >> (dst_dw * 2)) & 3);
+                    let d = lane_base + dst_dw * 4;
+                    let s = lane_base + src_dw * 4;
+                    res[d..d + 4].copy_from_slice(&ab[s..s + 4]);
+                }
+            }
+            res
+        }
+        Simd128Op::Pslldq(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            let sh = usize::from(imm).min(16);
+            for lane_base in (0..width_bytes).step_by(16) {
+                for i in sh..16 {
+                    res[lane_base + i] = ab[lane_base + i - sh];
+                }
+            }
+            res
+        }
+        Simd128Op::Psrldq(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            let sh = usize::from(imm).min(16);
+            for lane_base in (0..width_bytes).step_by(16) {
+                for i in 0..(16 - sh) {
+                    res[lane_base + i] = ab[lane_base + i + sh];
+                }
+            }
+            res
+        }
+        Simd128Op::PunpcklQdq => {
+            let mut res = vec![0u8; width_bytes];
+            for lane_base in (0..width_bytes).step_by(16) {
+                res[lane_base..lane_base + 8].copy_from_slice(&ab[lane_base..lane_base + 8]);
+                res[lane_base + 8..lane_base + 16].copy_from_slice(&bb[lane_base..lane_base + 8]);
+            }
+            res
+        }
+        Simd128Op::PunpckhQdq => {
+            let mut res = vec![0u8; width_bytes];
+            for lane_base in (0..width_bytes).step_by(16) {
+                res[lane_base..lane_base + 8].copy_from_slice(&ab[lane_base + 8..lane_base + 16]);
+                res[lane_base + 8..lane_base + 16]
+                    .copy_from_slice(&bb[lane_base + 8..lane_base + 16]);
+            }
+            res
+        }
+        other => {
+            return Err(EvalError::Unsupported(format!("simd op {other:?}")));
+        }
+    };
+    EvalValue::from_vec_bytes(&out)
 }

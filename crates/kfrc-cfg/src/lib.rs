@@ -8,28 +8,30 @@
 
 #![forbid(unsafe_code)]
 
-pub use kfrc_cfg_ir::{PassEnv, alias, build, dump, eval, ir, summary, verify};
+pub use kfrc_cfg_ir::{
+    LirFunction, PassEnv, SirFunction, TargetFeatureSet, alias, analysis, build, dump, eval, ir,
+    stage, summary, verify,
+};
 pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;
 pub use kfrc_cfg_x64::runtime;
 
 pub mod cross_crate;
 pub mod pipeline;
+pub mod program;
 
-/// Layout and calling-convention lowering with post-layout CFG cleanup wired to `kfrc-cfg-opt`.
+/// Layout and calling-convention lowering wired to `kfrc_cfg_opt::lowering`.
 pub mod abi {
     pub use kfrc_cfg_ir::abi::*;
 
-    /// Lower semantic S-IR into layout-explicit L-IR and run `kfrc_cfg_opt::forward::cleanup_layout_cfg`.
+    /// Lower semantic S-IR into layout-explicit L-IR in place (compat wrapper for tests).
     pub fn lower_layout(
         func: &mut kfrc_cfg_ir::ir::Function,
         summaries: &kfrc_body::fx_hash::HashMap<String, kfrc_cfg_ir::summary::FunctionSummary>,
     ) -> kfrc_cfg_ir::summary::QueryDeps {
-        kfrc_cfg_ir::abi::lower_layout_with_cleanup(
-            func,
-            summaries,
-            kfrc_cfg_opt::forward::cleanup_layout_cfg,
-        )
+        let _ = summaries;
+        kfrc_cfg_opt::lowering::lower_data_to_lir_in_place(func, true);
+        kfrc_cfg_ir::summary::QueryDeps::default()
     }
 }
 
@@ -38,11 +40,12 @@ use std::fmt;
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{Body, EncodedFunction};
 
-use crate::abi::{lower_layout, select_calling_conv};
+use crate::abi::{select_calling_conv, select_calling_conv_direct};
 use crate::build::{BuildError, build_function};
 use crate::codegen::{LoweredMachine, lower_to_x86_64};
 use crate::ir::Function;
 use crate::opt::forward::{CalleeProvider, MapCalleeProvider, NoCallees};
+use crate::opt::lowering::{lower_sir_to_lir_tracked, lower_sir_to_lir_with_config};
 use crate::opt::{OptConfig, OptStats, optimize_function};
 use crate::summary::{CacheKey, CodeCache, FunctionSummary, ShapeKey, TrackedQueryOracle};
 use crate::verify::{VerifyError, verify_function};
@@ -128,24 +131,22 @@ pub fn compile_body_with_context(
     let _cc_deps = oracle_cc.finish_deps();
 
     // Optimize in S-IR.
-    let (mut opt_func, opt_stats) = optimize_function(func, callees, cfg);
+    let (opt_func, opt_stats) = optimize_function(func, callees, cfg);
     if verify {
         verify_function(&opt_func)?;
     }
 
-    // Lower layout through TrackedQueryOracle (F14 closure!).
-    let layout_deps = lower_layout(&mut opt_func, summaries);
-    if verify {
-        verify_function(&opt_func)?;
-    }
+    // Lower S-IR → verified sealed L-IR through TrackedQueryOracle (CodeCache F14 closure).
+    let (lir_func, layout_deps) =
+        lower_sir_to_lir_tracked(SirFunction::new(opt_func), summaries, cfg.optimize)?;
 
-    let shape_key = ShapeKey::compute(&opt_func);
+    let shape_key = ShapeKey::compute(&lir_func);
     let cache_key = CacheKey::compute(&shape_key, &layout_deps, cfg.optimize);
 
     if let Some(cached_encoded) = cache.get(cache_key, &body.symbol) {
-        let mfunc = codegen::isel::select_instructions(&opt_func);
+        let mfunc = codegen::isel::select_instructions(&lir_func);
         return Ok(CompiledOutput {
-            ir: opt_func,
+            ir: lir_func.into_unsealed(),
             machine: LoweredMachine {
                 mfunc,
                 encoded: cached_encoded,
@@ -158,11 +159,11 @@ pub fn compile_body_with_context(
         });
     }
 
-    let machine = lower_to_x86_64(&opt_func);
+    let machine = lower_to_x86_64(&lir_func);
     cache.insert(cache_key, shape_key.clone(), machine.encoded.clone());
 
     Ok(CompiledOutput {
-        ir: opt_func,
+        ir: lir_func.into_unsealed(),
         machine,
         opt_stats,
         shape_key,
@@ -182,22 +183,19 @@ pub struct CrateCompileReport {
     pub total_text_bytes: usize,
 }
 
-/// Optimize and layout-lower a prepared S-IR `Function` into L-IR (thread-safe).
-/// Used before crate-wide parameterized function merging (`merge_parameterized_functions`).
+/// Optimize and lower a prepared S-IR `Function` into a verified, sealed L2 [`LirFunction`]
+/// (thread-safe, zero `TrackedQueryOracle` allocation on the main path).
 pub fn optimize_and_lower_prepared_function(
     mut func: Function,
     callees: &dyn CalleeProvider,
-    summaries: &HashMap<String, FunctionSummary>,
+    _summaries: &HashMap<String, FunctionSummary>,
     is_internal: bool,
     is_address_taken: bool,
     pre_optimized: bool,
     cfg: OptConfig,
-) -> Result<(Function, u32), CompileError> {
+) -> Result<(LirFunction, u32), CompileError> {
     let verify = should_verify();
-    let oracle_cc = TrackedQueryOracle::new(&func.types, summaries);
-    let cc = select_calling_conv(&func, is_internal, is_address_taken, &oracle_cc);
-    let _ = oracle_cc.finish_deps();
-    func.calling_conv = cc;
+    func.calling_conv = select_calling_conv_direct(&func, is_internal, is_address_taken);
 
     let has_inlineable_call = cfg.inline
         && func
@@ -215,7 +213,7 @@ pub fn optimize_and_lower_prepared_function(
         ) || (fn_flags.has(crate::ir::FuncFlags::HAS_MEMOPS)
             && func.blocks.iter().any(|b| b.insts.len() >= 12)));
 
-    let (mut opt_func, calls_inlined) =
+    let (opt_func, calls_inlined) =
         if pre_optimized && !has_inlineable_call && !needs_deferred_passes {
             (func, 0u32)
         } else {
@@ -226,15 +224,12 @@ pub fn optimize_and_lower_prepared_function(
             (f, stats.forward.calls_inlined)
         };
 
-    let _deps = lower_layout(&mut opt_func, summaries);
-    if verify {
-        verify_function(&opt_func)?;
-    }
-    Ok((opt_func, calls_inlined))
+    let lir = lower_sir_to_lir_with_config(SirFunction::new(opt_func), cfg.optimize)?;
+    Ok((lir, calls_inlined))
 }
 
-/// Lower an already layout-lowered L-IR `Function` directly to encoded x86-64 bytes.
-pub fn encode_lowered_function(func: &Function) -> EncodedFunction {
+/// Lower a verified, sealed L2 [`LirFunction`] directly to encoded x86-64 bytes.
+pub fn encode_lowered_function(func: &LirFunction) -> EncodedFunction {
     lower_to_x86_64(func).encoded
 }
 
@@ -250,7 +245,7 @@ pub fn compile_prepared_function(
     pre_optimized: bool,
     cfg: OptConfig,
 ) -> Result<(EncodedFunction, ShapeKey, CacheKey, u32), CompileError> {
-    let (opt_func, calls_inlined) = optimize_and_lower_prepared_function(
+    let (lir_func, calls_inlined) = optimize_and_lower_prepared_function(
         func,
         callees,
         summaries,
@@ -259,9 +254,9 @@ pub fn compile_prepared_function(
         pre_optimized,
         cfg,
     )?;
-    let shape_key = ShapeKey::compute(&opt_func);
+    let shape_key = ShapeKey::compute(&lir_func);
     let cache_key = CacheKey::compute(&shape_key, &Default::default(), cfg.optimize);
-    let machine = lower_to_x86_64(&opt_func);
+    let machine = lower_to_x86_64(&lir_func);
     Ok((machine.encoded, shape_key, cache_key, calls_inlined))
 }
 
@@ -346,33 +341,31 @@ pub fn compile_crate(
         func.calling_conv = select_calling_conv(&func, is_internal, is_addr_taken, &oracle_cc);
         let _ = oracle_cc.finish_deps();
 
-        let (mut opt_func, opt_stats) = optimize_function(func, &provider, cfg);
+        let (opt_func, opt_stats) = optimize_function(func, &provider, cfg);
         if verify {
             verify_function(&opt_func)?;
         }
         report.calls_inlined += opt_stats.forward.calls_inlined;
 
-        let deps = lower_layout(&mut opt_func, &summaries);
-        if verify {
-            verify_function(&opt_func)?;
-        }
+        let (mut lir_func, deps) =
+            lower_sir_to_lir_tracked(SirFunction::new(opt_func), &summaries, cfg.optimize)?;
 
-        if cfg.optimize
-            && !env.is_disabled("fastpath")
-            && let Some(slow_fn) = crate::opt::module_opt::try_split_fastpath(&mut opt_func)
-        {
-            if verify {
-                verify_function(&opt_func)?;
-                verify_function(&slow_fn)?;
+        if cfg.optimize && !env.is_disabled("fastpath") {
+            let mut unsealed = lir_func.into_unsealed();
+            if let Some(slow_fn) = crate::opt::module_opt::try_split_fastpath(&mut unsealed) {
+                lir_func = LirFunction::try_seal(unsealed)?;
+                let slow_lir = LirFunction::try_seal(slow_fn)?;
+                let slow_machine = lower_to_x86_64(&slow_lir);
+                report.total_text_bytes += slow_machine.encoded.bytes.len();
+                report
+                    .encoded
+                    .insert(slow_lir.symbol.clone(), slow_machine.encoded);
+            } else {
+                lir_func = LirFunction::try_seal(unsealed)?;
             }
-            let slow_machine = lower_to_x86_64(&slow_fn);
-            report.total_text_bytes += slow_machine.encoded.bytes.len();
-            report
-                .encoded
-                .insert(slow_fn.symbol.clone(), slow_machine.encoded);
         }
 
-        let shape_key = ShapeKey::compute(&opt_func);
+        let shape_key = ShapeKey::compute(&lir_func);
         let cache_key = CacheKey::compute(&shape_key, &deps, cfg.optimize);
 
         // Check exact CacheKey first, then Layout-Shape polymorphism canonical body!
@@ -388,7 +381,7 @@ pub fn compile_crate(
             cache.insert(cache_key, shape_key, aliased.clone());
             aliased
         } else {
-            let machine = lower_to_x86_64(&opt_func);
+            let machine = lower_to_x86_64(&lir_func);
             cache.insert(cache_key, shape_key, machine.encoded.clone());
             machine.encoded
         };

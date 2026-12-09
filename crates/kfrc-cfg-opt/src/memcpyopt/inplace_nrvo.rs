@@ -1,191 +1,5 @@
 use super::*;
 
-/// Pass 1.5: Build-in-Place for `Opcode::SimdWide`:
-/// If `SimdWide(dst = tmp_slot, lhs, rhs)` is immediately followed (with no intervening
-/// memory/side-effecting instructions) by `CopyBytes(final_dst, tmp_slot, 32 | 64)`, and
-/// `tmp_slot` is an unescaped local slot with NO other uses anywhere in the function, and
-/// `final_dst` is defined before `SimdWide`, rewrite `SimdWide`'s `dst` directly to `final_dst`
-/// and eliminate `CopyBytes`! (Safe even if `final_dst == lhs || final_dst == rhs` because
-/// VEX/EVEX 3-operand ops read both inputs before writing `dst`!)
-pub(super) fn run_simd_wide_build_in_place(func: &mut Function, stats: &mut MemcpyOptStats) {
-    if !func.compute_flags().has(FuncFlags::HAS_SIMD) || func.slots.is_empty() {
-        return;
-    }
-    let n_slots = func.slots.len();
-    let mut slot_use_count = vec![0u32; n_slots];
-    let mut slot_bad = vec![false; n_slots];
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; func.insts.len()];
-    for block in &func.blocks {
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some((SlotId(rec.aux), 0)),
-                Opcode::Copy => {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::FieldAddr => {
-                    if (rec.a as usize) < val_slot.len()
-                        && let Some((sid, off)) = val_slot[rec.a as usize]
-                        && let Some(no) = off.checked_add(u64::from(rec.aux))
-                    {
-                        val_slot[v.index()] = Some((sid, no));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let touch = |v: ValueId,
-                 val_slot: &[Option<(SlotId, u64)>],
-                 counts: &mut [u32],
-                 bad: &mut [bool],
-                 is_bad: bool| {
-        if v.is_valid()
-            && v.index() < val_slot.len()
-            && let Some((sid, off)) = val_slot[v.index()]
-        {
-            counts[sid.index()] = counts[sid.index()].saturating_add(1);
-            if is_bad || off != 0 {
-                bad[sid.index()] = true;
-            }
-        }
-    };
-    for block in &func.blocks {
-        match &block.term {
-            Terminator::Return(Some(rv)) => touch(*rv, &val_slot, &mut slot_use_count, &mut slot_bad, true),
-            Terminator::Branch { cond, .. } => touch(*cond, &val_slot, &mut slot_use_count, &mut slot_bad, true),
-            Terminator::Switch { discriminant, .. } => touch(*discriminant, &val_slot, &mut slot_use_count, &mut slot_bad, true),
-            _ => {}
-        }
-        block.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                touch(a, &val_slot, &mut slot_use_count, &mut slot_bad, true);
-            }
-        });
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => {}
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {}
-                Opcode::SimdWide => {
-                    let (_, sop) = kfrc_cfg_ir::ir::decode_simd_wide(rec.aux);
-                    let args = func.extra_slice(rec.a, rec.b);
-                    if !sop.is_bitmask() && args.len() == 3 {
-                        touch(ValueId(args[0]), &val_slot, &mut slot_use_count, &mut slot_bad, false);
-                        touch(ValueId(args[1]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                        touch(ValueId(args[2]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                    } else {
-                        for &raw in args {
-                            touch(ValueId(raw), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                        }
-                    }
-                }
-                Opcode::CopyBytes => {
-                    let args = func.extra_slice(rec.a, rec.b);
-                    if args.len() >= 3 {
-                        touch(ValueId(args[0]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                        touch(ValueId(args[1]), &val_slot, &mut slot_use_count, &mut slot_bad, false);
-                        touch(ValueId(args[2]), &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                    }
-                }
-                _ => {
-                    func.for_each_operand(v, |op| {
-                        touch(op, &val_slot, &mut slot_use_count, &mut slot_bad, true);
-                    });
-                }
-            }
-        }
-    }
-
-    // Track instruction positions within each block to verify `final_dst` dominates `SimdWide`.
-    let mut def_in_block: HashMap<ValueId, (BlockId, usize)> = HashMap::default();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for (ii, &v) in block.insts.iter().enumerate() {
-            def_in_block.insert(v, (BlockId(bi as u32), ii));
-        }
-    }
-
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId(bi as u32);
-        let insts = func.blocks[bi].insts.clone();
-        for i in 0..insts.len() {
-            let sv = insts[i];
-            let srec = func.inst(sv);
-            if srec.is_dead() || srec.op != Opcode::SimdWide {
-                continue;
-            }
-            let (is_512, sop) = kfrc_cfg_ir::ir::decode_simd_wide(srec.aux);
-            if sop.is_bitmask() || srec.b != 3 {
-                continue;
-            }
-            let expected_bytes = if is_512 { 64u64 } else { 32u64 };
-            let tmp_v = ValueId(func.extra[srec.a as usize]);
-            let Some((tmp_sid, 0)) = val_slot[tmp_v.index()] else {
-                continue;
-            };
-            if slot_bad[tmp_sid.index()] || slot_use_count[tmp_sid.index()] != 2 {
-                continue;
-            }
-            // Scan forward in the same block until the matching `CopyBytes` (only skipping pure
-            // non-side-effecting instructions like `Const` / `SlotAddr` / `FieldAddr`).
-            for j in (i + 1)..insts.len() {
-                let cv = insts[j];
-                let crec = func.inst(cv);
-                if crec.is_dead() {
-                    continue;
-                }
-                if crec.op == Opcode::CopyBytes {
-                    let cargs = func.extra_slice(crec.a, crec.b);
-                    if cargs.len() >= 3
-                        && const_copy_bytes(func, crec) == Some(expected_bytes)
-                        && val_slot[cargs[1] as usize] == Some((tmp_sid, 0))
-                    {
-                        let final_dst = ValueId(cargs[0]);
-                        let defined_after = matches!(
-                            def_in_block.get(&final_dst),
-                            Some(&(dbb, dpos)) if dbb == bb && dpos >= i
-                        );
-                        if !defined_after && val_slot[final_dst.index()] != Some((tmp_sid, 0)) {
-                            // Rewrite `SimdWide` destination directly to `final_dst`!
-                            func.extra[srec.a as usize] = final_dst.0;
-                            let new_alias = if !crec.alias.is_none() {
-                                crec.alias
-                            } else {
-                                let da = func.inst(final_dst).alias;
-                                if da.is_none() {
-                                    AliasDomain::SHARED_UNKNOWN
-                                } else {
-                                    da
-                                }
-                            };
-                            func.insts[sv.index()].alias = new_alias;
-                            func.insts[cv.index()].mark_dead();
-                            stats.narrow_or_inplace_copies += 1;
-                        }
-                    }
-                    break;
-                }
-                if crec.op.has_side_effects() || crec.op == Opcode::Load {
-                    break;
-                }
-            }
-        }
-    }
-}
-
 /// Pass 2: Unified Build-in-Place + Slot Merging + Narrow Copies.
 ///
 /// Tracks every local `StackSlot` across the entire function. If a slot `s`:
@@ -222,7 +36,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
     }
 
     // 1. Identify all ValueIds derived purely from each SlotId (plus constant offset).
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; func.insts.len()];
+    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; func.num_insts()];
     for block in &func.blocks {
         for &v in &block.insts {
             let rec = func.inst(v);
@@ -306,7 +120,9 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                         } else if let (Some(off), Some(sz)) = (
                             base_off.checked_add(u64::from(rec.aux)),
                             func.types.size_align(func.ty(ValueId(rec.b))).map(|sa| sa.size),
-                        ) && matches!(sz, 1 | 2 | 4 | 8)
+                        ) && (matches!(sz, 1 | 2 | 4 | 8)
+                            || (func.vec_width_bits(func.ty(ValueId(rec.b))).is_some()
+                                && matches!(sz, 16 | 32 | 64)))
                         {
                             ss.write_block = Some(bb);
                             ss.stores.push(SlotStore {
@@ -428,7 +244,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
         let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
         for v in old_insts {
             if dead_stores.contains(&v) {
-                func.insts[v.index()].mark_dead();
+                func.insts_mut()[v.index()].mark_dead();
                 stats.dead_slot_writes_removed += 1;
                 continue;
             }
@@ -438,12 +254,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                     if !ca.is_none() {
                         ca
                     } else {
-                        let da = func.inst(dst_v).alias;
-                        if da.is_none() {
-                            AliasDomain::SHARED_UNKNOWN
-                        } else {
-                            da
-                        }
+                        func.ptr_access_alias(dst_v)
                     }
                 };
                 // Validate all byte offsets BEFORE marking the source CopyBytes dead so we
@@ -451,7 +262,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                 if stores.iter().any(|st| u32::try_from(st.offset).is_err()) {
                     continue;
                 }
-                func.insts[v.index()].mark_dead();
+                func.insts_mut()[v.index()].mark_dead();
                 for st in stores {
                     let off_u32 = st.offset as u32;
                     // Store directly at `dst_v + off_u32` (no FieldAddr needed for small offsets,
@@ -490,8 +301,8 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
         return;
     }
 
-    let mut sret_off: Vec<Option<u64>> = vec![None; func.insts.len()];
-    let mut slot_off: Vec<Option<(usize, u64)>> = vec![None; func.insts.len()];
+    let mut sret_off: Vec<Option<u64>> = vec![None; func.num_insts()];
+    let mut slot_off: Vec<Option<(usize, u64)>> = vec![None; func.num_insts()];
     sret_off[sret_p.index()] = Some(0);
     for block in &func.blocks {
         for &v in &block.insts {
@@ -636,22 +447,27 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
 
     let old_dom = func.slots[target_si].alias;
     let new_dom = AliasDomain::unique(0);
-    func.insts[copy_v.index()].mark_dead();
+    func.insts_mut()[copy_v.index()].mark_dead();
     for block in &func.blocks {
         for &v in &block.insts {
-            let rec = &mut func.insts[v.index()];
+            let rec = func.inst_table.get_mut(v);
             if rec.is_dead() {
                 continue;
             }
             if rec.op == Opcode::SlotAddr && rec.aux as usize == target_si {
                 *rec = InstRec::new(Opcode::Copy, new_dom, 0, sret_p.0, 0);
-                func.facts[v.index()] = ValueFact::NonNull;
+                func.inst_table.set_fact(v, ValueFact::NonNull);
+            } else if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
+                && rec.aux as usize == target_si
+            {
+                // C5: Erase lifetime markers for retired NRVO slot immediately.
+                rec.mark_dead();
             } else if rec.alias == old_dom {
                 rec.alias = new_dom;
             }
         }
     }
-    func.slots[target_si].size = 0;
+    func.retire_slot(SlotId(target_si as u32));
     stats.narrow_or_inplace_copies += 1;
 }
 
@@ -670,51 +486,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
         alias: AliasDomain,
     }
 
-    let trace_base_off = |f: &Function, mut v: ValueId| -> Option<(ValueId, u64)> {
-        let mut off = 0u64;
-        for _ in 0..8 {
-            if !v.is_valid() || v.index() >= f.insts.len() {
-                break;
-            }
-            let r = f.inst(v);
-            match r.op {
-                Opcode::Copy => v = ValueId(r.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(r.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    v = ValueId(r.a);
-                }
-                Opcode::FieldAddr => {
-                    off = off.checked_add(u64::from(r.aux))?;
-                    v = ValueId(r.a);
-                }
-                Opcode::IndexAddr => {
-                    let idx_v = ValueId(r.b);
-                    let k = match f.fact(idx_v) {
-                        ValueFact::Const(c) => c,
-                        _ => {
-                            let ir = f.inst(idx_v);
-                            if ir.op == Opcode::Const
-                                && let ConstData::Scalar(c) = f.consts[ir.aux as usize]
-                            {
-                                c as u64
-                            } else {
-                                break;
-                            }
-                        }
-                    };
-                    let delta = k.checked_mul(u64::from(r.aux))?;
-                    off = off.checked_add(delta)?;
-                    v = ValueId(r.a);
-                }
-                _ => break,
-            }
-        }
-        Some((v, off))
-    };
+    let trace_base_off = kfrc_cfg_ir::pointer::trace_base_offset_u64;
 
     let mut removed = 0u32;
     let mut pending: Vec<PendingStore> = Vec::with_capacity(16);
@@ -722,23 +494,25 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
     for bi in 0..func.blocks.len() {
         let insts = &func.blocks[bi].insts;
         let mut store_cnt = 0u32;
+        let mut has_storage_dead = false;
         for &v in insts {
             let r = func.inst(v);
-            if !r.is_dead() && r.op == Opcode::Store {
-                store_cnt += 1;
-                if store_cnt >= 2 {
-                    break;
+            if !r.is_dead() {
+                if r.op == Opcode::Store {
+                    store_cnt += 1;
+                } else if r.op == Opcode::StorageDead {
+                    has_storage_dead = true;
                 }
             }
         }
-        if store_cnt < 2 {
+        if store_cnt == 0 || (store_cnt < 2 && !has_storage_dead) {
             continue;
         }
         let escape_out = func.blocks[bi].escape_out;
         pending.clear();
         let mut dead_stores: Vec<ValueId> = Vec::new();
 
-        for &v in insts {
+        for (pos, &v) in insts.iter().enumerate() {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
@@ -806,7 +580,69 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                 Opcode::BinOp if decode_binop(rec.aux).may_trap() => {
                     pending.retain(|ps| ps.alias.is_local() && !ps.alias.is_escaped(escape_out));
                 }
-                Opcode::Const
+                Opcode::StorageDead => {
+                    // A5 (`rust-semantics.md`): When an unescaped local stack slot's lifetime ends
+                    // at `StorageDead(slot)`, all pending unread stores to that slot are dead —
+                    // PROVIDED no later instruction in this block still references `slot` (e.g.
+                    // after copy/NRVO lifetime extension) before a fresh `StorageLive(slot)`.
+                    let slot_idx = rec.aux;
+                    let dom = AliasDomain::local(slot_idx);
+                    if !dom.is_escaped(escape_out)
+                        && !func
+                            .slots
+                            .get(slot_idx as usize)
+                            .is_some_and(|s| s.is_indirect_ret)
+                    {
+                        let mut later_ref = false;
+                        for &lv in &insts[pos + 1..] {
+                            let lrec = func.inst(lv);
+                            if lrec.is_dead() {
+                                continue;
+                            }
+                            if lrec.op == Opcode::StorageLive && lrec.aux == slot_idx {
+                                break;
+                            }
+                            if lrec.op == Opcode::StorageDead {
+                                continue;
+                            }
+                            if lrec.alias == dom {
+                                later_ref = true;
+                                break;
+                            }
+                            func.for_each_operand(lv, |op| {
+                                if !later_ref
+                                    && let Some((bp, _)) = trace_base_off(func, op)
+                                    && bp.is_valid()
+                                    && bp.index() < func.num_insts()
+                                {
+                                    let br = func.inst(bp);
+                                    if br.op == Opcode::SlotAddr && br.aux == slot_idx {
+                                        later_ref = true;
+                                    }
+                                }
+                            });
+                            if later_ref {
+                                break;
+                            }
+                        }
+                        if !later_ref {
+                            pending.retain(|ps| {
+                                let same_slot = {
+                                    let br = func.inst(ps.base_ptr);
+                                    br.op == Opcode::SlotAddr && br.aux == slot_idx
+                                };
+                                if same_slot {
+                                    dead_stores.push(ps.inst_v);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                    }
+                }
+                Opcode::StorageLive
+                | Opcode::Const
                 | Opcode::Copy
                 | Opcode::SymbolAddr
                 | Opcode::TlsAddr
@@ -826,17 +662,19 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                 | Opcode::SliceLen
                 | Opcode::PackWords
                 | Opcode::ExtractWord
-                | Opcode::Simd128
+                | Opcode::VecUnary
+                | Opcode::VecBinOp
+                | Opcode::VecOp3
                 | Opcode::Assume
                 | Opcode::Escape => {}
                 _ => {
-                    // `Call`, `CallIndirect`, `CopyBytes`, `Fence`, `Atomic*`, `HeapFree`, `SimdWide`
+                    // `Call`, `CallIndirect`, `CopyBytes`, `Fence`, `Atomic*`, `HeapFree`
                     pending.clear();
                 }
             }
         }
         for dv in dead_stores {
-            func.insts[dv.index()].mark_dead();
+            func.insts_mut()[dv.index()].mark_dead();
             removed += 1;
         }
     }

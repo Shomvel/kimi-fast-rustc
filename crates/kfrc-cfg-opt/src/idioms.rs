@@ -32,7 +32,7 @@ pub struct IdiomStats {
 fn trace_ptr_const_off(func: &Function, mut v: ValueId) -> Option<(ValueId, u64)> {
     let mut off = 0u64;
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.insts.len() {
+        if !v.is_valid() || v.index() >= func.num_insts() {
             break;
         }
         let rec = func.inst(v);
@@ -346,11 +346,14 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                     | Opcode::FieldAddr
                     | Opcode::IndexAddr
                     | Opcode::Cast
-                    | Opcode::BinOp
                     | Opcode::UnaryOp
                     | Opcode::Select
+                    | Opcode::VecUnary
+                    | Opcode::VecBinOp
+                    | Opcode::VecOp3
                     | Opcode::Assume
                     | Opcode::Escape => {}
+                    Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
                     _ => flush_run(&mut active, &mut run, &mut plans, func),
                 }
             }
@@ -361,7 +364,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                 let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
                 for p in plans {
                     for dv in p.dead {
-                        func.insts[dv.index()].mark_dead();
+                        func.insts_mut()[dv.index()].mark_dead();
                     }
                     let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
                     let mut extra = Vec::with_capacity(3);
@@ -520,7 +523,6 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                         | Opcode::CallIndirect
                         | Opcode::InlineAsm
                         | Opcode::CopyBytes
-                        | Opcode::SimdWide
                         | Opcode::HeapAlloc
                         | Opcode::HeapFree
                         | Opcode::BoundsCheck => {
@@ -586,10 +588,10 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                     }
                     // Replace `root_v` in-place with `Copy(res_v)` (or widening `IntToInt` cast)!
                     if load_ty == p.root_ty {
-                        func.insts[p.root_v.index()] =
+                        func.insts_mut()[p.root_v.index()] =
                             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, res_v.0, 0);
                     } else {
-                        func.insts[p.root_v.index()] = InstRec::new(
+                        func.insts_mut()[p.root_v.index()] = InstRec::new(
                             Opcode::Cast,
                             AliasDomain::NONE,
                             kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
@@ -631,7 +633,7 @@ fn int_width_mask(bits: u8) -> u64 {
 
 /// Conservative upper bound on bits that may be `1` in `v` (0 in returned mask = proven 0).
 fn possible_one_bits(func: &Function, v: ValueId) -> u64 {
-    if !v.is_valid() || v.index() >= func.insts.len() {
+    if !v.is_valid() || v.index() >= func.num_insts() {
         return u64::MAX;
     }
     let mut mask = u64::MAX;
@@ -679,14 +681,14 @@ fn possible_one_bits(func: &Function, v: ValueId) -> u64 {
 /// `Store`s (1/2/4B), propagating strictly through single-use (`uses == 1`) pure total integer
 /// chains (`BitAnd`, `BitOr`, `BitXor`, `Add`, `Sub`, `Cast(IntToInt)`).
 pub fn run_demanded_bits(func: &mut Function) -> u32 {
-    if func.insts.len() > 4096 {
+    if func.num_insts() > 4096 {
         return 0;
     }
     func.recompute_uses();
     let mut simplified = 0u32;
     // Track per-value demanded bitmask (only populated for `uses == 1` values when a narrower
     // mask than the full integer width is demanded by its sole consumer).
-    let mut demanded: Vec<Option<u64>> = vec![None; func.insts.len()];
+    let mut demanded: Vec<Option<u64>> = vec![None; func.num_insts()];
 
     let rpo = func.compute_rpo();
     for &bb in rpo.iter().rev() {
@@ -725,16 +727,16 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                                 // Case 1: `dst_bits <= orig_bits < src_bits` -> `ext` bits are all discarded!
                                 if dst_bits <= orig_bits && orig_bits < src_bits {
                                     if func.ty(orig_v) == func.ty(v) {
-                                        func.insts[v.index()] = InstRec::new(
+                                        func.insts_mut()[v.index()] = InstRec::new(
                                             Opcode::Copy,
                                             AliasDomain::NONE,
                                             0,
                                             orig_v.0,
                                             0,
                                         );
-                                        func.facts[v.index()] = func.fact(orig_v);
+                                        func.facts_mut()[v.index()] = func.fact(orig_v);
                                     } else {
-                                        func.insts[v.index()].a = orig_v.0;
+                                        func.insts_mut()[v.index()].a = orig_v.0;
                                     }
                                     simplified += 1;
                                     continue;
@@ -746,7 +748,7 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                                     && orig_bits < dst_bits
                                     && dst_bits < src_bits
                                 {
-                                    func.insts[v.index()].a = orig_v.0;
+                                    func.insts_mut()[v.index()].a = orig_v.0;
                                     simplified += 1;
                                     continue;
                                 }
@@ -777,14 +779,14 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                             if let Some(m) = const_u64(func, rhs) {
                                 if (m & cur_dem) == cur_dem {
                                     // Mask preserves every demanded bit -> drop `BitAnd`!
-                                    func.insts[v.index()] = InstRec::new(
+                                    func.insts_mut()[v.index()] = InstRec::new(
                                         Opcode::Copy,
                                         AliasDomain::NONE,
                                         0,
                                         lhs.0,
                                         0,
                                     );
-                                    func.facts[v.index()] = func.fact(lhs);
+                                    func.facts_mut()[v.index()] = func.fact(lhs);
                                     if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
                                         demanded[lhs.index()] = Some(cur_dem);
                                     }
@@ -796,14 +798,14 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                                 }
                             } else if let Some(m) = const_u64(func, lhs) {
                                 if (m & cur_dem) == cur_dem {
-                                    func.insts[v.index()] = InstRec::new(
+                                    func.insts_mut()[v.index()] = InstRec::new(
                                         Opcode::Copy,
                                         AliasDomain::NONE,
                                         0,
                                         rhs.0,
                                         0,
                                     );
-                                    func.facts[v.index()] = func.fact(rhs);
+                                    func.facts_mut()[v.index()] = func.fact(rhs);
                                     if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
                                         demanded[rhs.index()] = Some(cur_dem);
                                     }
@@ -825,14 +827,14 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                         BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor => {
                             if cur_dem != full {
                                 if (possible_one_bits(func, rhs) & cur_dem) == 0 {
-                                    func.insts[v.index()] = InstRec::new(
+                                    func.insts_mut()[v.index()] = InstRec::new(
                                         Opcode::Copy,
                                         AliasDomain::NONE,
                                         0,
                                         lhs.0,
                                         0,
                                     );
-                                    func.facts[v.index()] = func.fact(lhs);
+                                    func.facts_mut()[v.index()] = func.fact(lhs);
                                     if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
                                         demanded[lhs.index()] = Some(cur_dem);
                                     }
@@ -840,14 +842,14 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                                     continue;
                                 }
                                 if (possible_one_bits(func, lhs) & cur_dem) == 0 {
-                                    func.insts[v.index()] = InstRec::new(
+                                    func.insts_mut()[v.index()] = InstRec::new(
                                         Opcode::Copy,
                                         AliasDomain::NONE,
                                         0,
                                         rhs.0,
                                         0,
                                     );
-                                    func.facts[v.index()] = func.fact(rhs);
+                                    func.facts_mut()[v.index()] = func.fact(rhs);
                                     if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
                                         demanded[rhs.index()] = Some(cur_dem);
                                     }
@@ -867,14 +869,14 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                                 // Carries propagate strictly upward: bits `0..=msb(cur_dem)` are needed.
                                 let low_mask = u64::MAX >> cur_dem.leading_zeros();
                                 if (possible_one_bits(func, rhs) & low_mask) == 0 {
-                                    func.insts[v.index()] = InstRec::new(
+                                    func.insts_mut()[v.index()] = InstRec::new(
                                         Opcode::Copy,
                                         AliasDomain::NONE,
                                         0,
                                         lhs.0,
                                         0,
                                     );
-                                    func.facts[v.index()] = func.fact(lhs);
+                                    func.facts_mut()[v.index()] = func.fact(lhs);
                                     if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
                                         demanded[lhs.index()] = Some(low_mask);
                                     }
@@ -884,14 +886,14 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                                 if op == BinaryOp::Add
                                     && (possible_one_bits(func, lhs) & low_mask) == 0
                                 {
-                                    func.insts[v.index()] = InstRec::new(
+                                    func.insts_mut()[v.index()] = InstRec::new(
                                         Opcode::Copy,
                                         AliasDomain::NONE,
                                         0,
                                         rhs.0,
                                         0,
                                     );
-                                    func.facts[v.index()] = func.fact(rhs);
+                                    func.facts_mut()[v.index()] = func.fact(rhs);
                                     if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
                                         demanded[rhs.index()] = Some(low_mask);
                                     }

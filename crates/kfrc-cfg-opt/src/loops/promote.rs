@@ -29,7 +29,7 @@ pub(super) fn run_loop_scalar_promote(
     for _pass in 0..4 {
         let dom = DomTree::build(func);
         let preds = func.predecessors();
-        let mut def_block = vec![BlockId::NONE; func.insts.len()];
+        let mut def_block = vec![BlockId::NONE; func.num_insts()];
         for &p in &func.param_values {
             def_block[p.index()] = BlockId(0);
         }
@@ -149,8 +149,8 @@ pub(super) fn run_loop_scalar_promote(
                             loop_has_trap_or_call = true;
                         }
                         for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < func.insts.len() {
-                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                            if (raw as usize) < func.num_insts() {
+                                bad_domains.insert(func.value_ptr_alias(ValueId(raw)));
                             }
                         }
                     }
@@ -158,19 +158,37 @@ pub(super) fn run_loop_scalar_promote(
                         loop_has_write_call_or_fence = true;
                         loop_has_trap_or_call = true;
                         for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < func.insts.len() {
-                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                            if (raw as usize) < func.num_insts() {
+                                bad_domains.insert(func.value_ptr_alias(ValueId(raw)));
                             }
                         }
                     }
                     Opcode::BoundsCheck => {
                         loop_has_trap_or_call = true;
                     }
-                    Opcode::CopyBytes | Opcode::SimdWide => {
+                    Opcode::HeapAlloc | Opcode::HeapFree | Opcode::Opaque => {
+                        // L27: Explicitly block promotion across heap lifecycle ops and Opaque barriers
+                        // (prevents write-after-free on loop exit or escaped pointer writes).
+                        loop_has_write_call_or_fence = true;
+                        loop_has_trap_or_call = true;
+                        func.for_each_operand(v, |op| {
+                            if op.index() < func.num_insts() {
+                                bad_domains.insert(func.value_ptr_alias(op));
+                            }
+                        });
+                    }
+                    Opcode::BinOp
+                        if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap()
+                            || rec.is_pinned() =>
+                    {
+                        // L27: Trapping integer Div/Rem/DivExact can exit abnormally mid-loop.
+                        loop_has_trap_or_call = true;
+                    }
+                    Opcode::CopyBytes => {
                         bad_domains.insert(rec.alias);
                         for &raw in func.extra_slice(rec.a, rec.b) {
-                            if (raw as usize) < func.insts.len() {
-                                bad_domains.insert(func.inst(ValueId(raw)).alias);
+                            if (raw as usize) < func.num_insts() {
+                                bad_domains.insert(func.ptr_access_alias(ValueId(raw)));
                             }
                         }
                     }
@@ -178,11 +196,12 @@ pub(super) fn run_loop_scalar_promote(
                         let is_store = rec.op == Opcode::Store;
                         let dom_tag = rec.alias;
                         let ptr_v = ValueId(rec.a);
-                        let ptr_dom = func.inst(ptr_v).alias;
+                        let ptr_dom = func.value_ptr_alias(ptr_v);
                         // Only promote unescaped `Local` or `Unique` domains.
                         let valid_dom = !dom_tag.is_none()
                             && (dom_tag.is_local() || dom_tag.unique_index().is_some())
-                            && (ptr_dom.is_none() || ptr_dom == dom_tag);
+                            && (ptr_dom.is_none() || ptr_dom == dom_tag)
+                            && func.inst(ptr_v).op != Opcode::Load;
                         if !valid_dom {
                             if !dom_tag.is_none() {
                                 bad_domains.insert(dom_tag);
@@ -199,8 +218,10 @@ pub(super) fn run_loop_scalar_promote(
                         };
                         let is_float =
                             matches!(func.types.shape(val_ty), TypeShape::Float { .. });
+                        let vec_bits = func.vec_width_bits(val_ty);
                         let is_scalar = func.scalar_int_info(val_ty).is_some_and(|(b, _)| b <= 64)
                             || is_float
+                            || vec_bits.is_some()
                             || matches!(
                                 func.types.shape(val_ty),
                                 TypeShape::RawPointer { .. }
@@ -214,8 +235,10 @@ pub(super) fn run_loop_scalar_promote(
                             bad_domains.insert(dom_tag);
                             continue;
                         };
+                        let sz_ok = matches!(sz, 1 | 2 | 4 | 8)
+                            || (vec_bits.is_some() && matches!(sz, 16 | 32 | 64));
                         if !is_scalar
-                            || !matches!(sz, 1 | 2 | 4 | 8)
+                            || !sz_ok
                             || u32::try_from(total_off).is_err()
                             || root.index() >= def_block.len()
                             || !def_block[root.index()].is_valid()
@@ -234,26 +257,45 @@ pub(super) fn run_loop_scalar_promote(
                                 func.types.shape(existing.ty),
                                 TypeShape::Float { .. }
                             );
+                            let existing_vec = func.vec_width_bits(existing.ty);
                             let same_repr = existing.ty == val_ty
+                                || (vec_bits.is_some() && existing_vec == vec_bits)
                                 || (existing.size == sz
                                     && !is_float
                                     && !existing_is_float
-                                    && (sz == 8
-                                        || func.scalar_int_info(existing.ty)
-                                            == func.scalar_int_info(val_ty)));
+                                    && vec_bits.is_none()
+                                    && existing_vec.is_none()
+                                    && (matches!(sz, 1 | 2 | 4 | 8)
+                                        && (func.scalar_int_info(existing.ty).is_none()
+                                            || func.scalar_int_info(val_ty).is_none()
+                                            || func.scalar_int_info(existing.ty)
+                                                == func.scalar_int_info(val_ty))));
                             if !same_repr || existing.size != sz {
                                 bad_domains.insert(dom_tag);
                             } else {
-                                if existing.ty != val_ty && sz == 8 {
-                                    // Widen mixed 8B types (e.g. `&T` + `usize`/`Option<&T>`) to
-                                    // neutral `u64` so preheader loads never fabricate `NonNull`!
-                                    existing.ty = func.types.intern(
-                                        TypeShape::Int {
-                                            width: kfrc_body::IntegerWidth::W64,
-                                            signed: false,
-                                        },
-                                        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-                                    );
+                                // L21: Widen mixed 1/2/4/8B scalar/ADT types (e.g. `Option<NonZeroU32>`
+                                // + `u32`, or `&T` + `usize`) to neutral unsigned `u8`/`u16`/`u32`/`u64`
+                                // so preheader loads never fabricate `NonNull` or `NonZero*` validity!
+                                if existing.ty != val_ty && !is_float && vec_bits.is_none() {
+                                    let neutral_w = match sz {
+                                        1 => Some(kfrc_body::IntegerWidth::W8),
+                                        2 => Some(kfrc_body::IntegerWidth::W16),
+                                        4 => Some(kfrc_body::IntegerWidth::W32),
+                                        8 => Some(kfrc_body::IntegerWidth::W64),
+                                        _ => None,
+                                    };
+                                    if let Some(width) = neutral_w {
+                                        existing.ty = func.types.intern(
+                                            TypeShape::Int {
+                                                width,
+                                                signed: false,
+                                            },
+                                            Some(kfrc_body::SizeAlign {
+                                                size: sz,
+                                                align: sz,
+                                            }),
+                                        );
+                                    }
                                 }
                                 if is_store {
                                     existing.has_store = true;
@@ -396,20 +438,17 @@ pub(super) fn run_loop_scalar_promote(
                             == Some((cand.root, cand.offset))
                     {
                         if func.ty(v) == cand.ty {
-                            func.insts[v.index()] =
+                            func.insts_mut()[v.index()] =
                                 InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, init_v.0, 0);
                         } else {
-                            let mut crec = InstRec::new(
+                            let crec = InstRec::new(
                                 Opcode::Cast,
                                 AliasDomain::NONE,
                                 kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
                                 init_v.0,
                                 0,
                             );
-                            if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
-                                crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                            }
-                            func.insts[v.index()] = crec;
+                            *func.inst_mut(v) = crec;
                         }
                     }
                 }
@@ -438,7 +477,7 @@ pub(super) fn run_loop_scalar_promote(
             );
             let bp = func.add_block_param(header, cand.ty);
             if fact != ValueFact::Unknown {
-                func.facts[bp.index()] = fact;
+                func.facts_mut()[bp.index()] = fact;
             }
             pre_init_vals.push(init_v);
             bp_vals.push(bp);
@@ -475,40 +514,34 @@ pub(super) fn run_loop_scalar_promote(
                         bp_vals[ci]
                     };
                     if func.ty(v) == func.ty(cv) {
-                        func.insts[v.index()] =
+                        *func.inst_mut(v) =
                             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                     } else {
-                        let mut crec = InstRec::new(
+                        let crec = InstRec::new(
                             Opcode::Cast,
                             AliasDomain::NONE,
                             kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
                             cv.0,
                             0,
                         );
-                        if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
-                            crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                        }
-                        func.insts[v.index()] = crec;
+                        *func.inst_mut(v) = crec;
                     }
                 } else {
                     let sv = ValueId(rec.b);
                     let cand_ty = to_promote[ci].0.ty;
                     if func.ty(sv) == cand_ty {
                         after_writer[ci] = sv;
-                        func.insts[v.index()].mark_dead();
+                        func.inst_mut(v).mark_dead();
                     } else {
-                        let mut crec = InstRec::new(
+                        let crec = InstRec::new(
                             Opcode::Cast,
                             AliasDomain::NONE,
                             kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
                             sv.0,
                             0,
                         );
-                        if func.scalar_int_info(cand_ty).is_some_and(|(_, s)| s) {
-                            crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                        }
-                        func.insts[v.index()] = crec;
-                        func.tys[v.index()] = cand_ty;
+                        *func.inst_mut(v) = crec;
+                        func.set_ty(v, cand_ty);
                         after_writer[ci] = v;
                     }
                 }
@@ -539,40 +572,34 @@ pub(super) fn run_loop_scalar_promote(
                     if rec.op == Opcode::Load {
                         let cv = after_writer[ci];
                         if func.ty(v) == func.ty(cv) {
-                            func.insts[v.index()] =
+                            *func.inst_mut(v) =
                                 InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                         } else {
-                            let mut crec = InstRec::new(
+                            let crec = InstRec::new(
                                 Opcode::Cast,
                                 AliasDomain::NONE,
                                 kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
                                 cv.0,
                                 0,
                             );
-                            if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
-                                crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                            }
-                            func.insts[v.index()] = crec;
+                            *func.inst_mut(v) = crec;
                         }
                     } else {
                         let sv = ValueId(rec.b);
                         let cand_ty = to_promote[ci].0.ty;
                         if func.ty(sv) == cand_ty {
                             after_writer[ci] = sv;
-                            func.insts[v.index()].mark_dead();
+                            func.inst_mut(v).mark_dead();
                         } else {
-                            let mut crec = InstRec::new(
+                            let crec = InstRec::new(
                                 Opcode::Cast,
                                 AliasDomain::NONE,
                                 kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
                                 sv.0,
                                 0,
                             );
-                            if func.scalar_int_info(cand_ty).is_some_and(|(_, s)| s) {
-                                crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                            }
-                            func.insts[v.index()] = crec;
-                            func.tys[v.index()] = cand_ty;
+                            *func.inst_mut(v) = crec;
+                            func.set_ty(v, cand_ty);
                             after_writer[ci] = v;
                         }
                     }
@@ -601,20 +628,17 @@ pub(super) fn run_loop_scalar_promote(
                 {
                     let cv = after_writer[ci];
                     if func.ty(v) == func.ty(cv) {
-                        func.insts[v.index()] =
+                        *func.inst_mut(v) =
                             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                     } else {
-                        let mut crec = InstRec::new(
+                        let crec = InstRec::new(
                             Opcode::Cast,
                             AliasDomain::NONE,
                             kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
                             cv.0,
                             0,
                         );
-                        if func.scalar_int_info(func.ty(v)).is_some_and(|(_, s)| s) {
-                            crec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                        }
-                        func.insts[v.index()] = crec;
+                        *func.inst_mut(v) = crec;
                     }
                 }
             }

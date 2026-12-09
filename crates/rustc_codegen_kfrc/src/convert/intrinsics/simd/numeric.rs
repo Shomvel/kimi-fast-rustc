@@ -170,12 +170,13 @@ impl<'tcx> Converter<'tcx> {
                     }
                     return Ok(());
                 }
+                let vec128_id = self.simd_vec128_ty_id();
                 let lhs = self.simd_read_chunks_128(args[0], input, chunks);
                 let rhs = self.simd_read_chunks_128(args[1], input, chunks);
                 let all_ones = if invert {
                     let ff = self.intrinsic_constant(self.tcx.types.u8, 0xff);
-                    Some(self.intrinsic_temp(
-                        self.tcx.types.u128,
+                    Some(self.intrinsic_temp_id(
+                        vec128_id,
                         Rvalue::Simd128(kfrc_body::Simd128Op::Splat8, vec![ff]),
                     ))
                 } else {
@@ -183,13 +184,13 @@ impl<'tcx> Converter<'tcx> {
                 };
                 let mut out = Vec::with_capacity(chunks);
                 for (l, r) in lhs.into_iter().zip(rhs) {
-                    let mut v = self.intrinsic_temp(
-                        self.tcx.types.u128,
+                    let mut v = self.intrinsic_temp_id(
+                        vec128_id,
                         Rvalue::Simd128(op, vec![l, r]),
                     );
                     if let Some(ones) = all_ones {
-                        v = self.intrinsic_temp(
-                            self.tcx.types.u128,
+                        v = self.intrinsic_temp_id(
+                            vec128_id,
                             Rvalue::Simd128(kfrc_body::Simd128Op::BitXor, vec![v, ones]),
                         );
                     }
@@ -303,13 +304,15 @@ impl<'tcx> Converter<'tcx> {
             let u128_ty = self.tcx.types.u128;
             let u64_id = self.ty(u64_ty);
             let u128_id = self.ty(u128_ty);
+            let vec128_id = self.simd_vec128_ty_id();
             let dst_id = self.ty(result.ty);
             if is_f16_to_f32 && input.lanes == 4 {
                 let raw64 = self.intrinsic_temp(u64_ty, Rvalue::Cast(CastKind::Transmute, value, u64_id));
                 let in128 = self.intrinsic_cast(raw64, u128_ty);
-                let out128 = self.intrinsic_temp(
-                    u128_ty,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![in128]),
+                let in_vec = self.intrinsic_temp_id(vec128_id, Rvalue::Cast(CastKind::Transmute, in128, vec128_id));
+                let out128 = self.intrinsic_temp_id(
+                    vec128_id,
+                    Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![in_vec]),
                 );
                 self.builder.push_statement(StatementKind::Assign(
                     destination,
@@ -326,20 +329,22 @@ impl<'tcx> Converter<'tcx> {
                 let lo64 = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(lo_pl)));
                 let hi_pl = self.simd_lane_place(pair_place, 2, 1);
                 let hi64 = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(hi_pl)));
-                let lo_in = self.intrinsic_cast(lo64, u128_ty);
-                let hi_in = self.intrinsic_cast(hi64, u128_ty);
-                let lo_out = self.intrinsic_temp(
-                    u128_ty,
+                let lo_u128 = self.intrinsic_cast(lo64, u128_ty);
+                let hi_u128 = self.intrinsic_cast(hi64, u128_ty);
+                let lo_in = self.intrinsic_temp_id(vec128_id, Rvalue::Cast(CastKind::Transmute, lo_u128, vec128_id));
+                let hi_in = self.intrinsic_temp_id(vec128_id, Rvalue::Cast(CastKind::Transmute, hi_u128, vec128_id));
+                let lo_out = self.intrinsic_temp_id(
+                    vec128_id,
                     Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![lo_in]),
                 );
-                let hi_out = self.intrinsic_temp(
-                    u128_ty,
+                let hi_out = self.intrinsic_temp_id(
+                    vec128_id,
                     Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![hi_in]),
                 );
-                let arr_ty = Ty::new_array(self.tcx, u128_ty, 2);
-                let arr = self.intrinsic_temp(
-                    arr_ty,
-                    Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u128_id), vec![lo_out, hi_out]),
+                let arr_id = self.simd_vec128_array_ty_id(2);
+                let arr = self.intrinsic_temp_id(
+                    arr_id,
+                    Rvalue::Aggregate(kfrc_body::AggregateKind::Array(vec128_id), vec![lo_out, hi_out]),
                 );
                 self.builder.push_statement(StatementKind::Assign(
                     destination,
@@ -348,11 +353,12 @@ impl<'tcx> Converter<'tcx> {
                 return Ok(());
             }
             if is_f32_to_f16 && input.lanes == 4 {
-                let in128 = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, value, u128_id));
-                let out128 = self.intrinsic_temp(
-                    u128_ty,
+                let in128 = self.intrinsic_temp_id(vec128_id, Rvalue::Cast(CastKind::Transmute, value, vec128_id));
+                let out_vec = self.intrinsic_temp_id(
+                    vec128_id,
                     Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPs2Ph(0), vec![in128]),
                 );
+                let out128 = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, out_vec, u128_id));
                 let out64 = self.intrinsic_cast(out128, u64_ty);
                 self.builder.push_statement(StatementKind::Assign(
                     destination,
@@ -361,22 +367,23 @@ impl<'tcx> Converter<'tcx> {
                 return Ok(());
             }
             if is_f32_to_f16 && input.lanes == 8 {
-                let arr_ty = Ty::new_array(self.tcx, u128_ty, 2);
-                let arr_id = self.ty(arr_ty);
-                let arr = self.intrinsic_temp(arr_ty, Rvalue::Cast(CastKind::Transmute, value, arr_id));
+                let arr_id = self.simd_vec128_array_ty_id(2);
+                let arr = self.intrinsic_temp_id(arr_id, Rvalue::Cast(CastKind::Transmute, value, arr_id));
                 let Operand::Copy(arr_place) = arr else { unreachable!() };
                 let lo_pl = self.simd_lane_place(arr_place, 2, 0);
-                let lo_in = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(lo_pl)));
+                let lo_in = self.intrinsic_temp_id(vec128_id, Rvalue::Use(Operand::Copy(lo_pl)));
                 let hi_pl = self.simd_lane_place(arr_place, 2, 1);
-                let hi_in = self.intrinsic_temp(u128_ty, Rvalue::Use(Operand::Copy(hi_pl)));
-                let lo_out = self.intrinsic_temp(
-                    u128_ty,
+                let hi_in = self.intrinsic_temp_id(vec128_id, Rvalue::Use(Operand::Copy(hi_pl)));
+                let lo_vec = self.intrinsic_temp_id(
+                    vec128_id,
                     Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPs2Ph(0), vec![lo_in]),
                 );
-                let hi_out = self.intrinsic_temp(
-                    u128_ty,
+                let hi_vec = self.intrinsic_temp_id(
+                    vec128_id,
                     Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPs2Ph(0), vec![hi_in]),
                 );
+                let lo_out = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, lo_vec, u128_id));
+                let hi_out = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, hi_vec, u128_id));
                 let lo64 = self.intrinsic_cast(lo_out, u64_ty);
                 let hi64 = self.intrinsic_cast(hi_out, u64_ty);
                 let pair_ty = Ty::new_array(self.tcx, u64_ty, 2);
@@ -404,10 +411,23 @@ impl<'tcx> Converter<'tcx> {
             ));
             return Ok(());
         }
+        // L20: Dispatch the proper scalar CastKind when casting float/int SIMD lanes!
+        let cast_kind = match (input.element.kind(), result.element.kind()) {
+            (ty::Float(_), ty::Float(_)) => CastKind::FloatToFloat,
+            (ty::Float(_), ty::Int(_) | ty::Uint(_)) => CastKind::FloatToInt,
+            (ty::Int(_) | ty::Uint(_), ty::Float(_)) => CastKind::IntToFloat,
+            _ => CastKind::IntToInt,
+        };
+        let target_elem_id = self.ty(result.element);
         let lanes = self.simd_read_lanes(value, input);
         let lanes = lanes
             .into_iter()
-            .map(|lane| self.intrinsic_cast(lane, result.element))
+            .map(|lane| {
+                self.intrinsic_temp(
+                    result.element,
+                    Rvalue::Cast(cast_kind, lane, target_elem_id),
+                )
+            })
             .collect::<Vec<_>>();
         self.simd_write_lanes(destination, result, &lanes)
     }

@@ -4,21 +4,21 @@
 //!
 //! Seeds from contiguous 16-byte runs of scalar stores in a single block (`16x u8`, `8x u16`,
 //! `4x u32`, `2x u64`) sharing a base pointer and consecutive byte offsets `off + k*W`.
-//! Grows isomorphic expression trees bottom-up into 128-bit `Opcode::Simd128` operations:
-//! - Consecutive loads -> single 16-byte `Opcode::Load` (`u128`)
-//! - Identical scalar across all lanes -> `Simd128(Splat8/16/32/64)`
+//! Grows isomorphic expression trees bottom-up into 128-bit `VecUnary`/`VecBinOp` operations:
+//! - Consecutive loads -> single 16-byte `Opcode::Load` (`TypeShape::Simd`)
+//! - Identical scalar across all lanes -> `VecUnary(Splat8/16/32/64)`
 //! - All scalar constants -> packed 128-bit `ConstData::Scalar(u128)`
-//! - Isomorphic integer `BinOp` (`Add`/`Sub`/`BitAnd`/`BitOr`/`BitXor`) -> `Opcode::Simd128`
+//! - Isomorphic integer `BinOp` (`Add`/`Sub`/`BitAnd`/`BitOr`/`BitXor`) -> `VecBinOp`
 //!
 //! Strict alias/memory-window safety and a profitability cost model ensure SLP only fires
 //! when vectorization is 100% sound and strictly reduces instruction count.
 
-use std::collections::HashMap;
+use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, SizeAlign, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
+    BlockId, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,
     encode_simd128,
 };
 
@@ -44,75 +44,9 @@ fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
 }
 
 /// Decompose a pointer value + static byte offset into `(root_base, byte_offset)`.
-fn decompose_addr(func: &Function, mut ptr: ValueId, extra_off: u32) -> (ValueId, i64) {
-    let mut off = i64::from(extra_off);
-    for _ in 0..8 {
-        let rec = func.inst(ptr);
-        match rec.op {
-            Opcode::Copy => ptr = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                ptr = ValueId(rec.a);
-            }
-            Opcode::FieldAddr => {
-                if let Some(n) = off.checked_add(i64::from(rec.aux)) {
-                    off = n;
-                    ptr = ValueId(rec.a);
-                } else {
-                    break;
-                }
-            }
-            Opcode::IndexAddr => {
-                if let Some(k) = scalar_const_u64(func, ValueId(rec.b))
-                    && let Some(step) = (k as i64).checked_mul(i64::from(rec.aux))
-                    && let Some(n) = off.checked_add(step)
-                {
-                    off = n;
-                    ptr = ValueId(rec.a);
-                } else {
-                    break;
-                }
-            }
-            Opcode::BinOp => {
-                let bop = decode_binop(rec.aux);
-                match bop {
-                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
-                        if let Some(k) = scalar_const_u64(func, ValueId(rec.b))
-                            && let Some(n) = off.checked_add(k as i64)
-                        {
-                            off = n;
-                            ptr = ValueId(rec.a);
-                        } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
-                            && let Some(k) = scalar_const_u64(func, ValueId(rec.a))
-                            && let Some(n) = off.checked_add(k as i64)
-                        {
-                            off = n;
-                            ptr = ValueId(rec.b);
-                        } else {
-                            break;
-                        }
-                    }
-                    BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                        if let Some(k) = scalar_const_u64(func, ValueId(rec.b))
-                            && let Some(n) = off.checked_sub(k as i64)
-                        {
-                            off = n;
-                            ptr = ValueId(rec.a);
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            _ => break,
-        }
-    }
-    (ptr, off)
+#[inline]
+fn decompose_addr(func: &Function, ptr: ValueId, extra_off: u32) -> (ValueId, i64) {
+    kfrc_cfg_ir::pointer::trace_base_offset_signed(func, ptr, extra_off)
 }
 
 fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
@@ -178,22 +112,25 @@ fn mem_range_may_alias(
     true
 }
 
-fn is_mem_write_or_barrier(op: Opcode) -> bool {
+fn is_mem_write_or_barrier(rec: &InstRec) -> bool {
     matches!(
-        op,
+        rec.op,
         Opcode::Store
             | Opcode::CopyBytes
             | Opcode::Escape
             | Opcode::Call
             | Opcode::CallIndirect
+            | Opcode::InlineAsm
+            | Opcode::Opaque
+            | Opcode::BoundsCheck
             | Opcode::HeapAlloc
             | Opcode::HeapFree
-            | Opcode::SimdWide
-    )
+    ) || rec.is_pinned()
+        || (rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap())
 }
 
-fn is_mem_access_or_barrier(op: Opcode) -> bool {
-    op == Opcode::Load || is_mem_write_or_barrier(op)
+fn is_mem_access_or_barrier(rec: &InstRec) -> bool {
+    rec.op == Opcode::Load || is_mem_write_or_barrier(rec)
 }
 
 #[derive(Clone, Debug)]
@@ -320,7 +257,7 @@ fn build_tree(
             let safe = (min_pos..store_max_pos).all(|idx| {
                 let u = block_insts[idx];
                 let r = func.inst(u);
-                if r.is_dead() || !is_mem_write_or_barrier(r.op) {
+                if r.is_dead() || !is_mem_write_or_barrier(&r) {
                     return true;
                 }
                 if r.op == Opcode::Store
@@ -411,8 +348,8 @@ fn emit_tree(
     emitted: &mut Vec<ValueId>,
 ) -> ValueId {
     match node {
-        SlpNode::Const(raw) => {
-            let cid = func.add_const(ConstData::Scalar(*raw));
+        SlpNode::Const(0) => {
+            let cid = func.add_const(ConstData::VecZero);
             let v = func.alloc_inst(
                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                 vec16_ty,
@@ -421,15 +358,43 @@ fn emit_tree(
             emitted.push(v);
             v
         }
-        SlpNode::Splat(scalar) => {
-            let (es, el) = func.push_extra(&[scalar.0]);
+        SlpNode::Const(raw) => {
+            let u128_ty = func.types.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W128,
+                    signed: false,
+                },
+                Some(SizeAlign { size: 16, align: 16 }),
+            );
+            let cid = func.add_const(ConstData::Scalar(*raw));
+            let cv = func.alloc_inst(
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                u128_ty,
+                ValueFact::Unknown,
+            );
             let v = func.alloc_inst(
                 InstRec::new(
-                    Opcode::Simd128,
+                    Opcode::Cast,
+                    AliasDomain::NONE,
+                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                    cv.0,
+                    0,
+                ),
+                vec16_ty,
+                ValueFact::Unknown,
+            );
+            emitted.push(cv);
+            emitted.push(v);
+            v
+        }
+        SlpNode::Splat(scalar) => {
+            let v = func.alloc_inst(
+                InstRec::new(
+                    Opcode::VecUnary,
                     AliasDomain::NONE,
                     encode_simd128(splat_op_for(elem_bytes)),
-                    es,
-                    el,
+                    scalar.0,
+                    0,
                 ),
                 vec16_ty,
                 ValueFact::Unknown,
@@ -454,14 +419,13 @@ fn emit_tree(
         SlpNode::BinOp { simd_op, lhs, rhs } => {
             let lv = emit_tree(func, lhs, elem_bytes, vec16_ty, emitted);
             let rv = emit_tree(func, rhs, elem_bytes, vec16_ty, emitted);
-            let (es, el) = func.push_extra(&[lv.0, rv.0]);
             let v = func.alloc_inst(
                 InstRec::new(
-                    Opcode::Simd128,
+                    Opcode::VecBinOp,
                     AliasDomain::NONE,
                     encode_simd128(*simd_op),
-                    es,
-                    el,
+                    lv.0,
+                    rv.0,
                 ),
                 vec16_ty,
                 ValueFact::Unknown,
@@ -472,14 +436,15 @@ fn emit_tree(
     }
 }
 
-fn intern_u128(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
+fn intern_vec16(func: &mut Function) -> kfrc_body::TyId {
+    let u8_ty = func.types.intern(
         TypeShape::Int {
-            width: IntegerWidth::W128,
+            width: IntegerWidth::W8,
             signed: false,
         },
-        Some(SizeAlign { size: 16, align: 16 }),
-    )
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    func.intern_simd_ty(u8_ty, 16)
 }
 
 #[derive(Clone, Copy)]
@@ -504,7 +469,8 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         if insts.len() < 4 || insts.len() > MAX_BLOCK_INSTS {
             break;
         }
-        let mut pos_map: HashMap<ValueId, usize> = HashMap::with_capacity(insts.len());
+        let mut pos_map: HashMap<ValueId, usize> =
+            HashMap::with_capacity_and_hasher(insts.len(), Default::default());
         let mut stores: Vec<StoreCand> = Vec::new();
         for (pos, &v) in insts.iter().enumerate() {
             pos_map.insert(v, pos);
@@ -541,7 +507,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         }
 
         // Group by `(base, elem_bytes)`.
-        let mut groups: HashMap<(ValueId, u32), Vec<StoreCand>> = HashMap::new();
+        let mut groups: HashMap<(ValueId, u32), Vec<StoreCand>> = HashMap::default();
         for s in stores {
             groups.entry((s.base, s.elem_bytes)).or_default().push(s);
         }
@@ -586,7 +552,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
                         return true;
                     }
                     let r = func.inst(u);
-                    if r.is_dead() || !is_mem_access_or_barrier(r.op) {
+                    if r.is_dead() || !is_mem_access_or_barrier(&r) {
                         return true;
                     }
                     if matches!(r.op, Opcode::Load | Opcode::Store)
@@ -632,7 +598,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         };
 
         let elem_bytes = win[0].elem_bytes;
-        let vec16_ty = intern_u128(func);
+        let vec16_ty = intern_vec16(func);
         let mut emitted = Vec::new();
         let vec_val = emit_tree(func, &tree, elem_bytes, vec16_ty, &mut emitted);
         let mut combined_alias = win[0].alias;
@@ -661,7 +627,7 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         }
         let dead_stores: Vec<ValueId> = win.iter().map(|s| s.inst).collect();
         for &ds in &dead_stores {
-            func.insts[ds.index()].mark_dead();
+            func.insts_mut()[ds.index()].mark_dead();
         }
         func.blocks[bb.index()]
             .insts
@@ -786,8 +752,8 @@ mod tests {
         assert_eq!(st.store_packs_vectorized, 1);
         verify_function(&f).unwrap();
         assert!(
-            f.insts.iter().any(|r| !r.is_dead() && r.op == Opcode::Simd128),
-            "SLP must emit Simd128 Add32"
+            f.insts().iter().any(|r| !r.is_dead() && r.op == Opcode::VecBinOp),
+            "SLP must emit VecBinOp Add32"
         );
 
         let empty = HashMap::default();

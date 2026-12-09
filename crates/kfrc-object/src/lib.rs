@@ -3,6 +3,8 @@
 //! The writer is independent of the machine layer: every function arrives as
 //! final bytes plus symbolic relocations (`kfrc_body::EncodedFunction`).
 
+#![forbid(unsafe_code)]
+
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
 use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
@@ -68,55 +70,23 @@ pub fn write_object(functions: &[ObjectFunction]) -> Result<Vec<u8>, ObjectError
     write_object_with_data(functions, &[])
 }
 
-/// Whether object-level Identical Code Folding (ICF) is enabled (default true;
-/// set `KFRC_ICF=0` to disable for A/B comparison).
-fn icf_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("KFRC_ICF").as_deref() != Ok("0"))
-}
-
-#[derive(PartialEq, Eq, Hash)]
-enum IcfRelocTarget<'a> {
-    SelfSymbol,
-    Named(&'a str),
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct IcfKey<'a> {
-    bytes: &'a [u8],
-    relocations: Vec<(u64, CodeRelocationKind, IcfRelocTarget<'a>, i64)>,
-}
-
-fn icf_key<'a>(code: &'a ObjectFunction) -> Option<IcfKey<'a>> {
-    if code.function.bytes.is_empty() {
-        return None;
-    }
-    let non_preemptible = matches!(
-        code.binding,
-        SymbolBinding::Local | SymbolBinding::Global { hidden: true }
-    );
-    let relocations = code
-        .function
-        .relocations
-        .iter()
-        .map(|reloc| {
-            let target = if non_preemptible && reloc.target == code.function.symbol {
-                IcfRelocTarget::SelfSymbol
-            } else {
-                IcfRelocTarget::Named(reloc.target.as_str())
-            };
-            (reloc.offset, reloc.kind, target, reloc.addend)
-        })
-        .collect();
-    Some(IcfKey {
-        bytes: code.function.bytes.as_slice(),
-        relocations,
-    })
-}
-
 pub fn write_object_with_data(
     functions: &[ObjectFunction],
     data: &[DataObject],
+) -> Result<Vec<u8>, ObjectError> {
+    write_object_with_data_and_weak_refs(functions, data, &HashSet::default())
+}
+
+/// Emit an ELF64 object file for `functions` and `data`, marking any undefined
+/// external symbol present in `weak_undefined_refs` as `STB_WEAK` (`SHN_UNDEF`, L39/L51).
+///
+/// Unconditional object-level function ICF is intentionally disabled here so `Safe ICF`
+/// in `kfrc-cfg::program` is the sole ICF truth source and never collapses distinct
+/// address-sensitive functions or 5-byte tail-jmp thunks onto the same section offset.
+pub fn write_object_with_data_and_weak_refs(
+    functions: &[ObjectFunction],
+    data: &[DataObject],
+    weak_undefined_refs: &HashSet<&str>,
 ) -> Result<Vec<u8>, ObjectError> {
     let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     object.add_file_symbol(b"kfrc".to_vec());
@@ -151,33 +121,11 @@ pub fn write_object_with_data(
         }
         require_storage_kind(&mut storage_kinds, &function.function.symbol, false)?;
     }
-    let do_icf = icf_enabled();
-    // First pass: group identical functions deterministically (first occurrence
-    // owns the `.text` section with the max alignment of all folded aliases).
-    let mut icf_canonical: HashMap<IcfKey<'_>, (usize, u64)> = HashMap::default();
-    let mut folded_into: Vec<Option<usize>> = vec![None; functions.len()];
-    if do_icf {
-        for (idx, code) in functions.iter().enumerate() {
-            if let Some(key) = icf_key(code) {
-                let align = code.function.align.max(1);
-                if let Some(&mut (canon, ref mut max_align)) = icf_canonical.get_mut(&key) {
-                    if align > *max_align {
-                        *max_align = align;
-                    }
-                    folded_into[idx] = Some(canon);
-                } else {
-                    icf_canonical.insert(key, (idx, align));
-                }
-            }
-        }
-    }
-    let mut canonical_align: Vec<u64> = functions
+    let folded_into: Vec<Option<usize>> = vec![None; functions.len()];
+    let canonical_align: Vec<u64> = functions
         .iter()
         .map(|code| code.function.align.max(1))
         .collect();
-    for &(canon, max_align) in icf_canonical.values() {
-        canonical_align[canon] = max_align;
-    }
     let mut emitted_sections: Vec<Option<(object::write::SectionId, u64)>> =
         vec![None; functions.len()];
     for (idx, code) in functions.iter().enumerate() {
@@ -236,28 +184,26 @@ pub fn write_object_with_data(
             ));
         }
     }
-    // Fold identical immutable unnamed `.rodata` blobs without relocations.
+    // Fold identical immutable `unnamed_address` `.rodata` blobs without relocations.
     let mut rodata_canonical: HashMap<&[u8], (usize, u64)> = HashMap::default();
     let mut rodata_folded: Vec<Option<usize>> = vec![None; data.len()];
-    if do_icf {
-        for (idx, datum) in data.iter().enumerate() {
-            if datum.unnamed_address
-                && !datum.writable
-                && !datum.thread_local
-                && datum.relocations.is_empty()
-                && !datum.bytes.is_empty()
+    for (idx, datum) in data.iter().enumerate() {
+        if datum.unnamed_address
+            && !datum.writable
+            && !datum.thread_local
+            && datum.relocations.is_empty()
+            && !datum.bytes.is_empty()
+        {
+            let align = datum.align.max(1);
+            if let Some(&mut (canon, ref mut max_align)) =
+                rodata_canonical.get_mut(datum.bytes.as_slice())
             {
-                let align = datum.align.max(1);
-                if let Some(&mut (canon, ref mut max_align)) =
-                    rodata_canonical.get_mut(datum.bytes.as_slice())
-                {
-                    if align > *max_align {
-                        *max_align = align;
-                    }
-                    rodata_folded[idx] = Some(canon);
-                } else {
-                    rodata_canonical.insert(datum.bytes.as_slice(), (idx, align));
+                if align > *max_align {
+                    *max_align = align;
                 }
+                rodata_folded[idx] = Some(canon);
+            } else {
+                rodata_canonical.insert(datum.bytes.as_slice(), (idx, align));
             }
         }
     }
@@ -364,7 +310,7 @@ pub fn write_object_with_data(
                         SymbolKind::Unknown
                     },
                     scope: SymbolScope::Dynamic,
-                    weak: false,
+                    weak: weak_undefined_refs.contains(target),
                     section: SymbolSection::Undefined,
                     flags: SymbolFlags::None,
                 });
@@ -658,14 +604,15 @@ mod bss_tests {
         let elf = write_object_with_data(&[f1, f2, f3], &[d1, d2, d3]).unwrap();
         let parsed = object::File::parse(&*elf).unwrap();
 
-        // fn_a and fn_b share one .text section with max alignment 16; fn_c stays separate.
+        // Stage 5: unconditional function ICF is disabled in kfrc-object so fn_a, fn_b, fn_c
+        // all keep distinct `.text` sections (preserving &f2 != &f3 pointer identity!).
         let sym_a = parsed.symbols().find(|s| s.name() == Ok("fn_a")).unwrap();
         let sym_b = parsed.symbols().find(|s| s.name() == Ok("fn_b")).unwrap();
         let sym_c = parsed.symbols().find(|s| s.name() == Ok("fn_c")).unwrap();
-        assert_eq!(sym_a.section_index(), sym_b.section_index());
+        assert_ne!(sym_a.section_index(), sym_b.section_index());
         assert_ne!(sym_a.section_index(), sym_c.section_index());
-        let text_sec = parsed.section_by_index(sym_a.section_index().unwrap()).unwrap();
-        assert_eq!(text_sec.align(), 16);
+        let text_b = parsed.section_by_index(sym_b.section_index().unwrap()).unwrap();
+        assert_eq!(text_b.align(), 16);
 
         // ro_unnamed_1 and ro_unnamed_2 share one .rodata section; ro_named stays separate.
         let r1 = parsed.symbols().find(|s| s.name() == Ok("ro_unnamed_1")).unwrap();
@@ -675,5 +622,48 @@ mod bss_tests {
         assert_ne!(r1.section_index(), r3.section_index());
         let ro_sec = parsed.section_by_index(r1.section_index().unwrap()).unwrap();
         assert_eq!(ro_sec.align(), 8);
+    }
+
+    #[test]
+    fn weak_undefined_refs_emit_stb_weak() {
+        use kfrc_body::CodeRelocation;
+        use object::ObjectSymbol as _;
+
+        let caller = ObjectFunction {
+            function: EncodedFunction {
+                symbol: "caller".into(),
+                bytes: vec![0xE8, 0, 0, 0, 0, 0xC3],
+                align: 1,
+                relocations: vec![
+                    CodeRelocation {
+                        offset: 1,
+                        target: "opt_weak_ext".into(),
+                        kind: CodeRelocationKind::Call,
+                        addend: -4,
+                    },
+                    CodeRelocation {
+                        offset: 1,
+                        target: "req_strong_ext".into(),
+                        kind: CodeRelocationKind::Call,
+                        addend: -4,
+                    },
+                ],
+            },
+            binding: SymbolBinding::Global { hidden: false },
+        };
+        let mut weak_refs = HashSet::default();
+        weak_refs.insert("opt_weak_ext");
+        let elf = write_object_with_data_and_weak_refs(&[caller], &[], &weak_refs).unwrap();
+        let parsed = object::File::parse(&*elf).unwrap();
+        let weak_sym = parsed
+            .symbols()
+            .find(|s| s.name() == Ok("opt_weak_ext"))
+            .unwrap();
+        let strong_sym = parsed
+            .symbols()
+            .find(|s| s.name() == Ok("req_strong_ext"))
+            .unwrap();
+        assert!(weak_sym.is_undefined() && weak_sym.is_weak());
+        assert!(strong_sym.is_undefined() && !strong_sym.is_weak());
     }
 }

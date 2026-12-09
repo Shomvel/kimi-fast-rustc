@@ -583,6 +583,7 @@ impl<'tcx> Converter<'tcx> {
         let mut in_indices: Vec<(usize, AsmReg, Operand, Ty<'tcx>)> = Vec::new();
         let mut out_indices: Vec<(usize, AsmReg, Place, Ty<'tcx>)> = Vec::new();
         let mut clobber_gprs: Vec<PReg> = Vec::new();
+        let mut xmm_clobber_mask: u16 = 0;
 
         for (i, op) in operands.iter().enumerate() {
             let OpVal::Reg(reg) = ops[i] else { continue };
@@ -602,6 +603,8 @@ impl<'tcx> Converter<'tcx> {
                         if !clobber_gprs.contains(&pr) {
                             clobber_gprs.push(pr);
                         }
+                    } else if reg.n < 16 {
+                        xmm_clobber_mask |= 1u16 << (reg.n as u8);
                     }
                 }
                 mir::InlineAsmOperand::InOut {
@@ -621,6 +624,8 @@ impl<'tcx> Converter<'tcx> {
                         if !clobber_gprs.contains(&pr) {
                             clobber_gprs.push(pr);
                         }
+                    } else if reg.n < 16 {
+                        xmm_clobber_mask |= 1u16 << (reg.n as u8);
                     }
                 }
                 _ => {}
@@ -764,6 +769,7 @@ impl<'tcx> Converter<'tcx> {
                 args: asm_args,
                 rets: asm_rets,
                 clobbers: clobber_gprs,
+                xmm_clobber_mask,
                 relocs: asm_relocs,
                 stack: needs_stack,
                 align,
@@ -818,7 +824,13 @@ impl<'tcx> Converter<'tcx> {
             });
         }
 
-        // General buffer-marshalled in-place path (multi-output `cpuid`/`rdtsc`, vectors, >6 inputs, r11):
+        // Reject vector I/O on the buffer-marshalled path BEFORE mutating `self.builder`,
+        // so the caller cleanly falls back to `Terminator::InlineAsm` without stale statements!
+        if has_vec_io {
+            return Err("terminator \"InlineAsm\" (vector operand staging uses InlineAsm)".to_owned());
+        }
+
+        // General buffer-marshalled in-place path (multi-output `cpuid`/`rdtsc`, >6 inputs, r11):
         // Allocate a local `[u64; total_words]` buffer, store inputs, run assembled body that
         // loads inputs from `[buf_reg + off]`, runs `body`, stores outputs to `[buf_reg + off]`,
         // then unpack outputs from the local buffer into `out_place`s!
@@ -908,18 +920,24 @@ impl<'tcx> Converter<'tcx> {
             } else {
                 let _ = writeln!(full_asm, "\tpop {buf_reg_name}");
             }
+            // Store all non-`buf_reg_n` outputs FIRST (so `r11`, if an output, is saved before `pop r11`!).
             for &(i, r, _, _) in &out_indices {
-                let byte_off = word_offs[i] * 8;
                 if !r.is_vector() && r.n == buf_reg_n {
+                    continue;
+                }
+                let byte_off = word_offs[i] * 8;
+                emit_store_from_reg(&mut full_asm, r, buf_reg_name, byte_off);
+            }
+            for &(i, r, _, _) in &out_indices {
+                if !r.is_vector() && r.n == buf_reg_n {
+                    let byte_off = word_offs[i] * 8;
                     // Output was swapped into `[rsp]`; move via `r11`.
                     let _ = writeln!(full_asm, "\tpop r11");
                     let _ = writeln!(
                         full_asm,
                         "\tmov qword ptr [{buf_reg_name} + {byte_off}], r11"
                     );
-                    continue;
                 }
-                emit_store_from_reg(&mut full_asm, r, buf_reg_name, byte_off);
             }
         } else {
             for &(i, r, _, _) in &out_indices {
@@ -1044,6 +1062,7 @@ impl<'tcx> Converter<'tcx> {
             args: asm_args,
             rets: Vec::new(),
             clobbers: all_clobbers,
+            xmm_clobber_mask: xmm_clobber_mask | (((early_used[1] | late_used[1]) & 0xFFFF) as u16),
             relocs: asm_relocs,
             stack: needs_stack || push_buf,
             align,

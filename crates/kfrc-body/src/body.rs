@@ -366,6 +366,9 @@ impl FloatIntrinsic {
 
 /// 128-bit integer SIMD operations operating on `u128` bit representations
 /// (lowered directly to native SSE2/XMM instructions in the backend).
+/// Unified SIMD operation enum (alias `SimdOp` used by `cfg v2` 3-opcode `VecUnary`/`VecBinOp`/`VecOp3`).
+pub type SimdOp = Simd128Op;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Simd128Op {
     BitAnd,
@@ -452,10 +455,34 @@ pub enum Simd128Op {
     PackSsWb,
     PackUsWb,
     PackUsDw,
+    /// SSE2/AVX2 32-bit lane shuffle per 128-bit lane (`pshufd` / `vpshufd`).
+    Pshufd(u8),
+    /// SSE2/AVX2 byte-shift left per 128-bit lane (`pslldq` / `vpslldq`).
+    Pslldq(u8),
+    /// SSE2/AVX2 byte-shift right per 128-bit lane (`psrldq` / `vpsrldq`).
+    Psrldq(u8),
+    /// SSE2/AVX2 interleave low 64-bit lanes per 128-bit lane (`punpcklqdq` / `vpunpcklqdq`).
+    PunpcklQdq,
+    /// SSE2/AVX2 interleave high 64-bit lanes per 128-bit lane (`punpckhqdq` / `vpunpckhqdq`).
+    PunpckhQdq,
+    /// Zero-extended scalar-to-lane-0 vector construction (`movd`/`movq` or zero-upper-lanes XMM).
+    ScalarToVecZero,
+    /// Extract low scalar lane 0 (8/16/32/64-bit int or f32/f64) from a vector register.
+    ExtractLane0,
+    /// Left shift of 32-bit lanes by immediate (`vpslld`/`pslld`).
+    Shl32Imm(u8),
+    /// Left shift of 64-bit lanes by immediate (`vpsllq`/`psllq`).
+    Shl64Imm(u8),
+    /// AVX2 128-bit lane insert into 256-bit vector (`vinserti128 ymm, ymm, xmm, imm8`).
+    Insert128(u8),
+    /// AVX2 128-bit lane extract from 256-bit vector (`vextracti128 xmm, ymm, imm8`).
+    Extract128(u8),
+    /// AVX2 zero-extend 128-bit `xmm` into 256-bit `ymm` (`vmovdqa xmm, xmm`).
+    ZeroExt128To256,
 }
 
 impl Simd128Op {
-    pub const ALL: [Self; 64] = [
+    pub const ALL: [Self; 69] = [
         Self::BitAnd,
         Self::BitOr,
         Self::BitXor,
@@ -520,6 +547,11 @@ impl Simd128Op {
         Self::PackSsWb,
         Self::PackUsWb,
         Self::PackUsDw,
+        Self::PunpcklQdq,
+        Self::PunpckhQdq,
+        Self::ScalarToVecZero,
+        Self::ExtractLane0,
+        Self::ZeroExt128To256,
     ];
 
     pub fn to_payload(self) -> u32 {
@@ -588,6 +620,11 @@ impl Simd128Op {
             Self::PackSsWb => 61,
             Self::PackUsWb => 62,
             Self::PackUsDw => 63,
+            Self::PunpcklQdq => 64,
+            Self::PunpckhQdq => 65,
+            Self::ScalarToVecZero => 66,
+            Self::ExtractLane0 => 67,
+            Self::ZeroExt128To256 => 68,
             Self::Palignr(imm) => 0x0100 | u32::from(imm),
             Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
             Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),
@@ -597,6 +634,13 @@ impl Simd128Op {
             Self::Sha1Rnds4(imm) => 0x0700 | u32::from(imm),
             Self::AesKeygenAssist(imm) => 0x0800 | u32::from(imm),
             Self::VcvtPs2Ph(imm) => 0x0900 | u32::from(imm),
+            Self::Pshufd(imm) => 0x0A00 | u32::from(imm),
+            Self::Pslldq(imm) => 0x0B00 | u32::from(imm),
+            Self::Psrldq(imm) => 0x0C00 | u32::from(imm),
+            Self::Shl32Imm(imm) => 0x0D00 | u32::from(imm),
+            Self::Shl64Imm(imm) => 0x0E00 | u32::from(imm),
+            Self::Insert128(imm) => 0x0F00 | u32::from(imm),
+            Self::Extract128(imm) => 0x1000 | u32::from(imm),
         }
     }
 
@@ -612,6 +656,13 @@ impl Simd128Op {
             7 => Some(Self::Sha1Rnds4((payload & 0xFF) as u8)),
             8 => Some(Self::AesKeygenAssist((payload & 0xFF) as u8)),
             9 => Some(Self::VcvtPs2Ph((payload & 0xFF) as u8)),
+            10 => Some(Self::Pshufd((payload & 0xFF) as u8)),
+            11 => Some(Self::Pslldq((payload & 0xFF) as u8)),
+            12 => Some(Self::Psrldq((payload & 0xFF) as u8)),
+            13 => Some(Self::Shl32Imm((payload & 0xFF) as u8)),
+            14 => Some(Self::Shl64Imm((payload & 0xFF) as u8)),
+            15 => Some(Self::Insert128((payload & 0xFF) as u8)),
+            16 => Some(Self::Extract128((payload & 0xFF) as u8)),
             _ => None,
         }
     }
@@ -622,7 +673,9 @@ impl Simd128Op {
             Self::ShrU16Imm(_)
                 | Self::Shl16Imm(_)
                 | Self::ShrU32Imm(_)
+                | Self::Shl32Imm(_)
                 | Self::ShrU64Imm(_)
+                | Self::Shl64Imm(_)
         )
     }
 
@@ -636,10 +689,23 @@ impl Simd128Op {
             | Self::Splat16
             | Self::Splat32
             | Self::Splat64
+            | Self::ShrU16Imm(_)
+            | Self::Shl16Imm(_)
+            | Self::ShrU32Imm(_)
+            | Self::ShrU64Imm(_)
             | Self::AesImc
             | Self::AesKeygenAssist(_)
             | Self::VcvtPh2Ps
-            | Self::VcvtPs2Ph(_) => 1,
+            | Self::VcvtPs2Ph(_)
+            | Self::Pshufd(_)
+            | Self::Pslldq(_)
+            | Self::Psrldq(_)
+            | Self::ScalarToVecZero
+            | Self::ExtractLane0
+            | Self::Shl32Imm(_)
+            | Self::Shl64Imm(_)
+            | Self::Extract128(_)
+            | Self::ZeroExt128To256 => 1,
             Self::Sha256Rnds2 => 3,
             _ => 2,
         }
@@ -650,6 +716,11 @@ impl Simd128Op {
             self,
             Self::Bitmask8 | Self::Bitmask16 | Self::Bitmask32 | Self::Bitmask64
         )
+    }
+
+    /// True for vector-to-scalar ops whose SIMD width comes from the input operand.
+    pub fn is_scalar_result(self) -> bool {
+        self.is_bitmask() || matches!(self, Self::ExtractLane0)
     }
 
     pub fn splat_bits(self) -> Option<u8> {
@@ -684,6 +755,35 @@ impl Simd128Op {
 
     pub fn is_shift_i32(self) -> bool {
         matches!(self, Self::Shl32)
+    }
+
+    /// Returns `true` for 1-vector-input ops (`Splat*`, immediate lane shifts, `AesImc`,
+    /// `AesKeygenAssist`, `VcvtPh2Ps`, `VcvtPs2Ph`) that ignore `rhs`.
+    pub const fn is_unary(self) -> bool {
+        matches!(
+            self,
+            Self::Splat8
+                | Self::Splat16
+                | Self::Splat32
+                | Self::Splat64
+                | Self::ShrU16Imm(_)
+                | Self::Shl16Imm(_)
+                | Self::ShrU32Imm(_)
+                | Self::ShrU64Imm(_)
+                | Self::AesImc
+                | Self::AesKeygenAssist(_)
+                | Self::VcvtPh2Ps
+                | Self::VcvtPs2Ph(_)
+                | Self::Pshufd(_)
+                | Self::Pslldq(_)
+                | Self::Psrldq(_)
+                | Self::ScalarToVecZero
+                | Self::ExtractLane0
+                | Self::Shl32Imm(_)
+                | Self::Shl64Imm(_)
+                | Self::Extract128(_)
+                | Self::ZeroExt128To256
+        )
     }
 }
 

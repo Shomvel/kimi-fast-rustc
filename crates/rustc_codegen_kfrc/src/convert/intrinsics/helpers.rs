@@ -14,6 +14,10 @@ impl<'tcx> Converter<'tcx> {
 
     pub(in super::super) fn intrinsic_temp(&mut self, ty: Ty<'tcx>, value: Rvalue) -> Operand {
         let ty = self.ty(ty);
+        self.intrinsic_temp_id(ty, value)
+    }
+
+    pub(in super::super) fn intrinsic_temp_id(&mut self, ty: kfrc_body::TyId, value: Rvalue) -> Operand {
         let local = self.builder.add_local(LocalDecl {
             ty,
             mutability: Mutability::Mut,
@@ -22,6 +26,45 @@ impl<'tcx> Converter<'tcx> {
         self.builder
             .push_statement(StatementKind::Assign(Place::local(local), value));
         Operand::Copy(Place::local(local))
+    }
+
+    /// Intern a synthetic 128-bit `TypeShape::Simd` vector type (`u8x16`) for Bank-1 128-bit
+    /// SIMD lowering (replaces legacy `tcx.types.u128` transmute workarounds).
+    pub(in super::super) fn simd_vec128_ty_id(&mut self) -> kfrc_body::TyId {
+        let u8_id = self.ty(self.tcx.types.u8);
+        let id = self.builder.types().intern(
+            kfrc_body::TypeShape::Simd {
+                element: u8_id,
+                lanes: 16,
+                nominal: None,
+            },
+            Some(kfrc_body::SizeAlign {
+                size: 16,
+                align: 16,
+            }),
+        );
+        self.builder.types().record_vector(
+            id,
+            kfrc_body::VectorLayout {
+                element: u8_id,
+                lanes: 16,
+            },
+        );
+        id
+    }
+
+    pub(in super::super) fn simd_vec128_array_ty_id(&mut self, chunks: usize) -> kfrc_body::TyId {
+        let vec128_id = self.simd_vec128_ty_id();
+        self.builder.types().intern(
+            kfrc_body::TypeShape::Array {
+                element: vec128_id,
+                length: chunks as u64,
+            },
+            Some(kfrc_body::SizeAlign {
+                size: (chunks as u64) * 16,
+                align: 16,
+            }),
+        )
     }
 
     pub(super) fn intrinsic_constant(&mut self, ty: Ty<'tcx>, value: u128) -> Operand {

@@ -2,7 +2,7 @@
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::BitCountKind;
-use kfrc_cfg_ir::abi::SYSV_ARG_REGS;
+use crate::isel::SYSV_ARG_REGS;
 
 use crate::encode::phys;
 use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg};
@@ -12,7 +12,21 @@ use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg};
 /// spills, and calls, returning `(rax, executed_inst_count)`.
 pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
     let mut regs = [0u64; 16];
-    let mut xmms = [0u128; 16];
+    let mut xmms = [[0u8; 64]; 16];
+    let xmm_u64 = |xmms: &[[u8; 64]; 16], idx: usize| -> u64 {
+        u64::from_le_bytes(xmms[idx][..8].try_into().unwrap())
+    };
+    let xmm_u128 = |xmms: &[[u8; 64]; 16], idx: usize| -> u128 {
+        u128::from_le_bytes(xmms[idx][..16].try_into().unwrap())
+    };
+    let set_xmm_u64 = |xmms: &mut [[u8; 64]; 16], idx: usize, v: u64| {
+        xmms[idx] = [0u8; 64];
+        xmms[idx][..8].copy_from_slice(&v.to_le_bytes());
+    };
+    let set_xmm_u128 = |xmms: &mut [[u8; 64]; 16], idx: usize, v: u128| {
+        xmms[idx] = [0u8; 64];
+        xmms[idx][..16].copy_from_slice(&v.to_le_bytes());
+    };
     let mut stack = vec![0u8; 65536];
     let rbp_base = 32768u64;
     regs[PReg::Rbp as usize] = rbp_base;
@@ -94,6 +108,14 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::Mov { dst, src } => regs[phys(*dst) as usize] = regs[phys(*src) as usize],
                 MInst::Mov32 { dst, src } => {
                     regs[phys(*dst) as usize] = u64::from(regs[phys(*src) as usize] as u32);
+                }
+                MInst::Movsx { dst, src, src_bits } => {
+                    let sv = regs[phys(*src) as usize];
+                    regs[phys(*dst) as usize] = match *src_bits {
+                        8 => (sv as i8 as i64) as u64,
+                        16 => (sv as i16 as i64) as u64,
+                        _ => (sv as i32 as i64) as u64,
+                    };
                 }
                 MInst::AluRR {
                     op,
@@ -404,49 +426,326 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         }
                     };
                 }
+                MInst::ZeroXmm { dst } => {
+                    xmms[dst.to_phys().0 as usize] = [0u8; 64];
+                }
+                MInst::ZeroVecWide { dst, .. } => {
+                    xmms[dst.to_phys().0 as usize] = [0u8; 64];
+                }
                 MInst::MovToXmm { xmm, src, is_f32 } => {
                     let v = regs[phys(*src) as usize];
-                    xmms[*xmm as usize] = if *is_f32 {
-                        u128::from(v as u32)
-                    } else {
-                        u128::from(v)
-                    };
+                    set_xmm_u64(
+                        &mut xmms,
+                        xmm.to_phys().0 as usize,
+                        if *is_f32 { u64::from(v as u32) } else { v },
+                    );
                 }
-                MInst::MovHiToXmm { xmm, src } => {
+                MInst::MovHiToXmm { dst, lo, src, .. } => {
                     let hi = regs[phys(*src) as usize];
-                    xmms[*xmm as usize] = (xmms[*xmm as usize] & u128::from(u64::MAX))
-                        | (u128::from(hi) << 64);
+                    let base = xmm_u128(&xmms, lo.to_phys().0 as usize) & u128::from(u64::MAX);
+                    set_xmm_u128(&mut xmms, dst.to_phys().0 as usize, base | (u128::from(hi) << 64));
                 }
                 MInst::MovFromXmm { dst, xmm, is_f32 } => {
-                    let v = xmms[*xmm as usize] as u64;
+                    let v = xmm_u64(&xmms, xmm.to_phys().0 as usize);
                     regs[phys(*dst) as usize] = if *is_f32 { u64::from(v as u32) } else { v };
                 }
-                MInst::MovHiFromXmm { dst, xmm } => {
-                    regs[phys(*dst) as usize] = (xmms[*xmm as usize] >> 64) as u64;
+                MInst::MovHiFromXmm { dst, xmm, .. } => {
+                    regs[phys(*dst) as usize] = (xmm_u128(&xmms, xmm.to_phys().0 as usize) >> 64) as u64;
                 }
                 MInst::MovXmm { dst, src } => {
-                    xmms[*dst as usize] = xmms[*src as usize];
+                    let v = xmm_u128(&xmms, src.to_phys().0 as usize);
+                    set_xmm_u128(&mut xmms, dst.to_phys().0 as usize, v);
+                }
+                MInst::MovVecWide { dst, src, is_512 } => {
+                    let d = dst.to_phys().0 as usize;
+                    let s = src.to_phys().0 as usize;
+                    let len = if *is_512 { 64 } else { 32 };
+                    let mut out = [0u8; 64];
+                    out[..len].copy_from_slice(&xmms[s][..len]);
+                    xmms[d] = out;
+                }
+                MInst::BroadcastVecWide {
+                    dst,
+                    src,
+                    elem_bytes,
+                    is_512,
+                } => {
+                    let d = dst.to_phys().0 as usize;
+                    let v = regs[phys(*src) as usize].to_le_bytes();
+                    let eb = usize::from(*elem_bytes);
+                    let len = if *is_512 { 64 } else { 32 };
+                    let mut out = [0u8; 64];
+                    for off in (0..len).step_by(eb) {
+                        out[off..off + eb].copy_from_slice(&v[..eb]);
+                    }
+                    xmms[d] = out;
+                }
+                MInst::LoadFloat { dst, mem, is_f32 } => {
+                    let x = match *dst {
+                        crate::mir::XmmOperand::Phys(r) => r.0,
+                        crate::mir::XmmOperand::Virt(v) => {
+                            return Err(format!("unallocated virtual XMM {v:?}"));
+                        }
+                    };
+                    let addr = calc_addr(&regs, *mem);
+                    let val = read_mem(&stack, addr, if *is_f32 { 4 } else { 8 })?;
+                    set_xmm_u64(&mut xmms, x as usize, val);
+                }
+                MInst::StoreFloat { src, mem, is_f32 } => {
+                    let x = match *src {
+                        crate::mir::XmmOperand::Phys(r) => r.0,
+                        crate::mir::XmmOperand::Virt(v) => {
+                            return Err(format!("unallocated virtual XMM {v:?}"));
+                        }
+                    };
+                    let addr = calc_addr(&regs, *mem);
+                    write_mem(
+                        &mut stack,
+                        addr,
+                        xmm_u64(&xmms, x as usize),
+                        if *is_f32 { 4 } else { 8 },
+                    )?;
                 }
                 MInst::LoadXmm128 { xmm, mem } => {
                     let addr = calc_addr(&regs, *mem);
                     let lo = read_mem(&stack, addr, 8)?;
                     let hi = read_mem(&stack, addr.wrapping_add(8), 8)?;
-                    xmms[*xmm as usize] = u128::from(lo) | (u128::from(hi) << 64);
+                    set_xmm_u128(&mut xmms, xmm.to_phys().0 as usize, u128::from(lo) | (u128::from(hi) << 64));
                 }
                 MInst::StoreXmm128 { mem, xmm } => {
                     let addr = calc_addr(&regs, *mem);
-                    let v = xmms[*xmm as usize];
+                    let v = xmm_u128(&xmms, xmm.to_phys().0 as usize);
                     write_mem(&mut stack, addr, v as u64, 8)?;
                     write_mem(&mut stack, addr.wrapping_add(8), (v >> 64) as u64, 8)?;
+                }
+                MInst::LoadVecWide { reg, mem, is_512 } => {
+                    let addr = calc_addr(&regs, *mem) as usize;
+                    let len = if *is_512 { 64 } else { 32 };
+                    if addr + len > stack.len() {
+                        return Err(format!("machine eval wide read OOB at {addr}"));
+                    }
+                    let mut out = [0u8; 64];
+                    out[..len].copy_from_slice(&stack[addr..addr + len]);
+                    xmms[reg.to_phys().0 as usize] = out;
+                }
+                MInst::StoreVecWide { mem, reg, is_512 } => {
+                    let addr = calc_addr(&regs, *mem) as usize;
+                    let len = if *is_512 { 64 } else { 32 };
+                    if addr + len > stack.len() {
+                        return Err(format!("machine eval wide write OOB at {addr}"));
+                    }
+                    let s = reg.to_phys().0 as usize;
+                    stack[addr..addr + len].copy_from_slice(&xmms[s][..len]);
+                }
+                MInst::FloatBinOpXmm {
+                    op,
+                    is_f32,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    let d = dst.to_phys().0 as usize;
+                    let lv = xmm_u64(&xmms, lhs.to_phys().0 as usize);
+                    let rv = xmm_u64(&xmms, rhs.to_phys().0 as usize);
+                    let bits = if *is_f32 {
+                        let a = f32::from_bits(lv as u32);
+                        let b = f32::from_bits(rv as u32);
+                        let r = match op {
+                            kfrc_body::BinaryOp::Add => a + b,
+                            kfrc_body::BinaryOp::Sub => a - b,
+                            kfrc_body::BinaryOp::Mul => a * b,
+                            kfrc_body::BinaryOp::Div => a / b,
+                            _ => a,
+                        };
+                        u64::from(r.to_bits())
+                    } else {
+                        let a = f64::from_bits(lv);
+                        let b = f64::from_bits(rv);
+                        let r = match op {
+                            kfrc_body::BinaryOp::Add => a + b,
+                            kfrc_body::BinaryOp::Sub => a - b,
+                            kfrc_body::BinaryOp::Mul => a * b,
+                            kfrc_body::BinaryOp::Div => a / b,
+                            _ => a,
+                        };
+                        r.to_bits()
+                    };
+                    set_xmm_u64(&mut xmms, d, bits);
+                }
+                MInst::FloatCmpXmm {
+                    op,
+                    is_f32,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    let lv = xmm_u64(&xmms, lhs.to_phys().0 as usize);
+                    let rv = xmm_u64(&xmms, rhs.to_phys().0 as usize);
+                    let b = if *is_f32 {
+                        let a = f32::from_bits(lv as u32);
+                        let c = f32::from_bits(rv as u32);
+                        match op {
+                            kfrc_body::BinaryOp::Eq => a == c,
+                            kfrc_body::BinaryOp::Ne => a != c,
+                            kfrc_body::BinaryOp::Lt => a < c,
+                            kfrc_body::BinaryOp::Le => a <= c,
+                            kfrc_body::BinaryOp::Gt => a > c,
+                            kfrc_body::BinaryOp::Ge => a >= c,
+                            _ => false,
+                        }
+                    } else {
+                        let a = f64::from_bits(lv);
+                        let c = f64::from_bits(rv);
+                        match op {
+                            kfrc_body::BinaryOp::Eq => a == c,
+                            kfrc_body::BinaryOp::Ne => a != c,
+                            kfrc_body::BinaryOp::Lt => a < c,
+                            kfrc_body::BinaryOp::Le => a <= c,
+                            kfrc_body::BinaryOp::Gt => a > c,
+                            kfrc_body::BinaryOp::Ge => a >= c,
+                            _ => false,
+                        }
+                    };
+                    regs[phys(*dst) as usize] = u64::from(b);
+                }
+                MInst::FloatToFloatXmm {
+                    src_is_f32,
+                    dst_is_f32,
+                    dst,
+                    src,
+                } => {
+                    let sv = xmm_u64(&xmms, src.to_phys().0 as usize);
+                    let res = match (*src_is_f32, *dst_is_f32) {
+                        (true, false) => (f32::from_bits(sv as u32) as f64).to_bits(),
+                        (false, true) => u64::from((f64::from_bits(sv) as f32).to_bits()),
+                        _ => sv,
+                    };
+                    set_xmm_u64(&mut xmms, dst.to_phys().0 as usize, res);
+                }
+                MInst::IntToFloatXmm {
+                    src_bits,
+                    src_signed,
+                    dst_is_f32,
+                    dst,
+                    src,
+                    ..
+                } => {
+                    let raw = regs[phys(*src) as usize];
+                    let res = if *src_signed {
+                        let s = if *src_bits < 64 {
+                            let sh = 64 - *src_bits;
+                            ((raw as i64) << sh) >> sh
+                        } else {
+                            raw as i64
+                        };
+                        if *dst_is_f32 {
+                            u64::from((s as f32).to_bits())
+                        } else {
+                            (s as f64).to_bits()
+                        }
+                    } else {
+                        let u = if *src_bits < 64 {
+                            raw & ((1u64 << *src_bits) - 1)
+                        } else {
+                            raw
+                        };
+                        if *dst_is_f32 {
+                            u64::from((u as f32).to_bits())
+                        } else {
+                            (u as f64).to_bits()
+                        }
+                    };
+                    set_xmm_u64(&mut xmms, dst.to_phys().0 as usize, res);
+                }
+                MInst::FloatToIntXmm {
+                    src_is_f32,
+                    dst_signed,
+                    dst,
+                    src,
+                    ..
+                } => {
+                    let sv = xmm_u64(&xmms, src.to_phys().0 as usize);
+                    let v = if *src_is_f32 {
+                        let f = f32::from_bits(sv as u32);
+                        if *dst_signed { (f as i64) as u64 } else { f as u64 }
+                    } else {
+                        let f = f64::from_bits(sv);
+                        if *dst_signed { (f as i64) as u64 } else { f as u64 }
+                    };
+                    regs[phys(*dst) as usize] = v;
+                }
+                MInst::FloatUnaryXmm {
+                    op,
+                    is_f32,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    let lv = xmm_u64(&xmms, lhs.to_phys().0 as usize);
+                    let rv = rhs.map_or(0, |r| xmm_u64(&xmms, r.to_phys().0 as usize));
+                    let d = dst.to_phys().0 as usize;
+                    let bits = if *is_f32 {
+                        let a = f32::from_bits(lv as u32);
+                        let b = f32::from_bits(rv as u32);
+                        let r = match op {
+                            kfrc_body::FloatIntrinsic::Sqrt => a.sqrt(),
+                            kfrc_body::FloatIntrinsic::MinNum => a.min(b),
+                            kfrc_body::FloatIntrinsic::MaxNum => a.max(b),
+                            kfrc_body::FloatIntrinsic::Minimum => {
+                                if a.is_nan() || b.is_nan() {
+                                    f32::NAN
+                                } else {
+                                    a.min(b)
+                                }
+                            }
+                            kfrc_body::FloatIntrinsic::Maximum => {
+                                if a.is_nan() || b.is_nan() {
+                                    f32::NAN
+                                } else {
+                                    a.max(b)
+                                }
+                            }
+                            _ => a,
+                        };
+                        u64::from(r.to_bits())
+                    } else {
+                        let a = f64::from_bits(lv);
+                        let b = f64::from_bits(rv);
+                        let r = match op {
+                            kfrc_body::FloatIntrinsic::Sqrt => a.sqrt(),
+                            kfrc_body::FloatIntrinsic::MinNum => a.min(b),
+                            kfrc_body::FloatIntrinsic::MaxNum => a.max(b),
+                            kfrc_body::FloatIntrinsic::Minimum => {
+                                if a.is_nan() || b.is_nan() {
+                                    f64::NAN
+                                } else {
+                                    a.min(b)
+                                }
+                            }
+                            kfrc_body::FloatIntrinsic::Maximum => {
+                                if a.is_nan() || b.is_nan() {
+                                    f64::NAN
+                                } else {
+                                    a.max(b)
+                                }
+                            }
+                            _ => a,
+                        };
+                        r.to_bits()
+                    };
+                    set_xmm_u64(&mut xmms, d, bits);
                 }
                 MInst::Simd128Xmm {
                     op,
                     dst,
+                    lhs,
                     rhs,
                     bitmask_dst,
+                    ..
                 } => {
-                    let a128 = xmms[*dst as usize];
-                    let b128 = xmms[*rhs as usize];
+                    let dx = dst.to_phys().0 as usize;
+                    let a128 = xmm_u128(&xmms, lhs.to_phys().0 as usize);
+                    let b128 = xmm_u128(&xmms, rhs.to_phys().0 as usize);
                     let lane_op = |w: usize, f: fn(u64, u64) -> u64| -> u128 {
                         let ab = a128.to_le_bytes();
                         let bb = b128.to_le_bytes();
@@ -462,19 +761,19 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         u128::from_le_bytes(out)
                     };
                     match op {
-                        kfrc_body::Simd128Op::BitAnd => xmms[*dst as usize] = a128 & b128,
-                        kfrc_body::Simd128Op::BitOr => xmms[*dst as usize] = a128 | b128,
-                        kfrc_body::Simd128Op::BitXor => xmms[*dst as usize] = a128 ^ b128,
-                        kfrc_body::Simd128Op::Add8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Add16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Add32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Add64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_add),
-                        kfrc_body::Simd128Op::Sub8 => xmms[*dst as usize] = lane_op(1, u64::wrapping_sub),
-                        kfrc_body::Simd128Op::Sub16 => xmms[*dst as usize] = lane_op(2, u64::wrapping_sub),
-                        kfrc_body::Simd128Op::Sub32 => xmms[*dst as usize] = lane_op(4, u64::wrapping_sub),
-                        kfrc_body::Simd128Op::Sub64 => xmms[*dst as usize] = lane_op(8, u64::wrapping_sub),
+                        kfrc_body::Simd128Op::BitAnd => set_xmm_u128(&mut xmms, dx, a128 & b128),
+                        kfrc_body::Simd128Op::BitOr => set_xmm_u128(&mut xmms, dx, a128 | b128),
+                        kfrc_body::Simd128Op::BitXor => set_xmm_u128(&mut xmms, dx, a128 ^ b128),
+                        kfrc_body::Simd128Op::Add8 => set_xmm_u128(&mut xmms, dx, lane_op(1, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Add16 => set_xmm_u128(&mut xmms, dx, lane_op(2, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Add32 => set_xmm_u128(&mut xmms, dx, lane_op(4, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Add64 => set_xmm_u128(&mut xmms, dx, lane_op(8, u64::wrapping_add)),
+                        kfrc_body::Simd128Op::Sub8 => set_xmm_u128(&mut xmms, dx, lane_op(1, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::Sub16 => set_xmm_u128(&mut xmms, dx, lane_op(2, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::Sub32 => set_xmm_u128(&mut xmms, dx, lane_op(4, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::Sub64 => set_xmm_u128(&mut xmms, dx, lane_op(8, u64::wrapping_sub)),
                         kfrc_body::Simd128Op::CmpEq8 => {
-                            xmms[*dst as usize] = lane_op(1, |x, y| if x == y { 0xff } else { 0 });
+                            set_xmm_u128(&mut xmms, dx, lane_op(1, |x, y| if x == y { 0xff } else { 0 }));
                         }
                         kfrc_body::Simd128Op::Bitmask8 => {
                             if let Some(bd) = bitmask_dst {
@@ -493,28 +792,329 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             let bb = b128.to_le_bytes();
                             let lo: u64 = (0..8).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
                             let hi: u64 = (8..16).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
-                            xmms[*dst as usize] = u128::from(lo) | (u128::from(hi) << 64);
+                            set_xmm_u128(&mut xmms, dx, u128::from(lo) | (u128::from(hi) << 64));
                         }
                         kfrc_body::Simd128Op::Splat8 => {
                             let byte = (a128 as u8) as u64;
                             let w = byte * 0x0101_0101_0101_0101u64;
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                            set_xmm_u128(&mut xmms, dx, u128::from(w) | (u128::from(w) << 64));
                         }
                         kfrc_body::Simd128Op::Splat16 => {
                             let h = (a128 as u16) as u64;
                             let w = h | (h << 16) | (h << 32) | (h << 48);
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                            set_xmm_u128(&mut xmms, dx, u128::from(w) | (u128::from(w) << 64));
                         }
                         kfrc_body::Simd128Op::Splat32 => {
                             let d = (a128 as u32) as u64;
                             let w = d | (d << 32);
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                            set_xmm_u128(&mut xmms, dx, u128::from(w) | (u128::from(w) << 64));
                         }
                         kfrc_body::Simd128Op::Splat64 => {
                             let w = a128 as u64;
-                            xmms[*dst as usize] = u128::from(w) | (u128::from(w) << 64);
+                            set_xmm_u128(&mut xmms, dx, u128::from(w) | (u128::from(w) << 64));
+                        }
+                        kfrc_body::Simd128Op::Pshufd(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for dst_dw in 0..4usize {
+                                let src_dw = usize::from((imm >> (dst_dw * 2)) & 3);
+                                let d = dst_dw * 4;
+                                let s = src_dw * 4;
+                                out[d..d + 4].copy_from_slice(&ab[s..s + 4]);
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::Pslldq(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            let sh = usize::from(*imm).min(16);
+                            for i in sh..16 {
+                                out[i] = ab[i - sh];
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::Psrldq(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            let sh = usize::from(*imm).min(16);
+                            for i in 0..(16 - sh) {
+                                out[i] = ab[i + sh];
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::PunpcklQdq => {
+                            let lo = a128 as u64;
+                            let hi = b128 as u64;
+                            set_xmm_u128(&mut xmms, dx, u128::from(lo) | (u128::from(hi) << 64));
+                        }
+                        kfrc_body::Simd128Op::Shl32Imm(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for off in (0..16).step_by(4) {
+                                let v = u32::from_le_bytes(ab[off..off + 4].try_into().unwrap());
+                                let r = if *imm >= 32 { 0 } else { v << *imm };
+                                out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::Shl64Imm(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for off in (0..16).step_by(8) {
+                                let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                                let r = if *imm >= 64 { 0 } else { v << *imm };
+                                out[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::PunpckhQdq => {
+                            let lo = (a128 >> 64) as u64;
+                            let hi = (b128 >> 64) as u64;
+                            set_xmm_u128(&mut xmms, dx, u128::from(lo) | (u128::from(hi) << 64));
                         }
                         _ => {}
+                    }
+                }
+                MInst::SimdWideXmm {
+                    op,
+                    dst,
+                    lhs,
+                    rhs,
+                    rhs_mem,
+                    is_512,
+                    bitmask_dst,
+                    ..
+                } => {
+                    let len = if *is_512 { 64usize } else { 32usize };
+                    let ab = xmms[lhs.to_phys().0 as usize];
+                    let bb = if let Some(mem) = rhs_mem {
+                        let addr = calc_addr(&regs, *mem) as usize;
+                        if addr + len > stack.len() {
+                            return Err(format!("machine eval wide rhs_mem OOB at {addr}"));
+                        }
+                        let mut buf = [0u8; 64];
+                        buf[..len].copy_from_slice(&stack[addr..addr + len]);
+                        buf
+                    } else {
+                        xmms[rhs.to_phys().0 as usize]
+                    };
+                    if let kfrc_body::Simd128Op::Bitmask8 = op {
+                        if let Some(bd) = bitmask_dst {
+                            let mut mask = 0u64;
+                            for (i, &byte) in ab[..len].iter().enumerate() {
+                                if (byte & 0x80) != 0 {
+                                    mask |= 1u64 << i;
+                                }
+                            }
+                            regs[phys(*bd) as usize] = mask;
+                        }
+                    } else {
+                        let dx = dst.to_phys().0 as usize;
+                        let mut out = [0u8; 64];
+                        let lane_op = |w: usize, f: fn(u64, u64) -> u64, out: &mut [u8; 64]| {
+                            for off in (0..len).step_by(w) {
+                                let mut la = [0u8; 8];
+                                let mut lb = [0u8; 8];
+                                la[..w].copy_from_slice(&ab[off..off + w]);
+                                lb[..w].copy_from_slice(&bb[off..off + w]);
+                                let r = f(u64::from_le_bytes(la), u64::from_le_bytes(lb)).to_le_bytes();
+                                out[off..off + w].copy_from_slice(&r[..w]);
+                            }
+                        };
+                        match *op {
+                            kfrc_body::Simd128Op::BitAnd => {
+                                for i in 0..len { out[i] = ab[i] & bb[i]; }
+                            }
+                            kfrc_body::Simd128Op::BitOr => {
+                                for i in 0..len { out[i] = ab[i] | bb[i]; }
+                            }
+                            kfrc_body::Simd128Op::BitXor => {
+                                for i in 0..len { out[i] = ab[i] ^ bb[i]; }
+                            }
+                            kfrc_body::Simd128Op::Add8 => lane_op(1, u64::wrapping_add, &mut out),
+                            kfrc_body::Simd128Op::Add16 => lane_op(2, u64::wrapping_add, &mut out),
+                            kfrc_body::Simd128Op::Add32 => lane_op(4, u64::wrapping_add, &mut out),
+                            kfrc_body::Simd128Op::Add64 => lane_op(8, u64::wrapping_add, &mut out),
+                            kfrc_body::Simd128Op::Sub8 => lane_op(1, u64::wrapping_sub, &mut out),
+                            kfrc_body::Simd128Op::Sub16 => lane_op(2, u64::wrapping_sub, &mut out),
+                            kfrc_body::Simd128Op::Sub32 => lane_op(4, u64::wrapping_sub, &mut out),
+                            kfrc_body::Simd128Op::Sub64 => lane_op(8, u64::wrapping_sub, &mut out),
+                            kfrc_body::Simd128Op::CmpEq8 => lane_op(1, |x, y| if x == y { 0xff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpEq16 => lane_op(2, |x, y| if x == y { 0xffff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpEq32 => lane_op(4, |x, y| if x == y { 0xffff_ffff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpEq64 => lane_op(8, |x, y| if x == y { u64::MAX } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpGtS8 => lane_op(1, |x, y| if (x as i8) > (y as i8) { 0xff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpGtS16 => lane_op(2, |x, y| if (x as i16) > (y as i16) { 0xffff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpGtS32 => lane_op(4, |x, y| if (x as i32) > (y as i32) { 0xffff_ffff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpLtS8 => lane_op(1, |x, y| if (x as i8) < (y as i8) { 0xff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpLtS16 => lane_op(2, |x, y| if (x as i16) < (y as i16) { 0xffff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpLtS32 => lane_op(4, |x, y| if (x as i32) < (y as i32) { 0xffff_ffff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpGtU8 => lane_op(1, |x, y| if (x as u8) > (y as u8) { 0xff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::CmpLtU8 => lane_op(1, |x, y| if (x as u8) < (y as u8) { 0xff } else { 0 }, &mut out),
+                            kfrc_body::Simd128Op::MinU8 => lane_op(1, |x, y| u64::from((x as u8).min(y as u8)), &mut out),
+                            kfrc_body::Simd128Op::MaxU8 => lane_op(1, |x, y| u64::from((x as u8).max(y as u8)), &mut out),
+                            kfrc_body::Simd128Op::MinS8 => lane_op(1, |x, y| u64::from((x as i8).min(y as i8) as u8), &mut out),
+                            kfrc_body::Simd128Op::MaxS8 => lane_op(1, |x, y| u64::from((x as i8).max(y as i8) as u8), &mut out),
+                            kfrc_body::Simd128Op::Pshufb => {
+                                for lane in (0..len).step_by(16) {
+                                    for i in 0..16 {
+                                        let ctrl = bb[lane + i];
+                                        out[lane + i] = if (ctrl & 0x80) != 0 {
+                                            0
+                                        } else {
+                                            ab[lane + usize::from(ctrl & 0x0f)]
+                                        };
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::Palignr(imm) => {
+                                let shift = usize::from(imm);
+                                for lane in (0..len).step_by(16) {
+                                    let mut concat = [0u8; 32];
+                                    concat[..16].copy_from_slice(&bb[lane..lane + 16]);
+                                    concat[16..32].copy_from_slice(&ab[lane..lane + 16]);
+                                    for i in 0..16 {
+                                        out[lane + i] = concat.get(shift + i).copied().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::Perm2x128(imm) => {
+                                for (dst_lane, sel) in [(0usize, imm & 0x0f), (16usize, (imm >> 4) & 0x0f)] {
+                                    if (sel & 0x08) != 0 {
+                                        out[dst_lane..dst_lane + 16].fill(0);
+                                    } else {
+                                        let src = match sel & 3 {
+                                            0 => &ab[0..16],
+                                            1 => &ab[16..32],
+                                            2 => &bb[0..16],
+                                            _ => &bb[16..32],
+                                        };
+                                        out[dst_lane..dst_lane + 16].copy_from_slice(src);
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::ShrU16Imm(imm) => {
+                                for off in (0..len).step_by(2) {
+                                    let v = u16::from_le_bytes([ab[off], ab[off + 1]]);
+                                    let r = if imm >= 16 { 0 } else { v >> imm };
+                                    out[off..off + 2].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::Shl16Imm(imm) => {
+                                for off in (0..len).step_by(2) {
+                                    let v = u16::from_le_bytes([ab[off], ab[off + 1]]);
+                                    let r = if imm >= 16 { 0 } else { v << imm };
+                                    out[off..off + 2].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::ShrU32Imm(imm) => {
+                                for off in (0..len).step_by(4) {
+                                    let v = u32::from_le_bytes(ab[off..off + 4].try_into().unwrap());
+                                    let r = if imm >= 32 { 0 } else { v >> imm };
+                                    out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::ShrU64Imm(imm) => {
+                                for off in (0..len).step_by(8) {
+                                    let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                                    let r = if imm >= 64 { 0 } else { v >> imm };
+                                    out[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::Shl32Imm(imm) => {
+                                for off in (0..len).step_by(4) {
+                                    let v = u32::from_le_bytes(ab[off..off + 4].try_into().unwrap());
+                                    let r = if imm >= 32 { 0 } else { v << imm };
+                                    out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::Shl64Imm(imm) => {
+                                for off in (0..len).step_by(8) {
+                                    let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                                    let r = if imm >= 64 { 0 } else { v << imm };
+                                    out[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::ZeroExt128To256 => {
+                                out[0..16].copy_from_slice(&ab[0..16]);
+                                out[16..32].fill(0);
+                            }
+                            kfrc_body::Simd128Op::Extract128(imm) => {
+                                let base = if (imm & 1) == 0 { 0 } else { 16 };
+                                out[0..16].copy_from_slice(&ab[base..base + 16]);
+                                out[16..32].fill(0);
+                            }
+                            kfrc_body::Simd128Op::Insert128(imm) => {
+                                out[0..32].copy_from_slice(&ab[0..32]);
+                                let base = if (imm & 1) == 0 { 0 } else { 16 };
+                                out[base..base + 16].copy_from_slice(&bb[0..16]);
+                            }
+                            kfrc_body::Simd128Op::Pshufd(imm) => {
+                                for lane in (0..len).step_by(16) {
+                                    for dst_dw in 0..4usize {
+                                        let src_dw = usize::from((imm >> (dst_dw * 2)) & 3);
+                                        let d = lane + dst_dw * 4;
+                                        let s = lane + src_dw * 4;
+                                        out[d..d + 4].copy_from_slice(&ab[s..s + 4]);
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::Pslldq(imm) => {
+                                let sh = usize::from(imm).min(16);
+                                for lane in (0..len).step_by(16) {
+                                    for i in sh..16 {
+                                        out[lane + i] = ab[lane + i - sh];
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::Psrldq(imm) => {
+                                let sh = usize::from(imm).min(16);
+                                for lane in (0..len).step_by(16) {
+                                    for i in 0..(16 - sh) {
+                                        out[lane + i] = ab[lane + i + sh];
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::PunpcklQdq => {
+                                for lane in (0..len).step_by(16) {
+                                    out[lane..lane + 8].copy_from_slice(&ab[lane..lane + 8]);
+                                    out[lane + 8..lane + 16].copy_from_slice(&bb[lane..lane + 8]);
+                                }
+                            }
+                            kfrc_body::Simd128Op::PunpckhQdq => {
+                                for lane in (0..len).step_by(16) {
+                                    out[lane..lane + 8].copy_from_slice(&ab[lane + 8..lane + 16]);
+                                    out[lane + 8..lane + 16]
+                                        .copy_from_slice(&bb[lane + 8..lane + 16]);
+                                }
+                            }
+                            kfrc_body::Simd128Op::Pclmul00
+                            | kfrc_body::Simd128Op::Pclmul01
+                            | kfrc_body::Simd128Op::Pclmul10
+                            | kfrc_body::Simd128Op::Pclmul11 => {
+                                let (a_hi, b_hi) = match op {
+                                    kfrc_body::Simd128Op::Pclmul00 => (false, false),
+                                    kfrc_body::Simd128Op::Pclmul01 => (true, false),
+                                    kfrc_body::Simd128Op::Pclmul10 => (false, true),
+                                    _ => (true, true),
+                                };
+                                for lane in (0..len).step_by(16) {
+                                    let ao = lane + if a_hi { 8 } else { 0 };
+                                    let bo = lane + if b_hi { 8 } else { 0 };
+                                    let a = u64::from_le_bytes(ab[ao..ao + 8].try_into().unwrap());
+                                    let b = u64::from_le_bytes(bb[bo..bo + 8].try_into().unwrap());
+                                    let mut prod = 0u128;
+                                    for bit in 0..64 {
+                                        if ((b >> bit) & 1) != 0 {
+                                            prod ^= u128::from(a) << bit;
+                                        }
+                                    }
+                                    out[lane..lane + 16].copy_from_slice(&prod.to_le_bytes());
+                                }
+                            }
+                            other => return Err(format!("unsupported wide eval op {other:?}")),
+                        }
+                        xmms[dx] = out;
                     }
                 }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
