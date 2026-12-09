@@ -8,10 +8,10 @@ mod tests;
 
 pub use self::argfacts::run_module_argfacts;
 pub use self::fastpath::{run_module_fastpath, run_module_fastpath_lir, try_split_fastpath};
-pub use self::ipcp::run_module_ipcp;
+pub use self::ipcp::{IpLattice, run_module_ipcp, run_module_ipsccp};
 
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet};
-use kfrc_body::{CastKind};
+use kfrc_body::CastKind;
 use kfrc_cfg_ir::ir::{
     ConstData, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueFact, ValueId,
     decode_cast,
@@ -22,6 +22,10 @@ pub struct IpcpStats {
     pub const_args_propagated: u32,
     pub sym_args_propagated: u32,
     pub sym_returns_propagated: u32,
+    pub const_returns_propagated: u32,
+    pub pair_words_propagated: u32,
+    pub range_facts_propagated: u32,
+    pub cha_vtable_sets_discovered: u32,
     pub touched_funcs: Vec<String>,
 }
 

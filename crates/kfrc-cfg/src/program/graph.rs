@@ -222,6 +222,8 @@ pub struct ProgramGraph {
     pub roots: HashSet<GlobalSymId>,
     pub asm_refs: AsmRefCoverage,
     pub opaque_pins: HashSet<GlobalSymId>,
+    /// Pillar 7 closed-world CHA table (Backend v3 M3; enforces `LtoScope` degradation).
+    pub cha_table: kfrc_cfg_ir::ClosedChaTable,
 }
 
 impl ProgramGraph {
@@ -834,4 +836,87 @@ pub fn alpha_rename_unit_locals(
     }
 
     Ok(rename_map)
+}
+
+impl ProgramGraph {
+    /// Run whole-program lightweight IPSCCP (`IpLattice`) + Pillar 7 `ClosedChaTable`
+    /// devirtualization directly across all live S-IR nodes in `self` (`Backend v3` M3).
+    ///
+    /// Strictly respects `self.cha_table.scope` (`WholeProgramFat` / `ThinImport` / `SingleCrate`)
+    /// and protects roots, exported globals, and `ADDR_TAKEN` symbols from closed-world parameter
+    /// specialization.
+    pub fn run_ipsccp_and_cha(&mut self) -> (crate::opt::module_opt::IpcpStats, crate::opt::devirt::DevirtStats) {
+        let mut s_irs: HashMap<String, Function> = HashMap::default();
+        let mut internal_symbols: HashSet<String> = HashSet::default();
+        let mut address_taken: HashSet<String> = HashSet::default();
+        let mut root_symbols = std::collections::BTreeSet::new();
+        let mut module_data: HashMap<String, DataObject> = HashMap::default();
+        let mut sym_to_id: HashMap<String, GlobalSymId> = HashMap::default();
+
+        for node in &mut self.nodes {
+            if self.roots.contains(&node.id) {
+                root_symbols.insert(node.name.clone());
+            }
+            if node.flags.has(SymbolFlags::ADDR_TAKEN) {
+                address_taken.insert(node.name.clone());
+            }
+            match &mut node.kind {
+                SymbolKind::Data(obj) => {
+                    module_data.insert(node.name.clone(), obj.clone());
+                }
+                SymbolKind::Func(fnode) => {
+                    if matches!(node.linkage, SymbolLinkage::Local)
+                        || (self.cha_table.scope.is_closed_world()
+                            && node.flags.has(SymbolFlags::RUST_PRIVATE)
+                            && !self.roots.contains(&node.id))
+                    {
+                        internal_symbols.insert(node.name.clone());
+                    }
+                    if matches!(fnode.stage, FuncStage::Sir(_)) {
+                        let placeholder = FuncStage::Dropped;
+                        if let FuncStage::Sir(sir) = std::mem::replace(&mut fnode.stage, placeholder)
+                        {
+                            sym_to_id.insert(node.name.clone(), node.id);
+                            s_irs.insert(node.name.clone(), sir.into_inner());
+                        }
+                    }
+                }
+                SymbolKind::Runtime(_) | SymbolKind::Extern => {}
+            }
+        }
+
+        let scope = self.cha_table.scope;
+        let data_ref = (!module_data.is_empty()).then_some(&module_data);
+        let ipcp_stats = crate::opt::module_opt::run_module_ipsccp(
+            &mut s_irs,
+            &internal_symbols,
+            &address_taken,
+            Some(&root_symbols),
+            data_ref,
+            Some(&mut self.cha_table),
+            scope,
+        );
+
+        let mut total_devirt = crate::opt::devirt::DevirtStats::default();
+        let cha_opt = (!self.cha_table.is_empty()).then_some(&self.cha_table);
+        for func in s_irs.values_mut() {
+            let dv = crate::opt::devirt::run_devirt_with_cha(func, data_ref, cha_opt);
+            total_devirt.calls_devirtualized += dv.calls_devirtualized;
+            total_devirt.calls_pruned_uninhabited += dv.calls_pruned_uninhabited;
+            total_devirt.calls_speculated += dv.calls_speculated;
+            total_devirt.vtable_loads_folded += dv.vtable_loads_folded;
+            total_devirt.uniform_params_replaced += dv.uniform_params_replaced;
+        }
+
+        for (name, func) in s_irs {
+            if let Some(&id) = sym_to_id.get(&name)
+                && let SymbolKind::Func(fnode) = &mut self.nodes[id.index()].kind
+            {
+                fnode.summary = Some(FunctionSummary::compute(&func));
+                fnode.stage = FuncStage::Sir(SirFunction::new(func));
+            }
+        }
+
+        (ipcp_stats, total_devirt)
+    }
 }

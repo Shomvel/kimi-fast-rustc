@@ -75,6 +75,8 @@ pub struct CratePipelineInput {
     /// Pillar 1 (`LazyMonoGraph`): generic instantiations proven cold-only by the frontend
     /// (direct `CompileTier::Tier0Cold` seeds for call-graph tier propagation).
     pub lazy_cold_only_symbols: HashSet<String>,
+    /// Pillar 7 (`ClosedChaTable`) + 3-state `LtoScope` degradation table (`Backend v3` M3).
+    pub cha_table: crate::ClosedChaTable,
     pub optimize: bool,
     pub inline: bool,
     pub pre_opt: bool,
@@ -502,6 +504,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         freeze_private_statics,
         freeze_pinned_statics,
         lazy_cold_only_symbols,
+        mut cha_table,
         optimize,
         inline,
         pre_opt,
@@ -744,12 +747,15 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     if optimize {
         let mut mod_opt_touched: HashSet<String> = HashSet::default();
         if !pass_env.is_disabled("devirt") {
+            let cha_opt = (!cha_table.is_empty()).then_some(&cha_table);
             for (sym, func) in &mut s_irs {
                 if import_only_symbols.contains(sym) {
                     continue;
                 }
-                let dv = crate::opt::devirt::run_devirt(func, all_data_ref);
+                let dv = crate::opt::devirt::run_devirt_with_cha(func, all_data_ref, cha_opt);
                 if dv.calls_devirtualized > 0
+                    || dv.calls_pruned_uninhabited > 0
+                    || dv.calls_speculated > 0
                     || dv.vtable_loads_folded > 0
                     || dv.uniform_params_replaced > 0
                 {
@@ -758,16 +764,22 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             }
         }
         if !pass_env.is_disabled("ipcp") {
-            let st = crate::opt::module_opt::run_module_ipcp(
+            let scope = cha_table.scope;
+            let st = crate::opt::module_opt::run_module_ipsccp(
                 &mut s_irs,
                 &internal_symbols,
                 &address_taken,
+                Some(&root_symbols),
+                all_data_ref,
+                Some(&mut cha_table),
+                scope,
             );
+            let cha_opt = (!cha_table.is_empty()).then_some(&cha_table);
             for sym in st.touched_funcs {
                 if !pass_env.is_disabled("devirt")
                     && let Some(func) = s_irs.get_mut(&sym)
                 {
-                    let _ = crate::opt::devirt::run_devirt(func, all_data_ref);
+                    let _ = crate::opt::devirt::run_devirt_with_cha(func, all_data_ref, cha_opt);
                 }
                 mod_opt_touched.insert(sym);
             }
@@ -895,6 +907,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let shared_hint_inline = Arc::new(hint_inline_symbols);
     let shared_target_features = Arc::new(target_feature_masks);
     let shared_caller_counts = Arc::new(final_caller_counts);
+    let shared_cha = Arc::new(cha_table);
     let opt_cfg = OptConfig {
         optimize,
         inline,
@@ -927,6 +940,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             let shared_hint_inline = shared_hint_inline.clone();
             let shared_target_features = shared_target_features.clone();
             let shared_caller_counts = shared_caller_counts.clone();
+            let shared_cha = shared_cha.clone();
             move |(sym, owned_func)| {
                 let provider = MapCalleeProvider {
                     bodies: &shared_irs,
@@ -941,7 +955,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 let func = owned_func.unwrap_or_else(|| shared_irs[&sym].clone());
                 let is_internal = shared_internal.contains(&sym);
                 let is_addr_taken = shared_addr.contains(&sym);
-                let (lowered, inlined) = crate::optimize_and_lower_prepared_function(
+                let cha_opt = (!shared_cha.is_empty()).then_some(shared_cha.as_ref());
+                let (lowered, inlined) = crate::optimize_and_lower_prepared_function_with_cha(
                     func,
                     &provider,
                     &shared_sums,
@@ -949,6 +964,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     is_addr_taken,
                     pre_opt,
                     opt_cfg,
+                    cha_opt,
                 )
                 .map_err(|e| format!("{sym}: {e}"))?;
                 Ok::<_, String>((sym, lowered, inlined))

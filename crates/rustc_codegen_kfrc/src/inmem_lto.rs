@@ -543,6 +543,7 @@ pub(crate) fn materialize_deferred_unit(
             freeze_private_statics: HashSet::default(),
             freeze_pinned_statics: HashSet::default(),
             lazy_cold_only_symbols: HashSet::default(),
+            cha_table: kfrc_cfg::ClosedChaTable::default(),
             optimize: true,
             inline: true,
             pre_opt: true,

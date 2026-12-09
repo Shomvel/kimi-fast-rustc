@@ -350,6 +350,7 @@ fn test_v3_m2_ipra_bottom_up_shrinks_caller_clobber_and_preserves_regs() {
             freeze_private_statics: HashSet::default(),
             freeze_pinned_statics: HashSet::default(),
             lazy_cold_only_symbols: HashSet::default(),
+            cha_table: kfrc_cfg::ClosedChaTable::default(),
             optimize: true,
             inline: true,
             pre_opt: false,

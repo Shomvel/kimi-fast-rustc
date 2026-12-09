@@ -1028,6 +1028,7 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
             freeze_private_statics: HashSet::default(),
             freeze_pinned_statics: HashSet::default(),
             lazy_cold_only_symbols: lazy_cold,
+            cha_table: kfrc_cfg::ClosedChaTable::default(),
             optimize: true,
             inline: true,
             pre_opt: false,
