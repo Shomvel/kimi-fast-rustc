@@ -13,6 +13,8 @@
 //! Strict alias/memory-window safety and a profitability cost model ensure SLP only fires
 //! when vectorization is 100% sound and strictly reduces instruction count.
 
+pub(crate) mod recurrence;
+
 use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, SizeAlign, TypeOracle, TypeShape};

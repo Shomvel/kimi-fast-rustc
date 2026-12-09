@@ -10,6 +10,7 @@
 //! 4. `LirFunction::try_seal`: unconditional L-IR verification & sealing gate (L49).
 
 pub mod abi_lower;
+mod checked_tuple;
 pub mod post_lir;
 
 use kfrc_body::fx_hash::HashMap;

@@ -1,0 +1,262 @@
+//! Write the initialized fields of a return value at its final destination.
+//! After ABI normalization the hidden first parameter is the result address.
+
+use super::*;
+
+pub(super) fn forward_return_stores(f: &mut Function) -> bool {
+    let Some(si) = f.slots.iter().position(|slot| slot.is_indirect_ret) else {
+        return false;
+    };
+    let slot = SlotId(si as u32);
+    if f.is_slot_retired(slot) {
+        return false;
+    }
+    let Some(&dst) = f.param_values.first() else {
+        return false;
+    };
+    let TypeShape::PlaceAddress { pointee } = f.types.shape(f.return_ty) else {
+        return false;
+    };
+    if f.ty(dst) != f.return_ty
+        || *pointee != f.slots[si].ty
+        || f.abi.ret != kfrc_body::PassMode::Direct
+    {
+        return false;
+    }
+
+    let is_addr = |v: ValueId| {
+        if !v.is_valid() {
+            return false;
+        }
+        let rec = f.inst(v);
+        rec.op == Opcode::SlotAddr && rec.aux == slot.0
+    };
+    let mut matched = None;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) {
+            continue;
+        }
+        for &v in &b.insts {
+            let r = f.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            match r.op {
+                Opcode::Const | Opcode::SlotAddr => {}
+                Opcode::StorageLive | Opcode::StorageDead if r.aux != slot.0 => {}
+                Opcode::CopyBytes if matched.is_none() => {
+                    let args = f.extra_slice(r.a, r.b);
+                    if args.len() != 3
+                        || ValueId(args[0]) != dst
+                        || !is_addr(ValueId(args[1]))
+                        || const_copy_bytes(f, r) != Some(u64::from(f.slots[si].size))
+                    {
+                        return false;
+                    }
+                    matched = Some((BlockId(bi as u32), v));
+                }
+                _ => return false,
+            }
+        }
+    }
+    let Some((exit, copy)) = matched else {
+        return false;
+    };
+
+    // The slot cannot escape or be observed except by the final copy. Every
+    // construction block jumps straight to that copy. Delay its stores until
+    // after *all* original computations, including possible reads and traps.
+    let mut writes = Vec::new();
+    let mut addresses = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if matches!(b.term, Terminator::Return(Some(v)) if is_addr(v))
+            || matches!(b.term, Terminator::Branch { cond: v, .. } | Terminator::Switch { discriminant: v, .. } if is_addr(v))
+        {
+            return false;
+        }
+        let mut escapes = false;
+        b.term
+            .for_each_target(|t| escapes |= f.edge_arg_slice(t.args).iter().copied().any(is_addr));
+        if escapes {
+            return false;
+        }
+        let mut block_writes = Vec::new();
+        for &v in &b.insts {
+            let r = f.inst(v);
+            if r.is_dead() || v == copy {
+                continue;
+            }
+            if is_addr(v) {
+                addresses.push(v);
+            } else if r.op == Opcode::Store && is_addr(ValueId(r.a)) {
+                if is_addr(ValueId(r.b))
+                    || !matches!(b.term, Terminator::Goto(t) if t.block == exit)
+                {
+                    return false;
+                }
+                let Some(sa) = f.types.size_align(f.ty(ValueId(r.b))) else {
+                    return false;
+                };
+                if !matches!(sa.size, 1 | 2 | 4 | 8)
+                    || u64::from(r.aux) + sa.size > u64::from(f.slots[si].size)
+                {
+                    return false;
+                }
+                block_writes.push(v);
+            } else {
+                f.for_each_operand(v, |op| escapes |= is_addr(op));
+                if escapes {
+                    return false;
+                }
+            }
+        }
+        // A lifetime restart between stores can discard their contents.
+        if !block_writes.is_empty() {
+            if b.insts.iter().any(|&v| {
+                let r = f.inst(v);
+                !r.is_dead()
+                    && matches!(r.op, Opcode::StorageLive | Opcode::StorageDead)
+                    && r.aux == slot.0
+            }) {
+                return false;
+            }
+            writes.push((bi, block_writes));
+        }
+    }
+    if writes.is_empty() {
+        return false;
+    }
+    for (bi, stores) in writes {
+        let alias = f.ptr_access_alias(dst);
+        for &v in &stores {
+            let r = f.inst_mut(v);
+            r.a = dst.0;
+            r.alias = alias;
+        }
+        let mut iter = stores.iter().peekable();
+        f.blocks[bi].insts.retain(|v| {
+            if iter.peek() == Some(&v) {
+                iter.next();
+                false
+            } else {
+                true
+            }
+        });
+        f.blocks[bi].insts.extend(stores);
+    }
+    for v in addresses {
+        f.inst_mut(v).mark_dead();
+    }
+    f.inst_mut(copy).mark_dead();
+    f.retire_slot_and_erase_markers(slot);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
+    use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
+    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32, StackSlotDecl};
+
+    #[test]
+    fn caller_memory_is_read_before_construction_is_committed() {
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let record = types.intern(
+            TypeShape::Adt {
+                name: "TwoWords".into(),
+            },
+            Some(SizeAlign { size: 16, align: 8 }),
+        );
+        let ptr = types.intern(
+            TypeShape::PlaceAddress { pointee: record },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("construct", abi, ptr, types);
+        let dst = f.add_param(ptr, ValueFact::NonNull, 16);
+        let build = f.new_block();
+        let ret = f.new_block();
+        let local = AliasDomain::local(0);
+        let slot = f.add_slot(StackSlotDecl {
+            ty: record,
+            size: 16,
+            align: 8,
+            alias: local,
+            is_indirect_ret: true,
+        });
+        let addr = f.append_inst(
+            build,
+            InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
+            ptr,
+            ValueFact::NonNull,
+        );
+        let cid = f.add_const(ConstData::Scalar(16));
+        let n = f.append_inst(
+            build,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+            word,
+            ValueFact::Const(16),
+        );
+        f.append_inst(
+            build,
+            InstRec::new(Opcode::Store, local, 0, addr.0, n.0),
+            word,
+            ValueFact::Unknown,
+        );
+        let old = f.append_inst(
+            build,
+            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
+            word,
+            ValueFact::Unknown,
+        );
+        f.append_inst(
+            build,
+            InstRec::new(Opcode::Store, local, 8, addr.0, old.0),
+            word,
+            ValueFact::Unknown,
+        );
+        f.blocks[build.index()].term = Terminator::Goto(JumpTarget {
+            block: ret,
+            args: RangeU32::EMPTY,
+        });
+        let (a, b) = f.push_extra(&[dst.0, addr.0, n.0]);
+        f.append_inst(
+            ret,
+            InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, a, b),
+            word,
+            ValueFact::Unknown,
+        );
+        f.blocks[ret.index()].term = Terminator::Return(Some(dst));
+
+        let mut observed = f.clone();
+        observed.inst_mut(old).a = addr.0;
+        assert!(
+            !forward_return_stores(&mut observed),
+            "a read of the scratch must see its previous write"
+        );
+        let run = |func: &Function| {
+            let mut mem = Memory::new();
+            let p = mem.alloc(16, 8);
+            mem.write_u64(p, 0x1122334455667788).unwrap();
+            eval_function_with_memory(func, &[EvalValue::Scalar(p)], &HashMap::default(), &mut mem)
+                .unwrap();
+            (mem.read_u64(p).unwrap(), mem.read_u64(p + 8).unwrap())
+        };
+        let expected = run(&f);
+        assert_eq!(expected, (16, 0x1122334455667788));
+        assert!(forward_return_stores(&mut f));
+        assert_eq!(run(&f), expected);
+    }
+}

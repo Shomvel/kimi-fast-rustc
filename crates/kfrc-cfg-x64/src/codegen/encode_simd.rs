@@ -389,6 +389,8 @@ pub(super) fn emit_simd128_xmm(
             }
             bytes.push(imm);
         }
+        Simd128Op::UnpackLo8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x60], 0x60, false),
+        Simd128Op::UnpackLo16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x61], 0x61, false),
         Simd128Op::PunpcklQdq => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x6C], 0x6C, false),
         Simd128Op::PunpckhQdq => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x6D], 0x6D, false),
         Simd128Op::ScalarToVecZero | Simd128Op::ExtractLane0 => {
@@ -718,6 +720,8 @@ pub(super) fn emit_simd_wide_xmm(
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x73, 3, dst, lhs);
             bytes.push(imm);
         }
+        Simd128Op::UnpackLo8 => emit_256(1, 1, 0, 1, 0x60),
+        Simd128Op::UnpackLo16 => emit_256(1, 1, 0, 1, 0x61),
         Simd128Op::PunpcklQdq => emit_256(1, 1, 0, 1, 0x6C),
         Simd128Op::PunpckhQdq => emit_256(1, 1, 0, 1, 0x6D),
         _ => panic!("illegal 256-bit SimdWide op reached x86-64 encoder: {op:?}"),

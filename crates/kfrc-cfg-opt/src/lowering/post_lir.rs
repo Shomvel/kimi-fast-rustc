@@ -532,6 +532,10 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Step 3: `fsched` — unconditional `sink_constants` (even at `-O0`, including hot→cold sinking),
     // plus `optimize`-gated `sink_increments` + critical-path list scheduling.
     let env = PassEnv::get();
+    // Widen related loop-carried lanes exposed by ABI lowering and CFG cleanup.
+    if optimize && !env.is_disabled("slp") && crate::slp::recurrence::run(func) {
+        lir_cleanup(func);
+    }
     crate::fsched::run_sink_constants(func);
     if optimize && !env.is_disabled("fsched") {
         crate::fsched::run_fsched_post_sink(func);

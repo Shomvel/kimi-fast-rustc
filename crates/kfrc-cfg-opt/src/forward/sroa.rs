@@ -149,6 +149,56 @@ fn collect_pure_simd_leaves(
     }
 }
 
+/// MIR can write a fieldless enum through its signed integer tag but read it as
+/// the enum followed by an integer cast. Give mem2reg the same access type on
+/// both sides. Only change the load when its entire representation is the tag
+/// and the cast is the only observer of that representation.
+fn normalize_tag_reads(func: &mut Function) {
+    let mut candidates = Vec::new();
+    for block in &func.blocks {
+        for &v in &block.insts {
+            let cast = func.inst(v);
+            if cast.is_dead()
+                || cast.op != Opcode::Cast
+                || decode_cast(cast.aux) != CastKind::IntToInt
+            {
+                continue;
+            }
+            let src = ValueId(cast.a);
+            let load = func.inst(src);
+            if load.op != Opcode::Load || load.is_pinned() || !load.alias.is_local() {
+                continue;
+            }
+            let enum_ty = func.ty(src);
+            if let Some(layout) = func.types.enum_layout(enum_ty)
+                && matches!(layout.encoding, kfrc_body::TagEncoding::Direct { .. })
+                && let Some(tag) = layout.tag
+                && tag.offset == 0
+                && tag.ty == func.ty(v)
+                && matches!(func.types.shape(tag.ty), TypeShape::Int { .. })
+                && let (Some(a), Some(b)) = (
+                    func.types.size_align(enum_ty),
+                    func.types.size_align(tag.ty),
+                )
+                && a.size == b.size
+                && a.size <= 8
+            {
+                candidates.push((v, src, tag.ty));
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        func.recompute_uses();
+        for (cast, load, tag_ty) in candidates {
+            if func.inst(load).uses == 1 {
+                func.set_ty(load, tag_ty);
+                func.set_fact(load, ValueFact::Unknown);
+                *func.inst_mut(cast) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, load.0, 0);
+            }
+        }
+    }
+}
+
 /// Full Field-Level SROA + CopyBytes/Pair Splitting + Multi-Store SSA Mem2Reg + Dead-Slot DSE
 /// for unescaped `Local` slots!
 /// Promotes both whole scalar slots (`char`/`u32`, pointers, loop vars) AND disjoint constant-offset
@@ -158,6 +208,7 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
+    normalize_tag_reads(func);
     for _pass in 0..5 {
         let split = sroa_split_slot_copies_and_pairs(func, stats);
         let promoted = promote_local_slots_once(func, stats);

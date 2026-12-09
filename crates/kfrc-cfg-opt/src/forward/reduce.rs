@@ -1755,8 +1755,33 @@ pub(super) fn reduce_single_inst(
                 let mut found_const: Option<u64> = None;
                 let mut found_same_size: Option<ValueId> = None;
                 let mut found_wider: Option<(ValueId, u32)> = None;
+                let mut checked_result = None;
                 for (ckey, cached) in mem_cache.iter() {
                     if ckey.base == norm_base && ckey.offset <= norm_off {
+                        // A load of the arithmetic field from a cached overflow tuple
+                        // only needs the wrapping result. Leave the tuple and any flag
+                        // consumers intact; DCE removes them if this was the last use.
+                        let checked = out.inst(cached.val);
+                        if checked.op == Opcode::CheckedBinOp
+                            && out.ty(ValueId(checked.a)) == ty
+                            && out.ty(ValueId(checked.b)) == ty
+                            && let Some(field) = out.types.field(out.ty(cached.val), None, 0)
+                            && field.ty == ty
+                            && u64::from(norm_off - ckey.offset) == field.offset
+                        {
+                            let op = match decode_binop(checked.aux) {
+                                BinaryOp::AddWithOverflow => Some(BinaryOp::Add),
+                                BinaryOp::SubWithOverflow => Some(BinaryOp::Sub),
+                                BinaryOp::MulWithOverflow => Some(BinaryOp::Mul),
+                                _ => None,
+                            };
+                            if let Some(op) = op {
+                                checked_result = Some(InstRec::binop(
+                                    op, checked.is_signed(), checked.a, checked.b,
+                                ));
+                                break;
+                            }
+                        }
                         let c_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, TyId(ckey.ty));
                         if ckey.offset == norm_off
                             && c_bytes == load_bytes
@@ -1805,6 +1830,10 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                     }
+                }
+                if let Some(rec) = checked_result {
+                    stats.loads_forwarded += 1;
+                    return emit_gvn_inst(out, bb, rec, ty, ValueFact::Unknown, gvn, stats);
                 }
                 if let Some(val) = found_const {
                     stats.loads_forwarded += 1;

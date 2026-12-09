@@ -1532,6 +1532,18 @@ fn eval_simd_op(
             }
             res
         }
+        Simd128Op::UnpackLo8 | Simd128Op::UnpackLo16 => {
+            let width = if sop == Simd128Op::UnpackLo8 { 1 } else { 2 };
+            let mut res = vec![0u8; width_bytes];
+            for lane in (0..width_bytes).step_by(16) {
+                for i in (0..8).step_by(width) {
+                    let dst = lane + 2 * i;
+                    res[dst..dst+width].copy_from_slice(&ab[lane+i..lane+i+width]);
+                    res[dst+width..dst+2*width].copy_from_slice(&bb[lane+i..lane+i+width]);
+                }
+            }
+            res
+        }
         Simd128Op::PunpcklQdq => {
             let mut res = vec![0u8; width_bytes];
             for lane_base in (0..width_bytes).step_by(16) {

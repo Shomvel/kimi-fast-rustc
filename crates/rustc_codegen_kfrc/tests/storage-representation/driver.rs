@@ -1,4 +1,7 @@
-use storage_representation::*;
+use storage_representation::{
+    checked_range, forward_parameter, forward_raw, forward_result, mixed_width, overlapping_copy,
+    partial_copy, raw_snapshot, signed_order_tag,
+};
 
 fn bytes(words: [u64; 2]) -> [u8; 16] {
     let mut result = [0; 16];
@@ -7,9 +10,67 @@ fn bytes(words: [u64; 2]) -> [u8; 16] {
     result
 }
 
+fn checked_storage_matrix() {
+    macro_rules! check {
+        ($(($module:ident, $ty:ident)),*) => {$(
+            for a in [$ty::MIN, $ty::MAX, 0, 1, 7, 17, 0x55u8 as $ty] {
+                for b in [$ty::MIN, $ty::MAX, 0, 1, 3, 17, 0xaau8 as $ty] {
+                    for (store, expected) in [
+                        (storage_representation::$module::add as fn(&mut ($ty, bool), $ty, $ty), a.overflowing_add(b)),
+                        (storage_representation::$module::sub, a.overflowing_sub(b)),
+                        (storage_representation::$module::mul, a.overflowing_mul(b)),
+                    ] {
+                        let mut out = (0, !expected.1);
+                        store(&mut out, a, b);
+                        // Check the raw byte, including noncanonical values, without
+                        // interpreting a potentially miscompiled flag as a Rust bool.
+                        let flag = unsafe { (&raw const out.1).cast::<u8>().read() };
+                        assert_eq!((out.0, flag), (expected.0, u8::from(expected.1)));
+                    }
+                }
+            }
+        )*};
+    }
+    check!(
+        (i8_ops, i8),
+        (u8_ops, u8),
+        (i16_ops, i16),
+        (u16_ops, u16),
+        (i32_ops, i32),
+        (u32_ops, u32),
+        (i64_ops, i64),
+        (u64_ops, u64)
+    );
+}
+
 fn main() {
+    checked_storage_matrix();
     let mut state = 0x0123_4567_89ab_cdefu64;
     let mut checksum = 0u64;
+    for key in [0, 1, 10, 11, 17, u32::MAX] {
+        let expected = if key < 1 {
+            -1
+        } else if key > 10 {
+            1
+        } else {
+            0
+        };
+        assert_eq!(signed_order_tag(key, 1, 10), expected);
+    }
+    for start in [i32::MIN, -9, 0, 7, i32::MAX] {
+        for step in [i32::MIN, -1, 0, i32::MAX] {
+            for count in [0, 1, 2, 5, 37] {
+                let (mut a, mut overflow) = (17i32, false);
+                for _ in 0..count {
+                    let wide = i64::from(a) + i64::from(start);
+                    overflow |= i32::try_from(wide).is_err();
+                    a = wide as i32;
+                }
+                let b = (-31i64 - i64::from(step) * i64::from(count)) as i32;
+                assert_eq!(checked_range(start, step, count), (a, overflow, b));
+            }
+        }
+    }
     for _ in 0..4096 {
         state ^= state << 13;
         state ^= state >> 7;
