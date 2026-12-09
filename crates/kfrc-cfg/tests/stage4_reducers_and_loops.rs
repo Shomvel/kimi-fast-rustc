@@ -824,3 +824,40 @@ fn test_stage4_pre_opt_fast_tight_unroll_clears_has_loops_within_thin_limit() {
         .unwrap();
     assert_eq!(got, 106);
 }
+
+#[test]
+fn forward_keeps_a_loop_entry_reached_from_a_later_predecessor() {
+    let (types, _, boolean, _, _, _) = make_types();
+    let abi = FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false };
+    let mut f = Function::new("two_entries", abi, boolean, types);
+    let entry = f.new_block();
+    let head = f.new_block();
+    let other_entry = f.new_block();
+    let exit = f.new_block();
+    let ready = f.add_block_param(head, boolean);
+    let mut constant = |value: u64| {
+        let c = f.add_const(ConstData::Scalar(u128::from(value)));
+        f.append_inst(entry, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                      boolean, ValueFact::Const(value))
+    };
+    let no = constant(0);
+    let yes = constant(1);
+    let init = f.push_edge_args(&[no]);
+    let next = f.push_edge_args(&[yes]);
+    let jump = |block| JumpTarget { block, args: RangeU32::EMPTY };
+    // Folding the first edge to head leaves other_entry as the only initial
+    // path to head, even though the forward traversal processes head first.
+    f.set_term(entry, Terminator::Branch {
+        cond: no, then_target: JumpTarget { block: head, args: init }, else_target: jump(other_entry),
+    });
+    f.set_term(head, Terminator::Branch {
+        cond: ready, then_target: jump(exit), else_target: jump(other_entry),
+    });
+    f.set_term(other_entry, Terminator::Goto(JumpTarget { block: head, args: next }));
+    f.set_term(exit, Terminator::Return(Some(ready)));
+    f.analyze_cfg_and_escapes();
+    let eval = |f: &Function| eval_function(f, &[], &HashMap::default()).unwrap().value.as_u64().unwrap();
+    assert_eq!(eval(&f), 1);
+    let (reduced, _) = fused_forward_reduce(f, None, &NoCallees, false);
+    assert_eq!(eval(&reduced), 1);
+}

@@ -372,7 +372,17 @@ pub fn fused_forward_reduce(
         let Some(start_bb) = block_map[old_bb.index()] else {
             continue;
         };
-        if !reachable[old_bb.index()]
+        // In a multiple-entry loop, a predecessor later in RPO may be the
+        // first live path into this block. A natural backedge cannot be:
+        // reaching its source already requires passing through this header.
+        let my_rpo = dom.rpo_pos[old_bb.index()];
+        let can_still_reach = !reachable[old_bb.index()]
+            && input_preds[old_bb.index()].iter().any(|&p| {
+                block_map[p.index()].is_some()
+                    && dom.rpo_pos[p.index()] > my_rpo
+                    && !dom.dominates(old_bb, p)
+            });
+        if (!reachable[old_bb.index()] && !can_still_reach)
             || (old_bb != BlockId(0)
                 && dom.idom[old_bb.index()].is_valid()
                 && aborted_old_block[dom.idom[old_bb.index()].index()])
@@ -409,7 +419,6 @@ pub fn fused_forward_reduce(
         // Cross-block alias-domain memory cache & single-predecessor edge refinement!
         // Forward predecessors must have emitted a live folded edge to `old_bb`; back-edges
         // (not yet visited in RPO) are conservatively kept live.
-        let my_rpo = dom.rpo_pos[old_bb.index()];
         let reachable_preds: Vec<BlockId> = input_preds[old_bb.index()]
             .iter()
             .copied()
@@ -423,6 +432,7 @@ pub fn fused_forward_reduce(
             })
             .collect();
         let mut mem_cache: HashMap<MemLocKey, CachedMemVal> = if reachable_preds.len() == 1
+            && dom.rpo_pos[reachable_preds[0].index()] < my_rpo
             && let Some(p_new) = block_map[reachable_preds[0].index()]
             && p_new.index() < mem_by_block.len()
         {
