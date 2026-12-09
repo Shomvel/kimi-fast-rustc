@@ -1,130 +1,151 @@
-# `backend v3` 物理三层后端管线规范（参考 V8 Sparkplug / Maglev / Turboshaft）
+# `backend v3` 物理三层后端管线规范（参考 V8 Sparkplug / Maglev / Turboshaft + `Shomvel/rustc` Pillar 1/2/4/6）
 
-本文档定义 `kfrc` 后端如何从 `cfg v2` 的“单通道调轮数”升级为**端到端物理三层管线（`Tier0Cold` / `Tier1Warm` / `Tier2Hot`）**，将 50%+ 冷函数与胶水代码的编译代价与代码体积压至极限，从而同时解锁 **~0.5× 编译时间**、**~0.5×–0.65× `.text` 体积**与 **Tier 2 极致优化预算**。
+> 返回总览：[Backend v3 架构总览](README.md) · 前置文档：[`Shomvel/rustc` Co-Design 接线协议](rustc-codesign.md)
+
+本文档定义 `kfrc` 后端如何从 `cfg v2` 的“单通道调轮数”升级为**端到端物理三层管线（`Tier0Cold` / `Tier1Warm` / `Tier2Hot`）**，并与 `Shomvel/rustc` 的 **Pillar 1（`LazyMonoGraph`）、Pillar 2（`ColdPreserveMost` / `WideMultiRegReturn`）、Pillar 4（`ShapeErasureTable`）、Pillar 6（`-Z kfrc-no-unwind-mir`）** 深度协同，在保持链接器 `--gc-sections` 与 Unwind/CFI 合法性的前提下，压缩冷路径编译耗时与 `.text` 体积。
 
 ---
 
-## 1. 现状审计：为什么 `cfg v2` 的分层还不够彻底？
+## 1. 现状审计：为什么 `cfg v2` 的分层与体积控制还不够彻底？
 
-检查当前 `feat/cfg-v2` 代码库可见两处明显的分层断层：
+检查当前 `feat/cfg-v2` 代码库可见三处明显断层：
 
 1. **中端假分层（[crates/kfrc-cfg-opt/src/lib.rs](../../../crates/kfrc-cfg-opt/src/lib.rs)）**：
    - `classify_opt_tier` 已区分 `OptTier::{ColdGlue, Standard, HotCompute}`，但仅影响 `max_forward_rounds`（1 / 3 / N）。
-   - 即便函数被判定为 `ColdGlue`（如 `core::fmt::Display::fmt`、错误构造函数、drop 慢路径），依然必须跑完：`analyze_cfg_and_escapes` → `early_sroa` → `solve_combined_lattice` → `fused_forward_reduce`（双缓冲全图拷贝 + GVN + `MemCache` + `InlinePolicy` 扫描）→ `devirt` → `memcpyopt` → `abi_lower` → `post_lir`（含 `fsched`）。
+   - 即便函数被判定为 `ColdGlue`（如 `Display::fmt`、错误构造、drop 慢路径），依然必须跑完 `analyze_cfg_and_escapes` → `early_sroa` → `solve_combined_lattice` → `fused_forward_reduce` → `devirt` → `memcpyopt` → `abi_lower` → `post_lir`（含 `fsched`）。
 2. **后端零分层（[crates/kfrc-cfg-x64/src/lib.rs](../../../crates/kfrc-cfg-x64/src/lib.rs)）**：
-   - `lower_to_x86_64` 对所有函数一视同仁执行完整 `select_instructions` → `ra_bridge::to_ra_func` → `Wimmer` SSA 树扫描寄存器分配（活跃区间构造 + 溢出槽着色 + `GapResolver`）→ 全套 `post_ra` peepholes → 编码。
-   - 对 300 条指令的 `Debug::fmt` 或 panic formatter 运行 Wimmer 全量活跃分析与多轮 `post_ra`，既消耗大量编译 CPU，又因缺乏函数级 outlining 产生膨胀的冷机器码。
+   - `lower_to_x86_64` 对所有函数一视同仁执行完整 `select_instructions` → `ra_bridge::to_ra_func` → `Wimmer` SSA 活跃区间构造与着色 → 全套 `post_ra` peepholes → 编码。
+3. **泛型去重时机过晚 & `summary/merge.rs` 存在吞吐瓶颈**：
+   - `Shomvel/rustc` 已实现 Pillar 4 `ShapeErasureTable`（预单态化擦除），但 `cfg_backend.rs` 尚未接入，所有重复泛型仍先做完 MIR 转换再进后端；
+   - [crates/kfrc-cfg-ir/src/summary/merge.rs](../../../crates/kfrc-cfg-ir/src/summary/merge.rs) 虽已具备基础参数化合并（`HoleValue::{Scalar, SymAddr, Symbol}` + `CanonView` + rodata descriptor），但受限于 `abi_arg_regs <= 6`、单 crate 作用域以及未剥离冷路径 `Location`/行号差异等原因，在 Top-50/Ripgrep 上的 `.text` 压缩率远未打满。
 
 ---
 
-## 2. `CompileTier` 统一分级协议（`kfrc-cfg-ir` + `kfrc-cfg::program`）
+## 2. `CompileTier` 统一分级协议（`kfrc-cfg-ir` + `kfrc-cfg::program` + Pillar 1/4）
 
-在 `kfrc-cfg-ir::ir::Function` 新增持久化字段 `pub compile_tier: CompileTier`，由 `ProgramGraph` 在模块级分析阶段统一赋值，取代当前 `kfrc-cfg-opt` 内部临时推导的 `OptTier` 与 `FuncTier` 两套分裂枚举：
+在 `kfrc-cfg-ir::ir::Function` 新增持久化字段 `pub compile_tier: CompileTier`，由 `ProgramGraph` 统一赋值，取代当前 `kfrc-cfg-opt` 内部分裂的 `OptTier` 与 `FuncTier`：
 
 ```rust
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompileTier {
-    /// Tier 0 (V8 Sparkplug / TPDE 范式): 零中端优化, 极速单遍代码生成, 体积压缩优先 -> .text.cold
+    /// Tier 0 (V8 Sparkplug / TPDE 范式): 最小单遍清理 + 极速流式生成 + 体积压缩优先 -> .text.cold.<sym>
     Tier0Cold = 0,
-    /// Tier 1 (V8 Maglev / LLVM -Os 范式): 有界单趟规范化 + 紧凑代码生成 -> .text
+    /// Tier 1 (V8 Maglev / LLVM -Os 范式): 有界单趟规范化 + 紧凑代码生成 -> .text.<sym>
     Tier1Warm = 1,
-    /// Tier 2 (V8 Turboshaft + LLVM -O3 范式): 全量 PEA/SCEV/向量化/热循环分裂 -> .text.hot
+    /// Tier 2 (V8 Turboshaft + LLVM -O3 范式): 全量 PEA/SCEV/VPlan/热循环优化 -> .text.hot.<sym>
     Tier2Hot = 2,
 }
 ```
 
-### 2.1 静态 + 调用图冷热传播分级规则
+### 2.1 前置单态化拦截（`Shomvel/rustc` 轨道专属提速）
 
-`ProgramGraph` 在构建完调用图后执行 O(V+E) 逆拓扑/BFS 传播（可选叠加轻量 Sample-PGO profile 覆盖）：
+在进入 `convert` 构建 `kfrc-body::Body` 之前，增加两道零拷贝拦截门（Stock `rustc` 轨道自动跳过）：
+1. **Pillar 4 `ShapeErasureTable` 预拦截**：若 `probe(instance)` 返回 `ShapeErasureResult::AliasOf(canonical)`，直接登记 `ShapeAliasExport`（未取地址发符号别名，`address_taken` 发 5B `jmp` thunk），**跳过全部 MIR→S-IR→L-IR→x64 流水线**。
+2. **Pillar 1 `LazyMonoGraph` 按需拉取**：先转换 `roots` 与非延迟热函数，在轻量常量折叠与去虚化剪掉死分支后，再按 `demanded_live` 拉取真正存活的 `deferred` 泛型实例；对 `is_cold_only == true` 的实例直接打上 `CompileTier::Tier0Cold` 种子标签。
 
-1. **强制 `Tier0Cold`（冷函数集合）**：
+### 2.2 静态 + 调用图冷热传播分级规则
+
+`ProgramGraph` 在构建完调用图后执行 O(V+E) 传播（Fat LTO 跨全程序，Thin/非 LTO 限于当前 crate，可选叠加 Sample-PGO）：
+
+1. **强制 `Tier0Cold`（目标覆盖 45%–60% 函数）**：
+   - 来自 Pillar 1 的 `is_cold_only == true` 种子；
    - 带有 `#[cold]` 属性，或符号匹配 panic / unwrap / format / error 路径（`panicking::`、`fmt::Display::fmt`、`fmt::Debug::fmt`、`unwrap_failed`、`slice_index_fail`）；
    - `summary.is_cold_heavy_slowpath == true` 且非主热点入口；
-   - **调用图冷传染**：所有内部调用点均位于调用者的 `is_cold == true` 基本块内（例如仅在 `Err` 分支或 `grow_one` 慢路径中被调用的辅助函数），且非外部导出根符号；
-   - 纯转发 thunk / 仅包含单个尾调用或 `drop_in_place` 胶水。
-2. **升级 `Tier2Hot`（热核心集合，严格控制在总函数数 5%–15%）**：
-   - `func.has_loops == true` 且非 `Tier0Cold`；
-   - 带有非 baseline `#[target_feature]`（如 AVX2 / AVX-512 / F16C / SHA / AES / PCLMUL）；
-   - 在程序图中位于某 `Tier2Hot` 函数的热循环调用点上（且未能被完全内联的剩余 callee）；
-   - 若开启 Sample-PGO：命中前 95% 采样热度的任意函数强制升级为 `Tier2Hot`，零采样且非极小入口的函数直接降级为 `Tier0Cold`。
+   - **调用图冷传染**：所有内部调用点均位于调用者的 `is_cold == true` 基本块内且非外部导出根符号；
+   - 纯转发 thunk / 单个尾调用 / `drop_in_place` 胶水。
+2. **升级 `Tier2Hot`（严格控制在总函数数 5%–15%）**：
+   - `func.has_loops == true`（可由 Pillar 3 `FuncFlags::HAS_LOOPS` 直接提供）且非 `Tier0Cold`；
+   - 带有非 baseline `#[target_feature]`（AVX2 / AVX-512 / F16C / SHA / AES / PCLMUL）；
+   - 位于某 `Tier2Hot` 函数的热循环调用点上且未被内联的剩余 callee；
+   - 若开启 Sample-PGO：命中前 95% 采样热度的任意函数强制升级为 `Tier2Hot`，零采样且非极小入口的函数降级为 `Tier0Cold`。
 3. **默认 `Tier1Warm`**：其余普通无循环业务逻辑函数。
 
 ---
 
-## 3. Tier 0：`ColdGlue` 极速流式压缩通道（对标 V8 Sparkplug + LLVM Outliner）
+## 3. Tier 0：`ColdGlue` 极速流式压缩通道
 
-Tier 0 的第一原则：**不追求运行速度，只追求 0.1× 编译耗时与 0.45× `.text` 体积**。
+Tier 0 的原则：**放弃运行速度，追求极低编译耗时与严格受控的紧凑 `.text.cold` 体积**。
 
-### 3.1 中端旁路（Bypass `kfrc-cfg-opt`）
+### 3.1 中端旁路与“体积防膨胀”最小清理线
 
-- 跳过 `early_sroa`、`solve_combined_lattice`、`CopyingPhase`、`devirt`、`memcpyopt`、`loops`、`idioms` 与 `fsched`。
-- 仅执行**最小单遍合法化**：`abi_lower`（仅降级 `MakeAggregate`/`MakeVariant`/`BoundsCheck`/`HeapAlloc`/`HeapFree`/`CopyBytes` 为合法 L-IR）+ `legalize_i128` + `LirFunction::try_seal`。
-- **不变量**：Tier 0 产出同样是经过 `try_seal` 校验的合法 `LirFunction`，后端不引入任何第二套 IR。
+> [!NOTE]
+> **为什么 Tier 0 不能完全零清理裸降 MIR？**
+> Rust MIR 降级后的原始 S-IR 包含大量临时 `Copy`、死指令与单块单用途值。如果完全不做任何清理直接把所有值落到 `[rbp - off]` 栈槽，每条指令长度和条数反而比优化后**更膨胀**。
+
+因此 Tier 0 跳过全部昂贵分析（`early_sroa`、`solve_combined_lattice`、`CopyingPhase`、`devirt`、`memcpyopt`、`loops`、`idioms`、`fsched`），仅跑固定 **O(N) 极速单遍合法化**：
+1. **单遍轻量清理**：`Copy` 穿透（resolve copy chain）+ 跳过 `is_dead()` 指令 + 标记同块单用途标量值（`local_single_use`）；
+2. **最小降级**：`abi_lower`（降级 `MakeAggregate`/`MakeVariant`/`BoundsCheck`/`HeapAlloc`/`HeapFree`/`CopyBytes`）+ `legalize_i128` + `LirFunction::try_seal`。
+3. **不变量**：Tier 0 产出仍是经过 `try_seal` 校验的合法 `LirFunction`，绝不引入第二套后端 IR。
 
 ### 3.2 `kfrc-cfg-x64::fast_lower_cold(&LirFunction)` 单遍流式代码生成
 
-参考 **V8 Sparkplug** 与 **TPDE** 思路，为 Tier 0 新增独立轻量下沉入口（约 600–800 行，复用 `codegen::encode` 与现有 `CallLayout`）：
+参考 **V8 Sparkplug** 与 **TPDE**，为 Tier 0 新增轻量下沉入口（约 600–800 行，复用 `codegen::encode` 与 `CallLayout`）：
 
-1. **固定栈帧槽映射（Zero Interval Construction）**：
-   - 每个跨基本块存活的 `ValueId`（或超过单块局部寄存器池的值）直接分配固定 `[rbp - off]` 槽位；
-   - 基本块内使用极简 **局部寄存器缓存（4–6 个 scratch GPR + 4 个 XMM，遇 `Call` 全刷回）**，完全跳过 `ra_bridge::to_ra_func`、活跃区间构建、Wimmer 树扫描、颜色回退与 `post_ra` 多轮 peepholes；
-   - 对只在本块定义并立刻消费的单用途值直接透传物理寄存器，避免无谓栈写。
-2. **共享序言/尾声 Outlining（Prologue/Epilogue Millicode）**：
-   - Tier 0 函数若使用多个 callee-saved 寄存器，不再在每个冷函数里重复发射 12–20 字节的 `push rbx; push r12..r15` / `pop r15..r12; pop rbx; ret`，而是调用 crate 内共享的 `__kfrc_save_cs{N}` / `__kfrc_restore_cs{N}_ret` 尾跳 stub（每函数省 15–30 字节）。
-3. **共享 Panic / Bounds-Check Cold Trampoline**：
-   - 同一个 crate 内所有 `BoundsCheck` 失败块、`unwrap` 失败点不再在每个函数体内展开参数装载 + 完整调用序列，在 `-C panic=abort` 或统一 `BoundsCheck` trap 下直接合并为共享冷 stub（函数内仅留 2B `ud2` 或 5B `jmp __kfrc_bounds_trap`）。
+1. **固定栈帧槽 + 块内局部寄存器缓存（Zero Interval Construction）**：
+   - 跨基本块存活的 `ValueId` 直接分配固定 `[rbp - off]` 槽位；
+   - 块内维护 4–6 个 scratch GPR + 4 个 XMM 局部缓存，`local_single_use` 值全程透传物理寄存器不落栈（避免无谓栈读写膨胀），遇 `Call` 刷回；
+   - 完全跳过 `ra_bridge::to_ra_func`、活跃区间构建、Wimmer 树扫描与多轮 `post_ra`。
+2. **以 Pillar 2 `ColdPreserveMost` 取代高风险 Prologue/Epilogue Millicode**：
+   - 原先构想的“共享序言/尾声 Millicode（`call __kfrc_save_csN`）”会修改 `rsp` 返回地址并破坏栈回溯/CFI，工程风险高且在 `panic=unwind` 下极难正确维护；
+   - 改为消费 `Shomvel/rustc` **Pillar 2 `InternalCallingConv::ColdPreserveMost`**（限定内部、非 `address_taken` 且 `nounwind` 函数）：热函数调用冷函数无需任何 caller-saved spill/reload，冷函数自身只需紧凑保存实际用到的寄存器，同时改善热端运行速度和冷端体积。
+3. **共享 Panic / Bounds-Check Cold Trampoline（受 Pillar 6 `nounwind` 门控）**：
+   - 在 `func.nounwind == true`（`-C panic=abort` / Pillar 6 `-Z kfrc-no-unwind-mir`）下，同一 crate 内所有 `BoundsCheck` / `unwrap` 失败点不再在每个函数体内展开参数装载与完整调用序列，收缩为单条 `ud2`（2B）或 `jmp __kfrc_bounds_trap`（5B）。
 
-### 3.3 LTO 级参数化函数合并（升级 `summary/merge.rs`）
+### 3.3 审计并增强 `summary/merge.rs`（与 Pillar 4 分工协作）
 
-当前 [crates/kfrc-cfg-ir/src/summary/merge.rs](../../../crates/kfrc-cfg-ir/src/summary/merge.rs) 仅做有限范围的同构函数合并。在 `backend v3` 中将其升级为 **Tier 0 专属的全程序参数化合并引擎（参考 LLVM `MergeFunctions` + `GlobalMerge`）**：
+在 `Pillar 4 ShapeErasureTable` 先拦截掉物理布局同构的泛型副本后，对残余 Tier 0/1 温冷函数启用增强版 [crates/kfrc-cfg-ir/src/summary/merge.rs](../../../crates/kfrc-cfg-ir/src/summary/merge.rs)：
 
-- **结构指纹归一化**：对所有 Tier 0 `LirFunction` 在 `try_seal` 后计算**常量/符号抽象指纹**（忽略具体的 `ConstData::Scalar`、`SymbolAddr`、`CalleeId` 与非关键类型名，保留控制流骨架 + opcode 序列 + 操作数宽度 + 内存访问偏移）；
-- **差异参数化提取**：同一指纹桶中若有 $K \ge 2$ 个函数仅在 $\le 3$ 个常量/符号指针上不同（典型如 `Vec<T>::push_slow`、`Result<T, E>::unwrap_failed`、`core::fmt` 各类 `Debug` 桩、`drop_in_place` 变体），生成一个带额外参数的共享核心函数 `__kfrc_merged_core_<hash>`，原符号收缩为 **10–18 字节尾调用 thunk**（装载 1–3 个差异常量后 `jmp core`）；
-- **安全护栏**：仅在 `!(address_taken && !unnamed_address)` 时允许合并为直接别名，需要唯一地址身份的函数保留独立 thunk（满足 Rust 函数指针比较语义与 `Safe ICF` 契约）。
+1. **先审计现有 `merge.rs` 瓶颈**：排查为何现有 `HoleValue::{Scalar, SymAddr, Symbol}` + `CanonView` 在 Top-50/Ripgrep 上未充分压缩 `.text`，重点解除三处限制：
+   - 放宽 `abi_arg_regs <= 6` 限制：当差异孔位 `> 2` 或寄存器参数已满时，统一打包进只读 `.rodata` 描述符结构体，仅用 1 个额外指针寄存器传入；
+   - 将合并视野从单 crate 扩展到 `ProgramGraph` 全 LTO 阶段（Thin/非 LTO 下自动回退为单 crate 合并）；
+   - 将 `core::panic::Location` 常量指针纳入 `HoleValue::SymAddr` 参数化抽离，合并成百上千个仅行号不同的 `unwrap`/`expect`/`index_fail` 冷函数。
+2. **函数指针身份安全护栏**：仅当 `!address_taken` 时合并为直接符号别名；对 `address_taken` 符号保留最小 5B–14B 唯一入口 thunk，严格保证 `fn_a as usize != fn_b as usize`。
 
 ---
 
 ## 4. Tier 1：`Warm` 紧凑平衡通道（对标 V8 Maglev + LLVM `-Os`）
 
-Tier 1 覆盖约 40% 的无循环常规函数，目标是**在不膨胀 `.text` 的前提下拿到绝大多数抽象消除收益**：
+Tier 1 覆盖约 35%–45% 的无循环常规函数，目标是在**不膨胀 `.text`** 的前提下拿到绝大多数抽象消除收益：
 
 - **中端策略**：
-  - 跑 **Early-SROA + 至多 2 轮 `CopyingPhase`**（`InstSimplify + BranchElim + LoadElim + ValueNumbering + Inlining`）；
-  - `InlinePolicy` 在 Tier 1 下采用 **体积中性预算**：仅允许 `is_free`（净增长 ≤ 4）、`is_sole`（零净增长）、或能触发显著常量折叠/去虚化的调用点，严禁把中型多调用点 callee 复制进多个 Tier 1 函数；
-  - 跳过 `loops`（无循环）、`tagsplit`、`peel` 与激进展开；运行轻量 `dse` + `store_coalesce`；
+  - 跑 **Phase 1 Lite**（跳过复杂 PEA 循环重走）+ 至多 2 轮 `CopyingPhase` + **Phase 3 Cleanup**；
+  - `InlinePolicy` 采用 **体积中性预算**：仅允许 `is_free`（净增长 ≤ 4）、`is_sole`（零净增长）、或能触发 Pillar 7 去虚化/显著常量折叠的调用点，严禁复制中型多调用点 callee；
+  - 跳过 `loops`（无循环）、`tagsplit`、`peel` 与展开；运行轻量 `dse` + `store_coalesce`。
 - **后端策略**：
-  - 走新的 **逆 RPO 模式匹配 ISel**（见 [backend-core-upgrades.md](backend-core-upgrades.md) §3），直接融合 RMW 内存操作数与复杂寻址（单条指令更短，既省体积又提速）；
-  - 走 **快速 Wimmer RA**（关闭热循环 Live-Range Splitting，O(N) 一次分配）；
-  - 默认放入标准 `.text` 段，不额外插入 16B/32B 对齐 padding。
+  - 走 **逆 RPO DAG 模式匹配 ISel**（见 [backend-core-upgrades.md](backend-core-upgrades.md) §3），单指令融合 SIB / RMW / `movzx [mem]`（指令更短，兼顾体积与速度）；
+  - 走 **快速 Wimmer RA + `TiedDef` + Pillar 2 `WideMultiRegReturn` / `IpraClobberMask`**（关闭复杂频率分裂）；
+  - 发射至标准 `.text.<sym>` 节，不额外插入 16B/32B 对齐 padding。
 
 ---
 
 ## 5. Tier 2：`Hot` 极致性能通道（对标 V8 Turboshaft + LLVM `-O3` / BOLT）
 
-Tier 2 只占总函数数的 5%–10%，因此可以安全投入更高阶的编译分析而对整项目编译时间影响极小（< 5% 总 wall）：
+Tier 2 严格控制在总函数数 5%–15%，允许投入深度分析而不拖慢整体编译：
 
 - **中端**：
-  - 完整 **Phase 1 Reducer Stack**（含 **PEA 虚拟对象 + 分配下沉**、全图 IPSCCP 消费、`InlinePolicy` 热循环与去虚化预算、双点 SROA）；
-  - 完整 **Phase 2 Loop Engine**（**轻量 SCEV** → 通用 BCE/LSR + **Loop-Carried Perceus** + **VPlan 循环/SLP 向量化** + 可选 AVX2/AVX-512 多版本派发）；
-  - 闭世界 LTO 下的对象冷热字段重构（见 [mir-heap-pea.md](mir-heap-pea.md) §5）；
+  - 完整 **Phase 1 Reducer Stack**（两阶段 **PEA 虚拟对象 + 分配下沉**、Pillar 3 `AliasDomain`/`owned_move_params`、Pillar 7 `ClosedChaTable` 去虚化、全图 IPSCCP、热循环 `InlinePolicy`）；
+  - 完整 **Phase 2 Loop Engine**（**Pillar 5 `SemanticOpsStore`** + **轻量 SCEV** → 通用 BCE/LSR + **Loop-Carried Perceus** + **VPlan 向量化** + 可选 AVX2/AVX-512 `.init_array` 多版本派发）。
 - **后端**：
   - 完整 **逆 RPO DAG 模式匹配 ISel**（含 BMI2 / VEX / EVEX / RMW 融合）；
-  - **Wimmer RA + `TiedTo` 非对称约束 + 热循环边界 Live-Range Splitting**（见 [backend-core-upgrades.md](backend-core-upgrades.md) §4）；
-  - **热冷基本块物理拆分**：热基本块紧排入 `.text.hot`（循环头 16B/32B 对齐），函数内所有 `is_cold` 块剥离至 `.text.cold`（通过冷后缀符号 `<sym>.cold` 跳转），使热循环体在 Zen 4 32 KB L1I 和 µop-cache 中保持最高密度。
+  - **Wimmer RA + `TiedDef` + Pillar 2 `ColdPreserveMost`/`WideMultiRegReturn`/`IPRA` + 频率加权驱逐**；
+  - **热冷基本块跨段拆分（受 `nounwind` 门控）**：热块发射至 `.text.hot.<sym>`（内层最热循环头 `align 16`），函数内 `is_cold` 块在 `func.nounwind == true` 时剥离至 `.text.cold.<sym>`（符号 `<sym>.cold`），在 `panic=unwind` 下回退至同节末尾排布。
 
 ---
 
-## 6. 多段 ELF 发射与 `kfrc-object` 契约
+## 6. 前缀分节 ELF 发射与 `kfrc-object` 契约（保留 `--gc-sections`）
 
-为支撑三层管线的物理代码布局，[crates/kfrc-object](../../../crates/kfrc-object) 新增 3 个显式代码段映射：
+> [!IMPORTANT]
+> 当前 [crates/kfrc-object/src/lib.rs](../../../crates/kfrc-object/src/lib.rs) 为每个函数生成独立节 `.text.<symbol_name>` 以保证链接器 `--gc-sections` 死代码回收。**绝不可把不同函数合并到单一 `.text.hot` / `.text.cold` 整节中，否则会破坏链接器 GC 导致体积反弹。**
 
-| 代码段 | 来源 | 链接与微架构效果 |
+在 `kfrc-object` 中为 `ObjectFunction` 新增 `pub section_tier: CodeSectionTier`，发射**带前缀的逐函数独立节**：
+
+| `CodeSectionTier` | ELF 节名格式 | 链接器分组与 `--gc-sections` 效果 |
 | :--- | :--- | :--- |
-| `.text.hot` | `Tier2Hot` 函数主热路径（含多版本热循环体） | 链接器将全程序热核紧邻排布，显著降低跨函数 I-TLB / L1I 冲突 |
-| `.text` | `Tier1Warm` 函数 | 紧凑平衡代码，减少页面占用 |
-| `.text.cold` | `Tier0Cold` 函数、`Tier2Hot` 剥离出的冷块（`<sym>.cold`）、共享 Panic/Prologue Stubs | 彻底移出热页，冷代码合并后对内存工作集零污染 |
+| `Hot` | `.text.hot.<symbol>` | `lld` / `mold` / `ld.bfd` 自动将全程序 `.text.hot.*` 聚合紧排在热页（适配 Zen 4 32KB L1I / µop-cache），未引用热函数仍可被 `--gc-sections` 精确回收 |
+| `Normal` | `.text.<symbol>` | 保持与现有 `cfg v2` 完全兼容的默认行为 |
+| `Cold` | `.text.cold.<symbol>` | `Tier0Cold` 函数、Tier 2 剥离出的 `nounwind` 冷块（`<symbol>.cold`）与共享 Panic Stub 统一沉降到冷页，零污染热工作集且保留完整 GC |
 
-**Unwind / `.eh_frame` 同步精简**：
-- 对 `summary.nounwind == true` 且无帧指针需求的小叶子函数，省略多余的复杂 CFI 指令描述；
-- Tier 0 共享序言/尾声 stub 与合并后核心函数仅保留一份紧凑 FDE，进一步压缩最终产物总字节数。
+**Unwind / `.eh_frame` 门控原则**：
+- 在 `Shomvel/rustc` **Pillar 6（`-C panic=abort` + `-Z kfrc-no-unwind-mir`）** 下，`nounwind` 函数无需 unwind 清理路径，可安全启用跨段 `<sym>.cold` 剥离与 `ColdPreserveMost`；
+- 对仍需 `panic=unwind` 的函数，保持标准 SysV 栈帧与同节冷块后置，待 `kfrc-object` 补齐多 FDE `.eh_frame` 发射契约后再开放跨段拆分。
