@@ -198,23 +198,32 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                 && func.scalar_int_info(func.ty(val)).is_some()
             {
                 let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
-                let splat = func.alloc_inst(
-                    InstRec::new(
-                        Opcode::VecUnary,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
-                        val.0,
-                        0,
-                    ),
-                    vec_ty,
-                    ValueFact::Unknown,
-                );
+                let vec_val = if kfrc_cfg_ir::pointer::scalar_const_u64(func, val) == Some(0) {
+                    let zcid = func.add_const(ConstData::VecZero);
+                    func.alloc_inst(
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
+                        vec_ty,
+                        ValueFact::Unknown,
+                    )
+                } else {
+                    func.alloc_inst(
+                        InstRec::new(
+                            Opcode::VecUnary,
+                            AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
+                            val.0,
+                            0,
+                        ),
+                        vec_ty,
+                        ValueFact::Unknown,
+                    )
+                };
                 let st = func.alloc_inst(
-                    InstRec::new(Opcode::Store, alias, chunks[0], base_ptr.0, splat.0),
+                    InstRec::new(Opcode::Store, alias, chunks[0], base_ptr.0, vec_val.0),
                     unit_ty,
                     ValueFact::Unknown,
                 );
-                entry.extend([splat, st]);
+                entry.extend([vec_val, st]);
                 stats.narrow_or_inplace_copies += 1;
                 continue;
             }
@@ -793,9 +802,391 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
         }
     }
 
+    merged_total += run_u64_splat_to_vec_promote(func);
+
     if merged_total > 0 {
         func.recompute_uses();
     }
     merged_total
+}
+
+/// P4 (Zen 4 STLF elimination): Promote contiguous runs of 4x 8-byte (AVX2 32B) or
+/// 2x 8-byte (SSE2 16B) identical byte-splat `Store(u64)`s — such as those left behind when
+/// `#[target_feature(enable = "avx")]` `_mm256_set1_epi8` is pre-coalesced to 4x `movq` and
+/// later inlined into an AVX2 caller (`SlimAVX2<4>::find`, `httparse`) — into a single Bank-1
+/// `Const(VecZero)` or `VecUnary(Splat8, byte)` + single vector `Store(Vec256/Vec128)`.
+fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
+    const BYTE_SPLAT_MULT: u64 = 0x0101_0101_0101_0101;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ByteSplatSrc {
+        Zero,
+        ConstByte(u8),
+        DynamicByte(ValueId),
+    }
+
+    let extract_splat_src = |f: &Function, mut v: ValueId| -> Option<ByteSplatSrc> {
+        for _ in 0..4 {
+            if !v.is_valid() || v.index() >= f.num_insts() {
+                return None;
+            }
+            if let Some(c) = kfrc_cfg_ir::pointer::scalar_const_u64(f, v) {
+                if c == 0 {
+                    return Some(ByteSplatSrc::Zero);
+                }
+                let b = (c & 0xff) as u8;
+                if c == u64::from(b).wrapping_mul(BYTE_SPLAT_MULT) {
+                    return Some(ByteSplatSrc::ConstByte(b));
+                }
+                return None;
+            }
+            let rec = f.inst(v);
+            if rec.is_dead() {
+                return None;
+            }
+            match rec.op {
+                Opcode::Copy => v = ValueId(rec.a),
+                Opcode::BinOp
+                    if matches!(
+                        decode_binop(rec.aux),
+                        BinaryOp::Mul | BinaryOp::MulUnchecked
+                    ) =>
+                {
+                    let a = ValueId(rec.a);
+                    let b = ValueId(rec.b);
+                    let mut x = if kfrc_cfg_ir::pointer::scalar_const_u64(f, b)
+                        == Some(BYTE_SPLAT_MULT)
+                    {
+                        a
+                    } else if kfrc_cfg_ir::pointer::scalar_const_u64(f, a)
+                        == Some(BYTE_SPLAT_MULT)
+                    {
+                        b
+                    } else {
+                        return None;
+                    };
+                    // Peel optional `Copy`, `BitAnd(_, 0xff)`, and `Cast(IntToInt)` to get the byte value.
+                    for _ in 0..4 {
+                        if !x.is_valid() || x.index() >= f.num_insts() {
+                            break;
+                        }
+                        let xr = f.inst(x);
+                        if xr.is_dead() {
+                            break;
+                        }
+                        match xr.op {
+                            Opcode::Copy => x = ValueId(xr.a),
+                            Opcode::BinOp if decode_binop(xr.aux) == BinaryOp::BitAnd => {
+                                let xa = ValueId(xr.a);
+                                let xb = ValueId(xr.b);
+                                if kfrc_cfg_ir::pointer::scalar_const_u64(f, xb) == Some(0xff) {
+                                    x = xa;
+                                } else if kfrc_cfg_ir::pointer::scalar_const_u64(f, xa)
+                                    == Some(0xff)
+                                {
+                                    x = xb;
+                                } else {
+                                    break;
+                                }
+                            }
+                            Opcode::Cast
+                                if decode_cast(xr.aux) == CastKind::IntToInt
+                                    && f.scalar_int_info(f.ty(ValueId(xr.a))).is_some() =>
+                            {
+                                x = ValueId(xr.a);
+                            }
+                            _ => break,
+                        }
+                    }
+                    if f.scalar_int_info(f.ty(x)).is_some() {
+                        return Some(ByteSplatSrc::DynamicByte(x));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let has_avx2 = func.target_features.has_avx2();
+    let has_simd = has_avx2 || func.compute_flags().has(FuncFlags::HAS_SIMD);
+    if !has_simd {
+        return 0;
+    }
+
+    struct WordStore {
+        pos: usize,
+        inst_v: ValueId,
+        off: u64,
+        alias: AliasDomain,
+    }
+    struct VecPromotePlan {
+        last_pos: usize,
+        base_ptr: ValueId,
+        src: ByteSplatSrc,
+        alias: AliasDomain,
+        start_off: u32,
+        vec_bytes: u16,
+        dead: Vec<ValueId>,
+    }
+
+    let mut promoted = 0u32;
+    let mut u8_ty_cache = None;
+    let mut unit_ty_cache = None;
+
+    for bi in 0..func.blocks.len() {
+        let store_count = func.blocks[bi]
+            .insts
+            .iter()
+            .filter(|&&v| {
+                let rec = func.inst(v);
+                !rec.is_dead() && rec.op == Opcode::Store
+            })
+            .count();
+        if store_count < 2 {
+            continue;
+        }
+
+        let old_insts = func.blocks[bi].insts.clone();
+        let mut active: Option<(ValueId, ByteSplatSrc)> = None;
+        let mut run: Vec<WordStore> = Vec::new();
+        let mut plans: Vec<VecPromotePlan> = Vec::new();
+
+        let flush_run = |active: &mut Option<(ValueId, ByteSplatSrc)>,
+                         run: &mut Vec<WordStore>,
+                         plans: &mut Vec<VecPromotePlan>| {
+            if let Some((base_ptr, src)) = *active
+                && run.len() >= 2
+            {
+                let mut by_off: HashMap<u64, (usize, ValueId, AliasDomain)> = HashMap::default();
+                for ws in run.iter() {
+                    by_off.insert(ws.off, (ws.pos, ws.inst_v, ws.alias));
+                }
+                let mut offs: Vec<u64> = by_off.keys().copied().collect();
+                offs.sort_unstable();
+                let mut idx = 0usize;
+                while idx < offs.len() {
+                    // Prefer 32B (4x 8B) in AVX2 functions.
+                    if has_avx2
+                        && idx + 4 <= offs.len()
+                        && offs[idx + 1] == offs[idx] + 8
+                        && offs[idx + 2] == offs[idx] + 16
+                        && offs[idx + 3] == offs[idx] + 24
+                        && let Ok(start_off) = u32::try_from(offs[idx])
+                    {
+                        let mut last_pos = 0usize;
+                        let mut alias = AliasDomain::SHARED_UNKNOWN;
+                        let mut covered = [0u64; 4];
+                        for k in 0..4 {
+                            let o = offs[idx + k];
+                            covered[k] = o;
+                            let (p, _, a) = by_off[&o];
+                            last_pos = last_pos.max(p);
+                            alias = a;
+                        }
+                        let dead: Vec<ValueId> = run
+                            .iter()
+                            .filter(|ws| covered.contains(&ws.off))
+                            .map(|ws| ws.inst_v)
+                            .collect();
+                        plans.push(VecPromotePlan {
+                            last_pos,
+                            base_ptr,
+                            src,
+                            alias,
+                            start_off,
+                            vec_bytes: 32,
+                            dead,
+                        });
+                        idx += 4;
+                    } else if idx + 2 <= offs.len()
+                        && offs[idx + 1] == offs[idx] + 8
+                        && matches!(src, ByteSplatSrc::DynamicByte(_) | ByteSplatSrc::ConstByte(_))
+                        && let Ok(start_off) = u32::try_from(offs[idx])
+                    {
+                        let o0 = offs[idx];
+                        let o1 = offs[idx + 1];
+                        let (p0, _, a0) = by_off[&o0];
+                        let (p1, _, a1) = by_off[&o1];
+                        let dead: Vec<ValueId> = run
+                            .iter()
+                            .filter(|ws| ws.off == o0 || ws.off == o1)
+                            .map(|ws| ws.inst_v)
+                            .collect();
+                        plans.push(VecPromotePlan {
+                            last_pos: p0.max(p1),
+                            base_ptr,
+                            src,
+                            alias: if p1 >= p0 { a1 } else { a0 },
+                            start_off,
+                            vec_bytes: 16,
+                            dead,
+                        });
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            *active = None;
+            run.clear();
+        };
+
+        for (pos, &v) in old_insts.iter().enumerate() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Store => {
+                    let val = ValueId(rec.b);
+                    let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(val));
+                    let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
+                    if bytes == 8
+                        && let Some(full_off) = base_off.checked_add(u64::from(rec.aux))
+                        && let Some(src) = extract_splat_src(func, val)
+                    {
+                        if active == Some((base_ptr, src)) {
+                            run.push(WordStore {
+                                pos,
+                                inst_v: v,
+                                off: full_off,
+                                alias: rec.alias,
+                            });
+                        } else {
+                            flush_run(&mut active, &mut run, &mut plans);
+                            active = Some((base_ptr, src));
+                            run.push(WordStore {
+                                pos,
+                                inst_v: v,
+                                off: full_off,
+                                alias: rec.alias,
+                            });
+                        }
+                    } else {
+                        flush_run(&mut active, &mut run, &mut plans);
+                    }
+                }
+                Opcode::Const
+                | Opcode::SlotAddr
+                | Opcode::FieldAddr
+                | Opcode::Copy
+                | Opcode::Cast
+                | Opcode::UnaryOp
+                | Opcode::SymbolAddr
+                | Opcode::VecUnary
+                | Opcode::VecBinOp
+                | Opcode::VecOp3
+                | Opcode::Assume => {}
+                Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
+                _ => {
+                    flush_run(&mut active, &mut run, &mut plans);
+                }
+            }
+        }
+        flush_run(&mut active, &mut run, &mut plans);
+
+        if plans.is_empty() {
+            continue;
+        }
+
+        let u8_ty = *u8_ty_cache.get_or_insert_with(|| {
+            func.types.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W8,
+                    signed: false,
+                },
+                Some(SizeAlign { size: 1, align: 1 }),
+            )
+        });
+        let unit_ty = *unit_ty_cache.get_or_insert_with(|| {
+            func.types
+                .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }))
+        });
+
+        let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
+        for plan in plans {
+            for dv in plan.dead {
+                func.insts_mut()[dv.index()].mark_dead();
+            }
+            let vec_ty = func.intern_simd_ty(u8_ty, plan.vec_bytes);
+            let entry = insert_at.entry(plan.last_pos).or_default();
+            let vec_val = match plan.src {
+                ByteSplatSrc::Zero => {
+                    let zcid = func.add_const(ConstData::VecZero);
+                    let zv = func.alloc_inst(
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
+                        vec_ty,
+                        ValueFact::Unknown,
+                    );
+                    entry.push(zv);
+                    zv
+                }
+                ByteSplatSrc::ConstByte(b) => {
+                    let bcid = func.add_const(ConstData::Scalar(u128::from(b)));
+                    let bv = func.alloc_inst(
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, bcid.0, 0, 0),
+                        u8_ty,
+                        ValueFact::Const(u64::from(b)),
+                    );
+                    let sp = func.alloc_inst(
+                        InstRec::new(
+                            Opcode::VecUnary,
+                            AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
+                            bv.0,
+                            0,
+                        ),
+                        vec_ty,
+                        ValueFact::Unknown,
+                    );
+                    entry.extend([bv, sp]);
+                    sp
+                }
+                ByteSplatSrc::DynamicByte(bv) => {
+                    let sp = func.alloc_inst(
+                        InstRec::new(
+                            Opcode::VecUnary,
+                            AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
+                            bv.0,
+                            0,
+                        ),
+                        vec_ty,
+                        ValueFact::Unknown,
+                    );
+                    entry.push(sp);
+                    sp
+                }
+            };
+            let st = func.alloc_inst(
+                InstRec::new(
+                    Opcode::Store,
+                    plan.alias,
+                    plan.start_off,
+                    plan.base_ptr.0,
+                    vec_val.0,
+                ),
+                unit_ty,
+                ValueFact::Unknown,
+            );
+            entry.push(st);
+            promoted += 1;
+        }
+
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
+        for (pos, v) in old_insts.into_iter().enumerate() {
+            if !func.inst(v).is_dead() {
+                new_insts.push(v);
+            }
+            if let Some(extra) = insert_at.remove(&pos) {
+                new_insts.extend(extra);
+            }
+        }
+        func.blocks[bi].insts = new_insts;
+    }
+
+    promoted
 }
 

@@ -44,7 +44,12 @@ pub(super) fn assign_colored_slot_offsets(
                         val_slot[v.index()] = Some(so);
                     }
                 }
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
                     if let Some(so) = val_slot[rec.a as usize] {
                         val_slot[v.index()] = Some(so);
                     }
@@ -189,7 +194,14 @@ pub(super) fn assign_colored_slot_offsets(
             }
             match rec.op {
                 Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => continue,
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => continue,
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    continue;
+                }
                 Opcode::CopyBytes => {
                     let args = func.extra_slice(rec.a, rec.b);
                     if args.len() >= 3 {
@@ -394,10 +406,15 @@ pub(super) fn assign_colored_slot_offsets(
         } else {
             (slot_min[si], slot_max[si])
         };
-        // A5 (`rust-semantics.md`): Only trust `slot_single_block_lifetime` when `isel/slots.rs`
-        // also independently confirms the slot is unescaped and confined to one block!
+        // A5 (`rust-semantics.md`) + C3: Only trust `slot_single_block_lifetime` when `isel/slots.rs`
+        // independently confirms the slot is unescaped, confined to one block, AND its recorded
+        // post-`fsched` `BlockId` matches `rpo[s_min]`.
         let s_intra = if !is_unbounded && s_min == s_max {
-            func.slot_single_block_lifetime.get(si).copied().flatten()
+            func.slot_single_block_lifetime
+                .get(si)
+                .copied()
+                .flatten()
+                .filter(|&(sb, _, _)| sb == rpo[s_min].0)
         } else {
             None
         };

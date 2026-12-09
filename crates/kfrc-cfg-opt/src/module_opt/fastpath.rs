@@ -459,7 +459,8 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         let nb = bmap[&old_b];
         for &v in &func.blocks[old_b.index()].insts {
             let rec = func.inst(v);
-            if rec.is_dead() {
+            if rec.is_dead() || matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) {
+                // C5: Do not clone raw StorageLive/StorageDead across the fast/slow split boundary.
                 continue;
             }
             let nrec = match rec.op {
@@ -595,6 +596,16 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     //    non-shared `rest` blocks!
     let backup_fast = func.clone();
     func.slots.clear();
+    func.retired_slots.clear();
+    func.slot_single_block_lifetime.clear();
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let rec = func.inst_table.get_mut(v);
+            if !rec.is_dead() && matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) {
+                rec.mark_dead();
+            }
+        }
+    }
     let func_u8_ty = func.types.intern(
         TypeShape::Int {
             width: kfrc_body::IntegerWidth::W8,

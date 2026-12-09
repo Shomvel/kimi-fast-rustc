@@ -34,8 +34,10 @@ pub(super) fn bce_dfs(
         }
     }
 
-    // Check if this block ends in a conditional branch on `idx < len` (unsigned or non-negative)
+    // Check if this block ends in a conditional branch on unsigned integer `idx < len`
     // and propagate that proof strictly to the `then` child (when `bb` is the sole predecessor of `then`).
+    // C2 soundness: NEVER accept signed `<` (e.g. `(idx as isize) < len` when `idx = -1`!)
+    // or floating-point / vector `<` comparisons to eliminate unsigned `BoundsCheck(idx, len)`.
     let branch_guard = if let Terminator::Branch {
         cond,
         then_target,
@@ -43,7 +45,17 @@ pub(super) fn bce_dfs(
     } = &func.blocks[bb.index()].term
     {
         let crec = func.inst(*cond);
-        if crec.op == Opcode::BinOp && decode_binop(crec.aux) == BinaryOp::Lt {
+        let lhs_ty = func.ty(ValueId(crec.a));
+        let rhs_ty = func.ty(ValueId(crec.b));
+        if !crec.is_dead()
+            && crec.op == Opcode::BinOp
+            && decode_binop(crec.aux) == BinaryOp::Lt
+            && !crec.is_signed()
+            && func.vec_width_bits(lhs_ty).is_none()
+            && func.vec_width_bits(rhs_ty).is_none()
+            && func.scalar_int_info(lhs_ty).is_some()
+            && func.scalar_int_info(rhs_ty).is_some()
+        {
             Some((then_target.block, (ValueId(crec.a), ValueId(crec.b))))
         } else {
             None

@@ -457,6 +457,11 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
             if rec.op == Opcode::SlotAddr && rec.aux as usize == target_si {
                 *rec = InstRec::new(Opcode::Copy, new_dom, 0, sret_p.0, 0);
                 func.inst_table.set_fact(v, ValueFact::NonNull);
+            } else if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
+                && rec.aux as usize == target_si
+            {
+                // C5: Erase lifetime markers for retired NRVO slot immediately.
+                rec.mark_dead();
             } else if rec.alias == old_dom {
                 rec.alias = new_dom;
             }
@@ -481,51 +486,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
         alias: AliasDomain,
     }
 
-    let trace_base_off = |f: &Function, mut v: ValueId| -> Option<(ValueId, u64)> {
-        let mut off = 0u64;
-        for _ in 0..8 {
-            if !v.is_valid() || v.index() >= f.num_insts() {
-                break;
-            }
-            let r = f.inst(v);
-            match r.op {
-                Opcode::Copy => v = ValueId(r.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(r.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    v = ValueId(r.a);
-                }
-                Opcode::FieldAddr => {
-                    off = off.checked_add(u64::from(r.aux))?;
-                    v = ValueId(r.a);
-                }
-                Opcode::IndexAddr => {
-                    let idx_v = ValueId(r.b);
-                    let k = match f.fact(idx_v) {
-                        ValueFact::Const(c) => c,
-                        _ => {
-                            let ir = f.inst(idx_v);
-                            if ir.op == Opcode::Const
-                                && let ConstData::Scalar(c) = f.consts[ir.aux as usize]
-                            {
-                                c as u64
-                            } else {
-                                break;
-                            }
-                        }
-                    };
-                    let delta = k.checked_mul(u64::from(r.aux))?;
-                    off = off.checked_add(delta)?;
-                    v = ValueId(r.a);
-                }
-                _ => break,
-            }
-        }
-        Some((v, off))
-    };
+    let trace_base_off = kfrc_cfg_ir::pointer::trace_base_offset_u64;
 
     let mut removed = 0u32;
     let mut pending: Vec<PendingStore> = Vec::with_capacity(16);

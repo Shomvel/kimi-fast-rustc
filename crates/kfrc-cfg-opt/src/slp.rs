@@ -18,7 +18,7 @@ use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, SizeAlign, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
+    BlockId, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,
     encode_simd128,
 };
 
@@ -44,75 +44,9 @@ fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
 }
 
 /// Decompose a pointer value + static byte offset into `(root_base, byte_offset)`.
-fn decompose_addr(func: &Function, mut ptr: ValueId, extra_off: u32) -> (ValueId, i64) {
-    let mut off = i64::from(extra_off);
-    for _ in 0..8 {
-        let rec = func.inst(ptr);
-        match rec.op {
-            Opcode::Copy => ptr = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                ptr = ValueId(rec.a);
-            }
-            Opcode::FieldAddr => {
-                if let Some(n) = off.checked_add(i64::from(rec.aux)) {
-                    off = n;
-                    ptr = ValueId(rec.a);
-                } else {
-                    break;
-                }
-            }
-            Opcode::IndexAddr => {
-                if let Some(k) = scalar_const_u64(func, ValueId(rec.b))
-                    && let Some(step) = (k as i64).checked_mul(i64::from(rec.aux))
-                    && let Some(n) = off.checked_add(step)
-                {
-                    off = n;
-                    ptr = ValueId(rec.a);
-                } else {
-                    break;
-                }
-            }
-            Opcode::BinOp => {
-                let bop = decode_binop(rec.aux);
-                match bop {
-                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
-                        if let Some(k) = scalar_const_u64(func, ValueId(rec.b))
-                            && let Some(n) = off.checked_add(k as i64)
-                        {
-                            off = n;
-                            ptr = ValueId(rec.a);
-                        } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
-                            && let Some(k) = scalar_const_u64(func, ValueId(rec.a))
-                            && let Some(n) = off.checked_add(k as i64)
-                        {
-                            off = n;
-                            ptr = ValueId(rec.b);
-                        } else {
-                            break;
-                        }
-                    }
-                    BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                        if let Some(k) = scalar_const_u64(func, ValueId(rec.b))
-                            && let Some(n) = off.checked_sub(k as i64)
-                        {
-                            off = n;
-                            ptr = ValueId(rec.a);
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            _ => break,
-        }
-    }
-    (ptr, off)
+#[inline]
+fn decompose_addr(func: &Function, ptr: ValueId, extra_off: u32) -> (ValueId, i64) {
+    kfrc_cfg_ir::pointer::trace_base_offset_signed(func, ptr, extra_off)
 }
 
 fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {

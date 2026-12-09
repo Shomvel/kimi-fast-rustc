@@ -556,6 +556,92 @@ impl Function {
                 self.bump_slot_epoch();
                 self.bump_mem_epoch();
             }
+            if let Some(lt) = self.slot_single_block_lifetime.get_mut(idx) {
+                *lt = None;
+            }
+        }
+    }
+
+    /// Erase all `StorageDead(slot)` markers for `slot` across the function (sound whenever
+    /// a pass extends `slot`'s lifetime past a `StorageDead` boundary).
+    pub fn erase_slot_storage_dead(&mut self, slot: SlotId) {
+        let target = slot.0;
+        let mut erased = false;
+        for blk in &self.blocks {
+            for &v in &blk.insts {
+                let rec = self.inst_table.get_mut(v);
+                if !rec.is_dead() && rec.op == Opcode::StorageDead && rec.aux == target {
+                    rec.mark_dead();
+                    erased = true;
+                }
+            }
+        }
+        if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
+            *lt = None;
+        }
+        if erased {
+            self.bump_mem_epoch();
+        }
+    }
+
+    /// Erase all `StorageLive(slot)` and `StorageDead(slot)` markers for `slot`.
+    pub fn erase_slot_storage_markers(&mut self, slot: SlotId) {
+        let target = slot.0;
+        let mut erased = false;
+        for blk in &self.blocks {
+            for &v in &blk.insts {
+                let rec = self.inst_table.get_mut(v);
+                if !rec.is_dead()
+                    && matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
+                    && rec.aux == target
+                {
+                    rec.mark_dead();
+                    erased = true;
+                }
+            }
+        }
+        if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
+            *lt = None;
+        }
+        if erased {
+            self.bump_mem_epoch();
+        }
+    }
+
+    /// Retire `slot` and erase any lingering `StorageLive`/`StorageDead` markers referencing it.
+    #[inline]
+    pub fn retire_slot_and_erase_markers(&mut self, slot: SlotId) {
+        self.retire_slot(slot);
+        self.erase_slot_storage_markers(slot);
+    }
+
+    /// L41 canonical check: true iff `src_ty` can directly replace `dst_ty` without an explicit
+    /// `Cast` (same register bank and identical scalar/vector bit-width or byte size).
+    pub fn same_bank_and_scalar_width(&self, dst_ty: TyId, src_ty: TyId) -> bool {
+        if dst_ty == src_ty {
+            return true;
+        }
+        let dv = self.vec_width_bits(dst_ty);
+        let sv = self.vec_width_bits(src_ty);
+        if dv.is_some() || sv.is_some() {
+            return dv == sv;
+        }
+        match (self.types.shape(dst_ty), self.types.shape(src_ty)) {
+            (TypeShape::Float { bits: a }, TypeShape::Float { bits: b }) => a == b,
+            (TypeShape::Float { .. }, _) | (_, TypeShape::Float { .. }) => false,
+            (TypeShape::Int { width: a, .. }, TypeShape::Int { width: b, .. }) => {
+                a.bits(64) == b.bits(64)
+            }
+            (TypeShape::Bool, TypeShape::Int { width, .. })
+            | (TypeShape::Int { width, .. }, TypeShape::Bool) => width.bits(64) == 8,
+            (TypeShape::Char, TypeShape::Int { width, .. })
+            | (TypeShape::Int { width, .. }, TypeShape::Char) => width.bits(64) == 32,
+            (TypeShape::Bool, TypeShape::Char) | (TypeShape::Char, TypeShape::Bool) => false,
+            _ => {
+                let ds = self.types.size_align(dst_ty).map(|s| s.size);
+                let ss = self.types.size_align(src_ty).map(|s| s.size);
+                ds.is_some() && ds == ss
+            }
         }
     }
 

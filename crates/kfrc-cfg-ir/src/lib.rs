@@ -15,6 +15,7 @@ pub mod dump;
 pub mod eval;
 pub mod ir;
 pub mod pass_env;
+pub mod pointer;
 pub mod stage;
 pub mod summary;
 pub mod target_features;

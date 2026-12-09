@@ -131,9 +131,24 @@ pub fn run_slice_cmp(func: &mut Function) -> u32 {
             bool_ty,
             ValueFact::Unknown,
         );
+        // P3: When `len == 1` and `a[0] == b[0]` (`diff == 0`), return `0` directly instead of
+        // calling `memcmp(a, b, 1)`.
+        let one64 = emit_scalar_const(func, bb_first, 1, u64_ty);
+        let is_len1 = func.append_inst(
+            bb_first,
+            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), len64.0, one64.0),
+            bool_ty,
+            ValueFact::Unknown,
+        );
+        let done = func.append_inst(
+            bb_first,
+            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitOr), is_ne.0, is_len1.0),
+            bool_ty,
+            ValueFact::Unknown,
+        );
         let e_diff = func.push_edge_args(&[diff]);
         func.blocks[bb_first.index()].term = Terminator::Branch {
-            cond: is_ne,
+            cond: done,
             then_target: JumpTarget {
                 block: bb_cont,
                 args: e_diff,

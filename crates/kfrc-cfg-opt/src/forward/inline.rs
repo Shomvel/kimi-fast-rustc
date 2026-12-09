@@ -339,7 +339,10 @@ pub(super) fn inline_callee_partial_eval(
         }
         *caller_escape = caller_escape.merge(esc);
         let ret_val = match ret_opt {
-            Some(rv) => resolve_val(&cmap, *rv),
+            Some(rv) => {
+                let raw = resolve_val(&cmap, *rv);
+                coerce_inlined_return(out, cur_bb, raw, ret_ty, gvn, stats)
+            }
             None => emit_const_scalar(out, cur_bb, 0, ret_ty, gvn),
         };
         return Some((cur_bb, ret_val));
@@ -546,7 +549,10 @@ pub(super) fn inline_callee_partial_eval(
                 }
                 Terminator::Return(rv) => {
                     let val = match rv {
-                        Some(v) => resolve_val(&cmap, *v),
+                        Some(v) => {
+                            let raw = resolve_val(&cmap, *v);
+                            coerce_inlined_return(out, out_bb, raw, ret_ty, &mut local_gvn, stats)
+                        }
                         None => emit_const_scalar(out, out_bb, 0, ret_ty, &mut local_gvn),
                     };
                     let r = out.push_edge_args(&[val]);
@@ -571,6 +577,36 @@ pub(super) fn inline_callee_partial_eval(
     }
 
     Some((cont_bb, cont_ret_param))
+}
+
+/// C8: L41-safe coercion for inlined callee return values (both single-block and multi-block).
+/// Emits `Cast(IntToInt)` for mismatched scalar integer widths, or `Cast(Transmute)` when
+/// register banks differ for equal-sized scalar values (e.g. `u32 <-> f32`).
+fn coerce_inlined_return(
+    out: &mut Function,
+    bb: BlockId,
+    raw: ValueId,
+    ret_ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    stats: &mut ForwardStats,
+) -> ValueId {
+    if let Some(coerced) = super::reduce::coerce_extracted_value(out, bb, raw, ret_ty, gvn, stats) {
+        return coerced;
+    }
+    let src_ty = out.ty(raw);
+    let dst_sz = out.types.size_align(ret_ty).map(|s| s.size);
+    let src_sz = out.types.size_align(src_ty).map(|s| s.size);
+    if dst_sz.is_some() && dst_sz == src_sz {
+        let nrec = InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+            raw.0,
+            0,
+        );
+        return emit_gvn_inst(out, bb, nrec, ret_ty, ValueFact::Unknown, gvn, stats);
+    }
+    raw
 }
 
 pub(super) fn remap_ty(

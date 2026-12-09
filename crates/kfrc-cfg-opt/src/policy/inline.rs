@@ -306,8 +306,10 @@ impl InlinePolicy {
         // transient un-SROA'd vector MIR temporaries that SROA promotes to Bank-1 registers
         // immediately after inlining; refusing to inline them leaves non-AVX2 helpers calling
         // `_mm256_*` out-of-line on every 32-byte chunk (10x slowdown).
-        let tf_simd_exemption =
-            caller_has_tf && is_always_inline && summary.slot_bytes <= 2048;
+        let tf_simd_exemption = caller_has_tf
+            && (is_always_inline
+                || (callees.is_hint_inline(callee_sym) && callees.is_sole_call_site(callee_sym)))
+            && summary.slot_bytes <= 2048;
         let combined_bytes = caller_slot_bytes.saturating_add(summary.slot_bytes);
         if summary.slot_bytes > 0
             && combined_bytes > MAX_INLINED_FRAME_BYTES
@@ -463,7 +465,8 @@ impl InlinePolicy {
                 } else if is_fast_exit_hint {
                     true
                 } else if is_sole {
-                    ctx.projected_insts <= 600 || (in_loop && body_insts <= 32)
+                    ctx.projected_insts <= if caller_has_tf { 2400 } else { 600 }
+                        || (in_loop && body_insts <= 32)
                 } else if in_loop {
                     is_simd
                         || body_insts <= 32
@@ -522,7 +525,11 @@ impl InlinePolicy {
         let caller_hard_cap = if caller_has_tf && is_tiny_leaf {
             4800
         } else if is_sole {
-            if in_loop { 1200 } else { 900 }
+            if in_loop {
+                if caller_has_tf { 2800 } else { 1200 }
+            } else {
+                900
+            }
         } else if is_free_site {
             if in_loop || caller_has_tf { 2400 } else { 1200 }
         } else if in_loop {
@@ -571,7 +578,16 @@ impl InlinePolicy {
         // Stage C: Continuous Projected-Size Cost Model
         //   benefit = call_overhead + const_sroa_discount + loop_bonus + sole_bonus + attr_bonus
         //   cost    = effective_hot_cost * l1i_penalty(projected_insts) + cold_penalty
-        let penalty = l1i_penalty(ctx.projected_insts);
+        // P2: Do not let quadratic `l1i_penalty` crush sole-call-site or `#[target_feature]`
+        // `#[inline]` SIMD helpers inside hot loops (e.g. `sha2::sha512::x86_avx2::sha512_update_x_avx2`).
+        let raw_penalty = l1i_penalty(ctx.projected_insts);
+        let penalty = if caller_has_tf && is_hint_inline && (in_loop || is_sole) {
+            raw_penalty.min(1.25)
+        } else if is_sole && in_loop {
+            raw_penalty.min(1.5)
+        } else {
+            raw_penalty
+        };
         let effective_hot_cost = ctx
             .pruned_residual_preview
             .map(|p| p.min(summary.residual_hot_cost))
@@ -644,11 +660,23 @@ impl InlinePolicy {
 
         // Sole-call-site total footprint bound (prevents huge callers from absorbing huge sole helpers)
         if is_sole {
-            let sole_ok = ctx.projected_insts + (summary.live_insts as usize) <= 1400
+            let sole_total_cap = if caller_has_tf && (in_loop || is_hint_inline) {
+                3200
+            } else {
+                1400
+            };
+            let sole_loop_live_cap = if caller_has_tf && is_hint_inline {
+                360
+            } else {
+                260
+            };
+            let sole_ok = ctx.projected_insts + (summary.live_insts as usize) <= sole_total_cap
                 && if in_loop {
-                    summary.live_insts <= 260 && summary.block_count <= 48
+                    summary.live_insts <= sole_loop_live_cap && summary.block_count <= 48
                 } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
                     summary.live_insts <= 32 && summary.block_count <= 6
+                } else if caller_has_tf && is_hint_inline {
+                    summary.live_insts <= 320 && summary.block_count <= 48
                 } else {
                     summary.live_insts <= 180 && summary.block_count <= 36
                 };

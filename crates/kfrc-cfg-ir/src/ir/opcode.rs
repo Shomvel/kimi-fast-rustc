@@ -251,6 +251,29 @@ impl InstRec {
         }
     }
 
+    /// Construct an `Opcode::BinOp` instruction that automatically enforces the
+    /// `PINNED` contract for trapping integer operations (`Div`, `DivExact`, `Rem`)
+    /// and sets `SIGNED` when requested.
+    #[inline]
+    pub fn binop(bop: BinaryOp, signed: bool, a: u32, b: u32) -> Self {
+        let mut flags = inst_flags::NONE;
+        if bop.may_trap() {
+            flags |= inst_flags::PINNED;
+        }
+        if signed {
+            flags |= inst_flags::SIGNED;
+        }
+        Self {
+            op: Opcode::BinOp,
+            flags,
+            uses: 0,
+            alias: AliasDomain::NONE,
+            aux: encode_binop(bop),
+            a,
+            b,
+        }
+    }
+
     #[inline]
     pub const fn is_dead(self) -> bool {
         (self.flags & inst_flags::DEAD) != 0

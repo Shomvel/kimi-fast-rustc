@@ -501,14 +501,86 @@ fn lower_field_extract_at_offset(
     *func.inst_mut(v) = InstRec::new(Opcode::Load, slot_alias, off as u32, slot_addr.0, 0);
 }
 
-/// Lower all S-IR-only opcodes in `func` in place using `&RecordedTypes` directly
-/// (zero `TrackedQueryOracle` / `RefCell<QueryDeps>` allocation).
-/// A5 (`rust-semantics.md`): Extract verified single-block `(block_idx, live_rank, dead_rank)`
-/// lifetimes for unescaped slots with well-formed paired `StorageLive`/`StorageDead` markers
-/// BEFORE erasing them during S-IR -> L-IR lowering.
-/// Any slot with escaped address, unpaired/cross-block markers, or accesses outside `[live, dead]`
-/// conservatively gets `None` (full-function fallback).
-fn extract_storage_lifetimes(func: &mut Function) {
+/// Erase `StorageLive`/`StorageDead` markers for slots that are NOT single-block paired
+/// candidates before `cleanup_layout_cfg` runs, so cross-block `StorageDead` markers never
+/// block empty-block threading while preserving single-block markers until post-`fsched`
+/// lifetime extraction (C3).
+pub(crate) fn erase_non_single_block_storage_markers(func: &mut Function) {
+    let n_slots = func.slots.len();
+    if n_slots == 0 {
+        return;
+    }
+    let mut live_blk: Vec<Option<usize>> = vec![None; n_slots];
+    let mut dead_blk: Vec<Option<usize>> = vec![None; n_slots];
+    let mut invalid = vec![false; n_slots];
+    let mut any_marker = false;
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        for &v in &blk.insts {
+            let r = func.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            match r.op {
+                Opcode::StorageLive => {
+                    any_marker = true;
+                    let si = r.aux as usize;
+                    if si < n_slots {
+                        if live_blk[si].is_some() {
+                            invalid[si] = true;
+                        } else {
+                            live_blk[si] = Some(bi);
+                        }
+                    }
+                }
+                Opcode::StorageDead => {
+                    any_marker = true;
+                    let si = r.aux as usize;
+                    if si < n_slots {
+                        if dead_blk[si].is_some() {
+                            invalid[si] = true;
+                        } else {
+                            dead_blk[si] = Some(bi);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_marker {
+        return;
+    }
+    let keep_slot: Vec<bool> = (0..n_slots)
+        .map(|si| {
+            !invalid[si]
+                && !func.slots[si].is_indirect_ret
+                && !func.is_slot_retired(kfrc_cfg_ir::ir::SlotId(si as u32))
+                && matches!((live_blk[si], dead_blk[si]), (Some(lb), Some(db)) if lb == db)
+        })
+        .collect();
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let r = func.inst_table.get_mut(v);
+            if r.is_dead() || !matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) {
+                continue;
+            }
+            let si = r.aux as usize;
+            if si >= n_slots || !keep_slot[si] {
+                r.mark_dead();
+            }
+        }
+    }
+}
+
+/// A5 (`rust-semantics.md`) + C3 soundness fix:
+/// Extract verified single-block `(block_idx, live_rank, dead_rank)` lifetimes for unescaped
+/// slots with well-formed paired `StorageLive`/`StorageDead` markers AFTER all L-IR lowering,
+/// `legalize_i128`, `cleanup_layout_cfg`, and `fsched` reordering, and then erase every
+/// `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
+///
+/// Running on the final post-`fsched` instruction order guarantees coordinates can never go
+/// stale across CFG splits, block merging, or instruction rescheduling.
+pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) {
     let n_slots = func.slots.len();
     func.slot_single_block_lifetime = vec![None; n_slots];
     if n_slots == 0 {
@@ -531,9 +603,9 @@ fn extract_storage_lifetimes(func: &mut Function) {
         return;
     }
 
-    // Track `SlotAddr`-derived values so we verify every use stays inside `[live_pos, dead_pos]`.
+    // Track `SlotAddr`-derived values (including `Cast(PtrToPtr | Transmute)`) so we verify
+    // every use stays inside `[live_pos, dead_pos]` and no address escapes in final L-IR.
     let mut val_slot: Vec<Option<usize>> = vec![None; func.num_insts()];
-    let mut block_has_bounds_check = vec![false; func.blocks.len()];
     let mut live_loc: Vec<Option<(usize, u32)>> = vec![None; n_slots];
     let mut dead_loc: Vec<Option<(usize, u32)>> = vec![None; n_slots];
     let mut invalid = vec![false; n_slots];
@@ -541,13 +613,6 @@ fn extract_storage_lifetimes(func: &mut Function) {
     for (si, slot) in func.slots.iter().enumerate() {
         if slot.is_indirect_ret || func.is_slot_retired(kfrc_cfg_ir::ir::SlotId(si as u32)) {
             invalid[si] = true;
-        }
-    }
-    for blk in &func.blocks {
-        for si in 0..n_slots {
-            if AliasDomain::local(si as u32).is_escaped(blk.escape_out) {
-                invalid[si] = true;
-            }
         }
     }
 
@@ -558,9 +623,6 @@ fn extract_storage_lifetimes(func: &mut Function) {
                 continue;
             }
             match rec.op {
-                Opcode::BoundsCheck => {
-                    block_has_bounds_check[bi] = true;
-                }
                 Opcode::StorageLive => {
                     let si = rec.aux as usize;
                     if si < n_slots {
@@ -593,7 +655,10 @@ fn extract_storage_lifetimes(func: &mut Function) {
                     }
                 }
                 Opcode::Cast
-                    if kfrc_cfg_ir::ir::decode_cast(rec.aux) == CastKind::PtrToPtr =>
+                    if matches!(
+                        kfrc_cfg_ir::ir::decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
                 {
                     if let Some(si) = val_slot[rec.a as usize] {
                         val_slot[v.index()] = Some(si);
@@ -604,7 +669,8 @@ fn extract_storage_lifetimes(func: &mut Function) {
         }
     }
 
-    // Validate that every reference to a candidate slot happens strictly within `(bi, live..=dead)`.
+    // Validate that every reference to a candidate slot stays strictly within `(bi, live..=dead)`
+    // AND does not escape via store-value, call, inline asm, terminator, or unknown op.
     for (bi, blk) in func.blocks.iter().enumerate() {
         for (pos, &v) in blk.insts.iter().enumerate() {
             let rec = func.inst(v);
@@ -612,6 +678,41 @@ fn extract_storage_lifetimes(func: &mut Function) {
                 continue;
             }
             let pos = pos as u32;
+            // Any non-Load/Store-addr/CopyBytes-dst-src/addr-derivation use escapes the slot.
+            match rec.op {
+                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => {}
+                Opcode::Cast
+                    if matches!(
+                        kfrc_cfg_ir::ir::decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) => {}
+                Opcode::Load => {}
+                Opcode::Store => {
+                    if let Some(si) = val_slot[rec.b as usize] {
+                        invalid[si] = true;
+                    }
+                }
+                Opcode::CopyBytes => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    for &raw in args.iter().skip(2) {
+                        if (raw as usize) < val_slot.len()
+                            && let Some(si) = val_slot[raw as usize]
+                        {
+                            invalid[si] = true;
+                        }
+                    }
+                }
+                _ => {
+                    func.for_each_operand(v, |op| {
+                        if op.is_valid()
+                            && op.index() < val_slot.len()
+                            && let Some(si) = val_slot[op.index()]
+                        {
+                            invalid[si] = true;
+                        }
+                    });
+                }
+            }
             let mut check_si = |si: usize| {
                 if invalid[si] {
                     return;
@@ -658,16 +759,26 @@ fn extract_storage_lifetimes(func: &mut Function) {
             && let (Some((lb, lp)), Some((db, dp))) = (live_loc[si], dead_loc[si])
             && lb == db
             && lp < dp
-            && !block_has_bounds_check[lb]
         {
             func.slot_single_block_lifetime[si] = Some((lb as u32, lp, dp));
+        }
+    }
+
+    // Finally erase all `StorageLive`/`StorageDead` markers before `LirFunction::try_seal`.
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let r = func.inst_table.get_mut(v);
+            if !r.is_dead() && matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) {
+                r.mark_dead();
+            }
         }
     }
 }
 
 pub fn lower_abi_and_semantics(func: &mut Function) {
-    // A5: Extract verified single-block `StorageLive`/`StorageDead` slot lifetimes before erasing.
-    extract_storage_lifetimes(func);
+    // Clear any stale lifetime snapshot; exact post-lowering/post-fsched coordinates are
+    // extracted at the end of `post_lir::run_post_lir` right before `LirFunction::try_seal`.
+    func.slot_single_block_lifetime.clear();
     let u64_ty = func.types.intern_shape(TypeShape::Int {
         width: IntegerWidth::W64,
         signed: false,
@@ -1831,12 +1942,16 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     new_insts.push(v);
                 }
 
-                Opcode::Assume
-                | Opcode::Escape
-                | Opcode::StorageLive
-                | Opcode::StorageDead => {
-                    // Semantic proof / escape / slot-lifetime markers already consumed by S-IR passes; erase.
+                Opcode::Assume | Opcode::Escape => {
+                    // Semantic proof / escape markers already consumed by S-IR passes; erase.
                     func.inst_mut(v).mark_dead();
+                }
+
+                Opcode::StorageLive | Opcode::StorageDead => {
+                    // C3: Keep `StorageLive`/`StorageDead` markers alive through `legalize_i128`,
+                    // `cleanup_layout_cfg`, and `fsched` so exact final L-IR single-block slot
+                    // lifetimes are extracted and erased right before `LirFunction::try_seal`.
+                    new_insts.push(v);
                 }
 
                 _ => new_insts.push(v),

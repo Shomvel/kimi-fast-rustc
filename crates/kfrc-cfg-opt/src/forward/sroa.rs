@@ -730,8 +730,12 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     let mut promoted_any = false;
 
     // Track exact `(slot_idx, const_byte_off)` through `SlotAddr`, `Copy`, `PtrToPtr`, and `FieldAddr`!
+    // C7: Also track `strict_field_ref` (true ONLY for clean `&s.field` chains that never crossed
+    // `Cast(Transmute)` or non-`Reference` `Cast(PtrToPtr)`) so Field-Level Partial SROA never
+    // trusts provenance across raw/transmuted pointers!
     let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; func.num_insts()];
     let mut any_slot_ptr: Vec<Option<usize>> = vec![None; func.num_insts()];
+    let mut strict_field_ref: Vec<bool> = vec![false; func.num_insts()];
     for &bb in &dom.rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
@@ -744,11 +748,13 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     if si < n_slots {
                         exact_slot_off[v.index()] = Some((si, 0));
                         any_slot_ptr[v.index()] = Some(si);
+                        strict_field_ref[v.index()] = true;
                     }
                 }
                 Opcode::Copy => {
                     exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
                     any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                    strict_field_ref[v.index()] = strict_field_ref[rec.a as usize];
                 }
                 Opcode::Cast
                     if matches!(
@@ -758,6 +764,18 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 {
                     exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
                     any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                    // C7: Never propagate `strict_field_ref` through `Cast(Transmute)` or raw
+                    // pointer casts; only preserve across pure `&mut T -> &T` reference reborrows.
+                    if decode_cast(rec.aux) == CastKind::PtrToPtr
+                        && strict_field_ref[rec.a as usize]
+                        && matches!(
+                            func.types.shape(func.ty(ValueId(rec.a))),
+                            TypeShape::Reference { .. }
+                        )
+                        && matches!(func.types.shape(func.ty(v)), TypeShape::Reference { .. })
+                    {
+                        strict_field_ref[v.index()] = true;
+                    }
                 }
                 Opcode::MakeAggregate if rec.b == 1 => {
                     let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
@@ -783,6 +801,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         && let Some(off) = base_off.checked_add(rec.aux)
                     {
                         exact_slot_off[v.index()] = Some((si, off));
+                        strict_field_ref[v.index()] = strict_field_ref[rec.a as usize];
                     }
                 }
                 Opcode::IndexAddr => {
@@ -794,6 +813,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         && let Some(off) = base_off.checked_add(delta32)
                     {
                         exact_slot_off[v.index()] = Some((si, off));
+                        strict_field_ref[v.index()] = strict_field_ref[rec.a as usize];
                     }
                 }
                 _ => {}
@@ -921,6 +941,8 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                             && let Some(si) = any_slot_ptr[op.index()]
                         {
                             if is_call
+                                && strict_field_ref[op.index()]
+                                && func.types.is_freeze(func.slots[si].ty)
                                 && let Some((esi, off)) = exact_slot_off[op.index()]
                                 && esi == si
                                 && off > 0
@@ -1464,16 +1486,23 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             promoted_any = true;
         }
     }
-    // Erase stale `Escape` markers targeting slots that were just fully promoted/zeroed so
-    // their `SlotAddr` chains also vanish completely in the next DCE sweep!
+    // Erase stale `Escape` and `StorageLive`/`StorageDead` markers targeting slots that were
+    // just fully promoted/zeroed so their `SlotAddr` chains also vanish cleanly (C5).
     for &bb in &dom.rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
-            if !rec.is_dead()
-                && rec.op == Opcode::Escape
+            if rec.is_dead() {
+                continue;
+            }
+            if rec.op == Opcode::Escape
                 && (rec.a as usize) < any_slot_ptr.len()
                 && let Some(si) = any_slot_ptr[rec.a as usize]
                 && func.is_slot_retired(SlotId(si as u32))
+            {
+                func.inst_table.get_mut(v).mark_dead();
+            } else if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
+                && (rec.aux as usize) < n_slots
+                && func.is_slot_retired(SlotId(rec.aux))
             {
                 func.inst_table.get_mut(v).mark_dead();
             }

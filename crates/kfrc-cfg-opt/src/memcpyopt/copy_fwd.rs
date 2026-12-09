@@ -127,6 +127,16 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         write_may_clobber_read(w1, dom, global_esc) || write_may_clobber_read(w2, dom, global_esc)
     };
 
+    // C5: Track all source slots whose lifetimes are extended by forwarding so we erase any
+    // stale `StorageDead(src_slot)` across the function once after the per-block sweep.
+    let mut extended_src_slots: HashSet<SlotId> = HashSet::default();
+    let has_any_storage_dead = func.blocks.iter().any(|b| {
+        b.insts.iter().any(|&v| {
+            let r = func.inst(v);
+            !r.is_dead() && r.op == Opcode::StorageDead
+        })
+    });
+
     for bi in 0..func.blocks.len() {
         let insts = func.blocks[bi].insts.clone();
         let mut new_insts: Vec<ValueId> = Vec::with_capacity(insts.len());
@@ -188,11 +198,14 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             func.insts_mut()[v.index()].a = ac.src_ptr.0;
                             func.insts_mut()[v.index()].aux = delta32;
                             func.insts_mut()[v.index()].alias = ac.src_dom;
-                            if let Some(src_sid) = ac.src_slot
-                                && let Some(markers) = storage_dead_markers.remove(&src_sid)
-                            {
-                                for mv in markers {
-                                    func.insts_mut()[mv.index()].mark_dead();
+                            if let Some(src_sid) = ac.src_slot {
+                                if let Some(markers) = storage_dead_markers.remove(&src_sid) {
+                                    for mv in markers {
+                                        func.insts_mut()[mv.index()].mark_dead();
+                                    }
+                                }
+                                if has_any_storage_dead {
+                                    extended_src_slots.insert(src_sid);
                                 }
                             }
                             stats.copies_forwarded += 1;
@@ -240,11 +253,14 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             let src_slot_extra_idx = rec.a as usize + 1;
                             func.extra[src_slot_extra_idx] = new_src.0;
                             effective_src = new_src;
-                            if let Some(src_sid) = ac.src_slot
-                                && let Some(markers) = storage_dead_markers.remove(&src_sid)
-                            {
-                                for mv in markers {
-                                    func.insts_mut()[mv.index()].mark_dead();
+                            if let Some(src_sid) = ac.src_slot {
+                                if let Some(markers) = storage_dead_markers.remove(&src_sid) {
+                                    for mv in markers {
+                                        func.insts_mut()[mv.index()].mark_dead();
+                                    }
+                                }
+                                if has_any_storage_dead {
+                                    extended_src_slots.insert(src_sid);
                                 }
                             }
                             stats.copies_forwarded += 1;
@@ -411,6 +427,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         new_insts.retain(|&v| !func.inst(v).is_dead());
         func.blocks[bi].insts = new_insts;
     }
+    for src_sid in extended_src_slots {
+        func.erase_slot_storage_dead(src_sid);
+    }
 }
 
 /// Pass 1.25 / Pass 3: Fixpoint Dead-Slot Write Elimination (DSE).
@@ -492,7 +511,12 @@ pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
                     continue;
                 }
                 match rec.op {
-                    Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {}
+                    Opcode::SlotAddr
+                    | Opcode::Copy
+                    | Opcode::FieldAddr
+                    | Opcode::IndexAddr
+                    | Opcode::StorageLive
+                    | Opcode::StorageDead => {}
                     Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {}
                     Opcode::Store => {
                         // Writing to `rec.a` does not read it; storing the address `rec.b` escapes it.
@@ -559,7 +583,7 @@ pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
     }
     for (si, &alive) in final_slot_used.iter().enumerate() {
         if !alive {
-            func.retire_slot(SlotId(si as u32));
+            func.retire_slot_and_erase_markers(SlotId(si as u32));
         }
     }
     total_removed

@@ -126,6 +126,71 @@ impl OptConfig {
     }
 }
 
+/// Declarative pass invalidation contract (C4 / P2.2):
+/// Tracks which analyses remain valid across passes so CFG- or memory-mutating passes
+/// (`tagsplit`, `peel`, `loops`, `heapfwd`, etc.) can never leave stale `blocks[bi].escape_out`
+/// or stale `AnalysisCache` epochs for downstream DSE / SLP passes.
+#[derive(Clone, Copy, Debug)]
+struct PreservedAnalyses {
+    cfg: bool,
+    mem: bool,
+    defs: bool,
+}
+
+impl PreservedAnalyses {
+    const CFG_AND_MEM: Self = Self {
+        cfg: true,
+        mem: true,
+        defs: false,
+    };
+    const CFG_ONLY: Self = Self {
+        cfg: true,
+        mem: false,
+        defs: false,
+    };
+    const NONE: Self = Self {
+        cfg: false,
+        mem: false,
+        defs: false,
+    };
+}
+
+struct PassState<'a> {
+    env: &'a PassEnv,
+    escapes_valid: bool,
+}
+
+impl<'a> PassState<'a> {
+    fn new(env: &'a PassEnv) -> Self {
+        Self {
+            env,
+            escapes_valid: true,
+        }
+    }
+
+    fn record(&mut self, func: &mut Function, name: &str, preserved: PreservedAnalyses) {
+        if !preserved.cfg {
+            func.bump_cfg_epoch();
+            self.escapes_valid = false;
+        }
+        if !preserved.mem {
+            func.bump_mem_epoch();
+            self.escapes_valid = false;
+        }
+        if !preserved.defs {
+            func.bump_def_epoch();
+        }
+        self.env.post_pass(func, name);
+    }
+
+    fn ensure_escapes(&mut self, func: &mut Function) {
+        if !self.escapes_valid {
+            func.analyze_cfg_and_escapes();
+            self.escapes_valid = true;
+        }
+    }
+}
+
 /// Run the full `kfrc-cfg` optimization pipeline on `func`, returning the optimized
 /// function and measured telemetry.
 pub fn optimize_function(
@@ -365,18 +430,19 @@ pub fn optimize_function(
     stats.flags = flags;
 
     // Phase 2: Perceus/Heap Elision + Hot-Loop Passes (gated by `cfg.run_loops` & `FuncFlags`).
+    let mut pass_state = PassState::new(env);
     if cfg.run_loops && flags.has(FuncFlags::HAS_HEAP_OPS) && !env.is_disabled("heapfwd") {
         let hf = scalar_ext::run_heapfwd(&mut reduced);
         if hf > 0 {
             stats.scalar_ext.heap_copies_forwarded += hf;
-            env.post_pass(&reduced, "heapfwd");
+            pass_state.record(&mut reduced, "heapfwd", PreservedAnalyses::CFG_ONLY);
         }
     }
     if cfg.run_loops && reduced.blocks.len() >= 3 && !env.is_disabled("tagsplit") {
         let ts = scalar_ext::run_tagsplit(&mut reduced);
         if ts > 0 {
             stats.scalar_ext.tag_regions_split += ts;
-            env.post_pass(&reduced, "tagsplit");
+            pass_state.record(&mut reduced, "tagsplit", PreservedAnalyses::NONE);
         }
     }
     if cfg.run_loops
@@ -387,12 +453,25 @@ pub fn optimize_function(
         let pl = loop_ext::run_peel(&mut reduced);
         if pl > 0 {
             stats.loop_ext.rodata_loops_peeled += pl;
-            env.post_pass(&reduced, "peel");
+            pass_state.record(&mut reduced, "peel", PreservedAnalyses::NONE);
         }
     }
     if cfg.run_loops && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS) {
         let lstats = optimize_loops_and_heap_with_callees(&mut reduced, callees);
+        let loops_mutated = lstats.perceus_reuses > 0
+            || lstats.heap_elided_to_stack > 0
+            || lstats.bounds_checks_eliminated > 0
+            || lstats.loops_rotated > 0
+            || lstats.scalars_promoted > 0
+            || lstats.loops_runrolled > 0
+            || lstats.loops_unrolled > 0
+            || lstats.loops_idiom_lowered > 0
+            || lstats.loops_vectorized > 0
+            || lstats.licm_hoisted > 0;
         stats.loops = lstats;
+        if loops_mutated {
+            pass_state.record(&mut reduced, "loops", PreservedAnalyses::NONE);
+        }
     }
 
     // Phase 2.2: Single-use `DemandedBits`, Straight-Line Full-Overwrite DSE, Endian Combine,
@@ -402,9 +481,12 @@ pub fn optimize_function(
             let db = idioms::run_demanded_bits(&mut reduced);
             if db > 0 {
                 stats.idioms.demanded_bits_simplified += db;
-                env.post_pass(&reduced, "demanded_bits");
+                pass_state.record(&mut reduced, "demanded_bits", PreservedAnalyses::CFG_AND_MEM);
             }
         }
+        // C4: Guarantee fresh `blocks[bi].escape_out` after any CFG/memory-mutating Phase 2 pass
+        // before running `straight_line_overwrite_dse` or `slp`!
+        pass_state.ensure_escapes(&mut reduced);
         // Stage 4 ordering invariant: `dse` (`dead_slot_dse` + `straight_line_overwrite_dse`)
         // ALWAYS runs BEFORE `store_coalesce` (`endian_combine` / `store_merge`).
         if !env.is_disabled("dse") && !env.is_disabled("straight_line_dse") {
@@ -416,9 +498,7 @@ pub fn optimize_function(
                 let dse = dse_slots + dse_sl;
                 if dse > 0 {
                     stats.memcpyopt.dead_slot_writes_removed += dse;
-                    reduced.bump_mem_epoch();
-                    reduced.bump_def_epoch();
-                    env.post_pass(&reduced, "straight_line_dse");
+                    pass_state.record(&mut reduced, "straight_line_dse", PreservedAnalyses::CFG_ONLY);
                 }
                 cache.mark_dse_fresh(&reduced);
             }
@@ -428,9 +508,7 @@ pub fn optimize_function(
             if id.endian_loads_combined > 0 || id.endian_stores_combined > 0 {
                 stats.idioms.endian_loads_combined += id.endian_loads_combined;
                 stats.idioms.endian_stores_combined += id.endian_stores_combined;
-                reduced.bump_mem_epoch();
-                reduced.bump_def_epoch();
-                env.post_pass(&reduced, "endian_combine");
+                pass_state.record(&mut reduced, "endian_combine", PreservedAnalyses::CFG_ONLY);
             }
         }
         if !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
@@ -440,20 +518,17 @@ pub fn optimize_function(
                 let merged = crate::memcpyopt::run_store_merge(&mut reduced);
                 if merged > 0 {
                     stats.memcpyopt.narrow_or_inplace_copies += merged;
-                    reduced.bump_mem_epoch();
-                    reduced.bump_def_epoch();
-                    env.post_pass(&reduced, "store_merge");
+                    pass_state.record(&mut reduced, "store_merge", PreservedAnalyses::CFG_ONLY);
                 }
                 cache.mark_store_coalesce_fresh(&reduced);
             }
         }
         if !env.is_disabled("slp") {
+            pass_state.ensure_escapes(&mut reduced);
             let slp_st = slp::run_slp(&mut reduced);
             if slp_st.store_packs_vectorized > 0 {
                 stats.slp.store_packs_vectorized += slp_st.store_packs_vectorized;
-                reduced.bump_mem_epoch();
-                reduced.bump_def_epoch();
-                env.post_pass(&reduced, "slp");
+                pass_state.record(&mut reduced, "slp", PreservedAnalyses::CFG_ONLY);
             }
         }
     }

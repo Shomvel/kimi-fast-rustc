@@ -998,12 +998,50 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     BinaryOp::BitAnd => {
+                        // P6: Fold redundant `x & mask` when `x` is already proven to have zero
+                        // bits outside `mask` (via `UnsignedRange`, `KnownBits`, prior `BitAnd`,
+                        // or unsigned zero-extending `Cast(IntToInt)`).
+                        let redundant_mask = if out.same_bank_and_scalar_width(ty, out.ty(l)) {
+                            let by_fact = match out.fact(l) {
+                                ValueFact::UnsignedRange { max, .. } => {
+                                    (rc & rc.wrapping_add(1)) == 0 && max <= rc
+                                }
+                                _ => false,
+                            };
+                            let by_cast = {
+                                let lrec = out.inst(l);
+                                lrec.op == Opcode::Cast
+                                    && decode_cast(lrec.aux) == CastKind::IntToInt
+                                    && out
+                                        .scalar_int_info(out.ty(ValueId(lrec.a)))
+                                        .is_some_and(|(sb, signed)| {
+                                            !signed
+                                                && sb > 0
+                                                && sb < 64
+                                                && (((1u64 << sb) - 1) & !rc) == 0
+                                        })
+                            };
+                            by_fact || by_cast
+                        } else {
+                            false
+                        };
+                        if redundant_mask {
+                            stats.constants_folded += 1;
+                            return l;
+                        }
                         let lrec = out.inst(l);
                         if lrec.op == Opcode::BinOp
                             && decode_binop(lrec.aux) == BinaryOp::BitAnd
                             && let Some(prev_c) = const_scalar_of(out, ValueId(lrec.b))
                         {
-                            let mask_val = emit_const_scalar(out, bb, prev_c & rc, ty, gvn);
+                            let combined = prev_c & rc;
+                            if combined == prev_c
+                                && out.same_bank_and_scalar_width(ty, out.ty(l))
+                            {
+                                stats.constants_folded += 1;
+                                return l;
+                            }
+                            let mask_val = emit_const_scalar(out, bb, combined, ty, gvn);
                             let nrec = InstRec::new(
                                 Opcode::BinOp,
                                 AliasDomain::NONE,
@@ -2632,10 +2670,10 @@ pub(super) fn reduce_single_inst(
     }
 }
 
-/// L41-safe coercion when folding `Field` / `ExtractWord` through `PackWords` / `MakeSlice` /
-/// `MakeAggregate`: preserves register bank and emits an explicit `Cast(IntToInt)` whenever
-/// scalar integer widths differ (e.g. `u64` word extracted as `u32` / `char`).
-fn coerce_extracted_value(
+/// L41-safe scalar/vector coercion helper shared by `Field`/`ExtractWord` folding and
+/// `forward/inline.rs` return paths (C8): preserves register bank and emits an explicit
+/// `Cast(IntToInt)` whenever scalar integer widths differ (e.g. `u64` -> `u32` / `char`).
+pub(super) fn coerce_extracted_value(
     out: &mut Function,
     bb: BlockId,
     chosen: ValueId,

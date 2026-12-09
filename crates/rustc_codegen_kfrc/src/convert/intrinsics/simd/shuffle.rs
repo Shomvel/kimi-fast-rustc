@@ -146,6 +146,96 @@ impl<'tcx> Converter<'tcx> {
                 }
             }
         }
+        // P5: Contiguous sub-vector slice fast path (e.g. `half` `_mm_cvtph_ps` `f16x8 -> f16x4`
+        // with `indices == [0, 1, 2, 3]` or `[4, 5, 6, 7]`): copy directly via a single aligned
+        // 8-byte `u64` or 16-byte Bank-1 `Vec128` chunk instead of scalar lane-by-lane STLF copies.
+        if !indices.is_empty() {
+            let start = u64::from(indices[0]);
+            let is_contig = indices
+                .iter()
+                .enumerate()
+                .all(|(i, &idx)| u64::from(idx) == start + i as u64);
+            let elem_bytes = u64::from(input.bits) / 8;
+            let input_bytes = input.lanes.saturating_mul(elem_bytes);
+            let result_bytes = result.lanes.saturating_mul(elem_bytes);
+            let from_arg0 = is_contig && start + result.lanes <= input.lanes;
+            let from_arg1 = is_contig
+                && start >= input.lanes
+                && start + result.lanes <= input.lanes.saturating_mul(2);
+            if from_arg0 || from_arg1 {
+                let src_arg = if from_arg0 { args[0] } else { args[1] };
+                let lane_off = if from_arg0 { start } else { start - input.lanes };
+                let byte_off = lane_off.saturating_mul(elem_bytes);
+                if result_bytes == 16
+                    && byte_off % 16 == 0
+                    && let Some(chunks_in) = Self::simd_chunks_128_count(input)
+                {
+                    let chunk_idx = (byte_off / 16) as usize;
+                    if chunk_idx < chunks_in {
+                        let chunks = self.simd_read_chunks_128(src_arg, input, chunks_in);
+                        return self.simd_write_chunks_128(destination, result, &[chunks[chunk_idx]]);
+                    }
+                } else if result_bytes == 8
+                    && input_bytes >= 8
+                    && input_bytes % 8 == 0
+                    && byte_off % 8 == 0
+                {
+                    let n_u64 = input_bytes / 8;
+                    let word_idx = byte_off / 8;
+                    let snapshot = self.intrinsic_temp(input.ty, Rvalue::Use(src_arg));
+                    let Operand::Copy(snapshot_place) = snapshot else {
+                        unreachable!()
+                    };
+                    let u64_ty = self.tcx.types.u64;
+                    let src_raw = self.intrinsic_temp(
+                        Ty::new_mut_ptr(self.tcx, input.ty),
+                        Rvalue::RawPointer(Mutability::Mut, snapshot_place),
+                    );
+                    let src_arr_ty = Ty::new_array(self.tcx, u64_ty, n_u64);
+                    let src_arr_ptr_ty = Ty::new_mut_ptr(self.tcx, src_arr_ty);
+                    let src_arr_ptr_id = self.ty(src_arr_ptr_ty);
+                    let src_arr_ptr = self.intrinsic_temp(
+                        src_arr_ptr_ty,
+                        Rvalue::Cast(CastKind::PtrToPtr, src_raw, src_arr_ptr_id),
+                    );
+                    let Operand::Copy(src_arr_ptr_place) = src_arr_ptr else {
+                        unreachable!()
+                    };
+                    let src_word_place = Place {
+                        local: src_arr_ptr_place.local,
+                        projection: self.builder.add_projection(vec![
+                            ProjectionElem::Deref,
+                            ProjectionElem::ConstantIndex {
+                                offset: word_idx,
+                                min_length: n_u64,
+                                from_end: false,
+                            },
+                        ]),
+                    };
+                    let word_val = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(src_word_place)));
+                    let dst_raw = self.intrinsic_temp(
+                        Ty::new_mut_ptr(self.tcx, result.ty),
+                        Rvalue::RawPointer(Mutability::Mut, destination),
+                    );
+                    let dst_u64_ptr_ty = Ty::new_mut_ptr(self.tcx, u64_ty);
+                    let dst_u64_ptr_id = self.ty(dst_u64_ptr_ty);
+                    let dst_u64_ptr = self.intrinsic_temp(
+                        dst_u64_ptr_ty,
+                        Rvalue::Cast(CastKind::PtrToPtr, dst_raw, dst_u64_ptr_id),
+                    );
+                    let Operand::Copy(dst_u64_ptr_place) = dst_u64_ptr else {
+                        unreachable!()
+                    };
+                    let dst_word_place = Place {
+                        local: dst_u64_ptr_place.local,
+                        projection: self.builder.add_projection(vec![ProjectionElem::Deref]),
+                    };
+                    self.builder
+                        .push_statement(StatementKind::Assign(dst_word_place, Rvalue::Use(word_val)));
+                    return Ok(());
+                }
+            }
+        }
         // Pure bit-copy lane shuffle: reinterpret `f16` elements as `u16` so hardware F16C
         // helpers (`_mm_cvtph_ps`) never materialize unsupported scalar `f16` IR values (L20).
         let (read_input, write_result) = if matches!(input.element.kind(), ty::Float(ty::FloatTy::F16))
