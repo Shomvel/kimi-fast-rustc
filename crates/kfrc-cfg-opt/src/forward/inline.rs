@@ -804,13 +804,31 @@ pub(super) fn reduce_inlined_inst(
             let mut decl = callee.heap_alloc_decl(rec.aux);
             if let Some(et) = decl.elem_ty {
                 decl.elem_ty = Some(remap_ty(callee, out, ty_cache, et));
+            } else if matches!(
+                decl.kind,
+                kfrc_cfg_ir::ir::HeapAllocKind::GrowableBuf
+                    | kfrc_cfg_ir::ir::HeapAllocKind::RawBytes
+            ) && let Some((caller_elem_ty, caller_elem_needs_drop)) = out.container_elem_info
+            {
+                // Wave 3-B: Type-erased `RawVecInner` / `Global::alloc_impl` inlined into a
+                // concrete `RawVec<T>` / `Vec<T>` / `String` caller promotes to `GrowableBuf`
+                // and inherits the caller's exact `T` and `T::needs_drop` so Loop-Carried
+                // Perceus (S3) unlocks on `Vec<u8>` / `String` while staying soundly gated on
+                // `Vec<String>`!
+                decl.kind = kfrc_cfg_ir::ir::HeapAllocKind::GrowableBuf;
+                decl.elem_ty = Some(caller_elem_ty);
+                decl.elem_needs_drop = caller_elem_needs_drop;
             }
             if let Some(sid) = decl.alloc_sym {
                 if let Some(sym_name) = callee.symbols.get(sid as usize) {
                     decl.alloc_sym = Some(out.intern_symbol(sym_name).0);
                 }
             }
-            let new_aux = if rec.aux >= 2 || decl.elem_ty.is_some() || decl.alloc_sym.is_some() {
+            let new_aux = if rec.aux >= 2
+                || decl.elem_ty.is_some()
+                || decl.alloc_sym.is_some()
+                || decl.kind != kfrc_cfg_ir::ir::HeapAllocKind::RawBytes
+            {
                 out.add_heap_alloc(decl)
             } else {
                 rec.aux

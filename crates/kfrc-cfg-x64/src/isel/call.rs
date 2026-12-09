@@ -120,12 +120,13 @@ impl<'a> IselCtx<'a> {
             _ => {}
         }
         self.has_calls = true;
-        // Pillar 2 `WideMultiRegReturn`: when calling an internal 24..=48B `PassMode::Indirect`
-        // callee with `WideMultiRegReturn { gprs, xmms: 0 }`, omit `raw_args[0]` (`sret` ptr)
-        // from outgoing ABI regs, receive `WIDE_RET_REGS[0..gprs]`, and store into `[dst_ptr + 8*k]`.
+        // Pillar 2 `WideMultiRegReturn`: when calling an internal 24..=48B `sret` callee with
+        // `WideMultiRegReturn { gprs, xmms: 0 }` (either raw `PassMode::Indirect` or normalized
+        // `PassMode::Direct`), omit `raw_args[0]` (`sret` ptr) from outgoing ABI regs, receive
+        // `WIDE_RET_REGS[0..gprs]`, and store directly into `[dst_ptr + 8*k]`.
         if let CallingConv::WideMultiRegReturn { gprs, xmms: 0 } = callee.calling_conv
             && (3..=6).contains(&gprs)
-            && callee.abi.ret == PassMode::Indirect
+            && matches!(callee.abi.ret, PassMode::Indirect | PassMode::Direct)
             && !raw_args.is_empty()
         {
             let dst_ptr = self.ensure_gpr_vreg(ValueId(raw_args[0]), out);
@@ -167,6 +168,13 @@ impl<'a> IselCtx<'a> {
                     mem: MemOp::base_disp(Reg::Virt(dst_ptr), (k as i32) * 8),
                     src: Reg::Virt(rv),
                     bytes: 8,
+                });
+            }
+            if self.func.inst(v).uses > 0 {
+                let rv = self.vreg_of(v);
+                out.push(MInst::Mov {
+                    dst: Reg::Virt(rv),
+                    src: Reg::Virt(dst_ptr),
                 });
             }
             return;

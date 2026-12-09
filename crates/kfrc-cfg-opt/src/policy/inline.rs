@@ -565,13 +565,36 @@ impl InlinePolicy {
                     && summary.residual_cold_cost <= 6
             };
 
+        // Wave 2-B: Micro-inline bypass for tiny non-cold, loop-free leaf/reader helpers
+        // (`<= 24` live insts, `<= 4` blocks, `<= 8` residual cold cost, 0 external calls — e.g.
+        // `serde_json::SliceRead::{peek, eat_char, discard}`, `semver` cursor helpers) so large
+        // parsers (> 3600 insts) never get truncated behind call frames while staying strictly
+        // bounded by Stage A safety guardrails (target features, frame/slot caps, recursion).
+        let is_micro_reader = !in_cold
+            && !summary.calls_external
+            && !summary.has_loops
+            && !effective_cold_heavy_slowpath
+            && summary.live_insts <= 24
+            && summary.block_count <= 4
+            && summary.residual_cold_cost <= 8
+            && (is_hint_inline
+                || is_always_inline
+                || (in_loop && summary.atomic_or_leaf_dispatcher && summary.live_insts <= 20));
+
         let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
             || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
             || is_tiny_always_inline
-            || is_tiny_leaf;
+            || is_tiny_leaf
+            || (is_micro_reader && ctx.repeat_count < if in_loop { 16 } else { 8 });
 
         // Per-caller repeat cap
-        let repeat_max = if in_loop { 8 } else { 4 };
+        let repeat_max = if is_micro_reader {
+            if in_loop { 16 } else { 8 }
+        } else if in_loop {
+            8
+        } else {
+            4
+        };
         if !is_tiny_leaf
             && ctx.repeat_count >= repeat_max
             && summary.live_insts > 10
@@ -581,7 +604,9 @@ impl InlinePolicy {
         }
 
         // Caller hard cap using `projected_insts` (eliminates prefix blind-spot!)
-        let caller_hard_cap = if caller_has_tf && is_tiny_leaf {
+        let caller_hard_cap = if is_micro_reader {
+            if in_loop || caller_has_tf { 6000 } else { 5200 }
+        } else if caller_has_tf && is_tiny_leaf {
             4800
         } else if is_sole {
             if in_loop {

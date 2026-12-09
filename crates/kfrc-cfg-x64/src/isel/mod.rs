@@ -75,13 +75,13 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         &mut isel.local_frame_bytes,
     );
 
-    // Pillar 2 `WideMultiRegReturn`: for `PassMode::Indirect` 24..=48B returns, allocate a
-    // callee-local stack buffer instead of taking an `sret` pointer in `param 0` (`%rdi`),
-    // and load `WIDE_RET_REGS[0..gprs]` at every `Terminator::Return`.
+    // Pillar 2 `WideMultiRegReturn`: for 24..=48B `sret` returns (both normalized
+    // `PlaceAddress` MIR returns and raw `PassMode::Indirect`), allocate a callee-local stack
+    // buffer instead of taking an `sret` pointer in `param 0` (`%rdi`), and load
+    // `WIDE_RET_REGS[0..gprs]` at every `Terminator::Return`.
     if let CallingConv::WideMultiRegReturn { gprs, xmms: 0 } = func.calling_conv
         && (3..=6).contains(&gprs)
-        && func.abi.ret == PassMode::Indirect
-        && !func.param_values.is_empty()
+        && kfrc_cfg_ir::abi::sret_return_size(func) == Some(u64::from(gprs) * 8)
     {
         let bytes = u32::from(gprs) * 8;
         isel.local_frame_bytes = align_up(isel.local_frame_bytes, 8) + bytes;

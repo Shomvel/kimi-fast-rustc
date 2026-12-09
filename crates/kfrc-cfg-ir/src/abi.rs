@@ -9,6 +9,168 @@ use crate::alias::AliasDomain;
 use crate::ir::{CallingConv, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, encode_binop};
 use crate::summary::TrackedQueryOracle;
 
+/// Returns `Some(size_bytes)` when `func` uses an indirect `sret` destination pointer in
+/// `param 0` (either normalized `TypeShape::PlaceAddress { pointee }` return produced by
+/// `build_function`, or raw `PassMode::Indirect` used by synthetic IR tests) and every
+/// `Terminator::Return` returns either `None` or `Some(param_values[0])`.
+pub fn sret_return_size(func: &Function) -> Option<u64> {
+    if func.param_values.is_empty() || func.abi.args.len() != func.param_values.len() {
+        return None;
+    }
+    let sret_param = func.param_values[0];
+    let rets_ok = func.blocks.iter().all(|b| match b.term {
+        crate::ir::Terminator::Return(None) => true,
+        crate::ir::Terminator::Return(Some(rv)) => rv == sret_param,
+        _ => true,
+    });
+    if !rets_ok {
+        return None;
+    }
+    if let kfrc_body::TypeShape::PlaceAddress { pointee } = func.types.shape(func.return_ty) {
+        if func.abi.ret == PassMode::Direct
+            && func.param_tys.first().copied() == Some(func.return_ty)
+        {
+            return func
+                .types
+                .size_align(*pointee)
+                .map(|sa| sa.size)
+                .or_else(|| {
+                    func.deref_args
+                        .first()
+                        .copied()
+                        .filter(|&b| b > 0)
+                        .map(u64::from)
+                });
+        }
+        return None;
+    }
+    if func.abi.ret == PassMode::Indirect {
+        return func.types.size_align(func.return_ty).map(|sa| sa.size);
+    }
+    None
+}
+
+fn sret_return_size_oracle(func: &Function, oracle: &TrackedQueryOracle<'_>) -> Option<u64> {
+    if func.param_values.is_empty() || func.abi.args.len() != func.param_values.len() {
+        return None;
+    }
+    let sret_param = func.param_values[0];
+    let rets_ok = func.blocks.iter().all(|b| match b.term {
+        crate::ir::Terminator::Return(None) => true,
+        crate::ir::Terminator::Return(Some(rv)) => rv == sret_param,
+        _ => true,
+    });
+    if !rets_ok {
+        return None;
+    }
+    if let kfrc_body::TypeShape::PlaceAddress { pointee } = func.types.shape(func.return_ty) {
+        if func.abi.ret == PassMode::Direct
+            && func.param_tys.first().copied() == Some(func.return_ty)
+        {
+            return oracle.size_align(*pointee).map(|sa| sa.size).or_else(|| {
+                func.deref_args
+                    .first()
+                    .copied()
+                    .filter(|&b| b > 0)
+                    .map(u64::from)
+            });
+        }
+        return None;
+    }
+    if func.abi.ret == PassMode::Indirect {
+        return oracle.size_align(func.return_ty).map(|sa| sa.size);
+    }
+    None
+}
+
+/// Hardware STLF-safety gate for auto-enabling `WideMultiRegReturn` on Stock rustc:
+/// returns `true` iff every use of `sret_param = func.param_values[0]` (and pointers derived
+/// from it) is an 8-byte-aligned 8-byte `Store` (or `Terminator::Return(Some(sret_param))`).
+/// Functions writing sub-word enum tags (`1B`/`2B`/`4B`) or `CopyBytes` into `sret` stay on
+/// direct `SysV` `sret` so the callee-local `[rbp - sret_off]` reload + caller store never
+/// trigger double 15-cycle Zen 4 STLF stalls (e.g. `serde_json::Value` / `semver`).
+fn sret_is_word_clean(func: &Function) -> bool {
+    let Some(&sret_param) = func.param_values.first() else {
+        return false;
+    };
+    let n = func.num_insts();
+    let mut is_sret_ptr = vec![false; n];
+    is_sret_ptr[sret_param.index()] = true;
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Copy => {
+                    if is_sret_ptr[rec.a as usize] {
+                        is_sret_ptr[v.index()] = true;
+                    }
+                }
+                Opcode::Cast
+                    if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr =>
+                {
+                    if is_sret_ptr[rec.a as usize] {
+                        is_sret_ptr[v.index()] = true;
+                    }
+                }
+                Opcode::FieldAddr if rec.aux.is_multiple_of(8) => {
+                    if is_sret_ptr[rec.a as usize] {
+                        is_sret_ptr[v.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut saw_store = false;
+    for blk in &func.blocks {
+        for &v in &blk.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() || is_sret_ptr[v.index()] {
+                continue;
+            }
+            if rec.op == Opcode::Store && is_sret_ptr[rec.a as usize] {
+                if !rec.aux.is_multiple_of(8)
+                    || is_sret_ptr[rec.b as usize]
+                    || func
+                        .types
+                        .size_align(func.ty(ValueId(rec.b)))
+                        .is_none_or(|sa| sa.size != 8)
+                {
+                    return false;
+                }
+                saw_store = true;
+                continue;
+            }
+            let mut escapes = false;
+            func.for_each_operand(v, |op| {
+                if op.is_valid() && op.index() < n && is_sret_ptr[op.index()] {
+                    escapes = true;
+                }
+            });
+            if escapes {
+                return false;
+            }
+        }
+        let mut term_bad = false;
+        blk.term.for_each_target(|t| {
+            if func
+                .edge_arg_slice(t.args)
+                .iter()
+                .any(|a| a.is_valid() && a.index() < n && is_sret_ptr[a.index()])
+            {
+                term_bad = true;
+            }
+        });
+        if term_bad {
+            return false;
+        }
+    }
+    saw_store
+}
+
 /// Select the optimal calling convention for `func` directly from `&RecordedTypes`
 /// with zero `TrackedQueryOracle` / `RefCell<QueryDeps>` overhead (Stage 3 main path).
 pub fn select_calling_conv_direct(
@@ -20,37 +182,57 @@ pub fn select_calling_conv_direct(
         return CallingConv::SysV;
     }
 
+    let ret_uses_rdx = matches!(func.abi.ret, PassMode::Pair | PassMode::ScalarPair(_))
+        || matches!(func.abi.ret, PassMode::Cast(c) if c.lanes[1].is_some())
+        || (matches!(func.abi.ret, PassMode::Direct)
+            && !matches!(
+                func.types.shape(func.return_ty),
+                kfrc_body::TypeShape::PlaceAddress { .. }
+            )
+            && func
+                .types
+                .size_align(func.return_ty)
+                .is_some_and(|sa| sa.size > 8));
+    let sret_sz = sret_return_size(func);
+
     // Backend v3 M1 (Pillar 2 / S10): preserve frontend-requested internal conventions
     // strictly when their soundness gates hold.
     match func.calling_conv {
         CallingConv::ColdPreserveMost => {
-            let ret_uses_rdx = matches!(func.abi.ret, PassMode::Pair | PassMode::ScalarPair(_))
-                || matches!(func.abi.ret, PassMode::Cast(c) if c.lanes[1].is_some())
-                || (matches!(func.abi.ret, PassMode::Direct)
-                    && func
-                        .types
-                        .size_align(func.return_ty)
-                        .is_some_and(|sa| sa.size > 8));
             if func.is_nounwind && !ret_uses_rdx {
                 return CallingConv::ColdPreserveMost;
             }
             return CallingConv::SysV;
         }
         CallingConv::WideMultiRegReturn { gprs, xmms } => {
-            if (3..=6).contains(&gprs)
-                && xmms == 0
-                && func.abi.ret == PassMode::Indirect
-                && !func.param_values.is_empty()
-                && func
-                    .types
-                    .size_align(func.return_ty)
-                    .is_some_and(|sa| sa.size == u64::from(gprs) * 8)
-            {
+            if (3..=6).contains(&gprs) && xmms == 0 && sret_sz == Some(u64::from(gprs) * 8) {
                 return CallingConv::WideMultiRegReturn { gprs, xmms };
             }
             return CallingConv::SysV;
         }
         CallingConv::SysV | CallingConv::DualChannelResult { .. } => {}
+    }
+
+    let is_cold_tier = func.compile_tier == crate::ir::CompileTier::Tier0Cold;
+    // Wave 2-A: Auto-enable `ColdPreserveMost` for crate-internal non-address-taken cold
+    // `nounwind` functions (e.g. `serde_json::Error::syntax` / panic-formatting helpers) on
+    // Stock rustc so hot parser loops suffer zero caller-saved GPR spills across cold edges!
+    if is_cold_tier && func.is_nounwind && !ret_uses_rdx {
+        return CallingConv::ColdPreserveMost;
+    }
+
+    // Wave 2-A: Auto-enable `WideMultiRegReturn` (3..=6 GPRs = 24..=48B) for crate-internal
+    // non-address-taken non-cold `sret` functions (e.g. `Result<Value, Error>`) on Stock rustc!
+    if !is_cold_tier
+        && let Some(sz) = sret_sz
+        && (24..=48).contains(&sz)
+        && sz % 8 == 0
+        && sret_is_word_clean(func)
+    {
+        return CallingConv::WideMultiRegReturn {
+            gprs: (sz / 8) as u8,
+            xmms: 0,
+        };
     }
 
     let ret_ty = func.return_ty;
@@ -83,33 +265,49 @@ pub fn select_calling_conv(
         return CallingConv::SysV;
     }
 
+    let ret_uses_rdx = matches!(func.abi.ret, PassMode::Pair | PassMode::ScalarPair(_))
+        || matches!(func.abi.ret, PassMode::Cast(c) if c.lanes[1].is_some())
+        || (matches!(func.abi.ret, PassMode::Direct)
+            && !matches!(
+                func.types.shape(func.return_ty),
+                kfrc_body::TypeShape::PlaceAddress { .. }
+            )
+            && oracle
+                .size_align(func.return_ty)
+                .is_some_and(|sa| sa.size > 8));
+    let sret_sz = sret_return_size_oracle(func, oracle);
+
     match func.calling_conv {
         CallingConv::ColdPreserveMost => {
-            let ret_uses_rdx = matches!(func.abi.ret, PassMode::Pair | PassMode::ScalarPair(_))
-                || matches!(func.abi.ret, PassMode::Cast(c) if c.lanes[1].is_some())
-                || (matches!(func.abi.ret, PassMode::Direct)
-                    && oracle
-                        .size_align(func.return_ty)
-                        .is_some_and(|sa| sa.size > 8));
             if func.is_nounwind && !ret_uses_rdx {
                 return CallingConv::ColdPreserveMost;
             }
             return CallingConv::SysV;
         }
         CallingConv::WideMultiRegReturn { gprs, xmms } => {
-            if (3..=6).contains(&gprs)
-                && xmms == 0
-                && func.abi.ret == PassMode::Indirect
-                && !func.param_values.is_empty()
-                && oracle
-                    .size_align(func.return_ty)
-                    .is_some_and(|sa| sa.size == u64::from(gprs) * 8)
-            {
+            if (3..=6).contains(&gprs) && xmms == 0 && sret_sz == Some(u64::from(gprs) * 8) {
                 return CallingConv::WideMultiRegReturn { gprs, xmms };
             }
             return CallingConv::SysV;
         }
         CallingConv::SysV | CallingConv::DualChannelResult { .. } => {}
+    }
+
+    let is_cold_tier = func.compile_tier == crate::ir::CompileTier::Tier0Cold;
+    if is_cold_tier && func.is_nounwind && !ret_uses_rdx {
+        return CallingConv::ColdPreserveMost;
+    }
+
+    if !is_cold_tier
+        && let Some(sz) = sret_sz
+        && (24..=48).contains(&sz)
+        && sz % 8 == 0
+        && sret_is_word_clean(func)
+    {
+        return CallingConv::WideMultiRegReturn {
+            gprs: (sz / 8) as u8,
+            xmms: 0,
+        };
     }
 
     let ret_ty = func.return_ty;

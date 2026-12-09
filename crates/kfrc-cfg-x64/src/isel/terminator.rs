@@ -404,7 +404,20 @@ impl<'a> IselCtx<'a> {
             Terminator::Return(ret_opt) => {
                 let mut ret_regs = Vec::new();
                 let mut ret_xmms = Vec::new();
-                if let Some(rv) = ret_opt {
+                if let Some((sret_off, gprs)) = self.wide_sret_slot {
+                    // Pillar 2 `WideMultiRegReturn`: load callee-local return words directly into
+                    // `WIDE_RET_REGS[0..gprs]` (`rax, rdx, rcx, rsi, rdi, r8`), bypassing the
+                    // normalized `Some(sret_param)` SysV `sret` return value.
+                    for k in 0..usize::from(gprs) {
+                        let pr = PReg::from_u8(WIDE_RET_REGS[k]);
+                        out.push(MInst::Load {
+                            dst: Reg::Phys(pr),
+                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), sret_off + (k as i32) * 8),
+                            bytes: 8,
+                        });
+                        ret_regs.push(pr);
+                    }
+                } else if let Some(rv) = ret_opt {
                     let mut ret_copies: Vec<(Reg, Reg)> = Vec::new();
                     let mut ret_xmm_copies: Vec<(XmmOperand, XmmOperand)> = Vec::new();
                     match self.func.abi.ret {
@@ -536,18 +549,6 @@ impl<'a> IselCtx<'a> {
                     }
                     if !ret_xmm_copies.is_empty() {
                         out.push(MInst::ParallelCopyXmm(ret_xmm_copies));
-                    }
-                } else if let Some((sret_off, gprs)) = self.wide_sret_slot {
-                    // Pillar 2 `WideMultiRegReturn`: load callee-local return words directly into
-                    // `WIDE_RET_REGS[0..gprs]` (`rax, rdx, rcx, rsi, rdi, r8`).
-                    for k in 0..usize::from(gprs) {
-                        let pr = PReg::from_u8(WIDE_RET_REGS[k]);
-                        out.push(MInst::Load {
-                            dst: Reg::Phys(pr),
-                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), sret_off + (k as i32) * 8),
-                            bytes: 8,
-                        });
-                        ret_regs.push(pr);
                     }
                 }
                 out.push(MInst::Ret { ret_regs, ret_xmms });

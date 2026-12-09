@@ -918,9 +918,18 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let mut sole_call_sites: HashSet<String> = sole_caller_map.keys().cloned().collect();
     sole_call_sites.extend(dual_small_sites);
 
-    // Backend v3 M1: Propagate physical 3-tier classification (`Tier0Cold` / `Tier1Warm` /
-    // `Tier2Hot`) and synchronize Pillar 2 internal calling conventions across all callers.
+    // Backend v3 M1 + Wave 2-A: Propagate physical 3-tier classification (`Tier0Cold` / `Tier1Warm` /
+    // `Tier2Hot`), interprocedural `nounwind` facts, and Pillar 2 internal calling conventions
+    // (`ColdPreserveMost` & `WideMultiRegReturn`) across all callers on Stock rustc too.
     if optimize {
+        for (sym, func) in s_irs.iter_mut() {
+            if !import_only_symbols.contains(sym)
+                && let Some(sum) = summaries.get(sym)
+                && sum.nounwind
+            {
+                func.is_nounwind = true;
+            }
+        }
         classify_crate_compile_tiers(
             &mut s_irs,
             &summaries,

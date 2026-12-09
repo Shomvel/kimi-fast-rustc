@@ -1064,6 +1064,10 @@ pub struct Body {
     /// (`LangItem::ExchangeMalloc`, `RawVec`/`Vec`/`String` -> `GrowableBuf`,
     /// `elem_ty`, and `Ty::needs_drop(tcx)`).
     pub call_heap_allocs: Vec<(BlockId, HeapAllocDecl)>,
+    /// Wave 3-B: Concrete `(elem_ty, elem_needs_drop)` for monomorphized growable container
+    /// methods (`RawVec<T>`, `Vec<T>`, `String`), allowing type-erased `RawVecInner` helpers
+    /// inlined into this function to inherit exact `T::needs_drop(tcx)`.
+    pub container_elem_info: Option<(TyId, bool)>,
     pub is_cold: bool,
 }
 
@@ -1136,6 +1140,7 @@ impl BodyBuilder {
                 types,
                 callee_hints: std::collections::BTreeMap::new(),
                 call_heap_allocs: Vec::new(),
+                container_elem_info: None,
                 is_cold: false,
             },
             open_statements: Vec::new(),
@@ -1157,6 +1162,10 @@ impl BodyBuilder {
 
     pub fn set_cold(&mut self, cold: bool) {
         self.body.is_cold = cold;
+    }
+
+    pub fn set_container_elem_info(&mut self, info: Option<(TyId, bool)>) {
+        self.body.container_elem_info = info;
     }
 
     pub fn record_callee_hints(&mut self, symbol: String, hints: CalleeHints) {

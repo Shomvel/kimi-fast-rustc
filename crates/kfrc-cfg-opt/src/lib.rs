@@ -610,11 +610,15 @@ pub fn optimize_function_with_cha(
     let mut prev_inlined = cfg.inline && stats.forward.calls_inlined > 0;
     if !env.is_disabled("forward") {
         for _round in 0..max_rounds {
-            let too_big = reduced.live_inst_count() > if is_tf_caller { 6000 } else { 3600 };
-            if !prev_progress || (too_big && !prev_inlined) {
+            // Wave 2-B: Lift the outer round-loop cutoff from 3600 -> 5600 so `InlinePolicy`'s
+            // bounded micro-inline bypass (`<= 24` inst leaf/reader helpers) can still eliminate
+            // reader call boundaries inside large parsers (`serde_json`, `semver`, `httparse`),
+            // while `InlinePolicy::caller_hard_cap` continues to block all larger callees > 3600!
+            let hard_stop = reduced.live_inst_count() > if is_tf_caller { 6000 } else { 5600 };
+            if !prev_progress || (hard_stop && !prev_inlined) {
                 break;
             }
-            let allow_inline = cfg.inline && !too_big;
+            let allow_inline = cfg.inline && !hard_stop;
             let skip_mid_lat = reduced.blocks.len() == 1
                 && reduced.num_insts() <= 24
                 && !matches!(reduced.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. });
@@ -686,7 +690,7 @@ pub fn optimize_function_with_cha(
                 || mc_changed;
             stats.forward += f2;
             reduced = reduced2;
-            if too_big {
+            if hard_stop {
                 break;
             }
         }

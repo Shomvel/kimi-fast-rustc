@@ -359,6 +359,9 @@ pub struct Function {
     pub local_alias_domains: Vec<u8>,
     /// Pillar 5 (`SemanticOpsStore`): structured slice/loop hints (`CountedSlice`, `ChunksExact`, etc.).
     pub semantic_loops: Vec<kfrc_body::SemanticLoopHint>,
+    /// Wave 3-B: Concrete `(elem_ty, elem_needs_drop)` for monomorphized `RawVec<T>` / `Vec<T>` /
+    /// `String` methods so inlining type-erased `RawVecInner` refines `GrowableBuf` metadata.
+    pub container_elem_info: Option<(TyId, bool)>,
 
     /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
     pub has_loops: bool,
@@ -464,6 +467,7 @@ impl Function {
             frozen_ref_params: 0,
             local_alias_domains: Vec::new(),
             semantic_loops: Vec::new(),
+            container_elem_info: None,
             has_loops: false,
             compile_tier: CompileTier::Tier1Warm,
             is_nounwind: false,

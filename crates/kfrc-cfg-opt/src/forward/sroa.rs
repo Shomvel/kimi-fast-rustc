@@ -1030,6 +1030,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     // `(bb, inst, pos, byte_off, byte_size)`
     let mut loads_of_slot: Vec<Vec<(BlockId, ValueId, usize, u32, u32)>> =
         vec![Vec::new(); n_slots];
+    // Wave 1-B: Track `StorageLive(si)` positions per slot so undef-safe field SROA
+    // stops backward `live_in` propagation at fresh loop-iteration lifetimes (e.g.
+    // `Option<u8>` in `for j in 0..32u8`) without injecting phantom loop-header phis!
+    let mut storage_lives_of_slot: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); n_slots];
 
     for &bb in &dom.rpo {
         let block = &func.blocks[bb.index()];
@@ -1052,6 +1056,12 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             }
             match rec.op {
                 Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
+                Opcode::StorageLive => {
+                    if (rec.aux as usize) < n_slots {
+                        storage_lives_of_slot[rec.aux as usize].push((bb, pos));
+                    }
+                }
+                Opcode::StorageDead => {}
                 Opcode::Cast
                     if matches!(
                         decode_cast(rec.aux),
@@ -1403,17 +1413,78 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             let n_blocks = func.blocks.len();
             let mut block_last_store: Vec<Option<ValueId>> = vec![None; n_blocks];
             let mut block_first_store_pos: Vec<Option<usize>> = vec![None; n_blocks];
+            let mut block_last_store_pos: Vec<Option<usize>> = vec![None; n_blocks];
             for &(s_bb, _, sv, s_pos) in &fstores {
                 block_last_store[s_bb.index()] = Some(sv);
                 if block_first_store_pos[s_bb.index()].is_none() {
                     block_first_store_pos[s_bb.index()] = Some(s_pos);
                 }
+                block_last_store_pos[s_bb.index()] = Some(s_pos);
             }
+            // Wave 1-B: For unescaped single-register scalar/vector local slots, `StorageLive(si)`
+            // begins a fresh uninitialized lifetime (all fields become `undef`, soundly refined
+            // to `Const(0)` of neutral raw integer type). Stopping backward `live_in` at
+            // `StorageLive(si)` promotes loop-local `Option<u8>` / `Option<T>` payloads cleanly
+            // without injecting loop-carried phis!
+            let use_sl_kills = !has_field_escapes
+                && !has_cold_escapes
+                && !storage_lives_of_slot[si].is_empty()
+                && matches!(
+                    slot_layout,
+                    Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
+                );
+            let mut block_last_sl_pos: Vec<Option<usize>> = vec![None; n_blocks];
+            if use_sl_kills {
+                for &(sl_bb, sl_pos) in &storage_lives_of_slot[si] {
+                    block_last_sl_pos[sl_bb.index()] = Some(sl_pos);
+                }
+            }
+            let block_exit_is_sl_undef: Vec<bool> = (0..n_blocks)
+                .map(|bi| {
+                    use_sl_kills
+                        && match (block_last_sl_pos[bi], block_last_store_pos[bi]) {
+                            (Some(sl), Some(st)) => sl > st,
+                            (Some(_), None) => true,
+                            _ => false,
+                        }
+                })
+                .collect();
+            let block_defines_exit = |bi: usize| -> bool {
+                block_last_store[bi].is_some() || block_exit_is_sl_undef[bi]
+            };
+
             let mut live_in = vec![false; n_blocks];
             let mut work = Vec::new();
+            let mut used_sl_undef = false;
             for &(l_bb, _, l_pos) in &floads {
-                let dominated_in_bb =
-                    block_first_store_pos[l_bb.index()].is_some_and(|sp| sp < l_pos);
+                let latest_store_before = fstores
+                    .iter()
+                    .filter(|&&(sb, _, _, sp)| sb == l_bb && sp < l_pos)
+                    .map(|&(_, _, _, sp)| sp)
+                    .max();
+                let latest_sl_before = if use_sl_kills {
+                    storage_lives_of_slot[si]
+                        .iter()
+                        .filter(|&&(slb, slp)| slb == l_bb && slp < l_pos)
+                        .map(|&(_, slp)| slp)
+                        .max()
+                } else {
+                    None
+                };
+                let dominated_in_bb = match (latest_store_before, latest_sl_before) {
+                    (Some(_), None) => true,
+                    (Some(st), Some(sl)) => {
+                        if sl > st {
+                            used_sl_undef = true;
+                        }
+                        true
+                    }
+                    (None, Some(_)) => {
+                        used_sl_undef = true;
+                        true
+                    }
+                    (None, None) => false,
+                };
                 if !dominated_in_bb && !live_in[l_bb.index()] {
                     live_in[l_bb.index()] = true;
                     work.push(l_bb);
@@ -1429,7 +1500,9 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     if !in_rpo[p.index()] {
                         continue;
                     }
-                    if block_last_store[p.index()].is_none() && !live_in[p.index()] {
+                    if block_exit_is_sl_undef[p.index()] {
+                        used_sl_undef = true;
+                    } else if !block_defines_exit(p.index()) && !live_in[p.index()] {
                         live_in[p.index()] = true;
                         work.push(p);
                     }
@@ -1437,14 +1510,14 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             }
 
             let mut def_available = vec![true; n_blocks];
-            def_available[0] = block_last_store[0].is_some();
+            def_available[0] = block_defines_exit(0);
             loop {
                 let mut changed = false;
                 for &bb in &dom.rpo {
                     if bb == BlockId(0) {
                         continue;
                     }
-                    let avail = if block_last_store[bb.index()].is_some() {
+                    let avail = if block_defines_exit(bb.index()) {
                         true
                     } else {
                         let rpreds: Vec<BlockId> = preds[bb.index()]
@@ -1475,14 +1548,6 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         .collect();
                     !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
                 });
-            // For completely unescaped 1/2/4/8-byte scalar local slots (e.g. the inactive
-            // `Option::None` payload word in `Option<(usize, &u8)>` / `Option<HalfMatch>` after
-            // 16B register-pair splitting), any path reaching a load without a prior store reads
-            // uninitialized local stack memory (`undef`), which is soundly refined to `Const(0)`
-            // of a neutral raw integer type (never a niche/ref/bool type!).
-            // Restrict strictly to small local diamond joins (`live_in_count <= 3`, never
-            // injecting phantom `undef` BlockParams across loop headers/back-edges, which would
-            // bloat register pressure and spill in hot loops like `SlimAVX2`!).
             let live_in_count = live_in.iter().filter(|&&b| b).count();
             let live_in_hits_loop_header = (0..n_blocks).any(|bi| {
                 live_in[bi]
@@ -1491,20 +1556,29 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         .iter()
                         .any(|&p| in_rpo[p.index()] && dom.rpo_pos[p.index()] >= dom.rpo_pos[bi])
             });
+            let is_small_gpr_scalar = func.slots[si].size <= 16
+                && matches!(slot_layout, Some((1 | 2 | 4 | 8, _, 0)));
+            let sl_bounded_ok = all_live_defined
+                && (!used_sl_undef
+                    || is_small_gpr_scalar
+                    || (live_in_count <= 3 && !live_in_hits_loop_header && !live_in[0]));
             let can_fill_undef = !has_field_escapes
                 && !has_cold_escapes
-                && matches!(
-                    slot_layout,
-                    Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
-                )
-                && live_in_count <= 3
-                && !live_in_hits_loop_header
-                && !live_in[0];
-            if !all_live_defined && !can_fill_undef {
+                && (if is_small_gpr_scalar {
+                    live_in_count <= 6
+                } else {
+                    matches!(
+                        slot_layout,
+                        Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
+                    ) && live_in_count <= 3
+                        && !live_in_hits_loop_header
+                        && !live_in[0]
+                });
+            if !sl_bounded_ok && !can_fill_undef {
                 all_fields_promoted = false;
                 continue;
             }
-            let needs_undef_zero = !all_live_defined;
+            let needs_undef_zero = !all_live_defined || used_sl_undef;
 
             let all_same_ty = !needs_undef_zero
                 && fstores.iter().all(|&(_, _, sv, _)| func.ty(sv) == slot_ty)
@@ -1582,6 +1656,9 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 None
             };
             let mut entry_val: Vec<Option<ValueId>> = vec![None; n_blocks];
+            if live_in[0] {
+                entry_val[0] = undef_zero;
+            }
             for &bb in &dom.rpo {
                 if bb != BlockId(0) && live_in[bb.index()] {
                     let bp = func.add_block_param(bb, phi_ty);
@@ -1593,7 +1670,11 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             }
             let mut exit_val: Vec<Option<ValueId>> = vec![None; n_blocks];
             for &bb in &dom.rpo {
-                exit_val[bb.index()] = block_last_store[bb.index()].or(entry_val[bb.index()]);
+                exit_val[bb.index()] = if block_exit_is_sl_undef[bb.index()] {
+                    undef_zero
+                } else {
+                    block_last_store[bb.index()].or(entry_val[bb.index()])
+                };
             }
             for &bb in &dom.rpo {
                 let mut term = std::mem::replace(
@@ -1649,6 +1730,11 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     if let Some(&sv) = store_set.get(&v) {
                         cur = Some(sv);
                         func.inst_table.get_mut(v).mark_dead();
+                    } else if use_sl_kills
+                        && func.inst(v).op == Opcode::StorageLive
+                        && func.inst(v).aux == si as u32
+                    {
+                        cur = undef_zero;
                     } else if load_set.contains_key(&v) {
                         let src = cur.or(undef_zero).expect("verified load has reaching def");
                         let alias = func.value_ptr_alias(src);
