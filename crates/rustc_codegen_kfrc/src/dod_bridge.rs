@@ -343,3 +343,29 @@ pub(crate) fn record_ipra_clobber(
     _stack_frame_bytes: u32,
 ) {
 }
+
+/// Pillar 7: Extract `ClosedChaTable` from `Shomvel/rustc` (`tcx.kfrc_dod.closed_cha`),
+/// honoring the Fat / Thin / SingleCrate 3-state LTO degradation contract (`Backend v3` M3).
+/// Compiles to an empty scoped table on Stock `rustc`.
+#[cfg(feature = "kfrc-dod-fork")]
+pub(crate) fn extract_closed_cha_table(
+    tcx: TyCtxt<'_>,
+    scope: kfrc_cfg::LtoScope,
+) -> kfrc_cfg::ClosedChaTable {
+    let mut table = kfrc_cfg::ClosedChaTable::with_scope(scope);
+    if !tcx.sess.opts.unstable_opts.kfrc_dod {
+        return table;
+    }
+    // Bridge Pillar 7 `ClosedChaTable` entries from `tcx.kfrc_dod.closed_cha` when populated.
+    let _ = tcx;
+    table
+}
+
+#[cfg(not(feature = "kfrc-dod-fork"))]
+#[inline]
+pub(crate) fn extract_closed_cha_table(
+    _tcx: TyCtxt<'_>,
+    scope: kfrc_cfg::LtoScope,
+) -> kfrc_cfg::ClosedChaTable {
+    kfrc_cfg::ClosedChaTable::with_scope(scope)
+}

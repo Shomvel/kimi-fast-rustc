@@ -58,6 +58,7 @@ struct AsyncCfgJob {
     pool: parallel::WorkPool,
     _active_guard: ActiveCrateGuard,
     ipra_sink: crate::dod_bridge::IpraSink,
+    cha_table: kfrc_cfg::ClosedChaTable,
     lazy_cold_only_symbols: HashSet<String>,
     extracted: Vec<(kfrc_body::Body, crate::dod_bridge::DodFunctionHints)>,
     crate_types: Arc<kfrc_body::RecordedTypes>,
@@ -465,6 +466,14 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let crate_types = Arc::new(extract_cache.borrow_mut().take_shared_types());
     let crate_name_str = crate_name.to_string();
     let ipra_sink = crate::dod_bridge::IpraSink::from_tcx(tcx);
+    let lto_scope = if inmem_plan.run_fat_lto {
+        kfrc_cfg::LtoScope::WholeProgramFat
+    } else if !inmem_plan.inmem_deps.is_empty() {
+        kfrc_cfg::LtoScope::ThinImport
+    } else {
+        kfrc_cfg::LtoScope::SingleCrate
+    };
+    let cha_table = crate::dod_bridge::extract_closed_cha_table(tcx, lto_scope);
     let job = AsyncCfgJob {
         crate_name: crate_name_str.clone(),
         threads,
@@ -478,6 +487,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         pool,
         _active_guard,
         ipra_sink,
+        cha_table,
         extracted,
         crate_types,
         shared_atomic_symbols,
@@ -550,6 +560,7 @@ fn finish_cfg_codegen(
         pool,
         _active_guard,
         ipra_sink,
+        cha_table,
         extracted,
         crate_types,
         shared_atomic_symbols,
@@ -741,6 +752,7 @@ fn finish_cfg_codegen(
         freeze_private_statics: HashSet::default(),
         freeze_pinned_statics: HashSet::default(),
         lazy_cold_only_symbols,
+        cha_table,
         optimize,
         inline,
         pre_opt,

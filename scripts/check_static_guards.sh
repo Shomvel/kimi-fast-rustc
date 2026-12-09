@@ -232,6 +232,39 @@ if [ "$stage" -ge 7 ]; then
         echo "GUARD FAIL: missing reverse-RPO DAG ISel or S4 alias epoch guard" >&2
         fail=1
     fi
+    # Backend v3 M3 guards: static 3-Phase CopyingPhase Reducer Stack, zero rewrite_val_everywhere,
+    # Pillar 7 ClosedChaTable + 3-state LtoScope, and IpLattice whole-program IPSCCP.
+    if grep -rn 'fn rewrite_val_everywhere\|rewrite_val_everywhere(' crates/kfrc-cfg-opt/src/ >/dev/null 2>&1; then
+        echo "GUARD FAIL: O(N^2) rewrite_val_everywhere found in kfrc-cfg-opt/src/" >&2
+        fail=1
+    else
+        echo "GUARD OK: zero rewrite_val_everywhere in kfrc-cfg-opt/src/"
+    fi
+    if [ -f crates/kfrc-cfg-opt/src/phase.rs ] \
+        && grep -q 'pub struct Stack<' crates/kfrc-cfg-opt/src/phase.rs \
+        && grep -q 'pub fn run_phase3_late_lower' crates/kfrc-cfg-opt/src/phase.rs; then
+        echo "GUARD OK: static CopyingPhase Reducer Stack present in kfrc-cfg-opt/src/phase.rs"
+    else
+        echo "GUARD FAIL: missing static CopyingPhase Reducer Stack in kfrc-cfg-opt/src/phase.rs" >&2
+        fail=1
+    fi
+    if [ -f crates/kfrc-cfg-ir/src/cha.rs ] \
+        && grep -q 'pub struct ClosedChaTable' crates/kfrc-cfg-ir/src/cha.rs \
+        && grep -q 'pub enum LtoScope' crates/kfrc-cfg-ir/src/cha.rs \
+        && grep -q 'run_devirt_with_cha' crates/kfrc-cfg-opt/src/devirt.rs \
+        && grep -q 'run_ipsccp_and_cha' crates/kfrc-cfg/src/program/graph.rs; then
+        echo "GUARD OK: Pillar 7 ClosedChaTable + LtoScope wired into devirt and ProgramGraph"
+    else
+        echo "GUARD FAIL: missing Pillar 7 ClosedChaTable/LtoScope wiring" >&2
+        fail=1
+    fi
+    if grep -q 'pub enum IpLattice' crates/kfrc-cfg-opt/src/module_opt/ipcp.rs \
+        && grep -q 'pub fn run_module_ipsccp' crates/kfrc-cfg-opt/src/module_opt/ipcp.rs; then
+        echo "GUARD OK: IpLattice whole-program lightweight IPSCCP present"
+    else
+        echo "GUARD FAIL: missing IpLattice or run_module_ipsccp in ipcp.rs" >&2
+        fail=1
+    fi
 fi
 
 exit "$fail"

@@ -582,6 +582,7 @@ pub fn merge_whole_program_lto(
     }
 
     // Pin all opaque-boundary symbols in roots so they are never internalized or pruned.
+    pipeline_input.cha_table.scope = crate::LtoScope::WholeProgramFat;
     for pin in opaque_pins {
         pipeline_input.root_symbols.insert(pin.clone());
     }
@@ -1336,6 +1337,7 @@ mod tests {
             freeze_private_statics: HashSet::default(),
             freeze_pinned_statics: HashSet::default(),
             lazy_cold_only_symbols: HashSet::default(),
+            cha_table: crate::ClosedChaTable::default(),
             optimize: true,
             inline: true,
             pre_opt: true,
@@ -1465,6 +1467,7 @@ mod tests {
                 freeze_private_statics: HashSet::default(),
                 freeze_pinned_statics: HashSet::default(),
                 lazy_cold_only_symbols: HashSet::default(),
+                cha_table: crate::ClosedChaTable::default(),
                 optimize: true,
                 inline: true,
                 pre_opt: true,

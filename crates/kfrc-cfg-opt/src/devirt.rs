@@ -20,16 +20,19 @@
 use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::fx_hash::HashMap as FxHashMap;
-use kfrc_body::{BinaryOp, CastKind, DataObject, TypeOracle};
+use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, SizeAlign, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
+use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable};
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator,
-    ValueFact, ValueId, decode_binop, decode_cast,
+    BlockId, CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, JumpTarget,
+    Opcode, RangeU32, Terminator, ValueFact, ValueId, decode_binop, decode_cast, encode_binop,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DevirtStats {
     pub calls_devirtualized: u32,
+    pub calls_pruned_uninhabited: u32,
+    pub calls_speculated: u32,
     pub vtable_loads_folded: u32,
     pub uniform_params_replaced: u32,
 }
@@ -458,11 +461,87 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
     func.remap_all_operands(|op| if op == from { to } else { op });
 }
 
+fn trace_vtable_load(func: &Function, mut callee_ptr: ValueId) -> Option<(ValueId, u32)> {
+    for _ in 0..4 {
+        let rec = func.inst(callee_ptr);
+        if rec.is_dead() {
+            return None;
+        }
+        match rec.op {
+            Opcode::Copy => callee_ptr = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                callee_ptr = ValueId(rec.a);
+            }
+            Opcode::Load => {
+                let mut base = ValueId(rec.a);
+                let mut off: i64 = i64::from(rec.aux);
+                for _ in 0..6 {
+                    let brec = func.inst(base);
+                    if brec.is_dead() {
+                        break;
+                    }
+                    match brec.op {
+                        Opcode::Copy => base = ValueId(brec.a),
+                        Opcode::Cast
+                            if matches!(
+                                decode_cast(brec.aux),
+                                CastKind::PtrToPtr | CastKind::Transmute
+                            ) =>
+                        {
+                            base = ValueId(brec.a);
+                        }
+                        Opcode::FieldAddr => {
+                            off = off.checked_add(i64::from(brec.aux))?;
+                            base = ValueId(brec.a);
+                        }
+                        Opcode::BinOp => {
+                            let bop = decode_binop(brec.aux);
+                            if matches!(
+                                bop,
+                                BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset
+                            ) && let Some(c) = scalar_const_i64(func, ValueId(brec.b))
+                            {
+                                off = off.checked_add(c)?;
+                                base = ValueId(brec.a);
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                let slot_off = u32::try_from(off).ok()?;
+                return Some((base, slot_off));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Run intra-function devirtualization + uniform vtable load folding.
 /// Pass `module_data = Some(&all_data)` when module-wide `.rodata` objects are available.
 pub fn run_devirt(
     func: &mut Function,
     module_data: Option<&FxHashMap<String, DataObject>>,
+) -> DevirtStats {
+    run_devirt_with_cha(func, module_data, None)
+}
+
+/// Run devirtualization with optional Pillar 7 [`ClosedChaTable`] (`Backend v3` M3):
+/// - `ChaResolution::Uninhabited`: prune unreachable `CallIndirect` to `Trap(Unreachable)`.
+/// - `ChaResolution::SingleImpl`: statically rewrite `CallIndirect` → `Opcode::Call`.
+/// - `ChaResolution::SmallImplSet`: emit Tier 2 hot-site speculative vtable/callee-ptr
+///   dispatch guard + direct calls with `CallIndirect` fallback.
+pub fn run_devirt_with_cha(
+    func: &mut Function,
+    module_data: Option<&FxHashMap<String, DataObject>>,
+    cha: Option<&ClosedChaTable>,
 ) -> DevirtStats {
     let mut stats = DevirtStats::default();
     let has_rodata = !func.data_objects.is_empty()
@@ -476,26 +555,107 @@ pub fn run_devirt(
     }
 
     let mut devirt_calls: Vec<(ValueId, String)> = Vec::new();
+    let mut uninhabited_sites: Vec<(BlockId, usize, ValueId)> = Vec::new();
+    // `(bb, inst_pos, call_v, cmp_val, Vec<(cmp_sym, method_sym)>)`
+    let mut spec_sites: Vec<(BlockId, usize, ValueId, ValueId, Vec<(String, String)>)> = Vec::new();
     let mut fold_loads: Vec<(BlockId, ValueId, RodataSlot)> = Vec::new();
     let mut uniform_bps: Vec<(BlockId, ValueId, String, i64)> = Vec::new();
+    let cha_active = cha.filter(|t| !t.is_empty());
+    let is_tier2 = func.compile_tier == CompileTier::Tier2Hot;
 
     {
         let mut walk = Walk::new(func, module_data);
 
-        // 1. Check `CallIndirect` targets.
-        for blk in &func.blocks {
-            for &v in &blk.insts {
+        // 1. Check `CallIndirect` targets (intra-function Walk + Pillar 7 CHA).
+        let mut indirect_ordinal = 0u32;
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            for (ii, &v) in blk.insts.iter().enumerate() {
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     continue;
                 }
                 if rec.op == Opcode::CallIndirect && rec.b >= 1 {
+                    let ord = indirect_ordinal;
+                    indirect_ordinal += 1;
                     let callee_ptr = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-                    if let Some((targets, CLOSED)) = walk.targets(callee_ptr)
+                    let walked = walk.targets(callee_ptr);
+                    if let Some((ref targets, CLOSED)) = walked
                         && targets.len() == 1
                         && targets[0].1 == 0
                     {
                         devirt_calls.push((v, targets[0].0.clone()));
+                        continue;
+                    }
+
+                    // Pillar 7 `ClosedChaTable` resolution (strictly honoring `LtoScope`).
+                    if let Some(table) = cha_active {
+                        let vt_info = trace_vtable_load(func, callee_ptr);
+                        let vt_sym_slot = vt_info.and_then(|(vt_ptr, off)| {
+                            walk.targets(vt_ptr).and_then(|(ts, c)| {
+                                if c == CLOSED && ts.len() == 1 && ts[0].1 == 0 {
+                                    Some((ts[0].0.clone(), off))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        let vt_key = vt_sym_slot
+                            .as_ref()
+                            .map(|(s, off)| (s.as_str(), *off));
+                        match table.resolve_callsite(&func.symbol, ord, vt_key) {
+                            ChaResolution::Uninhabited { .. } => {
+                                uninhabited_sites.push((bb, ii, v));
+                                continue;
+                            }
+                            ChaResolution::SingleImpl { method_symbol, .. } => {
+                                devirt_calls.push((v, method_symbol.clone()));
+                                continue;
+                            }
+                            ChaResolution::SmallImplSet {
+                                targets,
+                                compare_vtable,
+                                ..
+                            } if (2..=3).contains(&targets.len())
+                                && !blk.is_cold
+                                && (is_tier2 || blk.loop_depth > 0)
+                                && spec_sites.len() < 8 =>
+                            {
+                                let (cmp_val, pairs) = if *compare_vtable
+                                    && let Some((vt_ptr, _)) = vt_info
+                                {
+                                    (vt_ptr, targets.clone())
+                                } else {
+                                    (
+                                        callee_ptr,
+                                        targets
+                                            .iter()
+                                            .map(|(_, m)| (m.clone(), m.clone()))
+                                            .collect(),
+                                    )
+                                };
+                                spec_sites.push((bb, ii, v, cmp_val, pairs));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Stock `rustc` fallback speculation: when `Walk` resolves a hot-loop
+                    // `CallIndirect` to 2..=3 concrete function symbols, emit direct guards!
+                    if let Some((targets, CLOSED)) = walked
+                        && (2..=3).contains(&targets.len())
+                        && targets.iter().all(|(_, off)| *off == 0)
+                        && !blk.is_cold
+                        && blk.loop_depth > 0
+                        && is_tier2
+                        && spec_sites.len() < 8
+                    {
+                        let pairs = targets
+                            .into_iter()
+                            .map(|(m, _)| (m.clone(), m))
+                            .collect();
+                        spec_sites.push((bb, ii, v, callee_ptr, pairs));
                     }
                 }
             }
@@ -585,8 +745,28 @@ pub fn run_devirt(
         stats.calls_devirtualized += 1;
     }
 
+    // Apply Pillar 7 `ChaResolution::Uninhabited` pruning: truncate block at unreachable
+    // `CallIndirect` and replace terminator with `Trap(Unreachable)`.
+    let mut cfg_mutated = false;
+    for (bb, pos, call_v) in uninhabited_sites {
+        let bi = bb.index();
+        if pos >= func.blocks[bi].insts.len() || func.blocks[bi].insts[pos] != call_v {
+            continue;
+        }
+        let dropped = func.blocks[bi].insts.split_off(pos);
+        for dv in dropped {
+            func.insts_mut()[dv.index()].mark_dead();
+        }
+        func.blocks[bi].term = Terminator::Unreachable;
+        stats.calls_pruned_uninhabited += 1;
+        cfg_mutated = true;
+    }
+
     // Apply agreed `.rodata` `Load` folds!
     for (bb, v, slot) in fold_loads {
+        if func.inst(v).is_dead() {
+            continue;
+        }
         let ty = func.ty(v);
         let replacement = match slot {
             RodataSlot::Addr(sym, addend) => {
@@ -652,7 +832,152 @@ pub fn run_devirt(
         stats.uniform_params_replaced += 1;
     }
 
+    // Apply Tier 2 speculative direct-call guards (`SmallImplSet` / Stock 2..=3 target fallback).
+    // Processed in reverse block/position order so block splits never invalidate earlier indices.
+    if !spec_sites.is_empty() {
+        let bool_ty = func
+            .types
+            .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        for (bb, _orig_pos, call_v, cmp_val, pairs) in spec_sites.into_iter().rev() {
+            let rec = func.inst(call_v);
+            if rec.is_dead() || rec.op != Opcode::CallIndirect || rec.b < 1 {
+                continue;
+            }
+            let Some(pos) = func.blocks[bb.index()]
+                .insts
+                .iter()
+                .position(|&x| x == call_v)
+            else {
+                continue;
+            };
+            let abi = func.indirect_abis[rec.aux as usize].clone();
+            let args: Vec<u32> = func.extra_slice(rec.a, rec.b)[1..].to_vec();
+            let ret_ty = func.ty(call_v);
+            let cmp_ty = func.ty(cmp_val);
+            let has_ret_val = !matches!(abi.ret, PassMode::Ignore)
+                && !matches!(func.types.shape(ret_ty), TypeShape::Unit);
+
+            let tail = func.blocks[bb.index()].insts.split_off(pos + 1);
+            func.blocks[bb.index()].insts.pop();
+            let orig_term = std::mem::replace(
+                &mut func.blocks[bb.index()].term,
+                Terminator::Unreachable,
+            );
+            let ld = func.blocks[bb.index()].loop_depth;
+
+            let bb_cont = func.new_block();
+            func.blocks[bb_cont.index()].loop_depth = ld;
+            func.blocks[bb_cont.index()].insts = tail;
+            func.blocks[bb_cont.index()].term = orig_term;
+
+            let res_param = if has_ret_val {
+                let rp = func.add_block_param(bb_cont, ret_ty);
+                replace_all_uses(func, call_v, rp);
+                Some(rp)
+            } else {
+                None
+            };
+
+            let bb_fallback = func.new_block();
+            func.blocks[bb_fallback.index()].loop_depth = ld;
+            func.blocks[bb_fallback.index()].is_cold = true;
+            func.blocks[bb_fallback.index()].insts.push(call_v);
+            let fb_args = if res_param.is_some() {
+                func.push_edge_args(&[call_v])
+            } else {
+                RangeU32::EMPTY
+            };
+            func.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget {
+                block: bb_cont,
+                args: fb_args,
+            });
+
+            // Build check chain: `bb` -> check_0 -> arm_0 / check_1 -> arm_1 / ... -> bb_fallback
+            let mut cur_check = bb;
+            let n_pairs = pairs.len();
+            for (pi, (cmp_sym, method_sym)) in pairs.into_iter().enumerate() {
+                let bb_arm = func.new_block();
+                func.blocks[bb_arm.index()].loop_depth = ld;
+                let bb_next = if pi + 1 < n_pairs {
+                    let b = func.new_block();
+                    func.blocks[b.index()].loop_depth = ld;
+                    b
+                } else {
+                    bb_fallback
+                };
+
+                let sid = func.intern_symbol(&cmp_sym);
+                let sym_v = func.append_inst(
+                    cur_check,
+                    InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sid.0, 0, 0),
+                    cmp_ty,
+                    ValueFact::NonNull,
+                );
+                let eq = func.append_inst(
+                    cur_check,
+                    InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(BinaryOp::Eq),
+                        cmp_val.0,
+                        sym_v.0,
+                    ),
+                    bool_ty,
+                    ValueFact::Unknown,
+                );
+                func.blocks[cur_check.index()].term = Terminator::Branch {
+                    cond: eq,
+                    then_target: JumpTarget {
+                        block: bb_arm,
+                        args: RangeU32::EMPTY,
+                    },
+                    else_target: JumpTarget {
+                        block: bb_next,
+                        args: RangeU32::EMPTY,
+                    },
+                };
+
+                let cid = func.add_callee(CalleeDecl {
+                    symbol: method_sym,
+                    calling_conv: CallingConv::SysV,
+                    abi: abi.clone(),
+                    atomic_kind: None,
+                });
+                let (es, el) = if args.is_empty() {
+                    (0, 0)
+                } else {
+                    func.push_extra(&args)
+                };
+                let direct_v = func.append_inst(
+                    bb_arm,
+                    InstRec::new(Opcode::Call, rec.alias, cid.0, es, el),
+                    ret_ty,
+                    ValueFact::Unknown,
+                );
+                let arm_args = if res_param.is_some() {
+                    func.push_edge_args(&[direct_v])
+                } else {
+                    RangeU32::EMPTY
+                };
+                func.blocks[bb_arm.index()].term = Terminator::Goto(JumpTarget {
+                    block: bb_cont,
+                    args: arm_args,
+                });
+
+                cur_check = bb_next;
+            }
+
+            stats.calls_speculated += 1;
+            cfg_mutated = true;
+        }
+    }
+
+    if cfg_mutated {
+        func.analyze_cfg_and_escapes();
+    }
     if stats.calls_devirtualized > 0
+        || stats.calls_pruned_uninhabited > 0
+        || stats.calls_speculated > 0
         || stats.vtable_loads_folded > 0
         || stats.uniform_params_replaced > 0
     {

@@ -9,8 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub use kfrc_cfg_ir::{
-    LirFunction, PassEnv, SirFunction, TargetFeatureSet, alias, analysis, build, dump, eval, ir,
-    stage, summary, verify,
+    ChaResolution, ClosedChaTable, LirFunction, LtoScope, PassEnv, SirFunction, TargetFeatureSet,
+    alias, analysis, build, cha, dump, eval, ir, stage, summary, verify,
 };
 pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;
@@ -187,6 +187,29 @@ pub struct CrateCompileReport {
 /// Optimize and lower a prepared S-IR `Function` into a verified, sealed L2 [`LirFunction`]
 /// (thread-safe, zero `TrackedQueryOracle` allocation on the main path).
 pub fn optimize_and_lower_prepared_function(
+    func: Function,
+    callees: &dyn CalleeProvider,
+    summaries: &HashMap<String, FunctionSummary>,
+    is_internal: bool,
+    is_address_taken: bool,
+    pre_optimized: bool,
+    cfg: OptConfig,
+) -> Result<(LirFunction, u32), CompileError> {
+    optimize_and_lower_prepared_function_with_cha(
+        func,
+        callees,
+        summaries,
+        is_internal,
+        is_address_taken,
+        pre_optimized,
+        cfg,
+        None,
+    )
+}
+
+/// Optimize and lower a prepared S-IR `Function` with optional Pillar 7 [`ClosedChaTable`].
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_and_lower_prepared_function_with_cha(
     mut func: Function,
     callees: &dyn CalleeProvider,
     _summaries: &HashMap<String, FunctionSummary>,
@@ -194,6 +217,7 @@ pub fn optimize_and_lower_prepared_function(
     is_address_taken: bool,
     pre_optimized: bool,
     cfg: OptConfig,
+    cha: Option<&ClosedChaTable>,
 ) -> Result<(LirFunction, u32), CompileError> {
     let verify = should_verify();
     func.calling_conv = select_calling_conv_direct(&func, is_internal, is_address_taken);
@@ -218,7 +242,7 @@ pub fn optimize_and_lower_prepared_function(
         if pre_optimized && !has_inlineable_call && !needs_deferred_passes {
             (func, 0u32)
         } else {
-            let (f, stats) = optimize_function(func, callees, cfg);
+            let (f, stats) = crate::opt::optimize_function_with_cha(func, callees, cfg, cha);
             if verify {
                 verify_function(&f)?;
             }

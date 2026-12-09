@@ -21,6 +21,7 @@ pub mod loops;
 pub mod lowering;
 pub mod memcpyopt;
 pub mod module_opt;
+pub mod phase;
 pub mod policy;
 pub mod reducers;
 pub mod scalar_ext;
@@ -58,19 +59,35 @@ pub struct OptStats {
     pub epochs_skipped: u32,
 }
 
-/// Heuristic recognizing standard Rust cold/panic/formatting/drop-glue symbols.
+/// Heuristic recognizing standard Rust cold panic / failure / error-formatting symbols.
+///
+/// Intentionally excludes `drop_in_place` and `Display::fmt` because both sit on hot paths
+/// across `Vec`/`String`/`Box` destruction and formatting crates (`percent-encoding`, `semver`).
 pub fn is_cold_symbol_name(symbol: &str) -> bool {
     symbol.contains("panicking")
         || symbol.contains("unwrap_failed")
         || symbol.contains("expect_failed")
         || symbol.contains("slice_index")
-        || symbol.contains("fmt7Display")
         || symbol.contains("fmt5Debug")
-        || symbol.contains("Display3fmt")
         || symbol.contains("Debug3fmt")
         || symbol.contains("panic_bounds_check")
         || symbol.contains("panic_const")
-        || symbol.contains("drop_in_place")
+        || symbol.contains("capacity_overflow")
+        || symbol.contains("handle_alloc_error")
+}
+
+/// Core `alloc::raw_vec` allocation/growth/deallocation symbols that Rust's stdlib marks
+/// `#[cold]` solely for branch-layout outlining out of `Vec::push` fast loops, NOT for `-O0`
+/// stack-spilling codegen (`fast_lower_cold`). Keeping them in `Tier1Warm` avoids heavy
+/// regression on allocation-intensive workloads (`percent-encoding`, `shlex`, `serde_json`).
+pub fn is_alloc_fast_symbol(symbol: &str) -> bool {
+    symbol.contains("raw_vec")
+        || symbol.contains("RawVecInner")
+        || symbol.contains("grow_amortized")
+        || symbol.contains("grow_exact")
+        || symbol.contains("finish_grow")
+        || symbol.contains("try_allocate_in")
+        || symbol.contains("do_reserve_and_handle")
 }
 
 /// Classify a single function into its physical Backend v3 [`CompileTier`].
@@ -80,7 +97,8 @@ pub fn is_cold_symbol_name(symbol: &str) -> bool {
 /// propagation or non-baseline `#[target_feature]`).
 pub fn classify_compile_tier(func: &Function, flags: FuncFlags) -> CompileTier {
     let has_hot_loop = func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
-    if func.compile_tier == CompileTier::Tier0Cold && !has_hot_loop {
+    let alloc_fast = is_alloc_fast_symbol(&func.symbol);
+    if func.compile_tier == CompileTier::Tier0Cold && !has_hot_loop && !alloc_fast {
         return CompileTier::Tier0Cold;
     }
     if func.compile_tier == CompileTier::Tier2Hot
@@ -90,8 +108,9 @@ pub fn classify_compile_tier(func: &Function, flags: FuncFlags) -> CompileTier {
     {
         return CompileTier::Tier2Hot;
     }
-    if func.blocks.first().is_some_and(|b| b.is_cold)
-        || (is_cold_symbol_name(&func.symbol) && !func.has_loops)
+    if !alloc_fast
+        && (func.blocks.first().is_some_and(|b| b.is_cold)
+            || (is_cold_symbol_name(&func.symbol) && !func.has_loops))
     {
         return CompileTier::Tier0Cold;
     }
@@ -400,9 +419,20 @@ impl<'a> PassState<'a> {
 /// Run the full `kfrc-cfg` optimization pipeline on `func`, returning the optimized
 /// function and measured telemetry.
 pub fn optimize_function(
+    func: Function,
+    callees: &dyn CalleeProvider,
+    cfg: OptConfig,
+) -> (Function, OptStats) {
+    optimize_function_with_cha(func, callees, cfg, None)
+}
+
+/// Run the full `kfrc-cfg` optimization pipeline with an optional Pillar 7 [`ClosedChaTable`]
+/// (`Backend v3` M3).
+pub fn optimize_function_with_cha(
     mut func: Function,
     callees: &dyn CalleeProvider,
     cfg: OptConfig,
+    cha: Option<&kfrc_cfg_ir::ClosedChaTable>,
 ) -> (Function, OptStats) {
     let env = PassEnv::get();
     let mut stats = OptStats::default();
@@ -452,7 +482,7 @@ pub fn optimize_function(
     } else {
         match compile_tier {
             CompileTier::Tier0Cold => cfg.max_forward_rounds.min(1),
-            CompileTier::Tier1Warm => cfg.max_forward_rounds.min(2),
+            CompileTier::Tier1Warm => cfg.max_forward_rounds.min(3),
             CompileTier::Tier2Hot => cfg.max_forward_rounds,
         }
     };
@@ -503,18 +533,28 @@ pub fn optimize_function(
         r
     };
 
-    // Phase 1b.5: Intra-function join/vtable devirtualization (`devirt`) before follow-up rounds
-    // so newly devirtualized direct calls can immediately inline in round 1!
+    // Phase 1b.5: Intra-function join/vtable + Pillar 7 CHA devirtualization (`devirt`) before
+    // follow-up rounds so newly devirtualized direct calls can immediately inline in round 1!
     if !env.is_disabled("devirt")
         && reduced.compute_flags().has(FuncFlags::HAS_CALLS)
     {
-        let dv = devirt::run_devirt(&mut reduced, None);
-        if dv.calls_devirtualized > 0 || dv.vtable_loads_folded > 0 || dv.uniform_params_replaced > 0 {
+        let dv = devirt::run_devirt_with_cha(&mut reduced, None, cha);
+        if dv.calls_devirtualized > 0
+            || dv.calls_pruned_uninhabited > 0
+            || dv.calls_speculated > 0
+            || dv.vtable_loads_folded > 0
+            || dv.uniform_params_replaced > 0
+        {
             stats.devirt.calls_devirtualized += dv.calls_devirtualized;
+            stats.devirt.calls_pruned_uninhabited += dv.calls_pruned_uninhabited;
+            stats.devirt.calls_speculated += dv.calls_speculated;
             stats.devirt.vtable_loads_folded += dv.vtable_loads_folded;
             stats.devirt.uniform_params_replaced += dv.uniform_params_replaced;
-            stats.forward.calls_devirtualized += dv.calls_devirtualized;
+            stats.forward.calls_devirtualized += dv.calls_devirtualized + dv.calls_speculated;
             reduced.bump_def_epoch();
+            if dv.calls_pruned_uninhabited > 0 || dv.calls_speculated > 0 {
+                reduced.bump_cfg_epoch();
+            }
             env.post_pass(&reduced, "devirt");
         }
     }
@@ -807,30 +847,27 @@ pub fn optimize_function(
         }
     }
 
-    // Late Forge-inspired lowering passes (run once after cleanup so they never inflate
-    // pre-inlining callees or obscure loop shapes): `switch_lut`, `slice_cmp`, `smallcopy`.
+    // Phase 3: Static Turboshaft CopyingPhase Late Lowering Stack (`CopyChain` + `SmallCopy` +
+    // `SliceCmp` + `SwitchLut`) in one single-pass RPO double-buffered sweep (zero `rewrite_val_everywhere`),
+    // followed by `bump` loop rewrite when loops remain.
     if cfg.run_loops {
         let late_flags = reduced.compute_flags();
-        if late_flags.has(FuncFlags::HAS_SWITCH) && !env.is_disabled("switch_lut") {
-            let lut = scalar_ext::run_switch_lut(&mut reduced);
-            if lut > 0 {
-                stats.scalar_ext.switches_lut_lowered += lut;
-                env.post_pass(&reduced, "switch_lut");
-            }
-        }
-        if late_flags.has(FuncFlags::HAS_CALLS) && !env.is_disabled("slice_cmp") {
-            let scmp = scalar_ext::run_slice_cmp(&mut reduced);
-            if scmp > 0 {
-                stats.scalar_ext.slice_cmps_inlined += scmp;
-                env.post_pass(&reduced, "slice_cmp");
-            }
-        }
-        if late_flags.has(FuncFlags::HAS_COPY_BYTES) && !env.is_disabled("smallcopy") {
-            let sc = scalar_ext::run_smallcopy(&mut reduced);
-            if sc > 0 {
-                stats.scalar_ext.smallcopies_inlined += sc;
-                env.post_pass(&reduced, "smallcopy");
-            }
+        let (post_late, late_stats) = phase::run_phase3_late_lower(
+            reduced,
+            late_flags,
+            !env.is_disabled("switch_lut"),
+            !env.is_disabled("slice_cmp"),
+            !env.is_disabled("smallcopy"),
+        );
+        reduced = post_late;
+        if late_stats.switches_lut_lowered > 0
+            || late_stats.slice_cmps_inlined > 0
+            || late_stats.smallcopies_inlined > 0
+        {
+            stats.scalar_ext.switches_lut_lowered += late_stats.switches_lut_lowered;
+            stats.scalar_ext.slice_cmps_inlined += late_stats.slice_cmps_inlined;
+            stats.scalar_ext.smallcopies_inlined += late_stats.smallcopies_inlined;
+            env.post_pass(&reduced, "phase3_late_lower");
         }
         if late_flags.has(FuncFlags::HAS_LOOPS) && !env.is_disabled("bump") {
             let bp = loop_ext::run_bump(&mut reduced);

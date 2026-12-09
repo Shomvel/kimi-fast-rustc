@@ -75,6 +75,8 @@ pub struct CratePipelineInput {
     /// Pillar 1 (`LazyMonoGraph`): generic instantiations proven cold-only by the frontend
     /// (direct `CompileTier::Tier0Cold` seeds for call-graph tier propagation).
     pub lazy_cold_only_symbols: HashSet<String>,
+    /// Pillar 7 (`ClosedChaTable`) + 3-state `LtoScope` degradation table (`Backend v3` M3).
+    pub cha_table: crate::ClosedChaTable,
     pub optimize: bool,
     pub inline: bool,
     pub pre_opt: bool,
@@ -336,6 +338,7 @@ pub fn classify_crate_compile_tiers(
             continue;
         }
         let is_root = root_symbols.contains(sym) || adapter_targets.contains(sym);
+        let alloc_fast = crate::opt::is_alloc_fast_symbol(sym);
         let has_hot_loop =
             func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
         let all_cold_body = summaries
@@ -343,6 +346,7 @@ pub fn classify_crate_compile_tiers(
             .is_some_and(|s| s.hot_insts == 0 && s.live_insts > 0);
 
         let initial = if !has_hot_loop
+            && !alloc_fast
             && (lazy_cold_only_symbols.contains(sym)
                 || func.compile_tier == CompileTier::Tier0Cold
                 || func.blocks.first().is_some_and(|b| b.is_cold)
@@ -388,6 +392,7 @@ pub fn classify_crate_compile_tiers(
             .iter()
             .filter_map(|(sym, &t)| {
                 if t != CompileTier::Tier0Cold
+                    && !crate::opt::is_alloc_fast_symbol(sym)
                     && internal_symbols.contains(sym)
                     && !address_taken.contains(sym)
                     && !root_symbols.contains(sym)
@@ -443,6 +448,101 @@ pub fn classify_crate_compile_tiers(
             func.compile_tier = tier;
         }
     }
+}
+
+/// Propagate `does_not_return` from crate-internal diverging functions (e.g., `Tier0Cold` panic
+/// closures whose bodies have zero `Return` / `TailCall*` terminators) into their warm/hot callers.
+///
+/// Truncates any caller block immediately after a direct call to a proven-diverging callee,
+/// replaces its terminator with `Terminator::Trap`, marks the block `is_cold = true`, and clears
+/// any blocks rendered unreachable so callers outline cold panic calls cleanly out of hot loops
+/// without needing to inline `Tier0Cold` panic closures.
+pub fn propagate_noreturn_cold_calls(
+    s_irs: &mut HashMap<String, Function>,
+    import_only_symbols: &HashSet<String>,
+) -> usize {
+    use crate::ir::Terminator;
+
+    let mut noreturn_syms: HashSet<String> = HashSet::default();
+    for (sym, func) in s_irs.iter() {
+        if import_only_symbols.contains(sym) || func.blocks.is_empty() {
+            continue;
+        }
+        let can_return = func
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::Return(_)));
+        if !can_return {
+            noreturn_syms.insert(sym.clone());
+        }
+    }
+    if noreturn_syms.is_empty() {
+        return 0;
+    }
+
+    let mut truncated_blocks = 0usize;
+    for (sym, func) in s_irs.iter_mut() {
+        if import_only_symbols.contains(sym) || func.compile_tier == CompileTier::Tier0Cold {
+            continue;
+        }
+        let mut changed = false;
+        for bi in 0..func.blocks.len() {
+            if matches!(
+                func.blocks[bi].term,
+                Terminator::Trap { .. } | Terminator::Unreachable
+            ) {
+                continue;
+            }
+            let cut_pos = func.blocks[bi].insts.iter().position(|&v| {
+                let rec = func.inst(v);
+                !rec.is_dead()
+                    && rec.op == Opcode::Call
+                    && noreturn_syms.contains(&func.callees[rec.aux as usize].symbol)
+            });
+            if let Some(pos) = cut_pos {
+                let trailing: Vec<_> = func.blocks[bi].insts.drain((pos + 1)..).collect();
+                for tv in trailing {
+                    func.mark_dead(tv);
+                }
+                func.blocks[bi].term = Terminator::Unreachable;
+                func.blocks[bi].is_cold = true;
+                truncated_blocks += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            // Clear instructions in blocks that became unreachable from entry so IR verification
+            // never sees live uses of instructions truncated in a dominating noreturn block.
+            let n_blks = func.blocks.len();
+            let mut reachable = vec![false; n_blks];
+            let mut stack = Vec::with_capacity(n_blks);
+            reachable[0] = true;
+            stack.push(0usize);
+            while let Some(bi) = stack.pop() {
+                func.blocks[bi].term.for_each_target(|t| {
+                    let ti = t.block.index();
+                    if ti < n_blks && !reachable[ti] {
+                        reachable[ti] = true;
+                        stack.push(ti);
+                    }
+                });
+            }
+            for bi in 0..n_blks {
+                if !reachable[bi] {
+                    let dead_insts = std::mem::take(&mut func.blocks[bi].insts);
+                    for dv in dead_insts {
+                        func.mark_dead(dv);
+                    }
+                    func.blocks[bi].term = Terminator::Unreachable;
+                }
+            }
+            func.recompute_uses();
+            func.analyze_cfg_and_escapes();
+            func.bump_cfg_epoch();
+            func.bump_def_epoch();
+        }
+    }
+    truncated_blocks
 }
 
 /// Resolve every internal function's final `CallingConv` and synchronize all caller
@@ -502,6 +602,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         freeze_private_statics,
         freeze_pinned_statics,
         lazy_cold_only_symbols,
+        mut cha_table,
         optimize,
         inline,
         pre_opt,
@@ -744,12 +845,15 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     if optimize {
         let mut mod_opt_touched: HashSet<String> = HashSet::default();
         if !pass_env.is_disabled("devirt") {
+            let cha_opt = (!cha_table.is_empty()).then_some(&cha_table);
             for (sym, func) in &mut s_irs {
                 if import_only_symbols.contains(sym) {
                     continue;
                 }
-                let dv = crate::opt::devirt::run_devirt(func, all_data_ref);
+                let dv = crate::opt::devirt::run_devirt_with_cha(func, all_data_ref, cha_opt);
                 if dv.calls_devirtualized > 0
+                    || dv.calls_pruned_uninhabited > 0
+                    || dv.calls_speculated > 0
                     || dv.vtable_loads_folded > 0
                     || dv.uniform_params_replaced > 0
                 {
@@ -758,16 +862,22 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             }
         }
         if !pass_env.is_disabled("ipcp") {
-            let st = crate::opt::module_opt::run_module_ipcp(
+            let scope = cha_table.scope;
+            let st = crate::opt::module_opt::run_module_ipsccp(
                 &mut s_irs,
                 &internal_symbols,
                 &address_taken,
+                Some(&root_symbols),
+                all_data_ref,
+                Some(&mut cha_table),
+                scope,
             );
+            let cha_opt = (!cha_table.is_empty()).then_some(&cha_table);
             for sym in st.touched_funcs {
                 if !pass_env.is_disabled("devirt")
                     && let Some(func) = s_irs.get_mut(&sym)
                 {
-                    let _ = crate::opt::devirt::run_devirt(func, all_data_ref);
+                    let _ = crate::opt::devirt::run_devirt_with_cha(func, all_data_ref, cha_opt);
                 }
                 mod_opt_touched.insert(sym);
             }
@@ -822,6 +932,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             &target_feature_masks,
             &lazy_cold_only_symbols,
         );
+        propagate_noreturn_cold_calls(&mut s_irs, &import_only_symbols);
     }
     synchronize_internal_calling_convs(
         &mut s_irs,
@@ -895,6 +1006,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let shared_hint_inline = Arc::new(hint_inline_symbols);
     let shared_target_features = Arc::new(target_feature_masks);
     let shared_caller_counts = Arc::new(final_caller_counts);
+    let shared_cha = Arc::new(cha_table);
     let opt_cfg = OptConfig {
         optimize,
         inline,
@@ -927,6 +1039,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             let shared_hint_inline = shared_hint_inline.clone();
             let shared_target_features = shared_target_features.clone();
             let shared_caller_counts = shared_caller_counts.clone();
+            let shared_cha = shared_cha.clone();
             move |(sym, owned_func)| {
                 let provider = MapCalleeProvider {
                     bodies: &shared_irs,
@@ -941,7 +1054,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 let func = owned_func.unwrap_or_else(|| shared_irs[&sym].clone());
                 let is_internal = shared_internal.contains(&sym);
                 let is_addr_taken = shared_addr.contains(&sym);
-                let (lowered, inlined) = crate::optimize_and_lower_prepared_function(
+                let cha_opt = (!shared_cha.is_empty()).then_some(shared_cha.as_ref());
+                let (lowered, inlined) = crate::optimize_and_lower_prepared_function_with_cha(
                     func,
                     &provider,
                     &shared_sums,
@@ -949,6 +1063,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     is_addr_taken,
                     pre_opt,
                     opt_cfg,
+                    cha_opt,
                 )
                 .map_err(|e| format!("{sym}: {e}"))?;
                 Ok::<_, String>((sym, lowered, inlined))

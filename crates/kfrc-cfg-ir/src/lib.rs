@@ -11,6 +11,7 @@ pub mod abi;
 pub mod alias;
 pub mod analysis;
 pub mod build;
+pub mod cha;
 pub mod dump;
 pub mod eval;
 pub mod ir;
@@ -21,6 +22,7 @@ pub mod summary;
 pub mod target_features;
 pub mod verify;
 
+pub use cha::{ChaResolution, ClosedChaTable, LtoScope};
 pub use pass_env::PassEnv;
 pub use stage::{LirFunction, SirFunction};
 pub use target_features::TargetFeatureSet;
