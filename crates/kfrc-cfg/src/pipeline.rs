@@ -13,7 +13,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{DataObject, EncodedFunction};
 
 use crate::codegen::IpraClobberMask;
-use crate::ir::{CompileTier, ConstData, Function, Opcode};
+use crate::ir::{CompileTier, ConstData, Function, Opcode, ValueFact, ValueId};
 use crate::opt::OptConfig;
 use crate::opt::forward::MapCalleeProvider;
 use crate::runtime::{
@@ -139,6 +139,22 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
     }
 }
 
+struct CallGraphInfo {
+    sole: HashMap<String, String>,
+    dual_small: HashSet<String>,
+    counts: HashMap<String, usize>,
+    constant_callers: HashSet<String>,
+}
+
+// Track up to eight scalar argument positions, as in the inliner's call-site mask.
+// Intersection requires the same position to be constant at every reachable direct
+// call, but the values themselves may differ (e.g. distinct parser delimiters).
+fn scalar_argument_mask(func: &Function, args: &[u32]) -> u8 {
+    args.iter().take(8).enumerate().fold(0, |mask, (i, &v)| {
+        mask | (u8::from(matches!(func.fact(ValueId(v)), ValueFact::Const(_))) << i)
+    })
+}
+
 /// Compute sole-call-site & dual-small crate-internal non-address-taken callees for guaranteed
 /// zero-bloat inlining, plus exact reachable per-callee call counts for multi-caller throttling.
 fn compute_call_graph_info(
@@ -147,7 +163,7 @@ fn compute_call_graph_info(
     internals: &HashSet<String>,
     addr_taken: &HashSet<String>,
     roots: &BTreeSet<String>,
-) -> (HashMap<String, String>, HashSet<String>, HashMap<String, usize>) {
+) -> CallGraphInfo {
     // First find functions reachable in the S-IR call graph from exported roots/data
     // so dead internal functions don't inflate call counts!
     let mut reachable: HashSet<String> = HashSet::default();
@@ -176,7 +192,7 @@ fn compute_call_graph_info(
         }
     }
 
-    let mut call_counts: HashMap<String, (usize, Option<String>)> = HashMap::default();
+    let mut call_counts: HashMap<String, (usize, Option<String>, u8)> = HashMap::default();
     for sym in &reachable {
         if let Some(func) = irs.get(sym) {
             for block in &func.blocks {
@@ -186,7 +202,10 @@ fn compute_call_graph_info(
                         let target = &func.callees[rec.aux as usize].symbol;
                         let entry = call_counts
                             .entry(target.clone())
-                            .or_insert_with(|| (0, Some(sym.clone())));
+                            .or_insert_with(|| (0, Some(sym.clone()), u8::MAX));
+                        if entry.2 != 0 {
+                            entry.2 &= scalar_argument_mask(func, func.extra_slice(rec.a, rec.b));
+                        }
                         entry.0 += 1;
                         if entry.1.as_deref() != Some(sym.as_str()) {
                             entry.1 = None;
@@ -199,7 +218,11 @@ fn compute_call_graph_info(
     let mut sole = HashMap::default();
     let mut dual_small = HashSet::default();
     let mut total_counts = HashMap::default();
-    for (sym, (count, unique_caller)) in call_counts {
+    let mut constant_callers = HashSet::default();
+    for (sym, (count, unique_caller, mask)) in call_counts {
+        if mask != 0 && !internals.contains(&sym) {
+            constant_callers.insert(sym.clone());
+        }
         total_counts.insert(sym.clone(), count);
         if internals.contains(&sym) && !addr_taken.contains(&sym) {
             if let Some(caller) = unique_caller
@@ -222,18 +245,27 @@ fn compute_call_graph_info(
             }
         }
     }
-    (sole, dual_small, total_counts)
+    CallGraphInfo {
+        sole,
+        dual_small,
+        counts: total_counts,
+        constant_callers,
+    }
 }
 
-/// Protect exported thin wrappers owning a large/loop sole callee from being inlined into callers.
+/// Protect exported wrappers owning a large or looping callee from duplication. If
+/// all observed callers offer a common constant argument, let normal inlining costs
+/// decide instead. The generic copy remains valid for unknown external callers.
 fn protect_exported_sole_wrappers(
     sole_map: &HashMap<String, String>,
     sums: &HashMap<String, FunctionSummary>,
     internals: &HashSet<String>,
+    constant_callers: &HashSet<String>,
     no_inline: &mut HashSet<String>,
 ) {
     for (callee_sym, owner_sym) in sole_map {
-        if !internals.contains(owner_sym)
+        if !constant_callers.contains(owner_sym)
+            && !internals.contains(owner_sym)
             && sums.get(owner_sym).is_some_and(|s| s.live_insts <= 65)
             && sums
                 .get(callee_sym)
@@ -648,21 +680,22 @@ pub fn run_crate_pipeline<E: ParExecutor>(
 
     // Phase 1.5: Levelized Bottom-Up CGSCC Pre-Inlining Waves (parallel across threads).
     if optimize && inline {
-        let (initial_sole_map, _init_dual, initial_call_counts) = compute_call_graph_info(
+        let initial = compute_call_graph_info(
             &s_irs,
             &summaries,
             &internal_symbols,
             &address_taken,
             &root_symbols,
         );
-        let shared_init_counts = Arc::new(initial_call_counts);
+        let shared_init_counts = Arc::new(initial.counts);
         protect_exported_sole_wrappers(
-            &initial_sole_map,
+            &initial.sole,
             &summaries,
             &internal_symbols,
+            &initial.constant_callers,
             &mut no_inline_symbols,
         );
-        let initial_sole: HashSet<String> = initial_sole_map.keys().cloned().collect();
+        let initial_sole: HashSet<String> = initial.sole.keys().cloned().collect();
 
         let n_fn = work_symbols.len();
         let mut sym_to_id: HashMap<&str, usize> = HashMap::default();
@@ -902,7 +935,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         }
     }
 
-    let (sole_caller_map, dual_small_sites, final_caller_counts) = compute_call_graph_info(
+    let graph = compute_call_graph_info(
         &s_irs,
         &summaries,
         &internal_symbols,
@@ -910,13 +943,15 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         &root_symbols,
     );
     protect_exported_sole_wrappers(
-        &sole_caller_map,
+        &graph.sole,
         &summaries,
         &internal_symbols,
+        &graph.constant_callers,
         &mut no_inline_symbols,
     );
-    let mut sole_call_sites: HashSet<String> = sole_caller_map.keys().cloned().collect();
-    sole_call_sites.extend(dual_small_sites);
+    let mut sole_call_sites: HashSet<String> = graph.sole.keys().cloned().collect();
+    sole_call_sites.extend(graph.dual_small);
+    let final_caller_counts = graph.counts;
 
     // Backend v3 M1 + Wave 2-A: Propagate physical 3-tier classification (`Tier0Cold` / `Tier1Warm` /
     // `Tier2Hot`), interprocedural `nounwind` facts, and Pillar 2 internal calling conventions
@@ -1438,3 +1473,6 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         atomic_loads_downgraded,
     })
 }
+
+#[cfg(test)]
+mod tests;
