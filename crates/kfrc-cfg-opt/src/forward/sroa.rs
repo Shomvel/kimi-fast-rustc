@@ -847,7 +847,21 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             };
 
                             if let Some(seeds) = plan_seeds {
+                                // Split raw copies to expose fields that can actually be
+                                // promoted. When most bytes have no field uses, filling a
+                                // tag-adjacent gap with misaligned words can cost more than
+                                // moving the whole aggregate in two or more 16-byte chunks.
+                                // Keep small returns and densely used field layouts eligible.
+                                let field_bytes: u32 = seeds.iter().map(|&(_, width, _)| width).sum();
                                 let plan = fill_gaps(seeds, total);
+                                if total >= 2 * 16 && field_bytes <= total / 2
+                                    && plan.iter().any(|&(off, width, _)| {
+                                        width >= 4 && !off.is_multiple_of(width)
+                                    })
+                                {
+                                    new_insts.push(v);
+                                    continue;
+                                }
                                 let src_alias = src_slot.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| {
                                     func.slots[si].alias
                                 });
@@ -1827,3 +1841,6 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     promoted_any
 }
 
+#[cfg(test)]
+#[path = "sroa_copy_tests.rs"]
+mod copy_tests;
