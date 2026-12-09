@@ -127,14 +127,20 @@ pub(super) fn reduce_single_inst(
             let base = resolve_val(val_map, ValueId(rec.a));
             let brec = out.inst(base);
             if (brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords) && rec.aux <= 1 {
-                stats.aggregates_folded += 1;
-                return ValueId(if rec.aux == 0 { brec.a } else { brec.b });
+                let chosen = ValueId(if rec.aux == 0 { brec.a } else { brec.b });
+                if let Some(coerced) = coerce_extracted_value(out, bb, chosen, ty, gvn, stats) {
+                    stats.aggregates_folded += 1;
+                    return coerced;
+                }
             }
             if brec.op == Opcode::MakeAggregate {
                 let fields = out.extra_slice(brec.a, brec.b);
-                if let Some(&raw) = fields.get(rec.aux as usize) {
+                if let Some(&raw) = fields.get(rec.aux as usize)
+                    && let Some(coerced) =
+                        coerce_extracted_value(out, bb, ValueId(raw), ty, gvn, stats)
+                {
                     stats.aggregates_folded += 1;
-                    return ValueId(raw);
+                    return coerced;
                 }
             }
             if brec.op == Opcode::UpdateField {
@@ -2533,16 +2539,15 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                         let crec = out.inst(cur);
-                        let dst_is_float = matches!(out.types.shape(ty), TypeShape::Float { .. });
                         if (crec.op == Opcode::PackWords || crec.op == Opcode::MakeSlice)
                             && rec.aux <= 1
                         {
                             let chosen = ValueId(if rec.aux == 0 { crec.a } else { crec.b });
-                            let chosen_is_float =
-                                matches!(out.types.shape(out.ty(chosen)), TypeShape::Float { .. });
-                            if dst_is_float == chosen_is_float {
+                            if let Some(coerced) =
+                                coerce_extracted_value(out, bb, chosen, ty, gvn, stats)
+                            {
                                 stats.aggregates_folded += 1;
-                                return chosen;
+                                return coerced;
                             }
                         }
                         if crec.op == Opcode::MakeAggregate
@@ -2568,15 +2573,12 @@ pub(super) fn reduce_single_inst(
                                 }
                                 _ => None,
                             };
-                            if let Some(chosen) = chosen_opt {
-                                let chosen_is_float = matches!(
-                                    out.types.shape(out.ty(chosen)),
-                                    TypeShape::Float { .. }
-                                );
-                                if dst_is_float == chosen_is_float {
-                                    stats.aggregates_folded += 1;
-                                    return chosen;
-                                }
+                            if let Some(chosen) = chosen_opt
+                                && let Some(coerced) =
+                                    coerce_extracted_value(out, bb, chosen, ty, gvn, stats)
+                            {
+                                stats.aggregates_folded += 1;
+                                return coerced;
                             }
                         }
                         if crec.op == Opcode::Const
@@ -2629,4 +2631,64 @@ pub(super) fn reduce_single_inst(
         }
     }
 }
+
+/// L41-safe coercion when folding `Field` / `ExtractWord` through `PackWords` / `MakeSlice` /
+/// `MakeAggregate`: preserves register bank and emits an explicit `Cast(IntToInt)` whenever
+/// scalar integer widths differ (e.g. `u64` word extracted as `u32` / `char`).
+fn coerce_extracted_value(
+    out: &mut Function,
+    bb: BlockId,
+    chosen: ValueId,
+    dst_ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    stats: &mut ForwardStats,
+) -> Option<ValueId> {
+    let src_ty = out.ty(chosen);
+    if src_ty == dst_ty {
+        return Some(chosen);
+    }
+    let dst_vec = out.vec_width_bits(dst_ty);
+    let src_vec = out.vec_width_bits(src_ty);
+    if dst_vec != src_vec {
+        return None;
+    }
+    let dst_is_float = matches!(out.types.shape(dst_ty), TypeShape::Float { .. });
+    let src_is_float = matches!(out.types.shape(src_ty), TypeShape::Float { .. });
+    if dst_is_float != src_is_float {
+        return None;
+    }
+    if dst_is_float {
+        return (out.types.shape(dst_ty) == out.types.shape(src_ty)).then_some(chosen);
+    }
+    let dst_int = out.scalar_int_info(dst_ty);
+    let src_int = out.scalar_int_info(src_ty);
+    if let (Some((db, _)), Some((sb, _))) = (dst_int, src_int) {
+        if db == sb {
+            return Some(chosen);
+        }
+        if db <= 64 && sb <= 64 {
+            let nrec = InstRec::new(
+                Opcode::Cast,
+                AliasDomain::NONE,
+                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
+                chosen.0,
+                0,
+            );
+            return Some(emit_gvn_inst(
+                out,
+                bb,
+                nrec,
+                dst_ty,
+                ValueFact::Unknown,
+                gvn,
+                stats,
+            ));
+        }
+        return None;
+    }
+    let dst_sz = out.types.size_align(dst_ty).map(|s| s.size);
+    let src_sz = out.types.size_align(src_ty).map(|s| s.size);
+    (dst_sz.is_some() && dst_sz == src_sz).then_some(chosen)
+}
+
 

@@ -146,8 +146,20 @@ impl<'tcx> Converter<'tcx> {
                 }
             }
         }
-        let mut joined = self.simd_read_lanes(args[0], input);
-        joined.extend(self.simd_read_lanes(args[1], input));
+        // Pure bit-copy lane shuffle: reinterpret `f16` elements as `u16` so hardware F16C
+        // helpers (`_mm_cvtph_ps`) never materialize unsupported scalar `f16` IR values (L20).
+        let (read_input, write_result) = if matches!(input.element.kind(), ty::Float(ty::FloatTy::F16))
+        {
+            let mut ri = input;
+            let mut wr = result;
+            ri.element = self.tcx.types.u16;
+            wr.element = self.tcx.types.u16;
+            (ri, wr)
+        } else {
+            (input, result)
+        };
+        let mut joined = self.simd_read_lanes(args[0], read_input);
+        joined.extend(self.simd_read_lanes(args[1], read_input));
         let mut values = Vec::with_capacity(indices.len());
         for index in indices {
             values.push(*joined.get(index as usize).ok_or_else(|| {
@@ -157,7 +169,7 @@ impl<'tcx> Converter<'tcx> {
                 )
             })?);
         }
-        self.simd_write_lanes(destination, result, &values)
+        self.simd_write_lanes(destination, write_result, &values)
     }
 
     fn shuffle_indices(&self, operand: &mir::Operand<'tcx>) -> Result<Vec<u32>, String> {

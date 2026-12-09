@@ -196,6 +196,77 @@ fn convert_instance_inner<'tcx>(
         }
     }
     converter.builder.set_arg_count(definition.parts.len());
+    // Fast-path AVX2 stdarch wrappers themselves into single `Rvalue::SimdWide` bodies so
+    // non-AVX2 `#[inline(always)]` callers (`httparse`, `aho-corasick`, `ppv-lite86`) can keep
+    // legal calls standalone while still inlining to single AVX2 instructions in AVX2 callers!
+    if converter.cfg_supports_simd_wide(256)
+        && matches!(
+            tcx.crate_name(instance.def_id().krate).as_str(),
+            "core" | "std" | "core_arch"
+        )
+        && let Some(item_name) = tcx.opt_item_name(instance.def_id())
+        && tcx.def_path_str(instance.def_id()).contains("arch::")
+        && definition.spread_local.is_none()
+        && matches!(definition.parts.len(), 1 | 2)
+    {
+        let imm8_const = || {
+            instance
+                .args
+                .first()
+                .and_then(|a| a.as_const())
+                .and_then(|c| converter.monomorphize(c).try_to_leaf())
+                .and_then(|s| u8::try_from(s.to_bits_unchecked()).ok())
+        };
+        let arg0 = Operand::Copy(Place::local(LocalId(1)));
+        let rval_opt = if definition.parts.len() == 1 {
+            let op = match item_name.as_str() {
+                "_mm256_set1_epi8" => Some(kfrc_body::Simd128Op::Splat8),
+                "_mm256_srli_epi16" => imm8_const().map(kfrc_body::Simd128Op::ShrU16Imm),
+                "_mm256_slli_epi16" => imm8_const().map(kfrc_body::Simd128Op::Shl16Imm),
+                "_mm256_srli_epi32" => imm8_const().map(kfrc_body::Simd128Op::ShrU32Imm),
+                "_mm256_srli_epi64" => imm8_const().map(kfrc_body::Simd128Op::ShrU64Imm),
+                _ => None,
+            };
+            op.map(|op| Rvalue::SimdWide {
+                bits: 256,
+                op,
+                args: vec![arg0],
+            })
+        } else {
+            let arg1 = Operand::Copy(Place::local(LocalId(2)));
+            let op = match item_name.as_str() {
+                "_mm256_max_epu8" => Some(kfrc_body::Simd128Op::MaxU8),
+                "_mm256_min_epu8" => Some(kfrc_body::Simd128Op::MinU8),
+                "_mm256_max_epi8" => Some(kfrc_body::Simd128Op::MaxS8),
+                "_mm256_min_epi8" => Some(kfrc_body::Simd128Op::MinS8),
+                "_mm256_permute2x128_si256" | "_mm256_permute2f128_si256" => {
+                    imm8_const().map(kfrc_body::Simd128Op::Perm2x128)
+                }
+                "_mm256_alignr_epi8" => imm8_const()
+                    .filter(|&imm| imm < 16)
+                    .map(kfrc_body::Simd128Op::Palignr),
+                _ => None,
+            };
+            op.map(|op| Rvalue::SimdWide {
+                bits: 256,
+                op,
+                args: vec![arg0, arg1],
+            })
+        };
+        if let Some(rval) = rval_opt {
+            converter
+                .builder
+                .push_statement(StatementKind::Assign(Place::local(ret), rval));
+            converter.builder.finish_block(Terminator::Return, false);
+            let mut body = converter.builder.finish();
+            if use_shared_types {
+                let mut c = cache.borrow_mut();
+                c.shared_types = std::mem::take(&mut body.types);
+                c.shared_ty_ids = converter.types;
+            }
+            return Ok(body);
+        }
+    }
     let need_names = crate::config::get().dump_body;
     for (local, declaration) in mir.local_decls.iter_enumerated() {
         if converter.local_map.contains_key(&local) {
