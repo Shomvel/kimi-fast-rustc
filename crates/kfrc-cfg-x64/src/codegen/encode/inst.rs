@@ -1200,6 +1200,9 @@ pub(super) fn emit_minst(
                 MInst::MFence => {
                     bytes.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
                 }
+                MInst::VZeroUpper => {
+                    bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
+                }
                 MInst::ZeroXmm { dst } => {
                     emit_zero_xmm(bytes, use_vex_128, dst.to_phys().0);
                 }

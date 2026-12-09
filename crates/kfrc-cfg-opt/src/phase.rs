@@ -320,6 +320,7 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     output.owned_move_params = input.owned_move_params;
     output.frozen_ref_params = input.frozen_ref_params;
     output.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
+    output.semantic_loops = std::mem::take(&mut input.semantic_loops);
     output.intrinsics = std::mem::take(&mut input.intrinsics);
     output.data_objects = std::mem::take(&mut input.data_objects);
     output.deref_args = std::mem::take(&mut input.deref_args);
@@ -343,6 +344,10 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         let new_bb = output.new_block();
         output.blocks[new_bb.index()].loop_depth = input_ref.blocks[old_bb.index()].loop_depth;
         output.blocks[new_bb.index()].is_cold = input_ref.blocks[old_bb.index()].is_cold;
+        output.blocks[new_bb.index()].required_features =
+            input_ref.blocks[old_bb.index()].required_features;
+        output.blocks[new_bb.index()].is_feature_guard =
+            input_ref.blocks[old_bb.index()].is_feature_guard;
         blk_map[old_bb.index()] = Some(new_bb);
         for &old_bp in &input_ref.blocks[old_bb.index()].params {
             let new_bp = output.add_block_param(new_bb, input_ref.ty(old_bp));

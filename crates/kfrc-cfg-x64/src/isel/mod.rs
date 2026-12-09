@@ -313,10 +313,54 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         }
     }
 
+    let func_allows_avx = func.target_features.allows_avx();
     let mut mblocks = Vec::with_capacity(ordered_blocks.len());
     for (pos, &bb) in ordered_blocks.iter().enumerate() {
         let fallthrough = ordered_blocks.get(pos + 1).copied();
-        let mb = isel.lower_block(bb, pos == 0, fallthrough);
+        let mut mb = isel.lower_block(bb, pos == 0, fallthrough);
+        // Backend v3 M5 (S6): when a baseline function (`!func_allows_avx`) exits a
+        // CPUID-guarded AVX2 block (`required_features & AVX2 != 0`) back to baseline
+        // blocks (`required_features == 0`), insert `vzeroupper` ONLY on that AVX2 exit
+        // edge so AVX-SSE transition penalties are eliminated while non-AVX2 CPUs never
+        // execute `vzeroupper` (`#UD`-free fallback!).
+        let bb_req = func.blocks[bb.index()].required_features;
+        if !func_allows_avx
+            && (bb_req
+                & (kfrc_cfg_ir::target_features::TargetFeatureSet::AVX
+                    | kfrc_cfg_ir::target_features::TargetFeatureSet::AVX2
+                    | kfrc_cfg_ir::target_features::TargetFeatureSet::AVX512F))
+                != 0
+        {
+            let mut exits_to_baseline = false;
+            let mut stays_in_avx = false;
+            match &func.blocks[bb.index()].term {
+                Terminator::Return(_) => exits_to_baseline = true,
+                term => term.for_each_target(|t| {
+                    if func.blocks[t.block.index()].required_features == 0 {
+                        exits_to_baseline = true;
+                    } else {
+                        stays_in_avx = true;
+                    }
+                }),
+            }
+            if exits_to_baseline && !stays_in_avx {
+                let insert_pos = mb
+                    .insts
+                    .iter()
+                    .rposition(|i| {
+                        !matches!(
+                            i,
+                            MInst::Jmp { .. }
+                                | MInst::Jcc { .. }
+                                | MInst::Ret { .. }
+                                | MInst::TailCallDirect { .. }
+                                | MInst::Trap
+                        )
+                    })
+                    .map_or(0, |idx| idx + 1);
+                mb.insts.insert(insert_pos, MInst::VZeroUpper);
+            }
+        }
         mblocks.push(mb);
         if !isel.extra_blocks.is_empty() {
             mblocks.append(&mut isel.extra_blocks);
@@ -324,7 +368,6 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     }
 
     debug_assert_eq!(isel.vreg_classes.len(), isel.next_vreg as usize);
-    let func_allows_avx = func.target_features.allows_avx();
     let ret_is_wide_vec = matches!(func.abi.ret, PassMode::Vector { bytes } if bytes > 16);
     let mut mfunc = MFunc {
         symbol: func.symbol.clone(),

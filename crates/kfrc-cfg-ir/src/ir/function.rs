@@ -240,6 +240,13 @@ pub struct BlockData {
     /// Flow-sensitive escape state at block entry and exit.
     pub escape_in: EscapeState,
     pub escape_out: EscapeState,
+    /// Backend v3 M5 (`BlockFeatureGate`, S6): extra `TargetFeatureSet` known bits required
+    /// to execute this block (e.g. `TargetFeatureSet::AVX2` for a CPUID-multiversioned loop).
+    /// Zero for normal baseline blocks.
+    pub required_features: u64,
+    /// Backend v3 M5 (S6): true iff this block performs a runtime `__kfrc_cpu_caps` guard
+    /// check dominating a feature-gated subgraph (`required_features != 0`).
+    pub is_feature_guard: bool,
 }
 
 impl BlockData {
@@ -252,6 +259,8 @@ impl BlockData {
             is_cold: false,
             escape_in: EscapeState::EMPTY,
             escape_out: EscapeState::EMPTY,
+            required_features: 0,
+            is_feature_guard: false,
         }
     }
 }
@@ -348,6 +357,8 @@ pub struct Function {
     pub frozen_ref_params: u64,
     /// Pillar 3 (`BorrowckSemanticFacts`): bit-identical 1-byte `AliasDomain(u8)` hints per MIR local.
     pub local_alias_domains: Vec<u8>,
+    /// Pillar 5 (`SemanticOpsStore`): structured slice/loop hints (`CountedSlice`, `ChunksExact`, etc.).
+    pub semantic_loops: Vec<kfrc_body::SemanticLoopHint>,
 
     /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
     pub has_loops: bool,
@@ -452,6 +463,7 @@ impl Function {
             owned_move_params: 0,
             frozen_ref_params: 0,
             local_alias_domains: Vec::new(),
+            semantic_loops: Vec::new(),
             has_loops: false,
             compile_tier: CompileTier::Tier1Warm,
             is_nounwind: false,
@@ -588,23 +600,40 @@ impl Function {
                         }
                     }
                     Opcode::Field => {
-                        // Unwrap zero-offset 8-byte pointer newtypes (`Box<T>` -> `Unique<T>` ->
-                        // `NonNull<T>` -> `*const T`) for owned move parameters only.
-                        if let Some(&(dom, false)) = derived.get(&ValueId(rec.a))
-                            && self
+                        if let Some(&(dom, is_frozen)) = derived.get(&ValueId(rec.a)) {
+                            let src_ty = self.ty(ValueId(rec.a));
+                            let is_8b = self
                                 .types
                                 .size_align(self.ty(v))
-                                .is_some_and(|sa| sa.size == 8)
-                            && self
-                                .types
-                                .aggregate(self.ty(ValueId(rec.a)))
-                                .and_then(|agg| agg.fields.get(rec.aux as usize))
-                                .is_some_and(|f| f.offset == 0)
-                        {
-                            if rec.alias.is_shared_unknown() || rec.alias.is_none() {
-                                self.inst_table.get_mut(v).alias = dom;
+                                .is_some_and(|sa| sa.size == 8);
+                            // 1) Frozen fat slice `&[T]` (`T: Freeze`) data pointer extraction
+                            //    (`field.0` from `slice::as_ptr`) preserves `Frozen` domain!
+                            // 2) Owned move param (`Box<T>` -> `Unique<T>` -> `NonNull<T>` -> `*const T`)
+                            //    unwraps zero-offset 8B wrapper fields.
+                            let ok = if is_frozen {
+                                rec.aux == 0
+                                    && is_8b
+                                    && matches!(
+                                        self.types.shape(src_ty),
+                                        TypeShape::Reference {
+                                            mutability: kfrc_body::Mutability::Not,
+                                            ..
+                                        }
+                                    )
+                            } else {
+                                is_8b
+                                    && self
+                                        .types
+                                        .aggregate(src_ty)
+                                        .and_then(|agg| agg.fields.get(rec.aux as usize))
+                                        .is_some_and(|f| f.offset == 0)
+                            };
+                            if ok {
+                                if rec.alias.is_shared_unknown() || rec.alias.is_none() {
+                                    self.inst_table.get_mut(v).alias = dom;
+                                }
+                                derived.insert(v, (dom, is_frozen));
                             }
-                            derived.insert(v, (dom, false));
                         }
                     }
                     Opcode::FieldAddr | Opcode::IndexAddr => {

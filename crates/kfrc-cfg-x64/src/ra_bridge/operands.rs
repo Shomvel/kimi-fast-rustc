@@ -747,7 +747,11 @@ pub(super) fn push_inst_operands(
         MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => {
             unreachable!("ParallelCopy/ParallelCopyXmm must be eliminated before Wimmer")
         }
-        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::MFence | MInst::Trap => (0, NO_CLOBBER),
+        MInst::Jmp { .. }
+        | MInst::Jcc { .. }
+        | MInst::MFence
+        | MInst::VZeroUpper
+        | MInst::Trap => (0, NO_CLOBBER),
     }
 }
 
@@ -1183,7 +1187,11 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
         MInst::Ret { ret_regs, ret_xmms } => {
             k += ret_regs.len() + ret_xmms.len();
         }
-        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::MFence | MInst::Trap => {}
+        MInst::Jmp { .. }
+        | MInst::Jcc { .. }
+        | MInst::MFence
+        | MInst::VZeroUpper
+        | MInst::Trap => {}
         MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => unreachable!(),
     }
     let _ = k;

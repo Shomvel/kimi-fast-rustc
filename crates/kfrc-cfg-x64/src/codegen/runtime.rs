@@ -4,7 +4,115 @@
 //! conservative read/write barriers so the optimizer never drops, forwards, merges, or reorders
 //! them. Only referenced routines are emitted into the final ELF object.
 
-use kfrc_body::{CodeRelocation, CodeRelocationKind, EncodedFunction};
+use kfrc_body::{
+    CodeRelocation, CodeRelocationKind, CodeSectionTier, DataBinding, DataObject, EncodedFunction,
+};
+
+/// Global runtime CPU capability bitmask symbol (`Weak { hidden: true }` `.bss` byte).
+pub const CPU_CAPS_SYMBOL: &str = "__kfrc_cpu_caps";
+/// Startup `.init_array` constructor symbol (`Weak { hidden: true }`).
+pub const CPU_CAPS_INIT_SYMBOL: &str = "__kfrc_init_cpu_caps";
+/// Bit 0: runtime CPUID + XGETBV probe completed.
+pub const CPU_CAP_INITIALIZED: u8 = 1 << 0;
+/// Bit 1: CPU + OS XSAVE support AVX2 + BMI2.
+pub const CPU_CAP_AVX2_BMI2: u8 = 1 << 1;
+/// Bit 2: CPU + OS XSAVE support AVX-512F + BW + VL.
+pub const CPU_CAP_AVX512: u8 = 1 << 2;
+
+/// Emit the `.init_array` startup CPUID+XGETBV probe function (`__kfrc_init_cpu_caps`)
+/// and its 1-byte global flag (`__kfrc_cpu_caps`, `Weak { hidden: true }`) for Backend v3
+/// M5 hot-loop AVX2/AVX-512 auto multi-versioning (Soundness Guard S6).
+pub fn emit_cpu_caps_runtime_shim() -> (EncodedFunction, DataObject) {
+    let mut code = Vec::with_capacity(112);
+    let mut fixups_done: Vec<usize> = Vec::new();
+
+    // push rbx (cpuid clobbers ebx; preserve SysV callee-saved rbx)
+    code.push(0x53);
+    // mov r8b, 1  (CPU_CAP_INITIALIZED)
+    code.extend_from_slice(&[0x41, 0xB0, CPU_CAP_INITIALIZED]);
+    // xor eax, eax; cpuid  (leaf 0: eax = max basic leaf)
+    code.extend_from_slice(&[0x31, 0xC0, 0x0F, 0xA2]);
+    // cmp eax, 7; jb .Ldone
+    code.extend_from_slice(&[0x83, 0xF8, 0x07, 0x72, 0x00]);
+    fixups_done.push(code.len() - 1);
+
+    // mov eax, 1; cpuid  (leaf 1: ecx bit 27 OSXSAVE, bit 28 AVX)
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2]);
+    // and ecx, 0x1800_0000; cmp ecx, 0x1800_0000; jne .Ldone
+    code.extend_from_slice(&[0x81, 0xE1, 0x00, 0x00, 0x00, 0x18]);
+    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x00, 0x00, 0x18]);
+    code.extend_from_slice(&[0x75, 0x00]);
+    fixups_done.push(code.len() - 1);
+
+    // xor ecx, ecx; xgetbv  (eax = XCR0 low 32 bits)
+    code.extend_from_slice(&[0x31, 0xC9, 0x0F, 0x01, 0xD0]);
+    // mov r9d, eax  (preserve XCR0 for AVX-512 check)
+    code.extend_from_slice(&[0x41, 0x89, 0xC1]);
+    // and eax, 6; cmp eax, 6; jne .Ldone  (OS saves XMM + YMM state)
+    code.extend_from_slice(&[0x83, 0xE0, 0x06, 0x83, 0xF8, 0x06, 0x75, 0x00]);
+    fixups_done.push(code.len() - 1);
+
+    // mov eax, 7; xor ecx, ecx; cpuid  (leaf 7 subleaf 0: ebx = AVX2/BMI2/AVX512)
+    code.extend_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2]);
+    // mov eax, ebx; and eax, 0x120; cmp eax, 0x120; jne .Ldone  (AVX2=bit5, BMI2=bit8)
+    code.extend_from_slice(&[0x89, 0xD8, 0x25, 0x20, 0x01, 0x00, 0x00]);
+    code.extend_from_slice(&[0x3D, 0x20, 0x01, 0x00, 0x00, 0x75, 0x00]);
+    fixups_done.push(code.len() - 1);
+
+    // or r8b, CPU_CAP_AVX2_BMI2 (0x02)
+    code.extend_from_slice(&[0x41, 0x80, 0xC8, CPU_CAP_AVX2_BMI2]);
+
+    // Check AVX-512: XCR0 & 0xE6 == 0xE6 (opmask + ZMM_Hi256 + Hi16_ZMM + YMM + XMM)
+    // and ebx & 0xC001_0000 == 0xC001_0000 (AVX512F=bit16, AVX512BW=bit30, AVX512VL=bit31)
+    code.extend_from_slice(&[0x41, 0x81, 0xE1, 0xE6, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x41, 0x81, 0xF9, 0xE6, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x75, 0x00]);
+    fixups_done.push(code.len() - 1);
+    code.extend_from_slice(&[0x81, 0xE3, 0x00, 0x00, 0x01, 0xC0]);
+    code.extend_from_slice(&[0x81, 0xFB, 0x00, 0x00, 0x01, 0xC0]);
+    code.extend_from_slice(&[0x75, 0x00]);
+    fixups_done.push(code.len() - 1);
+    // or r8b, CPU_CAP_AVX512 (0x04)
+    code.extend_from_slice(&[0x41, 0x80, 0xC8, CPU_CAP_AVX512]);
+
+    // .Ldone:
+    let done_off = code.len();
+    for pos in fixups_done {
+        let rel = (done_off as isize) - ((pos + 1) as isize);
+        debug_assert!(i8::try_from(rel).is_ok());
+        code[pos] = rel as i8 as u8;
+    }
+    // mov byte ptr [rip + __kfrc_cpu_caps], r8b   (44 88 05 disp32)
+    code.extend_from_slice(&[0x44, 0x88, 0x05]);
+    let reloc_off = code.len() as u64;
+    code.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    // pop rbx; ret
+    code.extend_from_slice(&[0x5B, 0xC3]);
+
+    let init_fn = EncodedFunction {
+        symbol: CPU_CAPS_INIT_SYMBOL.to_owned(),
+        bytes: code,
+        align: 16,
+        relocations: vec![CodeRelocation {
+            offset: reloc_off,
+            kind: CodeRelocationKind::PcRelative,
+            target: CPU_CAPS_SYMBOL.to_owned(),
+            addend: -4,
+        }],
+        section_tier: CodeSectionTier::Cold,
+    };
+    let caps_data = DataObject {
+        symbol: CPU_CAPS_SYMBOL.to_owned(),
+        binding: DataBinding::Weak { hidden: true },
+        bytes: vec![0u8],
+        align: 1,
+        writable: true,
+        thread_local: false,
+        unnamed_address: false,
+        relocations: Vec::new(),
+    };
+    (init_fn, caps_data)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicOperation {

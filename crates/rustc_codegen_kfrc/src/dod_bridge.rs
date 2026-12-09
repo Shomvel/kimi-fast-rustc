@@ -60,6 +60,8 @@ pub(crate) struct DodFunctionHints {
 
     // Pillar 1: Cold-only tier seed
     pub is_lazy_cold_only: bool,
+    // Pillar 5: Structured slice/loop hints (`SemanticOpsStore`)
+    pub semantic_loops: Vec<kfrc_body::SemanticLoopHint>,
 }
 
 /// Pillar 6: Return true when the crate is guaranteed unwind-free (`-C panic=abort`
@@ -343,6 +345,9 @@ pub(crate) fn apply_dod_hints(func: &mut Function, hints: &DodFunctionHints) {
     func.frozen_ref_params |= shift_mask(hints.frozen_ref_param_mask);
     if !hints.local_alias_domains.is_empty() {
         func.local_alias_domains = hints.local_alias_domains.clone();
+    }
+    if !hints.semantic_loops.is_empty() {
+        func.semantic_loops = hints.semantic_loops.clone();
     }
     func.propagate_param_alias_domains();
     let non_null_mask = shift_mask(hints.param_non_null_mask);

@@ -401,6 +401,9 @@ pub(super) fn run_mem_cache_pass(
                 xmm_cache.clear();
                 cached_out.push(MInst::MFence);
             }
+            MInst::VZeroUpper => {
+                cached_out.push(MInst::VZeroUpper);
+            }
             MInst::InlineAsm {
                 ref outputs,
                 ref clobbers,

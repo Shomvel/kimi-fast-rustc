@@ -184,6 +184,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::JumpTable { .. }
             | MInst::Ret { .. }
             | MInst::MFence
+            | MInst::VZeroUpper
             | MInst::ZeroXmm { .. }
             | MInst::MovToXmm { .. }
             | MInst::MovHiToXmm { .. }
@@ -659,7 +660,7 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
     match inst {
         MInst::Ret { .. } => epilogue_bytes,
         MInst::TailCallDirect { .. } => epilogue_bytes.saturating_sub(1) + 5,
-        MInst::MFence => 3,
+        MInst::MFence | MInst::VZeroUpper => 3,
         MInst::Trap => 2,
         MInst::CallDirect { .. } => 5,
         MInst::CallIndirect { .. } => 3,

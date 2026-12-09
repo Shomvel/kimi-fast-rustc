@@ -89,6 +89,18 @@ pub fn write_object_with_data_and_weak_refs(
     data: &[DataObject],
     weak_undefined_refs: &HashSet<&str>,
 ) -> Result<Vec<u8>, ObjectError> {
+    write_object_with_init_array(functions, data, weak_undefined_refs, &[])
+}
+
+/// Emit an ELF64 object file with optional `.init_array` constructor function symbols
+/// (Backend v3 M5 S6: used for one-shot `.init_array` `__kfrc_init_cpu_caps` startup
+/// initialization with `Weak { hidden: true }` deduplication across crates).
+pub fn write_object_with_init_array(
+    functions: &[ObjectFunction],
+    data: &[DataObject],
+    weak_undefined_refs: &HashSet<&str>,
+    init_array_symbols: &[&str],
+) -> Result<Vec<u8>, ObjectError> {
     let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     object.add_file_symbol(b"kfrc".to_vec());
     object.add_section(
@@ -287,6 +299,31 @@ pub fn write_object_with_data_and_weak_refs(
                 offset + relocation.offset,
                 relocation.target.as_str(),
                 relocation.addend,
+                RelocationFlags::Generic {
+                    kind: RelocationKind::Absolute,
+                    encoding: RelocationEncoding::Generic,
+                    size: 64,
+                },
+                false,
+            ));
+        }
+    }
+    if !init_array_symbols.is_empty() {
+        let init_sec = object.add_section(
+            Vec::new(),
+            b".init_array".to_vec(),
+            object::SectionKind::Elf(object::elf::SHT_INIT_ARRAY),
+        );
+        object.section_mut(init_sec).flags = object::SectionFlags::Elf {
+            sh_flags: u64::from(object::elf::SHF_ALLOC | object::elf::SHF_WRITE),
+        };
+        for &init_sym in init_array_symbols {
+            let off = object.append_section_data(init_sec, &[0u8; 8], 8);
+            pending_relocations.push((
+                init_sec,
+                off,
+                init_sym,
+                0,
                 RelocationFlags::Generic {
                     kind: RelocationKind::Absolute,
                     encoding: RelocationEncoding::Generic,

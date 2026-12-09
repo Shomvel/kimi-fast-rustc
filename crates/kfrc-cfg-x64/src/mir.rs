@@ -389,6 +389,9 @@ pub enum MInst {
     },
     /// Hardware memory fence (`mfence`, 3 bytes: `0f ae f0`), zero register clobbers!
     MFence,
+    /// Explicit `vzeroupper` (`C5 F8 77`) emitted on the exit edge of a CPUID-guarded
+    /// AVX2 block returning to baseline x86-64 code (Backend v3 M5 S6).
+    VZeroUpper,
     /// Zero a 128-bit XMM register (`pxor dst, dst` / `vpxor dst, dst, dst`).
     ZeroXmm { dst: XmmOperand },
     /// Move 32/64-bit GPR bits into `xmm` (low lane) for float/SIMD/SysV ABI.
@@ -605,6 +608,7 @@ impl MInst {
             | Self::Jcc { .. }
             | Self::Ret { .. }
             | Self::MFence
+            | Self::VZeroUpper
             | Self::Trap => {}
             Self::Mov { src, .. }
             | Self::Mov32 { src, .. }
@@ -845,6 +849,7 @@ impl MInst {
             | Self::Jcc { .. }
             | Self::Ret { .. }
             | Self::MFence
+            | Self::VZeroUpper
             | Self::ZeroXmm { .. }
             | Self::MovToXmm { .. }
             | Self::MovHiToXmm { .. }

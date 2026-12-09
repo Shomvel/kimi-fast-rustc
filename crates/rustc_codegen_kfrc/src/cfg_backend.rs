@@ -1121,10 +1121,44 @@ fn finish_cfg_codegen(
             }
         }
 
+        fn write_cgu_object(
+            mut functions: Vec<ObjectFunction>,
+            mut data_objects: Vec<kfrc_body::DataObject>,
+        ) -> Result<Vec<u8>, kfrc_object::ObjectError> {
+            let needs_cpu_caps = functions.iter().any(|f| {
+                f.function
+                    .relocations
+                    .iter()
+                    .any(|r| r.target == kfrc_cfg::codegen::runtime::CPU_CAPS_SYMBOL)
+            });
+            if needs_cpu_caps
+                && !data_objects
+                    .iter()
+                    .any(|d| d.symbol == kfrc_cfg::codegen::runtime::CPU_CAPS_SYMBOL)
+            {
+                let (init_fn, caps_data) =
+                    kfrc_cfg::codegen::runtime::emit_cpu_caps_runtime_shim();
+                functions.push(ObjectFunction {
+                    function: init_fn,
+                    binding: SymbolBinding::Weak { hidden: true },
+                });
+                data_objects.push(caps_data);
+                let empty_weak = HashSet::default();
+                kfrc_object::write_object_with_init_array(
+                    &functions,
+                    &data_objects,
+                    &empty_weak,
+                    &[kfrc_cfg::codegen::runtime::CPU_CAPS_INIT_SYMBOL],
+                )
+            } else {
+                kfrc_object::write_object_with_data(&functions, &data_objects)
+            }
+        }
+
         let mut built_modules = Vec::with_capacity(object_tasks.len());
         if object_tasks.len() == 1 {
             let (name, path, functions, data_objects) = object_tasks.pop().unwrap();
-            let bytes = kfrc_object::write_object_with_data(&functions, &data_objects)
+            let bytes = write_cgu_object(functions, data_objects)
                 .map_err(|error| format!("kfrc-cfg: {error}"))?;
             fs::write(&path, bytes)
                 .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
@@ -1140,7 +1174,7 @@ fn finish_cfg_codegen(
             });
         } else {
             let results = pool.map(object_tasks, |(name, path, functions, data_objects)| {
-                let bytes = kfrc_object::write_object_with_data(&functions, &data_objects)
+                let bytes = write_cgu_object(functions, data_objects)
                     .map_err(|error| format!("kfrc-cfg: {error}"))?;
                 fs::write(&path, bytes)
                     .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;

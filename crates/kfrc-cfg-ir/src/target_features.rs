@@ -126,6 +126,34 @@ impl TargetFeatureSet {
         out
     }
 
+    /// Returns a copy with additional `known` ISA feature bits (and their implied lower
+    /// tiers, e.g. `AVX2` implies `AVX | SSE42 | SSE41 | SSSE3 | SSE3`) enabled.
+    /// Used by `BlockFeatureGate` verification (`verify.rs`, S6) for CPUID-guarded blocks.
+    pub fn with_known_bits(&self, bits: u64) -> Self {
+        let mut out = self.clone();
+        let mut expanded = bits;
+        if (expanded & (Self::AVX512F | Self::AVX512BW | Self::AVX512VL)) != 0 {
+            expanded |= Self::AVX512F | Self::AVX2 | Self::FMA | Self::F16C;
+        }
+        if (expanded & Self::AVX2) != 0 {
+            expanded |= Self::AVX;
+        }
+        if (expanded & Self::AVX) != 0 {
+            expanded |= Self::SSE42;
+        }
+        if (expanded & Self::SSE42) != 0 {
+            expanded |= Self::SSE41;
+        }
+        if (expanded & Self::SSE41) != 0 {
+            expanded |= Self::SSSE3;
+        }
+        if (expanded & Self::SSSE3) != 0 {
+            expanded |= Self::SSE3;
+        }
+        out.known |= expanded;
+        out
+    }
+
     /// Maps a single feature name to `(self_bit, implied_bits)`.
     ///
     /// Returns `Some((0, 0))` for always-on x86-64 baseline features
