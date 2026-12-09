@@ -158,31 +158,16 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
                     }
                 }
             }
-            PassMode::ScalarPair(p) => {
-                let vr = isel.alloc_vreg();
+            pair @ (PassMode::Pair | PassMode::ScalarPair(_)) => {
+                let lo = isel.alloc_vreg();
                 let hi = isel.alloc_vreg();
-                isel.val_to_vreg[pv.index()] = Some(vr);
+                isel.val_to_vreg[pv.index()] = Some(lo);
                 isel.val_to_vreg_hi[pv.index()] = Some(hi);
-                let need_xmm = usize::from(p[0].is_float) + usize::from(p[1].is_float);
-                let need_gpr = 2 - need_xmm;
-                if abi_reg_idx + need_gpr <= SYSV_ARG_REGS.len()
-                    && usize::from(abi_xmm_idx) + need_xmm <= 8
-                {
-                    if p[0].is_float {
-                        abi_xmm_idx += 1;
-                    } else {
-                        let preg = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx]);
-                        isel.reg_hints.insert(vr, preg);
-                        isel.entry_bindings.insert(vr, preg);
-                        abi_reg_idx += 1;
-                    }
-                    if p[1].is_float {
-                        abi_xmm_idx += 1;
-                    } else {
-                        let preg = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx]);
-                        isel.reg_hints.insert(hi, preg);
-                        isel.entry_bindings.insert(hi, preg);
-                        abi_reg_idx += 1;
+                let locations = abi::pair_arg_locs(pair, &mut abi_reg_idx, &mut abi_xmm_idx);
+                for (v, (_, loc)) in [lo, hi].into_iter().zip(locations) {
+                    if let abi::PairArgLoc::Gpr(preg) = loc {
+                        isel.reg_hints.insert(v, preg);
+                        isel.entry_bindings.insert(v, preg);
                     }
                 }
             }
@@ -228,8 +213,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
                     }
                 }
             }
-            PassMode::Pair
-            | PassMode::DirectScalar(ScalarAbi {
+            PassMode::DirectScalar(ScalarAbi {
                 is_float: false,
                 bits: 128,
                 ..

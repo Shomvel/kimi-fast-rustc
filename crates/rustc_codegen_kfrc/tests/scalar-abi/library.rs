@@ -141,3 +141,15 @@ pub fn write_byte(bytes: &mut [u8; 3], value: u8) -> u8 {
     bytes[1] = value;
     value
 }
+
+// Five integer arguments leave exactly one GPR for the pair. The second
+// scalar and the following argument occupy successive stack slots.
+#[inline(never)]
+pub fn pair_boundary(a: u64, b: u64, c: u64, d: u64, e: u64, p: foreign::Pair, tail: u64) -> u64 {
+    a ^ b ^ c ^ d ^ e ^ (p.number as u16 as u64) ^ ((p.predicate as u64) << 32) ^ tail
+}
+
+#[inline(never)]
+pub fn call_boundary(f: foreign::BoundaryFn, value: foreign::Pair, tail: u64) -> u64 {
+    f(1, 2, 4, 8, 16, value, tail)
+}

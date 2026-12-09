@@ -138,6 +138,14 @@ fn main() {
                 expected.predicate as u64,
             );
         }
+        let tail = 0x00ab_cdef_0123_4500;
+        let expected = 31 ^ (value.number as u16 as u64) ^ ((value.predicate as u64) << 32) ^ tail;
+        for actual in [
+            black_box(candidate::pair_boundary as foreign::BoundaryFn)(1, 2, 4, 8, 16, value, tail),
+            candidate::call_boundary(black_box(foreign::pair_boundary), value, tail),
+        ] {
+            record(&mut checks, &mut digest, actual, expected);
+        }
         let raw_signed = value.number as i64 as u64;
         let expected = raw_signed.wrapping_add(flag as u64);
         record(
