@@ -176,4 +176,62 @@ if [ "$stage" -ge 6 ]; then
         'site_threshold|big_caller_blocked' crates/kfrc-cfg-opt/src/forward/mod.rs
 fi
 
+if [ "$stage" -ge 7 ]; then
+    # Backend v3 M1 guards (S8, S10): 1B AliasDomain & 16B InstRec static assertions,
+    # fast_lower_cold(&LirFunction) Tier 0 path, prefixed ELF sections preserving --gc-sections,
+    # and ColdPreserveMost nounwind verification gate.
+    if grep -q 'size_of::<AliasDomain>() == 1' crates/kfrc-cfg-ir/src/alias.rs \
+        && grep -q 'size_of::<InstRec>() == 16' crates/kfrc-cfg-ir/src/ir/inst_table.rs; then
+        echo "GUARD OK: 1B AliasDomain & 16B InstRec compile-time static assertions present (S8)"
+    else
+        echo "GUARD FAIL: missing 1B AliasDomain or 16B InstRec compile-time static assertion" >&2
+        fail=1
+    fi
+    if [ -f crates/kfrc-cfg-x64/src/fast_lower_cold.rs ] \
+        && grep -qE 'pub fn fast_lower_cold\([^)]*&LirFunction' crates/kfrc-cfg-x64/src/fast_lower_cold.rs; then
+        echo "GUARD OK: kfrc-cfg-x64::fast_lower_cold enforces &LirFunction"
+    else
+        echo "GUARD FAIL: missing kfrc-cfg-x64::fast_lower_cold(&LirFunction)" >&2
+        fail=1
+    fi
+    if grep -q 'section_tier.section_name' crates/kfrc-object/src/lib.rs \
+        && grep -q '".text.hot."' crates/kfrc-body/src/code.rs \
+        && grep -q '".text.cold."' crates/kfrc-body/src/code.rs; then
+        echo "GUARD OK: kfrc-object emits per-function .text.{hot,cold}.<sym> sections (S10)"
+    else
+        echo "GUARD FAIL: missing per-function prefixed ELF sections in kfrc-object/kfrc-body" >&2
+        fail=1
+    fi
+    if grep -q 'CallingConv::ColdPreserveMost' crates/kfrc-cfg-ir/src/verify.rs \
+        && grep -q 'is_nounwind' crates/kfrc-cfg-ir/src/verify.rs; then
+        echo "GUARD OK: ColdPreserveMost nounwind verifier gate present (S10)"
+    else
+        echo "GUARD FAIL: missing ColdPreserveMost nounwind verifier gate in verify.rs" >&2
+        fail=1
+    fi
+    # Backend v3 M2 guards (S4, S5): TiedDef(u8), bottom-up IPRA clobber mask, and
+    # reverse-RPO DAG ISel with S4 Memory Alias Epoch guard.
+    if grep -q 'TiedDef(u8)' crates/kfrc-cfg-regalloc/src/reg.rs \
+        && grep -q 'OperandKind::TiedDef' crates/kfrc-cfg-x64/src/ra_bridge/operands.rs; then
+        echo "GUARD OK: Wimmer OperandKind::TiedDef(u8) wired into regalloc and x64 ra_bridge (S5)"
+    else
+        echo "GUARD FAIL: missing OperandKind::TiedDef(u8) in regalloc or x64 ra_bridge" >&2
+        fail=1
+    fi
+    if grep -q 'pub struct IpraClobberMask' crates/kfrc-cfg-x64/src/lib.rs \
+        && grep -q 'encode_lowered_function_with_ipra' crates/kfrc-cfg/src/pipeline.rs; then
+        echo "GUARD OK: Pillar 2 bottom-up IpraClobberMask wired into x64 and CGSCC pipeline"
+    else
+        echo "GUARD FAIL: missing IpraClobberMask in x64 or CGSCC pipeline" >&2
+        fail=1
+    fi
+    if [ -f crates/kfrc-cfg-x64/src/isel/match_dag.rs ] \
+        && grep -q 'write_may_clobber_read' crates/kfrc-cfg-x64/src/isel/match_dag.rs; then
+        echo "GUARD OK: V8 reverse-RPO DAG ISel with S4 memory alias epoch guard present (S4)"
+    else
+        echo "GUARD FAIL: missing reverse-RPO DAG ISel or S4 alias epoch guard" >&2
+        fail=1
+    fi
+fi
+
 exit "$fail"

@@ -4,6 +4,39 @@
 //! record is independent of the instruction selector that produced it: bytes,
 //! alignment and the relocations that still name other symbols.
 
+/// ELF text section placement tier for per-function prefixed sections (Backend v3 M1).
+///
+/// Each function still receives its own unique section (`.text.hot.<sym>`, `.text.<sym>`,
+/// or `.text.cold.<sym>`) so linker `--gc-sections` dead-code elimination remains 100% intact
+/// while `lld`/`mold`/`ld.bfd` pack hot and cold code onto separate pages.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CodeSectionTier {
+    /// Hot loop / Tier 2 code -> `.text.hot.<symbol>`.
+    Hot = 0,
+    /// Standard / Tier 1 code -> `.text.<symbol>`.
+    #[default]
+    Normal = 1,
+    /// Cold glue / panic / Tier 0 code -> `.text.cold.<symbol>`.
+    Cold = 2,
+}
+
+impl CodeSectionTier {
+    #[inline]
+    pub const fn section_prefix(self) -> &'static str {
+        match self {
+            Self::Hot => ".text.hot.",
+            Self::Normal => ".text.",
+            Self::Cold => ".text.cold.",
+        }
+    }
+
+    #[inline]
+    pub fn section_name(self, symbol: &str) -> String {
+        format!("{}{symbol}", self.section_prefix())
+    }
+}
+
 /// Final bytes of one function and the symbol references left for the linker.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodedFunction {
@@ -12,6 +45,8 @@ pub struct EncodedFunction {
     /// Required start alignment in bytes (a power of two).
     pub align: u64,
     pub relocations: Vec<CodeRelocation>,
+    /// Per-function ELF section tier (`.text.hot.<sym>` / `.text.<sym>` / `.text.cold.<sym>`).
+    pub section_tier: CodeSectionTier,
 }
 
 impl EncodedFunction {

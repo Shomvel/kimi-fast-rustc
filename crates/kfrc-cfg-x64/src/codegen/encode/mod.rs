@@ -23,7 +23,7 @@ use self::flags::compute_block_flags_live;
 use self::frame::FrameLayout;
 use self::inst::emit_minst;
 
-pub(super) struct EncodeCtx<'a> {
+pub(self) struct EncodeCtx<'a> {
     pub mfunc: &'a MFunc,
     pub frame: &'a FrameLayout,
     pub bytes: Vec<u8>,
@@ -168,6 +168,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         bytes: ctx.bytes,
         align,
         relocations: ctx.relocations,
+        section_tier: mfunc.section_tier,
     }
 }
 

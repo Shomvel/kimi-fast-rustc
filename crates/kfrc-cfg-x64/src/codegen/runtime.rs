@@ -243,6 +243,7 @@ pub fn lower_atomic_runtime(
         bytes: code,
         align: 16,
         relocations: Vec::new(),
+        section_tier: kfrc_body::CodeSectionTier::Normal,
     })
 }
 
@@ -273,6 +274,7 @@ pub fn lower_volatile_runtime(
         bytes: code,
         align: 16,
         relocations: Vec::new(),
+        section_tier: kfrc_body::CodeSectionTier::Normal,
     })
 }
 
@@ -302,6 +304,7 @@ pub fn lower_volatile_copy(symbol: &str) -> EncodedFunction {
         bytes: code,
         align: 16,
         relocations: Vec::new(),
+        section_tier: kfrc_body::CodeSectionTier::Normal,
     }
 }
 
@@ -330,11 +333,27 @@ pub fn lower_clmul_u64(symbol: &str) -> EncodedFunction {
         bytes: CODE.to_vec(),
         align: 16,
         relocations: Vec::new(),
+        section_tier: kfrc_body::CodeSectionTier::Hot,
+    }
+}
+
+/// Symbol name for the crate-shared cold panic/bounds-check abort trampoline (Backend v3 M1,
+/// gated on `is_nounwind` / Pillar 6).
+pub const SHARED_BOUNDS_TRAP_SYMBOL: &str = "__kfrc_bounds_trap";
+
+/// Emit a 2-byte cold abort trampoline (`ud2`) placed in `.text.cold.__kfrc_bounds_trap`.
+pub fn emit_shared_bounds_trap_stub() -> EncodedFunction {
+    EncodedFunction {
+        symbol: SHARED_BOUNDS_TRAP_SYMBOL.to_owned(),
+        bytes: vec![0x0F, 0x0B], // ud2
+        align: 1,
+        relocations: Vec::new(),
+        section_tier: kfrc_body::CodeSectionTier::Cold,
     }
 }
 
 /// Emit a 5-byte x86-64 `jmp rel32` tail-call thunk (`0xE9 rel32`) targeting `target_symbol`
-/// (used for Safe ICF identical-body deduplication).
+/// (used for Safe ICF identical-body deduplication and Pillar 4 `ShapeAliasExport` thunks).
 pub fn emit_tail_jmp_thunk(symbol: &str, target_symbol: &str) -> EncodedFunction {
     EncodedFunction {
         symbol: symbol.to_owned(),
@@ -346,6 +365,7 @@ pub fn emit_tail_jmp_thunk(symbol: &str, target_symbol: &str) -> EncodedFunction
             addend: -4,
         }],
         align: 1,
+        section_tier: kfrc_body::CodeSectionTier::Cold,
     }
 }
 

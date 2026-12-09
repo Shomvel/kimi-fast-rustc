@@ -550,6 +550,7 @@ main:
                 bytes: vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3],
                 align: 16,
                 relocations: Vec::new(),
+                section_tier: kfrc_body::CodeSectionTier::Normal,
             },
             binding: kfrc_object::SymbolBinding::Global { hidden: false },
         }])

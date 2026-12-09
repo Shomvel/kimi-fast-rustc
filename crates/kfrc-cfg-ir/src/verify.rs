@@ -248,6 +248,44 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
             "entry block bb0 must not have BlockParams",
         ));
     }
+    // Backend v3 S10: Pillar 2 internal calling convention legality gates.
+    match func.calling_conv {
+        crate::ir::CallingConv::ColdPreserveMost => {
+            if !func.is_nounwind {
+                return Err(err(
+                    Some(BlockId(0)),
+                    None,
+                    "CallingConv::ColdPreserveMost requires Function::is_nounwind == true (Pillar 6 / S10 gate)",
+                ));
+            }
+            if func.abi.c_variadic {
+                return Err(err(
+                    Some(BlockId(0)),
+                    None,
+                    "CallingConv::ColdPreserveMost is forbidden on C variadic functions",
+                ));
+            }
+        }
+        crate::ir::CallingConv::WideMultiRegReturn { gprs, xmms } => {
+            if gprs > 6 || xmms > 2 || (gprs == 0 && xmms == 0) {
+                return Err(err(
+                    Some(BlockId(0)),
+                    None,
+                    format!(
+                        "CallingConv::WideMultiRegReturn register budget out of bounds (gprs={gprs}, xmms={xmms}; max 6 GPR + 2 XMM)"
+                    ),
+                ));
+            }
+            if func.abi.c_variadic {
+                return Err(err(
+                    Some(BlockId(0)),
+                    None,
+                    "CallingConv::WideMultiRegReturn is forbidden on C variadic functions",
+                ));
+            }
+        }
+        crate::ir::CallingConv::SysV | crate::ir::CallingConv::DualChannelResult { .. } => {}
+    }
 
     // Map each ValueId -> (defining BlockId, position within block; 0 for entry params).
     let mut def_block = vec![BlockId::NONE; n_insts];

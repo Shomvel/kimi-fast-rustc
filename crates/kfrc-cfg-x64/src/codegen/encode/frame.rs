@@ -118,6 +118,7 @@ impl FrameLayout {
     let shrink_wrap: Option<ShrinkWrapPlan> = if has_prologue
         && !uses_wide_vec
         && !use_dynamic_realign
+        && mfunc.calling_conv != kfrc_cfg_ir::ir::CallingConv::ColdPreserveMost
         && mfunc.blocks.len() >= 2
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("shrink_wrap")
     {
@@ -336,8 +337,13 @@ impl FrameLayout {
                 emit_add_rsp_imm(bytes, self.rsp_frame_sub as i32);
             } else if self.need_no_rbp_align {
                 // 1-byte `pop rcx` on `ret` (never clobbers `rax`/`rdx`); `pop r11` on `tailcall`
-                // (never clobbers `rcx` arg3)!
-                emit_pop(bytes, if is_tail { PReg::R11 } else { PReg::Rcx });
+                // (never clobbers `rcx` arg3) or `WideMultiRegReturn` (where `rcx` is return reg 2)!
+                let use_r11 = is_tail
+                    || matches!(
+                        mfunc.calling_conv,
+                        kfrc_cfg_ir::ir::CallingConv::WideMultiRegReturn { .. }
+                    );
+                emit_pop(bytes, if use_r11 { PReg::R11 } else { PReg::Rcx });
             }
             if self.has_cs {
                 for &cs in mfunc.used_callee_saved.iter().rev() {

@@ -231,6 +231,7 @@ fn test_stage5_safe_icf_address_uniqueness_and_l35_code_symbol_addr() {
             import_only_symbols: HashSet::default(),
             freeze_private_statics: HashSet::default(),
             freeze_pinned_statics: HashSet::default(),
+            lazy_cold_only_symbols: HashSet::default(),
             optimize: true,
             inline: true,
             pre_opt: false,
@@ -490,6 +491,7 @@ fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
         import_only_symbols: HashSet::default(),
         freeze_private_statics: HashSet::default(),
         freeze_pinned_statics: HashSet::default(),
+        lazy_cold_only_symbols: HashSet::default(),
         optimize: true,
         inline: true,
         pre_opt: false,
@@ -599,6 +601,7 @@ fn test_stage5_fat_lto_strong_beats_weak_for_both_func_and_data() {
                 import_only_symbols: HashSet::default(),
                 freeze_private_statics: HashSet::default(),
                 freeze_pinned_statics: HashSet::default(),
+                lazy_cold_only_symbols: HashSet::default(),
                 optimize: true,
                 inline: true,
                 pre_opt: false,
@@ -645,6 +648,7 @@ fn test_stage5_cross_shard_local_promotion_and_3point_verify_program_graph() {
                     bytes: vec![0xC3],
                     align: 1,
                     relocations: vec![],
+                    section_tier: kfrc_body::CodeSectionTier::Normal,
                 }),
             },
         )
@@ -663,6 +667,7 @@ fn test_stage5_cross_shard_local_promotion_and_3point_verify_program_graph() {
                     bytes: vec![0xC3],
                     align: 1,
                     relocations: vec![],
+                    section_tier: kfrc_body::CodeSectionTier::Normal,
                 }),
             },
         )
@@ -686,6 +691,7 @@ fn test_stage5_cross_shard_local_promotion_and_3point_verify_program_graph() {
                         kind: CodeRelocationKind::Call,
                         addend: -4,
                     }],
+                    section_tier: kfrc_body::CodeSectionTier::Normal,
                 }),
             },
         )
@@ -717,6 +723,7 @@ fn test_stage5_cross_shard_local_promotion_and_3point_verify_program_graph() {
                             addend: -4,
                         },
                     ],
+                    section_tier: kfrc_body::CodeSectionTier::Normal,
                 }),
             },
         )

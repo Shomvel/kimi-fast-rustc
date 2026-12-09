@@ -13,6 +13,7 @@ use object::{
     SymbolFlags, SymbolKind, SymbolScope,
 };
 
+pub use kfrc_body::CodeSectionTier;
 use kfrc_body::{CodeRelocationKind, DataBinding, DataObject, EncodedFunction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +157,7 @@ pub fn write_object_with_data_and_weak_refs(
         }
         let text = object.add_section(
             Vec::new(),
-            format!(".text.{symbol_name}").into_bytes(),
+            code.function.section_tier.section_name(&symbol_name).into_bytes(),
             StandardSection::Text.kind(),
         );
         let offset = object.append_section_data(text, bytes, canonical_align[idx]);
@@ -551,6 +552,7 @@ mod bss_tests {
                 bytes: vec![0x48, 0x89, 0xf8, 0xc3], // mov rax, rdi; ret
                 align: 8,
                 relocations: vec![],
+                section_tier: CodeSectionTier::Normal,
             },
             binding: SymbolBinding::Local,
         };
@@ -560,6 +562,7 @@ mod bss_tests {
                 bytes: vec![0x48, 0x89, 0xf8, 0xc3],
                 align: 16,
                 relocations: vec![],
+                section_tier: CodeSectionTier::Normal,
             },
             binding: SymbolBinding::Global { hidden: true },
         };
@@ -574,6 +577,7 @@ mod bss_tests {
                     kind: CodeRelocationKind::Call,
                     addend: -4,
                 }],
+                section_tier: CodeSectionTier::Normal,
             },
             binding: SymbolBinding::Local,
         };
@@ -648,6 +652,7 @@ mod bss_tests {
                         addend: -4,
                     },
                 ],
+                section_tier: CodeSectionTier::Normal,
             },
             binding: SymbolBinding::Global { hidden: false },
         };
@@ -665,5 +670,45 @@ mod bss_tests {
             .unwrap();
         assert!(weak_sym.is_undefined() && weak_sym.is_weak());
         assert!(strong_sym.is_undefined() && !strong_sym.is_weak());
+    }
+
+    #[test]
+    fn prefixed_text_sections_preserve_per_function_gc() {
+        use object::ObjectSymbol as _;
+
+        let mk = |sym: &str, tier: CodeSectionTier| ObjectFunction {
+            function: EncodedFunction {
+                symbol: sym.into(),
+                bytes: vec![0xC3],
+                align: 1,
+                relocations: vec![],
+                section_tier: tier,
+            },
+            binding: SymbolBinding::Global { hidden: false },
+        };
+        let elf = write_object(&[
+            mk("hot_kernel", CodeSectionTier::Hot),
+            mk("warm_logic", CodeSectionTier::Normal),
+            mk("cold_panic", CodeSectionTier::Cold),
+        ])
+        .unwrap();
+        let parsed = object::File::parse(&*elf).unwrap();
+        let sec_of = |name: &str| {
+            let sym = parsed.symbols().find(|s| s.name() == Ok(name)).unwrap();
+            let idx = sym.section_index().unwrap();
+            (
+                idx,
+                parsed.section_by_index(idx).unwrap().name().unwrap().to_owned(),
+            )
+        };
+        let (hi, hn) = sec_of("hot_kernel");
+        let (wi, wn) = sec_of("warm_logic");
+        let (ci, cn) = sec_of("cold_panic");
+        assert_eq!(hn, ".text.hot.hot_kernel");
+        assert_eq!(wn, ".text.warm_logic");
+        assert_eq!(cn, ".text.cold.cold_panic");
+        assert_ne!(hi, wi);
+        assert_ne!(hi, ci);
+        assert_ne!(wi, ci);
     }
 }

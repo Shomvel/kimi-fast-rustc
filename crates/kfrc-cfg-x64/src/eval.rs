@@ -1171,12 +1171,13 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::AluRM {
                     op,
                     dst,
+                    lhs,
                     mem,
                     is_32,
                 } => {
                     let addr = calc_addr(&regs, *mem);
                     let r = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
-                    let l = regs[phys(*dst) as usize];
+                    let l = regs[phys(*lhs) as usize];
                     regs[phys(*dst) as usize] = if *is_32 {
                         let l32 = l as u32;
                         let r32 = r as u32;
@@ -1199,6 +1200,70 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         }
                     };
                 }
+                MInst::AluMI {
+                    op,
+                    mem,
+                    imm,
+                    bytes,
+                } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let cur = read_mem(&stack, addr, *bytes)?;
+                    let imm_u = *imm as i64 as u64;
+                    let res = if *bytes == 4 {
+                        let l32 = cur as u32;
+                        let r32 = imm_u as u32;
+                        u64::from(match op {
+                            AluOp::Add => l32.wrapping_add(r32),
+                            AluOp::Sub => l32.wrapping_sub(r32),
+                            AluOp::And => l32 & r32,
+                            AluOp::Or => l32 | r32,
+                            AluOp::Xor => l32 ^ r32,
+                            _ => l32,
+                        })
+                    } else {
+                        match op {
+                            AluOp::Add => cur.wrapping_add(imm_u),
+                            AluOp::Sub => cur.wrapping_sub(imm_u),
+                            AluOp::And => cur & imm_u,
+                            AluOp::Or => cur | imm_u,
+                            AluOp::Xor => cur ^ imm_u,
+                            _ => cur,
+                        }
+                    };
+                    write_mem(&mut stack, addr, res, *bytes)?;
+                }
+                MInst::AluMR {
+                    op,
+                    mem,
+                    src,
+                    bytes,
+                } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let cur = read_mem(&stack, addr, *bytes)?;
+                    let r = regs[phys(*src) as usize];
+                    let res = if *bytes == 4 {
+                        let l32 = cur as u32;
+                        let r32 = r as u32;
+                        u64::from(match op {
+                            AluOp::Add => l32.wrapping_add(r32),
+                            AluOp::Sub => l32.wrapping_sub(r32),
+                            AluOp::And => l32 & r32,
+                            AluOp::Or => l32 | r32,
+                            AluOp::Xor => l32 ^ r32,
+                            _ => l32,
+                        })
+                    } else {
+                        match op {
+                            AluOp::Add => cur.wrapping_add(r),
+                            AluOp::Sub => cur.wrapping_sub(r),
+                            AluOp::And => cur & r,
+                            AluOp::Or => cur | r,
+                            AluOp::Xor => cur ^ r,
+                            _ => cur,
+                        }
+                    };
+                    write_mem(&mut stack, addr, res, *bytes)?;
+                }
                 MInst::SetCc { dst, cc } => {
                     regs[phys(*dst) as usize] = u64::from(eval_cc(*cc, last_cmp));
                 }
@@ -1219,6 +1284,19 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::Load { dst, mem, bytes } | MInst::AtomicLoad { dst, mem, bytes } => {
                     let addr = calc_addr(&regs, *mem);
                     regs[phys(*dst) as usize] = read_mem(&stack, addr, *bytes)?;
+                }
+                MInst::LoadSx {
+                    dst,
+                    mem,
+                    src_bytes,
+                } => {
+                    let addr = calc_addr(&regs, *mem);
+                    let raw = read_mem(&stack, addr, *src_bytes)?;
+                    regs[phys(*dst) as usize] = match *src_bytes {
+                        1 => (raw as u8 as i8 as i64) as u64,
+                        2 => (raw as u16 as i16 as i64) as u64,
+                        _ => (raw as u32 as i32 as i64) as u64,
+                    };
                 }
                 MInst::Store { mem, src, bytes } | MInst::AtomicStore { mem, src, bytes, .. } => {
                     let addr = calc_addr(&regs, *mem);

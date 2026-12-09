@@ -4,6 +4,9 @@ use kfrc_body::TyId;
 
 use super::{InstRec, ValueId};
 
+// Backend v3 S8: compile-time invariant guaranteeing 16-byte `InstRec` cache-line density.
+const _: () = assert!(std::mem::size_of::<InstRec>() == 16);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ValueFact {
     #[default]

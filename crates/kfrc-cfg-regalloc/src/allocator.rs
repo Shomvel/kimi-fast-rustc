@@ -1120,7 +1120,7 @@ impl RegAllocator {
                         Some(v) => {
                             let pos = match op.kind {
                                 OperandKind::Use | OperandKind::EarlyDef => 2 * i as u32,
-                                OperandKind::Def => 2 * i as u32 + 1,
+                                OperandKind::Def | OperandKind::TiedDef(_) => 2 * i as u32 + 1,
                             };
                             let vi = v.index();
                             let end = self.child_start[vi + 1] as usize;
@@ -1174,7 +1174,10 @@ impl RegAllocator {
                 let mut saw_v = false;
                 for op in ops {
                     if op.kind != OperandKind::Use {
-                        if op.kind == OperandKind::Def && op.reg.as_vreg() == Some(VReg(v as u32)) && !saw_v {
+                        if matches!(op.kind, OperandKind::Def | OperandKind::TiedDef(_))
+                            && op.reg.as_vreg() == Some(VReg(v as u32))
+                            && !saw_v
+                        {
                             saw_v = true;
                         } else {
                             single_def = false;

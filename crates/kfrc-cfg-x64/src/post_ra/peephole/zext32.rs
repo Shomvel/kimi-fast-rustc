@@ -203,7 +203,8 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
             }
             MInst::Lea { dst, .. }
             | MInst::LeaSymbol { dst, .. }
-            | MInst::SlotAddr { dst, .. } => {
+            | MInst::SlotAddr { dst, .. }
+            | MInst::LoadSx { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
             }
             MInst::Div { dst, .. } | MInst::MulHi { dst, .. } => {

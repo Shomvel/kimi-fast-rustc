@@ -229,6 +229,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                 bytes,
                 align: 16,
                 relocations: Vec::new(),
+                section_tier: kfrc_body::CodeSectionTier::Normal,
             },
             Vec::new(),
         ))
@@ -291,6 +292,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                 bytes,
                 align: 16,
                 relocations,
+                section_tier: kfrc_body::CodeSectionTier::Normal,
             },
             builder.finish().data_objects,
         )
@@ -368,6 +370,7 @@ pub(crate) fn prepare_entry_wrapper<'tcx>(
             bytes,
             align: 16,
             relocations,
+            section_tier: kfrc_body::CodeSectionTier::Normal,
         },
         binding: SymbolBinding::Global { hidden: false },
     };

@@ -60,7 +60,10 @@ pub fn lower_data_to_lir_in_place(data: &mut Function, optimize: bool) {
             env.post_pass(data, "legalize");
         }
     }
-    post_lir::run_post_lir(data, optimize);
+    // Backend v3 M1: Tier 0 (`ColdGlue`) bypasses `fsched` list scheduling while still running
+    // mandatory L-IR cleanup and passing `LirFunction::try_seal`.
+    let run_post_opt = optimize && data.compile_tier != kfrc_cfg_ir::ir::CompileTier::Tier0Cold;
+    post_lir::run_post_lir(data, run_post_opt);
 }
 
 /// Record layout/offset/callee-summary dependencies for single-function `CodeCache` invalidation.

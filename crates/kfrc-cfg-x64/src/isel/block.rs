@@ -27,6 +27,19 @@ impl<'a> IselCtx<'a> {
             let mut abi_xmm_idx = 0u8;
             let mut stack_off = 0u32;
             for (i, &pv) in self.func.param_values.iter().enumerate() {
+                if i == 0
+                    && let Some((sret_off, _)) = self.wide_sret_slot
+                {
+                    let live = self.func.inst(pv).uses > 0;
+                    if live {
+                        let dst = self.vreg_of(pv);
+                        out.push(MInst::SlotAddr {
+                            dst: Reg::Virt(dst),
+                            slot_offset: sret_off,
+                        });
+                    }
+                    continue;
+                }
                 let mode = self
                     .func
                     .abi
@@ -423,6 +436,9 @@ impl<'a> IselCtx<'a> {
             // arguments (`bool`/`u8`/`u16`/`u32`/`i8`/`i16`/`i32`) undefined in 64-bit GPRs.
             // Canonicalize live scalar narrow params once at entry.
             for (i, &pv) in self.func.param_values.iter().enumerate() {
+                if i == 0 && self.wide_sret_slot.is_some() {
+                    continue;
+                }
                 if self.func.inst(pv).is_dead() || self.func.inst(pv).uses == 0 {
                     continue;
                 }
@@ -673,30 +689,11 @@ impl<'a> IselCtx<'a> {
             }
         }
 
-        // Detect fused `Load + Cmp -> CmpRM / CmpMI` opportunities in the same block!
-        // A single-use 4B/8B `Load` whose byte width matches the `Cmp` width (4B for `is_32`,
-        // 8B for 64-bit) with no intervening memory-writing instruction folds directly into
-        // `cmp [mem], reg` / `cmp reg, [mem]` / `cmp [mem], imm` (3B vs 7B + frees 1 reg!).
-        let mut inst_pos: HashMap<ValueId, usize> = HashMap::default();
-        for (pi, &iv) in block.insts.iter().enumerate() {
-            inst_pos.insert(iv, pi);
-        }
+        // Backend v3 M2: Build O(N) block-local S4 effect-epoch & 1B AliasDomain writer map.
+        let effects = super::match_dag::BlockEffectMap::build(self.func, block);
+        let inst_pos = &effects.inst_pos;
         let mut fused_cmp_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
         let mut skipped_loads: HashMap<ValueId, ()> = HashMap::default();
-        let has_mem_write_between = |lo_pos: usize, hi_pos: usize| -> bool {
-            block.insts[(lo_pos + 1)..hi_pos].iter().any(|&iv| {
-                let r = self.func.inst(iv);
-                !r.is_dead()
-                    && matches!(
-                        r.op,
-                        Opcode::Store
-                            | Opcode::Call
-                            | Opcode::CallIndirect
-                            | Opcode::InlineAsm
-                            | Opcode::CopyBytes
-                    )
-            })
-        };
         for (pi, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
             if rec.is_dead() || rec.op != Opcode::BinOp || fused_test_and.is_some() && Some(v) == fused_cmp_val {
@@ -738,7 +735,7 @@ impl<'a> IselCtx<'a> {
                 }
                 if let Some(&lpos) = inst_pos.get(&cand)
                     && lpos < exec_pos
-                    && !has_mem_write_between(lpos, exec_pos)
+                    && effects.mem_safe_between(lpos, exec_pos, lrec.alias)
                 {
                     return true;
                 }
@@ -753,9 +750,8 @@ impl<'a> IselCtx<'a> {
             }
         }
 
-        // Detect safe same-block `Load + VecBinOp(256/512) -> SimdWideXmm { rhs_mem }` fusion:
-        // ONLY when the Load is in the same block, single-use, exact matching width, and has ZERO
-        // intervening memory-writing/effectful instructions between the Load and the VecBinOp!
+        // Detect safe same-block `Load + VecBinOp(256/512) -> SimdWideXmm { rhs_mem }` fusion
+        // using the S4 Memory Alias Epoch guard!
         let mut fused_vec_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
         for (pi, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
@@ -794,7 +790,7 @@ impl<'a> IselCtx<'a> {
                 }
                 if let Some(&lpos) = inst_pos.get(&cand)
                     && lpos < pi
-                    && !has_mem_write_between(lpos, pi)
+                    && effects.mem_safe_between(lpos, pi, lrec.alias)
                 {
                     return true;
                 }
@@ -828,6 +824,42 @@ impl<'a> IselCtx<'a> {
         }
 
         let skipped_test_and = fused_test_and.map(|t| t.0);
+        // Backend v3 M2: V8 Reverse-RPO Block-Local DAG Pattern Matcher (Tier 1 / Tier 2).
+        let dag_plan = if self.func.compile_tier != kfrc_cfg_ir::ir::CompileTier::Tier0Cold
+            && !kfrc_cfg_ir::PassEnv::get().is_disabled("dag_isel")
+        {
+            let mut pre_skipped: HashSet<ValueId> = HashSet::default();
+            if let Some(fc) = fused_cmp_val {
+                pre_skipped.insert(fc);
+            }
+            if let Some(ft) = skipped_test_and {
+                pre_skipped.insert(ft);
+            }
+            if let Some(tc) = tail_call_inst {
+                pre_skipped.insert(tc);
+            }
+            for &sc in skipped_cmps.keys() {
+                pre_skipped.insert(sc);
+            }
+            for &sl in skipped_loads.keys() {
+                pre_skipped.insert(sl);
+            }
+            for &sel_v in fused_select_cmps.keys() {
+                pre_skipped.insert(sel_v);
+            }
+            super::match_dag::match_block_dag(
+                self.func,
+                &self.slot_offsets,
+                block,
+                &effects,
+                &pre_skipped,
+                &fused_cmp_loads,
+                &fused_vec_loads,
+            )
+        } else {
+            super::match_dag::BlockDagPlan::default()
+        };
+
         self.cur_block_is_cold = block.is_cold;
         for &v in &block.insts {
             let rec = self.func.inst(v);
@@ -837,7 +869,12 @@ impl<'a> IselCtx<'a> {
                 || skipped_cmps.contains_key(&v)
                 || skipped_loads.contains_key(&v)
                 || Some(v) == tail_call_inst
+                || dag_plan.covered.contains(&v)
             {
+                continue;
+            }
+            if let Some(&dag_m) = dag_plan.matches.get(&v) {
+                self.lower_dag_match(v, dag_m, &mut out);
                 continue;
             }
             if let Some(&cmp_v) = fused_select_cmps.get(&v) {

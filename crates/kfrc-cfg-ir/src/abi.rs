@@ -20,6 +20,39 @@ pub fn select_calling_conv_direct(
         return CallingConv::SysV;
     }
 
+    // Backend v3 M1 (Pillar 2 / S10): preserve frontend-requested internal conventions
+    // strictly when their soundness gates hold.
+    match func.calling_conv {
+        CallingConv::ColdPreserveMost => {
+            let ret_uses_rdx = matches!(func.abi.ret, PassMode::Pair | PassMode::ScalarPair(_))
+                || matches!(func.abi.ret, PassMode::Cast(c) if c.lanes[1].is_some())
+                || (matches!(func.abi.ret, PassMode::Direct)
+                    && func
+                        .types
+                        .size_align(func.return_ty)
+                        .is_some_and(|sa| sa.size > 8));
+            if func.is_nounwind && !ret_uses_rdx {
+                return CallingConv::ColdPreserveMost;
+            }
+            return CallingConv::SysV;
+        }
+        CallingConv::WideMultiRegReturn { gprs, xmms } => {
+            if (3..=6).contains(&gprs)
+                && xmms == 0
+                && func.abi.ret == PassMode::Indirect
+                && !func.param_values.is_empty()
+                && func
+                    .types
+                    .size_align(func.return_ty)
+                    .is_some_and(|sa| sa.size == u64::from(gprs) * 8)
+            {
+                return CallingConv::WideMultiRegReturn { gprs, xmms };
+            }
+            return CallingConv::SysV;
+        }
+        CallingConv::SysV | CallingConv::DualChannelResult { .. } => {}
+    }
+
     let ret_ty = func.return_ty;
     let sem = func.types.semantic();
 
@@ -48,6 +81,35 @@ pub fn select_calling_conv(
 ) -> CallingConv {
     if !is_internal || is_address_taken || func.abi.c_variadic {
         return CallingConv::SysV;
+    }
+
+    match func.calling_conv {
+        CallingConv::ColdPreserveMost => {
+            let ret_uses_rdx = matches!(func.abi.ret, PassMode::Pair | PassMode::ScalarPair(_))
+                || matches!(func.abi.ret, PassMode::Cast(c) if c.lanes[1].is_some())
+                || (matches!(func.abi.ret, PassMode::Direct)
+                    && oracle
+                        .size_align(func.return_ty)
+                        .is_some_and(|sa| sa.size > 8));
+            if func.is_nounwind && !ret_uses_rdx {
+                return CallingConv::ColdPreserveMost;
+            }
+            return CallingConv::SysV;
+        }
+        CallingConv::WideMultiRegReturn { gprs, xmms } => {
+            if (3..=6).contains(&gprs)
+                && xmms == 0
+                && func.abi.ret == PassMode::Indirect
+                && !func.param_values.is_empty()
+                && oracle
+                    .size_align(func.return_ty)
+                    .is_some_and(|sa| sa.size == u64::from(gprs) * 8)
+            {
+                return CallingConv::WideMultiRegReturn { gprs, xmms };
+            }
+            return CallingConv::SysV;
+        }
+        CallingConv::SysV | CallingConv::DualChannelResult { .. } => {}
     }
 
     let ret_ty = func.return_ty;

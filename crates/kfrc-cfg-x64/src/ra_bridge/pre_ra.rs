@@ -479,7 +479,7 @@ pub(super) fn fuse_add_carry_adc(mfunc: &mut MFunc) {
 
 /// Expand compound ABI / fixed-register operations into explicit block-local `Phys` moves
 /// and fixed-register ops so Wimmer models every register constraint & hint accurately.
-pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
+pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
     let mut next_vreg = mfunc.vreg_count;
     let mut alloc_v = || -> VReg {
         let v = VReg(next_vreg);
@@ -626,21 +626,6 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
         let mut out = Vec::with_capacity(old.len() + 8);
         for inst in old {
             match inst {
-                MInst::AluRM { op, dst, mem, is_32 } => {
-                    let tmp = Reg::Virt(alloc_v());
-                    out.push(MInst::Load {
-                        dst: tmp,
-                        mem,
-                        bytes: if is_32 { 4 } else { 8 },
-                    });
-                    out.push(MInst::AluRR {
-                        op,
-                        dst,
-                        lhs: dst,
-                        rhs: tmp,
-                        is_32,
-                    });
-                }
                 MInst::CallDirect {
                     symbol,
                     args,
@@ -651,6 +636,8 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     xmm_rets,
                     has_wide_vec_arg,
                     varargs_al,
+                    preserve_most,
+                    extra_rets,
                 } => {
                     let stack_alloc = emit_stack_args(
                         &args,
@@ -682,6 +669,10 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         .iter()
                         .map(|&(x_idx, _)| (x_idx, XmmOperand::Phys(XmmReg(x_idx))))
                         .collect();
+                    let phys_extra_rets: Vec<(PReg, Reg)> = extra_rets
+                        .iter()
+                        .map(|&(pr, _)| (pr, Reg::Phys(pr)))
+                        .collect();
                     if let Some(al) = varargs_al {
                         out.push(MInst::MovImm {
                             dst: Reg::Phys(PReg::Rax),
@@ -698,6 +689,8 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         xmm_rets: phys_xmm_rets,
                         has_wide_vec_arg,
                         varargs_al,
+                        preserve_most,
+                        extra_rets: phys_extra_rets,
                     });
                     if stack_alloc > 0 && !use_dynamic_realign {
                         out.push(MInst::AluRI {
@@ -721,6 +714,14 @@ pub(super) fn expand_fixed_ops(mfunc: &mut MFunc) {
                             out.push(MInst::Mov {
                                 dst: r2,
                                 src: Reg::Phys(PReg::Rdx),
+                            });
+                        }
+                    }
+                    for (pr, dst) in extra_rets {
+                        if dst != Reg::Phys(pr) {
+                            out.push(MInst::Mov {
+                                dst,
+                                src: Reg::Phys(pr),
                             });
                         }
                     }

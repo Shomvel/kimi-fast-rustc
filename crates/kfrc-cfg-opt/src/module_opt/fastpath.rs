@@ -347,6 +347,8 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         func.types.clone(),
     );
     slow.calling_conv = CallingConv::SysV;
+    slow.compile_tier = kfrc_cfg_ir::ir::CompileTier::Tier0Cold;
+    slow.is_nounwind = func.is_nounwind;
     slow.consts = func.consts.clone();
     slow.slots = func.slots.clone();
     slow.callees = func.callees.clone();
@@ -585,6 +587,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         slow.blocks[nb.index()].term = nterm;
     }
 
+    slow.compile_tier = kfrc_cfg_ir::ir::CompileTier::Tier0Cold;
     slow.analyze_cfg_and_escapes();
     slow.recompute_uses();
     if kfrc_cfg_ir::verify::verify_function(&slow).is_err() {

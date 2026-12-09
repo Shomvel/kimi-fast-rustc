@@ -2,6 +2,50 @@ use crate::allocator::RegAllocator;
 use crate::ir::*;
 use crate::reg::*;
 
+/// Returns true if operand `j` (a `Use`) must be kept alive through `2*i + 1`
+/// to prevent aliasing with any same-bank `TiedDef(k)` at the same instruction
+/// (`j != k` and `ops[j].reg != ops[k].reg`).
+#[inline]
+fn is_tied_non_lhs_use(
+    ops: &[Operand],
+    j: usize,
+    vreg_class: &[RegClass],
+    preg_bank: &[u8; PREG_LIMIT as usize],
+) -> bool {
+    let uj = ops[j].reg;
+    let uj_bank = match uj.as_vreg() {
+        Some(v) => vreg_class[v.index()].bank() as u8,
+        None => preg_bank[uj.to_preg().index()],
+    };
+    for op in ops {
+        if let OperandKind::TiedDef(k) = op.kind {
+            let k = k as usize;
+            if j == k || ops[k].reg == uj {
+                continue;
+            }
+            let d_bank = match op.reg.as_vreg() {
+                Some(v) => vreg_class[v.index()].bank() as u8,
+                None => preg_bank[op.reg.to_preg().index()],
+            };
+            if d_bank == uj_bank {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn compute_preg_banks(env: &RegEnv) -> [u8; PREG_LIMIT as usize] {
+    let mut banks = [0u8; PREG_LIMIT as usize];
+    for (bank, regs) in env.allocatable.iter().enumerate() {
+        for &p in regs {
+            banks[p.index()] = bank as u8;
+        }
+    }
+    banks
+}
+
 impl RegAllocator {
     // ------------------------------------------------------------ prepare
 
@@ -373,6 +417,14 @@ impl RegAllocator {
             for i in bl.inst_start..bl.inst_end {
                 let ops = f.inst_operands(i as usize);
                 for op in ops {
+                    if let OperandKind::TiedDef(k) = op.kind {
+                        let k = k as usize;
+                        if k >= ops.len() || ops[k].kind != OperandKind::Use {
+                            return Err(format!(
+                                "inst {i}: TiedDef({k}) must reference a valid Use operand"
+                            ));
+                        }
+                    }
                     if let Some(v) = op.reg.as_vreg() {
                         match op.kind {
                             OperandKind::Use => {
@@ -381,7 +433,7 @@ impl RegAllocator {
                                 }
                                 self.use_start[v.index() + 1] += 1
                             }
-                            OperandKind::Def => {
+                            OperandKind::Def | OperandKind::TiedDef(_) => {
                                 def(v, 2 * i + 1, b as u32, &mut self.def_pos, &mut self.def_block)?;
                                 self.use_start[v.index() + 1] += 1
                             }
@@ -392,8 +444,40 @@ impl RegAllocator {
                         }
                     }
                 }
+                let mut has_tied_def = false;
+                for op in ops {
+                    if let OperandKind::TiedDef(k) = op.kind {
+                        has_tied_def = true;
+                        let lhs = ops[k as usize].reg;
+                        if let Some(dv) = op.reg.as_vreg() {
+                            match lhs.as_vreg() {
+                                Some(sv) => {
+                                    self.copy_edges.push((dv.0, sv.0, b as u32));
+                                    if self.hint_vreg[dv.index()] == NONE {
+                                        self.hint_vreg[dv.index()] = sv.0;
+                                    }
+                                }
+                                None => {
+                                    let sp = lhs.to_preg();
+                                    if self.allocatable.contains(sp) {
+                                        self.copy_edges
+                                            .push((dv.0, PREG_TAG | sp.0 as u32, b as u32));
+                                    }
+                                    if self.hint_preg[dv.index()] == NO_REG {
+                                        self.hint_preg[dv.index()] = sp.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_tied_def {
+                    self.copy_insts.push(i);
+                }
                 let flags = f.insts[i as usize].flags;
-                if (flags & INST_IS_MOVE != 0 && ops.len() == 2 || flags & INST_REUSE_HINT != 0 && ops.len() >= 2)
+                if !has_tied_def
+                    && (flags & INST_IS_MOVE != 0 && ops.len() == 2
+                        || flags & INST_REUSE_HINT != 0 && ops.len() >= 2)
                     && ops[0].kind == OperandKind::Def
                     && ops[1].kind == OperandKind::Use
                 {
@@ -494,15 +578,27 @@ impl RegAllocator {
                 }
             }
         }
+        let preg_bank = compute_preg_banks(env);
         self.uses.clear();
         self.uses.resize(self.use_start[nv] as usize, 0);
         self.use_fill.clear();
         self.use_fill.extend_from_slice(&self.use_start[..nv]);
         for (b, bl) in f.blocks.iter().enumerate() {
             for i in bl.inst_start..bl.inst_end {
-                for op in f.inst_operands(i as usize) {
+                let ops = f.inst_operands(i as usize);
+                for (j, op) in ops.iter().enumerate() {
                     if let Some(v) = op.reg.as_vreg() {
-                        let pos = if op.kind == OperandKind::Def { 2 * i + 1 } else { 2 * i };
+                        let pos = match op.kind {
+                            OperandKind::Def | OperandKind::TiedDef(_) => 2 * i + 1,
+                            OperandKind::EarlyDef => 2 * i,
+                            OperandKind::Use => {
+                                if is_tied_non_lhs_use(ops, j, &f.vreg_class, &preg_bank) {
+                                    2 * i + 1
+                                } else {
+                                    2 * i
+                                }
+                            }
+                        };
                         let k = &mut self.use_fill[v.index()];
                         self.uses[*k as usize] = pos << 1 | 1;
                         *k += 1;
@@ -820,6 +916,7 @@ impl RegAllocator {
         self.std_clobber_mask = PRegSet::EMPTY;
         self.std_vec_clobber_mask = PRegSet::EMPTY;
         self.std_clobbers.clear();
+        let preg_bank = compute_preg_banks(env);
         let pv_alloc = if self.has_vectors { env.partially_saved.intersect(self.allocatable) } else { PRegSet::EMPTY };
         let mut pending: [u32; PREG_LIMIT as usize] = [NONE; PREG_LIMIT as usize];
         let mut touched: Vec<u8> = Vec::new();
@@ -861,7 +958,7 @@ impl RegAllocator {
                     }
                     let from = match op.kind {
                         OperandKind::Use => continue,
-                        OperandKind::Def => 2 * i + 1,
+                        OperandKind::Def | OperandKind::TiedDef(_) => 2 * i + 1,
                         OperandKind::EarlyDef => 2 * i,
                     };
                     let pe = std::mem::replace(&mut pending[p.index()], NONE);
@@ -884,13 +981,18 @@ impl RegAllocator {
                         }
                     }
                 }
-                for op in ops {
+                for (j, op) in ops.iter().enumerate() {
                     let Some(p) = op.reg.as_preg() else { continue };
                     if op.kind != OperandKind::Use || !self.allocatable.contains(p) {
                         continue;
                     }
+                    let hold_until = if is_tied_non_lhs_use(ops, j, &f.vreg_class, &preg_bank) {
+                        2 * i + 2
+                    } else {
+                        2 * i + 1
+                    };
                     if pending[p.index()] == NONE {
-                        pending[p.index()] = 2 * i + 1;
+                        pending[p.index()] = hold_until;
                         touched.push(p.0);
                     }
                 }

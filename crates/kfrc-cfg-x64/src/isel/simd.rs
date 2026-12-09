@@ -122,112 +122,14 @@ impl<'a> IselCtx<'a> {
         }
     }
 
-    /// Addressing-mode folding: recursively fuses `SlotAddr`, `FieldAddr`, `Copy`, `PtrToPtr`/`Transmute`,
-    /// and `IndexAddr` directly into native x86-64 `[base + idx*scale + disp]` memory operands!
-    pub(super) fn select_mem_op(&mut self, mut addr: ValueId, mut extra_disp: i32) -> MemOp {
-        for _ in 0..8 {
-            let arec = self.func.inst(addr);
-            match arec.op {
-                Opcode::Copy => {
-                    addr = ValueId(arec.a);
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(arec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    addr = ValueId(arec.a);
-                }
-                Opcode::FieldAddr => {
-                    if let Ok(aux_i32) = i32::try_from(arec.aux)
-                        && let Some(next_disp) = extra_disp.checked_add(aux_i32)
-                    {
-                        extra_disp = next_disp;
-                        addr = ValueId(arec.a);
-                    } else {
-                        break;
-                    }
-                }
-                Opcode::BinOp => {
-                    let bop = decode_binop(arec.aux);
-                    let delta_and_base = match bop {
-                        BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
-                            if let Some(k) = self.const_i32(ValueId(arec.b)) {
-                                Some((k, ValueId(arec.a)))
-                            } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
-                                && let Some(k) = self.const_i32(ValueId(arec.a))
-                            {
-                                Some((k, ValueId(arec.b)))
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Sub | BinaryOp::SubUnchecked => self
-                            .const_i32(ValueId(arec.b))
-                            .and_then(|k| k.checked_neg().map(|nk| (nk, ValueId(arec.a)))),
-                        _ => None,
-                    };
-                    if let Some((d, base_v)) = delta_and_base
-                        && let Some(next_disp) = extra_disp.checked_add(d)
-                    {
-                        extra_disp = next_disp;
-                        addr = base_v;
-                        continue;
-                    }
-                    break;
-                }
-                Opcode::SlotAddr => {
-                    let off = self.slot_offsets[arec.aux as usize];
-                    if let Some(disp) = off.checked_add(extra_disp) {
-                        return MemOp::base_disp(Reg::Phys(PReg::Rbp), disp);
-                    }
-                    break;
-                }
-                Opcode::IndexAddr if matches!(arec.aux, 1 | 2 | 4 | 8) => {
-                    let stride = arec.aux as i32;
-                    let idx_id = ValueId(arec.b);
-                    if let Some(k) = self.const_i32(idx_id)
-                        && let Some(scaled) = k.checked_mul(stride)
-                        && let Some(next_disp) = extra_disp.checked_add(scaled)
-                    {
-                        extra_disp = next_disp;
-                        addr = ValueId(arec.a);
-                        continue;
-                    }
-                    let irec = self.func.inst(idx_id);
-                    let mut final_idx = idx_id;
-                    if irec.op == Opcode::BinOp
-                        && let Some(k) = self.const_i32(ValueId(irec.b))
-                    {
-                        let op = decode_binop(irec.aux);
-                        let delta = match op {
-                            BinaryOp::Add | BinaryOp::AddUnchecked => k.checked_mul(stride),
-                            BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                                k.checked_neg().and_then(|nk| nk.checked_mul(stride))
-                            }
-                            _ => None,
-                        };
-                        if let Some(d) = delta
-                            && let Some(next_disp) = extra_disp.checked_add(d)
-                        {
-                            extra_disp = next_disp;
-                            final_idx = ValueId(irec.a);
-                        }
-                    }
-                    let base = self.vreg_of(ValueId(arec.a));
-                    let idx = self.vreg_of(final_idx);
-                    return MemOp {
-                        base: Reg::Virt(base),
-                        index: Some((Reg::Virt(idx), arec.aux as u8)),
-                        disp: extra_disp,
-                    };
-                }
-                _ => break,
-            }
-        }
-        let base = self.vreg_of(addr);
-        MemOp::base_disp(Reg::Virt(base), extra_disp)
+    /// Addressing-mode folding: delegates to `match_dag::resolve_mem_addr` (single source of
+    /// truth shared with the reverse-RPO DAG matcher), folding `SlotAddr`, `FieldAddr`, `Copy`,
+    /// `PtrToPtr`/`Transmute`, `IndexAddr`, and complex SIB `Add(base, Shl/Mul(idx, scale))`
+    /// directly into native x86-64 `[base + idx*scale + disp]` memory operands!
+    pub(super) fn select_mem_op(&mut self, addr: ValueId, extra_disp: i32) -> MemOp {
+        let resolved =
+            super::match_dag::resolve_mem_addr(self.func, &self.slot_offsets, addr, extra_disp);
+        self.materialize_mem_addr(resolved)
     }
 
     /// Branchless Bank-1 vector select (`cond != 0 ? t : e`) for `Vec128`/`Vec256`/`Vec512`:

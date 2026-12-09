@@ -413,6 +413,8 @@ impl<'a> IselCtx<'a> {
                     xmm_rets: Vec::new(),
                     has_wide_vec_arg: false,
                     varargs_al: None,
+                    preserve_most: false,
+                    extra_rets: Vec::new(),
                 });
             }
             BinaryOp::Shl | BinaryOp::ShlUnchecked => {

@@ -441,10 +441,15 @@ pub(super) fn emit_minst(
                 MInst::AluRM {
                     op,
                     dst,
+                    lhs,
                     mem,
                     is_32,
                 } => {
                     let d = phys(*dst);
+                    let l = phys(*lhs);
+                    if d != l {
+                        emit_mov_rr_w(bytes, !*is_32, d, l);
+                    }
                     let opcode = match op {
                         AluOp::Add => 0x03,
                         AluOp::Or => 0x0B,
@@ -454,6 +459,46 @@ pub(super) fn emit_minst(
                         _ => 0x03,
                     };
                     emit_mem_op(bytes, !*is_32, &[opcode], d as u8, *mem);
+                }
+                MInst::AluMI {
+                    op,
+                    mem,
+                    imm,
+                    bytes: w,
+                } => {
+                    let sub = match op {
+                        AluOp::Add => 0u8,
+                        AluOp::Or => 1,
+                        AluOp::And => 4,
+                        AluOp::Sub => 5,
+                        AluOp::Xor => 6,
+                        _ => 0,
+                    };
+                    let rex_w = *w == 8;
+                    if let Ok(i8v) = i8::try_from(*imm) {
+                        emit_mem_op(bytes, rex_w, &[0x83], sub, *mem);
+                        bytes.push(i8v as u8);
+                    } else {
+                        emit_mem_op(bytes, rex_w, &[0x81], sub, *mem);
+                        bytes.extend_from_slice(&imm.to_le_bytes());
+                    }
+                }
+                MInst::AluMR {
+                    op,
+                    mem,
+                    src,
+                    bytes: w,
+                } => {
+                    let s = phys(*src);
+                    let opcode = match op {
+                        AluOp::Add => 0x01u8,
+                        AluOp::Or => 0x09,
+                        AluOp::And => 0x21,
+                        AluOp::Sub => 0x29,
+                        AluOp::Xor => 0x31,
+                        _ => 0x01,
+                    };
+                    emit_mem_op(bytes, *w == 8, &[opcode], s as u8, *mem);
                 }
                 MInst::SetCc { dst, cc } => {
                     let d = phys(*dst);
@@ -519,6 +564,27 @@ pub(super) fn emit_minst(
                         }
                         _ => {
                             emit_mem_op(bytes, true, &[0x8B], d as u8, *mem);
+                        }
+                    }
+                }
+                MInst::LoadSx {
+                    dst,
+                    mem,
+                    src_bytes,
+                } => {
+                    let d = phys(*dst);
+                    match *src_bytes {
+                        1 => {
+                            // `movsbq r64, byte ptr [mem]` (REX.W 0F BE /r)
+                            emit_mem_op(bytes, true, &[0x0F, 0xBE], d as u8, *mem);
+                        }
+                        2 => {
+                            // `movswq r64, word ptr [mem]` (REX.W 0F BF /r)
+                            emit_mem_op(bytes, true, &[0x0F, 0xBF], d as u8, *mem);
+                        }
+                        _ => {
+                            // `movslq r64, dword ptr [mem]` (REX.W 63 /r)
+                            emit_mem_op(bytes, true, &[0x63], d as u8, *mem);
                         }
                     }
                 }

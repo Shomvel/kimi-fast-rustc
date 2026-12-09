@@ -549,6 +549,8 @@ impl<'a> IselCtx<'a> {
                             xmm_rets: vec![(0, XmmOperand::Virt(dst))],
                             has_wide_vec_arg: false,
                             varargs_al: None,
+                            preserve_most: false,
+                            extra_rets: Vec::new(),
                         });
                     } else {
                         out.push(MInst::FloatBinOpXmm {
@@ -1304,6 +1306,8 @@ impl<'a> IselCtx<'a> {
                             xmm_rets: vec![(0, XmmOperand::Virt(dst))],
                             has_wide_vec_arg: false,
                             varargs_al: None,
+                            preserve_most: false,
+                            extra_rets: Vec::new(),
                         });
                     }
                 }
