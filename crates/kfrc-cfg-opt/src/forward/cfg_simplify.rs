@@ -391,23 +391,26 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             if live_insts.len() > 4 {
                 continue;
             }
-            // No live instruction defined inside `join` may be used in any other block
-            // OR passed as an outgoing edge arg (otherwise threading a predecessor past
-            // `join` copies that edge arg into `p_bb` and breaks SSA dominance!).
-            let inst_used_externally = live_insts.iter().any(|lv| {
-                use_blocks
-                    .get(lv)
-                    .is_some_and(|ubbs| ubbs.iter().any(|&u| u != join))
-            });
-            let mut edge_arg_uses_join_inst = false;
-            blk.term.for_each_target(|t| {
-                for &a in func.edge_arg_slice(t.args) {
-                    if live_insts.contains(&a) {
-                        edge_arg_uses_join_inst = true;
-                    }
+            // Bypassing the join must preserve dominance for values used beyond it.
+            // Operand-free scalar literals can move to its immediate dominator once
+            // we know an edge will thread. Other escaping instructions block threading.
+            let mut hoist_literals = Vec::new();
+            let blocked = live_insts.iter().any(|&v| {
+                let external = use_blocks.get(&v).is_some_and(|uses| uses.iter().any(|&b| b != join));
+                let mut on_edge = false;
+                blk.term.for_each_target(|t| on_edge |= func.edge_arg_slice(t.args).contains(&v));
+                if !external && !on_edge {
+                    return false;
+                }
+                let rec = func.inst(v);
+                if rec.op == Opcode::Const && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_)) {
+                    hoist_literals.push(v);
+                    false
+                } else {
+                    true
                 }
             });
-            if inst_used_externally || edge_arg_uses_join_inst {
+            if blocked {
                 continue;
             }
 
@@ -429,7 +432,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             };
             // Ensure every non-Const instruction in `join` is pure and part of the test chain.
             if live_insts.iter().any(|&v| {
-                !matches!(
+                func.inst(v).is_pinned() || !matches!(
                     func.inst(v).op,
                     Opcode::Const | Opcode::Copy | Opcode::Cast | Opcode::Discriminant | Opcode::BinOp
                 )
@@ -651,6 +654,10 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 continue;
             }
 
+            if !hoist_literals.is_empty() {
+                func.blocks[join.index()].insts.retain(|v| !hoist_literals.contains(v));
+                func.blocks[dom.idom[join.index()].index()].insts.extend(hoist_literals);
+            }
             // Step 1: Sink externally-used `join` params into their dominating single-pred target blocks!
             let join_params = func.blocks[join.index()].params.clone();
             for &(pi, t_bb) in &sink_pairs {
@@ -713,41 +720,19 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 if pred_args.len() != join_params.len() {
                     continue;
                 }
-                // Re-fetch `chosen` from `join`'s updated terminator so newly sunk args are included!
-                let updated_chosen = match &func.blocks[join.index()].term {
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => {
-                        if then_target.block == orig_chosen.block {
-                            *then_target
-                        } else {
-                            *else_target
-                        }
-                    }
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => cases
-                        .iter()
-                        .find(|&&(_, t)| t.block == orig_chosen.block)
-                        .map_or(*otherwise, |&(_, t)| t),
-                    _ => continue,
-                };
-                let old_a = func.edge_arg_slice(updated_chosen.args);
-                let mapped: Vec<ValueId> = old_a
+                // Use the chosen *edge*: two arms can share a block but pass
+                // different arguments. Step 1 appended sunk params after these.
+                let old_a = func.edge_arg_slice(orig_chosen.args);
+                let mut mapped: Vec<ValueId> = old_a
                     .iter()
-                    .map(|&a| {
-                        if let Some(pos) = join_params.iter().position(|&jp| jp == a) {
-                            pred_args[pos]
-                        } else {
-                            a
-                        }
-                    })
+                    .map(|&a| join_params.iter().position(|&jp| jp == a).map_or(a, |pi| pred_args[pi]))
                     .collect();
+                mapped.extend(sink_pairs.iter().filter_map(|&(pi, target)| {
+                    (target == orig_chosen.block).then_some(pred_args[pi])
+                }));
                 let range = func.push_edge_args(&mapped);
                 func.blocks[p_bb.index()].term = Terminator::Goto(JumpTarget {
-                    block: updated_chosen.block,
+                    block: orig_chosen.block,
                     args: range,
                 });
                 stats.branches_folded += 1;
