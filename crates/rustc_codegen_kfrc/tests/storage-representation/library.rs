@@ -79,7 +79,13 @@ pub fn forward_raw(value: MaybeUninit<[u64; 3]>) -> MaybeUninit<[u64; 3]> {
 #[inline(never)]
 pub fn signed_order_tag(key: u32, lo: u32, hi: u32) -> i32 {
     use std::cmp::Ordering::*;
-    let ordering = if key < lo { Less } else if key > hi { Greater } else { Equal };
+    let ordering = if key < lo {
+        Less
+    } else if key > hi {
+        Greater
+    } else {
+        Equal
+    };
     (ordering as i8) as i32
 }
 
@@ -99,3 +105,27 @@ pub fn checked_range(start: i32, step: i32, count: u32) -> (i32, bool, i32) {
     }
     (bounds[0], any_overflow, bounds[1])
 }
+
+// Return the whole checked tuple through memory, as opposed to projecting its fields.
+macro_rules! checked_stores {
+    ($(($module:ident, $ty:ty)),*) => {$(
+        pub mod $module {
+            #[inline(never)]
+            pub fn add(out: &mut ($ty, bool), a: $ty, b: $ty) { *out = a.overflowing_add(b); }
+            #[inline(never)]
+            pub fn sub(out: &mut ($ty, bool), a: $ty, b: $ty) { *out = a.overflowing_sub(b); }
+            #[inline(never)]
+            pub fn mul(out: &mut ($ty, bool), a: $ty, b: $ty) { *out = a.overflowing_mul(b); }
+        }
+    )*};
+}
+checked_stores!(
+    (i8_ops, i8),
+    (u8_ops, u8),
+    (i16_ops, i16),
+    (u16_ops, u16),
+    (i32_ops, i32),
+    (u32_ops, u32),
+    (i64_ops, i64),
+    (u64_ops, u64)
+);

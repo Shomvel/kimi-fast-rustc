@@ -776,6 +776,7 @@ pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) {
 }
 
 pub fn lower_abi_and_semantics(func: &mut Function) {
+    super::checked_tuple::materialize_compact_results(func);
     // Clear any stale lifetime snapshot; exact post-lowering/post-fsched coordinates are
     // extracted at the end of `post_lir::run_post_lir` right before `LirFunction::try_seal`.
     func.slot_single_block_lifetime.clear();
