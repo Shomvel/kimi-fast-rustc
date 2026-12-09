@@ -275,3 +275,25 @@ impl HeapAllocDecl {
         }
     }
 }
+
+/// Pillar 5 (`SemanticOpsStore`) high-level structured slice/loop pattern hint
+/// (`backend-core-upgrades.md` §2.1, Backend v3 M5).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SemanticLoopKind {
+    CountedSlice = 0,
+    ChunksExact = 1,
+    Windows = 2,
+    SliceIter = 3,
+    SliceCopyFromSlice = 4,
+    SliceEqCmp = 5,
+}
+
+/// Compact frontend hint attached to `Function::semantic_loops` so Tier 2 SCEV & VPlan
+/// can recognize structured slice loops directly without heavy pattern rediscovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SemanticLoopHint {
+    pub kind: SemanticLoopKind,
+    pub header_bb: u32,
+    pub step_bytes: u32,
+}

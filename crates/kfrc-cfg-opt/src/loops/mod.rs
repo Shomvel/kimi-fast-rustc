@@ -26,7 +26,9 @@ mod idiom;
 mod licm_bce;
 pub mod peel;
 mod promote;
+pub mod scev;
 mod unroll;
+pub mod vplan;
 
 pub use self::autovec::count_guardless_vectorizable_loops;
 pub use self::cloner::FullUnrollBudget;
@@ -109,6 +111,14 @@ pub fn optimize_loops_and_heap_with_callees(
     let mut dom = DomTree::build(func);
     let mut dom_dirty = false;
 
+    // Run SCEV-powered BCE BEFORE loop rotation so affine `i < n` / `i + k < n` / countdown
+    // `i - 1 < n` checks vanish while the header guard is still intact, unlocking cleaner
+    // rotation and VPlan vectorization!
+    if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
+        scev::run_scev_bce(func, &dom, &mut stats);
+        env.post_pass(func, "scev_bce");
+    }
+
     if !env.is_disabled("rotate") {
         run_loop_rotate(func, &dom, &mut stats);
         if stats.loops_rotated > 0 {
@@ -124,6 +134,7 @@ pub fn optimize_loops_and_heap_with_callees(
     }
     if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
         run_semantic_bce(func, &dom, &mut stats);
+        scev::run_scev_bce(func, &dom, &mut stats);
         env.post_pass(func, "bce");
     }
     if !env.is_disabled("licm") {
@@ -163,6 +174,21 @@ pub fn optimize_loops_and_heap_with_callees(
             dom_dirty = true;
         }
         env.post_pass(func, "loop_idiom");
+    }
+    if !env.is_disabled("vplan") {
+        let prev_v = stats.loops_vectorized;
+        let allow_cpuid_mv = !env.is_disabled("cpuid_mv");
+        vplan::run_vplan_vectorize(func, &mut runrolled_headers, allow_cpuid_mv, &mut stats);
+        if stats.loops_vectorized > prev_v {
+            func.analyze_cfg_and_escapes();
+            dom_dirty = true;
+            if env.verify
+                && let Err(e) = kfrc_cfg_ir::verify::verify_function(func)
+            {
+                panic!("verify post-vplan `{}` failed: {e}", func.symbol);
+            }
+        }
+        env.post_pass(func, "vplan");
     }
     if !env.is_disabled("autovec") {
         let prev_v = stats.loops_vectorized;

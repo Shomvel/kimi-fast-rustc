@@ -709,7 +709,8 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                             format!("VecOp3 requires extra slice len == 3, got {}", rec.b),
                         ));
                     }
-                    // Invariant 6b: L-IR target-feature legality gate (`simd_legality`).
+                    // Invariant 6b: L-IR target-feature legality gate (`simd_legality` +
+                    // Backend v3 M5 S6 `BlockFeatureGate` dominance invariant).
                     if is_lir {
                         let first_op = if rec.op == Opcode::VecOp3 {
                             ValueId(func.extra_slice(rec.a, rec.b)[0])
@@ -723,7 +724,48 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                                 .or_else(|| func.vec_width_bits(func.ty(first_op)))
                                 .unwrap_or(128)
                         };
-                        let leg = simd_legality(sop, width, &func.target_features);
+                        let extra_bits = block.required_features;
+                        let missing_from_fn = extra_bits & !func.target_features.known_bits();
+                        if missing_from_fn != 0 {
+                            // S6: A CPUID feature-gated block MUST NOT be the entry block and
+                            // MUST be strictly dominated by an `is_feature_guard` block!
+                            if bb == BlockId(0) {
+                                return Err(err(
+                                    Some(bb),
+                                    Some(v),
+                                    "S6 BlockFeatureGate violation: entry block bb0 cannot require unguarded target features".to_owned(),
+                                ));
+                            }
+                            let mut has_dom_guard = false;
+                            let mut cur = dom.idom[bb.index()];
+                            let mut steps = 0usize;
+                            while cur != BlockId::NONE && steps <= func.blocks.len() {
+                                if func.blocks[cur.index()].is_feature_guard {
+                                    has_dom_guard = true;
+                                    break;
+                                }
+                                if cur == BlockId(0) {
+                                    break;
+                                }
+                                cur = dom.idom[cur.index()];
+                                steps += 1;
+                            }
+                            if !has_dom_guard {
+                                return Err(err(
+                                    Some(bb),
+                                    Some(v),
+                                    format!(
+                                        "S6 BlockFeatureGate violation: block requires feature bits {extra_bits:#x} without a dominating feature guard"
+                                    ),
+                                ));
+                            }
+                        }
+                        let eff_features = if extra_bits == 0 {
+                            func.target_features.clone()
+                        } else {
+                            func.target_features.with_known_bits(extra_bits)
+                        };
+                        let leg = simd_legality(sop, width, &eff_features);
                         if leg != SimdLegality::Native {
                             return Err(err(
                                 Some(bb),

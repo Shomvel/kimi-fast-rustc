@@ -362,6 +362,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     slow.owned_move_params = func.owned_move_params;
     slow.frozen_ref_params = func.frozen_ref_params;
     slow.local_alias_domains = func.local_alias_domains.clone();
+    slow.semantic_loops = func.semantic_loops.clone();
     let u8_ty = slow.types.intern(
         TypeShape::Int {
             width: kfrc_body::IntegerWidth::W8,

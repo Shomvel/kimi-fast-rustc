@@ -262,6 +262,7 @@ pub fn fused_forward_reduce(
     out.owned_move_params = input.owned_move_params;
     out.frozen_ref_params = input.frozen_ref_params;
     out.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
+    out.semantic_loops = std::mem::take(&mut input.semantic_loops);
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);
@@ -292,6 +293,9 @@ pub fn fused_forward_reduce(
         let new_bb = out.new_block();
         out.blocks[new_bb.index()].loop_depth = input.blocks[old_bb.index()].loop_depth;
         out.blocks[new_bb.index()].is_cold = input.blocks[old_bb.index()].is_cold;
+        out.blocks[new_bb.index()].required_features =
+            input.blocks[old_bb.index()].required_features;
+        out.blocks[new_bb.index()].is_feature_guard = input.blocks[old_bb.index()].is_feature_guard;
         block_map[old_bb.index()] = Some(new_bb);
         for &old_bp in &input.blocks[old_bb.index()].params {
             let new_bp = out.add_block_param(new_bb, input.ty(old_bp));

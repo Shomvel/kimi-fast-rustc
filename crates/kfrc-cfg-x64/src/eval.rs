@@ -1339,7 +1339,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::Ret { .. } => {
                     return Ok((regs[PReg::Rax as usize], executed));
                 }
-                MInst::MFence => {}
+                MInst::MFence | MInst::VZeroUpper => {}
                 MInst::Trap => return Err("trap executed".into()),
                 other => return Err(format!("unsupported machine eval inst {other:?}")),
             }
