@@ -136,6 +136,10 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         // superseding full-slot write (e.g. `MaybeUninit::zeroed()` before `_mm256_loadu_si256`
         // in `memchr`!) kills the dead prior write!
         let mut last_full_write: HashMap<SlotId, ValueId> = HashMap::default();
+        // Track `StorageDead(slot)` markers seen earlier in this block so forwarding a read
+        // or copy past `StorageDead(src_slot)` erases the stale marker (matching LLVM MemCpyOpt)
+        // instead of letting downstream `StorageDead`-based DSE kill live stores!
+        let mut storage_dead_markers: HashMap<SlotId, Vec<ValueId>> = HashMap::default();
 
         // Lookup any active copy into `sid` covering `[op_off, op_off + req_bytes)`.
         let lookup_subslice = |active: &HashMap<(SlotId, u64), ActiveCopy>,
@@ -184,6 +188,13 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             func.insts_mut()[v.index()].a = ac.src_ptr.0;
                             func.insts_mut()[v.index()].aux = delta32;
                             func.insts_mut()[v.index()].alias = ac.src_dom;
+                            if let Some(src_sid) = ac.src_slot
+                                && let Some(markers) = storage_dead_markers.remove(&src_sid)
+                            {
+                                for mv in markers {
+                                    func.insts_mut()[mv.index()].mark_dead();
+                                }
+                            }
                             stats.copies_forwarded += 1;
                         }
                     }
@@ -229,6 +240,13 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             let src_slot_extra_idx = rec.a as usize + 1;
                             func.extra[src_slot_extra_idx] = new_src.0;
                             effective_src = new_src;
+                            if let Some(src_sid) = ac.src_slot
+                                && let Some(markers) = storage_dead_markers.remove(&src_sid)
+                            {
+                                for mv in markers {
+                                    func.insts_mut()[mv.index()].mark_dead();
+                                }
+                            }
                             stats.copies_forwarded += 1;
                         }
 
@@ -368,6 +386,18 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         });
                     }
                 }
+                Opcode::StorageDead => {
+                    let sid = SlotId(rec.aux);
+                    storage_dead_markers.entry(sid).or_default().push(v);
+                }
+                Opcode::StorageLive => {
+                    let sid = SlotId(rec.aux);
+                    storage_dead_markers.remove(&sid);
+                    last_full_write.remove(&sid);
+                    active.retain(|&(mid_slot, _), ac| {
+                        mid_slot != sid && ac.src_slot != Some(sid)
+                    });
+                }
                 Opcode::BinOp
                     if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() || rec.is_pinned() =>
                 {
@@ -378,6 +408,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
             }
             new_insts.push(v);
         }
+        new_insts.retain(|&v| !func.inst(v).is_dead());
         func.blocks[bi].insts = new_insts;
     }
 }

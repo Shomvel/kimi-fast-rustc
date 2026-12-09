@@ -551,7 +551,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
         pending.clear();
         let mut dead_stores: Vec<ValueId> = Vec::new();
 
-        for &v in insts {
+        for (pos, &v) in insts.iter().enumerate() {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
@@ -621,7 +621,9 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                 }
                 Opcode::StorageDead => {
                     // A5 (`rust-semantics.md`): When an unescaped local stack slot's lifetime ends
-                    // at `StorageDead(slot)`, all pending unread stores to that slot are dead!
+                    // at `StorageDead(slot)`, all pending unread stores to that slot are dead —
+                    // PROVIDED no later instruction in this block still references `slot` (e.g.
+                    // after copy/NRVO lifetime extension) before a fresh `StorageLive(slot)`.
                     let slot_idx = rec.aux;
                     let dom = AliasDomain::local(slot_idx);
                     if !dom.is_escaped(escape_out)
@@ -630,18 +632,52 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                             .get(slot_idx as usize)
                             .is_some_and(|s| s.is_indirect_ret)
                     {
-                        pending.retain(|ps| {
-                            let same_slot = {
-                                let br = func.inst(ps.base_ptr);
-                                br.op == Opcode::SlotAddr && br.aux == slot_idx
-                            };
-                            if same_slot {
-                                dead_stores.push(ps.inst_v);
-                                false
-                            } else {
-                                true
+                        let mut later_ref = false;
+                        for &lv in &insts[pos + 1..] {
+                            let lrec = func.inst(lv);
+                            if lrec.is_dead() {
+                                continue;
                             }
-                        });
+                            if lrec.op == Opcode::StorageLive && lrec.aux == slot_idx {
+                                break;
+                            }
+                            if lrec.op == Opcode::StorageDead {
+                                continue;
+                            }
+                            if lrec.alias == dom {
+                                later_ref = true;
+                                break;
+                            }
+                            func.for_each_operand(lv, |op| {
+                                if !later_ref
+                                    && let Some((bp, _)) = trace_base_off(func, op)
+                                    && bp.is_valid()
+                                    && bp.index() < func.num_insts()
+                                {
+                                    let br = func.inst(bp);
+                                    if br.op == Opcode::SlotAddr && br.aux == slot_idx {
+                                        later_ref = true;
+                                    }
+                                }
+                            });
+                            if later_ref {
+                                break;
+                            }
+                        }
+                        if !later_ref {
+                            pending.retain(|ps| {
+                                let same_slot = {
+                                    let br = func.inst(ps.base_ptr);
+                                    br.op == Opcode::SlotAddr && br.aux == slot_idx
+                                };
+                                if same_slot {
+                                    dead_stores.push(ps.inst_v);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
                     }
                 }
                 Opcode::StorageLive
