@@ -32,9 +32,9 @@ pub const MAX_INLINE_DEPTH: u8 = 2;
 pub const MAX_INLINED_FRAME_BYTES: u32 = 4096;
 /// Maximum combined live stack slots allowed after inlining (leaves headroom below `MAX_TRACKED_LOCALS = 63`).
 pub const MAX_INLINED_LIVE_SLOTS: usize = 56;
-/// Exemption thresholds for tiny `#[inline(always)]` helpers (e.g. `_mm256_*` wrappers).
-pub const TINY_ALWAYS_INLINE_MAX_SLOTS: u16 = 2;
-pub const TINY_ALWAYS_INLINE_MAX_SLOT_BYTES: u32 = 64;
+/// Exemption thresholds for tiny `#[inline(always)]` helpers (e.g. `_mm_*` / `_mm256_*` / `_mm512_*` wrappers).
+pub const TINY_ALWAYS_INLINE_MAX_SLOTS: u16 = 4;
+pub const TINY_ALWAYS_INLINE_MAX_SLOT_BYTES: u32 = 256;
 
 /// Smooth quadratic L1I pressure multiplier (`middle-end-reducers.md` §4.3).
 ///
@@ -297,15 +297,21 @@ impl InlinePolicy {
         // #5. Stack frame bytes & live `AliasDomain` slot guardrail
         let (caller_live_slots, caller_slot_bytes) = live_slot_stats(caller);
         let is_always_inline = callees.is_always_inline(callee_sym);
-        let combined_bytes = caller_slot_bytes.saturating_add(summary.slot_bytes);
-        if combined_bytes > MAX_INLINED_FRAME_BYTES {
-            return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
-        }
-        let combined_slots = caller_live_slots.saturating_add(usize::from(summary.slot_count));
         let tiny_always_exemption = is_always_inline
             && summary.slot_count <= TINY_ALWAYS_INLINE_MAX_SLOTS
             && summary.slot_bytes <= TINY_ALWAYS_INLINE_MAX_SLOT_BYTES;
-        if combined_slots > MAX_INLINED_LIVE_SLOTS && !tiny_always_exemption {
+        let combined_bytes = caller_slot_bytes.saturating_add(summary.slot_bytes);
+        if summary.slot_bytes > 0
+            && combined_bytes > MAX_INLINED_FRAME_BYTES
+            && !tiny_always_exemption
+        {
+            return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
+        }
+        let combined_slots = caller_live_slots.saturating_add(usize::from(summary.slot_count));
+        if summary.slot_count > 0
+            && combined_slots > MAX_INLINED_LIVE_SLOTS
+            && !tiny_always_exemption
+        {
             return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
         }
 

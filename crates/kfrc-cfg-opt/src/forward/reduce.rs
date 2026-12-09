@@ -760,13 +760,19 @@ pub(super) fn reduce_single_inst(
                                 {
                                     stats.constants_folded += 1;
                                     let c_val = emit_const_scalar(out, bb, new_rhs, ty, gvn);
-                                    let nrec = InstRec::new(
+                                    let mut nrec = InstRec::new(
                                         Opcode::BinOp,
                                         AliasDomain::NONE,
                                         encode_binop(op),
                                         lrec.a,
                                         c_val.0,
                                     );
+                                    if matches!(
+                                        op,
+                                        BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem
+                                    ) {
+                                        nrec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+                                    }
                                     return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                                 }
                                 _ => {}

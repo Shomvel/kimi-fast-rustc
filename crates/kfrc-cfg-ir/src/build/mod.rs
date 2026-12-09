@@ -62,19 +62,6 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     if body.blocks.is_empty() {
         return Err(BuildError::new("body has no basic blocks"));
     }
-    // L20: Reject unsupported float widths (`f16`/`f128`) cleanly at IR entry.
-    for decl in &body.locals {
-        if let TypeShape::Float { bits } = body.types.shape(decl.ty)
-            && *bits != 32
-            && *bits != 64
-        {
-            return Err(BuildError::new(format!(
-                "unsupported float width f{bits} in `{}`",
-                body.symbol
-            )));
-        }
-    }
-
     let return_ty = body.return_ty();
     let orig_abi = body.abi.clone();
     let norm_abi = normalize_abi(&orig_abi);
@@ -763,6 +750,36 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     func.analyze_cfg_and_escapes();
     func.recompute_uses();
+
+    // L20: Reject unsupported scalar float widths (`f16`/`f128`) on live emitted IR values,
+    // params, return type, and slots (without rejecting unused MIR temporaries folded away
+    // by hardware F16C intrinsics such as `_mm_cvtph_ps`).
+    let check_live_float = |ty: TyId| -> Result<(), BuildError> {
+        if let TypeShape::Float { bits } = func.types.shape(ty)
+            && *bits != 32
+            && *bits != 64
+        {
+            return Err(BuildError::new(format!(
+                "unsupported float width f{bits} in `{}`",
+                func.symbol
+            )));
+        }
+        Ok(())
+    };
+    check_live_float(func.return_ty)?;
+    for &pv in &func.param_values {
+        check_live_float(func.ty(pv))?;
+    }
+    for slot in &func.slots {
+        check_live_float(slot.ty)?;
+    }
+    for block in &func.blocks {
+        for &v in &block.insts {
+            if !func.inst(v).is_dead() {
+                check_live_float(func.ty(v))?;
+            }
+        }
+    }
     Ok(func)
 }
 

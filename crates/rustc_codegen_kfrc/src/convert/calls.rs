@@ -197,12 +197,14 @@ impl<'tcx> Converter<'tcx> {
                     return Ok(term);
                 }
             }
-            // Intercept 256-bit AVX2 stdarch helpers whose Rust body delegates to non-`avx2`
-            // `core_arch::simd` generics (which would otherwise emit 70 legacy SSE2 instructions
-            // + AVX-SSE transition stalls inside `httparse`'s AVX2 loop!). Note: the caller may
-            // be an `#[inline(always)]` helper (like `httparse::match_header_value_char_32_avx`)
-            // that inherits `avx2` from its caller, while the callee itself IS `avx2`-gated.
-            if let Some(cont_bb) = target.as_ref().map(block)
+            // Intercept 256-bit AVX2 stdarch helpers when the current function already has
+            // AVX2 enabled so L-IR `simd_legality` never receives illegal 256-bit ops inside
+            // baseline/SSE2 `#[inline(always)]` wrappers (e.g. `aho-corasick::Mask<__m256i>`,
+            // `ppv_lite86::u32x4x2_avx2::transpose`). When the caller lacks AVX2, keep the
+            // normal call to the AVX2-gated stdarch callee so it verifies cleanly standalone
+            // and inlines once the wrapper is inlined into an AVX2 caller.
+            if self.cfg_supports_simd_wide(256)
+                && let Some(cont_bb) = target.as_ref().map(block)
                 && matches!(
                     self.tcx.crate_name(instance.def_id().krate).as_str(),
                     "core" | "std" | "core_arch"

@@ -260,11 +260,11 @@ impl<'a> BlockLowerCtx<'a> {
                             .types
                             .size_align(elem_ty)
                             .map_or(0, |sa| sa.size);
-                        let splat_op = match elem_sz {
-                            1 => Some(kfrc_body::SimdOp::Splat8),
-                            2 => Some(kfrc_body::SimdOp::Splat16),
-                            4 => Some(kfrc_body::SimdOp::Splat32),
-                            8 => Some(kfrc_body::SimdOp::Splat64),
+                        let splat_op = match (vec_bits, elem_sz) {
+                            (128 | 256, 1) => Some(kfrc_body::SimdOp::Splat8),
+                            (128, 2) => Some(kfrc_body::SimdOp::Splat16),
+                            (128, 4) => Some(kfrc_body::SimdOp::Splat32),
+                            (128, 8) => Some(kfrc_body::SimdOp::Splat64),
                             _ => None,
                         };
                         if let Some(sop) = splat_op {
@@ -370,7 +370,7 @@ impl<'a> BlockLowerCtx<'a> {
                 }
             }
             Rvalue::Repeat(op, count) => {
-                if self.func.vec_width_bits(dst_ty).is_some() {
+                if let Some(vec_bits) = self.func.vec_width_bits(dst_ty) {
                     if let Operand::Constant(cid) = op
                         && matches!(self.body.constant(*cid).kind, ConstantKind::Scalar(0))
                     {
@@ -384,11 +384,11 @@ impl<'a> BlockLowerCtx<'a> {
                     }
                     let elem_ty = self.operand_ty(op);
                     let elem_sz = self.func.types.size_align(elem_ty).map_or(0, |sa| sa.size);
-                    if let Some(sop) = match elem_sz {
-                        1 => Some(kfrc_body::SimdOp::Splat8),
-                        2 => Some(kfrc_body::SimdOp::Splat16),
-                        4 => Some(kfrc_body::SimdOp::Splat32),
-                        8 => Some(kfrc_body::SimdOp::Splat64),
+                    if let Some(sop) = match (vec_bits, elem_sz) {
+                        (128 | 256, 1) => Some(kfrc_body::SimdOp::Splat8),
+                        (128, 2) => Some(kfrc_body::SimdOp::Splat16),
+                        (128, 4) => Some(kfrc_body::SimdOp::Splat32),
+                        (128, 8) => Some(kfrc_body::SimdOp::Splat64),
                         _ => None,
                     } {
                         let elem = self.lower_operand(op)?;
