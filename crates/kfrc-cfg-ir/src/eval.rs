@@ -353,9 +353,22 @@ fn eval_with_memory(
                 Opcode::CheckedBinOp => {
                     let l = get(ValueId(rec.a), &vals)?.as_u64()?;
                     let r = get(ValueId(rec.b), &vals)?.as_u64()?;
-                    let signed = rec.is_signed();
-                    let (res, ovf) = eval_checked_binop(decode_binop(rec.aux), l, r, signed);
-                    EvalValue::Aggregate(vec![EvalValue::Scalar(res), EvalValue::Scalar(u64::from(ovf))])
+                    let (bits, ty_signed) = func
+                        .scalar_int_info(func.ty(ValueId(rec.a)))
+                        .unwrap_or((64, rec.is_signed()));
+                    let signed = rec.is_signed() || ty_signed;
+                    let (res, ovf) = eval_checked_binop_typed(
+                        decode_binop(rec.aux),
+                        l,
+                        r,
+                        bits,
+                        signed,
+                    )
+                    .unwrap_or_else(|| eval_checked_binop(decode_binop(rec.aux), l, r, signed));
+                    EvalValue::Aggregate(vec![
+                        EvalValue::Scalar(res),
+                        EvalValue::Scalar(u64::from(ovf)),
+                    ])
                 }
                 Opcode::UnaryOp => {
                     if let Some((128, _)) = func.scalar_int_info(func.ty(v)) {
@@ -973,6 +986,102 @@ fn eval_checked_binop(op: BinaryOp, l: u64, r: u64, signed: bool) -> (u64, bool)
         (BinaryOp::MulWithOverflow, false) => l.overflowing_mul(r),
         _ => (l, false),
     }
+}
+
+/// Width-aware checked binary arithmetic (`AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow`)
+/// returning `(wrapped_result, overflowed)` with canonical sign/zero extension for `bits` in
+/// `{8, 16, 32, 64}`.
+pub fn eval_checked_binop_typed(
+    op: BinaryOp,
+    l: u64,
+    r: u64,
+    bits: u8,
+    signed: bool,
+) -> Option<(u64, bool)> {
+    if !matches!(
+        op,
+        BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow
+    ) {
+        return None;
+    }
+    let res = match (bits, signed, op) {
+        (8, false, BinaryOp::AddWithOverflow) => {
+            let (v, o) = (l as u8).overflowing_add(r as u8);
+            (u64::from(v), o)
+        }
+        (8, false, BinaryOp::SubWithOverflow) => {
+            let (v, o) = (l as u8).overflowing_sub(r as u8);
+            (u64::from(v), o)
+        }
+        (8, false, BinaryOp::MulWithOverflow) => {
+            let (v, o) = (l as u8).overflowing_mul(r as u8);
+            (u64::from(v), o)
+        }
+        (16, false, BinaryOp::AddWithOverflow) => {
+            let (v, o) = (l as u16).overflowing_add(r as u16);
+            (u64::from(v), o)
+        }
+        (16, false, BinaryOp::SubWithOverflow) => {
+            let (v, o) = (l as u16).overflowing_sub(r as u16);
+            (u64::from(v), o)
+        }
+        (16, false, BinaryOp::MulWithOverflow) => {
+            let (v, o) = (l as u16).overflowing_mul(r as u16);
+            (u64::from(v), o)
+        }
+        (32, false, BinaryOp::AddWithOverflow) => {
+            let (v, o) = (l as u32).overflowing_add(r as u32);
+            (u64::from(v), o)
+        }
+        (32, false, BinaryOp::SubWithOverflow) => {
+            let (v, o) = (l as u32).overflowing_sub(r as u32);
+            (u64::from(v), o)
+        }
+        (32, false, BinaryOp::MulWithOverflow) => {
+            let (v, o) = (l as u32).overflowing_mul(r as u32);
+            (u64::from(v), o)
+        }
+        (64, false, _) => eval_checked_binop(op, l, r, false),
+        (8, true, BinaryOp::AddWithOverflow) => {
+            let (v, o) = (l as i8).overflowing_add(r as i8);
+            (i64::from(v) as u64, o)
+        }
+        (8, true, BinaryOp::SubWithOverflow) => {
+            let (v, o) = (l as i8).overflowing_sub(r as i8);
+            (i64::from(v) as u64, o)
+        }
+        (8, true, BinaryOp::MulWithOverflow) => {
+            let (v, o) = (l as i8).overflowing_mul(r as i8);
+            (i64::from(v) as u64, o)
+        }
+        (16, true, BinaryOp::AddWithOverflow) => {
+            let (v, o) = (l as i16).overflowing_add(r as i16);
+            (i64::from(v) as u64, o)
+        }
+        (16, true, BinaryOp::SubWithOverflow) => {
+            let (v, o) = (l as i16).overflowing_sub(r as i16);
+            (i64::from(v) as u64, o)
+        }
+        (16, true, BinaryOp::MulWithOverflow) => {
+            let (v, o) = (l as i16).overflowing_mul(r as i16);
+            (i64::from(v) as u64, o)
+        }
+        (32, true, BinaryOp::AddWithOverflow) => {
+            let (v, o) = (l as i32).overflowing_add(r as i32);
+            (i64::from(v) as u64, o)
+        }
+        (32, true, BinaryOp::SubWithOverflow) => {
+            let (v, o) = (l as i32).overflowing_sub(r as i32);
+            (i64::from(v) as u64, o)
+        }
+        (32, true, BinaryOp::MulWithOverflow) => {
+            let (v, o) = (l as i32).overflowing_mul(r as i32);
+            (i64::from(v) as u64, o)
+        }
+        (64, true, _) => eval_checked_binop(op, l, r, true),
+        _ => return None,
+    };
+    Some(res)
 }
 
 /// Width-aware integer binary evaluation respecting exact Rust bit-width wraparound

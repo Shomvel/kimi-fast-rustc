@@ -126,6 +126,13 @@ pub(super) fn reduce_single_inst(
         Opcode::Field => {
             let base = resolve_val(val_map, ValueId(rec.a));
             let brec = out.inst(base);
+            if brec.op == Opcode::CheckedBinOp
+                && rec.aux <= 1
+                && let Some(folded) =
+                    try_fold_checked_binop_field(out, bb, base, rec.aux, ty, gvn, stats)
+            {
+                return folded;
+            }
             if (brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords) && rec.aux <= 1 {
                 let chosen = ValueId(if rec.aux == 0 { brec.a } else { brec.b });
                 if let Some(coerced) = coerce_extracted_value(out, bb, chosen, ty, gvn, stats) {
@@ -2481,13 +2488,22 @@ pub(super) fn reduce_single_inst(
                     }
                     let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
                     let no_write = summary.is_some_and(|s| s.no_write);
+                    let is_wide_ret = matches!(
+                        callee.calling_conv,
+                        kfrc_cfg_ir::ir::CallingConv::WideMultiRegReturn { .. }
+                    );
                     let mut arg_domains: Vec<AliasDomain> = Vec::new();
                     for (ai, &arg_raw) in mapped.iter().enumerate() {
                         let dom = out.value_ptr_alias(ValueId(arg_raw));
                         if !dom.is_none() {
                             arg_domains.push(dom);
                         }
-                        if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
+                        // Wave 2-A: Under `WideMultiRegReturn`, arg 0 (`sret` slot) is NEVER
+                        // passed to the callee — the caller writes the returned registers into
+                        // it locally on return, so arg 0 cannot escape through the call!
+                        if !(is_wide_ret && ai == 0)
+                            && (ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0)
+                        {
                             cur_escape.mark_escaped(dom);
                         }
                     }
@@ -2749,6 +2765,13 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                         let crec = out.inst(cur);
+                        if crec.op == Opcode::CheckedBinOp
+                            && rec.aux <= 1
+                            && let Some(folded) =
+                                try_fold_checked_binop_field(out, bb, cur, rec.aux, ty, gvn, stats)
+                        {
+                            return folded;
+                        }
                         if (crec.op == Opcode::PackWords || crec.op == Opcode::MakeSlice)
                             && rec.aux <= 1
                         {
@@ -2818,7 +2841,50 @@ pub(super) fn reduce_single_inst(
                             return emit_gvn_inst(out, bb, nrec, ty, nn, gvn, stats);
                         }
                     }
-                    Opcode::Opaque | Opcode::Cast | Opcode::Assume => {
+                    Opcode::Cast => {
+                        let src = resolve_val(val_map, ValueId(rec.a));
+                        let ckind = decode_cast(rec.aux);
+                        if matches!(ckind, CastKind::IntToInt | CastKind::Transmute) {
+                            let src_ty = out.ty(src);
+                            if ckind == CastKind::IntToInt && src_ty == ty {
+                                stats.constants_folded += 1;
+                                return src;
+                            }
+                            if let Some(c) = const_scalar_of(out, src)
+                                && let Some((dst_bits, dst_signed)) = out.scalar_int_info(ty)
+                                && dst_bits > 0
+                                && dst_bits <= 64
+                                && !matches!(out.types.shape(src_ty), TypeShape::Float { .. })
+                            {
+                                let can_fold = match ckind {
+                                    CastKind::IntToInt => true,
+                                    CastKind::Transmute => {
+                                        out.types.size_align(src_ty).map(|s| s.size)
+                                            == out.types.size_align(ty).map(|s| s.size)
+                                    }
+                                    _ => false,
+                                };
+                                if can_fold {
+                                    let norm_in =
+                                        if let Some((src_bits, src_signed)) = out.scalar_int_info(src_ty)
+                                            && src_bits > 0
+                                            && src_bits < 64
+                                        {
+                                            kfrc_cfg_ir::eval::mask_or_sext(c, src_bits, src_signed)
+                                        } else {
+                                            c
+                                        };
+                                    let folded = kfrc_cfg_ir::eval::mask_or_sext(
+                                        norm_in, dst_bits, dst_signed,
+                                    );
+                                    stats.constants_folded += 1;
+                                    return emit_const_scalar(out, bb, folded, ty, gvn);
+                                }
+                            }
+                        }
+                        nrec.a = src.0;
+                    }
+                    Opcode::Opaque | Opcode::Assume => {
                         nrec.a = resolve_val(val_map, ValueId(rec.a)).0;
                     }
                     Opcode::CheckedBinOp
@@ -2899,6 +2965,183 @@ pub(super) fn coerce_extracted_value(
     let dst_sz = out.types.size_align(dst_ty).map(|s| s.size);
     let src_sz = out.types.size_align(src_ty).map(|s| s.size);
     (dst_sz.is_some() && dst_sz == src_sz).then_some(chosen)
+}
+
+/// Wave 1-A: Constant, identity, and unsigned-range folding for
+/// `Field(CheckedBinOp, 0|1)` and `ExtractWord(CheckedBinOp, 0|1)`.
+/// Eliminates dead overflow branches (`xor r8d, r8d; test r8d, r8d`) in
+/// `Vec::with_capacity` / `Layout::array` and lets `downgrade_dead_overflow_binops`
+/// lower the surviving `CheckedBinOp` to a plain wrapping `BinOp`.
+fn try_fold_checked_binop_field(
+    out: &mut Function,
+    bb: BlockId,
+    cb_val: ValueId,
+    field_idx: u32,
+    dst_ty: TyId,
+    gvn: &mut HashMap<GvnKey, ValueId>,
+    stats: &mut ForwardStats,
+) -> Option<ValueId> {
+    if field_idx > 1 {
+        return None;
+    }
+    let cb_rec = out.inst(cb_val);
+    if cb_rec.op != Opcode::CheckedBinOp {
+        return None;
+    }
+    let op = decode_binop(cb_rec.aux);
+    let lhs = ValueId(cb_rec.a);
+    let rhs = ValueId(cb_rec.b);
+    let (bits, ty_signed) = out.scalar_int_info(out.ty(lhs))?;
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    let signed = cb_rec.is_signed() || ty_signed;
+    let lc = const_scalar_of(out, lhs);
+    let rc = const_scalar_of(out, rhs);
+
+    // 1. Const x Const folding.
+    if let (Some(l), Some(r)) = (lc, rc)
+        && let Some((res, ovf)) =
+            kfrc_cfg_ir::eval::eval_checked_binop_typed(op, l, r, bits, signed)
+    {
+        stats.constants_folded += 1;
+        return Some(emit_const_scalar(
+            out,
+            bb,
+            if field_idx == 0 { res } else { u64::from(ovf) },
+            dst_ty,
+            gvn,
+        ));
+    }
+
+    // 2. Algebraic identities (`+ 0`, `- 0`, `x - x`, `* 1`, `* 0`).
+    match op {
+        BinaryOp::AddWithOverflow => {
+            if rc == Some(0) {
+                if field_idx == 1 {
+                    stats.constants_folded += 1;
+                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
+                }
+                if let Some(coerced) = coerce_extracted_value(out, bb, lhs, dst_ty, gvn, stats) {
+                    stats.constants_folded += 1;
+                    return Some(coerced);
+                }
+            }
+            if lc == Some(0) {
+                if field_idx == 1 {
+                    stats.constants_folded += 1;
+                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
+                }
+                if let Some(coerced) = coerce_extracted_value(out, bb, rhs, dst_ty, gvn, stats) {
+                    stats.constants_folded += 1;
+                    return Some(coerced);
+                }
+            }
+        }
+        BinaryOp::SubWithOverflow => {
+            if rc == Some(0) {
+                if field_idx == 1 {
+                    stats.constants_folded += 1;
+                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
+                }
+                if let Some(coerced) = coerce_extracted_value(out, bb, lhs, dst_ty, gvn, stats) {
+                    stats.constants_folded += 1;
+                    return Some(coerced);
+                }
+            }
+            if lhs == rhs {
+                stats.constants_folded += 1;
+                return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
+            }
+        }
+        BinaryOp::MulWithOverflow => {
+            if rc == Some(1) {
+                if field_idx == 1 {
+                    stats.constants_folded += 1;
+                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
+                }
+                if let Some(coerced) = coerce_extracted_value(out, bb, lhs, dst_ty, gvn, stats) {
+                    stats.constants_folded += 1;
+                    return Some(coerced);
+                }
+            }
+            if lc == Some(1) {
+                if field_idx == 1 {
+                    stats.constants_folded += 1;
+                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
+                }
+                if let Some(coerced) = coerce_extracted_value(out, bb, rhs, dst_ty, gvn, stats) {
+                    stats.constants_folded += 1;
+                    return Some(coerced);
+                }
+            }
+            if rc == Some(0) || lc == Some(0) {
+                stats.constants_folded += 1;
+                return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
+            }
+        }
+        _ => return None,
+    }
+
+    // 3. Unsigned range-proven overflow / non-overflow on `field 1`.
+    if !signed && field_idx == 1 {
+        let max_val = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let urange = |v: ValueId, c_opt: Option<u64>| -> (u64, u64) {
+            if let Some(c) = c_opt {
+                let cv = c & max_val;
+                return (cv, cv);
+            }
+            match out.fact(v) {
+                ValueFact::Const(c) => {
+                    let cv = c & max_val;
+                    (cv, cv)
+                }
+                ValueFact::UnsignedRange { min, max } => (min.min(max_val), max.min(max_val)),
+                _ => (0, max_val),
+            }
+        };
+        let (lmin, lmax) = urange(lhs, lc);
+        let (rmin, rmax) = urange(rhs, rc);
+        let known_ovf = match op {
+            BinaryOp::AddWithOverflow => {
+                if u128::from(lmax) + u128::from(rmax) <= u128::from(max_val) {
+                    Some(0u64)
+                } else if u128::from(lmin) + u128::from(rmin) > u128::from(max_val) {
+                    Some(1u64)
+                } else {
+                    None
+                }
+            }
+            BinaryOp::SubWithOverflow => {
+                if lmin >= rmax {
+                    Some(0u64)
+                } else if lmax < rmin {
+                    Some(1u64)
+                } else {
+                    None
+                }
+            }
+            BinaryOp::MulWithOverflow => {
+                if u128::from(lmax) * u128::from(rmax) <= u128::from(max_val) {
+                    Some(0u64)
+                } else if u128::from(lmin) * u128::from(rmin) > u128::from(max_val) {
+                    Some(1u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(ovf_bit) = known_ovf {
+            stats.constants_folded += 1;
+            return Some(emit_const_scalar(out, bb, ovf_bit, dst_ty, gvn));
+        }
+    }
+    None
 }
 
 

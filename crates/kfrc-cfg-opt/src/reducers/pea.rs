@@ -196,6 +196,49 @@ fn collect_derived_ptrs(
                     Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
                         map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
                     }
+                    Opcode::Cast
+                        if decode_cast(rec.aux) == CastKind::Transmute
+                            && func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8)
+                            && func
+                                .types
+                                .size_align(func.ty(ValueId(rec.a)))
+                                .is_some_and(|sa| sa.size == 8) =>
+                    {
+                        map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
+                    }
+                    // Wave 3-A: Transparent single-pointer newtype wrappers such as `NonNull<T>`,
+                    // `Unique<T>(NonNull<T>, PhantomData<T>)`, and `Box<T, Global>(Unique<T>, Global)`:
+                    // 8-byte aggregate with exactly one non-ZST 8-byte pointer field + ZSTs.
+                    Opcode::MakeAggregate
+                        if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8) =>
+                    {
+                        let fields = func.extra_slice(rec.a, rec.b);
+                        let mut ptr_off: Option<Option<u32>> = None;
+                        let mut valid_wrapper = true;
+                        for &raw in fields {
+                            let fv = ValueId(raw);
+                            let sz = func.types.size_align(func.ty(fv)).map_or(8, |sa| sa.size);
+                            if sz == 0 {
+                                continue;
+                            }
+                            if sz == 8 && ptr_off.is_none() && let Some(d) = map.get(&fv) {
+                                ptr_off = Some(d.offset);
+                            } else {
+                                valid_wrapper = false;
+                                break;
+                            }
+                        }
+                        if valid_wrapper { ptr_off } else { None }
+                    }
+                    Opcode::Field
+                        if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8)
+                            && func
+                                .types
+                                .size_align(func.ty(ValueId(rec.a)))
+                                .is_some_and(|sa| sa.size == 8) =>
+                    {
+                        map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
+                    }
                     Opcode::FieldAddr => map.get(&ValueId(rec.a)).copied().map(|d| {
                         d.offset
                             .and_then(|o| o.checked_add(rec.aux))
@@ -479,6 +522,101 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         let alloc_depth = func.blocks[cand.alloc_bb.index()].loop_depth;
 
         let derived = collect_derived_ptrs(func, cand.alloc_bb, cand.alloc_v, cand.size);
+        // Wave 3-A: Identify pure escape wrappers (`MakeVariant` / `MakeAggregate` / `PackWords`)
+        // defined eagerly (e.g. in `alloc_bb` before the branch) whose operands include a derived
+        // pointer or another deferred wrapper, so sinking penetrates through `Err(Box::new(...))`
+        // into strictly dominated cold escape blocks instead of escaping at `alloc_bb`!
+        let mut deferred_wrappers: HashMap<ValueId, BlockId> = HashMap::default();
+        let mut deferred_order: Vec<ValueId> = Vec::new();
+        {
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for &bb in &rpo {
+                    if !dom.dominates(cand.alloc_bb, bb) {
+                        continue;
+                    }
+                    for &v in &func.blocks[bb.index()].insts {
+                        if derived.contains_key(&v) || deferred_wrappers.contains_key(&v) {
+                            continue;
+                        }
+                        let rec = func.inst(v);
+                        if rec.is_dead()
+                            || rec.uses == 0
+                            || !matches!(
+                                rec.op,
+                                Opcode::MakeVariant | Opcode::MakeAggregate | Opcode::PackWords
+                            )
+                        {
+                            continue;
+                        }
+                        let mut touches = false;
+                        func.for_each_operand(v, |op| {
+                            if derived.contains_key(&op) || deferred_wrappers.contains_key(&op) {
+                                touches = true;
+                            }
+                        });
+                        if !touches {
+                            continue;
+                        }
+                        // Only defer `v` if EVERY use of `v` is in a strictly dominated block
+                        // `u_bb != bb` (so deferring `v` moves the escape down into cold children).
+                        let mut all_uses_strictly_below = true;
+                        let mut saw_use = false;
+                        for (ubi, ublk) in func.blocks.iter().enumerate() {
+                            let ubb = BlockId(ubi as u32);
+                            for &uv in &ublk.insts {
+                                let urec = func.inst(uv);
+                                if urec.is_dead() {
+                                    continue;
+                                }
+                                let mut uses_v = false;
+                                func.for_each_operand(uv, |op| {
+                                    if op == v {
+                                        uses_v = true;
+                                    }
+                                });
+                                if uses_v {
+                                    saw_use = true;
+                                    if ubb == bb || !dom.dominates(bb, ubb) {
+                                        all_uses_strictly_below = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !all_uses_strictly_below {
+                                break;
+                            }
+                            if let Terminator::Return(Some(rv)) = ublk.term
+                                && rv == v
+                            {
+                                saw_use = true;
+                                if ubb == bb || !dom.dominates(bb, ubb) {
+                                    all_uses_strictly_below = false;
+                                    break;
+                                }
+                            }
+                            ublk.term.for_each_target(|t| {
+                                if func.edge_arg_slice(t.args).contains(&v) {
+                                    saw_use = true;
+                                    if ubb == bb || !dom.dominates(bb, ubb) {
+                                        all_uses_strictly_below = false;
+                                    }
+                                }
+                            });
+                            if !all_uses_strictly_below {
+                                break;
+                            }
+                        }
+                        if saw_use && all_uses_strictly_below {
+                            deferred_wrappers.insert(v, bb);
+                            deferred_order.push(v);
+                            grew = true;
+                        }
+                    }
+                }
+            }
+        }
 
         // Identify loop headers (`bb` with a back-edge predecessor dominated by `bb`).
         let mut is_loop_header = vec![false; n_blks];
@@ -563,8 +701,9 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                         }
                         continue;
                     }
-                    // Derived pointer projection instructions do not escape on their own.
-                    if derived.contains_key(&v) {
+                    // Derived pointer projection instructions and deferred pure escape wrappers
+                    // do not escape on their own.
+                    if derived.contains_key(&v) || deferred_wrappers.contains_key(&v) {
                         continue;
                     }
 
@@ -670,7 +809,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                         _ => {
                             let mut uses_ptr = false;
                             func.for_each_operand(v, |op| {
-                                if derived.contains_key(&op) {
+                                if derived.contains_key(&op) || deferred_wrappers.contains_key(&op) {
                                     uses_ptr = true;
                                 }
                             });
@@ -682,9 +821,11 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     }
                 }
 
-                // Check terminator uses of derived pointers.
+                // Check terminator uses of derived pointers or deferred escape wrappers.
                 match &func.blocks[bi].term {
-                    Terminator::Return(Some(rv)) if derived.contains_key(rv) => {
+                    Terminator::Return(Some(rv))
+                        if derived.contains_key(rv) || deferred_wrappers.contains_key(rv) =>
+                    {
                         state = ObjState::Escaped;
                         escape_blocks.insert(bb);
                     }
@@ -694,7 +835,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     if func
                         .edge_arg_slice(t.args)
                         .iter()
-                        .any(|a| derived.contains_key(a))
+                        .any(|a| derived.contains_key(a) || deferred_wrappers.contains_key(a))
                     {
                         // Passing a derived pointer via edge-arg into a loop header or a block
                         // dominated by `bb` (so the target block could still access it as a virtual
@@ -709,10 +850,17 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     }
                 });
 
-                // S2: Check back-edge convergence into any dominated loop header.
+                // S2: Check back-edge convergence into any strictly dominated loop header.
+                // Wave 3-A: When `t.block == cand.alloc_bb` (or dominates `alloc_bb`), the
+                // allocation is created fresh on every iteration (same-loop-depth sinking),
+                // so a cold escape inside the loop does NOT contaminate the next iteration!
                 func.blocks[bi].term.for_each_target(|t| {
                     let tbi = t.block.index();
-                    if is_loop_header[tbi] && dom.dominates(t.block, bb) {
+                    if is_loop_header[tbi]
+                        && dom.dominates(t.block, bb)
+                        && t.block != cand.alloc_bb
+                        && dom.dominates(cand.alloc_bb, t.block)
+                    {
                         if matches!(state, ObjState::Escaped) {
                             loop_escape_abort = true;
                         } else if in_state[tbi].as_ref() != Some(&state) {
@@ -1009,6 +1157,21 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     break;
                 }
             }
+            for &wv in &deferred_order {
+                let mut ok = true;
+                func.for_each_operand(wv, |op| {
+                    if !derived.contains_key(&op)
+                        && !deferred_wrappers.contains_key(&op)
+                        && def_block[op.index()].is_none_or(|db| !dom.dominates(db, eb))
+                    {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    fields_valid = false;
+                    break;
+                }
+            }
             if !fields_valid {
                 break;
             }
@@ -1113,6 +1276,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             remap.insert(cand.alloc_v, new_alloc);
 
             let mut used_pre_derived: Vec<(ValueId, DerivedPtr)> = Vec::new();
+            let mut used_pre_wrappers: HashSet<ValueId> = HashSet::default();
             for (bi, blk) in func.blocks.iter().enumerate() {
                 if !dom.dominates(eb, BlockId(bi as u32)) {
                     continue;
@@ -1125,16 +1289,21 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                             && !used_pre_derived.iter().any(|&(id, _)| id == op)
                         {
                             used_pre_derived.push((op, dp));
+                        } else if deferred_wrappers.get(&op).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
+                            used_pre_wrappers.insert(op);
                         }
                     });
                 }
-                if let Terminator::Return(Some(rv)) = blk.term
-                    && rv != cand.alloc_v
-                    && let Some(&dp) = derived.get(&rv)
-                    && !dom.dominates(eb, dp.def_bb)
-                    && !used_pre_derived.iter().any(|&(id, _)| id == rv)
-                {
-                    used_pre_derived.push((rv, dp));
+                if let Terminator::Return(Some(rv)) = blk.term {
+                    if rv != cand.alloc_v
+                        && let Some(&dp) = derived.get(&rv)
+                        && !dom.dominates(eb, dp.def_bb)
+                        && !used_pre_derived.iter().any(|&(id, _)| id == rv)
+                    {
+                        used_pre_derived.push((rv, dp));
+                    } else if deferred_wrappers.get(&rv).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
+                        used_pre_wrappers.insert(rv);
+                    }
                 }
                 blk.term.for_each_target(|t| {
                     for &arg in func.edge_arg_slice(t.args) {
@@ -1144,24 +1313,54 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                             && !used_pre_derived.iter().any(|&(id, _)| id == arg)
                         {
                             used_pre_derived.push((arg, dp));
+                        } else if deferred_wrappers.get(&arg).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
+                            used_pre_wrappers.insert(arg);
                         }
                     }
                 });
             }
+            // Pull transitive derived/wrapper operands of any used deferred wrapper.
+            for &wv in deferred_order.iter().rev() {
+                if !used_pre_wrappers.contains(&wv) {
+                    continue;
+                }
+                func.for_each_operand(wv, |op| {
+                    if op != cand.alloc_v
+                        && let Some(&dp) = derived.get(&op)
+                        && !dom.dominates(eb, dp.def_bb)
+                        && !used_pre_derived.iter().any(|&(id, _)| id == op)
+                    {
+                        used_pre_derived.push((op, dp));
+                    } else if deferred_wrappers.get(&op).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
+                        used_pre_wrappers.insert(op);
+                    }
+                });
+            }
             for (old_dv, dp) in used_pre_derived {
+                let is_ptr_ty = matches!(
+                    func.types.shape(dp.ty),
+                    TypeShape::RawPointer { .. }
+                        | TypeShape::Reference { .. }
+                        | TypeShape::PlaceAddress { .. }
+                );
+                let cast_kind = if is_ptr_ty {
+                    CastKind::PtrToPtr
+                } else {
+                    CastKind::Transmute
+                };
                 let new_dv = if dp.offset == Some(0) || dp.offset.is_none() {
                     func.alloc_inst(
                         InstRec::new(
                             Opcode::Cast,
                             orig_alias,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
+                            kfrc_cfg_ir::ir::encode_cast(cast_kind),
                             new_alloc.0,
                             0,
                         ),
                         dp.ty,
                         ValueFact::Unknown,
                     )
-                } else {
+                } else if is_ptr_ty {
                     func.alloc_inst(
                         InstRec::new(
                             Opcode::FieldAddr,
@@ -1173,9 +1372,70 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                         dp.ty,
                         ValueFact::Unknown,
                     )
+                } else {
+                    let fa = func.alloc_inst(
+                        InstRec::new(
+                            Opcode::FieldAddr,
+                            orig_alias,
+                            dp.offset.unwrap_or(0),
+                            new_alloc.0,
+                            0,
+                        ),
+                        orig_ty,
+                        ValueFact::Unknown,
+                    );
+                    prefix_insts.push(fa);
+                    func.alloc_inst(
+                        InstRec::new(
+                            Opcode::Cast,
+                            orig_alias,
+                            kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                            fa.0,
+                            0,
+                        ),
+                        dp.ty,
+                        ValueFact::Unknown,
+                    )
                 };
                 prefix_insts.push(new_dv);
                 remap.insert(old_dv, new_dv);
+            }
+            // Re-materialize any deferred pure escape wrappers (`MakeVariant`/`MakeAggregate`/`PackWords`)
+            // in topological def order inside `eb`.
+            for &wv in &deferred_order {
+                if !used_pre_wrappers.contains(&wv) {
+                    continue;
+                }
+                let wrec = func.inst(wv);
+                let wty = func.ty(wv);
+                let wfact = func.fact(wv);
+                let new_wv = match wrec.op {
+                    Opcode::MakeVariant | Opcode::MakeAggregate => {
+                        let ops: Vec<u32> = func
+                            .extra_slice(wrec.a, wrec.b)
+                            .iter()
+                            .map(|&raw| remap.get(&ValueId(raw)).map_or(raw, |nv| nv.0))
+                            .collect();
+                        let (s, l) = func.push_extra(&ops);
+                        func.alloc_inst(
+                            InstRec::new(wrec.op, wrec.alias, wrec.aux, s, l),
+                            wty,
+                            wfact,
+                        )
+                    }
+                    Opcode::PackWords => {
+                        let a = remap.get(&ValueId(wrec.a)).map_or(wrec.a, |nv| nv.0);
+                        let b = remap.get(&ValueId(wrec.b)).map_or(wrec.b, |nv| nv.0);
+                        func.alloc_inst(
+                            InstRec::new(Opcode::PackWords, wrec.alias, wrec.aux, a, b),
+                            wty,
+                            wfact,
+                        )
+                    }
+                    _ => continue,
+                };
+                prefix_insts.push(new_wv);
+                remap.insert(wv, new_wv);
             }
 
             // Rewrite uses inside `eb`'s dominated subtree.
@@ -1263,6 +1523,11 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         for (&dv, dp) in &derived {
             if !in_any_sink_subtree(dp.def_bb) {
                 func.mark_dead(dv);
+            }
+        }
+        for (&wv, &wbb) in &deferred_wrappers {
+            if !in_any_sink_subtree(wbb) {
+                func.mark_dead(wv);
             }
         }
         stats.sunk_allocs += 1;

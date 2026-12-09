@@ -555,6 +555,19 @@ pub fn allocate_registers_wimmer_with_ipra(
                         merge_callee(pr);
                     }
                 }
+                MInst::CallDirect {
+                    preserve_most: true,
+                    args,
+                    extra_rets,
+                    ..
+                } if is_cold_preserve_most => {
+                    for &pr_idx in SYSV_ARG_REGS.iter().take(args.len()) {
+                        merge_callee(PReg::from_u8(pr_idx));
+                    }
+                    for &(pr, _) in extra_rets {
+                        merge_callee(pr);
+                    }
+                }
                 MInst::Div { .. } | MInst::MulHi { .. } | MInst::MulWide { .. }
                     if is_cold_preserve_most =>
                 {

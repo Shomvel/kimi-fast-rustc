@@ -263,6 +263,7 @@ pub fn fused_forward_reduce(
     out.frozen_ref_params = input.frozen_ref_params;
     out.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
     out.semantic_loops = std::mem::take(&mut input.semantic_loops);
+    out.container_elem_info = input.container_elem_info;
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);

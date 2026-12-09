@@ -927,7 +927,10 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
         }
         Opcode::Field => {
             let brec = func.inst(ValueId(rec.a));
-            let base_lv = if (brec.op == Opcode::PackWords || brec.op == Opcode::MakeSlice)
+            let base_lv = if brec.op == Opcode::CheckedBinOp && rec.aux <= 1 {
+                eval_checked_binop_field_lattice(func, brec, rec.aux, vals)
+                    .unwrap_or_else(|| lattice_from_type(func, func.ty(v)))
+            } else if (brec.op == Opcode::PackWords || brec.op == Opcode::MakeSlice)
                 && rec.aux <= 1
             {
                 vals[if rec.aux == 0 { brec.a } else { brec.b } as usize]
@@ -999,6 +1002,13 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             }
         }
         Opcode::ExtractWord => {
+            let brec = func.inst(ValueId(rec.a));
+            if brec.op == Opcode::CheckedBinOp
+                && rec.aux <= 1
+                && let Some(lv) = eval_checked_binop_field_lattice(func, brec, rec.aux, vals)
+            {
+                return lv;
+            }
             if rec.aux == 0
                 && matches!(
                     func.types.shape(func.ty(ValueId(rec.a))),
@@ -1436,4 +1446,129 @@ fn lattice_from_type(func: &Function, ty: kfrc_body::TyId) -> LatticeVal {
         }
         _ => LatticeVal::Bottom,
     }
+}
+
+/// Evaluate `Field(CheckedBinOp, 0|1)` / `ExtractWord(CheckedBinOp, 0|1)` in the SCCP lattice:
+/// handles constant folding, algebraic identities (`+0`, `-0`, `x - x`, `*1`, `*0`), and
+/// unsigned range-proven overflow / non-overflow (`field 1 -> Const(0|1)`).
+fn eval_checked_binop_field_lattice(
+    func: &Function,
+    cb_rec: kfrc_cfg_ir::ir::InstRec,
+    field_idx: u32,
+    vals: &[LatticeVal],
+) -> Option<LatticeVal> {
+    if cb_rec.op != Opcode::CheckedBinOp || field_idx > 1 {
+        return None;
+    }
+    let l = vals[cb_rec.a as usize];
+    let r = vals[cb_rec.b as usize];
+    if l == LatticeVal::Top || r == LatticeVal::Top {
+        return Some(LatticeVal::Top);
+    }
+    let op = decode_binop(cb_rec.aux);
+    let (bits, ty_signed) = func.scalar_int_info(func.ty(ValueId(cb_rec.a)))?;
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    let signed = cb_rec.is_signed() || ty_signed;
+
+    if let (Some(lc), Some(rc)) = (l.as_const(), r.as_const())
+        && let Some((res, ovf)) =
+            kfrc_cfg_ir::eval::eval_checked_binop_typed(op, lc, rc, bits, signed)
+    {
+        return Some(LatticeVal::constant(if field_idx == 0 {
+            res
+        } else {
+            u64::from(ovf)
+        }));
+    }
+
+    match op {
+        BinaryOp::AddWithOverflow => {
+            if r.as_const() == Some(0) {
+                return Some(if field_idx == 0 { l } else { LatticeVal::constant(0) });
+            }
+            if l.as_const() == Some(0) {
+                return Some(if field_idx == 0 { r } else { LatticeVal::constant(0) });
+            }
+        }
+        BinaryOp::SubWithOverflow => {
+            if r.as_const() == Some(0) {
+                return Some(if field_idx == 0 { l } else { LatticeVal::constant(0) });
+            }
+            if cb_rec.a == cb_rec.b {
+                return Some(LatticeVal::constant(0));
+            }
+        }
+        BinaryOp::MulWithOverflow => {
+            if r.as_const() == Some(1) {
+                return Some(if field_idx == 0 { l } else { LatticeVal::constant(0) });
+            }
+            if l.as_const() == Some(1) {
+                return Some(if field_idx == 0 { r } else { LatticeVal::constant(0) });
+            }
+            if r.as_const() == Some(0) || l.as_const() == Some(0) {
+                return Some(LatticeVal::constant(0));
+            }
+        }
+        _ => return None,
+    }
+
+    if !signed {
+        let max_val = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let (_, _, lmin, lmax_raw) = unpack_bits_range(l);
+        let (_, _, rmin, rmax_raw) = unpack_bits_range(r);
+        let lmax = lmax_raw.min(max_val);
+        let rmax = rmax_raw.min(max_val);
+        if lmin <= lmax && rmin <= rmax {
+            match op {
+                BinaryOp::AddWithOverflow => {
+                    let sum_max = u128::from(lmax) + u128::from(rmax);
+                    let sum_min = u128::from(lmin) + u128::from(rmin);
+                    if sum_max <= u128::from(max_val) {
+                        return Some(if field_idx == 1 {
+                            LatticeVal::constant(0)
+                        } else {
+                            LatticeVal::range(sum_min as u64, sum_max as u64)
+                        });
+                    }
+                    if field_idx == 1 && sum_min > u128::from(max_val) {
+                        return Some(LatticeVal::constant(1));
+                    }
+                }
+                BinaryOp::SubWithOverflow => {
+                    if lmin >= rmax {
+                        return Some(if field_idx == 1 {
+                            LatticeVal::constant(0)
+                        } else {
+                            LatticeVal::range(lmin - rmax, lmax - rmin)
+                        });
+                    }
+                    if field_idx == 1 && lmax < rmin {
+                        return Some(LatticeVal::constant(1));
+                    }
+                }
+                BinaryOp::MulWithOverflow => {
+                    let prod_max = u128::from(lmax) * u128::from(rmax);
+                    let prod_min = u128::from(lmin) * u128::from(rmin);
+                    if prod_max <= u128::from(max_val) {
+                        return Some(if field_idx == 1 {
+                            LatticeVal::constant(0)
+                        } else {
+                            LatticeVal::range(prod_min as u64, prod_max as u64)
+                        });
+                    }
+                    if field_idx == 1 && prod_min > u128::from(max_val) {
+                        return Some(LatticeVal::constant(1));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }

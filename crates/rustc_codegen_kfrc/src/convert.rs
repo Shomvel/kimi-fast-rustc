@@ -173,6 +173,55 @@ fn convert_instance_inner<'tcx>(
         builder: BodyBuilder::new(symbol, abi, init_types),
     };
     converter.builder.set_cold(is_cold);
+    // Wave 3-B: Record exact `(elem_ty, elem_needs_drop)` on monomorphized `RawVec<T>` /
+    // `Vec<T>` / `String` methods so inlining type-erased `RawVecInner` helpers refines
+    // their conservative `GrowableBuf` `elem_needs_drop = true` with the caller's `T::needs_drop`.
+    {
+        let enclosing_path = tcx.def_path_str(instance.def_id());
+        if (enclosing_path.contains("alloc::vec::")
+            || enclosing_path.contains("alloc::raw_vec::")
+            || enclosing_path.contains("alloc::string::"))
+            && !enclosing_path.contains("RawVecInner")
+        {
+            let mut extract_container_elem = |mut t: Ty<'tcx>| -> Option<Ty<'tcx>> {
+                t = converter.monomorphize(t);
+                for _ in 0..3 {
+                    match *t.kind() {
+                        ty::Ref(_, inner, _) => t = inner,
+                        ty::Adt(adt_def, adt_args) => {
+                            let p = tcx.def_path_str(adt_def.did());
+                            if p == "alloc::string::String" {
+                                return Some(tcx.types.u8);
+                            }
+                            if p == "alloc::vec::Vec" || p == "alloc::raw_vec::RawVec" {
+                                return adt_args.types().next();
+                            }
+                            if p == "core::result::Result" || p == "core::option::Option" {
+                                if let Some(inner) = adt_args.types().next() {
+                                    t = inner;
+                                    continue;
+                                }
+                            }
+                            return None;
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            };
+            let mut elem_ty_opt = extract_container_elem(mir.local_decls[mir::RETURN_PLACE].ty);
+            if elem_ty_opt.is_none()
+                && let Some(arg0) = mir.local_decls.get(mir::Local::from_usize(1))
+            {
+                elem_ty_opt = extract_container_elem(arg0.ty);
+            }
+            if let Some(et) = elem_ty_opt {
+                let needs_drop = et.needs_drop(tcx, TypingEnv::fully_monomorphized());
+                let tid = converter.ty(et);
+                converter.builder.set_container_elem_info(Some((tid, needs_drop)));
+            }
+        }
+    }
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
     let ret = converter.builder.add_local(LocalDecl {
         ty: ret_ty,

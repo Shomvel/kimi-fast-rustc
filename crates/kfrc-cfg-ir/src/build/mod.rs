@@ -73,6 +73,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         body.types.clone(),
     );
     func.data_objects = body.data_objects.clone();
+    func.container_elem_info = body.container_elem_info;
 
     let usize_ty = func.types.intern_shape(TypeShape::Int {
         width: kfrc_body::IntegerWidth::Pointer,
