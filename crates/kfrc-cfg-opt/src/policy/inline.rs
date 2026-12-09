@@ -297,13 +297,22 @@ impl InlinePolicy {
         // #5. Stack frame bytes & live `AliasDomain` slot guardrail
         let (caller_live_slots, caller_slot_bytes) = live_slot_stats(caller);
         let is_always_inline = callees.is_always_inline(callee_sym);
+        let caller_has_tf = callees.caller_has_target_features(&caller.symbol);
         let tiny_always_exemption = is_always_inline
             && summary.slot_count <= TINY_ALWAYS_INLINE_MAX_SLOTS
             && summary.slot_bytes <= TINY_ALWAYS_INLINE_MAX_SLOT_BYTES;
+        // `#[target_feature]` callers inlining `#[inline(always)]` SIMD wrappers (e.g.
+        // `aho-corasick::Slim::candidate`, `Mask::members4`, `httparse` AVX2 helpers) carry
+        // transient un-SROA'd vector MIR temporaries that SROA promotes to Bank-1 registers
+        // immediately after inlining; refusing to inline them leaves non-AVX2 helpers calling
+        // `_mm256_*` out-of-line on every 32-byte chunk (10x slowdown).
+        let tf_simd_exemption =
+            caller_has_tf && is_always_inline && summary.slot_bytes <= 2048;
         let combined_bytes = caller_slot_bytes.saturating_add(summary.slot_bytes);
         if summary.slot_bytes > 0
             && combined_bytes > MAX_INLINED_FRAME_BYTES
             && !tiny_always_exemption
+            && !(tf_simd_exemption && combined_bytes <= 8192)
         {
             return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
         }
@@ -311,6 +320,7 @@ impl InlinePolicy {
         if summary.slot_count > 0
             && combined_slots > MAX_INLINED_LIVE_SLOTS
             && !tiny_always_exemption
+            && !tf_simd_exemption
         {
             return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
         }
