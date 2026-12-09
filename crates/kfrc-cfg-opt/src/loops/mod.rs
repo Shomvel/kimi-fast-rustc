@@ -61,6 +61,7 @@ pub struct LoopOptStats {
     pub guardless_vectorizable_loops: u32,
     pub heap_elided_to_stack: u32,
     pub perceus_reuses: u32,
+    pub loop_perceus_hoisted: u32,
 }
 
 /// Callee-aware hot-loop and heap-elision passes using interprocedural `fnattr`
@@ -82,6 +83,16 @@ pub fn optimize_loops_and_heap_with_callees(
         if !env.is_disabled("heap2stack") {
             run_heap_to_stack_elision(func, &mut stats);
             env.post_pass(func, "heap2stack");
+        }
+        if func.has_loops && !env.is_disabled("loop_perceus") {
+            let lp = heap_opt::run_loop_carried_perceus(func, callees);
+            if lp > 0 {
+                stats.loop_perceus_hoisted += lp;
+                if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(func) {
+                    panic!("verify post-loop_perceus `{}` failed: {e}", func.symbol);
+                }
+                env.post_pass(func, "loop_perceus");
+            }
         }
     }
 
@@ -234,8 +245,10 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                     }
                 }
                 Opcode::HeapAlloc => {
-                    // L46: Never reuse dirty freed memory for `__rust_alloc_zeroed` (`aux == 1`)!
-                    if rec.aux == 1 {
+                    // L46 + Backend v3 M4: Never reuse dirty freed memory for zeroed allocations
+                    // or non-elidable custom allocators!
+                    let decl = func.heap_alloc_decl(rec.aux);
+                    if decl.zeroed || !decl.elidable_std_alloc {
                         continue;
                     }
                     let size_val = ValueId(rec.a);
@@ -278,12 +291,16 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
     for (bi, block) in func.blocks.iter().enumerate() {
         for &v in &block.insts {
             let rec = func.inst(v);
-            // L46 + B2 (`rust-semantics.md`): Skip `aux == 1` (`__rust_alloc_zeroed`) unless
-            // zero-initialized, and cap heap-to-stack promotion to small constant sizes (`<= 256B`)
-            // and valid alignments (`<= 64`, power of two) to prevent stack overflow!
+            // L46 + B2 + Backend v3 M4 S1: Check `HeapAllocDecl` (`elidable_std_alloc && !zeroed`)
+            // and cap heap-to-stack promotion to small constant sizes (`<= 256B`) and valid
+            // alignments (`<= 64`, power of two) to prevent stack overflow!
+            let decl = if rec.op == Opcode::HeapAlloc {
+                Some(func.heap_alloc_decl(rec.aux))
+            } else {
+                None
+            };
             if !rec.is_dead()
-                && rec.op == Opcode::HeapAlloc
-                && rec.aux == 0
+                && decl.is_some_and(|d| d.elidable_std_alloc && !d.zeroed)
                 && let (Some(sz), Some(al)) =
                     (const_u64(func, ValueId(rec.a)), const_u64(func, ValueId(rec.b)))
                 && sz > 0

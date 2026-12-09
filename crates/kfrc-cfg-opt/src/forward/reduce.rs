@@ -1495,6 +1495,81 @@ pub(super) fn reduce_single_inst(
                 stats.constants_folded += 1;
                 return if cv != 0 { t } else { e };
             }
+            // Collapse Rust `NonNull::new(raw)` niche select:
+            // 1. `Select(Ne(x, 0), x, 0) -> x` and `Select(Eq(x, 0), 0, x) -> x`.
+            // 2. Direct truthy condition `Select(c, t, 0) -> t` when `c` and `t` strip through
+            //    width-preserving `Copy`/`Cast(PtrToPtr|Transmute)` to the exact same value `x`
+            //    (e.g. `v13 = PtrToPtr(v12); v14 = Transmute(v12); select(v14, v13, 0) -> v13`)!
+            let strip_ptr_copy = |mut v: ValueId| -> ValueId {
+                for _ in 0..4 {
+                    let r = out.inst(v);
+                    if r.is_dead() {
+                        break;
+                    }
+                    if r.op == Opcode::Copy
+                        || (r.op == Opcode::Cast
+                            && matches!(
+                                decode_cast(r.aux),
+                                CastKind::PtrToPtr | CastKind::Transmute
+                            )
+                            && out.same_bank_and_scalar_width(out.ty(v), out.ty(ValueId(r.a))))
+                    {
+                        v = ValueId(r.a);
+                    } else {
+                        break;
+                    }
+                }
+                v
+            };
+            if const_scalar_of(out, e) == Some(0)
+                && strip_ptr_copy(c) == strip_ptr_copy(t)
+                && out.same_bank_and_scalar_width(ty, out.ty(t))
+            {
+                stats.constants_folded += 1;
+                if out.ty(t) == ty {
+                    return t;
+                }
+                let nrec = InstRec::new(
+                    Opcode::Cast,
+                    out.inst(t).alias,
+                    kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
+                    t.0,
+                    0,
+                );
+                return out.append_inst(bb, nrec, ty, out.fact(t));
+            }
+            let crec = out.inst(c);
+            if !crec.is_dead() && crec.op == Opcode::BinOp {
+                let bop = decode_binop(crec.aux);
+                let ca = ValueId(crec.a);
+                let cb = ValueId(crec.b);
+                let compared_to_zero = if const_scalar_of(out, cb) == Some(0) {
+                    Some(ca)
+                } else if const_scalar_of(out, ca) == Some(0) {
+                    Some(cb)
+                } else {
+                    None
+                };
+                if let Some(x) = compared_to_zero {
+                    let rx = strip_ptr_copy(x);
+                    if bop == BinaryOp::Ne
+                        && strip_ptr_copy(t) == rx
+                        && const_scalar_of(out, e) == Some(0)
+                        && out.same_bank_and_scalar_width(ty, out.ty(t))
+                    {
+                        stats.constants_folded += 1;
+                        return t;
+                    }
+                    if bop == BinaryOp::Eq
+                        && strip_ptr_copy(e) == rx
+                        && const_scalar_of(out, t) == Some(0)
+                        && out.same_bank_and_scalar_width(ty, out.ty(e))
+                    {
+                        stats.constants_folded += 1;
+                        return e;
+                    }
+                }
+            }
             // Fold `Select(bool_c, 1, 0) -> bool_c` and `Select(bool_c, 0, 1) -> !bool_c`!
             // L3: Require scalar integer/bool result type (never Cast(IntToInt) to Float!)
             // and never invert IEEE-754 float comparisons (NaN breaks `!(a < b) == (a >= b)`).
@@ -2361,6 +2436,24 @@ pub(super) fn reduce_single_inst(
                     } else {
                         None
                     };
+                    // Rust 1.94+ allocator unstable-shim marker is an empty `ret` function emitted
+                    // by `allocator.rs` before `__rust_alloc`; folding it away matches LLVM's
+                    // inlining of the empty `ret` and removes spurious call barriers in PEA/loops.
+                    if mapped.is_empty()
+                        && (callee.symbol == "__rust_no_alloc_shim_is_unstable_v2"
+                            || callee
+                                .symbol
+                                .ends_with("___rust_no_alloc_shim_is_unstable_v2"))
+                    {
+                        stats.constants_folded += 1;
+                        let cid = out.add_const(ConstData::ZeroSized);
+                        return out.append_inst(
+                            bb,
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                            ty,
+                            ValueFact::Unknown,
+                        );
+                    }
                     if let Some(s) = summary {
                         // Stage 3 ③ (Blueprint §4.1 ③ / ④): Interprocedural pure constant-return,
                         // identity passthrough, and parameter-relation `FastExitRule` call elision!

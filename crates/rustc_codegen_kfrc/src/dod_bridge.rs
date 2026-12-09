@@ -212,6 +212,23 @@ pub(crate) fn apply_dod_hints(func: &mut Function, hints: &DodFunctionHints) {
             }
         }
     }
+    // Pillar 3: Zero-copy BorrowckSemanticFacts (`owned_move_params`, `frozen_ref_params`,
+    // bit-identical 1-byte `AliasDomain(u8)` table) -> feeds Phase 1 PEA & Loop Perceus.
+    func.owned_move_params |= hints.owned_move_param_mask;
+    func.frozen_ref_params |= hints.frozen_ref_param_mask;
+    if !hints.local_alias_domains.is_empty() {
+        func.local_alias_domains = hints.local_alias_domains.clone();
+    }
+    if hints.frozen_ref_param_mask != 0 {
+        for (pi, &pv) in func.param_values.iter().take(64).enumerate() {
+            if (hints.frozen_ref_param_mask & (1u64 << pi)) != 0
+                && pv.index() < func.inst_table.len()
+                && func.inst_table.get(pv).alias.is_shared_unknown()
+            {
+                func.inst_table.get_mut(pv).alias = kfrc_cfg::alias::AliasDomain::frozen(pi as u32);
+            }
+        }
+    }
     if hints.param_non_null_mask != 0 || hints.param_non_zero_mask != 0 {
         for (pi, &pv) in func.param_values.iter().take(64).enumerate() {
             if pv.index() < func.inst_table.len()

@@ -8,6 +8,7 @@ pub fn next_graph_id() -> u64 {
     NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+pub use kfrc_body::{HeapAllocDecl, HeapAllocKind};
 use kfrc_body::{
     AsmOptions, AsmRegSpec, AsmTemplatePiece, CastKind, DataObject, FunctionAbi, IntegerIntrinsic,
     RecordedTypes, TyId, TypeOracle, TypeShape,
@@ -336,6 +337,17 @@ pub struct Function {
     pub symbols: Vec<String>,
     pub data_objects: Vec<DataObject>,
     pub inline_asms: Vec<InlineAsmDecl>,
+    /// Semantic heap allocation side-table indexed by `Opcode::HeapAlloc`'s `rec.aux`
+    /// (Backend v3 M4 / `mir-heap-pea.md` §2.1; indices `0` and `1` remain reserved for legacy
+    /// non-zeroed/zeroed sites without explicit metadata).
+    pub heap_allocs: Vec<HeapAllocDecl>,
+    /// Pillar 3 (`BorrowckSemanticFacts`): bitmask of entry parameters moved by value with
+    /// unique ownership (feeds Phase 1 PEA & Loop-Carried Perceus).
+    pub owned_move_params: u64,
+    /// Pillar 3 (`BorrowckSemanticFacts`): bitmask of entry parameters proven `&T` (`T: Freeze`).
+    pub frozen_ref_params: u64,
+    /// Pillar 3 (`BorrowckSemanticFacts`): bit-identical 1-byte `AliasDomain(u8)` hints per MIR local.
+    pub local_alias_domains: Vec<u8>,
 
     /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
     pub has_loops: bool,
@@ -436,6 +448,10 @@ impl Function {
             symbols: Vec::new(),
             data_objects: Vec::new(),
             inline_asms: Vec::new(),
+            heap_allocs: Vec::new(),
+            owned_move_params: 0,
+            frozen_ref_params: 0,
+            local_alias_domains: Vec::new(),
             has_loops: false,
             compile_tier: CompileTier::Tier1Warm,
             is_nounwind: false,
@@ -703,6 +719,29 @@ impl Function {
         self.blocks.push(BlockData::new());
         self.bump_cfg_epoch();
         id
+    }
+
+    /// Register semantic metadata for a `HeapAlloc` site and return its `rec.aux` ID (`>= 2`).
+    ///
+    /// Indices `0` and `1` are pre-seeded with legacy `(zeroed=false)` and `(zeroed=true)`
+    /// descriptors so unmigrated synthetic IR with `aux == 0 | 1` stays 100% compatible.
+    pub fn add_heap_alloc(&mut self, decl: HeapAllocDecl) -> u32 {
+        if self.heap_allocs.is_empty() {
+            self.heap_allocs.push(HeapAllocDecl::legacy(false));
+            self.heap_allocs.push(HeapAllocDecl::legacy(true));
+        }
+        let id = self.heap_allocs.len() as u32;
+        self.heap_allocs.push(decl);
+        id
+    }
+
+    /// Resolve the `HeapAllocDecl` for an `Opcode::HeapAlloc` instruction's `rec.aux`.
+    #[inline]
+    pub fn heap_alloc_decl(&self, aux: u32) -> HeapAllocDecl {
+        self.heap_allocs
+            .get(aux as usize)
+            .copied()
+            .unwrap_or_else(|| HeapAllocDecl::legacy(aux == 1))
     }
 
     #[inline]

@@ -1125,8 +1125,8 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
         f_small
             .insts()
             .iter()
-            .any(|r| !r.is_dead() && r.op == Opcode::HeapAlloc && r.aux == 0),
-        "B2: Callee::Function __rust_alloc must lower to Opcode::HeapAlloc(aux=0)"
+            .any(|r| !r.is_dead() && r.op == Opcode::HeapAlloc && !f_small.heap_alloc_decl(r.aux).zeroed),
+        "B2: Callee::Function __rust_alloc must lower to non-zeroed Opcode::HeapAlloc"
     );
     let (opt_small, _stats_small) = optimize_function(f_small, &NoCallees, OptConfig::default());
     assert!(
@@ -1152,9 +1152,9 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
         .insts()
         .iter()
         .enumerate()
-        .find(|(_, r)| !r.is_dead() && r.op == Opcode::HeapAlloc && r.aux == 1)
+        .find(|(_, r)| !r.is_dead() && r.op == Opcode::HeapAlloc && f_zeroed.heap_alloc_decl(r.aux).zeroed)
         .map(|(i, _)| ValueId(i as u32))
-        .expect("B2: __rust_alloc_zeroed must lower to HeapAlloc(aux=1)");
+        .expect("B2: __rust_alloc_zeroed must lower to zeroed HeapAlloc");
     assert_eq!(
         f_zeroed.fact(alloc_v),
         ValueFact::Unknown,

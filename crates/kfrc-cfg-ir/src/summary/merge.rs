@@ -440,9 +440,22 @@ impl<'a> CanonView<'a> {
                     | Opcode::IndexAddr
                     | Opcode::Store
                     | Opcode::BoundsCheck
-                    | Opcode::HeapAlloc
                     | Opcode::VecBinOp => {
                         rec.aux.hash(&mut h);
+                        self.id_map[rec.a as usize].hash(&mut h);
+                        self.id_map[rec.b as usize].hash(&mut h);
+                    }
+                    Opcode::HeapAlloc => {
+                        let decl = f.heap_alloc_decl(rec.aux);
+                        let sym = decl.alloc_sym.and_then(|s| f.symbols.get(s as usize));
+                        (
+                            decl.kind,
+                            decl.zeroed,
+                            decl.elem_needs_drop,
+                            decl.elidable_std_alloc,
+                            sym,
+                        )
+                            .hash(&mut h);
                         self.id_map[rec.a as usize].hash(&mut h);
                         self.id_map[rec.b as usize].hash(&mut h);
                     }
@@ -727,9 +740,24 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 | Opcode::IndexAddr
                 | Opcode::Store
                 | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
                 | Opcode::VecBinOp => {
                     if ra.aux != rb.aux
+                        || a.id_map[ra.a as usize] != b.id_map[rb.a as usize]
+                        || a.id_map[ra.b as usize] != b.id_map[rb.b as usize]
+                    {
+                        return None;
+                    }
+                }
+                Opcode::HeapAlloc => {
+                    let da = fa.heap_alloc_decl(ra.aux);
+                    let db = fb.heap_alloc_decl(rb.aux);
+                    let sa = da.alloc_sym.and_then(|s| fa.symbols.get(s as usize));
+                    let sb = db.alloc_sym.and_then(|s| fb.symbols.get(s as usize));
+                    if da.kind != db.kind
+                        || da.zeroed != db.zeroed
+                        || da.elem_needs_drop != db.elem_needs_drop
+                        || da.elidable_std_alloc != db.elidable_std_alloc
+                        || sa != sb
                         || a.id_map[ra.a as usize] != b.id_map[rb.a as usize]
                         || a.id_map[ra.b as usize] != b.id_map[rb.b as usize]
                     {

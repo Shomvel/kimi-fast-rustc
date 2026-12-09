@@ -197,8 +197,15 @@ fn test_hot_loop_quartet_bce_licm_perceus_heap_elision_and_guardless_simd() {
     assert_eq!(unopt_h.stats.heap_allocs_executed, 2);
 
     let (opt_h, hstats) = optimize_function(hf, &NoCallees, OptConfig::default());
-    assert_eq!(hstats.loops.perceus_reuses, 1);
-    assert_eq!(hstats.loops.heap_elided_to_stack, 1);
+    // Backend v3 M4 Phase 1 PEA scalarizes both non-escaping allocations directly into SSA
+    // registers before Phase 2; fallback Phase 2 Perceus + heap2stack handles remaining cases.
+    assert!(
+        hstats.pea.scalarized + hstats.pea.stack_promoted >= 2
+            || (hstats.loops.perceus_reuses == 1 && hstats.loops.heap_elided_to_stack == 1),
+        "expected PEA or Perceus+heap2stack to eliminate both allocations, got pea={:?} loops={:?}",
+        hstats.pea,
+        hstats.loops
+    );
     let opt_eval_h = eval_function(&opt_h, &[EvalValue::Scalar(12345)], &HashMap::default()).unwrap();
     assert_eq!(opt_eval_h.value, EvalValue::Scalar(12345));
     // ZERO heap allocations at runtime!

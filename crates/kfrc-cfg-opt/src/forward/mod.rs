@@ -258,6 +258,10 @@ pub fn fused_forward_reduce(
     out.symbols = std::mem::take(&mut input.symbols);
     out.indirect_abis = std::mem::take(&mut input.indirect_abis);
     out.inline_asms = std::mem::take(&mut input.inline_asms);
+    out.heap_allocs = std::mem::take(&mut input.heap_allocs);
+    out.owned_move_params = input.owned_move_params;
+    out.frozen_ref_params = input.frozen_ref_params;
+    out.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);

@@ -229,3 +229,49 @@ impl fmt::Display for TypeDisplay<'_> {
         }
     }
 }
+
+/// High-level semantic category for `Opcode::HeapAlloc` (Backend v3 M4 / `mir-heap-pea.md` §2.1).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HeapAllocKind {
+    /// Fixed-size single-object allocation (`Box::new` / `LangItem::ExchangeMalloc`).
+    BoxedObject = 0,
+    /// Growable container backing buffer (`RawVec` / `Vec` / `String`).
+    GrowableBuf = 1,
+    /// Generic raw byte allocation (`__rust_alloc` / `__rust_alloc_zeroed`).
+    #[default]
+    RawBytes = 2,
+}
+
+/// Side-table metadata for one `Opcode::HeapAlloc` site stored in `Function::heap_allocs`,
+/// replacing the legacy `rec.aux == 1` zeroed magic number while preserving 16B `InstRec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeapAllocDecl {
+    pub kind: HeapAllocKind,
+    /// Known pointee / element type (`T` for `Box<T>` or `RawVec<T>`), or `None` if erased.
+    pub elem_ty: Option<TyId>,
+    /// Whether the allocator must zero-initialize the memory (`__rust_alloc_zeroed`).
+    pub zeroed: bool,
+    /// Whether elements require running `Drop` (gates Loop-Carried Perceus soundness S3).
+    pub elem_needs_drop: bool,
+    /// Whether this site satisfies Rust's standard elidable allocator contract (`allockind("alloc")`).
+    pub elidable_std_alloc: bool,
+    /// Original allocator symbol index in `Function::symbols` (for v0-mangled Rust 1.94+ shims
+    /// such as `_RNvCs...7___rustc12___rust_alloc`), or `None` for bare `__rust_alloc[_zeroed]`.
+    pub alloc_sym: Option<u32>,
+}
+
+impl HeapAllocDecl {
+    /// Conservative legacy declaration for `rec.aux == 0` (non-zeroed) or `1` (zeroed).
+    #[inline]
+    pub const fn legacy(zeroed: bool) -> Self {
+        Self {
+            kind: HeapAllocKind::RawBytes,
+            elem_ty: None,
+            zeroed,
+            elem_needs_drop: false,
+            elidable_std_alloc: true,
+            alloc_sym: None,
+        }
+    }
+}

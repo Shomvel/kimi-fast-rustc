@@ -316,6 +316,10 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     output.callees = std::mem::take(&mut input.callees);
     output.indirect_abis = std::mem::take(&mut input.indirect_abis);
     output.inline_asms = std::mem::take(&mut input.inline_asms);
+    output.heap_allocs = std::mem::take(&mut input.heap_allocs);
+    output.owned_move_params = input.owned_move_params;
+    output.frozen_ref_params = input.frozen_ref_params;
+    output.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
     output.intrinsics = std::mem::take(&mut input.intrinsics);
     output.data_objects = std::mem::take(&mut input.data_objects);
     output.deref_args = std::mem::take(&mut input.deref_args);

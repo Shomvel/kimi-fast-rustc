@@ -800,6 +800,52 @@ pub(super) fn reduce_inlined_inst(
                 callee.fact(cv),
             );
         }
+        Opcode::HeapAlloc => {
+            let mut decl = callee.heap_alloc_decl(rec.aux);
+            if let Some(et) = decl.elem_ty {
+                decl.elem_ty = Some(remap_ty(callee, out, ty_cache, et));
+            }
+            if let Some(sid) = decl.alloc_sym {
+                if let Some(sym_name) = callee.symbols.get(sid as usize) {
+                    decl.alloc_sym = Some(out.intern_symbol(sym_name).0);
+                }
+            }
+            let new_aux = if rec.aux >= 2 || decl.elem_ty.is_some() || decl.alloc_sym.is_some() {
+                out.add_heap_alloc(decl)
+            } else {
+                rec.aux
+            };
+            let mapped_sz = resolve_val(cmap, ValueId(rec.a));
+            let mapped_al = resolve_val(cmap, ValueId(rec.b));
+            return out.append_inst(
+                bb,
+                InstRec::new(Opcode::HeapAlloc, mapped_alias, new_aux, mapped_sz.0, mapped_al.0),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
+        Opcode::HeapFree => {
+            let new_aux = if rec.aux >= 1 {
+                callee
+                    .symbols
+                    .get((rec.aux - 1) as usize)
+                    .map_or(0, |s| out.intern_symbol(s).0 + 1)
+            } else {
+                0
+            };
+            let mapped_ops: Vec<u32> = callee
+                .extra_slice(rec.a, rec.b)
+                .iter()
+                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
+                .collect();
+            let (s, l) = out.push_extra(&mapped_ops);
+            return out.append_inst(
+                bb,
+                InstRec::new(Opcode::HeapFree, mapped_alias, new_aux, s, l),
+                mapped_ty,
+                callee.fact(cv),
+            );
+        }
         Opcode::InlineAsm => {
             let asm_decl = callee.inline_asms[rec.aux as usize].clone();
             let new_asm_idx = out.inline_asms.len() as u32;
