@@ -521,8 +521,9 @@ pub fn simd_legality(
             | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpGtU16 | CmpGtU32 | CmpLtU8
             | CmpLtU16 | CmpLtU32 | MinU8 | MaxU8 | MinS8 | MaxS8 | Bitmask8 | Bitmask16
             | Bitmask32 | Bitmask64 | PsadBw | PmaddWd | Shl32 | Splat8 | Splat16 | Splat32
-            | Splat64 | ShrU16Imm(_) | Shl16Imm(_) | ShrU32Imm(_) | ShrU64Imm(_) | PackSsDw
-            | PackSsWb | PackUsWb => true,
+            | Splat64 | ShrU16Imm(_) | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_)
+            | Shl64Imm(_) | PackSsDw | PackSsWb | PackUsWb | Pshufd(_) | Pslldq(_) | Psrldq(_)
+            | PunpcklQdq | PunpckhQdq | ScalarToVecZero | ExtractLane0 => true,
             // SSSE3
             Pshufb | PmaddUbSw | Palignr(_) => tf.has_ssse3(),
             // SSE4.1
@@ -537,7 +538,7 @@ pub fn simd_legality(
             Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1
             | Sha256Msg2 => tf.has_sha(),
             // 256-bit only
-            Perm2x128(_) => false,
+            Perm2x128(_) | Insert128(_) | Extract128(_) | ZeroExt128To256 => false,
         }
     };
 
@@ -554,7 +555,9 @@ pub fn simd_legality(
             | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8 | CmpGtS16 | CmpGtS32
             | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpLtU8 | MinU8 | MaxU8 | MinS8 | MaxS8
             | Pshufb | Bitmask8 | Splat8 | Palignr(_) | Perm2x128(_) | ShrU16Imm(_)
-            | Shl16Imm(_) | ShrU32Imm(_) | ShrU64Imm(_) => true,
+            | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | Pshufd(_)
+            | Pslldq(_) | Psrldq(_) | PunpcklQdq | PunpckhQdq | ExtractLane0 | Insert128(_)
+            | Extract128(_) | ZeroExt128To256 => true,
             // 256-bit VPCLMULQDQ explicitly requires `vpclmulqdq` (NOT implied by avx2+pclmulqdq!).
             Pclmul00 | Pclmul01 | Pclmul10 | Pclmul11 => tf.has_vpclmulqdq(),
             // Not natively encoded at 256-bit in `encode.rs`: must split to 128-bit or reject.
@@ -562,7 +565,8 @@ pub fn simd_legality(
             | PsadBw | PmaddUbSw | PmaddWd | Shl32 | Splat16 | Splat32 | Splat64 | Sha1NextE
             | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1 | Sha256Msg2
             | AesImc | AesEnc | AesEncLast | AesDec | AesDecLast | AesKeygenAssist(_)
-            | VcvtPh2Ps | VcvtPs2Ph(_) | PackSsDw | PackSsWb | PackUsWb | PackUsDw => false,
+            | VcvtPh2Ps | VcvtPs2Ph(_) | PackSsDw | PackSsWb | PackUsWb | PackUsDw
+            | ScalarToVecZero => false,
         }
     };
 

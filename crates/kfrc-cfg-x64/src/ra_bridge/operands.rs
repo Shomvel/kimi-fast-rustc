@@ -132,6 +132,7 @@ pub(super) fn push_inst_operands(
             (0, NO_CLOBBER)
         }
         MInst::Mov32 { dst, src }
+        | MInst::Movsx { dst, src, .. }
         | MInst::UnaryNeg { dst, src, .. }
         | MInst::UnaryNot { dst, src, .. }
         | MInst::BitOp { dst, src, .. }
@@ -713,6 +714,7 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
     match inst {
         MInst::Mov { dst, src }
         | MInst::Mov32 { dst, src }
+        | MInst::Movsx { dst, src, .. }
         | MInst::UnaryNeg { dst, src, .. }
         | MInst::UnaryNot { dst, src, .. }
         | MInst::BitOp { dst, src, .. }
@@ -1131,6 +1133,7 @@ pub(super) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
     match inst {
         MInst::Mov { src, .. }
         | MInst::Mov32 { src, .. }
+        | MInst::Movsx { src, .. }
         | MInst::UnaryNeg { src, .. }
         | MInst::UnaryNot { src, .. }
         | MInst::BitOp { src, .. }
@@ -1265,6 +1268,7 @@ pub(super) fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::SlotAddr { dst, .. }
         | MInst::Mov { dst, .. }
         | MInst::Mov32 { dst, .. }
+        | MInst::Movsx { dst, .. }
         | MInst::UnaryNeg { dst, .. }
         | MInst::UnaryNot { dst, .. }
         | MInst::AluRR { dst, .. }

@@ -78,6 +78,17 @@ pub(super) fn emit_minst(
                     // Always emit `mov r32, r32` even when `d == s` so upper 32 bits are zero-extended!
                     emit_mov_rr_w(bytes, false, d, s);
                 }
+                MInst::Movsx { dst, src, src_bits } => {
+                    let d = phys(*dst) as u8;
+                    let s = phys(*src) as u8;
+                    emit_rex(bytes, true, d, 0, s);
+                    match *src_bits {
+                        8 => bytes.extend_from_slice(&[0x0F, 0xBE]),
+                        16 => bytes.extend_from_slice(&[0x0F, 0xBF]),
+                        _ => bytes.push(0x63), // 32-bit `movslq` (`MOVSXD r64, r/m32`)
+                    }
+                    bytes.push(0xC0 | ((d & 7) << 3) | (s & 7));
+                }
                 MInst::AluRR {
                     op,
                     dst,

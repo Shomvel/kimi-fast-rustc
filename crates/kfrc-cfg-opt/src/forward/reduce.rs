@@ -1623,6 +1623,43 @@ pub(super) fn reduce_single_inst(
                     return emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats);
                 }
             }
+            // Stage 2c: Vector-to-scalar Lane-0 forwarding (`Store(Vec128/Vec256) -> Load(scalar at +0)`).
+            // Eliminates XMM -> stack -> GPR/float STLF stalls (e.g. `half` F16C transmute extract).
+            let is_extractable_scalar = out
+                .scalar_int_info(ty)
+                .is_some_and(|(bits, _)| bits <= 64)
+                || matches!(out.types.shape(ty), TypeShape::Float { bits: 32 | 64 });
+            if is_extractable_scalar {
+                let has_avx2 = out.target_features.has_avx2();
+                if let Some(cval) = mem_cache.iter().find_map(|(ckey, cached)| {
+                    (ckey.base == norm_base
+                        && ckey.offset == norm_off
+                        && match out.vec_width_bits(out.ty(cached.val)) {
+                            Some(128) => true,
+                            Some(256) => has_avx2,
+                            _ => false,
+                        })
+                    .then_some(cached.val)
+                }) {
+                    stats.loads_forwarded += 1;
+                    let crec = out.inst(cval);
+                    if crec.op == Opcode::VecUnary
+                        && kfrc_cfg_ir::ir::decode_simd_op(crec.aux)
+                            == kfrc_body::Simd128Op::ScalarToVecZero
+                        && out.ty(ValueId(crec.a)) == ty
+                    {
+                        return ValueId(crec.a);
+                    }
+                    let nrec = InstRec::new(
+                        Opcode::VecUnary,
+                        AliasDomain::NONE,
+                        kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::ExtractLane0),
+                        cval.0,
+                        0,
+                    );
+                    return emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats);
+                }
+            }
             // Sub-word & width-combining load forwarding (little-endian x86-64):
             // 1) Extract narrow scalar (`1/2/4`B) from wider cached constant OR non-constant scalar
             //    store at the same normalized base (with zero-cost unpacking of `lo32 | (hi32 << 32)`!).
@@ -2022,6 +2059,48 @@ pub(super) fn reduce_single_inst(
         Opcode::VecUnary => {
             let mut src = resolve_val(val_map, ValueId(rec.a));
             let sop = kfrc_cfg_ir::ir::decode_simd_op(rec.aux);
+            if sop == kfrc_body::Simd128Op::ExtractLane0 {
+                let srec = out.inst(src);
+                if srec.op == Opcode::VecUnary
+                    && kfrc_cfg_ir::ir::decode_simd_op(srec.aux)
+                        == kfrc_body::Simd128Op::ScalarToVecZero
+                    && out.ty(ValueId(srec.a)) == ty
+                {
+                    stats.constants_folded += 1;
+                    return ValueId(srec.a);
+                }
+                if srec.op == Opcode::Const {
+                    match out.consts.get(srec.aux as usize) {
+                        Some(ConstData::VecZero) => {
+                            stats.constants_folded += 1;
+                            return emit_const_scalar(out, bb, 0, ty, gvn);
+                        }
+                        Some(&ConstData::Scalar(c))
+                            if out.scalar_int_info(ty).is_some_and(|(b, _)| b <= 64) =>
+                        {
+                            let (bits, _) = out.scalar_int_info(ty).unwrap();
+                            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                            stats.constants_folded += 1;
+                            return emit_const_scalar(out, bb, (c as u64) & mask, ty, gvn);
+                        }
+                        _ => {}
+                    }
+                }
+            } else if sop == kfrc_body::Simd128Op::ScalarToVecZero {
+                let srec = out.inst(src);
+                if srec.op == Opcode::Const
+                    && matches!(out.consts.get(srec.aux as usize), Some(ConstData::Scalar(0)))
+                {
+                    let zcid = out.add_const(ConstData::VecZero);
+                    stats.constants_folded += 1;
+                    return out.append_inst(
+                        bb,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
+                        ty,
+                        ValueFact::Unknown,
+                    );
+                }
+            }
             // Algebraic fold (all widths 128/256/512): `Bitmask8(CmpLtS8(x, 0))` /
             // `Bitmask8(CmpGtS8(0, x))` -> `Bitmask8(x)`!
             if sop == kfrc_body::Simd128Op::Bitmask8 {

@@ -142,6 +142,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             MInst::MovImm { .. }
             | MInst::Mov { .. }
             | MInst::Mov32 { .. }
+            | MInst::Movsx { .. }
             | MInst::AluRR { .. }
             | MInst::AluRI { .. }
             | MInst::UnaryNeg { .. }

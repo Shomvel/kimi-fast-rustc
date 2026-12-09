@@ -259,6 +259,8 @@ pub enum MInst {
     Mov { dst: Reg, src: Reg },
     /// Compact 32-bit zero-extending register move (`movl r32, r32`, 2B vs 3B `movq`).
     Mov32 { dst: Reg, src: Reg },
+    /// Hardware sign-extending register move (`movsbq`/`movswq`/`movslq` for `src_bits` in `8|16|32`).
+    Movsx { dst: Reg, src: Reg, src_bits: u8 },
     AluRR { op: AluOp, dst: Reg, lhs: Reg, rhs: Reg, is_32: bool },
     AluRI { op: AluOp, dst: Reg, lhs: Reg, imm: i32, is_32: bool },
     UnaryNeg { dst: Reg, src: Reg, is_32: bool },
@@ -593,6 +595,7 @@ impl MInst {
             | Self::Trap => {}
             Self::Mov { src, .. }
             | Self::Mov32 { src, .. }
+            | Self::Movsx { src, .. }
             | Self::UnaryNeg { src, .. }
             | Self::UnaryNot { src, .. }
             | Self::MovToXmm { src, .. }
@@ -727,6 +730,7 @@ impl MInst {
             | Self::SlotAddr { dst, .. }
             | Self::Mov { dst, .. }
             | Self::Mov32 { dst, .. }
+            | Self::Movsx { dst, .. }
             | Self::UnaryNeg { dst, .. }
             | Self::UnaryNot { dst, .. }
             | Self::AluRR { dst, .. }

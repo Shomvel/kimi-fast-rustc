@@ -295,12 +295,30 @@ pub(super) fn emit_simd128_xmm(
             }
             bytes.push(imm);
         }
+        Simd128Op::Shl32Imm(imm) => {
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x72, 6, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x72], 6, dst);
+            }
+            bytes.push(imm);
+        }
         Simd128Op::ShrU64Imm(imm) => {
             if use_vex_128 {
                 emit_vex_rr(bytes, 1, 1, 0, 0, 0x73, 2, dst, lhs);
             } else {
                 emit_movdqa_rr(bytes, false, dst, lhs);
                 emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 2, dst);
+            }
+            bytes.push(imm);
+        }
+        Simd128Op::Shl64Imm(imm) => {
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x73, 6, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 6, dst);
             }
             bytes.push(imm);
         }
@@ -345,8 +363,42 @@ pub(super) fn emit_simd128_xmm(
         Simd128Op::PackSsWb => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x63], 0x63, false),
         Simd128Op::PackUsWb => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x67], 0x67, false),
         Simd128Op::PackUsDw => emit_bin(bytes, 2, 1, 0x66, &[0x0F, 0x38, 0x2B], 0x2B, false),
-        Simd128Op::Perm2x128(_) => {
-            unreachable!("Perm2x128 is only valid for 256-bit SimdWide")
+        Simd128Op::Pshufd(imm) => {
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x70, dst, 0, lhs);
+            } else {
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x70], dst, lhs);
+            }
+            bytes.push(imm);
+        }
+        Simd128Op::Pslldq(imm) => {
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x73, 7, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 7, dst);
+            }
+            bytes.push(imm);
+        }
+        Simd128Op::Psrldq(imm) => {
+            if use_vex_128 {
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x73, 3, dst, lhs);
+            } else {
+                emit_movdqa_rr(bytes, false, dst, lhs);
+                emit_sse_rr(bytes, 0x66, &[0x0F, 0x73], 3, dst);
+            }
+            bytes.push(imm);
+        }
+        Simd128Op::PunpcklQdq => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x6C], 0x6C, false),
+        Simd128Op::PunpckhQdq => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x6D], 0x6D, false),
+        Simd128Op::ScalarToVecZero | Simd128Op::ExtractLane0 => {
+            unreachable!("{op:?} is lowered during isel")
+        }
+        Simd128Op::Perm2x128(_)
+        | Simd128Op::Insert128(_)
+        | Simd128Op::Extract128(_)
+        | Simd128Op::ZeroExt128To256 => {
+            unreachable!("{op:?} is only valid for 256-bit SimdWide")
         }
     }
 }
@@ -622,11 +674,52 @@ pub(super) fn emit_simd_wide_xmm(
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x72, 2, dst, lhs);
             bytes.push(imm);
         }
+        Simd128Op::Shl32Imm(imm) => {
+            // VEX.256.66.0F.WIG 72 /6 ib: VPSLLD dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x72, 6, dst, lhs);
+            bytes.push(imm);
+        }
         Simd128Op::ShrU64Imm(imm) => {
             // VEX.256.66.0F.WIG 73 /2 ib: VPSRLQ dst(vvvv), lhs(rm), imm8
             emit_vex_rr(bytes, 1, 1, 0, 1, 0x73, 2, dst, lhs);
             bytes.push(imm);
         }
+        Simd128Op::Shl64Imm(imm) => {
+            // VEX.256.66.0F.WIG 73 /6 ib: VPSLLQ dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x73, 6, dst, lhs);
+            bytes.push(imm);
+        }
+        Simd128Op::ZeroExt128To256 => {
+            // VEX.128.66.0F.WIG 6F /r: VMOVDQA xmm_dst, xmm_lhs (zeroes upper 128 bits of ymm_dst)
+            emit_vex_rr(bytes, 1, 1, 0, 0, 0x6F, dst, 0, lhs);
+        }
+        Simd128Op::Extract128(imm) => {
+            // VEX.256.66.0F3A.W0 39 /r ib: VEXTRACTI128 xmm_dst(rm), ymm_lhs(reg), imm8
+            emit_vex_rr(bytes, 3, 1, 0, 1, 0x39, lhs, 0, dst);
+            bytes.push(imm & 1);
+        }
+        Simd128Op::Insert128(imm) => {
+            // VEX.256.66.0F3A.W0 38 /r ib: VINSERTI128 ymm_dst(reg), ymm_lhs(vvvv), xmm_rhs(rm), imm8
+            emit_vex_rr(bytes, 3, 1, 0, 1, 0x38, dst, lhs, rhs);
+            bytes.push(imm & 1);
+        }
+        Simd128Op::Pshufd(imm) => {
+            // VEX.256.66.0F.WIG 70 /r ib: VPSHUFD dst, lhs, imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x70, dst, 0, lhs);
+            bytes.push(imm);
+        }
+        Simd128Op::Pslldq(imm) => {
+            // VEX.256.66.0F.WIG 73 /7 ib: VPSLLDQ dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x73, 7, dst, lhs);
+            bytes.push(imm);
+        }
+        Simd128Op::Psrldq(imm) => {
+            // VEX.256.66.0F.WIG 73 /3 ib: VPSRLDQ dst(vvvv), lhs(rm), imm8
+            emit_vex_rr(bytes, 1, 1, 0, 1, 0x73, 3, dst, lhs);
+            bytes.push(imm);
+        }
+        Simd128Op::PunpcklQdq => emit_256(1, 1, 0, 1, 0x6C),
+        Simd128Op::PunpckhQdq => emit_256(1, 1, 0, 1, 0x6D),
         _ => panic!("illegal 256-bit SimdWide op reached x86-64 encoder: {op:?}"),
     }
 }

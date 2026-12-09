@@ -282,6 +282,9 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
             MInst::MovFromXmm { dst, is_f32, .. } => {
                 set_z(&mut zext32, *dst, *is_f32);
             }
+            MInst::Movsx { dst, .. } => {
+                set_z(&mut zext32, *dst, false);
+            }
             MInst::MovHiFromXmm { dst, .. } | MInst::FloatToIntXmm { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);

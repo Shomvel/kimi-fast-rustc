@@ -1,6 +1,7 @@
 //! Pass 1.5: Intra-block physical register constant & memory-load forwarding cache.
 
 use super::super::*;
+use crate::mir::{XmmOperand, XmmReg};
 
 pub(super) fn run_mem_cache_pass(
     insts: &mut Vec<MInst>,
@@ -11,11 +12,16 @@ pub(super) fn run_mem_cache_pass(
     // Eliminates repeated `[rbp-off]` spill reloads, `Store [rbp-off], r; ...; Load d, [rbp-off]`,
     // and duplicate `MovImm` separated by non-clobbering instructions (`cmp`/`lea`/`sub`/`mov`).
     let mut mem_cache: Vec<(MemOp, u8, PReg, bool)> = Vec::new(); // (mem, bytes, reg, from_store)
+    let mut xmm_cache: Vec<(MemOp, u8, u8)> = Vec::new(); // (mem, bytes: 16|32|64, phys_xmm)
     let mut reg_imm: [Option<i64>; 16] = [None; 16];
     let mut cached_out = Vec::with_capacity(insts.len());
 
+    let inval_xmm = |x: u8, xc: &mut Vec<(MemOp, u8, u8)>| {
+        xc.retain(|&(_, _, px)| px != x);
+    };
     let inval_reg = |p: PReg,
                      mc: &mut Vec<(MemOp, u8, PReg, bool)>,
+                     xc: &mut Vec<(MemOp, u8, u8)>,
                      ri: &mut [Option<i64>; 16]| {
         ri[p as usize] = None;
         mc.retain(|&(m, _, r, _)| {
@@ -23,37 +29,57 @@ pub(super) fn run_mem_cache_pass(
                 && m.base != Reg::Phys(p)
                 && m.index.is_none_or(|(ir, _)| ir != Reg::Phys(p))
         });
+        xc.retain(|&(m, _, _)| {
+            m.base != Reg::Phys(p) && m.index.is_none_or(|(ir, _)| ir != Reg::Phys(p))
+        });
     };
-    let inval_mem_write =
-        |wmem: MemOp, wbytes: u8, mc: &mut Vec<(MemOp, u8, PReg, bool)>| {
-            if let Some(fr) = frame_reg
-                && wmem.base == Reg::Phys(fr)
-                && wmem.index.is_none()
-            {
-                let w_lo = wmem.disp as i64;
-                let w_hi = w_lo + wbytes as i64;
-                mc.retain(|&(m, b, _, _)| {
-                    if m.base != Reg::Phys(fr) || m.index.is_some() {
-                        return false;
-                    }
-                    let m_lo = m.disp as i64;
-                    let m_hi = m_lo + b as i64;
-                    !(w_lo < m_hi && m_lo < w_hi)
-                });
-            } else if let Some(fr) = frame_reg
-                && spill_range.0 < spill_range.1
-            {
-                // Regalloc spill slots never escape and never alias non-frame heap/sret stores!
-                mc.retain(|&(m, _, _, _)| {
-                    m.base == Reg::Phys(fr)
-                        && m.index.is_none()
-                        && m.disp >= spill_range.0
-                        && m.disp < spill_range.1
-                });
-            } else {
-                mc.clear();
-            }
-        };
+    let inval_mem_write = |wmem: MemOp,
+                           wbytes: u8,
+                           mc: &mut Vec<(MemOp, u8, PReg, bool)>,
+                           xc: &mut Vec<(MemOp, u8, u8)>| {
+        if let Some(fr) = frame_reg
+            && wmem.base == Reg::Phys(fr)
+            && wmem.index.is_none()
+        {
+            let w_lo = wmem.disp as i64;
+            let w_hi = w_lo + wbytes as i64;
+            mc.retain(|&(m, b, _, _)| {
+                if m.base != Reg::Phys(fr) || m.index.is_some() {
+                    return false;
+                }
+                let m_lo = m.disp as i64;
+                let m_hi = m_lo + b as i64;
+                !(w_lo < m_hi && m_lo < w_hi)
+            });
+            xc.retain(|&(m, b, _)| {
+                if m.base != Reg::Phys(fr) || m.index.is_some() {
+                    return false;
+                }
+                let m_lo = m.disp as i64;
+                let m_hi = m_lo + b as i64;
+                !(w_lo < m_hi && m_lo < w_hi)
+            });
+        } else if let Some(fr) = frame_reg
+            && spill_range.0 < spill_range.1
+        {
+            // Regalloc spill slots never escape and never alias non-frame heap/sret stores!
+            mc.retain(|&(m, _, _, _)| {
+                m.base == Reg::Phys(fr)
+                    && m.index.is_none()
+                    && m.disp >= spill_range.0
+                    && m.disp < spill_range.1
+            });
+            xc.retain(|&(m, _, _)| {
+                m.base == Reg::Phys(fr)
+                    && m.index.is_none()
+                    && m.disp >= spill_range.0
+                    && m.disp < spill_range.1
+            });
+        } else {
+            mc.clear();
+            xc.clear();
+        }
+    };
 
     for inst in insts.drain(..) {
         match inst {
@@ -65,6 +91,7 @@ pub(super) fn run_mem_cache_pass(
                 // Hard acquire/compiler memory barrier: clear ALL cached loads and never
                 // cache or forward the atomic load itself!
                 mem_cache.clear();
+                xmm_cache.clear();
                 reg_imm[d as usize] = None;
                 cached_out.push(MInst::AtomicLoad {
                     dst: Reg::Phys(d),
@@ -81,6 +108,7 @@ pub(super) fn run_mem_cache_pass(
                 // Hard release/seq_cst compiler memory barrier: clear ALL cached loads
                 // and never elide, forward, or merge the atomic store!
                 mem_cache.clear();
+                xmm_cache.clear();
                 cached_out.push(MInst::AtomicStore {
                     mem,
                     src,
@@ -98,7 +126,7 @@ pub(super) fn run_mem_cache_pass(
                 {
                     if from_store && bytes == 4 {
                         // A 4-byte Store only wrote low 32 bits; 4-byte Load must zero-extend!
-                        inval_reg(d, &mut mem_cache, &mut reg_imm);
+                        inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                         cached_out.push(MInst::Mov32 {
                             dst: Reg::Phys(d),
                             src: Reg::Phys(cached_reg),
@@ -113,7 +141,7 @@ pub(super) fn run_mem_cache_pass(
                         // Exact value already in `d`!
                     } else {
                         let cached_imm = reg_imm[cached_reg as usize];
-                        inval_reg(d, &mut mem_cache, &mut reg_imm);
+                        inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                         if d != PReg::R11 {
                             reg_imm[d as usize] = cached_imm;
                         }
@@ -130,7 +158,7 @@ pub(super) fn run_mem_cache_pass(
                     }
                     continue;
                 }
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 if d != PReg::R11
                     && mem.base != Reg::Phys(d)
                     && mem.index.is_none_or(|(ir, _)| ir != Reg::Phys(d))
@@ -143,16 +171,74 @@ pub(super) fn run_mem_cache_pass(
                     bytes,
                 });
             }
+            MInst::LoadXmm128 {
+                xmm: XmmOperand::Phys(dx),
+                mem,
+            } => {
+                if let Some(&(_, _, sx)) = xmm_cache.iter().find(|&&(m, b, _)| m == mem && b == 16)
+                {
+                    if dx.0 == sx {
+                        continue;
+                    }
+                    inval_xmm(dx.0, &mut xmm_cache);
+                    cached_out.push(MInst::MovXmm {
+                        dst: XmmOperand::Phys(dx),
+                        src: XmmOperand::Phys(XmmReg(sx)),
+                    });
+                    xmm_cache.push((mem, 16, dx.0));
+                    continue;
+                }
+                inval_xmm(dx.0, &mut xmm_cache);
+                xmm_cache.push((mem, 16, dx.0));
+                cached_out.push(MInst::LoadXmm128 {
+                    xmm: XmmOperand::Phys(dx),
+                    mem,
+                });
+            }
+            MInst::LoadVecWide {
+                reg: XmmOperand::Phys(dx),
+                mem,
+                is_512,
+            } => {
+                let w = if is_512 { 64 } else { 32 };
+                if let Some(&(_, _, sx)) = xmm_cache.iter().find(|&&(m, b, _)| m == mem && b == w) {
+                    if dx.0 == sx {
+                        continue;
+                    }
+                    inval_xmm(dx.0, &mut xmm_cache);
+                    cached_out.push(MInst::MovVecWide {
+                        dst: XmmOperand::Phys(dx),
+                        src: XmmOperand::Phys(XmmReg(sx)),
+                        is_512,
+                    });
+                    xmm_cache.push((mem, w, dx.0));
+                    continue;
+                }
+                inval_xmm(dx.0, &mut xmm_cache);
+                xmm_cache.push((mem, w, dx.0));
+                cached_out.push(MInst::LoadVecWide {
+                    reg: XmmOperand::Phys(dx),
+                    mem,
+                    is_512,
+                });
+            }
             MInst::StoreFloat { src, mem, is_f32 } => {
-                inval_mem_write(mem, if is_f32 { 4 } else { 8 }, &mut mem_cache);
+                inval_mem_write(mem, if is_f32 { 4 } else { 8 }, &mut mem_cache, &mut xmm_cache);
                 cached_out.push(MInst::StoreFloat { src, mem, is_f32 });
             }
             MInst::StoreXmm128 { mem, xmm } => {
-                inval_mem_write(mem, 16, &mut mem_cache);
+                inval_mem_write(mem, 16, &mut mem_cache, &mut xmm_cache);
+                if let XmmOperand::Phys(sx) = xmm {
+                    xmm_cache.push((mem, 16, sx.0));
+                }
                 cached_out.push(MInst::StoreXmm128 { mem, xmm });
             }
             MInst::StoreVecWide { mem, reg, is_512 } => {
-                inval_mem_write(mem, if is_512 { 64 } else { 32 }, &mut mem_cache);
+                let w = if is_512 { 64 } else { 32 };
+                inval_mem_write(mem, w, &mut mem_cache, &mut xmm_cache);
+                if let XmmOperand::Phys(sx) = reg {
+                    xmm_cache.push((mem, w, sx.0));
+                }
                 cached_out.push(MInst::StoreVecWide { mem, reg, is_512 });
             }
             MInst::Store {
@@ -160,7 +246,7 @@ pub(super) fn run_mem_cache_pass(
                 src: Reg::Phys(s),
                 bytes,
             } => {
-                inval_mem_write(mem, bytes, &mut mem_cache);
+                inval_mem_write(mem, bytes, &mut mem_cache, &mut xmm_cache);
                 if s != PReg::R11 && (bytes == 8 || bytes == 4) {
                     mem_cache.push((mem, bytes, s, true));
                 }
@@ -171,7 +257,7 @@ pub(super) fn run_mem_cache_pass(
                 });
             }
             MInst::StoreImm { mem, imm, bytes } => {
-                inval_mem_write(mem, bytes, &mut mem_cache);
+                inval_mem_write(mem, bytes, &mut mem_cache, &mut xmm_cache);
                 let reuse_reg = if bytes >= 4 {
                     (0u8..16)
                         .map(PReg::from_u8)
@@ -221,7 +307,7 @@ pub(super) fn run_mem_cache_pass(
                 } else {
                     None
                 };
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 reg_imm[d as usize] = Some(imm);
                 if let Some(s) = reuse_reg {
                     if imm >= 0 && imm <= i64::from(u32::MAX) {
@@ -250,7 +336,7 @@ pub(super) fn run_mem_cache_pass(
                     continue;
                 }
                 let s_imm = reg_imm[s as usize];
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 reg_imm[d as usize] = s_imm;
                 cached_out.push(MInst::Mov {
                     dst: Reg::Phys(d),
@@ -262,7 +348,7 @@ pub(super) fn run_mem_cache_pass(
                 src: Reg::Phys(s),
             } => {
                 let s_imm = reg_imm[s as usize].map(|v| (v as u32) as i64);
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 reg_imm[d as usize] = s_imm;
                 cached_out.push(MInst::Mov32 {
                     dst: Reg::Phys(d),
@@ -271,6 +357,7 @@ pub(super) fn run_mem_cache_pass(
             }
             MInst::MFence => {
                 mem_cache.clear();
+                xmm_cache.clear();
                 cached_out.push(MInst::MFence);
             }
             MInst::InlineAsm {
@@ -279,6 +366,7 @@ pub(super) fn run_mem_cache_pass(
                 ..
             } => {
                 mem_cache.clear();
+                xmm_cache.clear();
                 for &(dst, pr) in outputs {
                     if let Reg::Phys(dp) = dst {
                         reg_imm[dp as usize] = None;
@@ -292,11 +380,13 @@ pub(super) fn run_mem_cache_pass(
             }
             MInst::InlineAsmRendered(_) => {
                 mem_cache.clear();
+                xmm_cache.clear();
                 reg_imm.fill(None);
                 cached_out.push(inst);
             }
             MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
                 mem_cache.clear();
+                xmm_cache.clear();
                 for p in [
                     PReg::Rax,
                     PReg::Rcx,
@@ -318,10 +408,10 @@ pub(super) fn run_mem_cache_pass(
             | MInst::MulHi {
                 dst: Reg::Phys(d), ..
             } => {
-                inval_reg(PReg::Rax, &mut mem_cache, &mut reg_imm);
-                inval_reg(PReg::Rdx, &mut mem_cache, &mut reg_imm);
-                inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(PReg::Rax, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(PReg::Rdx, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(PReg::R11, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 cached_out.push(inst);
             }
             MInst::MulWide {
@@ -329,11 +419,11 @@ pub(super) fn run_mem_cache_pass(
                 dst_hi: Reg::Phys(dh),
                 ..
             } => {
-                inval_reg(PReg::Rax, &mut mem_cache, &mut reg_imm);
-                inval_reg(PReg::Rdx, &mut mem_cache, &mut reg_imm);
-                inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
-                inval_reg(dl, &mut mem_cache, &mut reg_imm);
-                inval_reg(dh, &mut mem_cache, &mut reg_imm);
+                inval_reg(PReg::Rax, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(PReg::Rdx, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(PReg::R11, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(dl, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(dh, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 cached_out.push(inst);
             }
             MInst::AddCarry {
@@ -341,9 +431,9 @@ pub(super) fn run_mem_cache_pass(
                 carry,
                 ..
             } => {
-                inval_reg(dl, &mut mem_cache, &mut reg_imm);
+                inval_reg(dl, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 if let Some(Reg::Phys(c)) = carry {
-                    inval_reg(c, &mut mem_cache, &mut reg_imm);
+                    inval_reg(c, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 }
                 cached_out.push(inst);
             }
@@ -352,18 +442,18 @@ pub(super) fn run_mem_cache_pass(
                 ovf: Reg::Phys(o),
                 ..
             } => {
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
-                inval_reg(o, &mut mem_cache, &mut reg_imm);
-                inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(o, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(PReg::R11, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 cached_out.push(inst);
             }
             MInst::RotateCl {
                 dst: Reg::Phys(d),
                 ..
             } => {
-                inval_reg(PReg::Rcx, &mut mem_cache, &mut reg_imm);
-                inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(PReg::Rcx, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(PReg::R11, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 cached_out.push(inst);
             }
             MInst::AluRR {
@@ -371,12 +461,17 @@ pub(super) fn run_mem_cache_pass(
                 dst: Reg::Phys(d),
                 ..
             } => {
-                inval_reg(PReg::Rcx, &mut mem_cache, &mut reg_imm);
-                inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
-                inval_reg(d, &mut mem_cache, &mut reg_imm);
+                inval_reg(PReg::Rcx, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(PReg::R11, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 cached_out.push(inst);
             }
             other => {
+                other.for_each_def_xmm(|x| {
+                    if let XmmOperand::Phys(px) = x {
+                        inval_xmm(px.0, &mut xmm_cache);
+                    }
+                });
                 if let Some(Reg::Phys(d)) = match &other {
                     MInst::AluRR { dst, .. }
                     | MInst::AluRI { dst, .. }
@@ -392,6 +487,7 @@ pub(super) fn run_mem_cache_pass(
                     | MInst::AtomicLoad { dst, .. }
                     | MInst::Mov { dst, .. }
                     | MInst::Mov32 { dst, .. }
+                    | MInst::Movsx { dst, .. }
                     | MInst::MovImm { dst, .. }
                     | MInst::Div { dst, .. }
                     | MInst::MulHi { dst, .. }
@@ -417,7 +513,7 @@ pub(super) fn run_mem_cache_pass(
                     MInst::JumpTable { tmp, .. } => Some(*tmp),
                     _ => None,
                 } {
-                    inval_reg(d, &mut mem_cache, &mut reg_imm);
+                    inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 }
                 if matches!(
                     other,
@@ -432,7 +528,7 @@ pub(super) fn run_mem_cache_pass(
                         | MInst::ShrdImm { .. }
                         | MInst::JumpTable { .. }
                 ) {
-                    inval_reg(PReg::R11, &mut mem_cache, &mut reg_imm);
+                    inval_reg(PReg::R11, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 }
                 cached_out.push(other);
             }

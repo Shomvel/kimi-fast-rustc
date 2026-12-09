@@ -456,7 +456,9 @@ pub fn optimize_function(
             pass_state.record(&mut reduced, "peel", PreservedAnalyses::NONE);
         }
     }
-    if cfg.run_loops && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS) {
+    if cfg.run_loops
+        && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS | FuncFlags::HAS_BOUNDS_CHECK)
+    {
         let lstats = optimize_loops_and_heap_with_callees(&mut reduced, callees);
         let loops_mutated = lstats.perceus_reuses > 0
             || lstats.heap_elided_to_stack > 0

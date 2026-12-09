@@ -823,8 +823,17 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                         }
                         copy_map.insert(v, src);
                     }
-                    Opcode::BinOp | Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr | Opcode::Select => {
-                        if pure_count >= 2 {
+                    Opcode::Assume
+                    | Opcode::StorageLive
+                    | Opcode::StorageDead
+                    | Opcode::Escape => {}
+                    Opcode::BinOp
+                    | Opcode::UnaryOp
+                    | Opcode::Cast
+                    | Opcode::FieldAddr
+                    | Opcode::IndexAddr
+                    | Opcode::Select => {
+                        if pure_count >= 4 {
                             return None;
                         }
                         let ty = func.ty(v);
@@ -849,6 +858,10 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                                 ) && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
                             }
                             Opcode::FieldAddr => true,
+                            Opcode::IndexAddr => {
+                                is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
+                                    && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.b)))
+                            }
                             Opcode::Select => {
                                 is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
                                     && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.b)))
@@ -867,7 +880,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                             Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr => {
                                 mrec.a = resolve_copy(mrec.a);
                             }
-                            Opcode::BinOp => {
+                            Opcode::BinOp | Opcode::IndexAddr => {
                                 mrec.a = resolve_copy(mrec.a);
                                 mrec.b = resolve_copy(mrec.b);
                             }
@@ -963,7 +976,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                         Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr => {
                             rec.a = rm(rec.a, &remapped);
                         }
-                        Opcode::BinOp => {
+                        Opcode::BinOp | Opcode::IndexAddr => {
                             rec.a = rm(rec.a, &remapped);
                             rec.b = rm(rec.b, &remapped);
                         }

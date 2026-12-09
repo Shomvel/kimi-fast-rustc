@@ -311,6 +311,15 @@ impl<'a> IselCtx<'a> {
         if src_bits >= 64 {
             return src;
         }
+        if matches!(src_bits, 8 | 16 | 32) {
+            let dst = self.alloc_vreg();
+            out.push(MInst::Movsx {
+                dst: Reg::Virt(dst),
+                src: Reg::Virt(src),
+                src_bits,
+            });
+            return dst;
+        }
         let shift = (64 - src_bits) as i32;
         let tmp = self.alloc_vreg();
         out.push(MInst::AluRI {
@@ -365,6 +374,14 @@ impl<'a> IselCtx<'a> {
             return;
         }
         if signed {
+            if matches!(bits, 8 | 16 | 32) {
+                out.push(MInst::Movsx {
+                    dst: Reg::Virt(reg),
+                    src: Reg::Virt(reg),
+                    src_bits: bits,
+                });
+                return;
+            }
             let shift = (64 - bits) as i32;
             out.push(MInst::AluRI {
                 op: AluOp::Shl,

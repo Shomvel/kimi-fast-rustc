@@ -302,9 +302,35 @@ impl<'a> IselCtx<'a> {
                 });
             }
             BinaryOp::Mul | BinaryOp::MulUnchecked => {
+                let ir_hi_zero = |vid: ValueId| -> bool {
+                    if !vid.is_valid() || vid.index() >= self.func.num_insts() {
+                        return false;
+                    }
+                    let r = self.func.inst(vid);
+                    match r.op {
+                        Opcode::Const => matches!(
+                            self.func.consts.get(r.aux as usize),
+                            Some(&ConstData::Scalar(c)) if (c >> 64) == 0
+                        ),
+                        Opcode::PackWords => {
+                            kfrc_cfg_ir::pointer::scalar_const_u64(self.func, ValueId(r.b))
+                                == Some(0)
+                        }
+                        Opcode::Cast
+                            if decode_cast(r.aux) == CastKind::IntToInt =>
+                        {
+                            self.func
+                                .scalar_int_info(self.func.ty(ValueId(r.a)))
+                                .is_some_and(|(bits, signed)| !signed && bits <= 64)
+                        }
+                        _ => false,
+                    }
+                };
                 let b_hi = self.vreg_hi_or_zero(rhs_id, out);
-                let a_hi_zero = self.remat_consts.get(&a_hi) == Some(&0);
-                let b_hi_zero = self.remat_consts.get(&b_hi) == Some(&0);
+                let a_hi_zero =
+                    self.remat_consts.get(&a_hi) == Some(&0) || ir_hi_zero(lhs_id);
+                let b_hi_zero =
+                    self.remat_consts.get(&b_hi) == Some(&0) || ir_hi_zero(rhs_id);
                 if a_hi_zero && b_hi_zero {
                     // Exact 64×64→128 widening multiply in ONE hardware `mul` (`rax` + `rdx`)!
                     out.push(MInst::MulWide {
@@ -942,15 +968,15 @@ impl<'a> IselCtx<'a> {
             }
             _ => {
                 // MulWithOverflow
-                let raw = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Imul,
-                    dst: Reg::Virt(raw),
-                    lhs: Reg::Virt(a),
-                    rhs: Reg::Virt(b),
-                    is_32: false,
-                });
                 if bits < 64 {
+                    let raw = self.alloc_vreg();
+                    out.push(MInst::AluRR {
+                        op: AluOp::Imul,
+                        dst: Reg::Virt(raw),
+                        lhs: Reg::Virt(a),
+                        rhs: Reg::Virt(b),
+                        is_32: false,
+                    });
                     let res = if signed {
                         self.emit_sext_from_bits(raw, bits, out)
                     } else {
@@ -970,13 +996,11 @@ impl<'a> IselCtx<'a> {
                         cc: CondCode::Ne,
                     });
                 } else {
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(raw),
-                    });
+                    // Single hardware `mul`/`imul` producing both `dst` (`rax`) and `hi` (`rdx`)!
                     let hi = self.alloc_vreg();
-                    out.push(MInst::MulHi {
-                        dst: Reg::Virt(hi),
+                    out.push(MInst::MulWide {
+                        dst_lo: Reg::Virt(dst),
+                        dst_hi: Reg::Virt(hi),
                         lhs: Reg::Virt(a),
                         rhs: Reg::Virt(b),
                         signed,
@@ -986,7 +1010,7 @@ impl<'a> IselCtx<'a> {
                         out.push(MInst::AluRI {
                             op: AluOp::Sar,
                             dst: Reg::Virt(sign_ext),
-                            lhs: Reg::Virt(raw),
+                            lhs: Reg::Virt(dst),
                             imm: 63,
                             is_32: false,
                         });

@@ -608,15 +608,50 @@ impl FunctionSummary {
                             }
                         }
                         Opcode::CallIndirect => {
-                            if let Some(&fn_raw) = func.extra_slice(rec.a, rec.b).first()
-                                && (fn_raw as usize) < param_origin.len()
-                            {
-                                let orig = param_origin[fn_raw as usize];
+                            if let Some(&fn_raw) = func.extra_slice(rec.a, rec.b).first() {
+                                // Walk through vtable loads & fat-pointer metadata extraction
+                                // (`SliceLen`/`ExtractWord`/`FieldAddr`/`Load`/`Cast`/`Copy`)
+                                // so `&mut dyn FnMut` / `&dyn Trait` parameters (e.g.
+                                // `hashbrown::RawTableInner::find_inner`) get full devirt credit!
+                                let mut cur = fn_raw as usize;
+                                let mut orig = 0u64;
+                                for _ in 0..6 {
+                                    if cur >= param_origin.len() {
+                                        break;
+                                    }
+                                    if param_origin[cur] != 0 {
+                                        orig = param_origin[cur];
+                                        break;
+                                    }
+                                    let r = func.inst(crate::ir::ValueId(cur as u32));
+                                    match r.op {
+                                        Opcode::Copy
+                                        | Opcode::Load
+                                        | Opcode::FieldAddr
+                                        | Opcode::SliceLen
+                                        | Opcode::SlicePtr
+                                        | Opcode::ExtractWord
+                                        | Opcode::Field => {
+                                            cur = r.a as usize;
+                                        }
+                                        Opcode::Cast
+                                            if matches!(
+                                                crate::ir::decode_cast(r.aux),
+                                                kfrc_body::CastKind::PtrToPtr
+                                                    | kfrc_body::CastKind::Transmute
+                                            ) =>
+                                        {
+                                            cur = r.a as usize;
+                                        }
+                                        _ => break,
+                                    }
+                                }
                                 if orig != 0 && (orig & (orig - 1)) == 0 {
                                     let pi = orig.trailing_zeros() as usize;
                                     if pi < 8 {
+                                        let bonus = if block.loop_depth > 0 { 80 } else { 60 };
                                         param_devirt_discount[pi] =
-                                            param_devirt_discount[pi].saturating_add(40).min(80);
+                                            param_devirt_discount[pi].saturating_add(bonus).min(160);
                                     }
                                 }
                             }

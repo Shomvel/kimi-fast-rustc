@@ -770,7 +770,7 @@ impl<'a> BlockLowerCtx<'a> {
          -> Result<(u16, u8, bool, bool), BuildError> {
             let (bytes, is_float, is_ssa_wide) = ty_info(this.func, ty);
             let idx = extra_vals.len() as u16;
-            if bytes <= 8 {
+            if bytes <= 8 || this.func.vec_width_bits(ty).is_some() {
                 let v = this.lower_operand(val)?;
                 extra_vals.push(v.0);
                 Ok((idx, bytes, is_float, false))

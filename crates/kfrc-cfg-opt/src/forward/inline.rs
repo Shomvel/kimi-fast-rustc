@@ -7,18 +7,42 @@ pub(super) fn preview_const_pruned_residual_cost(
     callee: &Function,
     caller: &Function,
     args: &[ValueId],
-) -> Option<u32> {
+) -> Option<(u32, u32)> {
     if callee.blocks.is_empty() || callee.blocks.len() > 64 || callee.num_insts() > 512 {
         return None;
     }
     let mut const_vals: Vec<Option<u64>> = vec![None; callee.num_insts()];
     let mut var_vals: Vec<Option<u32>> = vec![None; callee.num_insts()];
+    let mut slice_len_vals: Vec<Option<u64>> = vec![None; callee.num_insts()];
     for (pi, &pv) in callee.param_values.iter().enumerate() {
         if let Some(&actual) = args.get(pi) {
             match caller.fact(actual) {
                 ValueFact::Const(c) => const_vals[pv.index()] = Some(c),
                 ValueFact::KnownVariant(vi) => var_vals[pv.index()] = Some(vi),
-                _ => {}
+                _ => {
+                    let mut cur = actual;
+                    for _ in 0..4 {
+                        let arec = caller.inst(cur);
+                        match arec.op {
+                            Opcode::Copy => cur = ValueId(arec.a),
+                            Opcode::Cast
+                                if matches!(
+                                    decode_cast(arec.aux),
+                                    CastKind::PtrToPtr | CastKind::Transmute
+                                ) =>
+                            {
+                                cur = ValueId(arec.a);
+                            }
+                            Opcode::MakeSlice | Opcode::PackWords => {
+                                if let Some(len_c) = const_scalar_of(caller, ValueId(arec.b)) {
+                                    slice_len_vals[pv.index()] = Some(len_c);
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
             }
         }
     }
@@ -51,12 +75,28 @@ pub(super) fn preview_const_pruned_residual_cost(
                 Opcode::Copy => {
                     const_vals[v.index()] = const_vals[r.a as usize];
                     var_vals[v.index()] = var_vals[r.a as usize];
+                    slice_len_vals[v.index()] = slice_len_vals[r.a as usize];
                     continue;
+                }
+                Opcode::SliceLen => {
+                    if let Some(lc) = slice_len_vals[r.a as usize] {
+                        const_vals[v.index()] = Some(lc);
+                        continue;
+                    }
+                }
+                Opcode::ExtractWord if r.aux == 1 => {
+                    if let Some(lc) = slice_len_vals[r.a as usize] {
+                        const_vals[v.index()] = Some(lc);
+                        continue;
+                    }
                 }
                 Opcode::Cast => {
                     if let Some(c) = const_vals[r.a as usize] {
                         const_vals[v.index()] = Some(c);
                         continue;
+                    }
+                    if let Some(lc) = slice_len_vals[r.a as usize] {
+                        slice_len_vals[v.index()] = Some(lc);
                     }
                 }
                 Opcode::Discriminant => {
@@ -156,7 +196,7 @@ pub(super) fn preview_const_pruned_residual_cost(
             Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
         }
     }
-    Some(hot_cost + cold_cost / 4)
+    Some((hot_cost, cold_cost))
 }
 
 /// On-the-fly Partial-Evaluation Inlining (Issue #24 P0.3).

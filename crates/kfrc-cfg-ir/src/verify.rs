@@ -662,10 +662,13 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                         } else {
                             ValueId(rec.a)
                         };
-                        let width = func
-                            .vec_width_bits(func.ty(v))
-                            .or_else(|| func.vec_width_bits(func.ty(first_op)))
-                            .unwrap_or(128);
+                        let width = if matches!(sop, kfrc_body::Simd128Op::Extract128(_)) {
+                            func.vec_width_bits(func.ty(first_op)).unwrap_or(256)
+                        } else {
+                            func.vec_width_bits(func.ty(v))
+                                .or_else(|| func.vec_width_bits(func.ty(first_op)))
+                                .unwrap_or(128)
+                        };
                         let leg = simd_legality(sop, width, &func.target_features);
                         if leg != SimdLegality::Native {
                             return Err(err(

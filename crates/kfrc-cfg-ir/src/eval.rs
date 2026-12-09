@@ -297,7 +297,9 @@ fn eval_with_memory(
             let result = match rec.op {
                 Opcode::Const => match &func.consts[rec.aux as usize] {
                     ConstData::Scalar(c) => {
-                        if matches!(func.scalar_int_info(func.ty(v)), Some((128, _))) {
+                        if matches!(func.scalar_int_info(func.ty(v)), Some((128, _)))
+                            || func.vec_width_bits(func.ty(v)) == Some(128)
+                        {
                             EvalValue::Scalar128(*c)
                         } else {
                             EvalValue::Scalar(*c as u64)
@@ -782,7 +784,7 @@ fn eval_with_memory(
                         }
                         _ => unreachable!(),
                     };
-                    let width_bits = if sop.is_bitmask() {
+                    let width_bits = if sop.is_scalar_result() {
                         func.vec_width_bits(func.ty(a_id)).unwrap_or(128)
                     } else {
                         func.vec_width_bits(func.ty(v))
@@ -793,7 +795,42 @@ fn eval_with_memory(
                     let a_val = get(a_id, &vals)?;
                     let b_val = b_id.map(|id| get(id, &vals)).transpose()?;
                     let c_val = c_id.map(|id| get(id, &vals)).transpose()?;
-                    eval_simd_op(sop, width_bytes, &a_val, b_val.as_ref(), c_val.as_ref())?
+                    if sop == kfrc_body::Simd128Op::ScalarToVecZero {
+                        let raw = a_val.as_u64()?;
+                        let src_bytes = crate::summary::mem_access_bytes(func, func.ty(a_id))
+                            .clamp(1, 8) as usize;
+                        let mut out = vec![0u8; width_bytes];
+                        let bs = raw.to_le_bytes();
+                        out[..src_bytes].copy_from_slice(&bs[..src_bytes]);
+                        EvalValue::from_vec_bytes(&out)?
+                    } else if sop == kfrc_body::Simd128Op::ExtractLane0 {
+                        let ab = a_val.to_vec_bytes(width_bytes)?;
+                        let dst_bytes = crate::summary::mem_access_bytes(func, func.ty(v))
+                            .clamp(1, 8) as usize;
+                        let mut le = [0u8; 8];
+                        le[..dst_bytes].copy_from_slice(&ab[..dst_bytes]);
+                        EvalValue::Scalar(u64::from_le_bytes(le))
+                    } else if sop == kfrc_body::Simd128Op::ZeroExt128To256 {
+                        let ab = a_val.to_vec_bytes(16)?;
+                        let mut out = vec![0u8; 32];
+                        out[0..16].copy_from_slice(&ab);
+                        EvalValue::from_vec_bytes(&out)?
+                    } else if let kfrc_body::Simd128Op::Extract128(imm) = sop {
+                        let ab = a_val.to_vec_bytes(32)?;
+                        let base = if (imm & 1) == 0 { 0 } else { 16 };
+                        EvalValue::from_vec_bytes(&ab[base..base + 16])?
+                    } else if let kfrc_body::Simd128Op::Insert128(imm) = sop {
+                        let mut out = a_val.to_vec_bytes(32)?;
+                        let bb = b_val
+                            .as_ref()
+                            .ok_or_else(|| EvalError::Unsupported("Insert128 missing rhs".into()))?
+                            .to_vec_bytes(16)?;
+                        let base = if (imm & 1) == 0 { 0 } else { 16 };
+                        out[base..base + 16].copy_from_slice(&bb);
+                        EvalValue::from_vec_bytes(&out)?
+                    } else {
+                        eval_simd_op(sop, width_bytes, &a_val, b_val.as_ref(), c_val.as_ref())?
+                    }
                 }
                 other => {
                     return Err(EvalError::Unsupported(format!("opcode {other:?}")));
@@ -1314,11 +1351,29 @@ fn eval_simd_op(
             }
             res
         }
+        Simd128Op::Shl32Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(4) {
+                let v = u32::from_le_bytes([ab[off], ab[off + 1], ab[off + 2], ab[off + 3]]);
+                let r = if imm >= 32 { 0 } else { v << imm };
+                res[off..off + 4].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
         Simd128Op::ShrU64Imm(imm) => {
             let mut res = vec![0u8; width_bytes];
             for off in (0..width_bytes).step_by(8) {
                 let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
                 let r = if imm >= 64 { 0 } else { v >> imm };
+                res[off..off + 8].copy_from_slice(&r.to_le_bytes());
+            }
+            res
+        }
+        Simd128Op::Shl64Imm(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for off in (0..width_bytes).step_by(8) {
+                let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                let r = if imm >= 64 { 0 } else { v << imm };
                 res[off..off + 8].copy_from_slice(&r.to_le_bytes());
             }
             res
@@ -1333,6 +1388,55 @@ fn eval_simd_op(
                 for i in 0..16 {
                     res[lane_base + i] = if i + sh < 32 { cat[i + sh] } else { 0 };
                 }
+            }
+            res
+        }
+        Simd128Op::Pshufd(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            for lane_base in (0..width_bytes).step_by(16) {
+                for dst_dw in 0..4usize {
+                    let src_dw = usize::from((imm >> (dst_dw * 2)) & 3);
+                    let d = lane_base + dst_dw * 4;
+                    let s = lane_base + src_dw * 4;
+                    res[d..d + 4].copy_from_slice(&ab[s..s + 4]);
+                }
+            }
+            res
+        }
+        Simd128Op::Pslldq(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            let sh = usize::from(imm).min(16);
+            for lane_base in (0..width_bytes).step_by(16) {
+                for i in sh..16 {
+                    res[lane_base + i] = ab[lane_base + i - sh];
+                }
+            }
+            res
+        }
+        Simd128Op::Psrldq(imm) => {
+            let mut res = vec![0u8; width_bytes];
+            let sh = usize::from(imm).min(16);
+            for lane_base in (0..width_bytes).step_by(16) {
+                for i in 0..(16 - sh) {
+                    res[lane_base + i] = ab[lane_base + i + sh];
+                }
+            }
+            res
+        }
+        Simd128Op::PunpcklQdq => {
+            let mut res = vec![0u8; width_bytes];
+            for lane_base in (0..width_bytes).step_by(16) {
+                res[lane_base..lane_base + 8].copy_from_slice(&ab[lane_base..lane_base + 8]);
+                res[lane_base + 8..lane_base + 16].copy_from_slice(&bb[lane_base..lane_base + 8]);
+            }
+            res
+        }
+        Simd128Op::PunpckhQdq => {
+            let mut res = vec![0u8; width_bytes];
+            for lane_base in (0..width_bytes).step_by(16) {
+                res[lane_base..lane_base + 8].copy_from_slice(&ab[lane_base + 8..lane_base + 16]);
+                res[lane_base + 8..lane_base + 16]
+                    .copy_from_slice(&bb[lane_base + 8..lane_base + 16]);
             }
             res
         }

@@ -383,11 +383,100 @@ impl<'a> IselCtx<'a> {
             }
             _ => unreachable!("lower_vec_op called on non-vector opcode {:?}", rec.op),
         };
-        let width_bits = if sop.is_bitmask() {
+        let width_bits = if sop.is_scalar_result() || matches!(sop, Simd128Op::Extract128(_)) {
             self.func.vec_width_bits(self.func.ty(a_id)).unwrap_or(128)
         } else {
             self.func.vec_width_bits(self.func.ty(v)).unwrap_or(128)
         };
+
+        if sop == Simd128Op::ScalarToVecZero {
+            let dst_x = self.vreg_of(v);
+            let src_ty = self.func.ty(a_id);
+            if let TypeShape::Float { bits } = self.func.types.shape(src_ty) {
+                let is_f32 = *bits == 32;
+                let src_x = self.ensure_float_vreg(a_id, is_f32, out);
+                let sh = if is_f32 { 12u8 } else { 8u8 };
+                let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
+                out.push(MInst::Simd128Xmm {
+                    op: Simd128Op::Pslldq(sh),
+                    dst: XmmOperand::Virt(tmp_x),
+                    lhs: XmmOperand::Virt(src_x),
+                    rhs: XmmOperand::Virt(src_x),
+                    bitmask_dst: None,
+                    tmp1: None,
+                    tmp2: None,
+                    aux_xmm0: None,
+                });
+                out.push(MInst::Simd128Xmm {
+                    op: Simd128Op::Psrldq(sh),
+                    dst: XmmOperand::Virt(dst_x),
+                    lhs: XmmOperand::Virt(tmp_x),
+                    rhs: XmmOperand::Virt(tmp_x),
+                    bitmask_dst: None,
+                    tmp1: None,
+                    tmp2: None,
+                    aux_xmm0: None,
+                });
+            } else {
+                let src_bytes = kfrc_cfg_ir::summary::mem_access_bytes(self.func, src_ty);
+                let raw_g = self.ensure_gpr_vreg(a_id, out);
+                let clean_g = if src_bytes == 1 || src_bytes == 2 {
+                    let mg = self.alloc_vreg();
+                    out.push(MInst::AluRI {
+                        op: AluOp::And,
+                        dst: Reg::Virt(mg),
+                        lhs: Reg::Virt(raw_g),
+                        imm: if src_bytes == 1 { 0xff } else { 0xffff },
+                        is_32: true,
+                    });
+                    mg
+                } else {
+                    raw_g
+                };
+                out.push(MInst::MovToXmm {
+                    xmm: XmmOperand::Virt(dst_x),
+                    src: Reg::Virt(clean_g),
+                    is_f32: src_bytes <= 4,
+                });
+            }
+            return;
+        }
+        if sop == Simd128Op::ExtractLane0 {
+            let dst_ty = self.func.ty(v);
+            let src_x = self.ensure_vec_vreg(a_id, width_bits, out);
+            if matches!(self.func.types.shape(dst_ty), TypeShape::Float { .. }) {
+                let dst_x = self.vreg_of(v);
+                out.push(MInst::MovXmm {
+                    dst: XmmOperand::Virt(dst_x),
+                    src: XmmOperand::Virt(src_x),
+                });
+            } else {
+                let dst_bytes = kfrc_cfg_ir::summary::mem_access_bytes(self.func, dst_ty);
+                let dst_g = self.vreg_of(v);
+                if dst_bytes == 1 || dst_bytes == 2 {
+                    let raw_g = self.alloc_vreg();
+                    out.push(MInst::MovFromXmm {
+                        dst: Reg::Virt(raw_g),
+                        xmm: XmmOperand::Virt(src_x),
+                        is_f32: true,
+                    });
+                    out.push(MInst::AluRI {
+                        op: AluOp::And,
+                        dst: Reg::Virt(dst_g),
+                        lhs: Reg::Virt(raw_g),
+                        imm: if dst_bytes == 1 { 0xff } else { 0xffff },
+                        is_32: true,
+                    });
+                } else {
+                    out.push(MInst::MovFromXmm {
+                        dst: Reg::Virt(dst_g),
+                        xmm: XmmOperand::Virt(src_x),
+                        is_f32: dst_bytes <= 4,
+                    });
+                }
+            }
+            return;
+        }
 
         if width_bits <= 128 {
             if sop.splat_bits().is_some() && self.const_i32(a_id) == Some(0) {
@@ -520,6 +609,37 @@ impl<'a> IselCtx<'a> {
                 rhs_mem: None,
                 is_512,
                 bitmask_dst: Some(Reg::Virt(dst_g)),
+                tmp: None,
+            });
+            return;
+        }
+        if sop == Simd128Op::ZeroExt128To256 {
+            let dst_x = self.vreg_of(v);
+            let lhs_x = self.ensure_vec_vreg(a_id, 128, out);
+            out.push(MInst::SimdWideXmm {
+                op: sop,
+                dst: XmmOperand::Virt(dst_x),
+                lhs: XmmOperand::Virt(lhs_x),
+                rhs: XmmOperand::Virt(lhs_x),
+                rhs_mem: None,
+                is_512: false,
+                bitmask_dst: None,
+                tmp: None,
+            });
+            return;
+        }
+        if matches!(sop, Simd128Op::Insert128(_)) {
+            let dst_x = self.vreg_of(v);
+            let lhs_x = self.ensure_vec_vreg(a_id, 256, out);
+            let rhs_x = b_id_opt.map_or(lhs_x, |r| self.ensure_vec_vreg(r, 128, out));
+            out.push(MInst::SimdWideXmm {
+                op: sop,
+                dst: XmmOperand::Virt(dst_x),
+                lhs: XmmOperand::Virt(lhs_x),
+                rhs: XmmOperand::Virt(rhs_x),
+                rhs_mem: None,
+                is_512: false,
+                bitmask_dst: None,
                 tmp: None,
             });
             return;

@@ -619,6 +619,7 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         MInst::MovImm { dst, .. }
         | MInst::Mov { dst, .. }
         | MInst::Mov32 { dst, .. }
+        | MInst::Movsx { dst, .. }
         | MInst::AluRR { dst, .. }
         | MInst::AluRI { dst, .. }
         | MInst::UnaryNeg { dst, .. }

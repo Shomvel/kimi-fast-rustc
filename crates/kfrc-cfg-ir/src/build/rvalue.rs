@@ -507,7 +507,12 @@ impl<'a> BlockLowerCtx<'a> {
                 | kfrc_body::Simd128Op::Splat32
                 | kfrc_body::Simd128Op::Splat64
         );
-        for o in ops.iter().take(arity) {
+        for (oi, o) in ops.iter().take(arity).enumerate() {
+            let op_bits = match (op, oi) {
+                (kfrc_body::Simd128Op::ZeroExt128To256, 0)
+                | (kfrc_body::Simd128Op::Insert128(_), 1) => 128,
+                _ => bits,
+            };
             let v = if !is_splat
                 && let Operand::Copy(p) | Operand::Move(p) = o
                 && !can_be_pure_ssa(&self.func.types, self.place_ty(*p))
@@ -521,7 +526,7 @@ impl<'a> BlockLowerCtx<'a> {
                     },
                     Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
                 );
-                let vec_ty = self.func.intern_simd_ty(u8_ty, bits / 8);
+                let vec_ty = self.func.intern_simd_ty(u8_ty, op_bits / 8);
                 self.func.append_inst(
                     self.bb,
                     InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
@@ -533,7 +538,12 @@ impl<'a> BlockLowerCtx<'a> {
             };
             vals.push(v);
         }
-        let res_ty = if op.is_bitmask() || self.func.vec_width_bits(dst_ty).is_some() {
+        let res_bits = if matches!(op, kfrc_body::Simd128Op::Extract128(_)) {
+            128
+        } else {
+            bits
+        };
+        let res_ty = if op.is_scalar_result() || self.func.vec_width_bits(dst_ty).is_some() {
             dst_ty
         } else {
             let u8_ty = self.func.types.intern(
@@ -543,7 +553,7 @@ impl<'a> BlockLowerCtx<'a> {
                 },
                 Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
             );
-            self.func.intern_simd_ty(u8_ty, bits / 8)
+            self.func.intern_simd_ty(u8_ty, res_bits / 8)
         };
         let payload = crate::ir::encode_simd_op(op);
         let rec = match arity {

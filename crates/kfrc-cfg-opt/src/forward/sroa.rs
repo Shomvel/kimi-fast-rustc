@@ -472,6 +472,92 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         iter_changed = true;
                         continue;
                     }
+                    // 1b) Sub-word (`2`-byte) Pair-Splitting SROA when a promotable local
+                    //     slot has overlapping 1-byte field accesses (e.g. `Option<u8>` 2B
+                    //     return/pass paired with 1B tag/payload writes in `httparse`).
+                    //     Keep 4B/8B untouched so `[u32; 4]` (e.g. `adler2::U32X4`) stays intact!
+                    if !slot_non_promotable[si]
+                        && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
+                        && single_reg_layout(func, val_ty) == Some((2, false, 0))
+                        && rec.aux.checked_add(1).is_some()
+                        && slot_acc[si]
+                            .iter()
+                            .any(|&(o, s, _)| s == 1 && o < off + 2 && o + s > off)
+                    {
+                        let (half_sz, full_int_ty, half_int_ty, shift_bits) =
+                            (1u32, u16_ty, u8_ty, 8u128);
+                        let full_v = if val_ty == full_int_ty {
+                            val_id
+                        } else {
+                            let fv = func.alloc_inst(
+                                InstRec::new(
+                                    Opcode::Cast,
+                                    AliasDomain::NONE,
+                                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                                    val_id.0,
+                                    0,
+                                ),
+                                full_int_ty,
+                                ValueFact::Unknown,
+                            );
+                            new_insts.push(fv);
+                            fv
+                        };
+                        let lo = func.alloc_inst(
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
+                                full_v.0,
+                                0,
+                            ),
+                            half_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let scid = func.add_const(ConstData::Scalar(shift_bits));
+                        let sh_c = func.alloc_inst(
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, scid.0, 0, 0),
+                            full_int_ty,
+                            ValueFact::Const(shift_bits as u64),
+                        );
+                        let hi_full = func.alloc_inst(
+                            InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Shr),
+                                full_v.0,
+                                sh_c.0,
+                            ),
+                            full_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let hi = func.alloc_inst(
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
+                                hi_full.0,
+                                0,
+                            ),
+                            half_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let s0 = func.alloc_inst(
+                            InstRec::new(Opcode::Store, rec.alias, rec.aux, rec.a, lo.0),
+                            half_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let s1 = func.alloc_inst(
+                            InstRec::new(Opcode::Store, rec.alias, rec.aux + half_sz, rec.a, hi.0),
+                            half_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        func.inst_table.get_mut(v).mark_dead();
+                        new_insts.extend([lo, sh_c, hi_full, hi, s0, s1]);
+                        block_modified = true;
+                        iter_changed = true;
+                        continue;
+                    }
                 }
                 if rec.op == Opcode::Load
                     && let Some((si, base_off)) = exact_slot_off[rec.a as usize]
@@ -497,6 +583,99 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0);
                         new_insts.push(w0);
                         new_insts.push(w1);
+                        new_insts.push(v);
+                        block_modified = true;
+                        iter_changed = true;
+                        continue;
+                    }
+                    if !slot_non_promotable[si]
+                        && single_reg_layout(func, load_ty) == Some((2, false, 0))
+                        && rec.aux.checked_add(1).is_some()
+                        && slot_acc[si]
+                            .iter()
+                            .any(|&(o, s, _)| s == 1 && o < off + 2 && o + s > off)
+                    {
+                        let (half_sz, full_int_ty, half_int_ty, shift_bits) =
+                            (1u32, u16_ty, u8_ty, 8u128);
+                        let b0 = func.alloc_inst(
+                            InstRec::new(Opcode::Load, rec.alias, rec.aux, rec.a, 0),
+                            half_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let b1 = func.alloc_inst(
+                            InstRec::new(Opcode::Load, rec.alias, rec.aux + half_sz, rec.a, 0),
+                            half_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let lo = func.alloc_inst(
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
+                                b0.0,
+                                0,
+                            ),
+                            full_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let hi0 = func.alloc_inst(
+                            InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
+                                b1.0,
+                                0,
+                            ),
+                            full_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        let scid = func.add_const(ConstData::Scalar(shift_bits));
+                        let sh_c = func.alloc_inst(
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, scid.0, 0, 0),
+                            full_int_ty,
+                            ValueFact::Const(shift_bits as u64),
+                        );
+                        let hi = func.alloc_inst(
+                            InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Shl),
+                                hi0.0,
+                                sh_c.0,
+                            ),
+                            full_int_ty,
+                            ValueFact::Unknown,
+                        );
+                        new_insts.extend([b0, b1, lo, hi0, sh_c, hi]);
+                        if load_ty == full_int_ty {
+                            func.insts_mut()[v.index()] = InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_binop(BinaryOp::BitOr),
+                                lo.0,
+                                hi.0,
+                            );
+                        } else {
+                            let packed = func.alloc_inst(
+                                InstRec::new(
+                                    Opcode::BinOp,
+                                    AliasDomain::NONE,
+                                    kfrc_cfg_ir::ir::encode_binop(BinaryOp::BitOr),
+                                    lo.0,
+                                    hi.0,
+                                ),
+                                full_int_ty,
+                                ValueFact::Unknown,
+                            );
+                            new_insts.push(packed);
+                            func.insts_mut()[v.index()] = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                                packed.0,
+                                0,
+                            );
+                        }
                         new_insts.push(v);
                         block_modified = true;
                         iter_changed = true;

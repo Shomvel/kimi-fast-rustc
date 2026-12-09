@@ -109,6 +109,14 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::Mov32 { dst, src } => {
                     regs[phys(*dst) as usize] = u64::from(regs[phys(*src) as usize] as u32);
                 }
+                MInst::Movsx { dst, src, src_bits } => {
+                    let sv = regs[phys(*src) as usize];
+                    regs[phys(*dst) as usize] = match *src_bits {
+                        8 => (sv as i8 as i64) as u64,
+                        16 => (sv as i16 as i64) as u64,
+                        _ => (sv as i32 as i64) as u64,
+                    };
+                }
                 MInst::AluRR {
                     op,
                     dst,
@@ -805,6 +813,65 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             let w = a128 as u64;
                             set_xmm_u128(&mut xmms, dx, u128::from(w) | (u128::from(w) << 64));
                         }
+                        kfrc_body::Simd128Op::Pshufd(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for dst_dw in 0..4usize {
+                                let src_dw = usize::from((imm >> (dst_dw * 2)) & 3);
+                                let d = dst_dw * 4;
+                                let s = src_dw * 4;
+                                out[d..d + 4].copy_from_slice(&ab[s..s + 4]);
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::Pslldq(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            let sh = usize::from(*imm).min(16);
+                            for i in sh..16 {
+                                out[i] = ab[i - sh];
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::Psrldq(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            let sh = usize::from(*imm).min(16);
+                            for i in 0..(16 - sh) {
+                                out[i] = ab[i + sh];
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::PunpcklQdq => {
+                            let lo = a128 as u64;
+                            let hi = b128 as u64;
+                            set_xmm_u128(&mut xmms, dx, u128::from(lo) | (u128::from(hi) << 64));
+                        }
+                        kfrc_body::Simd128Op::Shl32Imm(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for off in (0..16).step_by(4) {
+                                let v = u32::from_le_bytes(ab[off..off + 4].try_into().unwrap());
+                                let r = if *imm >= 32 { 0 } else { v << *imm };
+                                out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::Shl64Imm(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for off in (0..16).step_by(8) {
+                                let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                                let r = if *imm >= 64 { 0 } else { v << *imm };
+                                out[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
+                        }
+                        kfrc_body::Simd128Op::PunpckhQdq => {
+                            let lo = (a128 >> 64) as u64;
+                            let hi = (b128 >> 64) as u64;
+                            set_xmm_u128(&mut xmms, dx, u128::from(lo) | (u128::from(hi) << 64));
+                        }
                         _ => {}
                     }
                 }
@@ -952,6 +1019,73 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                                     let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
                                     let r = if imm >= 64 { 0 } else { v >> imm };
                                     out[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::Shl32Imm(imm) => {
+                                for off in (0..len).step_by(4) {
+                                    let v = u32::from_le_bytes(ab[off..off + 4].try_into().unwrap());
+                                    let r = if imm >= 32 { 0 } else { v << imm };
+                                    out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::Shl64Imm(imm) => {
+                                for off in (0..len).step_by(8) {
+                                    let v = u64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                                    let r = if imm >= 64 { 0 } else { v << imm };
+                                    out[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                                }
+                            }
+                            kfrc_body::Simd128Op::ZeroExt128To256 => {
+                                out[0..16].copy_from_slice(&ab[0..16]);
+                                out[16..32].fill(0);
+                            }
+                            kfrc_body::Simd128Op::Extract128(imm) => {
+                                let base = if (imm & 1) == 0 { 0 } else { 16 };
+                                out[0..16].copy_from_slice(&ab[base..base + 16]);
+                                out[16..32].fill(0);
+                            }
+                            kfrc_body::Simd128Op::Insert128(imm) => {
+                                out[0..32].copy_from_slice(&ab[0..32]);
+                                let base = if (imm & 1) == 0 { 0 } else { 16 };
+                                out[base..base + 16].copy_from_slice(&bb[0..16]);
+                            }
+                            kfrc_body::Simd128Op::Pshufd(imm) => {
+                                for lane in (0..len).step_by(16) {
+                                    for dst_dw in 0..4usize {
+                                        let src_dw = usize::from((imm >> (dst_dw * 2)) & 3);
+                                        let d = lane + dst_dw * 4;
+                                        let s = lane + src_dw * 4;
+                                        out[d..d + 4].copy_from_slice(&ab[s..s + 4]);
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::Pslldq(imm) => {
+                                let sh = usize::from(imm).min(16);
+                                for lane in (0..len).step_by(16) {
+                                    for i in sh..16 {
+                                        out[lane + i] = ab[lane + i - sh];
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::Psrldq(imm) => {
+                                let sh = usize::from(imm).min(16);
+                                for lane in (0..len).step_by(16) {
+                                    for i in 0..(16 - sh) {
+                                        out[lane + i] = ab[lane + i + sh];
+                                    }
+                                }
+                            }
+                            kfrc_body::Simd128Op::PunpcklQdq => {
+                                for lane in (0..len).step_by(16) {
+                                    out[lane..lane + 8].copy_from_slice(&ab[lane..lane + 8]);
+                                    out[lane + 8..lane + 16].copy_from_slice(&bb[lane..lane + 8]);
+                                }
+                            }
+                            kfrc_body::Simd128Op::PunpckhQdq => {
+                                for lane in (0..len).step_by(16) {
+                                    out[lane..lane + 8].copy_from_slice(&ab[lane + 8..lane + 16]);
+                                    out[lane + 8..lane + 16]
+                                        .copy_from_slice(&bb[lane + 8..lane + 16]);
                                 }
                             }
                             kfrc_body::Simd128Op::Pclmul00

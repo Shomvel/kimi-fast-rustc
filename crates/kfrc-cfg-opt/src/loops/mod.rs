@@ -86,6 +86,11 @@ pub fn optimize_loops_and_heap_with_callees(
     }
 
     if !func.has_loops {
+        if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
+            let dom = DomTree::build(func);
+            run_semantic_bce(func, &dom, &mut stats);
+            env.post_pass(func, "bce");
+        }
         return stats;
     }
 

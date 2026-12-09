@@ -20,6 +20,7 @@ fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
     match inst {
         MInst::Mov { dst, src }
         | MInst::Mov32 { dst, src }
+        | MInst::Movsx { dst, src, .. }
         | MInst::UnaryNeg { dst, src, .. }
         | MInst::UnaryNot { dst, src, .. }
         | MInst::BitOp { dst, src, .. }
@@ -95,6 +96,7 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
     match &mut out {
         MInst::Mov { dst, src }
         | MInst::Mov32 { dst, src }
+        | MInst::Movsx { dst, src, .. }
         | MInst::UnaryNeg { dst, src, .. }
         | MInst::UnaryNot { dst, src, .. }
         | MInst::BitOp { dst, src, .. }
@@ -189,6 +191,7 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
     match inst {
         MInst::Mov { dst, .. }
         | MInst::Mov32 { dst, .. }
+        | MInst::Movsx { dst, .. }
         | MInst::MovImm { dst, .. }
         | MInst::LeaSymbol { dst, .. }
         | MInst::Lea { dst, .. }

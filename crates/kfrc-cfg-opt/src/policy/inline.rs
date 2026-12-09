@@ -156,7 +156,7 @@ pub struct InlineSiteContext<'a> {
     pub hot_growth_used: u32,
     pub ord_growth_used: u32,
     pub priority_approved: Option<bool>,
-    pub pruned_residual_preview: Option<u32>,
+    pub pruned_residual_preview: Option<(u32, u32)>,
 }
 
 /// Stateless 3-stage `InlinePolicy` entrypoint.
@@ -212,7 +212,23 @@ impl InlinePolicy {
                     if arec.op == Opcode::SlotAddr || arec.alias.is_local() {
                         smask |= 1u8 << ai;
                     }
-                    if arec.op == Opcode::SymbolAddr {
+                    if arec.op == Opcode::SymbolAddr
+                        || (arec.op == Opcode::Const
+                            && matches!(
+                                input.consts.get(arec.aux as usize),
+                                Some(kfrc_cfg_ir::ir::ConstData::SymbolAddress { addend: 0, .. })
+                            ))
+                        || (matches!(arec.op, Opcode::MakeSlice | Opcode::PackWords)
+                            && (input.inst(ValueId(arec.b)).op == Opcode::SymbolAddr
+                                || (input.inst(ValueId(arec.b)).op == Opcode::Const
+                                    && matches!(
+                                        input.consts.get(input.inst(ValueId(arec.b)).aux as usize),
+                                        Some(kfrc_cfg_ir::ir::ConstData::SymbolAddress {
+                                            addend: 0,
+                                            ..
+                                        })
+                                    ))))
+                    {
                         fmask |= 1u8 << ai;
                     }
                 }
@@ -320,10 +336,13 @@ impl InlinePolicy {
             return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
         }
         let combined_slots = caller_live_slots.saturating_add(usize::from(summary.slot_count));
+        let always_leaf_slot_exemption =
+            is_always_inline && !summary.has_loops && summary.slot_bytes <= 256 && combined_slots <= 96;
         if summary.slot_count > 0
             && combined_slots > MAX_INLINED_LIVE_SLOTS
             && !tiny_always_exemption
             && !tf_simd_exemption
+            && !always_leaf_slot_exemption
         {
             return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
         }
@@ -398,8 +417,8 @@ impl InlinePolicy {
             ctx.arg_fn_mask,
             in_loop,
         );
-        if let Some(pruned_res) = ctx.pruned_residual_preview {
-            let pruned_growth = pruned_res.saturating_sub(savings);
+        if let Some((ph, pc)) = ctx.pruned_residual_preview {
+            let pruned_growth = (ph + pc / 4).saturating_sub(savings);
             if pruned_growth < net_growth {
                 net_growth = pruned_growth;
             }
@@ -429,10 +448,25 @@ impl InlinePolicy {
                     && summary.residual_cold_cost <= 12
             };
 
+        let effective_cold_heavy_slowpath = if let Some((ph, pc)) = ctx.pruned_residual_preview {
+            (pc > 0 && ph == 0)
+                || (pc >= 24 && pc > ph.saturating_mul(2))
+                || (pc >= 48 && ph.saturating_add(pc) > 40)
+        } else {
+            summary.is_cold_heavy_slowpath
+        };
+
+        let is_tiny_hot_fast_exit = in_loop
+            && !in_cold
+            && !summary.has_loops
+            && summary.residual_hot_cost <= 14
+            && summary.live_insts <= 48;
+
         // Cold/slow-path barrier
-        let slowpath_blocked = summary.is_cold_heavy_slowpath
+        let slowpath_blocked = effective_cold_heavy_slowpath
             && !in_cold
             && !is_always_inline
+            && !is_tiny_hot_fast_exit
             && !(is_sole && ctx.projected_insts <= 80 && summary.live_insts <= 40);
         if slowpath_blocked {
             return InlineDecision::Reject(InlineRejectReason::ColdSlowpathBarrier);
@@ -447,10 +481,27 @@ impl InlinePolicy {
             && summary.block_count <= 20
             && (summary.fast_exit.is_some() || summary.atomic_or_leaf_dispatcher);
 
+        let has_devirt = !in_cold
+            && (0..8).any(|i| {
+                ((ctx.arg_fn_mask >> i) & 1) != 0 && summary.param_devirt_discount[i] > 0
+            });
+
+        let is_tiny_hot_loop = in_loop
+            && !in_cold
+            && !summary.is_cold_heavy_slowpath
+            && matches!(
+                summary.loop_profile,
+                LoopProfile::SingleSmallLoop { body_insts, .. } if body_insts <= 28
+            )
+            && summary.live_insts <= 48;
+
         let multi_caller_heavy = !is_sole
             && !is_tf_always_inline
             && !is_tiny_always_inline
             && !is_fast_exit_hint
+            && !is_tiny_hot_fast_exit
+            && !is_tiny_hot_loop
+            && !has_devirt
             && call_sites_total >= 3
             && (summary.has_loops
                 || summary.residual_hot_cost > if in_loop { 28 } else { 22 });
@@ -465,13 +516,19 @@ impl InlinePolicy {
                     false
                 } else if is_fast_exit_hint {
                     true
+                } else if has_devirt && body_insts <= 80 && summary.live_insts <= 200 {
+                    true
                 } else if is_sole {
-                    ctx.projected_insts <= if caller_has_tf { 2400 } else { 600 }
-                        || (in_loop && body_insts <= 32)
+                    ctx.projected_insts <= if caller_has_tf { 2400 } else { 700 }
+                        || (in_loop && body_insts <= 48)
                 } else if in_loop {
                     is_simd
                         || body_insts <= 32
                         || (is_hint_inline && body_insts <= 48 && summary.live_insts <= 80)
+                        || (is_hint_inline
+                            && call_sites_total <= 2
+                            && body_insts <= 64
+                            && summary.live_insts <= 120)
                 } else {
                     (is_always_inline && (is_simd || body_insts <= 40)) || net_growth == 0
                 }
@@ -479,10 +536,11 @@ impl InlinePolicy {
             LoopProfile::MultiOrLargeLoop => {
                 !in_cold
                     && (is_fast_exit_hint
+                        || (has_devirt && summary.live_insts <= 260)
                         || (is_sole
                             && ((in_loop
-                                && ctx.projected_insts <= 400
-                                && summary.live_insts <= 260)
+                                && ctx.projected_insts <= 700
+                                && summary.live_insts <= 320)
                                 || (!in_loop
                                     && ctx.projected_insts <= 100
                                     && summary.live_insts <= 200)))
@@ -582,18 +640,48 @@ impl InlinePolicy {
         // P2: Do not let quadratic `l1i_penalty` crush sole-call-site or `#[target_feature]`
         // `#[inline]` SIMD helpers inside hot loops (e.g. `sha2::sha512::x86_avx2::sha512_update_x_avx2`).
         let raw_penalty = l1i_penalty(ctx.projected_insts);
-        let penalty = if caller_has_tf && is_hint_inline && (in_loop || is_sole) {
+        let hot_loop_always_leaf = in_loop
+            && !in_cold
+            && is_always_inline
+            && !summary.has_loops
+            && !effective_cold_heavy_slowpath
+            && summary.live_insts <= 260;
+        let hot_loop_leaf_hint = hot_loop_always_leaf
+            || (in_loop
+                && !in_cold
+                && !summary.has_loops
+                && !effective_cold_heavy_slowpath
+                && is_hint_inline
+                && summary.live_insts <= 160
+                && call_sites_total <= 3);
+        let const_pruned_hot_leaf = in_loop
+            && !in_cold
+            && !summary.has_loops
+            && !effective_cold_heavy_slowpath
+            && ctx.pruned_residual_preview.is_some_and(|(ph, pc)| {
+                ph < summary.residual_hot_cost.saturating_mul(3) / 4
+                    || pc < summary.residual_cold_cost / 2
+            });
+        let penalty = if has_devirt
+            || const_pruned_hot_leaf
+            || hot_loop_always_leaf
+            || (caller_has_tf && is_hint_inline && (in_loop || is_sole))
+        {
             raw_penalty.min(1.25)
-        } else if is_sole && in_loop {
+        } else if (is_sole && in_loop) || hot_loop_leaf_hint {
             raw_penalty.min(1.5)
         } else {
             raw_penalty
         };
         let effective_hot_cost = ctx
             .pruned_residual_preview
-            .map(|p| p.min(summary.residual_hot_cost))
+            .map(|(ph, _)| ph.min(summary.residual_hot_cost))
             .unwrap_or(summary.residual_hot_cost);
-        let cold_penalty = (summary.residual_cold_cost as f64) * 0.25;
+        let effective_cold_cost = ctx
+            .pruned_residual_preview
+            .map(|(_, pc)| pc.min(summary.residual_cold_cost))
+            .unwrap_or(summary.residual_cold_cost);
+        let cold_penalty = (effective_cold_cost as f64) * 0.25;
         let cost = (effective_hot_cost as f64) * penalty + cold_penalty;
 
         let sret_bonus: f64 = if !in_loop
@@ -608,6 +696,8 @@ impl InlinePolicy {
             0.0
         };
 
+        let devirt_bonus: f64 = if has_devirt { 120.0 } else { 0.0 };
+
         let mut benefit: f64 = if is_sole {
             let sole_base = if in_loop {
                 260.0
@@ -616,7 +706,7 @@ impl InlinePolicy {
             } else {
                 180.0
             };
-            sole_base + (savings as f64)
+            sole_base + (savings as f64) + devirt_bonus
         } else if in_loop {
             let tf_hint_simd_bonus = if caller_has_tf
                 && is_hint_inline
@@ -631,7 +721,12 @@ impl InlinePolicy {
             (inline_cfg.inline_hot as f64)
                 + (savings as f64)
                 + tf_hint_simd_bonus
-                + if is_always_inline {
+                + devirt_bonus
+                + if hot_loop_always_leaf {
+                    180.0
+                } else if is_always_inline {
+                    80.0
+                } else if hot_loop_leaf_hint && is_hint_inline {
                     80.0
                 } else if is_hint_inline {
                     32.0
@@ -642,6 +737,7 @@ impl InlinePolicy {
             (inline_cfg.inline_ordinary as f64)
                 + (savings as f64)
                 + sret_bonus
+                + devirt_bonus
                 + if is_always_inline {
                     20.0
                 } else if is_hint_inline {
@@ -680,7 +776,7 @@ impl InlinePolicy {
             let sole_loop_live_cap = if caller_has_tf && is_hint_inline {
                 360
             } else {
-                260
+                320
             };
             let sole_ok = ctx.projected_insts + (summary.live_insts as usize) <= sole_total_cap
                 && if in_loop {
