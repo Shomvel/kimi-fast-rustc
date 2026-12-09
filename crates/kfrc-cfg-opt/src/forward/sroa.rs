@@ -848,6 +848,18 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
 
                             if let Some(seeds) = plan_seeds {
                                 let plan = fill_gaps(seeds, total);
+                                // A small tag at the start of an aggregate can shift the
+                                // rest of a raw copy by one byte (e.g. 1 + 8 + 8 + 8 + 4
+                                // + 2 + 1). Those pieces overlap the naturally aligned
+                                // words read by the next copy. Keep the original operation
+                                // so copy forwarding and instruction selection can move
+                                // whole words rather than materializing each fragment.
+                                if total >= 16 && plan.iter().any(|&(off, width, _)| {
+                                    width >= 4 && !off.is_multiple_of(width)
+                                }) {
+                                    new_insts.push(v);
+                                    continue;
+                                }
                                 let src_alias = src_slot.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| {
                                     func.slots[si].alias
                                 });
