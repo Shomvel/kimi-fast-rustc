@@ -34,6 +34,8 @@ pub(super) fn compute_block_flags_live(
             | MInst::CmpRM { .. }
             | MInst::CmpMI { .. }
             | MInst::AluRM { .. }
+            | MInst::AluMI { .. }
+            | MInst::AluMR { .. }
             | MInst::AddCarry { .. }
             | MInst::AluOverflow { .. }
             | MInst::UnaryNeg { .. }

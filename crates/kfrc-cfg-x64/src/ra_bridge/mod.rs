@@ -16,6 +16,7 @@
 //!    pure physical `MInst`s, then run post-RA peephole, dead-spill-store DCE, and CFG cleanup.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
+use crate::IpraClobberMask;
 use crate::isel::SYSV_ARG_REGS;
 
 use crate::isel::{AluOp, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, align_up};
@@ -39,8 +40,13 @@ mod ssa;
 
 use frame::{finalize_local_rsp_frame, needs_stack_to_stack_scratch, restore_local_rsp_to_rbp, rewrite_neg_rbp_to_rsp};
 use gap_resolver::emit_gap_edits;
-use operands::{apply_inst_allocs, push_inst_operands, visit_inst_defs, visit_inst_uses};
-use pre_ra::{block_succ_indices, expand_fixed_ops, fuse_add_carry_adc, normalize_cfg};
+pub(crate) use operands::{
+    rewrite_inst_defs, rewrite_inst_defs_xmm, rewrite_inst_uses, rewrite_inst_uses_xmm,
+    visit_inst_defs, visit_inst_defs_xmm, visit_inst_uses, visit_inst_uses_xmm,
+};
+use operands::{apply_inst_allocs, push_inst_operands};
+pub(crate) use pre_ra::expand_fixed_ops;
+use pre_ra::{block_succ_indices, fuse_add_carry_adc, normalize_cfg};
 use ssa::construct_strict_ssa;
 
 #[inline]
@@ -93,6 +99,34 @@ fn caller_saved_set() -> PRegSet {
     // All 16 XMM/YMM/ZMM registers are caller-saved under SysV AMD64 ABI.
     for x in 0..16u8 {
         set.insert(to_wxmm(x));
+    }
+    set
+}
+
+/// Pillar 2 `ColdPreserveMost` caller-side clobber set: callee preserves every GPR except
+/// `rax`/`r11` (while XMMs remain conservatively clobbered across cold calls).
+fn cold_preserve_most_clobber_set() -> PRegSet {
+    let mut set = PRegSet::EMPTY.with(to_wpreg(PReg::Rax));
+    for x in 0..16u8 {
+        set.insert(to_wxmm(x));
+    }
+    set
+}
+
+pub(super) fn ipra_mask_to_wimmer_clobber_set(mask: IpraClobberMask) -> PRegSet {
+    let mut set = PRegSet::EMPTY;
+    for bit in 0..16u8 {
+        if (mask.gpr_mask & (1u16 << bit)) != 0 {
+            let pr = PReg::from_u8(bit);
+            if !matches!(pr, PReg::Rsp | PReg::Rbp | PReg::R11) {
+                set.insert(to_wpreg(pr));
+            }
+        }
+    }
+    for x in 0..16u8 {
+        if (mask.xmm_mask & (1u16 << x)) != 0 {
+            set.insert(to_wxmm(x));
+        }
     }
     set
 }
@@ -154,6 +188,14 @@ enum RematKind {
 /// splitting allocator. Returns `Ok(RegAllocStats)` on success, or `Err(reason)` if
 /// an invariant check fails (caller can fall back to legacy).
 pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, String> {
+    allocate_registers_wimmer_with_ipra(mfunc, None)
+}
+
+/// Main entry point with optional bottom-up IPRA callee clobber masks (Backend v3 M2).
+pub fn allocate_registers_wimmer_with_ipra(
+    mfunc: &mut MFunc,
+    callee_ipra: Option<&HashMap<String, IpraClobberMask>>,
+) -> Result<RegAllocStats, String> {
     if mfunc.blocks.is_empty() {
         return Ok(RegAllocStats::default());
     }
@@ -197,6 +239,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                     has_rsp_adjust = true;
                 }
                 MInst::Load { mem, .. }
+                | MInst::LoadSx { mem, .. }
                 | MInst::AtomicLoad { mem, .. }
                 | MInst::LoadFloat { mem, .. }
                 | MInst::LoadXmm128 { mem, .. }
@@ -210,7 +253,9 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                 | MInst::Lea { mem, .. }
                 | MInst::CmpRM { mem, .. }
                 | MInst::CmpMI { mem, .. }
-                | MInst::AluRM { mem, .. } => {
+                | MInst::AluRM { mem, .. }
+                | MInst::AluMI { mem, .. }
+                | MInst::AluMR { mem, .. } => {
                     if mem.base == Reg::Phys(PReg::Rsp)
                         || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rsp))
                     {
@@ -283,6 +328,7 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     let mut inst_op_starts: Vec<u32> = Vec::new();
 
     let call_clobber_id = ra.add_clobber_set(caller_saved_set());
+    let cold_preserve_most_clobber_id = ra.add_clobber_set(cold_preserve_most_clobber_set());
     let div_clobber_id = ra.add_clobber_set(div_clobber_set());
     // Compute exact `use_vex_128` matching `encode.rs` so `push_inst_operands` knows whether
     // non-commutative 128-bit SSE2 ops need `EarlyDef` (`!use_vex_128`) or have 3-operand VEX.
@@ -301,6 +347,10 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                         | MInst::MovVecWide { .. }
                         | MInst::BroadcastVecWide { .. }
                         | MInst::SimdWideXmm { .. }
+                ) || matches!(
+                    i,
+                    MInst::InlineAsmRendered(asm)
+                        if asm.rendered.contains("ymm") || asm.rendered.contains("zmm")
                 )
             })
         });
@@ -390,7 +440,9 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
                 inst,
                 &mut ra,
                 call_clobber_id,
+                cold_preserve_most_clobber_id,
                 div_clobber_id,
+                callee_ipra,
                 is_final_diverging_call,
                 can_use_rsp_frame,
                 use_vex_128,
@@ -432,26 +484,91 @@ pub fn allocate_registers_wimmer(mfunc: &mut MFunc) -> Result<RegAllocStats, Str
     };
 
     // 6. Compute frame layout, callee-saved registers, and spill slot offsets.
-    let mut used_callee: Vec<PReg> = env_used
-        .callee_saved
-        .intersect(ra_out.used)
-        .iter()
-        .map(from_wpreg)
-        .collect();
+    let is_cold_preserve_most =
+        mfunc.calling_conv == kfrc_cfg_ir::ir::CallingConv::ColdPreserveMost;
+    let mut used_callee: Vec<PReg> = if is_cold_preserve_most {
+        // Pillar 2 `ColdPreserveMost`: preserve EVERY allocated GPR except `rax`, `r11`, `rsp`
+        // (and `rbp` is saved/restored by the RBP frame unless `rbp_as_gpr` holds).
+        let mut regs = Vec::new();
+        for pr in [
+            PReg::Rcx,
+            PReg::Rdx,
+            PReg::Rbx,
+            PReg::Rsi,
+            PReg::Rdi,
+            PReg::R8,
+            PReg::R9,
+            PReg::R10,
+            PReg::R12,
+            PReg::R13,
+            PReg::R14,
+            PReg::R15,
+            PReg::Rbp,
+        ] {
+            if ra_out.used.contains(to_wpreg(pr)) {
+                regs.push(pr);
+            }
+        }
+        regs
+    } else {
+        env_used
+            .callee_saved
+            .intersect(ra_out.used)
+            .iter()
+            .map(from_wpreg)
+            .collect()
+    };
     // Explicitly merge any callee-saved GPRs touched or clobbered by InlineAsm / InlineAsmRendered
-    // (Wimmer's `ra_out.used` tracks allocated defs/uses, not fixed clobber masks).
+    // (and under `ColdPreserveMost`, any GPR clobbered by inner SysV calls / Div / MulHi / MulWide).
     let mut merge_callee = |pr: PReg| {
-        if matches!(
-            pr,
-            PReg::Rbx | PReg::R12 | PReg::R13 | PReg::R14 | PReg::R15
-        ) && !used_callee.contains(&pr)
-        {
+        let must_save = if is_cold_preserve_most {
+            !matches!(pr, PReg::Rax | PReg::R11 | PReg::Rsp | PReg::Rbp)
+        } else {
+            matches!(
+                pr,
+                PReg::Rbx | PReg::R12 | PReg::R13 | PReg::R14 | PReg::R15
+            )
+        };
+        if must_save && !used_callee.contains(&pr) {
             used_callee.push(pr);
         }
     };
     for b in &mfunc.blocks {
         for inst in &b.insts {
             match inst {
+                MInst::CallDirect {
+                    preserve_most: false,
+                    ..
+                }
+                | MInst::CallIndirect { .. }
+                    if is_cold_preserve_most =>
+                {
+                    for &pr in &[
+                        PReg::Rcx,
+                        PReg::Rdx,
+                        PReg::Rsi,
+                        PReg::Rdi,
+                        PReg::R8,
+                        PReg::R9,
+                        PReg::R10,
+                    ] {
+                        merge_callee(pr);
+                    }
+                }
+                MInst::Div { .. } | MInst::MulHi { .. } | MInst::MulWide { .. }
+                    if is_cold_preserve_most =>
+                {
+                    merge_callee(PReg::Rdx);
+                }
+                MInst::AluRR {
+                    op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
+                    ..
+                }
+                | MInst::RotateCl { .. }
+                    if is_cold_preserve_most =>
+                {
+                    merge_callee(PReg::Rcx);
+                }
                 MInst::InlineAsm {
                     clobbers, outputs, ..
                 } => {

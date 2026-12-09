@@ -21,6 +21,10 @@ use std::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct AliasDomain(pub u8);
 
+// Backend v3 S8: compile-time invariant guaranteeing 1-byte AliasDomain (byte-identical to
+// Shomvel/rustc `borrowck_facts::AliasDomainTag(u8)` and preserving 16-byte `InstRec`).
+const _: () = assert!(std::mem::size_of::<AliasDomain>() == 1);
+
 impl AliasDomain {
     /// Pure value: does not touch memory.
     pub const NONE: Self = Self(0);

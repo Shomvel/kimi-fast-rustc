@@ -306,11 +306,17 @@ pub enum MInst {
     CmpRM { reg: Reg, mem: MemOp, mem_is_lhs: bool, is_32: bool },
     /// Direct memory-immediate comparison (`cmp [mem], imm`).
     CmpMI { mem: MemOp, imm: i32, is_32: bool },
-    /// Memory-operand ALU (`op dst, [mem]`, for Add/Sub/And/Or/Xor).
-    AluRM { op: AluOp, dst: Reg, mem: MemOp, is_32: bool },
+    /// Memory-operand ALU (`dst = lhs op [mem]`, for Add/Sub/And/Or/Xor, `TiedDef(1)`).
+    AluRM { op: AluOp, dst: Reg, lhs: Reg, mem: MemOp, is_32: bool },
+    /// In-place memory-immediate RMW ALU (`op [mem], imm`, for Add/Sub/And/Or/Xor, `bytes` in `4|8`).
+    AluMI { op: AluOp, mem: MemOp, imm: i32, bytes: u8 },
+    /// In-place memory-register RMW ALU (`op [mem], src`, for Add/Sub/And/Or/Xor, `bytes` in `4|8`).
+    AluMR { op: AluOp, mem: MemOp, src: Reg, bytes: u8 },
     SetCc { dst: Reg, cc: CondCode },
     CMov { dst: Reg, cc: CondCode, src: Reg, fallback: Reg, is_32: bool },
     Load { dst: Reg, mem: MemOp, bytes: u8 },
+    /// Hardware sign-extending memory load (`movsbq`/`movswq`/`movslq`, `src_bytes` in `1|2|4`).
+    LoadSx { dst: Reg, mem: MemOp, src_bytes: u8 },
     /// Atomic TSO load: encodes identically to `Load`, but acts as a hard memory barrier
     /// in post-RA peepholes (never forwarded, cached, merged, or eliminated).
     AtomicLoad { dst: Reg, mem: MemOp, bytes: u8 },
@@ -339,6 +345,10 @@ pub enum MInst {
         /// L44: For SysV C variadic calls (`c_variadic == true`), holds the count of
         /// XMM/YMM vector arguments (`0..=8`) to materialize into `%al` before `call`.
         varargs_al: Option<u8>,
+        /// Pillar 2 `ColdPreserveMost`: callee preserves all GPRs except `rax`/`r11`.
+        preserve_most: bool,
+        /// Pillar 2 `WideMultiRegReturn`: extra direct GPR return pairs `(phys_ret_reg, dst)`.
+        extra_rets: Vec<(PReg, Reg)>,
     },
     /// Sibling tail call (`jmp symbol`) when caller has zero local frame (`local_frame_bytes == 0`).
     TailCallDirect {
@@ -540,6 +550,7 @@ impl MInst {
     pub fn for_each_mem_op(&self, mut f: impl FnMut(&MemOp)) {
         match self {
             Self::Load { mem, .. }
+            | Self::LoadSx { mem, .. }
             | Self::AtomicLoad { mem, .. }
             | Self::LoadFloat { mem, .. }
             | Self::StoreFloat { mem, .. }
@@ -554,6 +565,8 @@ impl MInst {
             | Self::CmpRM { mem, .. }
             | Self::CmpMI { mem, .. }
             | Self::AluRM { mem, .. }
+            | Self::AluMI { mem, .. }
+            | Self::AluMR { mem, .. }
             | Self::SimdWideXmm {
                 rhs_mem: Some(mem), ..
             } => f(mem),
@@ -634,6 +647,7 @@ impl MInst {
                 f(*fallback);
             }
             Self::Load { mem, .. }
+            | Self::LoadSx { mem, .. }
             | Self::AtomicLoad { mem, .. }
             | Self::LoadFloat { mem, .. }
             | Self::StoreFloat { mem, .. }
@@ -643,16 +657,19 @@ impl MInst {
             | Self::StoreVecWide { mem, .. }
             | Self::Lea { mem, .. }
             | Self::StoreImm { mem, .. }
-            | Self::CmpMI { mem, .. } => visit_mem(mem, &mut f),
+            | Self::CmpMI { mem, .. }
+            | Self::AluMI { mem, .. } => visit_mem(mem, &mut f),
             Self::CmpRM { reg, mem, .. } => {
                 f(*reg);
                 visit_mem(mem, &mut f);
             }
-            Self::AluRM { dst, mem, .. } => {
-                f(*dst);
+            Self::AluRM { lhs, mem, .. } => {
+                f(*lhs);
                 visit_mem(mem, &mut f);
             }
-            Self::Store { mem, src, .. } | Self::AtomicStore { mem, src, .. } => {
+            Self::Store { mem, src, .. }
+            | Self::AtomicStore { mem, src, .. }
+            | Self::AluMR { mem, src, .. } => {
                 visit_mem(mem, &mut f);
                 f(*src);
             }
@@ -747,6 +764,7 @@ impl MInst {
             | Self::AluRI { dst, .. }
             | Self::CMov { dst, .. }
             | Self::Load { dst, .. }
+            | Self::LoadSx { dst, .. }
             | Self::AtomicLoad { dst, .. }
             | Self::Lea { dst, .. }
             | Self::MovFromXmm { dst, .. }
@@ -778,7 +796,23 @@ impl MInst {
                     f(*d);
                 }
             }
-            Self::CallDirect { ret, ret2, .. } | Self::CallIndirect { ret, ret2, .. } => {
+            Self::CallDirect {
+                ret,
+                ret2,
+                extra_rets,
+                ..
+            } => {
+                if let Some(r) = ret {
+                    f(*r);
+                }
+                if let Some(r2) = ret2 {
+                    f(*r2);
+                }
+                for &(_, r) in extra_rets {
+                    f(r);
+                }
+            }
+            Self::CallIndirect { ret, ret2, .. } => {
                 if let Some(r) = ret {
                     f(*r);
                 }
@@ -804,6 +838,8 @@ impl MInst {
             | Self::Store { .. }
             | Self::AtomicStore { .. }
             | Self::StoreImm { .. }
+            | Self::AluMI { .. }
+            | Self::AluMR { .. }
             | Self::TailCallDirect { .. }
             | Self::Jmp { .. }
             | Self::Jcc { .. }
@@ -1048,4 +1084,10 @@ pub struct MFunc {
     pub max_local_slot_align: u32,
     /// Pre-reserved outgoing stack-argument bytes at `[rsp + 0 ..]` when dynamic frame realignment is active.
     pub dynamic_realign_outgoing_bytes: u32,
+    /// Calling convention of this function (Pillar 2 `ColdPreserveMost` / `WideMultiRegReturn` / `SysV`).
+    pub calling_conv: kfrc_cfg_ir::ir::CallingConv,
+    /// Pillar 6 `nounwind` guarantee (`true` when panic=abort or MIR unwind-elided).
+    pub is_nounwind: bool,
+    /// ELF text section placement tier (`.text.hot.<sym>` / `.text.<sym>` / `.text.cold.<sym>`).
+    pub section_tier: kfrc_body::CodeSectionTier,
 }

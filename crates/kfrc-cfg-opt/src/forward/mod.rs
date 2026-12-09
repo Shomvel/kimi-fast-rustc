@@ -251,6 +251,8 @@ pub fn fused_forward_reduce(
         std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
     out.calling_conv = input.calling_conv;
+    out.compile_tier = input.compile_tier;
+    out.is_nounwind = input.is_nounwind;
     out.slots = std::mem::take(&mut input.slots);
     out.retired_slots = std::mem::take(&mut input.retired_slots);
     out.symbols = std::mem::take(&mut input.symbols);

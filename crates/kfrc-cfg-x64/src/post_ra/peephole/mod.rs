@@ -73,6 +73,9 @@ mod tests {
             ret_is_wide_vec: false,
             max_local_slot_align: 0,
             dynamic_realign_outgoing_bytes: 0,
+            calling_conv: kfrc_cfg_ir::ir::CallingConv::SysV,
+            is_nounwind: false,
+            section_tier: kfrc_body::CodeSectionTier::Normal,
         };
         let (ret, _) = crate::eval::eval_machine(&mfunc, &[0xFFFF_FFFF_0000_002Au64]).unwrap();
         assert_eq!(ret, 0x2A, "4B Store->Load forwarding must zero-extend upper 32 bits");

@@ -33,6 +33,7 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
                     addend: -4,
                     kind: CodeRelocationKind::Call,
                 }],
+                section_tier: kfrc_body::CodeSectionTier::Normal,
             },
             binding: SymbolBinding::Global { hidden: true },
         });
@@ -44,6 +45,7 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
             bytes: vec![0xc3], // ret
             align: 16,
             relocations: Vec::new(),
+            section_tier: kfrc_body::CodeSectionTier::Normal,
         },
         binding: SymbolBinding::Global { hidden: true },
     });

@@ -42,7 +42,7 @@ use kfrc_body::{Body, EncodedFunction};
 
 use crate::abi::{select_calling_conv, select_calling_conv_direct};
 use crate::build::{BuildError, build_function};
-use crate::codegen::{LoweredMachine, lower_to_x86_64};
+use crate::codegen::{IpraClobberMask, LoweredMachine, lower_to_x86_64, lower_to_x86_64_with_ipra};
 use crate::ir::Function;
 use crate::opt::forward::{CalleeProvider, MapCalleeProvider, NoCallees};
 use crate::opt::lowering::{lower_sir_to_lir_tracked, lower_sir_to_lir_with_config};
@@ -151,6 +151,7 @@ pub fn compile_body_with_context(
                 mfunc,
                 encoded: cached_encoded,
                 regalloc: Default::default(),
+                ipra_clobber: IpraClobberMask::conservative_sysv(),
             },
             opt_stats,
             shape_key,
@@ -231,6 +232,16 @@ pub fn optimize_and_lower_prepared_function(
 /// Lower a verified, sealed L2 [`LirFunction`] directly to encoded x86-64 bytes.
 pub fn encode_lowered_function(func: &LirFunction) -> EncodedFunction {
     lower_to_x86_64(func).encoded
+}
+
+/// Lower a verified, sealed L2 [`LirFunction`] using bottom-up IPRA callee clobber masks,
+/// returning both the encoded x86-64 function and its own post-RA [`IpraClobberMask`].
+pub fn encode_lowered_function_with_ipra(
+    func: &LirFunction,
+    callee_ipra: Option<&HashMap<String, IpraClobberMask>>,
+) -> (EncodedFunction, IpraClobberMask) {
+    let lowered = lower_to_x86_64_with_ipra(func, callee_ipra);
+    (lowered.encoded, lowered.ipra_clobber)
 }
 
 /// Compile a single pre-built (and optionally pre-optimized) S-IR `Function` with shared

@@ -18,6 +18,8 @@ enum TI {
     Op(VReg, VReg, VReg, u8),
     /// dst (early def) = a op b
     OpEarly(VReg, VReg, VReg),
+    /// dst (tied to a, conflicts with b) = a op b (2-address non-commutative)
+    OpTied(VReg, VReg, VReg),
     Mov(VReg, VReg),
     Out(VReg),
     /// Clobbers caller-saved registers.
@@ -101,6 +103,11 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
             }
             TI::OpEarly(d, a, b) => {
                 f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::EarlyDef));
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+            }
+            TI::OpTied(d, a, b) => {
+                f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::TiedDef(1)));
                 f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
                 f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
             }
@@ -201,6 +208,13 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
                     let a = pick(&mut rng, &avail);
                     let d = f.new_vreg(RegClass::Int);
                     emit(&mut f, &mut insts, TI::AddImm(d, a, (rng.next() & 0xff) + 1));
+                    avail.push(d);
+                }
+                7 | 8 => {
+                    let a = pick(&mut rng, &avail);
+                    let b2 = pick(&mut rng, &avail);
+                    let d = f.new_vreg(RegClass::Int);
+                    emit(&mut f, &mut insts, TI::OpTied(d, a, b2));
                     avail.push(d);
                 }
                 _ => {
@@ -327,6 +341,7 @@ fn run_ref(p: &Prog) -> Vec<u64> {
                 TI::AddImm(d, a, k) => vals[d.index()] = vals[a.index()].wrapping_add(k),
                 TI::Op(d, a, x, k) => vals[d.index()] = op(vals[a.index()], vals[x.index()], k),
                 TI::OpEarly(d, a, x) => vals[d.index()] = op(vals[a.index()], vals[x.index()], 3),
+                TI::OpTied(d, a, x) => vals[d.index()] = op(vals[a.index()], vals[x.index()], 2),
                 TI::Mov(d, a) => vals[d.index()] = vals[a.index()],
                 TI::Out(a) => out.push(vals[a.index()]),
                 TI::Call => {}
@@ -411,6 +426,21 @@ fn run_alloc(p: &Prog, o: &RaOutput, env: &RegEnv, seed: u64) -> Vec<u64> {
                     regs[al(0)] = 0x5555; // early clobber
                     assert!(al(0) != al(1) && al(0) != al(2), "early def shares a register with a use");
                     regs[al(0)] = op(a, x, 3)
+                }
+                TI::OpTied(_, a_v, x_v) => {
+                    if a_v != x_v {
+                        assert_ne!(
+                            al(0),
+                            al(2),
+                            "TiedDef(1) shares register with distinct non-tied rhs operand"
+                        );
+                    }
+                    let a = regs[al(1)];
+                    if al(0) != al(1) {
+                        regs[al(0)] = a;
+                    }
+                    let x = regs[al(2)];
+                    regs[al(0)] = op(regs[al(0)], x, 2);
                 }
                 TI::Mov(..) | TI::ToPreg(..) | TI::FromPreg(..) => regs[al(0)] = regs[al(1)],
                 TI::Out(_) => out.push(regs[al(0)]),

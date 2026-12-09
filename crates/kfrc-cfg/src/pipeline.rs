@@ -12,10 +12,13 @@ use std::sync::Arc;
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{DataObject, EncodedFunction};
 
-use crate::ir::{ConstData, Function, Opcode};
+use crate::codegen::IpraClobberMask;
+use crate::ir::{CompileTier, ConstData, Function, Opcode};
 use crate::opt::OptConfig;
 use crate::opt::forward::MapCalleeProvider;
-use crate::runtime::emit_tail_jmp_thunk;
+use crate::runtime::{
+    SHARED_BOUNDS_TRAP_SYMBOL, emit_shared_bounds_trap_stub, emit_tail_jmp_thunk,
+};
 use crate::summary::{
     FunctionSummary, compute_module_fnattrs, merge_parameterized_functions, safe_icf_fingerprint,
 };
@@ -69,6 +72,9 @@ pub struct CratePipelineInput {
     /// Whole-program LTO: symbols pinned by `InlineAsm` or opaque `.rlib` boundaries
     /// (excluded from `freeze_unwritten_statics`).
     pub freeze_pinned_statics: HashSet<String>,
+    /// Pillar 1 (`LazyMonoGraph`): generic instantiations proven cold-only by the frontend
+    /// (direct `CompileTier::Tier0Cold` seeds for call-graph tier propagation).
+    pub lazy_cold_only_symbols: HashSet<String>,
     pub optimize: bool,
     pub inline: bool,
     pub pre_opt: bool,
@@ -80,6 +86,8 @@ pub struct CratePipelineOutput {
     pub encoded_map: HashMap<String, EncodedFunction>,
     pub merged_helpers: Vec<String>,
     pub merged_data_objects: Vec<DataObject>,
+    /// Post-RA exact physical clobber masks for crate-internal functions (Backend v3 M2 / Pillar 2 IPRA).
+    pub ipra_clobbers: HashMap<String, IpraClobberMask>,
     pub total_inlined: u32,
     pub shape_dedup: usize,
     pub frozen_statics: usize,
@@ -295,6 +303,181 @@ fn compute_tarjan_sccs(adj: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
     (scc_of, scc_nodes)
 }
 
+/// O(V+E) crate/whole-program physical 3-tier classification (`tiered-pipeline.md` §2.2):
+///
+/// 1. Seeds `Tier0Cold` from Pillar 1 `lazy_cold_only_symbols`, `#[cold]` entry blocks,
+///    panic/fmt/unwrap/drop-glue symbol names, and 100%-cold functions (`hot_insts == 0`).
+///    Note: mixed fast+slow functions (`is_cold_heavy_slowpath` with `hot_insts > 0`) remain
+///    in `Tier1Warm`/`Tier2Hot` so `fastpath` splits out their `.slow` tail into `Tier0Cold`
+///    without degrading their hot fast path!
+/// 2. Propagates cold contagion to internal non-root, non-`address_taken` callees whose every
+///    direct call site lies inside a caller's `is_cold` block or inside a `Tier0Cold` caller.
+/// 3. Promotes non-cold functions with hot loops, non-baseline `#[target_feature]`, or direct
+///    callees of hot loops in `Tier2Hot` callers to `Tier2Hot`.
+/// 4. Assigns remaining functions to `Tier1Warm`.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_crate_compile_tiers(
+    s_irs: &mut HashMap<String, Function>,
+    summaries: &HashMap<String, FunctionSummary>,
+    internal_symbols: &HashSet<String>,
+    address_taken: &HashSet<String>,
+    root_symbols: &BTreeSet<String>,
+    adapter_targets: &HashSet<String>,
+    import_only_symbols: &HashSet<String>,
+    target_feature_masks: &HashMap<String, kfrc_cfg_ir::TargetFeatureSet>,
+    lazy_cold_only_symbols: &HashSet<String>,
+) {
+    let mut tiers: HashMap<String, CompileTier> =
+        HashMap::with_capacity_and_hasher(s_irs.len(), Default::default());
+
+    // Step 1: Seed initial cold & hot tiers.
+    for (sym, func) in s_irs.iter() {
+        if import_only_symbols.contains(sym) {
+            continue;
+        }
+        let is_root = root_symbols.contains(sym) || adapter_targets.contains(sym);
+        let has_hot_loop =
+            func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
+        let all_cold_body = summaries
+            .get(sym)
+            .is_some_and(|s| s.hot_insts == 0 && s.live_insts > 0);
+
+        let initial = if !has_hot_loop
+            && (lazy_cold_only_symbols.contains(sym)
+                || func.compile_tier == CompileTier::Tier0Cold
+                || func.blocks.first().is_some_and(|b| b.is_cold)
+                || (crate::opt::is_cold_symbol_name(sym) && !func.has_loops)
+                || (all_cold_body && !is_root))
+        {
+            CompileTier::Tier0Cold
+        } else if has_hot_loop
+            || target_feature_masks.contains_key(sym)
+            || func.target_features.has_non_baseline()
+        {
+            CompileTier::Tier2Hot
+        } else {
+            CompileTier::Tier1Warm
+        };
+        tiers.insert(sym.clone(), initial);
+    }
+
+    // Build caller->callee edges with `(in_cold_block, in_hot_loop)` flags.
+    let mut incoming_calls: HashMap<String, Vec<(String, bool, bool)>> = HashMap::default();
+    for (caller_sym, func) in s_irs.iter() {
+        for blk in &func.blocks {
+            let in_hot_loop = !blk.is_cold && blk.loop_depth > 0;
+            for &v in &blk.insts {
+                let rec = func.inst(v);
+                if !rec.is_dead() && rec.op == Opcode::Call {
+                    let callee_sym = &func.callees[rec.aux as usize].symbol;
+                    if callee_sym != caller_sym && tiers.contains_key(callee_sym) {
+                        incoming_calls
+                            .entry(callee_sym.clone())
+                            .or_default()
+                            .push((caller_sym.clone(), blk.is_cold, in_hot_loop));
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: Bounded fixpoint call-graph cold contagion (internal, non-root, non-addr-taken).
+    for _ in 0..8 {
+        let mut changed = false;
+        let candidates: Vec<String> = tiers
+            .iter()
+            .filter_map(|(sym, &t)| {
+                if t != CompileTier::Tier0Cold
+                    && internal_symbols.contains(sym)
+                    && !address_taken.contains(sym)
+                    && !root_symbols.contains(sym)
+                    && !adapter_targets.contains(sym)
+                {
+                    Some(sym.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for sym in candidates {
+            let Some(callers) = incoming_calls.get(&sym) else {
+                continue;
+            };
+            if callers.is_empty() {
+                continue;
+            }
+            let all_cold = callers.iter().all(|(caller, in_cold_blk, _)| {
+                *in_cold_blk || tiers.get(caller) == Some(&CompileTier::Tier0Cold)
+            });
+            if all_cold {
+                tiers.insert(sym, CompileTier::Tier0Cold);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Step 3: Promote non-cold callees invoked directly inside a hot loop of a Tier2Hot caller.
+    let hot_loop_callees: Vec<String> = incoming_calls
+        .iter()
+        .filter_map(|(callee, callers)| {
+            if tiers.get(callee) == Some(&CompileTier::Tier1Warm)
+                && callers.iter().any(|(caller, _, in_hot_loop)| {
+                    *in_hot_loop && tiers.get(caller) == Some(&CompileTier::Tier2Hot)
+                })
+            {
+                Some(callee.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for sym in hot_loop_callees {
+        tiers.insert(sym, CompileTier::Tier2Hot);
+    }
+
+    for (sym, tier) in tiers {
+        if let Some(func) = s_irs.get_mut(&sym) {
+            func.compile_tier = tier;
+        }
+    }
+}
+
+/// Resolve every internal function's final `CallingConv` and synchronize all caller
+/// `CalleeDecl::calling_conv` fields so callers and callees always agree (Pillar 2 soundness).
+fn synchronize_internal_calling_convs(
+    s_irs: &mut HashMap<String, Function>,
+    internal_symbols: &HashSet<String>,
+    address_taken: &HashSet<String>,
+    import_only_symbols: &HashSet<String>,
+    adapter_targets: &HashSet<String>,
+) {
+    let mut resolved: HashMap<String, crate::ir::CallingConv> =
+        HashMap::with_capacity_and_hasher(s_irs.len(), Default::default());
+    for (sym, func) in s_irs.iter_mut() {
+        if import_only_symbols.contains(sym) {
+            continue;
+        }
+        let is_internal = internal_symbols.contains(sym) && !adapter_targets.contains(sym);
+        let is_addr = address_taken.contains(sym);
+        let cc = crate::abi::select_calling_conv_direct(func, is_internal, is_addr);
+        func.calling_conv = cc;
+        resolved.insert(sym.clone(), cc);
+    }
+    for (sym, func) in s_irs.iter_mut() {
+        if import_only_symbols.contains(sym) {
+            continue;
+        }
+        for callee in &mut func.callees {
+            if let Some(&cc) = resolved.get(&callee.symbol) {
+                callee.calling_conv = cc;
+            }
+        }
+    }
+}
+
 /// Run the full crate-level CFG optimization, CGSCC pre-inlining, demand-driven layout lowering,
 /// parameterized MergeFunctions, x86-64 codegen, and Safe ICF pipeline.
 pub fn run_crate_pipeline<E: ParExecutor>(
@@ -318,6 +501,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         import_only_symbols,
         freeze_private_statics,
         freeze_pinned_statics,
+        lazy_cold_only_symbols,
         optimize,
         inline,
         pre_opt,
@@ -624,6 +808,29 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let mut sole_call_sites: HashSet<String> = sole_caller_map.keys().cloned().collect();
     sole_call_sites.extend(dual_small_sites);
 
+    // Backend v3 M1: Propagate physical 3-tier classification (`Tier0Cold` / `Tier1Warm` /
+    // `Tier2Hot`) and synchronize Pillar 2 internal calling conventions across all callers.
+    if optimize {
+        classify_crate_compile_tiers(
+            &mut s_irs,
+            &summaries,
+            &internal_symbols,
+            &address_taken,
+            &root_symbols,
+            &adapter_targets,
+            &import_only_symbols,
+            &target_feature_masks,
+            &lazy_cold_only_symbols,
+        );
+    }
+    synchronize_internal_calling_convs(
+        &mut s_irs,
+        &internal_symbols,
+        &address_taken,
+        &import_only_symbols,
+        &adapter_targets,
+    );
+
     // Phase 2a: Demand-Driven Root-First Lowering with zero-clone ownership move for un-inlinable
     // initial-frontier roots.
     let mut lowered_map: HashMap<String, crate::LirFunction> = HashMap::default();
@@ -929,13 +1136,108 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             }
         }
     }
-    if encode_list.len() > 2 {
-        encode_list.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
-    }
-    let compiled_results = exec.par_map(encode_list, |(sym, func)| {
-        let encoded = crate::encode_lowered_function(&func);
-        (sym, encoded)
-    });
+    // Phase 2c: Bottom-Up CGSCC Kahn-Wave x86-64 Encoding with Pillar 2 IPRA + Safe ICF.
+    // Compiles internal leaf callees first, records each callee's exact post-RA `IpraClobberMask`,
+    // and feeds those masks into higher-wave callers to shrink call-clobber spills.
+    let mut ipra_clobbers: HashMap<String, IpraClobberMask> = HashMap::default();
+    let compiled_results: Vec<(String, EncodedFunction)> = if optimize
+        && encode_list.len() > 1
+        && !pass_env.is_disabled("ipra")
+    {
+        let n_enc = encode_list.len();
+        let mut sym_to_idx: HashMap<String, usize> =
+            HashMap::with_capacity_and_hasher(n_enc, Default::default());
+        for (i, (sym, _)) in encode_list.iter().enumerate() {
+            sym_to_idx.insert(sym.clone(), i);
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_enc];
+        for (u, (_, func)) in encode_list.iter().enumerate() {
+            for blk in &func.blocks {
+                for &v in &blk.insts {
+                    let rec = func.inst(v);
+                    if !rec.is_dead() && rec.op == Opcode::Call {
+                        let callee_sym = &func.callees[rec.aux as usize].symbol;
+                        if internal_symbols.contains(callee_sym)
+                            && let Some(&w) = sym_to_idx.get(callee_sym)
+                            && w != u
+                            && !adj[u].contains(&w)
+                        {
+                            adj[u].push(w);
+                        }
+                    }
+                }
+            }
+        }
+        let (scc_of, scc_nodes) = compute_tarjan_sccs(&adj);
+        const MAX_IPRA_WAVES: usize = 16;
+        let mut scc_wave = vec![0usize; scc_nodes.len()];
+        let mut max_wave = 0usize;
+        // Tarjan emits SCCs in reverse topological order (callees have smaller `sid` than callers).
+        for (sid, comp) in scc_nodes.iter().enumerate() {
+            let mut w = 0usize;
+            for &u in comp {
+                for &v in &adj[u] {
+                    let csid = scc_of[v];
+                    if csid != sid {
+                        w = w.max(scc_wave[csid] + 1);
+                    }
+                }
+            }
+            let w = w.min(MAX_IPRA_WAVES - 1);
+            scc_wave[sid] = w;
+            max_wave = max_wave.max(w);
+        }
+        let mut waves: Vec<Vec<(String, crate::LirFunction)>> =
+            (0..=max_wave).map(|_| Vec::new()).collect();
+        for (idx, item) in encode_list.into_iter().enumerate() {
+            let w = scc_wave[scc_of[idx]];
+            waves[w].push(item);
+        }
+
+        let mut all_compiled = Vec::with_capacity(n_enc);
+        for mut wave_items in waves {
+            if wave_items.is_empty() {
+                continue;
+            }
+            if wave_items.len() > 2 {
+                wave_items.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
+            }
+            let ipra_snap: Option<Arc<HashMap<String, IpraClobberMask>>> =
+                if ipra_clobbers.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(ipra_clobbers.clone()))
+                };
+            let wave_res = exec.par_map(wave_items, move |(sym, func)| {
+                let (encoded, mask) =
+                    crate::encode_lowered_function_with_ipra(&func, ipra_snap.as_deref());
+                (sym, encoded, mask)
+            });
+            for (sym, encoded, mask) in wave_res {
+                if internal_symbols.contains(&sym) {
+                    ipra_clobbers.insert(sym.clone(), mask);
+                }
+                all_compiled.push((sym, encoded));
+            }
+        }
+        all_compiled
+    } else {
+        if encode_list.len() > 2 {
+            encode_list.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
+        }
+        let wave_res = exec.par_map(encode_list, |(sym, func)| {
+            let (encoded, mask) = crate::encode_lowered_function_with_ipra(&func, None);
+            (sym, encoded, mask)
+        });
+        let mut all_compiled = Vec::with_capacity(wave_res.len());
+        for (sym, encoded, mask) in wave_res {
+            if internal_symbols.contains(&sym) {
+                ipra_clobbers.insert(sym.clone(), mask);
+            }
+            all_compiled.push((sym, encoded));
+        }
+        all_compiled
+    };
 
     let mut encoded_map: HashMap<String, EncodedFunction> = HashMap::default();
     let mut icf_canonical: HashMap<u64, String> = HashMap::default();
@@ -990,10 +1292,22 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         }
     }
 
+    // Backend v3 M1 (Pillar 6 / S10): Materialize crate-shared cold panic/bounds-check
+    // trampoline `__kfrc_bounds_trap` in `.text.cold.__kfrc_bounds_trap` if any function jumped to it.
+    let references_shared_trap = encoded_map
+        .values()
+        .any(|enc| enc.references().any(|r| r == SHARED_BOUNDS_TRAP_SYMBOL));
+    if references_shared_trap && !encoded_map.contains_key(SHARED_BOUNDS_TRAP_SYMBOL) {
+        let stub = emit_shared_bounds_trap_stub();
+        merged_helpers.push(SHARED_BOUNDS_TRAP_SYMBOL.to_owned());
+        encoded_map.insert(SHARED_BOUNDS_TRAP_SYMBOL.to_owned(), stub);
+    }
+
     Ok(CratePipelineOutput {
         encoded_map,
         merged_helpers,
         merged_data_objects,
+        ipra_clobbers,
         total_inlined,
         shape_dedup,
         frozen_statics,

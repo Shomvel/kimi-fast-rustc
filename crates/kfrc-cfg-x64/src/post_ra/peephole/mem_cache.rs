@@ -288,6 +288,10 @@ pub(super) fn run_mem_cache_pass(
                     cached_out.push(MInst::StoreImm { mem, imm, bytes });
                 }
             }
+            inst @ (MInst::AluMI { mem, bytes, .. } | MInst::AluMR { mem, bytes, .. }) => {
+                inval_mem_write(mem, bytes, &mut mem_cache, &mut xmm_cache);
+                cached_out.push(inst);
+            }
             MInst::MovImm {
                 dst: Reg::Phys(d),
                 imm,
@@ -484,6 +488,7 @@ pub(super) fn run_mem_cache_pass(
                     | MInst::LeaSymbol { dst, .. }
                     | MInst::SlotAddr { dst, .. }
                     | MInst::Load { dst, .. }
+                    | MInst::LoadSx { dst, .. }
                     | MInst::AtomicLoad { dst, .. }
                     | MInst::Mov { dst, .. }
                     | MInst::Mov32 { dst, .. }

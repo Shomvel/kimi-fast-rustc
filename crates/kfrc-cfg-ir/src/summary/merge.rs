@@ -18,8 +18,9 @@ pub struct MergedGroup {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum HoleValue {
     Scalar(u128),
+    /// Unified symbol-address hole covering both `Opcode::SymbolAddr` (`addend = 0`) and
+    /// `Opcode::Const(ConstData::SymbolAddress { symbol, addend })` (e.g. `core::panic::Location`).
     SymAddr(String, i64),
-    Symbol(String),
 }
 
 struct CanonView<'a> {
@@ -36,8 +37,10 @@ struct CanonView<'a> {
 
 impl<'a> CanonView<'a> {
     fn build(func: &'a Function) -> Option<Self> {
-        if func.calling_conv != CallingConv::SysV
-            || func.abi.c_variadic
+        if !matches!(
+            func.calling_conv,
+            CallingConv::SysV | CallingConv::ColdPreserveMost
+        ) || func.abi.c_variadic
             || func.blocks.is_empty()
         {
             return None;
@@ -52,9 +55,6 @@ impl<'a> CanonView<'a> {
                 PassMode::Pair | PassMode::ScalarPair(_) => abi_arg_regs += 2,
                 _ => abi_arg_regs += 1,
             }
-        }
-        if abi_arg_regs > 6 {
-            return None;
         }
         let rpo = func.compute_rpo();
         if rpo.is_empty() {
@@ -146,8 +146,9 @@ impl<'a> CanonView<'a> {
                 )),
                 crate::ir::ConstData::ZeroSized | crate::ir::ConstData::VecZero => None,
             },
-            Opcode::SymbolAddr => Some(HoleValue::Symbol(
+            Opcode::SymbolAddr => Some(HoleValue::SymAddr(
                 self.func.symbols[rec.aux as usize].clone(),
+                0,
             )),
             _ => None,
         }
@@ -325,6 +326,7 @@ impl<'a> CanonView<'a> {
     fn skeleton_hash(&self) -> u64 {
         let f = self.func;
         let mut h = FxHasher::default();
+        f.calling_conv.hash(&mut h);
         f.abi.args.hash(&mut h);
         f.abi.ret.hash(&mut h);
         f.target_features.hash(&mut h);
@@ -344,7 +346,22 @@ impl<'a> CanonView<'a> {
             self.live_insts[ri].len().hash(&mut h);
             for &v in &self.live_insts[ri] {
                 let rec = f.inst(v);
-                (rec.op as u8, rec.flags).hash(&mut h);
+                // Unify `Opcode::Const(SymbolAddress)` and `Opcode::SymbolAddr` so functions
+                // differing only in `core::panic::Location` or constant symbol pointers hash
+                // into the same merge bucket.
+                let is_sym_hole = matches!(
+                    rec.op,
+                    Opcode::SymbolAddr
+                ) || (rec.op == Opcode::Const
+                    && matches!(
+                        f.consts.get(rec.aux as usize),
+                        Some(crate::ir::ConstData::SymbolAddress { .. })
+                    ));
+                if is_sym_hole {
+                    (Opcode::SymbolAddr as u8, rec.flags).hash(&mut h);
+                } else {
+                    (rec.op as u8, rec.flags).hash(&mut h);
+                }
                 self.inst_type_sig(v).hash(&mut h);
                 match rec.op {
                     Opcode::Const => {
@@ -357,7 +374,7 @@ impl<'a> CanonView<'a> {
                         tag.hash(&mut h);
                     }
                     Opcode::SymbolAddr => {
-                        5u8.hash(&mut h);
+                        2u8.hash(&mut h);
                     }
                     Opcode::SlotAddr => {
                         let cs = self.slot_map.get(rec.aux as usize).copied().unwrap_or(u32::MAX);
@@ -511,7 +528,9 @@ impl<'a> CanonView<'a> {
 
 fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usize, usize)>> {
     let (fa, fb) = (a.func, b.func);
-    if fa.abi.args != fb.abi.args
+    if fa.calling_conv != fb.calling_conv
+        || fa.is_nounwind != fb.is_nounwind
+        || fa.abi.args != fb.abi.args
         || fa.abi.ret != fb.abi.ret
         || fa.target_features != fb.target_features
         || a.word_class(fa.return_ty) != b.word_class(fb.return_ty)
@@ -546,7 +565,12 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
             let vb = b.live_insts[ri][ii];
             let ra = fa.inst(va);
             let rb = fb.inst(vb);
-            if ra.op != rb.op || ra.flags != rb.flags || a.inst_type_sig(va) != b.inst_type_sig(vb)
+            let ops_compatible = ra.op == rb.op
+                || matches!(
+                    (ra.op, rb.op),
+                    (Opcode::Const, Opcode::SymbolAddr) | (Opcode::SymbolAddr, Opcode::Const)
+                );
+            if !ops_compatible || ra.flags != rb.flags || a.inst_type_sig(va) != b.inst_type_sig(vb)
             {
                 return None;
             }
@@ -555,6 +579,9 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                     let ha = a.hole_val(va);
                     let hb = b.hole_val(vb);
                     if ha.is_none() && hb.is_none() {
+                        if ra.op != rb.op {
+                            return None;
+                        }
                         // Non-hole constants (e.g., Float/VecZero/ZeroSized): must match identically.
                         let same = match ra.op {
                             Opcode::Const => {
@@ -836,18 +863,28 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
         // via parameterized `.rodata` descriptor merging or hot-path function-pointer holes!
         // Exact 0-diff cross-CGU duplicates (`diffs.is_empty()`) are STILL merged cleanly.
         let canon_fn: &Function = funcs[sym].borrow();
+        let is_cold_tier = canon_fn.compile_tier == crate::ir::CompileTier::Tier0Cold;
         let has_hot_loop = canon_fn
             .blocks
             .iter()
             .any(|b| b.loop_depth > 0 && !b.is_cold);
         let forbid_param_merge = has_hot_loop && canon_view.total_live >= 80;
-        // Up to `reg_holes_cap` holes are passed directly in SysV arg regs; larger hole sets
-        // (up to 16, e.g. Unicode category tables + cold panic locations) pack into one 8B-aligned
-        // read-only `.rodata` descriptor passed in a single register (`leaq desc(%rip), %reg; jmp`)!
-        // When `reg_holes_cap == 0` (6 ABI arg regs), we can STILL merge exact 0-hole cross-CGU
-        // duplicates (`max_holes = 0`)!
-        let max_holes = if reg_holes_cap == 0 || forbid_param_merge {
+        // Backend v3 M1 (`tiered-pipeline.md` §3.3):
+        // - Up to `reg_holes_cap` holes (<= 2 for cold tier) pass directly in SysV arg regs.
+        // - Larger hole sets (> 2 on cold tier, > reg_holes_cap, or when ABI arg regs are full
+        //   on cold functions with >= 40 live insts) pack into one 8B-aligned read-only `.rodata`
+        //   descriptor passed as a single extra pointer parameter.
+        // - Exact 0-diff duplicates (`diffs.is_empty()`) ALWAYS merge regardless of `abi_arg_regs`.
+        let max_holes = if forbid_param_merge {
             0usize
+        } else if reg_holes_cap == 0 {
+            if is_cold_tier && canon_view.total_live >= 40 {
+                16usize
+            } else {
+                0usize
+            }
+        } else if is_cold_tier {
+            24usize
         } else if canon_view.total_live >= 30 {
             16usize
         } else {
@@ -979,12 +1016,18 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             continue;
         }
 
-        let use_desc_table = num_holes > reg_holes_cap;
+        let use_desc_table = num_holes > reg_holes_cap || (is_cold_tier && num_holes > 2);
         // Only merge when the body is big enough to easily outweigh `members.len()` thunks!
         let min_live = if num_holes == 0 {
             10
         } else if use_desc_table {
-            40 + num_holes * 2
+            if is_cold_tier {
+                18 + num_holes
+            } else {
+                40 + num_holes * 2
+            }
+        } else if is_cold_tier {
+            12 + num_holes
         } else {
             22 + num_holes * 3
         };
@@ -1004,7 +1047,9 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
 
         let mut helper = canon_view.func.clone();
         helper.symbol = helper_sym.clone();
-        helper.calling_conv = CallingConv::SysV;
+        helper.calling_conv = canon_fn.calling_conv;
+        helper.compile_tier = canon_fn.compile_tier;
+        helper.is_nounwind = canon_fn.is_nounwind;
         // Clear all constant/range facts so `canon`-specific facts never leak into other members!
         for fact in helper.facts_mut() {
             *fact = ValueFact::Unknown;
@@ -1064,7 +1109,9 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 orig.return_ty,
                 orig.types.clone(),
             );
-            w.calling_conv = CallingConv::SysV;
+            w.calling_conv = orig.calling_conv;
+            w.compile_tier = orig.compile_tier;
+            w.is_nounwind = orig.is_nounwind;
             w.data_objects = orig.data_objects.clone();
             w.target_features = orig.target_features.clone();
 
@@ -1101,13 +1148,6 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                                 offset: off as u64,
                                 target: s.clone(),
                                 addend: *addend,
-                            });
-                        }
-                        HoleValue::Symbol(s) => {
-                            relocs.push(kfrc_body::DataRelocation {
-                                offset: off as u64,
-                                target: s.clone(),
-                                addend: 0,
                             });
                         }
                     }
@@ -1166,37 +1206,37 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                         }
                         HoleValue::SymAddr(s, addend) => {
                             let sid = w.intern_symbol(s);
-                            let cid = w.add_const(crate::ir::ConstData::SymbolAddress {
-                                symbol: sid,
-                                addend: *addend,
-                            });
-                            w.append_inst(
-                                entry,
-                                crate::ir::InstRec::new(
-                                    Opcode::Const,
-                                    crate::alias::AliasDomain::NONE,
-                                    cid.0,
-                                    0,
-                                    0,
-                                ),
-                                hole_ty,
-                                ValueFact::NonNull,
-                            )
-                        }
-                        HoleValue::Symbol(s) => {
-                            let sid = w.intern_symbol(s);
-                            w.append_inst(
-                                entry,
-                                crate::ir::InstRec::new(
-                                    Opcode::SymbolAddr,
-                                    crate::alias::AliasDomain::NONE,
-                                    sid.0,
-                                    0,
-                                    0,
-                                ),
-                                hole_ty,
-                                ValueFact::NonNull,
-                            )
+                            if *addend == 0 {
+                                w.append_inst(
+                                    entry,
+                                    crate::ir::InstRec::new(
+                                        Opcode::SymbolAddr,
+                                        crate::alias::AliasDomain::NONE,
+                                        sid.0,
+                                        0,
+                                        0,
+                                    ),
+                                    hole_ty,
+                                    ValueFact::NonNull,
+                                )
+                            } else {
+                                let cid = w.add_const(crate::ir::ConstData::SymbolAddress {
+                                    symbol: sid,
+                                    addend: *addend,
+                                });
+                                w.append_inst(
+                                    entry,
+                                    crate::ir::InstRec::new(
+                                        Opcode::Const,
+                                        crate::alias::AliasDomain::NONE,
+                                        cid.0,
+                                        0,
+                                        0,
+                                    ),
+                                    hole_ty,
+                                    ValueFact::NonNull,
+                                )
+                            }
                         }
                     };
                     call_args.push(arg_v.0);
@@ -1206,7 +1246,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             let callee_id = w.add_callee(crate::ir::CalleeDecl {
                 symbol: helper_sym.clone(),
                 abi: helper.abi.clone(),
-                calling_conv: CallingConv::SysV,
+                calling_conv: helper.calling_conv,
                 atomic_kind: None,
             });
             let (args_start, args_len) = w.push_extra(&call_args);

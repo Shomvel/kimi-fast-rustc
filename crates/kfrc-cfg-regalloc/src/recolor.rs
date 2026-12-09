@@ -160,6 +160,18 @@ impl RegAllocator {
                 Some(v) => PREG_LIMIT + self.child_at(v.0, pos),
                 None => r.bits(),
             };
+            let mut handled_tied = false;
+            for op in ops {
+                if let OperandKind::TiedDef(k) = op.kind {
+                    let dst = endpoint(op.reg, 2 * i + 1);
+                    let src = endpoint(ops[k as usize].reg, 2 * i);
+                    add(src, dst, i, false, false);
+                    handled_tied = true;
+                }
+            }
+            if handled_tied {
+                continue;
+            }
             let dst = endpoint(ops[0].reg, 2 * i + 1);
             // A commuting operation costs no copy when the result shares a
             // register with either input: count the one it shares now.

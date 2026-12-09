@@ -209,27 +209,37 @@ impl<'a> IselCtx<'a> {
                     self.emit_load_exact(Reg::Virt(hi), mem_hi, sa_size - 8, out);
                 } else if let Some((bits, signed)) = self.func.scalar_int_info(ty) {
                     let bytes = (bits.div_ceil(8)).clamp(1, 8);
-                    out.push(MInst::Load {
-                        dst: Reg::Virt(dst),
-                        mem,
-                        bytes,
-                    });
-                    if signed && bits < 64 {
-                        let shift = (64 - bits) as i32;
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shl,
+                    if signed && matches!(bits, 8 | 16 | 32) {
+                        // Hardware sign-extending memory load (`movsbq`/`movswq`/`movslq`),
+                        // replacing 3-inst `Load + Shl + Sar` with 1 compact instruction!
+                        out.push(MInst::LoadSx {
                             dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(dst),
-                            imm: shift,
-                            is_32: false,
+                            mem,
+                            src_bytes: bytes,
                         });
-                        out.push(MInst::AluRI {
-                            op: AluOp::Sar,
+                    } else {
+                        out.push(MInst::Load {
                             dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(dst),
-                            imm: shift,
-                            is_32: false,
+                            mem,
+                            bytes,
                         });
+                        if signed && bits < 64 {
+                            let shift = (64 - bits) as i32;
+                            out.push(MInst::AluRI {
+                                op: AluOp::Shl,
+                                dst: Reg::Virt(dst),
+                                lhs: Reg::Virt(dst),
+                                imm: shift,
+                                is_32: false,
+                            });
+                            out.push(MInst::AluRI {
+                                op: AluOp::Sar,
+                                dst: Reg::Virt(dst),
+                                lhs: Reg::Virt(dst),
+                                imm: shift,
+                                is_32: false,
+                            });
+                        }
                     }
                 } else {
                     self.emit_load_exact(Reg::Virt(dst), mem, sa_size.min(8), out);
@@ -455,6 +465,8 @@ impl<'a> IselCtx<'a> {
             xmm_rets: Vec::new(),
             has_wide_vec_arg: false,
             varargs_al: None,
+            preserve_most: false,
+            extra_rets: Vec::new(),
         });
     }
 

@@ -30,6 +30,8 @@ pub use crate::mir::{
 /// Physical x86-64 System V GPR ABI register sequences.
 pub const SYSV_ARG_REGS: [u8; 6] = [7, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
 pub const SYSV_RET_REGS: [u8; 2] = [0, 2]; // rax, rdx
+/// Pillar 2 `WideMultiRegReturn` GPR return sequence (up to 6 GPRs = 48B direct return).
+pub const WIDE_RET_REGS: [u8; 6] = [0, 2, 1, 6, 7, 8]; // rax, rdx, rcx, rsi, rdi, r8
 
 /// Lower a verified, sealed L2 [`LirFunction`] directly into x86-64 `MFunc` (no Cranelift!).
 pub fn select_instructions(func: &LirFunction) -> MFunc {
@@ -54,6 +56,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         narrow_written_slots: HashSet::default(),
         cur_block_is_cold: false,
         const_div_cache: HashMap::default(),
+        wide_sret_slot: None,
     };
 
     if isel.has_simd {
@@ -72,11 +75,30 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         &mut isel.local_frame_bytes,
     );
 
+    // Pillar 2 `WideMultiRegReturn`: for `PassMode::Indirect` 24..=48B returns, allocate a
+    // callee-local stack buffer instead of taking an `sret` pointer in `param 0` (`%rdi`),
+    // and load `WIDE_RET_REGS[0..gprs]` at every `Terminator::Return`.
+    if let CallingConv::WideMultiRegReturn { gprs, xmms: 0 } = func.calling_conv
+        && (3..=6).contains(&gprs)
+        && func.abi.ret == PassMode::Indirect
+        && !func.param_values.is_empty()
+    {
+        let bytes = u32::from(gprs) * 8;
+        isel.local_frame_bytes = align_up(isel.local_frame_bytes, 8) + bytes;
+        let sret_off = -(isel.local_frame_bytes as i32);
+        isel.wide_sret_slot = Some((sret_off, gprs));
+    }
+
     // Pre-allocate VRegs for all entry parameters and block params so cross-block uses resolve.
     // Enforce SysV AMD64 psABI §3.2.3 all-or-nothing register allocation for 2-lane args (L17 #2).
     let mut abi_reg_idx = 0usize;
     let mut abi_xmm_idx = 0u8;
     for (i, &pv) in func.param_values.iter().enumerate() {
+        if i == 0 && isel.wide_sret_slot.is_some() {
+            let vr = isel.alloc_vreg();
+            isel.val_to_vreg[pv.index()] = Some(vr);
+            continue;
+        }
         let mode = func.abi.args.get(i).copied().unwrap_or(PassMode::Direct);
         match mode {
             PassMode::Ignore | PassMode::IndirectOnStack => {
@@ -323,6 +345,9 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         ret_is_wide_vec,
         max_local_slot_align: isel.max_local_slot_align,
         dynamic_realign_outgoing_bytes: 0,
+        calling_conv: func.calling_conv,
+        is_nounwind: func.is_nounwind,
+        section_tier: func.compile_tier.section_tier(),
     };
     eliminate_dead_vreg_defs(&mut mfunc);
     merge_identical_tail_blocks(&mut mfunc);
@@ -335,6 +360,7 @@ mod call;
 mod inline_asm;
 mod inst;
 mod int128;
+mod match_dag;
 mod mem;
 mod simd;
 mod slots;
@@ -365,6 +391,8 @@ struct IselCtx<'a> {
     /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits) -> q_vreg` so adjacent `x % d`
     /// and `x / d` (e.g. `itoa`/`ryu` `10000` & `100` loops) share ONE magic multiply!
     const_div_cache: HashMap<(VReg, u64, u8), VReg>,
+    /// Pillar 2 `WideMultiRegReturn`: callee-local `(rbp_neg_offset, gprs)` replacing `sret` param 0.
+    wide_sret_slot: Option<(i32, u8)>,
 }
 
 fn binop_to_cc(op: BinaryOp, signed: bool) -> Option<CondCode> {

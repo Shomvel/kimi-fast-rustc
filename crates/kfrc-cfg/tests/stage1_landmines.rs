@@ -687,6 +687,9 @@ fn test_stage1_l31_tls_r12_emits_mandatory_sib() {
         ret_is_wide_vec: false,
         max_local_slot_align: 8,
         dynamic_realign_outgoing_bytes: 0,
+        calling_conv: kfrc_cfg::ir::CallingConv::SysV,
+        is_nounwind: false,
+        section_tier: kfrc_body::CodeSectionTier::Normal,
     };
     let enc = encode_x86_64(&mf);
     // Expected for `lea r12, [r12 + disp32]`: REX.W|R|B = 0x4D, opcode 0x8D, ModRM(2,4,4) = 0xA4, SIB = 0x24, disp32 = 00 00 00 00
@@ -796,6 +799,9 @@ fn test_stage1_l32_l45_cross_block_eflags_preserves_cf() {
         ret_is_wide_vec: false,
         max_local_slot_align: 8,
         dynamic_realign_outgoing_bytes: 0,
+        calling_conv: kfrc_cfg::ir::CallingConv::SysV,
+        is_nounwind: false,
+        section_tier: kfrc_body::CodeSectionTier::Normal,
     };
     let enc = encode_x86_64(&mf);
     // Must NOT contain `31 C9` (`xor ecx, ecx`) or `48 83 C9 FF` (`or rcx, -1`)!

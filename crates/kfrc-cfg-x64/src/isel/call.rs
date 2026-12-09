@@ -120,6 +120,57 @@ impl<'a> IselCtx<'a> {
             _ => {}
         }
         self.has_calls = true;
+        // Pillar 2 `WideMultiRegReturn`: when calling an internal 24..=48B `PassMode::Indirect`
+        // callee with `WideMultiRegReturn { gprs, xmms: 0 }`, omit `raw_args[0]` (`sret` ptr)
+        // from outgoing ABI regs, receive `WIDE_RET_REGS[0..gprs]`, and store into `[dst_ptr + 8*k]`.
+        if let CallingConv::WideMultiRegReturn { gprs, xmms: 0 } = callee.calling_conv
+            && (3..=6).contains(&gprs)
+            && callee.abi.ret == PassMode::Indirect
+            && !raw_args.is_empty()
+        {
+            let dst_ptr = self.ensure_gpr_vreg(ValueId(raw_args[0]), out);
+            let sub_abi = FunctionAbi {
+                args: callee.abi.args.iter().skip(1).copied().collect(),
+                ret: PassMode::Ignore,
+                c_variadic: callee.abi.c_variadic,
+            };
+            let expanded = self.expand_call_args_abi(&raw_args[1..], Some(&sub_abi), out);
+            let has_wide_vec_arg = sub_abi
+                .args
+                .iter()
+                .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
+            let varargs_al = sub_abi.c_variadic.then_some(expanded.xmm_used);
+            let mut extra_rets: Vec<(PReg, Reg)> = Vec::with_capacity(usize::from(gprs));
+            let mut ret_vregs: Vec<VReg> = Vec::with_capacity(usize::from(gprs));
+            for k in 0..usize::from(gprs) {
+                let pr = PReg::from_u8(WIDE_RET_REGS[k]);
+                let vr = self.alloc_vreg();
+                self.reg_hints.insert(vr, pr);
+                extra_rets.push((pr, Reg::Virt(vr)));
+                ret_vregs.push(vr);
+            }
+            out.push(MInst::CallDirect {
+                symbol: callee.symbol,
+                args: expanded.gpr_args,
+                stack_args: expanded.stack_args,
+                ret: None,
+                ret2: None,
+                xmm_args: expanded.xmm_args,
+                xmm_rets: Vec::new(),
+                has_wide_vec_arg,
+                varargs_al,
+                preserve_most: false,
+                extra_rets,
+            });
+            for (k, rv) in ret_vregs.into_iter().enumerate() {
+                out.push(MInst::Store {
+                    mem: MemOp::base_disp(Reg::Virt(dst_ptr), (k as i32) * 8),
+                    src: Reg::Virt(rv),
+                    bytes: 8,
+                });
+            }
+            return;
+        }
         let expanded = self.expand_call_args_abi(&raw_args, Some(&callee.abi), out);
         let has_wide_vec_arg = callee
             .abi
@@ -128,12 +179,14 @@ impl<'a> IselCtx<'a> {
             .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
         let varargs_al = callee.abi.c_variadic.then_some(expanded.xmm_used);
         let is_dual_channel = matches!(callee.calling_conv, CallingConv::DualChannelResult { .. });
+        let preserve_most = matches!(callee.calling_conv, CallingConv::ColdPreserveMost);
         self.emit_call_with_ret(
             v,
             CallTarget::Direct(callee.symbol),
             expanded,
             callee.abi.ret,
             is_dual_channel,
+            preserve_most,
             has_wide_vec_arg,
             varargs_al,
             out,
@@ -166,6 +219,7 @@ impl<'a> IselCtx<'a> {
             expanded,
             ret_mode,
             false,
+            false,
             has_wide_vec_arg,
             varargs_al,
             out,
@@ -180,6 +234,7 @@ impl<'a> IselCtx<'a> {
         expanded: super::abi::ExpandedCallArgs,
         ret_mode: PassMode,
         is_dual_channel: bool,
+        preserve_most: bool,
         has_wide_vec_arg: bool,
         varargs_al: Option<u8>,
         out: &mut Vec<MInst>,
@@ -348,6 +403,8 @@ impl<'a> IselCtx<'a> {
                 xmm_rets,
                 has_wide_vec_arg,
                 varargs_al,
+                preserve_most,
+                extra_rets: Vec::new(),
             }),
             CallTarget::Indirect(target) => out.push(MInst::CallIndirect {
                 target,

@@ -30,7 +30,7 @@ pub(crate) mod util;
 pub use kfrc_cfg_ir::PassEnv;
 
 use kfrc_cfg_ir::analysis::AnalysisCache;
-use kfrc_cfg_ir::ir::{FuncFlags, Function};
+use kfrc_cfg_ir::ir::{CompileTier, FuncFlags, Function, Opcode, Terminator, ValueId};
 use crate::forward::{CalleeProvider, ForwardStats, fused_forward_reduce};
 use crate::idioms::{IdiomStats, run_endian_combine};
 use crate::lattice::solve_combined_lattice;
@@ -58,26 +58,232 @@ pub struct OptStats {
     pub epochs_skipped: u32,
 }
 
-/// Static 3-Tier compilation budget (Tier 0 Cold/Glue, Tier 1 Standard, Tier 2 Hot Compute).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OptTier {
-    ColdGlue,
-    Standard,
-    HotCompute,
+/// Heuristic recognizing standard Rust cold/panic/formatting/drop-glue symbols.
+pub fn is_cold_symbol_name(symbol: &str) -> bool {
+    symbol.contains("panicking")
+        || symbol.contains("unwrap_failed")
+        || symbol.contains("expect_failed")
+        || symbol.contains("slice_index")
+        || symbol.contains("fmt7Display")
+        || symbol.contains("fmt5Debug")
+        || symbol.contains("Display3fmt")
+        || symbol.contains("Debug3fmt")
+        || symbol.contains("panic_bounds_check")
+        || symbol.contains("panic_const")
+        || symbol.contains("drop_in_place")
 }
 
-fn classify_opt_tier(func: &Function, flags: FuncFlags) -> OptTier {
-    if func.has_loops
+/// Classify a single function into its physical Backend v3 [`CompileTier`].
+///
+/// Honors pre-seeded `CompileTier::Tier0Cold` (from Pillar 1 `LazyMonoGraph::is_cold_only`,
+/// `#[cold]`, or `ProgramGraph` cold-contagion) and `CompileTier::Tier2Hot` (from hot-loop
+/// propagation or non-baseline `#[target_feature]`).
+pub fn classify_compile_tier(func: &Function, flags: FuncFlags) -> CompileTier {
+    let has_hot_loop = func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
+    if func.compile_tier == CompileTier::Tier0Cold && !has_hot_loop {
+        return CompileTier::Tier0Cold;
+    }
+    if func.compile_tier == CompileTier::Tier2Hot
+        || has_hot_loop
+        || func.target_features.has_non_baseline()
         || flags.has_any(FuncFlags::HAS_I128 | FuncFlags::HAS_SIMD)
     {
-        OptTier::HotCompute
-    } else if func.blocks.first().is_some_and(|b| b.is_cold)
-        || (func.blocks.len() <= 2 && func.num_insts() <= 24)
-    {
-        OptTier::ColdGlue
-    } else {
-        OptTier::Standard
+        return CompileTier::Tier2Hot;
     }
+    if func.blocks.first().is_some_and(|b| b.is_cold)
+        || (is_cold_symbol_name(&func.symbol) && !func.has_loops)
+    {
+        return CompileTier::Tier0Cold;
+    }
+    CompileTier::Tier1Warm
+}
+
+/// Tier 0 (`ColdGlue`) O(N) anti-bloat single-pass cleanup (`tiered-pipeline.md` §3.1):
+///
+/// 1. Resolves type-preserving `Opcode::Copy` chains so redundant MIR temporaries never
+///    materialize into `[rbp - off]` stack slots in `fast_lower_cold`.
+/// 2. Recomputes use counts and deletes unused pure instructions in one linear scan.
+///
+/// Skips all expensive mid-end analyses (`early_sroa`, `solve_combined_lattice`,
+/// `CopyingPhase`, `devirt`, `memcpyopt`, `loops`, `idioms`, `slp`).
+pub fn tier0_cold_cleanup(func: &mut Function) {
+    let n = func.num_insts();
+    let mut copy_root: Vec<ValueId> = (0..n as u32).map(ValueId).collect();
+    for v_idx in 0..n {
+        let v = ValueId(v_idx as u32);
+        let rec = func.inst(v);
+        if !rec.is_dead() && rec.op == Opcode::Copy {
+            let mut cur = ValueId(rec.a);
+            let dst_ty = func.ty(v);
+            let mut steps = 0u8;
+            while cur.index() < n && steps < 16 {
+                let crec = func.inst(cur);
+                if !crec.is_dead() && crec.op == Opcode::Copy && func.ty(ValueId(crec.a)) == dst_ty
+                {
+                    cur = ValueId(crec.a);
+                    steps += 1;
+                } else {
+                    break;
+                }
+            }
+            if cur.index() < n && func.ty(cur) == dst_ty {
+                copy_root[v_idx] = cur;
+            }
+        }
+    }
+
+    let resolve = |raw: u32| -> u32 {
+        let idx = raw as usize;
+        if idx < copy_root.len() {
+            copy_root[idx].0
+        } else {
+            raw
+        }
+    };
+
+    // Rewrite value operands across instructions, extra slices, and terminators in O(N).
+    let n_blocks = func.blocks.len();
+    for bi in 0..n_blocks {
+        let insts_len = func.blocks[bi].insts.len();
+        for ii in 0..insts_len {
+            let v = func.blocks[bi].insts[ii];
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::Const
+                | Opcode::Param
+                | Opcode::BlockParam
+                | Opcode::SlotAddr
+                | Opcode::SymbolAddr
+                | Opcode::TlsAddr => {}
+                Opcode::Select => {
+                    let r = func.inst_mut(v);
+                    r.aux = resolve(r.aux);
+                    r.a = resolve(r.a);
+                    r.b = resolve(r.b);
+                }
+                Opcode::BinOp
+                | Opcode::CheckedBinOp
+                | Opcode::MakeSlice
+                | Opcode::PackWords
+                | Opcode::IndexAddr
+                | Opcode::Store
+                | Opcode::BoundsCheck
+                | Opcode::HeapAlloc
+                | Opcode::VecBinOp => {
+                    let r = func.inst_mut(v);
+                    r.a = resolve(r.a);
+                    r.b = resolve(r.b);
+                }
+                Opcode::Copy
+                | Opcode::Opaque
+                | Opcode::Cast
+                | Opcode::UnaryOp
+                | Opcode::Field
+                | Opcode::FieldAddr
+                | Opcode::Discriminant
+                | Opcode::VariantPayload
+                | Opcode::SlicePtr
+                | Opcode::SliceLen
+                | Opcode::Load
+                | Opcode::ExtractWord
+                | Opcode::Assume
+                | Opcode::Escape
+                | Opcode::VecUnary => {
+                    let r = func.inst_mut(v);
+                    r.a = resolve(r.a);
+                }
+                Opcode::UpdateField => {
+                    let r = func.inst_mut(v);
+                    r.a = resolve(r.a);
+                    r.b = resolve(r.b);
+                }
+                op if op.uses_extra_slice() => {
+                    let start = rec.a as usize;
+                    let end = start + rec.b as usize;
+                    if end <= func.extra.len() {
+                        for slot in &mut func.extra[start..end] {
+                            *slot = resolve(*slot);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut edge_ranges = Vec::new();
+        match &mut func.blocks[bi].term {
+            Terminator::Goto(t) => edge_ranges.push(t.args),
+            Terminator::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                *cond = ValueId(resolve(cond.0));
+                edge_ranges.push(then_target.args);
+                edge_ranges.push(else_target.args);
+            }
+            Terminator::Switch {
+                discriminant,
+                cases,
+                otherwise,
+            } => {
+                *discriminant = ValueId(resolve(discriminant.0));
+                for &(_, t) in cases.iter() {
+                    edge_ranges.push(t.args);
+                }
+                edge_ranges.push(otherwise.args);
+            }
+            Terminator::Return(Some(rv)) => {
+                *rv = ValueId(resolve(rv.0));
+            }
+            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        }
+        for range in edge_ranges {
+            let r = range.as_usize_range();
+            if r.end <= func.edge_args.len() {
+                for arg in &mut func.edge_args[r] {
+                    *arg = ValueId(resolve(arg.0));
+                }
+            }
+        }
+    }
+
+    func.recompute_uses();
+    for bi in 0..n_blocks {
+        let mut kept = Vec::with_capacity(func.blocks[bi].insts.len());
+        let old = std::mem::take(&mut func.blocks[bi].insts);
+        for v in old {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            let is_side_effecting = rec.is_pinned()
+                || matches!(
+                    rec.op,
+                    Opcode::Store
+                        | Opcode::Call
+                        | Opcode::CallIndirect
+                        | Opcode::CopyBytes
+                        | Opcode::HeapAlloc
+                        | Opcode::HeapFree
+                        | Opcode::BoundsCheck
+                        | Opcode::InlineAsm
+                        | Opcode::StorageLive
+                        | Opcode::StorageDead
+                        | Opcode::Assume
+                        | Opcode::Escape
+                );
+            if rec.uses == 0 && !is_side_effecting {
+                func.inst_mut(v).mark_dead();
+                continue;
+            }
+            kept.push(v);
+        }
+        func.blocks[bi].insts = kept;
+    }
+    func.recompute_uses();
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -227,18 +433,27 @@ pub fn optimize_function(
         panic!("verify pre-opt `{}` failed: {e}", func.symbol);
     }
 
-    // Phase 1a: Unified Combined Optimistic Lattice (SCCP + Range + KnownBits + Enum Mask).
-    // Fast skip for tiny single-block straight-line leaf functions with no `Switch`/`Discriminant`
-    // (already fully covered by `fused_forward_reduce` without allocating a lattice worklist).
-    let opt_tier = classify_opt_tier(&func, stats.flags);
+    // Phase 1a: Physical 3-Tier dispatch (`CompileTier::{Tier0Cold, Tier1Warm, Tier2Hot}`).
+    let compile_tier = classify_compile_tier(&func, stats.flags);
+    func.compile_tier = compile_tier;
+    if compile_tier == CompileTier::Tier0Cold && !env.is_disabled("tier0_bypass") {
+        tier0_cold_cleanup(&mut func);
+        stats.flags = func.compute_flags();
+        if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&func) {
+            panic!("verify post-tier0 `{}` failed: {e}", func.symbol);
+        }
+        env.post_pass(&func, "tier0_cold_cleanup");
+        return (func, stats);
+    }
+
     let is_tf_caller = callees.caller_has_target_features(&func.symbol);
     let max_rounds = if is_tf_caller {
         cfg.max_forward_rounds.max(6)
     } else {
-        match opt_tier {
-            OptTier::ColdGlue => cfg.max_forward_rounds.min(1),
-            OptTier::Standard => cfg.max_forward_rounds.min(3),
-            OptTier::HotCompute => cfg.max_forward_rounds,
+        match compile_tier {
+            CompileTier::Tier0Cold => cfg.max_forward_rounds.min(1),
+            CompileTier::Tier1Warm => cfg.max_forward_rounds.min(2),
+            CompileTier::Tier2Hot => cfg.max_forward_rounds,
         }
     };
     let mut cache = AnalysisCache::new(&func);

@@ -100,12 +100,21 @@ pub(crate) fn eliminate_dead_spill_stores(
             }
             MInst::Store { mem, bytes, .. }
             | MInst::AtomicStore { mem, bytes, .. }
-            | MInst::StoreImm { mem, bytes, .. } => {
-                // Partial non-8B store overlapping a spill slot: conservatively treat as read.
+            | MInst::StoreImm { mem, bytes, .. }
+            | MInst::AluMI { mem, bytes, .. }
+            | MInst::AluMR { mem, bytes, .. } => {
+                // Partial non-8B store or RMW overlapping a spill slot: conservatively treat as read.
                 mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
             }
             MInst::Load { mem, bytes, .. } | MInst::AtomicLoad { mem, bytes, .. } => {
                 mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
+            }
+            MInst::LoadSx {
+                mem, src_bytes, ..
+            } => {
+                mark_overlapping_reads(*mem, i64::from(*src_bytes), &mut |si| {
+                    on_access(si, false)
+                });
             }
             MInst::CmpRM { mem, is_32, .. }
             | MInst::CmpMI { mem, is_32, .. }
@@ -664,13 +673,15 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
                 10
             }
         }
-        MInst::StoreImm { .. } => 7,
+        MInst::StoreImm { .. } | MInst::AluMI { .. } => 7,
         MInst::Load { .. }
+        | MInst::LoadSx { .. }
         | MInst::AtomicLoad { .. }
         | MInst::LoadXmm128 { .. }
         | MInst::LoadVecWide { .. }
         | MInst::Store { .. }
         | MInst::AtomicStore { .. }
+        | MInst::AluMR { .. }
         | MInst::StoreXmm128 { .. }
         | MInst::StoreVecWide { .. }
         | MInst::Lea { .. }

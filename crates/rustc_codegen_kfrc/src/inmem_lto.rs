@@ -469,6 +469,7 @@ pub(crate) fn emit_deferred_stub_object(
             bytes: vec![0xC3], // ret
             align: 1,
             relocations: Vec::new(),
+            section_tier: kfrc_body::CodeSectionTier::Cold,
         },
         binding: SymbolBinding::Weak { hidden: true },
     };
@@ -541,6 +542,7 @@ pub(crate) fn materialize_deferred_unit(
             import_only_symbols: HashSet::default(),
             freeze_private_statics: HashSet::default(),
             freeze_pinned_statics: HashSet::default(),
+            lazy_cold_only_symbols: HashSet::default(),
             optimize: true,
             inline: true,
             pre_opt: true,

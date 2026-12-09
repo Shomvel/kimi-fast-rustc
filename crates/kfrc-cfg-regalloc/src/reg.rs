@@ -250,6 +250,10 @@ pub enum OperandKind {
     Def,
     /// Written before all uses are read: never shares a register with a use.
     EarlyDef,
+    /// Two-address tied definition (Backend v3 M2): prefers the register of
+    /// operand `k` (a `Use`, typically `lhs`), while strictly conflicting with
+    /// every other same-bank `Use` (`j != k` whose reg != `ops[k].reg`, e.g. `rhs`).
+    TiedDef(u8),
 }
 
 /// A register operand of a machine instruction, as seen by the allocator.

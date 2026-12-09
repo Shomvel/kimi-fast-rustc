@@ -46,12 +46,35 @@ pub struct CalleeDecl {
     pub atomic_kind: Option<AtomicCallKind>,
 }
 
+/// Physical 3-tier compilation tier (Backend v3 M1: V8 Sparkplug / Maglev / Turboshaft).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompileTier {
+    /// Tier 0 (ColdGlue): minimal O(N) cleanup + `fast_lower_cold` + `.text.cold.<sym>`.
+    Tier0Cold = 0,
+    /// Tier 1 (Warm): bounded mid-end passes + compact codegen + `.text.<sym>`.
+    #[default]
+    Tier1Warm = 1,
+    /// Tier 2 (Hot): full loop/vector/PEA optimization + full Wimmer RA + `.text.hot.<sym>`.
+    Tier2Hot = 2,
+}
+
+impl CompileTier {
+    #[inline]
+    pub const fn section_tier(self) -> kfrc_body::CodeSectionTier {
+        match self {
+            Self::Tier0Cold => kfrc_body::CodeSectionTier::Cold,
+            Self::Tier1Warm => kfrc_body::CodeSectionTier::Normal,
+            Self::Tier2Hot => kfrc_body::CodeSectionTier::Hot,
+        }
+    }
+}
+
 /// Calling convention selected for a function.
 ///
-/// Public / `extern` / address-taken functions use `SysV`. Crate-internal functions
-/// can opt into `InternalFast` (up to 6 GPR arg words + 4 GPR return words, zero stack
-/// spilling for medium aggregates) or `DualChannelResult` (Ok value in hot registers,
-/// tag in dedicated register/flag, Err written to cold out-slot).
+/// Public / `extern` / address-taken functions use `SysV`. Crate-internal non-address-taken
+/// functions may opt into `DualChannelResult`, Pillar 2 `ColdPreserveMost` (requires `is_nounwind`),
+/// or Pillar 2 `WideMultiRegReturn` (24B–48B direct register return in up to 6 GPR + 2 XMM).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CallingConv {
     #[default]
@@ -60,6 +83,16 @@ pub enum CallingConv {
     DualChannelResult {
         ok_variant: u32,
         err_variant: u32,
+    },
+    /// Pillar 2 cold slow-path convention (strictly gated on crate-internal, non-address-taken,
+    /// and `is_nounwind == true`): callee preserves all GPRs except `rax`/`r11` so hot callers
+    /// incur zero caller-saved GPR spills across cold branches.
+    ColdPreserveMost,
+    /// Pillar 2 wide multi-register return convention (crate-internal, non-address-taken):
+    /// returns 24B–48B aggregates directly in up to 6 GPRs (`rax,rdx,rcx,rsi,rdi,r8`) + 2 XMMs.
+    WideMultiRegReturn {
+        gprs: u8,
+        xmms: u8,
     },
 }
 
@@ -306,6 +339,11 @@ pub struct Function {
 
     /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
     pub has_loops: bool,
+    /// Physical 3-tier backend compilation tier (`Tier0Cold` / `Tier1Warm` / `Tier2Hot`).
+    pub compile_tier: CompileTier,
+    /// Pillar 6 `nounwind` guarantee (`-C panic=abort` / `-Z kfrc-no-unwind-mir` or proven
+    /// unwind-free): required legal gate for `ColdPreserveMost` and shared panic trap stubs.
+    pub is_nounwind: bool,
     /// Guaranteed dereferenceable byte count for each entry parameter (`0` if unknown).
     /// Populated from Rust `&T`, `&mut T`, `PassMode::Indirect`, and `sret` layouts.
     pub deref_args: Vec<u32>,
@@ -399,6 +437,8 @@ impl Function {
             data_objects: Vec::new(),
             inline_asms: Vec::new(),
             has_loops: false,
+            compile_tier: CompileTier::Tier1Warm,
+            is_nounwind: false,
             deref_args: Vec::new(),
             target_features: crate::target_features::TargetFeatureSet::baseline(),
             graph_id: next_graph_id(),

@@ -57,6 +57,8 @@ struct AsyncCfgJob {
     t_extract: Option<std::time::Instant>,
     pool: parallel::WorkPool,
     _active_guard: ActiveCrateGuard,
+    ipra_sink: crate::dod_bridge::IpraSink,
+    lazy_cold_only_symbols: HashSet<String>,
     extracted: Vec<(kfrc_body::Body, crate::dod_bridge::DodFunctionHints)>,
     crate_types: Arc<kfrc_body::RecordedTypes>,
     shared_atomic_symbols: Arc<HashMap<String, kfrc_cfg::ir::AtomicCallKind>>,
@@ -179,6 +181,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let mut no_inline_symbols = HashSet::default();
     let mut always_inline_symbols = HashSet::default();
     let mut hint_inline_symbols = HashSet::default();
+    let mut lazy_cold_only_symbols = HashSet::default();
     let crate_base_features = kfrc_cfg::TargetFeatureSet::from_cpu_and_features(
         tcx.sess.opts.cg.target_cpu.as_deref(),
         &tcx.sess.opts.cg.target_feature,
@@ -248,6 +251,18 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                         }) {
                             root_symbols.insert(symbol.clone());
                             adapters.insert(symbol, adapter);
+                        } else if let Some(shape_alias) =
+                            crate::dod_bridge::probe_shape_alias(tcx, &symbol)
+                        {
+                            // Backend v3 M1 (Pillar 4 / S7): Pre-conversion ShapeErasure
+                            // bypasses MIR->Body->S-IR->L-IR->x64 completely via a 5B tail-jmp
+                            // thunk (preserving distinct function-pointer identity and keeping
+                            // canonical_symbol live via `adapter_targets`).
+                            let thunk = kfrc_cfg::runtime::emit_tail_jmp_thunk(
+                                &symbol,
+                                &shape_alias.canonical_symbol,
+                            );
+                            adapters.insert(symbol, (thunk, Vec::new()));
                         } else {
                             let fn_attrs = tcx.codegen_fn_attrs(instance.def_id());
                             if entry_symbol.as_deref() != Some(symbol.as_str())
@@ -305,8 +320,14 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                 instance.def_id(),
                                 &symbol,
                             );
-                            if dod_hints.is_cold_preserve_most {
+                            if is_cold_fn || dod_hints.is_lazy_cold_only {
+                                lazy_cold_only_symbols.insert(symbol.clone());
+                            }
+                            if dod_hints.internal_cc
+                                == crate::dod_bridge::InternalCcHint::ColdPreserveMost
+                            {
                                 no_inline_symbols.insert(symbol.clone());
+                                lazy_cold_only_symbols.insert(symbol.clone());
                             }
                             extracted.push((body, dod_hints));
                         }
@@ -443,6 +464,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     // encoding `.rmeta` right away without waiting for `build`!
     let crate_types = Arc::new(extract_cache.borrow_mut().take_shared_types());
     let crate_name_str = crate_name.to_string();
+    let ipra_sink = crate::dod_bridge::IpraSink::from_tcx(tcx);
     let job = AsyncCfgJob {
         crate_name: crate_name_str.clone(),
         threads,
@@ -455,6 +477,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         t_extract,
         pool,
         _active_guard,
+        ipra_sink,
         extracted,
         crate_types,
         shared_atomic_symbols,
@@ -469,6 +492,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         no_inline_symbols,
         always_inline_symbols,
         hint_inline_symbols,
+        lazy_cold_only_symbols,
         target_feature_masks,
         crate_base_features,
         root_symbols,
@@ -525,6 +549,7 @@ fn finish_cfg_codegen(
         t_extract,
         pool,
         _active_guard,
+        ipra_sink,
         extracted,
         crate_types,
         shared_atomic_symbols,
@@ -539,6 +564,7 @@ fn finish_cfg_codegen(
         no_inline_symbols,
         always_inline_symbols,
         hint_inline_symbols,
+        lazy_cold_only_symbols,
         target_feature_masks,
         crate_base_features,
         mut root_symbols,
@@ -714,6 +740,7 @@ fn finish_cfg_codegen(
         import_only_symbols: HashSet::default(),
         freeze_private_statics: HashSet::default(),
         freeze_pinned_statics: HashSet::default(),
+        lazy_cold_only_symbols,
         optimize,
         inline,
         pre_opt,
@@ -799,6 +826,16 @@ fn finish_cfg_codegen(
         Some(&mut all_data),
         &WorkPoolExecutor(&pool),
     )?;
+    // Pillar 2 bottom-up IPRA writeback into `Shomvel/rustc` (zero-cost no-op on Stock rustc).
+    for (sym, mask) in &pipeline_out.ipra_clobbers {
+        ipra_sink.record_clobber(
+            sym,
+            mask.gpr_mask,
+            mask.xmm_mask,
+            mask.is_leaf,
+            mask.stack_frame_bytes,
+        );
+    }
     if let Some((_, ref mut st)) = xcrate_stats {
         st.frozen_statics += pipeline_out.frozen_statics;
         st.atomic_loads_downgraded += pipeline_out.atomic_loads_downgraded;

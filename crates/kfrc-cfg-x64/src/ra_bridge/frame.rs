@@ -42,6 +42,7 @@ pub(super) fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
     match inst {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset += local_top,
         MInst::Load { mem, .. }
+        | MInst::LoadSx { mem, .. }
         | MInst::AtomicLoad { mem, .. }
         | MInst::LoadFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
@@ -55,7 +56,9 @@ pub(super) fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
         | MInst::Lea { mem, .. }
         | MInst::CmpRM { mem, .. }
         | MInst::CmpMI { mem, .. }
-        | MInst::AluRM { mem, .. } => rw_mem(mem),
+        | MInst::AluRM { mem, .. }
+        | MInst::AluMI { mem, .. }
+        | MInst::AluMR { mem, .. } => rw_mem(mem),
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
         } => rw_mem(mem),
@@ -72,6 +75,7 @@ pub(super) fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
     match inst {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset += local_top,
         MInst::Load { mem, .. }
+        | MInst::LoadSx { mem, .. }
         | MInst::AtomicLoad { mem, .. }
         | MInst::LoadFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
@@ -85,7 +89,9 @@ pub(super) fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
         | MInst::Lea { mem, .. }
         | MInst::CmpRM { mem, .. }
         | MInst::CmpMI { mem, .. }
-        | MInst::AluRM { mem, .. } => rw_mem(mem),
+        | MInst::AluRM { mem, .. }
+        | MInst::AluMI { mem, .. }
+        | MInst::AluMR { mem, .. } => rw_mem(mem),
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
         } => rw_mem(mem),
@@ -103,6 +109,7 @@ pub(super) fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
     match inst {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset -= local_shift,
         MInst::Load { mem, .. }
+        | MInst::LoadSx { mem, .. }
         | MInst::AtomicLoad { mem, .. }
         | MInst::LoadFloat { mem, .. }
         | MInst::LoadXmm128 { mem, .. }
@@ -116,7 +123,9 @@ pub(super) fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
         | MInst::Lea { mem, .. }
         | MInst::CmpRM { mem, .. }
         | MInst::CmpMI { mem, .. }
-        | MInst::AluRM { mem, .. } => rw_mem(mem),
+        | MInst::AluRM { mem, .. }
+        | MInst::AluMI { mem, .. }
+        | MInst::AluMR { mem, .. } => rw_mem(mem),
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
         } => rw_mem(mem),

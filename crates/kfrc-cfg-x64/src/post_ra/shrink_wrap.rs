@@ -55,13 +55,16 @@ fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
         }
         MInst::Lea { dst, mem }
         | MInst::Load { dst, mem, .. }
+        | MInst::LoadSx { dst, mem, .. }
         | MInst::AtomicLoad { dst, mem, .. } => reg_ok(*dst) && mem_ok(mem),
-        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
-            mem_ok(mem) && reg_ok(*src)
-        }
-        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => mem_ok(mem),
+        MInst::Store { mem, src, .. }
+        | MInst::AtomicStore { mem, src, .. }
+        | MInst::AluMR { mem, src, .. } => mem_ok(mem) && reg_ok(*src),
+        MInst::StoreImm { mem, .. }
+        | MInst::CmpMI { mem, .. }
+        | MInst::AluMI { mem, .. } => mem_ok(mem),
         MInst::CmpRM { reg, mem, .. } => reg_ok(*reg) && mem_ok(mem),
-        MInst::AluRM { dst, mem, .. } => reg_ok(*dst) && mem_ok(mem),
+        MInst::AluRM { dst, lhs, mem, .. } => reg_ok(*dst) && reg_ok(*lhs) && mem_ok(mem),
         MInst::Jcc { .. } | MInst::Ret { .. } => true,
         MInst::TailCallDirect { args, .. } => args.iter().all(|&r| reg_ok(r)),
         _ => false,
@@ -146,6 +149,7 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
         }
         MInst::Lea { dst, mem }
         | MInst::Load { dst, mem, .. }
+        | MInst::LoadSx { dst, mem, .. }
         | MInst::AtomicLoad { dst, mem, .. } => {
             *dst = map_r(*dst);
             *mem = map_m(*mem);
@@ -160,19 +164,24 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
         MInst::MovToXmm { src, .. } | MInst::MovHiToXmm { src, .. } => {
             *src = map_r(*src);
         }
-        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } => {
+        MInst::Store { mem, src, .. }
+        | MInst::AtomicStore { mem, src, .. }
+        | MInst::AluMR { mem, src, .. } => {
             *mem = map_m(*mem);
             *src = map_r(*src);
         }
-        MInst::StoreImm { mem, .. } | MInst::CmpMI { mem, .. } => {
+        MInst::StoreImm { mem, .. }
+        | MInst::CmpMI { mem, .. }
+        | MInst::AluMI { mem, .. } => {
             *mem = map_m(*mem);
         }
         MInst::CmpRM { reg, mem, .. } => {
             *reg = map_r(*reg);
             *mem = map_m(*mem);
         }
-        MInst::AluRM { dst, mem, .. } => {
+        MInst::AluRM { dst, lhs, mem, .. } => {
             *dst = map_r(*dst);
+            *lhs = map_r(*lhs);
             *mem = map_m(*mem);
         }
         MInst::TailCallDirect { args, .. } => {
@@ -196,6 +205,7 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
         | MInst::LeaSymbol { dst, .. }
         | MInst::Lea { dst, .. }
         | MInst::Load { dst, .. }
+        | MInst::LoadSx { dst, .. }
         | MInst::AtomicLoad { dst, .. }
         | MInst::AluRI { dst, .. } => hit(*dst),
         MInst::AluRR { op, dst, .. } => {
@@ -234,6 +244,8 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
         | MInst::CmpMI { .. }
         | MInst::Store { .. }
         | MInst::StoreImm { .. }
+        | MInst::AluMI { .. }
+        | MInst::AluMR { .. }
         | MInst::Jcc { .. }
         | MInst::Ret { .. }
         | MInst::TailCallDirect { .. } => false,

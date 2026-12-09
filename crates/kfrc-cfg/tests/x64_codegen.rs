@@ -625,6 +625,9 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
             ret_is_wide_vec: false,
             max_local_slot_align: 8,
             dynamic_realign_outgoing_bytes: 0,
+            calling_conv: kfrc_cfg::ir::CallingConv::SysV,
+            is_nounwind: false,
+            section_tier: kfrc_body::CodeSectionTier::Normal,
         };
         let enc = encode_x86_64(&mf);
         assert!(
@@ -871,6 +874,9 @@ fn test_inline_asm_end_to_end_and_encoders() {
             ret_is_wide_vec: false,
             max_local_slot_align: 8,
             dynamic_realign_outgoing_bytes: 0,
+            calling_conv: kfrc_cfg::ir::CallingConv::SysV,
+            is_nounwind: false,
+            section_tier: kfrc_body::CodeSectionTier::Normal,
         };
         allocate_registers(&mut mf);
         // The final `Mov { dst: Rax, src }` after `InlineAsm` must NOT read `Rax`/`Rcx`/`Rdx`!
