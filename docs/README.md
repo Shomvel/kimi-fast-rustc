@@ -15,6 +15,7 @@ rustc MIR → kfrc-body → kfrc-cfg-ir ──┬──▶ kfrc-cfg-opt (中端�
 | --- | --- |
 | [design/README.md](design/README.md) | 架构与契约设计总览 |
 | [design/cfg-v2/README.md](design/cfg-v2/README.md) | `cfg v2` 系统性概念重构与新 Crate 架构设计（参考 V8 Turboshaft + 后端分层） |
+| [design/backend-v3/README.md](design/backend-v3/README.md) | `Backend v3` 下一代后端架构设计（物理三层管线、MIR 语义堆消除 PEA、SCEV/VPlan 向量化与逆序 ISel） |
 | [design/ir/cfg-backend.md](design/ir/cfg-backend.md) | `kfrc-cfg` 语义 CFG-SSA 后端架构、优化管线与实测结果 |
 | [design/frontend/body.md](design/frontend/body.md) | `kfrc-body` Typed Body 契约 |
 | [design/machine/object.md](design/machine/object.md) | `kfrc-object` ELF 目标文件发射契约 |
