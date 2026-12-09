@@ -121,11 +121,20 @@ pub(super) fn run_mem_cache_pass(
                 mem,
                 bytes,
             } => {
-                if let Some(&(_, _, cached_reg, from_store)) =
-                    mem_cache.iter().find(|&&(m, b, _, _)| m == mem && b == bytes)
+                if let Some(&(_, cached_bytes, cached_reg, from_store)) = mem_cache
+                    .iter()
+                    .find(|&&(m, b, _, _)| m == mem && b == bytes)
+                    .or_else(|| {
+                        if bytes == 4 {
+                            mem_cache.iter().find(|&&(m, b, _, _)| m == mem && b == 8)
+                        } else {
+                            None
+                        }
+                    })
                 {
-                    if from_store && bytes == 4 {
-                        // A 4-byte Store only wrote low 32 bits; 4-byte Load must zero-extend!
+                    if (from_store || cached_bytes > bytes) && bytes == 4 {
+                        // A 4-byte Store only wrote low 32 bits, and an 8-byte entry may have
+                        // non-zero upper 32 bits; 4-byte Load must zero-extend into 64-bit dst!
                         inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                         cached_out.push(MInst::Mov32 {
                             dst: Reg::Phys(d),
@@ -169,6 +178,34 @@ pub(super) fn run_mem_cache_pass(
                     dst: Reg::Phys(d),
                     mem,
                     bytes,
+                });
+            }
+            MInst::LoadSx {
+                dst: Reg::Phys(d),
+                mem,
+                src_bytes,
+            } => {
+                // Forward Store/Load -> LoadSx from any cached entry at the same address with
+                // width >= src_bytes (little-endian x86-64: low `src_bytes` bytes match).
+                // Eliminates redundant reloads AND prevents AMD Zen 4 mismatched-width STLF
+                // stalls (e.g. 8-byte `mov [rsp+off], r8` followed by 4-byte `movslq`).
+                if matches!(src_bytes, 1 | 2 | 4)
+                    && let Some(&(_, _, cached_reg, _)) =
+                        mem_cache.iter().find(|&&(m, b, _, _)| m == mem && b >= src_bytes)
+                {
+                    inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                    cached_out.push(MInst::Movsx {
+                        dst: Reg::Phys(d),
+                        src: Reg::Phys(cached_reg),
+                        src_bits: src_bytes * 8,
+                    });
+                    continue;
+                }
+                inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
+                cached_out.push(MInst::LoadSx {
+                    dst: Reg::Phys(d),
+                    mem,
+                    src_bytes,
                 });
             }
             MInst::LoadXmm128 {

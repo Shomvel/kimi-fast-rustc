@@ -807,3 +807,321 @@ fn test_v3_m3_ipsccp_stock_rustc_vtable_fallback_discovers_cha_and_devirtualizes
         panic!("expected Sir node for dyn_dispatch");
     }
 }
+
+#[test]
+fn test_v3_tier0_excludes_alloc_raw_vec_and_display_drop() {
+    use std::collections::BTreeSet;
+    use kfrc_body::fx_hash::{HashMap, HashSet};
+    use kfrc_cfg::opt::{is_alloc_fast_symbol, is_cold_symbol_name};
+    use kfrc_cfg::pipeline::classify_crate_compile_tiers;
+    use kfrc_cfg::summary::FunctionSummary;
+
+    assert!(!is_cold_symbol_name(
+        "_RINvNtCs_4core3ptr13drop_in_placeINtNtCs_5alloc3vec3VechEE"
+    ));
+    assert!(!is_cold_symbol_name(
+        "_RNvXs_16percent_encodingNtB4_13PercentEncodeNtNtCs_4core3fmt7Display3fmt"
+    ));
+    assert!(is_cold_symbol_name(
+        "_ZN4core9panicking18panic_bounds_check17h1234E"
+    ));
+    assert!(is_alloc_fast_symbol(
+        "_RNvMs4_NtCs_5alloc7raw_vecNtB5_11RawVecInner11finish_grow"
+    ));
+    assert!(is_alloc_fast_symbol(
+        "_RINvNvMs2_NtCs_5alloc7raw_vecINtB8_11RawVecInnerpE7reserve21do_reserve_and_handle"
+    ));
+
+    // Even when `do_reserve_and_handle` has `#[cold]` on its entry block and calls `finish_grow`,
+    // neither allocator fast-path function may be demoted to `Tier0Cold`.
+    let (types, u64_ty, _, _, _, _) = make_base_types();
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+
+    let reserve_sym =
+        "_RINvNvMs2_NtCs_5alloc7raw_vecINtB8_11RawVecInnerpE7reserve21do_reserve_and_handle";
+    let grow_sym = "_RNvMs4_NtCs_5alloc7raw_vecNtB5_11RawVecInner11finish_grow";
+
+    let mut f_res = Function::new(reserve_sym, abi.clone(), u64_ty, types.clone());
+    let p0 = f_res.add_param(u64_ty, ValueFact::Unknown, 0);
+    let bb0 = f_res.new_block();
+    f_res.blocks[bb0.index()].is_cold = true;
+    let cid = f_res.add_callee(CalleeDecl {
+        symbol: grow_sym.into(),
+        abi: abi.clone(),
+        calling_conv: CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let (as0, al0) = f_res.push_extra(&[p0.0]);
+    let r0 = f_res.append_inst(
+        bb0,
+        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, as0, al0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f_res.blocks[bb0.index()].term = Terminator::Return(Some(r0));
+    f_res.analyze_cfg_and_escapes();
+    f_res.recompute_uses();
+
+    let mut f_grow = Function::new(grow_sym, abi, u64_ty, types);
+    let pg = f_grow.add_param(u64_ty, ValueFact::Unknown, 0);
+    let gbb = f_grow.new_block();
+    f_grow.blocks[gbb.index()].term = Terminator::Return(Some(pg));
+    f_grow.analyze_cfg_and_escapes();
+    f_grow.recompute_uses();
+
+    let mut s_irs = HashMap::default();
+    let mut summaries = HashMap::default();
+    summaries.insert(reserve_sym.into(), FunctionSummary::compute(&f_res));
+    summaries.insert(grow_sym.into(), FunctionSummary::compute(&f_grow));
+    s_irs.insert(reserve_sym.into(), f_res);
+    s_irs.insert(grow_sym.into(), f_grow);
+
+    let mut internal = HashSet::default();
+    internal.insert(reserve_sym.into());
+    internal.insert(grow_sym.into());
+    let mut roots = BTreeSet::new();
+    roots.insert(reserve_sym.into());
+
+    classify_crate_compile_tiers(
+        &mut s_irs,
+        &summaries,
+        &internal,
+        &HashSet::default(),
+        &roots,
+        &HashSet::default(),
+        &HashSet::default(),
+        &HashMap::default(),
+        &HashSet::default(),
+    );
+    assert_eq!(s_irs[reserve_sym].compile_tier, CompileTier::Tier1Warm);
+    assert_eq!(s_irs[grow_sym].compile_tier, CompileTier::Tier1Warm);
+}
+
+#[test]
+fn test_v3_propagate_noreturn_cold_calls_truncates_caller() {
+    use kfrc_body::fx_hash::{HashMap, HashSet};
+    use kfrc_cfg::pipeline::propagate_noreturn_cold_calls;
+
+    let (types, u64_ty, _, _, _, bool_ty) = make_base_types();
+    let abi_panic = FunctionAbi {
+        args: vec![],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let abi_caller = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+
+    // Diverging Tier0Cold panic closure (zero Return terminators).
+    let mut panic_fn = Function::new("panic_closure", abi_panic.clone(), u64_ty, types.clone());
+    let pbb = panic_fn.new_block();
+    panic_fn.blocks[pbb.index()].term = Terminator::Unreachable;
+    panic_fn.compile_tier = CompileTier::Tier0Cold;
+    panic_fn.analyze_cfg_and_escapes();
+
+    // Hot caller that calls `panic_closure` on one branch and previously merged back to `bb_join`.
+    let mut caller = Function::new("hot_caller", abi_caller, u64_ty, types);
+    let x = caller.add_param(u64_ty, ValueFact::Unknown, 0);
+    let bb0 = caller.new_block();
+    let bb_cold = caller.new_block();
+    let bb_join = caller.new_block();
+    let jp = caller.add_block_param(bb_join, u64_ty);
+
+    let c0_idx = caller.add_const(ConstData::Scalar(0));
+    let c0 = caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_idx.0, 0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let cond = caller.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Eq),
+            x.0,
+            c0.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    let else_args = caller.push_edge_args(&[x]);
+    caller.blocks[bb0.index()].term = Terminator::Branch {
+        cond,
+        then_target: JumpTarget {
+            block: bb_cold,
+            args: RangeU32::EMPTY,
+        },
+        else_target: JumpTarget {
+            block: bb_join,
+            args: else_args,
+        },
+    };
+    let cid = caller.add_callee(CalleeDecl {
+        symbol: "panic_closure".into(),
+        abi: abi_panic,
+        calling_conv: CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let r = caller.append_inst(
+        bb_cold,
+        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, 0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let cold_args = caller.push_edge_args(&[r]);
+    caller.blocks[bb_cold.index()].term = Terminator::Goto(JumpTarget {
+        block: bb_join,
+        args: cold_args,
+    });
+    caller.blocks[bb_join.index()].term = Terminator::Return(Some(jp));
+    caller.compile_tier = CompileTier::Tier2Hot;
+    caller.analyze_cfg_and_escapes();
+    caller.recompute_uses();
+
+    let mut s_irs = HashMap::default();
+    s_irs.insert("panic_closure".into(), panic_fn);
+    s_irs.insert("hot_caller".into(), caller);
+
+    let truncated = propagate_noreturn_cold_calls(&mut s_irs, &HashSet::default());
+    assert_eq!(truncated, 1);
+    let c_after = &s_irs["hot_caller"];
+    assert!(matches!(
+        c_after.blocks[bb_cold.index()].term,
+        Terminator::Unreachable
+    ));
+    assert!(c_after.blocks[bb_cold.index()].is_cold);
+    verify_function(c_after).expect("truncated noreturn caller must remain verifier-clean");
+}
+
+#[test]
+fn test_v3_mem_cache_store_to_loadsx_stlf_forwarding() {
+    use kfrc_body::CastKind;
+    use kfrc_cfg::codegen::eval::eval_machine;
+    use kfrc_cfg::codegen::isel::MInst;
+    use kfrc_cfg::ir::{StackSlotDecl, encode_cast};
+
+    // Store an 8-byte value containing a negative i32 in its low 32 bits (`0x1234_5678_ffff_ffe5`),
+    // then immediately perform a 4-byte sign-extending load (`Load` of i32 -> `LoadSx`), and verify
+    // mem_cache forwards `Store(8B) -> LoadSx(4B)` into `Movsx(32)` bit-exact (-27i64) with zero
+    // `LoadSx` remaining in the final machine code.
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let i32_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: true,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let ptr_u64 = types.intern(
+        TypeShape::RawPointer {
+            pointee: u64_ty,
+            mutability: Mutability::Mut,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let ptr_i32 = types.intern(
+        TypeShape::RawPointer {
+            pointee: i32_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("stlf_loadsx_forward", abi, u64_ty, types);
+    let p = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let slot = f.add_slot(StackSlotDecl {
+        ty: u64_ty,
+        size: 8,
+        align: 8,
+        alias: AliasDomain::local(0),
+        is_indirect_ret: false,
+    });
+    let bb0 = f.new_block();
+    let saddr = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0),
+        ptr_u64,
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, saddr.0, p.0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let p32 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            encode_cast(CastKind::PtrToPtr),
+            saddr.0,
+            0,
+        ),
+        ptr_i32,
+        ValueFact::Unknown,
+    );
+    let v32 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, p32.0, 0),
+        i32_ty,
+        ValueFact::Unknown,
+    );
+    let v64 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            encode_cast(CastKind::IntToInt),
+            v32.0,
+            0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.blocks[bb0.index()].term = Terminator::Return(Some(v64));
+    f.compile_tier = CompileTier::Tier2Hot;
+    f.analyze_cfg_and_escapes();
+    f.recompute_uses();
+
+    let sir = SirFunction::new(f);
+    let lir = lower_sir_to_lir(sir).expect("L-IR lower");
+    let mach = lower_to_x86_64(&lir);
+    let has_loadsx = mach
+        .mfunc
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, MInst::LoadSx { .. })));
+    assert!(
+        !has_loadsx,
+        "mem_cache must forward Store(8B) -> LoadSx(4B) into Movsx to prevent Zen 4 STLF stalls"
+    );
+    for (input, expect) in [
+        (0x1234_5678_ffff_ffe5u64, (-27i64) as u64),
+        (0xffff_ffff_0000_002au64, 42u64),
+        (0x0000_0000_8000_0000u64, (i32::MIN as i64) as u64),
+    ] {
+        let got = eval_machine(&mach.mfunc, &[input]).expect("eval").0;
+        assert_eq!(got, expect, "LoadSx forwarding mismatch for {input:#x}");
+    }
+}

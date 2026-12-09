@@ -59,19 +59,35 @@ pub struct OptStats {
     pub epochs_skipped: u32,
 }
 
-/// Heuristic recognizing standard Rust cold/panic/formatting/drop-glue symbols.
+/// Heuristic recognizing standard Rust cold panic / failure / error-formatting symbols.
+///
+/// Intentionally excludes `drop_in_place` and `Display::fmt` because both sit on hot paths
+/// across `Vec`/`String`/`Box` destruction and formatting crates (`percent-encoding`, `semver`).
 pub fn is_cold_symbol_name(symbol: &str) -> bool {
     symbol.contains("panicking")
         || symbol.contains("unwrap_failed")
         || symbol.contains("expect_failed")
         || symbol.contains("slice_index")
-        || symbol.contains("fmt7Display")
         || symbol.contains("fmt5Debug")
-        || symbol.contains("Display3fmt")
         || symbol.contains("Debug3fmt")
         || symbol.contains("panic_bounds_check")
         || symbol.contains("panic_const")
-        || symbol.contains("drop_in_place")
+        || symbol.contains("capacity_overflow")
+        || symbol.contains("handle_alloc_error")
+}
+
+/// Core `alloc::raw_vec` allocation/growth/deallocation symbols that Rust's stdlib marks
+/// `#[cold]` solely for branch-layout outlining out of `Vec::push` fast loops, NOT for `-O0`
+/// stack-spilling codegen (`fast_lower_cold`). Keeping them in `Tier1Warm` avoids heavy
+/// regression on allocation-intensive workloads (`percent-encoding`, `shlex`, `serde_json`).
+pub fn is_alloc_fast_symbol(symbol: &str) -> bool {
+    symbol.contains("raw_vec")
+        || symbol.contains("RawVecInner")
+        || symbol.contains("grow_amortized")
+        || symbol.contains("grow_exact")
+        || symbol.contains("finish_grow")
+        || symbol.contains("try_allocate_in")
+        || symbol.contains("do_reserve_and_handle")
 }
 
 /// Classify a single function into its physical Backend v3 [`CompileTier`].
@@ -81,7 +97,8 @@ pub fn is_cold_symbol_name(symbol: &str) -> bool {
 /// propagation or non-baseline `#[target_feature]`).
 pub fn classify_compile_tier(func: &Function, flags: FuncFlags) -> CompileTier {
     let has_hot_loop = func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
-    if func.compile_tier == CompileTier::Tier0Cold && !has_hot_loop {
+    let alloc_fast = is_alloc_fast_symbol(&func.symbol);
+    if func.compile_tier == CompileTier::Tier0Cold && !has_hot_loop && !alloc_fast {
         return CompileTier::Tier0Cold;
     }
     if func.compile_tier == CompileTier::Tier2Hot
@@ -91,8 +108,9 @@ pub fn classify_compile_tier(func: &Function, flags: FuncFlags) -> CompileTier {
     {
         return CompileTier::Tier2Hot;
     }
-    if func.blocks.first().is_some_and(|b| b.is_cold)
-        || (is_cold_symbol_name(&func.symbol) && !func.has_loops)
+    if !alloc_fast
+        && (func.blocks.first().is_some_and(|b| b.is_cold)
+            || (is_cold_symbol_name(&func.symbol) && !func.has_loops))
     {
         return CompileTier::Tier0Cold;
     }
@@ -464,7 +482,7 @@ pub fn optimize_function_with_cha(
     } else {
         match compile_tier {
             CompileTier::Tier0Cold => cfg.max_forward_rounds.min(1),
-            CompileTier::Tier1Warm => cfg.max_forward_rounds.min(2),
+            CompileTier::Tier1Warm => cfg.max_forward_rounds.min(3),
             CompileTier::Tier2Hot => cfg.max_forward_rounds,
         }
     };
