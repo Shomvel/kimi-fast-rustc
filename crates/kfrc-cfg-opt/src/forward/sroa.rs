@@ -847,16 +847,18 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             };
 
                             if let Some(seeds) = plan_seeds {
+                                // Split raw copies to expose fields that can actually be
+                                // promoted. When most bytes have no field uses, filling a
+                                // tag-adjacent gap with misaligned words can cost more than
+                                // moving the whole aggregate in two or more 16-byte chunks.
+                                // Keep small returns and densely used field layouts eligible.
+                                let field_bytes: u32 = seeds.iter().map(|&(_, width, _)| width).sum();
                                 let plan = fill_gaps(seeds, total);
-                                // A small tag at the start of an aggregate can shift the
-                                // rest of a raw copy by one byte (e.g. 1 + 8 + 8 + 8 + 4
-                                // + 2 + 1). Those pieces overlap the naturally aligned
-                                // words read by the next copy. Keep the original operation
-                                // so copy forwarding and instruction selection can move
-                                // whole words rather than materializing each fragment.
-                                if total >= 16 && plan.iter().any(|&(off, width, _)| {
-                                    width >= 4 && !off.is_multiple_of(width)
-                                }) {
+                                if total >= 2 * 16 && field_bytes <= total / 2
+                                    && plan.iter().any(|&(off, width, _)| {
+                                        width >= 4 && !off.is_multiple_of(width)
+                                    })
+                                {
                                     new_insts.push(v);
                                     continue;
                                 }

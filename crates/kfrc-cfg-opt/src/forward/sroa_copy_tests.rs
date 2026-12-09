@@ -5,8 +5,8 @@ use kfrc_cfg_ir::ir::{ConstData, StackSlotDecl};
 use kfrc_cfg_ir::verify::verify_function;
 
 /// Incoming and outgoing raw pointers may be unaligned, and the complete copy
-/// is observable even though the only separate access to the slot is its tag.
-fn copy_through_tagged_slot(bytes: u32, byte_tag: bool) -> (Function, ValueId) {
+/// is observable including bytes that have no separate field access.
+fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (Function, ValueId) {
     let mut tys = RecordedTypes::new();
     let byte = tys.intern(
         TypeShape::Int {
@@ -85,6 +85,18 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool) -> (Function, ValueId) {
         )
     };
     let first = copy(&mut f, tmp, src);
+    if write_fields {
+        // Two live word fields plus a byte tag leave less than half the
+        // copy unobserved, even though its word fields start at odd offsets.
+        for off in [1, 9] {
+            f.append_inst(
+                bb,
+                InstRec::new(Opcode::Store, alias, off, tmp.0, n.0),
+                word,
+                ValueFact::Unknown,
+            );
+        }
+    }
     let value = f.append_inst(
         bb,
         InstRec::new(Opcode::Load, alias, 0, tmp.0, 0),
@@ -99,8 +111,13 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool) -> (Function, ValueId) {
 
 #[test]
 fn keep_fragmented_copy_without_losing_unpromoted_bytes() {
-    for (bytes, byte_tag, retain) in [(32, true, true), (32, false, false), (8, true, false)] {
-        let (mut f, copy) = copy_through_tagged_slot(bytes, byte_tag);
+    for (bytes, byte_tag, write_fields, retain) in [
+        (32, true, false, true),   // sparse fields, off-boundary gap
+        (32, false, false, false), // sparse fields, aligned gap
+        (32, true, true, false),   // dense unaligned fields
+        (16, true, false, false),  // single-vector return
+    ] {
+        let (mut f, copy) = copy_through_tagged_slot(bytes, byte_tag, write_fields);
         sroa_split_slot_copies_and_pairs(&mut f, &mut ForwardStats::default());
         assert_eq!(!f.inst(copy).is_dead(), retain);
         promote_local_slots_once(&mut f, &mut ForwardStats::default());
@@ -129,7 +146,13 @@ fn keep_fragmented_copy_without_losing_unpromoted_bytes() {
                 u64::from_le_bytes(data[..8].try_into().unwrap())
             };
             assert_eq!(value, EvalValue::Scalar(expected));
-            assert_eq!(mem.read_bytes(to + 2, data.len()).unwrap(), data);
+            let mut expected_data = data.clone();
+            if write_fields {
+                for off in [1, 9] {
+                    expected_data[off..off + 8].copy_from_slice(&u64::from(bytes).to_le_bytes());
+                }
+            }
+            assert_eq!(mem.read_bytes(to + 2, data.len()).unwrap(), expected_data);
             assert_eq!(mem.read_bytes(to, 2).unwrap(), [0xa7, 0xa7]);
             assert_eq!(
                 mem.read_bytes(to + 2 + data.len() as u64, 2).unwrap(),
