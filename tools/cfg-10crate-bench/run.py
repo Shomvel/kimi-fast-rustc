@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""10-crate real-world Rust compiler benchmark & gap harness: LLVM -O3 vs kfrc-son vs kfrc-cfg.
+"""Compare LLVM -O3 and kfrc-cfg compilation time and ELF text size.
 
-Compiles 10 real production Rust crates targeting `x86_64-unknown-linux-gnu` (`--crate-type rlib`)
+Compiles 20 real production Rust crates targeting `x86_64-unknown-linux-gnu` (`--crate-type rlib`)
 and measures:
   - End-to-end compile wall time (median of N runs)
   - Exact ELF `.text*` total byte size parsed directly from `.rlib` object members
@@ -12,6 +12,7 @@ import argparse
 import glob
 import os
 import re
+import statistics
 import struct
 import subprocess
 import sys
@@ -144,8 +145,7 @@ def compile_one(rustc: str, backend: str | None, arm: str, crate_name: str, lib_
         times.append(dt_ms)
         last_stderr = proc.stderr
 
-    times.sort()
-    median_ms = times[len(times) // 2]
+    median_ms = statistics.median(times)
     text_bytes, obj_count = rlib_text_size(out_rlib)
 
     # Parse `kfrc-cfg` phase line if present.
@@ -166,26 +166,37 @@ def compile_one(rustc: str, backend: str | None, arm: str, crate_name: str, lib_
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backend", required=True, help="Path to librustc_codegen_kfrc.dylib/.so")
-    ap.add_argument("--rustc", default=os.path.expanduser("~/.rustup/toolchains/1.94.1-aarch64-apple-darwin/bin/rustc"))
+    ap.add_argument("--backend", help="Path to the Linux librustc_codegen_kfrc.so (required for cfg)")
+    ap.add_argument("--rustc", help="Defaults to rustup toolchain 1.94.1 for this host")
     ap.add_argument("--runs", type=int, default=3)
-    ap.add_argument("--arms", default="llvm,son,cfg")
+    ap.add_argument("--arms", default="llvm,cfg", help="Comma-separated arms: llvm, cfg")
     ap.add_argument("--filter", default="")
     args = ap.parse_args()
 
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
-    reg_glob = os.path.expanduser("~/.cargo/registry/src/*")
+    if not arms or len(set(arms)) != len(arms) or set(arms) - {"llvm", "cfg"}:
+        ap.error("--arms accepts only llvm and cfg, each at most once")
+    if "cfg" in arms and not args.backend:
+        ap.error("--backend is required for the cfg arm")
+    if args.runs < 1:
+        ap.error("--runs must be positive")
+    selected = [crate for crate in CRATES if args.filter in crate[0]]
+    if not selected:
+        ap.error(f"no crate matches {args.filter!r}")
+    if not args.rustc:
+        args.rustc = subprocess.check_output(
+            ["rustup", "which", "--toolchain", "1.94.1", "rustc"], text=True
+        ).strip()
+    reg_glob = str(Path(os.environ.get("CARGO_HOME", "~/.cargo")).expanduser() / "registry/src/*")
 
     results = {}
     with tempfile.TemporaryDirectory(prefix="kfrc-10crate-") as tmp:
         tmp_path = Path(tmp)
-        print(f"Benchmarking {len(CRATES)} real crates | arms={arms} | runs={args.runs}")
-        print(f"{'Crate':22} | {'LLVM ms / text':20} | {'SoN ms / text':20} | {'CFG ms / text':22} | {'CFG/LLVM ms':11} | {'CFG/LLVM txt':12}")
+        print(f"Benchmarking {len(selected)} real crates | arms={arms} | runs={args.runs}")
+        print(f"{'Crate':22} | {'LLVM ms / text':20} | {'CFG ms / text':22} | {'CFG/LLVM ms':11} | {'CFG/LLVM txt':12}")
         print("-" * 120)
 
-        for name, dirname, lib_name, edition, extra in CRATES:
-            if args.filter and args.filter not in name:
-                continue
+        for name, dirname, lib_name, edition, extra in selected:
             src = find_crate_src(reg_glob, dirname)
             if src is None:
                 print(f"{name:22} | MISSING ({dirname})")
@@ -206,7 +217,6 @@ def main():
                 return f"{r['ms']:6.1f}ms / {r['text']:7d}B"
 
             r_llvm = row.get("llvm")
-            r_son = row.get("son")
             r_cfg = row.get("cfg")
             ms_ratio = "-"
             txt_ratio = "-"
@@ -214,7 +224,7 @@ def main():
                 ms_ratio = f"{r_cfg['ms'] / r_llvm['ms']:.2f}x"
                 txt_ratio = f"{r_cfg['text'] / max(1, r_llvm['text']):.2f}x"
 
-            print(f"{name:22} | {fmt_arm(r_llvm):20} | {fmt_arm(r_son):20} | {fmt_arm(r_cfg):22} | {ms_ratio:11} | {txt_ratio:12}")
+            print(f"{name:22} | {fmt_arm(r_llvm):20} | {fmt_arm(r_cfg):22} | {ms_ratio:11} | {txt_ratio:12}")
             for arm in arms:
                 r = row.get(arm)
                 if r and not r["ok"]:
@@ -231,22 +241,13 @@ def main():
             tot_cfg_txt = sum(results[n]["cfg"]["text"] for n in both)
             print("-" * 120)
             print(
-                f"TOTAL ({len(both)}/{len(results)} crates passed CFG): "
+                f"TOTAL ({len(both)}/{len(selected)} crates passed both arms): "
                 f"LLVM {tot_llvm_ms:.1f}ms / {tot_llvm_txt}B  vs  CFG {tot_cfg_ms:.1f}ms / {tot_cfg_txt}B "
                 f"(wall {tot_cfg_ms/tot_llvm_ms:.2f}x, text {tot_cfg_txt/max(1,tot_llvm_txt):.2f}x)"
             )
-            both_son = [n for n in both if results[n].get("son", {}).get("ok")]
-            if both_son:
-                tot_son_ms = sum(results[n]["son"]["ms"] for n in both_son)
-                tot_son_txt = sum(results[n]["son"]["text"] for n in both_son)
-                cfg_on_son_ms = sum(results[n]["cfg"]["ms"] for n in both_son)
-                cfg_on_son_txt = sum(results[n]["cfg"]["text"] for n in both_son)
-                print(
-                    f"VS SoN ({len(both_son)} crates): "
-                    f"SoN {tot_son_ms:.1f}ms / {tot_son_txt}B  vs  CFG {cfg_on_son_ms:.1f}ms / {cfg_on_son_txt}B "
-                    f"(wall {cfg_on_son_ms/tot_son_ms:.2f}x, text {cfg_on_son_txt/max(1,tot_son_txt):.2f}x)"
-                )
+        return int(len(results) != len(selected)
+                   or any(not r["ok"] for row in results.values() for r in row.values()))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

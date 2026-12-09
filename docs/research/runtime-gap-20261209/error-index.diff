@@ -1,0 +1,92 @@
+--- src/engine/general_purpose/decode.rs
++++ src/engine/general_purpose/decode.rs
+@@ -130,24 +130,12 @@
+-        decode_chunk_8(
+-            &chunk[0..8],
+-            input_index,
+-            decode_table,
+-            &mut chunk_output[0..6],
+-        )?;
+-        decode_chunk_8(
+-            &chunk[8..16],
+-            input_index + 8,
+-            decode_table,
+-            &mut chunk_output[6..12],
+-        )?;
+-        decode_chunk_8(
+-            &chunk[16..24],
+-            input_index + 16,
+-            decode_table,
+-            &mut chunk_output[12..18],
+-        )?;
+-        decode_chunk_8(
+-            &chunk[24..32],
+-            input_index + 24,
+-            decode_table,
+-            &mut chunk_output[18..24],
+-        )?;
++        let sub = &chunk[0..8];
++        let bad = decode_chunk_8(sub, decode_table, &mut chunk_output[0..6]);
++        if bad < 8 { return Err(DecodeError::InvalidByte(input_index + bad, sub[bad]).into()); }
++        let sub = &chunk[8..16];
++        let bad = decode_chunk_8(sub, decode_table, &mut chunk_output[6..12]);
++        if bad < 8 { return Err(DecodeError::InvalidByte(input_index + 8 + bad, sub[bad]).into()); }
++        let sub = &chunk[16..24];
++        let bad = decode_chunk_8(sub, decode_table, &mut chunk_output[12..18]);
++        if bad < 8 { return Err(DecodeError::InvalidByte(input_index + 16 + bad, sub[bad]).into()); }
++        let sub = &chunk[24..32];
++        let bad = decode_chunk_8(sub, decode_table, &mut chunk_output[18..24]);
++        if bad < 8 { return Err(DecodeError::InvalidByte(input_index + 24 + bad, sub[bad]).into()); }
+@@ -230 +217,0 @@
+-    index_at_start_of_input: usize,
+@@ -233 +220 @@
+-) -> Result<(), DecodeError> {
++) -> usize {
+@@ -236 +223 @@
+-        return Err(DecodeError::InvalidByte(index_at_start_of_input, input[0]));
++        return 0;
+@@ -242,4 +229 @@
+-        return Err(DecodeError::InvalidByte(
+-            index_at_start_of_input + 1,
+-            input[1],
+-        ));
++        return 1;
+@@ -251,4 +235 @@
+-        return Err(DecodeError::InvalidByte(
+-            index_at_start_of_input + 2,
+-            input[2],
+-        ));
++        return 2;
+@@ -260,4 +241 @@
+-        return Err(DecodeError::InvalidByte(
+-            index_at_start_of_input + 3,
+-            input[3],
+-        ));
++        return 3;
+@@ -269,4 +247 @@
+-        return Err(DecodeError::InvalidByte(
+-            index_at_start_of_input + 4,
+-            input[4],
+-        ));
++        return 4;
+@@ -278,4 +253 @@
+-        return Err(DecodeError::InvalidByte(
+-            index_at_start_of_input + 5,
+-            input[5],
+-        ));
++        return 5;
+@@ -287,4 +259 @@
+-        return Err(DecodeError::InvalidByte(
+-            index_at_start_of_input + 6,
+-            input[6],
+-        ));
++        return 6;
+@@ -296,4 +265 @@
+-        return Err(DecodeError::InvalidByte(
+-            index_at_start_of_input + 7,
+-            input[7],
+-        ));
++        return 7;
+@@ -305 +271 @@
+-    Ok(())
++    8
