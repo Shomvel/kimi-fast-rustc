@@ -76,6 +76,14 @@ pub(super) fn fold(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {
             }
             _ => continue,
         };
+        // A new return can put a jump on other paths through the shared
+        // epilogue. Split it only when this edge saves an out-of-line copy.
+        // Adjacent copies in the same block need no control-flow change.
+        if exit != bb
+            && kfrc_cfg_ir::target_features::inline_fixed_copy(size, f.blocks[exit.index()].is_cold)
+        {
+            continue;
+        }
         let mut tail = last_effects(f, exit);
         let Some(last) = tail.next() else { continue };
         let Some((out, mid)) = operands(last) else {
