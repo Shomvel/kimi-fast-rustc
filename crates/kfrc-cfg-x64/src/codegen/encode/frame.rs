@@ -212,7 +212,7 @@ impl FrameLayout {
                 matches!(
                     i,
                     MInst::Simd128Xmm { .. }
-                        | MInst::LoadXmm128 { .. }
+                        | MInst::LoadXmm128 { .. } | MInst::LoadXmmInt { .. }
                         | MInst::StoreXmm128 { .. }
                         | MInst::SimdWideXmm { .. }
                         | MInst::LoadVecWide { .. }

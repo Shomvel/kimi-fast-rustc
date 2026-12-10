@@ -242,7 +242,7 @@ pub fn allocate_registers_wimmer_with_ipra(
                 | MInst::LoadSx { mem, .. }
                 | MInst::AtomicLoad { mem, .. }
                 | MInst::LoadFloat { mem, .. }
-                | MInst::LoadXmm128 { mem, .. }
+                | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
                 | MInst::LoadVecWide { mem, .. }
                 | MInst::Store { mem, .. }
                 | MInst::AtomicStore { mem, .. }

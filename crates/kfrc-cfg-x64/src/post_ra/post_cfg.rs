@@ -131,6 +131,9 @@ pub(crate) fn eliminate_dead_spill_stores(
                     on_access(si, false)
                 });
             }
+            MInst::LoadXmmInt { mem, kind, .. } => {
+                mark_overlapping_reads(*mem, i64::from(kind.bytes()), &mut |si| on_access(si, false));
+            }
             MInst::LoadXmm128 { mem, .. } | MInst::StoreXmm128 { mem, .. } => {
                 mark_overlapping_reads(*mem, 16, &mut |si| on_access(si, false));
             }
@@ -678,7 +681,7 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
         MInst::Load { .. }
         | MInst::LoadSx { .. }
         | MInst::AtomicLoad { .. }
-        | MInst::LoadXmm128 { .. }
+        | MInst::LoadXmm128 { .. } | MInst::LoadXmmInt { .. }
         | MInst::LoadVecWide { .. }
         | MInst::Store { .. }
         | MInst::AtomicStore { .. }

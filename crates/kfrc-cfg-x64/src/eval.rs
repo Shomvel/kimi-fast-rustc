@@ -506,6 +506,15 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         if *is_f32 { 4 } else { 8 },
                     )?;
                 }
+                MInst::LoadXmmInt { xmm, mem, kind } => {
+                    let value = read_mem(&stack, calc_addr(&regs, *mem), kind.bytes())?;
+                    let packed = if *kind == crate::mir::XmmIntLoad::BytesToDwords {
+                        (0..4).fold(0, |n, i| n | (u128::from((value >> (8 * i)) & 255) << (32 * i)))
+                    } else {
+                        u128::from(value)
+                    };
+                    set_xmm_u128(&mut xmms, xmm.to_phys().0 as usize, packed);
+                }
                 MInst::LoadXmm128 { xmm, mem } => {
                     let addr = calc_addr(&regs, *mem);
                     let lo = read_mem(&stack, addr, 8)?;
