@@ -11,6 +11,7 @@
 
 pub mod abi_lower;
 mod checked_tuple;
+mod guarded_args;
 mod result_layout;
 pub mod post_lir;
 mod sret_edge;

@@ -1,0 +1,7 @@
+{
+ "baseline": "1aa23ed7ef7246b90ddef748eb9274a5d7d63839",
+ "candidate": "15199263cfaac8a0c01a9b1921f3e9a5acf637b2",
+ "candidate_tree": "94028d8a4f5bbe7b4e357f03ca71e7c8134b56c0",
+ "input_patch_sha256": "f36c073f13c256cf8954eb324dcb19b42a5769e0e001da9e6f38e6e808bfac3a",
+ "tested_src_tar_sha256": "ee1068c8f2673e09f4e01f3f6c84906017b284ac21f2920b4ce6357130c847dc"
+}

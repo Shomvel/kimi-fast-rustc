@@ -1,0 +1,108 @@
+{
+ "base": {
+  "elf_sha": "68e2e4c2d8bc88015ae917be53bef82e95959e62ca501aad7e5d92eb179f7add",
+  "rlib_sha": "f883510611929acc7b5b48d9eea2ac5e1ee15b2bafcac42fde5a9e59c4952f17",
+  "symbols": {
+   "decode_helper": {
+    "start": "0x1ac80",
+    "bytes": 6003,
+    "inst": 1168,
+    "jcc": 62,
+    "stack_refs": 571,
+    "sub_rsp": 1016,
+    "calls": {
+     "base64::engine::general_purpose::decode::complete_quads_len": 1,
+     "base64::engine::general_purpose::decode_suffix::decode_suffix": 1,
+     "core::slice::index::slice_index_fail::hf1918ccaba3e9ba3": 9
+    }
+   },
+   "internal_decode": {
+    "start": "0x1c400",
+    "bytes": 126,
+    "inst": 39,
+    "jcc": 0,
+    "stack_refs": 10,
+    "sub_rsp": 40,
+    "calls": {
+     "base64::engine::general_purpose::decode::decode_helper": 1
+    }
+   },
+   "decode_suffix": {
+    "start": "0x1ca80",
+    "bytes": 1073,
+    "inst": 284,
+    "jcc": 20,
+    "stack_refs": 105,
+    "sub_rsp": 152,
+    "calls": {
+     "core::panicking::panic_bounds_check::h9ae613628793029f": 1,
+     "core::slice::index::slice_index_fail::hf1918ccaba3e9ba3": 1
+    }
+   },
+   "complete_quads_len": {
+    "start": "0x1d390",
+    "bytes": 258,
+    "inst": 76,
+    "jcc": 5,
+    "stack_refs": 13,
+    "sub_rsp": 32,
+    "calls": {
+     "core::panicking::panic_bounds_check::h9ae613628793029f": 1
+    }
+   }
+  }
+ },
+ "guarded": {
+  "elf_sha": "360d1e059c4a94c2f4598b36e5fc168cd18c291d333d908be1350d17e9ca3020",
+  "rlib_sha": "c71af901bc456d30b4c03a21cd34895a75f2021f79f3f41e56ed7da87f7f609f",
+  "symbols": {
+   "decode_helper": {
+    "start": "0x1ac80",
+    "bytes": 5759,
+    "inst": 1116,
+    "jcc": 57,
+    "stack_refs": 555,
+    "sub_rsp": 1000,
+    "calls": {
+     "base64::engine::general_purpose::decode::complete_quads_len": 1,
+     "base64::engine::general_purpose::decode_suffix::decode_suffix": 1,
+     "core::slice::index::slice_index_fail::hf1918ccaba3e9ba3": 9
+    }
+   },
+   "internal_decode": {
+    "start": "0x1c300",
+    "bytes": 126,
+    "inst": 39,
+    "jcc": 0,
+    "stack_refs": 10,
+    "sub_rsp": 40,
+    "calls": {
+     "base64::engine::general_purpose::decode::decode_helper": 1
+    }
+   },
+   "decode_suffix": {
+    "start": "0x1c980",
+    "bytes": 1073,
+    "inst": 284,
+    "jcc": 20,
+    "stack_refs": 105,
+    "sub_rsp": 152,
+    "calls": {
+     "core::panicking::panic_bounds_check::h9ae613628793029f": 1,
+     "core::slice::index::slice_index_fail::hf1918ccaba3e9ba3": 1
+    }
+   },
+   "complete_quads_len": {
+    "start": "0x1d290",
+    "bytes": 258,
+    "inst": 76,
+    "jcc": 5,
+    "stack_refs": 13,
+    "sub_rsp": 32,
+    "calls": {
+     "core::panicking::panic_bounds_check::h9ae613628793029f": 1
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,193 @@
+{
+ "base": {
+  "zero_stores_total": 11,
+  "zero_stores_per_chunk": [
+   2,
+   2,
+   3,
+   4
+  ],
+  "chunks": [
+   {
+    "bswap": "1b199 bswap    rdx",
+    "zero_stores": [
+     "1b846 mov      qword ptr [rbp - 24], 0",
+     "1b84e mov      qword ptr [rbp - 8], 0"
+    ],
+    "pack_stack_insns": [],
+    "pack_stack_loads": 0,
+    "pack_stack_stores": 0
+   },
+   {
+    "bswap": "1b315 bswap    r15",
+    "zero_stores": [
+     "1ba24 mov      qword ptr [rbp - 24], 0",
+     "1ba2c mov      qword ptr [rbp - 8], 0"
+    ],
+    "pack_stack_insns": [],
+    "pack_stack_loads": 0,
+    "pack_stack_stores": 0
+   },
+   {
+    "bswap": "1b481 bswap    r15",
+    "zero_stores": [
+     "1bbff mov      qword ptr [rbp - 40], 0",
+     "1bc07 mov      qword ptr [rbp - 32], 0",
+     "1bc0f mov      qword ptr [rbp - 8], 0"
+    ],
+    "pack_stack_insns": [],
+    "pack_stack_loads": 0,
+    "pack_stack_stores": 0
+   },
+   {
+    "bswap": "1b629 bswap    rdx",
+    "zero_stores": [
+     "1bdb0 mov      qword ptr [rbp - 48], 0",
+     "1bdb8 mov      qword ptr [rbp - 40], 0",
+     "1bdc0 mov      qword ptr [rbp - 24], 0",
+     "1bdc8 mov      qword ptr [rbp - 32], 0"
+    ],
+    "pack_stack_insns": [
+     "1b526 mov      qword ptr [rbp - 8], rdx",
+     "1b545 mov      rbx, qword ptr [rbp - 8]",
+     "1b54c mov      qword ptr [rbp - 8], rbx",
+     "1b56b mov      rdx, qword ptr [rbp - 8]",
+     "1b572 mov      qword ptr [rbp - 8], rdx",
+     "1b591 mov      rbx, qword ptr [rbp - 8]",
+     "1b598 mov      qword ptr [rbp - 8], rbx",
+     "1b5b7 mov      rdx, qword ptr [rbp - 8]",
+     "1b5be mov      qword ptr [rbp - 8], rdx",
+     "1b5dd mov      rbx, qword ptr [rbp - 8]",
+     "1b5e4 mov      qword ptr [rbp - 8], rbx",
+     "1b603 mov      rdx, qword ptr [rbp - 8]"
+    ],
+    "pack_stack_loads": 6,
+    "pack_stack_stores": 6
+   }
+  ],
+  "instructions": 340,
+  "stack_read": 34,
+  "stack_write": 41,
+  "head": "0x1b060",
+  "head_mod64": 32,
+  "unique_64B_lines": 32,
+  "jcc": 47,
+  "jmp": 5,
+  "executed_nops": 5,
+  "taken_over_256B": [
+   [
+    "0x1b1fe",
+    "0x1b841",
+    1603
+   ],
+   [
+    "0x1b85b",
+    "0x1b210",
+    -1611
+   ],
+   [
+    "0x1b36e",
+    "0x1ba1f",
+    1713
+   ],
+   [
+    "0x1ba39",
+    "0x1b380",
+    -1721
+   ],
+   [
+    "0x1b4e1",
+    "0x1bbfa",
+    1817
+   ],
+   [
+    "0x1bc19",
+    "0x1b4f0",
+    -1833
+   ],
+   [
+    "0x1b68d",
+    "0x1bdab",
+    1822
+   ],
+   [
+    "0x1bdd0",
+    "0x1b6a0",
+    -1840
+   ],
+   [
+    "0x1b6bb",
+    "0x1b060",
+    -1627
+   ]
+  ]
+ },
+ "guarded": {
+  "zero_stores_total": 0,
+  "zero_stores_per_chunk": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "chunks": [
+   {
+    "bswap": "1b189 bswap    rdx",
+    "zero_stores": [],
+    "pack_stack_insns": [],
+    "pack_stack_loads": 0,
+    "pack_stack_stores": 0
+   },
+   {
+    "bswap": "1b2f2 bswap    r15",
+    "zero_stores": [],
+    "pack_stack_insns": [],
+    "pack_stack_loads": 0,
+    "pack_stack_stores": 0
+   },
+   {
+    "bswap": "1b44e bswap    r15",
+    "zero_stores": [],
+    "pack_stack_insns": [],
+    "pack_stack_loads": 0,
+    "pack_stack_stores": 0
+   },
+   {
+    "bswap": "1b5e7 bswap    rdx",
+    "zero_stores": [],
+    "pack_stack_insns": [
+     "1b4e4 mov      qword ptr [rbp - 8], rdx",
+     "1b503 mov      rbx, qword ptr [rbp - 8]",
+     "1b50a mov      qword ptr [rbp - 8], rbx",
+     "1b529 mov      rdx, qword ptr [rbp - 8]",
+     "1b530 mov      qword ptr [rbp - 8], rdx",
+     "1b54f mov      rbx, qword ptr [rbp - 8]",
+     "1b556 mov      qword ptr [rbp - 8], rbx",
+     "1b575 mov      rdx, qword ptr [rbp - 8]",
+     "1b57c mov      qword ptr [rbp - 8], rdx",
+     "1b59b mov      rbx, qword ptr [rbp - 8]",
+     "1b5a2 mov      qword ptr [rbp - 8], rbx",
+     "1b5c1 mov      rdx, qword ptr [rbp - 8]"
+    ],
+    "pack_stack_loads": 6,
+    "pack_stack_stores": 6
+   }
+  ],
+  "instructions": 308,
+  "stack_read": 34,
+  "stack_write": 30,
+  "head": "0x1b050",
+  "head_mod64": 16,
+  "unique_64B_lines": 25,
+  "jcc": 43,
+  "jmp": 1,
+  "executed_nops": 5,
+  "taken_over_256B": [
+   [
+    "0x1b662",
+    "0x1b050",
+    -1554
+   ]
+  ]
+ }
+}

@@ -1,0 +1,415 @@
+{
+ "base": {
+  "elf": "68e2e4c2d8bc88015ae917be53bef82e95959e62ca501aad7e5d92eb179f7add",
+  "rlib": "f883510611929acc7b5b48d9eea2ac5e1ee15b2bafcac42fde5a9e59c4952f17",
+  "text": "674d4c9245e9d4f18c6aff48adcf7d167905029c122b50d18c7af8fc2d7bb3ed",
+  "bytes": 287120
+ },
+ "guarded": {
+  "sha": {
+   "elf": "360d1e059c4a94c2f4598b36e5fc168cd18c291d333d908be1350d17e9ca3020",
+   "rlib": "c71af901bc456d30b4c03a21cd34895a75f2021f79f3f41e56ed7da87f7f609f",
+   "text": "d30ccf7f36f94ddd83900a47e974030347a223fa66a978f2dc649584b85eb7b3",
+   "bytes": 286864
+  },
+  "steps": [
+   [
+    "rustc",
+    "+1.94.1",
+    "--sysroot=/opt/rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu",
+    "--crate-name",
+    "base64",
+    "--crate-type",
+    "rlib",
+    "--edition=2021",
+    "/workspace/holdout/src/base64-0.22.1/src/lib.rs",
+    "--cfg",
+    "feature=\"alloc\"",
+    "--cfg",
+    "feature=\"std\"",
+    "-Cpanic=abort",
+    "-Copt-level=3",
+    "-Ccodegen-units=16",
+    "-Cembed-bitcode=no",
+    "-Cdebuginfo=0",
+    "-Coverflow-checks=off",
+    "-Cdebug-assertions=off",
+    "-Zmir-opt-level=0",
+    "--cap-lints=allow",
+    "-o",
+    "/workspace/holdout/guarded/base64/libbase64.rlib",
+    "-Zcodegen-backend=/workspace/guarded/librustc_codegen_kfrc.so"
+   ],
+   [
+    "rustc",
+    "+1.94.1",
+    "--sysroot=/opt/rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu",
+    "--edition=2021",
+    "/workspace/llvm-parity-suite/drivers/base64.rs",
+    "--crate-name",
+    "driver",
+    "-Cpanic=abort",
+    "-Copt-level=3",
+    "-Cdebuginfo=0",
+    "-Zmir-opt-level=0",
+    "--extern",
+    "base64=/workspace/holdout/guarded/base64/libbase64.rlib",
+    "-o",
+    "/workspace/holdout/guarded/base64/driver"
+   ]
+  ],
+  "checks": {
+   "encode": 55493921,
+   "decode": 42229339,
+   "short": 55990625
+  },
+  "lines": 491,
+  "stats": {
+   "wall_ns": [
+    -7.28647884683803,
+    -10.117014612672504,
+    -1.1107434120019244
+   ],
+   "cycles": [
+    -9.244219147299027,
+    -10.174636040102648,
+    -8.39360504970198
+   ],
+   "instructions": [
+    -9.318020039694087,
+    -9.318061002724354,
+    -9.317975548600332
+   ]
+  },
+  "raw": {
+   "wall": [
+    {
+     "guarded": {
+      "wall_ns": 51977819
+     },
+     "base": {
+      "wall_ns": 49322362
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 48233637
+     },
+     "base": {
+      "wall_ns": 52360985
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 58673203
+     },
+     "base": {
+      "wall_ns": 61929564
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 57058660
+     },
+     "guarded": {
+      "wall_ns": 48700097
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 58410739
+     },
+     "guarded": {
+      "wall_ns": 52501316
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 60620237
+     },
+     "guarded": {
+      "wall_ns": 56385419
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 52183768
+     },
+     "base": {
+      "wall_ns": 60860057
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 57315124
+     },
+     "guarded": {
+      "wall_ns": 56985600
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 64034865
+     },
+     "guarded": {
+      "wall_ns": 61850714
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 57157949
+     },
+     "base": {
+      "wall_ns": 62860191
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 53888149
+     },
+     "base": {
+      "wall_ns": 60091634
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 63826563
+     },
+     "guarded": {
+      "wall_ns": 58983951
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 54517042
+     },
+     "base": {
+      "wall_ns": 51544570
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 72399215
+     },
+     "base": {
+      "wall_ns": 68255753
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 67261751
+     },
+     "guarded": {
+      "wall_ns": 46555628
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 46919945
+     },
+     "guarded": {
+      "wall_ns": 35427037
+     }
+    },
+    {
+     "guarded": {
+      "wall_ns": 40202117
+     },
+     "base": {
+      "wall_ns": 40875148
+     }
+    },
+    {
+     "base": {
+      "wall_ns": 39304440
+     },
+     "guarded": {
+      "wall_ns": 45076647
+     }
+    }
+   ],
+   "pmu": [
+    {
+     "base": {
+      "cycles": 178267789,
+      "instructions": 588322210
+     },
+     "guarded": {
+      "cycles": 162419426,
+      "instructions": 533502614
+     }
+    },
+    {
+     "base": {
+      "cycles": 173185796,
+      "instructions": 588322887
+     },
+     "guarded": {
+      "cycles": 160128006,
+      "instructions": 533502601
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 153829706,
+      "instructions": 533502770
+     },
+     "base": {
+      "cycles": 169568061,
+      "instructions": 588322750
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 151498613,
+      "instructions": 533503042
+     },
+     "base": {
+      "cycles": 156923681,
+      "instructions": 588322736
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 169164359,
+      "instructions": 533502437
+     },
+     "base": {
+      "cycles": 191518242,
+      "instructions": 588322826
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 171149773,
+      "instructions": 533502899
+     },
+     "base": {
+      "cycles": 193514569,
+      "instructions": 588322283
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 174987831,
+      "instructions": 533502544
+     },
+     "base": {
+      "cycles": 193875627,
+      "instructions": 588322662
+     }
+    },
+    {
+     "base": {
+      "cycles": 192375706,
+      "instructions": 588323284
+     },
+     "guarded": {
+      "cycles": 164262563,
+      "instructions": 533502962
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 170973662,
+      "instructions": 533502799
+     },
+     "base": {
+      "cycles": 177353530,
+      "instructions": 588322996
+     }
+    },
+    {
+     "base": {
+      "cycles": 192475226,
+      "instructions": 588322323
+     },
+     "guarded": {
+      "cycles": 174754032,
+      "instructions": 533502727
+     }
+    },
+    {
+     "base": {
+      "cycles": 193336036,
+      "instructions": 588322952
+     },
+     "guarded": {
+      "cycles": 176821951,
+      "instructions": 533502330
+     }
+    },
+    {
+     "base": {
+      "cycles": 193959153,
+      "instructions": 588322596
+     },
+     "guarded": {
+      "cycles": 145122770,
+      "instructions": 533502774
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 171650306,
+      "instructions": 533502216
+     },
+     "base": {
+      "cycles": 187075752,
+      "instructions": 588322756
+     }
+    },
+    {
+     "base": {
+      "cycles": 189396807,
+      "instructions": 588322597
+     },
+     "guarded": {
+      "cycles": 171586608,
+      "instructions": 533502773
+     }
+    },
+    {
+     "base": {
+      "cycles": 187799237,
+      "instructions": 588322940
+     },
+     "guarded": {
+      "cycles": 171535553,
+      "instructions": 533502274
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 162423543,
+      "instructions": 533502545
+     },
+     "base": {
+      "cycles": 171964520,
+      "instructions": 588322616
+     }
+    },
+    {
+     "guarded": {
+      "cycles": 156814148,
+      "instructions": 533503012
+     },
+     "base": {
+      "cycles": 174943735,
+      "instructions": 588322710
+     }
+    },
+    {
+     "base": {
+      "cycles": 173418213,
+      "instructions": 588322459
+     },
+     "guarded": {
+      "cycles": 155773541,
+      "instructions": 533502570
+     }
+    }
+   ]
+  }
+ }
+}

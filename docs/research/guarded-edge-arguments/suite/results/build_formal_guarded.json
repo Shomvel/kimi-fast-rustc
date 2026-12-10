@@ -1,0 +1,812 @@
+{
+  "adler2": {
+    "base": [
+      {
+        "lib_compile_ns": 125468604,
+        "drv_compile_ns": 270657568,
+        "rlib_text": 2162,
+        "exe_text": 258016,
+        "exe_sha256": "efbd3be8f3761dab5d1d42aa1c540e8cdd7416a13772ab937cc7f0dadc507e34",
+        "ck": "ADLER2_CK=0xfe9d3ad10991fb78"
+      },
+      {
+        "lib_compile_ns": 125116125,
+        "drv_compile_ns": 280689914,
+        "rlib_text": 2162,
+        "exe_text": 258016,
+        "exe_sha256": "efbd3be8f3761dab5d1d42aa1c540e8cdd7416a13772ab937cc7f0dadc507e34",
+        "ck": "ADLER2_CK=0xfe9d3ad10991fb78"
+      },
+      {
+        "lib_compile_ns": 121359574,
+        "drv_compile_ns": 281564387,
+        "rlib_text": 2162,
+        "exe_text": 258016,
+        "exe_sha256": "efbd3be8f3761dab5d1d42aa1c540e8cdd7416a13772ab937cc7f0dadc507e34",
+        "ck": "ADLER2_CK=0xfe9d3ad10991fb78"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 152608537,
+        "drv_compile_ns": 245047833,
+        "rlib_text": 2162,
+        "exe_text": 258016,
+        "exe_sha256": "efbd3be8f3761dab5d1d42aa1c540e8cdd7416a13772ab937cc7f0dadc507e34",
+        "ck": "ADLER2_CK=0xfe9d3ad10991fb78"
+      },
+      {
+        "lib_compile_ns": 126417948,
+        "drv_compile_ns": 267932557,
+        "rlib_text": 2162,
+        "exe_text": 258016,
+        "exe_sha256": "efbd3be8f3761dab5d1d42aa1c540e8cdd7416a13772ab937cc7f0dadc507e34",
+        "ck": "ADLER2_CK=0xfe9d3ad10991fb78"
+      },
+      {
+        "lib_compile_ns": 129456151,
+        "drv_compile_ns": 262981353,
+        "rlib_text": 2162,
+        "exe_text": 258016,
+        "exe_sha256": "efbd3be8f3761dab5d1d42aa1c540e8cdd7416a13772ab937cc7f0dadc507e34",
+        "ck": "ADLER2_CK=0xfe9d3ad10991fb78"
+      }
+    ]
+  },
+  "base64": {
+    "guarded": [
+      {
+        "lib_compile_ns": 594659698,
+        "drv_compile_ns": 309107777,
+        "rlib_text": 37272,
+        "exe_text": 271504,
+        "exe_sha256": "fadbbc787d54205aa8977d922879dc83bf9b88d9ca87ffcfe785cfbc20c03f73",
+        "ck": "BASE64_CK=0x9bf9b41379e140c0"
+      },
+      {
+        "lib_compile_ns": 533371410,
+        "drv_compile_ns": 315833435,
+        "rlib_text": 37272,
+        "exe_text": 271504,
+        "exe_sha256": "fadbbc787d54205aa8977d922879dc83bf9b88d9ca87ffcfe785cfbc20c03f73",
+        "ck": "BASE64_CK=0x9bf9b41379e140c0"
+      },
+      {
+        "lib_compile_ns": 574448401,
+        "drv_compile_ns": 310454648,
+        "rlib_text": 37272,
+        "exe_text": 271504,
+        "exe_sha256": "fadbbc787d54205aa8977d922879dc83bf9b88d9ca87ffcfe785cfbc20c03f73",
+        "ck": "BASE64_CK=0x9bf9b41379e140c0"
+      }
+    ],
+    "base": [
+      {
+        "lib_compile_ns": 550245666,
+        "drv_compile_ns": 335360247,
+        "rlib_text": 37559,
+        "exe_text": 271824,
+        "exe_sha256": "8cac754fac63f28306a8c308a4c8b8d012cf50834bbb88291607749067b18b76",
+        "ck": "BASE64_CK=0x9bf9b41379e140c0"
+      },
+      {
+        "lib_compile_ns": 534032382,
+        "drv_compile_ns": 335125573,
+        "rlib_text": 37559,
+        "exe_text": 271824,
+        "exe_sha256": "8cac754fac63f28306a8c308a4c8b8d012cf50834bbb88291607749067b18b76",
+        "ck": "BASE64_CK=0x9bf9b41379e140c0"
+      },
+      {
+        "lib_compile_ns": 565539864,
+        "drv_compile_ns": 439872050,
+        "rlib_text": 37559,
+        "exe_text": 271824,
+        "exe_sha256": "8cac754fac63f28306a8c308a4c8b8d012cf50834bbb88291607749067b18b76",
+        "ck": "BASE64_CK=0x9bf9b41379e140c0"
+      }
+    ]
+  },
+  "crc32fast": {
+    "base": [
+      {
+        "lib_compile_ns": 279285184,
+        "drv_compile_ns": 302291551,
+        "rlib_text": 7313,
+        "exe_text": 264848,
+        "exe_sha256": "0842af0a4c860d83be0d2571ad712406071ffdf932385fe0e799416ee5d17714",
+        "ck": "CRC32_CK=0x8f4535df2cd86c88"
+      },
+      {
+        "lib_compile_ns": 267819406,
+        "drv_compile_ns": 317000457,
+        "rlib_text": 7313,
+        "exe_text": 264848,
+        "exe_sha256": "0842af0a4c860d83be0d2571ad712406071ffdf932385fe0e799416ee5d17714",
+        "ck": "CRC32_CK=0x8f4535df2cd86c88"
+      },
+      {
+        "lib_compile_ns": 319024086,
+        "drv_compile_ns": 270030098,
+        "rlib_text": 7313,
+        "exe_text": 264848,
+        "exe_sha256": "0842af0a4c860d83be0d2571ad712406071ffdf932385fe0e799416ee5d17714",
+        "ck": "CRC32_CK=0x8f4535df2cd86c88"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 342287228,
+        "drv_compile_ns": 301427653,
+        "rlib_text": 7313,
+        "exe_text": 264848,
+        "exe_sha256": "0842af0a4c860d83be0d2571ad712406071ffdf932385fe0e799416ee5d17714",
+        "ck": "CRC32_CK=0x8f4535df2cd86c88"
+      },
+      {
+        "lib_compile_ns": 298629560,
+        "drv_compile_ns": 310339275,
+        "rlib_text": 7313,
+        "exe_text": 264848,
+        "exe_sha256": "0842af0a4c860d83be0d2571ad712406071ffdf932385fe0e799416ee5d17714",
+        "ck": "CRC32_CK=0x8f4535df2cd86c88"
+      },
+      {
+        "lib_compile_ns": 256303715,
+        "drv_compile_ns": 299305768,
+        "rlib_text": 7313,
+        "exe_text": 264848,
+        "exe_sha256": "0842af0a4c860d83be0d2571ad712406071ffdf932385fe0e799416ee5d17714",
+        "ck": "CRC32_CK=0x8f4535df2cd86c88"
+      }
+    ]
+  },
+  "fastrand": {
+    "guarded": [
+      {
+        "lib_compile_ns": 283516467,
+        "drv_compile_ns": 375767862,
+        "rlib_text": 2616,
+        "exe_text": 257360,
+        "exe_sha256": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+        "ck": "FASTRAND_CK=0x984ae636445f9843"
+      },
+      {
+        "lib_compile_ns": 272289590,
+        "drv_compile_ns": 310998766,
+        "rlib_text": 2616,
+        "exe_text": 257360,
+        "exe_sha256": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+        "ck": "FASTRAND_CK=0x984ae636445f9843"
+      },
+      {
+        "lib_compile_ns": 276360883,
+        "drv_compile_ns": 316936023,
+        "rlib_text": 2616,
+        "exe_text": 257360,
+        "exe_sha256": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+        "ck": "FASTRAND_CK=0x984ae636445f9843"
+      }
+    ],
+    "base": [
+      {
+        "lib_compile_ns": 345360171,
+        "drv_compile_ns": 350497586,
+        "rlib_text": 2616,
+        "exe_text": 257360,
+        "exe_sha256": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+        "ck": "FASTRAND_CK=0x984ae636445f9843"
+      },
+      {
+        "lib_compile_ns": 287494562,
+        "drv_compile_ns": 289455366,
+        "rlib_text": 2616,
+        "exe_text": 257360,
+        "exe_sha256": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+        "ck": "FASTRAND_CK=0x984ae636445f9843"
+      },
+      {
+        "lib_compile_ns": 314407515,
+        "drv_compile_ns": 308988228,
+        "rlib_text": 2616,
+        "exe_text": 257360,
+        "exe_sha256": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+        "ck": "FASTRAND_CK=0x984ae636445f9843"
+      }
+    ]
+  },
+  "flate2": {
+    "base": [
+      {
+        "lib_compile_ns": 490355659,
+        "drv_compile_ns": 468300912,
+        "rlib_text": 9712,
+        "exe_text": 310448,
+        "exe_sha256": "6dee6f5382875edbf0ea39d031d50c82e1751755c707cfd1ead6d2689f2ed5f1",
+        "ck": "FLATE2_CK=0x8e21e0f21a0b1280"
+      },
+      {
+        "lib_compile_ns": 553773787,
+        "drv_compile_ns": 377059675,
+        "rlib_text": 9712,
+        "exe_text": 310448,
+        "exe_sha256": "6dee6f5382875edbf0ea39d031d50c82e1751755c707cfd1ead6d2689f2ed5f1",
+        "ck": "FLATE2_CK=0x8e21e0f21a0b1280"
+      },
+      {
+        "lib_compile_ns": 611612336,
+        "drv_compile_ns": 406362053,
+        "rlib_text": 9712,
+        "exe_text": 310448,
+        "exe_sha256": "6dee6f5382875edbf0ea39d031d50c82e1751755c707cfd1ead6d2689f2ed5f1",
+        "ck": "FLATE2_CK=0x8e21e0f21a0b1280"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 554907679,
+        "drv_compile_ns": 415160975,
+        "rlib_text": 9712,
+        "exe_text": 310448,
+        "exe_sha256": "6dee6f5382875edbf0ea39d031d50c82e1751755c707cfd1ead6d2689f2ed5f1",
+        "ck": "FLATE2_CK=0x8e21e0f21a0b1280"
+      },
+      {
+        "lib_compile_ns": 588356885,
+        "drv_compile_ns": 476116748,
+        "rlib_text": 9712,
+        "exe_text": 310448,
+        "exe_sha256": "6dee6f5382875edbf0ea39d031d50c82e1751755c707cfd1ead6d2689f2ed5f1",
+        "ck": "FLATE2_CK=0x8e21e0f21a0b1280"
+      },
+      {
+        "lib_compile_ns": 515421977,
+        "drv_compile_ns": 390178511,
+        "rlib_text": 9712,
+        "exe_text": 310448,
+        "exe_sha256": "6dee6f5382875edbf0ea39d031d50c82e1751755c707cfd1ead6d2689f2ed5f1",
+        "ck": "FLATE2_CK=0x8e21e0f21a0b1280"
+      }
+    ]
+  },
+  "hashbrown": {
+    "guarded": [
+      {
+        "lib_compile_ns": 730449182,
+        "drv_compile_ns": 405356313,
+        "rlib_text": 1635,
+        "exe_text": 261792,
+        "exe_sha256": "4e56fd11f459625134fd2ff2594ab9d3a49ce9b1663d908926b8cbc8707e355d",
+        "ck": "HASHBROWN_CK=0xb13cf98cdeea53c0"
+      },
+      {
+        "lib_compile_ns": 705016232,
+        "drv_compile_ns": 365481076,
+        "rlib_text": 1635,
+        "exe_text": 261792,
+        "exe_sha256": "4e56fd11f459625134fd2ff2594ab9d3a49ce9b1663d908926b8cbc8707e355d",
+        "ck": "HASHBROWN_CK=0xb13cf98cdeea53c0"
+      },
+      {
+        "lib_compile_ns": 665387546,
+        "drv_compile_ns": 360376893,
+        "rlib_text": 1635,
+        "exe_text": 261792,
+        "exe_sha256": "4e56fd11f459625134fd2ff2594ab9d3a49ce9b1663d908926b8cbc8707e355d",
+        "ck": "HASHBROWN_CK=0xb13cf98cdeea53c0"
+      }
+    ],
+    "base": [
+      {
+        "lib_compile_ns": 747184852,
+        "drv_compile_ns": 383653704,
+        "rlib_text": 1635,
+        "exe_text": 261792,
+        "exe_sha256": "4e56fd11f459625134fd2ff2594ab9d3a49ce9b1663d908926b8cbc8707e355d",
+        "ck": "HASHBROWN_CK=0xb13cf98cdeea53c0"
+      },
+      {
+        "lib_compile_ns": 713887182,
+        "drv_compile_ns": 415537992,
+        "rlib_text": 1635,
+        "exe_text": 261792,
+        "exe_sha256": "4e56fd11f459625134fd2ff2594ab9d3a49ce9b1663d908926b8cbc8707e355d",
+        "ck": "HASHBROWN_CK=0xb13cf98cdeea53c0"
+      },
+      {
+        "lib_compile_ns": 707074452,
+        "drv_compile_ns": 373273328,
+        "rlib_text": 1635,
+        "exe_text": 261792,
+        "exe_sha256": "4e56fd11f459625134fd2ff2594ab9d3a49ce9b1663d908926b8cbc8707e355d",
+        "ck": "HASHBROWN_CK=0xb13cf98cdeea53c0"
+      }
+    ]
+  },
+  "httparse": {
+    "base": [
+      {
+        "lib_compile_ns": 401552722,
+        "drv_compile_ns": 254803472,
+        "rlib_text": 11069,
+        "exe_text": 265584,
+        "exe_sha256": "2d0a3aa5d3d19750cae9264eec47a2b8a597151e83b9d22f47a6fd3d40819a2f",
+        "ck": "HTTPARSE_CK=0x23d374d07ee55a00"
+      },
+      {
+        "lib_compile_ns": 383209558,
+        "drv_compile_ns": 260186435,
+        "rlib_text": 11069,
+        "exe_text": 265584,
+        "exe_sha256": "2d0a3aa5d3d19750cae9264eec47a2b8a597151e83b9d22f47a6fd3d40819a2f",
+        "ck": "HTTPARSE_CK=0x23d374d07ee55a00"
+      },
+      {
+        "lib_compile_ns": 364859404,
+        "drv_compile_ns": 238606991,
+        "rlib_text": 11069,
+        "exe_text": 265584,
+        "exe_sha256": "2d0a3aa5d3d19750cae9264eec47a2b8a597151e83b9d22f47a6fd3d40819a2f",
+        "ck": "HTTPARSE_CK=0x23d374d07ee55a00"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 433938262,
+        "drv_compile_ns": 276489736,
+        "rlib_text": 11069,
+        "exe_text": 265584,
+        "exe_sha256": "2d0a3aa5d3d19750cae9264eec47a2b8a597151e83b9d22f47a6fd3d40819a2f",
+        "ck": "HTTPARSE_CK=0x23d374d07ee55a00"
+      },
+      {
+        "lib_compile_ns": 403664452,
+        "drv_compile_ns": 224453048,
+        "rlib_text": 11069,
+        "exe_text": 265584,
+        "exe_sha256": "2d0a3aa5d3d19750cae9264eec47a2b8a597151e83b9d22f47a6fd3d40819a2f",
+        "ck": "HTTPARSE_CK=0x23d374d07ee55a00"
+      },
+      {
+        "lib_compile_ns": 439256839,
+        "drv_compile_ns": 215638953,
+        "rlib_text": 11069,
+        "exe_text": 265584,
+        "exe_sha256": "2d0a3aa5d3d19750cae9264eec47a2b8a597151e83b9d22f47a6fd3d40819a2f",
+        "ck": "HTTPARSE_CK=0x23d374d07ee55a00"
+      }
+    ]
+  },
+  "itoa": {
+    "guarded": [
+      {
+        "lib_compile_ns": 208964591,
+        "drv_compile_ns": 240473114,
+        "rlib_text": 2060,
+        "exe_text": 257840,
+        "exe_sha256": "7f3553746b5eea2e0c620615e33972b28a0e9a8d01f13cf68823f2ed1866a7a3",
+        "ck": "ITOA_CK=0xc0ca9985c4019f3a"
+      },
+      {
+        "lib_compile_ns": 185609071,
+        "drv_compile_ns": 240330650,
+        "rlib_text": 2060,
+        "exe_text": 257840,
+        "exe_sha256": "7f3553746b5eea2e0c620615e33972b28a0e9a8d01f13cf68823f2ed1866a7a3",
+        "ck": "ITOA_CK=0xc0ca9985c4019f3a"
+      },
+      {
+        "lib_compile_ns": 192828681,
+        "drv_compile_ns": 237362604,
+        "rlib_text": 2060,
+        "exe_text": 257840,
+        "exe_sha256": "7f3553746b5eea2e0c620615e33972b28a0e9a8d01f13cf68823f2ed1866a7a3",
+        "ck": "ITOA_CK=0xc0ca9985c4019f3a"
+      }
+    ],
+    "base": [
+      {
+        "lib_compile_ns": 181815874,
+        "drv_compile_ns": 229455261,
+        "rlib_text": 2060,
+        "exe_text": 257840,
+        "exe_sha256": "7f3553746b5eea2e0c620615e33972b28a0e9a8d01f13cf68823f2ed1866a7a3",
+        "ck": "ITOA_CK=0xc0ca9985c4019f3a"
+      },
+      {
+        "lib_compile_ns": 178874087,
+        "drv_compile_ns": 277922169,
+        "rlib_text": 2060,
+        "exe_text": 257840,
+        "exe_sha256": "7f3553746b5eea2e0c620615e33972b28a0e9a8d01f13cf68823f2ed1866a7a3",
+        "ck": "ITOA_CK=0xc0ca9985c4019f3a"
+      },
+      {
+        "lib_compile_ns": 190592814,
+        "drv_compile_ns": 242879868,
+        "rlib_text": 2060,
+        "exe_text": 257840,
+        "exe_sha256": "7f3553746b5eea2e0c620615e33972b28a0e9a8d01f13cf68823f2ed1866a7a3",
+        "ck": "ITOA_CK=0xc0ca9985c4019f3a"
+      }
+    ]
+  },
+  "memchr": {
+    "base": [
+      {
+        "lib_compile_ns": 757852781,
+        "drv_compile_ns": 334694878,
+        "rlib_text": 25325,
+        "exe_text": 269136,
+        "exe_sha256": "ab3d8ab71f62eee0b1ca3cb82fe7ee077e1fb8b386d0214b9c91f8b844a122b3",
+        "ck": "MEMCHR_CK=0x73d16b985a72fd00"
+      },
+      {
+        "lib_compile_ns": 725315994,
+        "drv_compile_ns": 336209802,
+        "rlib_text": 25325,
+        "exe_text": 269136,
+        "exe_sha256": "ab3d8ab71f62eee0b1ca3cb82fe7ee077e1fb8b386d0214b9c91f8b844a122b3",
+        "ck": "MEMCHR_CK=0x73d16b985a72fd00"
+      },
+      {
+        "lib_compile_ns": 703871793,
+        "drv_compile_ns": 287932950,
+        "rlib_text": 25325,
+        "exe_text": 269136,
+        "exe_sha256": "ab3d8ab71f62eee0b1ca3cb82fe7ee077e1fb8b386d0214b9c91f8b844a122b3",
+        "ck": "MEMCHR_CK=0x73d16b985a72fd00"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 724087550,
+        "drv_compile_ns": 369302555,
+        "rlib_text": 25325,
+        "exe_text": 269136,
+        "exe_sha256": "ab3d8ab71f62eee0b1ca3cb82fe7ee077e1fb8b386d0214b9c91f8b844a122b3",
+        "ck": "MEMCHR_CK=0x73d16b985a72fd00"
+      },
+      {
+        "lib_compile_ns": 749436382,
+        "drv_compile_ns": 312557366,
+        "rlib_text": 25325,
+        "exe_text": 269136,
+        "exe_sha256": "ab3d8ab71f62eee0b1ca3cb82fe7ee077e1fb8b386d0214b9c91f8b844a122b3",
+        "ck": "MEMCHR_CK=0x73d16b985a72fd00"
+      },
+      {
+        "lib_compile_ns": 740619775,
+        "drv_compile_ns": 362731718,
+        "rlib_text": 25325,
+        "exe_text": 269136,
+        "exe_sha256": "ab3d8ab71f62eee0b1ca3cb82fe7ee077e1fb8b386d0214b9c91f8b844a122b3",
+        "ck": "MEMCHR_CK=0x73d16b985a72fd00"
+      }
+    ]
+  },
+  "percent-encoding": {
+    "guarded": [
+      {
+        "lib_compile_ns": 229873347,
+        "drv_compile_ns": 341959146,
+        "rlib_text": 7048,
+        "exe_text": 262752,
+        "exe_sha256": "41563205b8127e2db8fec5bfec171e3eb60fda26092e14e8d525a6e76f9b9f86",
+        "ck": "PCTENC_CK=0x2b7a4ae6e04c6e00"
+      },
+      {
+        "lib_compile_ns": 260049920,
+        "drv_compile_ns": 268265177,
+        "rlib_text": 7048,
+        "exe_text": 262752,
+        "exe_sha256": "41563205b8127e2db8fec5bfec171e3eb60fda26092e14e8d525a6e76f9b9f86",
+        "ck": "PCTENC_CK=0x2b7a4ae6e04c6e00"
+      },
+      {
+        "lib_compile_ns": 231379269,
+        "drv_compile_ns": 271721277,
+        "rlib_text": 7048,
+        "exe_text": 262752,
+        "exe_sha256": "41563205b8127e2db8fec5bfec171e3eb60fda26092e14e8d525a6e76f9b9f86",
+        "ck": "PCTENC_CK=0x2b7a4ae6e04c6e00"
+      }
+    ],
+    "base": [
+      {
+        "lib_compile_ns": 305228170,
+        "drv_compile_ns": 313153711,
+        "rlib_text": 7048,
+        "exe_text": 262752,
+        "exe_sha256": "41563205b8127e2db8fec5bfec171e3eb60fda26092e14e8d525a6e76f9b9f86",
+        "ck": "PCTENC_CK=0x2b7a4ae6e04c6e00"
+      },
+      {
+        "lib_compile_ns": 251311910,
+        "drv_compile_ns": 302174695,
+        "rlib_text": 7048,
+        "exe_text": 262752,
+        "exe_sha256": "41563205b8127e2db8fec5bfec171e3eb60fda26092e14e8d525a6e76f9b9f86",
+        "ck": "PCTENC_CK=0x2b7a4ae6e04c6e00"
+      },
+      {
+        "lib_compile_ns": 226858170,
+        "drv_compile_ns": 320690950,
+        "rlib_text": 7048,
+        "exe_text": 262752,
+        "exe_sha256": "41563205b8127e2db8fec5bfec171e3eb60fda26092e14e8d525a6e76f9b9f86",
+        "ck": "PCTENC_CK=0x2b7a4ae6e04c6e00"
+      }
+    ]
+  },
+  "ryu": {
+    "base": [
+      {
+        "lib_compile_ns": 237392149,
+        "drv_compile_ns": 207690017,
+        "rlib_text": 6493,
+        "exe_text": 259322,
+        "exe_sha256": "15e6abecf15a7c970d6c511e4f759113280f3d8793876b1d820d0291f20d124f",
+        "ck": "RYU_CK=0x7d27ab22a57bc60c"
+      },
+      {
+        "lib_compile_ns": 226368494,
+        "drv_compile_ns": 225514423,
+        "rlib_text": 6493,
+        "exe_text": 259322,
+        "exe_sha256": "15e6abecf15a7c970d6c511e4f759113280f3d8793876b1d820d0291f20d124f",
+        "ck": "RYU_CK=0x7d27ab22a57bc60c"
+      },
+      {
+        "lib_compile_ns": 212220681,
+        "drv_compile_ns": 247138644,
+        "rlib_text": 6493,
+        "exe_text": 259322,
+        "exe_sha256": "15e6abecf15a7c970d6c511e4f759113280f3d8793876b1d820d0291f20d124f",
+        "ck": "RYU_CK=0x7d27ab22a57bc60c"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 215081316,
+        "drv_compile_ns": 210852826,
+        "rlib_text": 6493,
+        "exe_text": 259322,
+        "exe_sha256": "15e6abecf15a7c970d6c511e4f759113280f3d8793876b1d820d0291f20d124f",
+        "ck": "RYU_CK=0x7d27ab22a57bc60c"
+      },
+      {
+        "lib_compile_ns": 173424514,
+        "drv_compile_ns": 232947323,
+        "rlib_text": 6493,
+        "exe_text": 259322,
+        "exe_sha256": "15e6abecf15a7c970d6c511e4f759113280f3d8793876b1d820d0291f20d124f",
+        "ck": "RYU_CK=0x7d27ab22a57bc60c"
+      },
+      {
+        "lib_compile_ns": 204744833,
+        "drv_compile_ns": 258329377,
+        "rlib_text": 6493,
+        "exe_text": 259322,
+        "exe_sha256": "15e6abecf15a7c970d6c511e4f759113280f3d8793876b1d820d0291f20d124f",
+        "ck": "RYU_CK=0x7d27ab22a57bc60c"
+      }
+    ]
+  },
+  "semver": {
+    "guarded": [
+      {
+        "lib_compile_ns": 411124435,
+        "drv_compile_ns": 286161350,
+        "rlib_text": 29113,
+        "exe_text": 276384,
+        "exe_sha256": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+        "ck": "SEMVER_CK=0x80591fd9accc1280"
+      },
+      {
+        "lib_compile_ns": 363378759,
+        "drv_compile_ns": 286026757,
+        "rlib_text": 29113,
+        "exe_text": 276384,
+        "exe_sha256": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+        "ck": "SEMVER_CK=0x80591fd9accc1280"
+      },
+      {
+        "lib_compile_ns": 430598707,
+        "drv_compile_ns": 275935454,
+        "rlib_text": 29113,
+        "exe_text": 276384,
+        "exe_sha256": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+        "ck": "SEMVER_CK=0x80591fd9accc1280"
+      }
+    ],
+    "base": [
+      {
+        "lib_compile_ns": 491945576,
+        "drv_compile_ns": 305941371,
+        "rlib_text": 29113,
+        "exe_text": 276384,
+        "exe_sha256": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+        "ck": "SEMVER_CK=0x80591fd9accc1280"
+      },
+      {
+        "lib_compile_ns": 406234843,
+        "drv_compile_ns": 265724873,
+        "rlib_text": 29113,
+        "exe_text": 276384,
+        "exe_sha256": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+        "ck": "SEMVER_CK=0x80591fd9accc1280"
+      },
+      {
+        "lib_compile_ns": 460531074,
+        "drv_compile_ns": 288550507,
+        "rlib_text": 29113,
+        "exe_text": 276384,
+        "exe_sha256": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+        "ck": "SEMVER_CK=0x80591fd9accc1280"
+      }
+    ]
+  },
+  "serde_json": {
+    "base": [
+      {
+        "lib_compile_ns": 1522401777,
+        "drv_compile_ns": 579659887,
+        "rlib_text": 109565,
+        "exe_text": 305968,
+        "exe_sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+        "ck": "SERDEJSON_CK=0x2283b3cc0cc19400"
+      },
+      {
+        "lib_compile_ns": 1511198274,
+        "drv_compile_ns": 568759088,
+        "rlib_text": 109565,
+        "exe_text": 305968,
+        "exe_sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+        "ck": "SERDEJSON_CK=0x2283b3cc0cc19400"
+      },
+      {
+        "lib_compile_ns": 1546348567,
+        "drv_compile_ns": 614172369,
+        "rlib_text": 109565,
+        "exe_text": 305968,
+        "exe_sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+        "ck": "SERDEJSON_CK=0x2283b3cc0cc19400"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 1473789700,
+        "drv_compile_ns": 480818177,
+        "rlib_text": 109565,
+        "exe_text": 305968,
+        "exe_sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+        "ck": "SERDEJSON_CK=0x2283b3cc0cc19400"
+      },
+      {
+        "lib_compile_ns": 1660651705,
+        "drv_compile_ns": 535715491,
+        "rlib_text": 109565,
+        "exe_text": 305968,
+        "exe_sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+        "ck": "SERDEJSON_CK=0x2283b3cc0cc19400"
+      },
+      {
+        "lib_compile_ns": 1566160615,
+        "drv_compile_ns": 473055019,
+        "rlib_text": 109565,
+        "exe_text": 305968,
+        "exe_sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+        "ck": "SERDEJSON_CK=0x2283b3cc0cc19400"
+      }
+    ]
+  },
+  "shlex": {
+    "guarded": [
+      {
+        "lib_compile_ns": 240957883,
+        "drv_compile_ns": 235541440,
+        "rlib_text": 6289,
+        "exe_text": 261568,
+        "exe_sha256": "d1a8b08d5e032f047e07882c695495ae1783c1468ec46135f9043a166506da0e",
+        "ck": "SHLEX_CK=0xd16e1e0c4eb8b400"
+      },
+      {
+        "lib_compile_ns": 268984637,
+        "drv_compile_ns": 322051293,
+        "rlib_text": 6289,
+        "exe_text": 261568,
+        "exe_sha256": "d1a8b08d5e032f047e07882c695495ae1783c1468ec46135f9043a166506da0e",
+        "ck": "SHLEX_CK=0xd16e1e0c4eb8b400"
+      },
+      {
+        "lib_compile_ns": 271066653,
+        "drv_compile_ns": 261460579,
+        "rlib_text": 6289,
+        "exe_text": 261568,
+        "exe_sha256": "d1a8b08d5e032f047e07882c695495ae1783c1468ec46135f9043a166506da0e",
+        "ck": "SHLEX_CK=0xd16e1e0c4eb8b400"
+      }
+    ],
+    "base": [
+      {
+        "lib_compile_ns": 216023031,
+        "drv_compile_ns": 284824612,
+        "rlib_text": 6289,
+        "exe_text": 261568,
+        "exe_sha256": "d1a8b08d5e032f047e07882c695495ae1783c1468ec46135f9043a166506da0e",
+        "ck": "SHLEX_CK=0xd16e1e0c4eb8b400"
+      },
+      {
+        "lib_compile_ns": 231123285,
+        "drv_compile_ns": 347163900,
+        "rlib_text": 6289,
+        "exe_text": 261568,
+        "exe_sha256": "d1a8b08d5e032f047e07882c695495ae1783c1468ec46135f9043a166506da0e",
+        "ck": "SHLEX_CK=0xd16e1e0c4eb8b400"
+      },
+      {
+        "lib_compile_ns": 273505035,
+        "drv_compile_ns": 278808498,
+        "rlib_text": 6289,
+        "exe_text": 261568,
+        "exe_sha256": "d1a8b08d5e032f047e07882c695495ae1783c1468ec46135f9043a166506da0e",
+        "ck": "SHLEX_CK=0xd16e1e0c4eb8b400"
+      }
+    ]
+  },
+  "unicode-segmentation": {
+    "base": [
+      {
+        "lib_compile_ns": 529057793,
+        "drv_compile_ns": 404540679,
+        "rlib_text": 10896,
+        "exe_text": 273152,
+        "exe_sha256": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d",
+        "ck": "UNISEG_CK=0xab11e3cb4fadcca0"
+      },
+      {
+        "lib_compile_ns": 526774274,
+        "drv_compile_ns": 442533628,
+        "rlib_text": 10896,
+        "exe_text": 273152,
+        "exe_sha256": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d",
+        "ck": "UNISEG_CK=0xab11e3cb4fadcca0"
+      },
+      {
+        "lib_compile_ns": 498420459,
+        "drv_compile_ns": 399413098,
+        "rlib_text": 10896,
+        "exe_text": 273152,
+        "exe_sha256": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d",
+        "ck": "UNISEG_CK=0xab11e3cb4fadcca0"
+      }
+    ],
+    "guarded": [
+      {
+        "lib_compile_ns": 551768005,
+        "drv_compile_ns": 383784761,
+        "rlib_text": 10896,
+        "exe_text": 273152,
+        "exe_sha256": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d",
+        "ck": "UNISEG_CK=0xab11e3cb4fadcca0"
+      },
+      {
+        "lib_compile_ns": 605816073,
+        "drv_compile_ns": 446152672,
+        "rlib_text": 10896,
+        "exe_text": 273152,
+        "exe_sha256": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d",
+        "ck": "UNISEG_CK=0xab11e3cb4fadcca0"
+      },
+      {
+        "lib_compile_ns": 637088292,
+        "drv_compile_ns": 403431113,
+        "rlib_text": 10896,
+        "exe_text": 273152,
+        "exe_sha256": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d",
+        "ck": "UNISEG_CK=0xab11e3cb4fadcca0"
+      }
+    ]
+  }
+}

@@ -1,0 +1,76 @@
+{
+ "base": [
+  {
+   "start": "1b060",
+   "last": "1b0a0",
+   "instructions": 17,
+   "stack_read": 0,
+   "stack_write": 0
+  },
+  {
+   "start": "1b0a6",
+   "last": "1b221",
+   "instructions": 77,
+   "stack_read": 7,
+   "stack_write": 6
+  },
+  {
+   "start": "1b227",
+   "last": "1b38d",
+   "instructions": 75,
+   "stack_read": 7,
+   "stack_write": 6
+  },
+  {
+   "start": "1b393",
+   "last": "1b507",
+   "instructions": 78,
+   "stack_read": 7,
+   "stack_write": 9
+  },
+  {
+   "start": "1b50b",
+   "last": "1b6bb",
+   "instructions": 93,
+   "stack_read": 13,
+   "stack_write": 20
+  }
+ ],
+ "guarded": [
+  {
+   "start": "1b050",
+   "last": "1b090",
+   "instructions": 17,
+   "stack_read": 0,
+   "stack_write": 0
+  },
+  {
+   "start": "1b096",
+   "last": "1b1fe",
+   "instructions": 69,
+   "stack_read": 7,
+   "stack_write": 4
+  },
+  {
+   "start": "1b204",
+   "last": "1b35a",
+   "instructions": 67,
+   "stack_read": 7,
+   "stack_write": 4
+  },
+  {
+   "start": "1b360",
+   "last": "1b4c5",
+   "instructions": 70,
+   "stack_read": 7,
+   "stack_write": 6
+  },
+  {
+   "start": "1b4c9",
+   "last": "1b662",
+   "instructions": 85,
+   "stack_read": 13,
+   "stack_write": 16
+  }
+ ]
+}
