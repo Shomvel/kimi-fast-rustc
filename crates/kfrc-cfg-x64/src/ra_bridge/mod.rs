@@ -699,6 +699,7 @@ pub fn allocate_registers_wimmer_with_ipra(
         } + mfunc.outgoing_stack_bytes;
     }
 
+    frame::prioritize_spills(&ra, &mfunc.blocks, &mut ra_out, spill_base);
     let spill_disp = |slot: u32, class: RegClass| -> i32 {
         if use_rsp_frame || use_dynamic_realign {
             (spill_base + slot * 8) as i32
