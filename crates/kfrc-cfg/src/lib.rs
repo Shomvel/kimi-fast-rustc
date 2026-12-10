@@ -361,7 +361,7 @@ pub fn compile_crate(
         always_inline: None,
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
 
     let mut report = CrateCompileReport::default();

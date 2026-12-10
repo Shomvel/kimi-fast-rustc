@@ -1057,6 +1057,7 @@ impl Terminator {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockData {
+    pub cold_path_hint: bool,
     pub statements: Range<u32>,
     pub terminator: Terminator,
     pub is_cleanup: bool,
@@ -1138,6 +1139,7 @@ impl Body {
 pub struct BodyBuilder {
     body: Body,
     open_statements: Vec<StatementKind>,
+    open_cold_path: bool,
 }
 
 impl BodyBuilder {
@@ -1160,6 +1162,7 @@ impl BodyBuilder {
                 is_cold: false,
             },
             open_statements: Vec::new(),
+            open_cold_path: false,
         }
     }
 
@@ -1261,12 +1264,17 @@ impl BodyBuilder {
         &self.open_statements
     }
 
+    pub fn mark_cold_path(&mut self) {
+        self.open_cold_path = true;
+    }
+
     /// Closes the open block. Blocks must be finished in `BlockId` order.
     pub fn finish_block(&mut self, terminator: Terminator, is_cleanup: bool) -> BlockId {
         let start = self.body.statements.len() as u32;
         self.body.statements.append(&mut self.open_statements);
         let end = self.body.statements.len() as u32;
         self.body.blocks.push(BlockData {
+            cold_path_hint: std::mem::take(&mut self.open_cold_path),
             statements: start..end,
             terminator,
             is_cleanup,

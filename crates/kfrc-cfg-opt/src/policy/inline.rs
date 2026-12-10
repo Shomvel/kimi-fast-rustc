@@ -150,6 +150,7 @@ pub struct InlineSiteContext<'a> {
     pub in_loop: bool,
     pub in_cold: bool,
     pub in_rare_arm: bool,
+    pub caller_has_wide_switch: bool,
     pub inline_depth: u8,
     pub repeat_count: u32,
     pub projected_insts: usize,
@@ -228,7 +229,7 @@ impl InlinePolicy {
         let mut cands: Vec<(u64, u32, u32, bool)> = Vec::new(); // (priority, old_v, net_growth, in_loop)
         for &old_bb in &dom.rpo {
             let blk = &input.blocks[old_bb.index()];
-            if blk.is_cold {
+            if blk.infrequent() {
                 continue;
             }
             let in_loop = blk.loop_depth > 0;
@@ -337,7 +338,7 @@ impl InlinePolicy {
         inline_depth: u8,
         repeat_count: u32,
         callees: &dyn CalleeProvider,
-    ) -> Result<(), InlineRejectReason> {
+    ) -> Result<usize, InlineRejectReason> {
         // #1. Target feature subset boundary (strictly BEFORE `#[inline(always)]`!)
         if !callees.are_target_features_compatible(&caller.symbol, callee_sym) {
             return Err(InlineRejectReason::IncompatibleTargetFeatures);
@@ -430,7 +431,7 @@ impl InlinePolicy {
             }
         }
 
-        Ok(())
+        Ok(caller_live_slots)
     }
 
     /// Full 3-stage evaluation: Stage A guardrails -> #8 forced SIMD override -> Stage B/C cost model.
@@ -440,7 +441,7 @@ impl InlinePolicy {
         inline_cfg: &PassEnv,
     ) -> InlineDecision {
         // Stage A (#1–#7): hard safety guardrails
-        if let Err(reason) = Self::check_hard_guardrails(
+        let caller_live_slots = match Self::check_hard_guardrails(
             ctx.caller,
             ctx.callee_sym,
             ctx.callee_fn,
@@ -450,8 +451,9 @@ impl InlinePolicy {
             ctx.repeat_count,
             callees,
         ) {
-            return InlineDecision::Reject(reason);
-        }
+            Ok(slots) => slots,
+            Err(reason) => return InlineDecision::Reject(reason),
+        };
 
         let summary = ctx.summary;
         let in_loop = ctx.in_loop;
@@ -462,8 +464,17 @@ impl InlinePolicy {
         let caller_has_tf = callees.caller_has_target_features(&ctx.caller.symbol);
         let is_tf_always_inline = caller_has_tf && is_always_inline && !in_cold;
         let is_sole = callees.is_sole_call_site(ctx.callee_sym);
-        let call_sites_total = callees.caller_count(ctx.callee_sym);
+        let incoming = callees.incoming_calls(ctx.callee_sym);
+        let call_sites_total = incoming.map_or(1, |i| i.sites);
+        let inherited_hot = !in_loop
+            && !in_cold
+            && !in_rare_arm
+            && (!ctx.caller_has_wide_switch || summary.live_insts <= 25)
+            && callees
+                .incoming_calls(&ctx.caller.symbol)
+                .is_some_and(|i| i.in_hot_loop);
         let is_drop_glue = ctx.callee_sym.contains("drop_in_place");
+        let cleanup = is_drop_glue || ctx.caller.symbol.contains("drop_in_place");
 
         let (mut net_growth, savings) = summary.call_site_net_growth(
             ctx.arg_const_mask,
@@ -505,7 +516,7 @@ impl InlinePolicy {
         let effective_cold_heavy_slowpath = if let Some((ph, pc)) = ctx.pruned_residual_preview {
             (pc > 0 && ph == 0)
                 || (pc >= 24 && pc > ph.saturating_mul(2))
-                || (pc >= 48 && ph.saturating_add(pc) > 40)
+                || (summary.is_cold_heavy_slowpath && pc >= 48 && ph.saturating_add(pc) > 40)
         } else {
             summary.is_cold_heavy_slowpath
         };
@@ -549,12 +560,48 @@ impl InlinePolicy {
             )
             && summary.live_insts <= 48;
 
+        // This bound is in IR instructions (not weighted work units). Measure the
+        // prospective body, including the callee replacing the call instruction.
+        let merged_insts = ctx
+            .projected_insts
+            .saturating_add(summary.live_insts.saturating_sub(1) as usize);
+        let bounded_simd = matches!(
+            summary.loop_profile,
+            LoopProfile::SingleSmallLoop {
+                body_insts: 0..=48,
+                is_simd: true
+            }
+        ) && is_hint_inline;
+        // Moving a destructor traversal into other drop glue turns every nested
+        // destructor into an apparent hot-loop site on the next forward round.
+        let small_loop_candidate = !in_cold
+            && !in_rare_arm
+            && !is_drop_glue
+            && merged_insts <= 400
+            && (bounded_simd
+                || matches!(
+                    summary.loop_profile,
+                    LoopProfile::SingleSmallLoop {
+                        body_insts: 0..=40,
+                        ..
+                    }
+                ))
+            && (is_hint_inline || incoming.is_some_and(|i| i.private && i.sites <= 3));
+        let bounded_loop = in_loop
+            && merged_insts <= 400
+            && !in_rare_arm
+            && matches!(summary.loop_profile, LoopProfile::SingleSmallLoop { body_insts, .. } if body_insts <= 40);
+        let small_ordinary = summary.live_insts <= 32 && summary.residual_hot_cost <= 32;
+        let tiny_helper = summary.live_insts <= 16 && summary.residual_hot_cost <= 28;
         let multi_caller_heavy = !is_sole
             && !is_tf_always_inline
             && !is_tiny_always_inline
             && !is_fast_exit_hint
             && !is_tiny_hot_fast_exit
             && !is_tiny_hot_loop
+            && !small_loop_candidate
+            && !bounded_loop
+            && !(!summary.has_loops && (tiny_helper || (inherited_hot && small_ordinary)))
             && !has_devirt
             && call_sites_total >= 3
             && (summary.has_loops
@@ -576,7 +623,8 @@ impl InlinePolicy {
                     ctx.projected_insts <= if caller_has_tf { 2400 } else { 700 }
                         || (in_loop && body_insts <= 48)
                 } else if in_loop {
-                    is_simd
+                    small_loop_candidate
+                        || is_simd
                         || body_insts <= 32
                         || (is_hint_inline && body_insts <= 48 && summary.live_insts <= 80)
                         || (is_hint_inline
@@ -584,7 +632,9 @@ impl InlinePolicy {
                             && body_insts <= 64
                             && summary.live_insts <= 120)
                 } else {
-                    (is_always_inline && (is_simd || body_insts <= 40)) || net_growth == 0
+                    small_loop_candidate
+                        || (is_always_inline && (is_simd || body_insts <= 40))
+                        || net_growth == 0
                 }
             }
             LoopProfile::MultiOrLargeLoop => {
@@ -635,12 +685,14 @@ impl InlinePolicy {
                 || is_always_inline
                 || (in_loop && summary.atomic_or_leaf_dispatcher && summary.live_insts <= 20));
 
-        let is_free_site = (net_growth <= 4 && summary.residual_cold_cost <= 12)
-            || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
-            || is_tiny_always_inline
-            || is_tiny_leaf
-            || (is_micro_reader && ctx.repeat_count < if in_loop { 16 } else { 8 })
-            || exposes_feature_leaves(ctx, callees);
+        let must_price_loop = small_loop_candidate && !in_loop && !is_sole && net_growth != 0;
+        let is_free_site = !must_price_loop
+            && ((net_growth <= 4 && summary.residual_cold_cost <= 12)
+                || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
+                || is_tiny_always_inline
+                || is_tiny_leaf
+                || (is_micro_reader && ctx.repeat_count < if in_loop { 16 } else { 8 })
+                || exposes_feature_leaves(ctx, callees));
 
         // Per-caller repeat cap
         let repeat_max = if is_micro_reader {
@@ -733,7 +785,8 @@ impl InlinePolicy {
                 && !effective_cold_heavy_slowpath
                 && is_hint_inline
                 && summary.live_insts <= 160
-                && call_sites_total <= 3);
+                && (call_sites_total <= 3
+                    || incoming.is_some_and(|i| i.sites == 4 && i.distinct_callers <= 2)));
         let const_pruned_hot_leaf = in_loop
             && !in_cold
             && !summary.has_loops
@@ -762,30 +815,75 @@ impl InlinePolicy {
             .map(|(_, pc)| pc.min(summary.residual_cold_cost))
             .unwrap_or(summary.residual_cold_cost);
         let cold_penalty = (effective_cold_cost as f64) * 0.25;
-        let cost = (effective_hot_cost as f64) * penalty + cold_penalty;
+        // Charge only the new live slots above the low-pressure region. Retired
+        // slots and a caller's pre-existing frame incur no marginal cost.
+        let added_slots = usize::from(summary.slot_count);
+        let pressured_slots = added_slots.saturating_sub(12usize.saturating_sub(caller_live_slots));
+        let loop_factor = if small_loop_candidate && !in_loop && !is_sole {
+            1.35
+        } else {
+            1.0
+        };
+        let frame_pressure = |slots: usize| {
+            // Increase the per-slot charge smoothly from zero at 12 slots to
+            // four at 36 slots. Charge the difference between the two frames.
+            let excess = slots.saturating_sub(12) as f64;
+            excess.min(24.0).powi(2) / 12.0 + (excess - 24.0).max(0.0) * 4.0
+        };
+        let frame_cost =
+            frame_pressure(caller_live_slots + added_slots) - frame_pressure(caller_live_slots);
+        let cost =
+            ((effective_hot_cost as f64) * penalty + cold_penalty) * loop_factor + frame_cost;
 
-        let sret_bonus: f64 = if !in_loop
-            && summary.sret_bytes >= 16
-            && !summary.has_loops
-            && !summary.is_cold_heavy_slowpath
-            && call_sites_total <= 2
-            && summary.block_count <= 8
-        {
-            32.0
+        let sret_bonus = if summary.sret_bytes >= 16 && !effective_cold_heavy_slowpath {
+            // The copy credit scales with the buffer. A 16-byte result alone is
+            // insufficient reason to duplicate an arbitrary large callee.
+            let words = f64::from(summary.sret_bytes.div_ceil(8));
+            if !in_loop
+                && !is_sole
+                && !summary.has_loops
+                && call_sites_total <= 2
+                && summary.block_count <= 8
+            {
+                32.0
+            } else if in_loop {
+                (words * 4.0).min(48.0)
+            } else {
+                (words * 2.0).min(32.0)
+            }
         } else {
             0.0
         };
-
+        // A small inner loop in a compact consumer can share loop state after
+        // inlining; keep the credit proportional to the savings at this site.
+        let loop_fusion = bounded_loop
+            && incoming.is_some_and(|uses| uses.distinct_callers <= 2)
+            && merged_insts <= 160
+            && matches!(
+                summary.loop_profile,
+                LoopProfile::SingleSmallLoop {
+                    body_insts: 0..=12,
+                    ..
+                }
+            );
         let devirt_bonus: f64 = if has_devirt { 120.0 } else { 0.0 };
 
         let mut benefit: f64 = if is_sole {
-            let sole_base = if in_loop {
-                260.0
-            } else if in_rare_arm || (is_drop_glue && summary.live_insts > 14) {
-                32.0
-            } else {
-                180.0
-            };
+            let pressure = (ctx.caller_has_wide_switch || merged_insts > 250)
+                && (effective_cold_cost >= 12
+                    || summary.calls_external
+                    || pressured_slots >= 3
+                    || summary.slot_bytes >= 256);
+            let sole_base =
+                if !in_loop && (in_rare_arm || (is_drop_glue && summary.live_insts > 14)) {
+                    32.0
+                } else if pressure {
+                    if in_loop { 80.0 } else { 60.0 }
+                } else if in_loop {
+                    260.0
+                } else {
+                    180.0
+                };
             sole_base + (savings as f64) + devirt_bonus
         } else if in_loop {
             let tf_hint_simd_bonus = if caller_has_tf
@@ -814,18 +912,46 @@ impl InlinePolicy {
                     0.0
                 }
         } else {
-            (inline_cfg.inline_ordinary as f64)
+            let ordinary = if !cleanup && (small_ordinary || small_loop_candidate) {
+                inline_cfg.inline_ordinary
+            } else {
+                inline_cfg.inline_ordinary / 2
+            };
+            (ordinary as f64)
                 + (savings as f64)
-                + sret_bonus
-                + devirt_bonus
-                + if is_always_inline {
-                    20.0
-                } else if is_hint_inline {
+                + if inherited_hot && !cleanup && (small_ordinary || small_loop_candidate) {
+                    12.0
+                } else if tiny_helper
+                    && !in_rare_arm
+                    && callees
+                        .get_summary(&ctx.caller.symbol)
+                        .is_some_and(|s| s.has_loops)
+                {
                     6.0
                 } else {
                     0.0
                 }
+                + devirt_bonus
+                + if is_always_inline {
+                    20.0
+                } else if is_hint_inline {
+                    if !cleanup && (small_ordinary || small_loop_candidate) {
+                        12.0
+                    } else {
+                        6.0
+                    }
+                } else {
+                    0.0
+                }
         };
+
+        benefit += sret_bonus;
+        if loop_fusion {
+            benefit += f64::from(savings.min(24)) * 0.5;
+        }
+        if in_loop && in_rare_arm && ctx.repeat_count > 0 && merged_insts > 160 {
+            benefit = benefit.min(f64::from(inline_cfg.inline_ordinary) + f64::from(savings));
+        }
 
         if !in_loop {
             if in_rare_arm {
@@ -874,6 +1000,23 @@ impl InlinePolicy {
         }
 
         // Compare continuous cost vs benefit (projected_insts-scaled L1I penalty!)
+        if inline_cfg.inline_stats {
+            eprintln!(
+                "inline_score caller={} callee={} inherited_hot={} sites={} distinct={} loop={:?} live={} hot={} cold={} slots={}+{} merged={} cost={cost:.1} benefit={benefit:.1}",
+                ctx.caller.symbol,
+                ctx.callee_sym,
+                inherited_hot,
+                call_sites_total,
+                incoming.map_or(0, |i| i.distinct_callers),
+                summary.loop_profile,
+                summary.live_insts,
+                effective_hot_cost,
+                effective_cold_cost,
+                caller_live_slots,
+                added_slots,
+                merged_insts,
+            );
+        }
         if cost > benefit {
             return InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit);
         }

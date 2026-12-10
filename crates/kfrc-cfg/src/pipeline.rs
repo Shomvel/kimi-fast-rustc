@@ -15,7 +15,7 @@ use kfrc_body::{DataObject, EncodedFunction};
 use crate::codegen::IpraClobberMask;
 use crate::ir::{CompileTier, ConstData, Function, Opcode, ValueFact, ValueId};
 use crate::opt::OptConfig;
-use crate::opt::forward::MapCalleeProvider;
+use crate::opt::forward::{IncomingCalls, MapCalleeProvider};
 use crate::runtime::{
     SHARED_BOUNDS_TRAP_SYMBOL, emit_shared_bounds_trap_stub, emit_tail_jmp_thunk,
 };
@@ -142,7 +142,7 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
 struct CallGraphInfo {
     sole: HashMap<String, String>,
     dual_small: HashSet<String>,
-    counts: HashMap<String, usize>,
+    incoming: HashMap<String, IncomingCalls>,
     constant_callers: HashSet<String>,
 }
 
@@ -218,7 +218,12 @@ fn compute_call_graph_info(
         }
     }
 
-    let mut call_counts: HashMap<String, (usize, Option<String>, u8)> = HashMap::default();
+    struct Uses<'a> {
+        incoming: IncomingCalls,
+        last_caller: &'a str,
+        constant_mask: u8,
+    }
+    let mut call_counts: HashMap<&str, Uses<'_>> = HashMap::default();
     for sym in &reachable {
         if let Some(func) = irs.get(sym) {
             for block in &func.blocks {
@@ -226,16 +231,24 @@ fn compute_call_graph_info(
                     let rec = func.inst(v);
                     if !rec.is_dead() && rec.op == Opcode::Call {
                         let target = &func.callees[rec.aux as usize].symbol;
-                        let entry = call_counts
-                            .entry(target.clone())
-                            .or_insert_with(|| (0, Some(sym.clone()), u8::MAX));
-                        if entry.2 != 0 {
-                            entry.2 &= scalar_argument_mask(func, func.extra_slice(rec.a, rec.b));
+                        let entry = call_counts.entry(target).or_insert_with(|| Uses {
+                            incoming: IncomingCalls {
+                                private: internals.contains(target) && !addr_taken.contains(target),
+                                ..Default::default()
+                            },
+                            last_caller: sym,
+                            constant_mask: u8::MAX,
+                        });
+                        if entry.constant_mask != 0 {
+                            entry.constant_mask &=
+                                scalar_argument_mask(func, func.extra_slice(rec.a, rec.b));
                         }
-                        entry.0 += 1;
-                        if entry.1.as_deref() != Some(sym.as_str()) {
-                            entry.1 = None;
+                        if entry.incoming.sites == 0 || entry.last_caller != sym {
+                            entry.incoming.distinct_callers += 1;
+                            entry.last_caller = sym;
                         }
+                        entry.incoming.sites += 1;
+                        entry.incoming.in_hot_loop |= block.loop_depth > 0 && !block.infrequent();
                     }
                 }
             }
@@ -243,22 +256,25 @@ fn compute_call_graph_info(
     }
     let mut sole = HashMap::default();
     let mut dual_small = HashSet::default();
-    let mut total_counts = HashMap::default();
+    let mut incoming = HashMap::default();
     let mut constant_callers = HashSet::default();
-    for (sym, (count, unique_caller, mask)) in call_counts {
+    for (name, uses) in call_counts {
+        let sym = name.to_owned();
+        let count = uses.incoming.sites;
+        let mask = uses.constant_mask;
         if mask != 0 && !internals.contains(&sym) {
             constant_callers.insert(sym.clone());
         }
-        total_counts.insert(sym.clone(), count);
-        if internals.contains(&sym) && !addr_taken.contains(&sym) {
-            if let Some(caller) = unique_caller
+        incoming.insert(sym.clone(), uses.incoming);
+        if uses.incoming.private {
+            if uses.incoming.distinct_callers == 1
                 && (count == 1
                     || (count == 2
                         && sums.get(&sym).is_some_and(|s| {
                             s.atomic_or_leaf_dispatcher && !s.has_loops && s.hot_insts <= 45
                         })))
             {
-                sole.insert(sym, caller);
+                sole.insert(sym, uses.last_caller.to_owned());
             } else if count == 2
                 && sums.get(&sym).is_some_and(|s| {
                     !s.has_loops
@@ -274,7 +290,7 @@ fn compute_call_graph_info(
     CallGraphInfo {
         sole,
         dual_small,
-        counts: total_counts,
+        incoming,
         constant_callers,
     }
 }
@@ -713,7 +729,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             &address_taken,
             &root_symbols,
         );
-        let shared_init_counts = Arc::new(initial.counts);
+        let shared_initial_incoming = Arc::new(initial.incoming);
         protect_exported_sole_wrappers(
             &initial.sole,
             &summaries,
@@ -785,7 +801,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                         && (161..=1000).contains(&sum.live_insts)
                         && s_irs[sym].num_insts() <= 2000
                         && repeats_pair_call_result(&s_irs[sym]);
-                    let eligible = if is_internal {
+                    // Prepare repeated calls from a hot loop before pricing their
+                    // large, unoptimized ABI and bounds-check graphs.
+                    let prep_hot_helper = (161..=320).contains(&sum.live_insts)
+                        && !sum.has_loops
+                        && always_inline_symbols.contains(sym)
+                        && shared_initial_incoming.get(sym).is_some_and(|u| {
+                            u.in_hot_loop && u.distinct_callers <= 2 && (2..=4).contains(&u.sites)
+                        });
+                    let eligible = if prep_hot_helper {
+                        !no_inline_symbols.contains(sym)
+                    } else if is_internal {
                         sum.live_insts <= 160 || prep_pair_args
                     } else {
                         always_inline_symbols.contains(sym)
@@ -820,7 +846,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     let snap_always_inline = snap_always_inline.clone();
                     let snap_hint_inline = snap_hint_inline.clone();
                     let snap_target_features = snap_target_features.clone();
-                    let snap_caller_counts = shared_init_counts.clone();
+                    let snap_incoming = shared_initial_incoming.clone();
                     move |(sym, prep_pair_args)| {
                         let func = snap_irs[&sym].clone();
                         let has_call = func.callees.iter().any(|c| {
@@ -839,7 +865,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                             always_inline: Some(&snap_always_inline),
                             hint_inline: Some(&snap_hint_inline),
                             target_features: Some(&snap_target_features),
-                            caller_counts: Some(&snap_caller_counts),
+                            incoming: Some(&snap_incoming),
                         };
                         let (opt_f, _) = crate::opt::optimize_function(
                             func,
@@ -847,6 +873,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                             OptConfig::pre_inline_fast(),
                         );
                         let new_sum = FunctionSummary::compute(&opt_f);
+                        // Preparing a wrapper should expose simplifications, not
+                        // publish an expanded call chain with a much larger frame
+                        // before its caller's arguments and budget are available.
+                        let original = &snap_sums[&sym];
+                        if !prep_pair_args
+                            && new_sum.live_insts > 100
+                            && new_sum.live_insts > original.live_insts.saturating_mul(2)
+                            && new_sum.slot_count >= original.slot_count.saturating_add(4)
+                        {
+                            return (sym, None);
+                        }
                         // Keep larger prepared callers only for pair-argument propagation;
                         // the crate-wide work cap still applies to the entire wave.
                         let (hot_cap, live_cap) = if prep_pair_args { (1000, 1200) } else { (200, 260) };
@@ -984,7 +1021,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     );
     let mut sole_call_sites: HashSet<String> = graph.sole.keys().cloned().collect();
     sole_call_sites.extend(graph.dual_small);
-    let final_caller_counts = graph.counts;
+    let final_incoming = graph.incoming;
 
     // Backend v3 M1 + Wave 2-A: Propagate physical 3-tier classification (`Tier0Cold` / `Tier1Warm` /
     // `Tier2Hot`), interprocedural `nounwind` facts, and Pillar 2 internal calling conventions
@@ -1063,8 +1100,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         let can_move_out = !optimize
             || !inline
             || no_inline_symbols.contains(&sym)
-            || (final_caller_counts.get(&sym).copied().unwrap_or(0) == 0
-                && !adapter_targets.contains(&sym));
+            || (!final_incoming.contains_key(&sym) && !adapter_targets.contains(&sym));
         let owned = if can_move_out {
             s_irs.remove(&sym)
         } else {
@@ -1082,7 +1118,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let shared_always_inline = Arc::new(always_inline_symbols);
     let shared_hint_inline = Arc::new(hint_inline_symbols);
     let shared_target_features = Arc::new(target_feature_masks);
-    let shared_caller_counts = Arc::new(final_caller_counts);
+    let shared_incoming = Arc::new(final_incoming);
     let shared_cha = Arc::new(cha_table);
     let opt_cfg = OptConfig {
         optimize,
@@ -1115,7 +1151,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             let shared_always_inline = shared_always_inline.clone();
             let shared_hint_inline = shared_hint_inline.clone();
             let shared_target_features = shared_target_features.clone();
-            let shared_caller_counts = shared_caller_counts.clone();
+            let shared_incoming = shared_incoming.clone();
             let shared_cha = shared_cha.clone();
             move |(sym, owned_func)| {
                 let provider = MapCalleeProvider {
@@ -1126,7 +1162,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     always_inline: Some(&shared_always_inline),
                     hint_inline: Some(&shared_hint_inline),
                     target_features: Some(&shared_target_features),
-                    caller_counts: Some(&shared_caller_counts),
+                    incoming: Some(&shared_incoming),
                 };
                 let func = owned_func.unwrap_or_else(|| shared_irs[&sym].clone());
                 let is_internal = shared_internal.contains(&sym);

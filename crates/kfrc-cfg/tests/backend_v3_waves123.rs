@@ -834,7 +834,7 @@ fn test_w2b_micro_inline_bypass_above_3600_insts() {
         always_inline: None,
         hint_inline: Some(&hint_inline),
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let arg = caller.param_values[0];
 
@@ -852,6 +852,7 @@ fn test_w2b_micro_inline_bypass_above_3600_insts() {
             in_loop: true,
             in_cold: false,
             in_rare_arm: false,
+            caller_has_wide_switch: false,
             inline_depth: 0,
             repeat_count: 2,
             projected_insts: 4200,
@@ -882,6 +883,7 @@ fn test_w2b_micro_inline_bypass_above_3600_insts() {
             in_loop: true,
             in_cold: false,
             in_rare_arm: false,
+            caller_has_wide_switch: false,
             inline_depth: 0,
             repeat_count: 0,
             projected_insts: 4200,
@@ -1162,7 +1164,7 @@ fn test_w3b_raw_vec_inner_inlining_inherits_caller_elem_needs_drop() {
             always_inline: Some(&always_inline),
             hint_inline: None,
             target_features: None,
-            caller_counts: None,
+            incoming: None,
         };
         let (opt, _) = optimize_function(caller, &provider, OptConfig::default());
         verify_function(&opt).expect("inlined RawVec caller must verify");

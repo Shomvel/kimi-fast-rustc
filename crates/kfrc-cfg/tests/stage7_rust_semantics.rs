@@ -940,7 +940,7 @@ fn test_stage7_b1_read_only_escaped_and_inline_unique_and_post_inline_mut_write_
         always_inline: None,
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let (opt_f, stats) = optimize_function(caller, &provider, OptConfig::default());
     assert_eq!(stats.forward.calls_inlined, 1, "read_ref must inline");
@@ -1227,4 +1227,71 @@ fn round_down_slice_bound_uses_the_same_dividend() {
     solve_combined_lattice(&mut f);
     assert_eq!(f.fact(rounded), ValueFact::UnsignedRange { min: 0, max: max - max % 3 });
     assert_eq!(f.fact(unrelated), ValueFact::Unknown);
+}
+
+#[test]
+fn returning_cold_calls_discount_work_without_changing_control_flow() {
+    for (explicit_path, cold_target) in [(false, false), (true, false), (false, true)] {
+        let (types, unit, ..) = base_types();
+        let abi = FunctionAbi {
+            args: vec![],
+            ret: PassMode::Ignore,
+            c_variadic: false,
+        };
+        let mut body = BodyBuilder::new("caller", abi.clone(), types);
+        let dst = body.add_local(LocalDecl {
+            ty: unit,
+            mutability: Mutability::Mut,
+            name: None,
+        });
+        let target = body.add_constant(kfrc_body::Constant {
+            ty: unit,
+            kind: ConstantKind::Function(Callee::Function {
+                symbol: "effect".into(),
+                abi,
+            }),
+        });
+        if explicit_path {
+            body.mark_cold_path();
+        }
+        body.record_callee_hints(
+            "effect".into(),
+            kfrc_body::CalleeHints {
+                noreturn: false,
+                cold: cold_target,
+            },
+        );
+        body.finish_block(
+            BodyTerm::Call {
+                callee: Operand::Constant(target),
+                args: vec![],
+                destination: Place::local(dst),
+                target: Some(BodyBlockId(1)),
+                unwind: UnwindAction::Unreachable,
+            },
+            false,
+        );
+        body.finish_block(BodyTerm::Return, false);
+        let body = body.finish();
+        assert!(!body.blocks[1].cold_path_hint);
+        let f = build_function(&body).unwrap();
+        let (f, _) = optimize_function(f, &NoCallees, OptConfig::pre_opt_fast());
+        assert!(
+            f.blocks
+                .iter()
+                .any(|b| matches!(b.term, Terminator::Return(_)))
+        );
+        assert!(
+            f.blocks
+                .iter()
+                .filter(|b| b
+                    .insts
+                    .iter()
+                    .any(|&v| f.inst(v).op == Opcode::Call && !f.inst(v).is_dead()))
+                .all(|b| !b.is_cold)
+        );
+        let sum = FunctionSummary::compute(&f);
+        assert!(sum.calls_external);
+        assert_eq!(sum.residual_cold_cost > 0, explicit_path || cold_target);
+    }
 }

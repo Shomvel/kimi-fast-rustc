@@ -80,7 +80,7 @@ impl PassEnv {
                 print_after,
                 fn_align: fn_align.unwrap_or(32),
                 hot_simd_align: fn_align.unwrap_or(64),
-                inline_ordinary: env_u32("KFRC_INLINE_ORDINARY", 8),
+                inline_ordinary: env_u32("KFRC_INLINE_ORDINARY", 16),
                 inline_hot: env_u32("KFRC_INLINE_HOT", 68),
                 inline_hot_total: env_u32("KFRC_INLINE_HOT_TOTAL", 360),
                 inline_ord_total: env_u32("KFRC_INLINE_ORD_TOTAL", 64),

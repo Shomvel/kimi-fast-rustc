@@ -237,6 +237,8 @@ pub struct BlockData {
     pub loop_depth: u16,
     /// Cold path flag (panics, bounds check failure, unlikely error blocks).
     pub is_cold: bool,
+    /// Frequency only: cold_path and returning cold calls say nothing about reachability.
+    pub cold_path_hint: bool,
     /// Flow-sensitive escape state at block entry and exit.
     pub escape_in: EscapeState,
     pub escape_out: EscapeState,
@@ -250,6 +252,10 @@ pub struct BlockData {
 }
 
 impl BlockData {
+    pub fn infrequent(&self) -> bool {
+        self.is_cold || self.cold_path_hint
+    }
+
     pub fn new() -> Self {
         Self {
             params: Vec::new(),
@@ -257,6 +263,7 @@ impl BlockData {
             term: Terminator::Unreachable,
             loop_depth: 0,
             is_cold: false,
+            cold_path_hint: false,
             escape_in: EscapeState::EMPTY,
             escape_out: EscapeState::EMPTY,
             required_features: 0,

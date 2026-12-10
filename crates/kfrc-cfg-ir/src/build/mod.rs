@@ -175,6 +175,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let mut mir_to_cfg: Vec<Option<BlockId>> = vec![None; body.blocks.len()];
     for &mbb in &mir_rpo {
         let cbb = func.new_block();
+        func.blocks[cbb.index()].cold_path_hint = body.block(mbb).cold_path_hint;
         mir_to_cfg[mbb.index()] = Some(cbb);
     }
 
@@ -752,6 +753,23 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         func.blocks[pt.src_cfg.index()].term = term;
     }
 
+    if body.callee_hints.values().any(|hint| hint.cold) {
+        let cold: Vec<_> = func
+            .callees
+            .iter()
+            .map(|c| {
+                body.callee_hints
+                    .get(&c.symbol)
+                    .is_some_and(|hint| hint.cold)
+            })
+            .collect();
+        for block in &mut func.blocks {
+            block.cold_path_hint |= block.insts.iter().any(|&v| {
+                let inst = func.inst_table.get(v);
+                !inst.is_dead() && inst.op == Opcode::Call && cold[inst.aux as usize]
+            });
+        }
+    }
     func.analyze_cfg_and_escapes();
     func.recompute_uses();
 

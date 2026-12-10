@@ -443,6 +443,7 @@ impl FunctionSummary {
         let mut cold_insts = 0u32;
         let mut residual_hot_cost = 0u32;
         let mut residual_cold_cost = 0u32;
+        let mut structural_cold_cost = 0u32;
         let mut param_const_discount = [0u16; 8];
         let mut param_sroa_discount = [0u16; 8];
         let mut param_devirt_discount = [0u16; 8];
@@ -567,12 +568,12 @@ impl FunctionSummary {
                     if !is_free {
                         cold_insts += 1;
                     }
-                    residual_cold_cost = residual_cold_cost.saturating_add(res_cost);
+                    structural_cold_cost = structural_cold_cost.saturating_add(res_cost);
                 } else {
                     if !is_free {
                         hot_insts += 1;
                     }
-                    residual_hot_cost = residual_hot_cost.saturating_add(res_cost);
+
                     if block.loop_depth > 0 {
                         if !is_free {
                             loop_body_insts += 1;
@@ -581,6 +582,11 @@ impl FunctionSummary {
                             loop_has_simd = true;
                         }
                     }
+                }
+                if block.infrequent() {
+                    residual_cold_cost = residual_cold_cost.saturating_add(res_cost);
+                } else {
+                    residual_hot_cost = residual_hot_cost.saturating_add(res_cost);
                 }
                 // Accumulate per-parameter SROA & devirt & const-divisor discounts!
                 if !block.is_cold {
@@ -833,7 +839,7 @@ impl FunctionSummary {
 
         let is_cold_heavy_slowpath = (cold_insts > 0 && hot_insts == 0)
             || (residual_cold_cost >= 24 && residual_cold_cost > residual_hot_cost.saturating_mul(2))
-            || (residual_cold_cost >= 48 && live_insts > 40);
+            || (structural_cold_cost >= 48 && live_insts > 40);
         let mut summary = Self {
             symbol: func.symbol.clone(),
             live_insts,

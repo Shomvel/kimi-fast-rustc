@@ -1143,6 +1143,8 @@ pub fn merge_linear_blocks(func: &mut Function) {
                 func.facts_mut()[bp.index()] = func.fact(arg);
                 func.blocks[bb.index()].insts.push(bp);
             }
+            func.blocks[bb.index()].cold_path_hint |=
+                func.blocks[target.block.index()].cold_path_hint;
             func.blocks[bb.index()].insts.extend(dst_insts);
             func.blocks[bb.index()].term = dst_term;
             merged_any = true;
