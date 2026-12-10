@@ -468,12 +468,10 @@ impl InlinePolicy {
         let inherited_hot = !in_loop
             && !in_cold
             && !in_rare_arm
-            && (!ctx.caller_has_wide_switch || summary.live_insts <= 25)
             && callees
                 .incoming_calls(&ctx.caller.symbol)
                 .is_some_and(|i| i.in_hot_loop);
         let is_drop_glue = ctx.callee_sym.contains("drop_in_place");
-        let cleanup = is_drop_glue || ctx.caller.symbol.contains("drop_in_place");
 
         let (mut net_growth, savings) = summary.call_site_net_growth(
             ctx.arg_const_mask,
@@ -550,15 +548,6 @@ impl InlinePolicy {
                 ((ctx.arg_fn_mask >> i) & 1) != 0 && summary.param_devirt_discount[i] > 0
             });
 
-        let is_tiny_hot_loop = in_loop
-            && !in_cold
-            && !summary.is_cold_heavy_slowpath
-            && matches!(
-                summary.loop_profile,
-                LoopProfile::SingleSmallLoop { body_insts, .. } if body_insts <= 28
-            )
-            && summary.live_insts <= 48;
-
         // This bound is in IR instructions (not weighted work units). Measure the
         // prospective body, including the callee replacing the call instruction.
         let merged_insts = ctx
@@ -590,22 +579,6 @@ impl InlinePolicy {
             && merged_insts <= 400
             && !in_rare_arm
             && matches!(summary.loop_profile, LoopProfile::SingleSmallLoop { body_insts, .. } if body_insts <= 40);
-        let small_ordinary = summary.live_insts <= 32 && summary.residual_hot_cost <= 32;
-        let tiny_helper = summary.live_insts <= 16 && summary.residual_hot_cost <= 28;
-        let multi_caller_heavy = !is_sole
-            && !is_tf_always_inline
-            && !is_tiny_always_inline
-            && !is_fast_exit_hint
-            && !is_tiny_hot_fast_exit
-            && !is_tiny_hot_loop
-            && !small_loop_candidate
-            && !bounded_loop
-            && !(!summary.has_loops && (tiny_helper || (inherited_hot && small_ordinary)))
-            && !has_devirt
-            && call_sites_total >= 3
-            && (summary.has_loops
-                || summary.residual_hot_cost > if in_loop { 28 } else { 22 });
-
         let loop_allowed = match summary.loop_profile {
             LoopProfile::None => true,
             LoopProfile::SingleSmallLoop {
@@ -631,9 +604,8 @@ impl InlinePolicy {
                             && body_insts <= 64
                             && summary.live_insts <= 120)
                 } else {
-                    small_loop_candidate
-                        || (is_always_inline && (is_simd || body_insts <= 40))
-                        || net_growth == 0
+                    net_growth == 0 || (merged_insts <= 400 && (small_loop_candidate
+                        || (is_always_inline && (is_simd || body_insts <= 40))))
                 }
             }
             LoopProfile::MultiOrLargeLoop => {
@@ -785,7 +757,7 @@ impl InlinePolicy {
                 && is_hint_inline
                 && summary.live_insts <= 160
                 && (call_sites_total <= 3
-                    || incoming.is_some_and(|i| i.sites == 4 && i.distinct_callers <= 2)));
+                    || incoming.is_some_and(|i| i.distinct_callers <= 2)));
         let const_pruned_hot_leaf = in_loop
             && !in_cold
             && !summary.has_loops
@@ -831,28 +803,28 @@ impl InlinePolicy {
         };
         let frame_cost =
             frame_pressure(caller_live_slots + added_slots) - frame_pressure(caller_live_slots);
-        let cost =
-            ((effective_hot_cost as f64) * penalty + cold_penalty) * loop_factor + frame_cost;
-
-        let sret_bonus = if summary.sret_bytes >= 16 && !effective_cold_heavy_slowpath {
-            // The copy credit scales with the buffer. A 16-byte result alone is
-            // insufficient reason to duplicate an arbitrary large callee.
-            let words = f64::from(summary.sret_bytes.div_ceil(8));
-            if !in_loop
-                && !is_sole
-                && !summary.has_loops
-                && call_sites_total <= 2
-                && summary.block_count <= 8
-            {
-                32.0
-            } else if in_loop {
-                (words * 4.0).min(48.0)
-            } else {
-                (words * 2.0).min(32.0)
-            }
-        } else {
-            0.0
+        // The callee already executes out of line. Price extra instruction footprint
+        // separately from dynamic work that disappears at the call boundary. The
+        // latter is a throughput proxy, not a CPU-specific timing prediction.
+        let remaining = |emitted: u32, after: u32, before: u32| {
+            f64::from(emitted) * if before == 0 { 1.0 } else { f64::from(after) / f64::from(before) }
         };
+        let hot_ins = remaining(summary.emitted_hot, effective_hot_cost, summary.residual_hot_cost);
+        let cold_ins = remaining(summary.emitted_cold, effective_cold_cost, summary.residual_cold_cost);
+        let footprint = hot_ins + cold_ins * 0.25;
+        let fanout = incoming.map_or(1, |i| i.distinct_callers).max(1);
+        // Each additional copy matters less than the first; avoid a cliff at
+        // any particular number of uses, including unrolled sites in one caller.
+        let duplication = if is_sole { 0.0 } else {
+            ((fanout as f64).log2() + (1.0 + f64::from(ctx.repeat_count)).log2()).min(4.0) / 12.0
+        };
+        let cost = ((f64::from(effective_hot_cost) + hot_ins) * 0.5 * penalty
+            + (cold_penalty + cold_ins * 0.25) * 0.5) * loop_factor
+            + frame_cost + footprint * duplication;
+        let sret_bonus = if summary.sret_bytes >= 16 && !effective_cold_heavy_slowpath {
+            let words = f64::from(summary.sret_bytes.div_ceil(8));
+            (words * if in_loop { 4.0 } else { 2.0 }).min(if in_loop { 48.0 } else { 32.0 })
+        } else { 0.0 };
         // A small inner loop in a compact consumer can share loop state after
         // inlining; keep the credit proportional to the savings at this site.
         let loop_fusion = bounded_loop
@@ -911,40 +883,29 @@ impl InlinePolicy {
                     0.0
                 }
         } else {
-            let ordinary = if !cleanup && (small_ordinary || small_loop_candidate) {
-                inline_cfg.inline_ordinary
-            } else {
-                inline_cfg.inline_ordinary / 2
-            };
-            (ordinary as f64)
-                + (savings as f64)
-                + if inherited_hot && !cleanup && (small_ordinary || small_loop_candidate) {
-                    12.0
-                } else if tiny_helper
-                    && !in_rare_arm
-                    && callees
-                        .get_summary(&ctx.caller.symbol)
-                        .is_some_and(|s| s.has_loops)
-                {
-                    6.0
-                } else {
-                    0.0
-                }
+            f64::from(inline_cfg.inline_ordinary)
+                + f64::from(savings)
+                + if inherited_hot { 12.0 } else { 0.0 }
                 + devirt_bonus
-                + if is_always_inline {
-                    20.0
-                } else if is_hint_inline {
-                    if !cleanup && (small_ordinary || small_loop_candidate) {
-                        12.0
-                    } else {
-                        6.0
-                    }
-                } else {
-                    0.0
-                }
+                + if is_always_inline { 20.0 } else if is_hint_inline { 12.0 } else { 0.0 }
         };
 
-        benefit += sret_bonus;
+        // One call and return retire on every invocation. ABI argument moves
+        // and proven const/SROA specializations can also shorten dependencies;
+        // do not credit the latency of instructions that survive inlining.
+        let boundary_instructions = 2 + u32::from(summary.abi_param_regs.min(6)) / 2;
+        let mut cycles_saved = boundary_instructions + 2;
+        for i in 0..8 {
+            if ctx.arg_slot_mask & (1 << i) != 0 {
+                cycles_saved += u32::from(summary.param_sroa_discount[i]) / 2;
+            }
+            if ctx.arg_const_mask & (1 << i) != 0 {
+                cycles_saved += u32::from(summary.param_const_discount[i]) / 2;
+            }
+        }
+        let heat = if in_rare_arm { 0.25 } else if in_loop { 1.0 }
+            else if inherited_hot { 0.75 } else { 0.5 };
+        benefit += heat * f64::from(cycles_saved.saturating_sub(boundary_instructions)) + sret_bonus;
         if loop_fusion {
             benefit += f64::from(savings.min(24)) * 0.5;
         }
@@ -960,17 +921,6 @@ impl InlinePolicy {
                 benefit = benefit.min(6.0 + (savings as f64));
             }
         }
-        if multi_caller_heavy {
-            if in_loop {
-                if !is_always_inline && summary.has_loops {
-                    benefit = benefit.min(28.0 + (savings as f64));
-                }
-            } else {
-                let cap = if is_always_inline { 12.0 } else { 4.0 };
-                benefit = benefit.min(cap + (savings as f64));
-            }
-        }
-
         // Sole-call-site total footprint bound (prevents huge callers from absorbing huge sole helpers)
         if is_sole {
             let sole_total_cap = if caller_has_tf && (in_loop || is_hint_inline) {
@@ -1001,7 +951,7 @@ impl InlinePolicy {
         // Compare continuous cost vs benefit (projected_insts-scaled L1I penalty!)
         if inline_cfg.inline_stats {
             eprintln!(
-                "inline_score caller={} callee={} inherited_hot={} sites={} distinct={} loop={:?} live={} hot={} cold={} slots={}+{} merged={} cost={cost:.1} benefit={benefit:.1}",
+                "inline_score caller={} callee={} inherited_hot={} sites={} distinct={} loop={:?} live={} hot={} cold={} slots={}+{} merged={} emitted={footprint:.1} boundary_ins={boundary_instructions} saved_cycles_est={cycles_saved} duplication={duplication:.2} cost={cost:.1} benefit={benefit:.1}",
                 ctx.caller.symbol,
                 ctx.callee_sym,
                 inherited_hot,

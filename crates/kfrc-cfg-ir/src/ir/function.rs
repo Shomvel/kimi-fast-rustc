@@ -372,6 +372,8 @@ pub struct Function {
 
     /// Set to true if any back-edge exists in the CFG (gates Phase 2 loop passes).
     pub has_loops: bool,
+    /// All retreating edges target one dominating header (multiple latches are fine).
+    pub single_natural_loop: bool,
     /// Physical 3-tier backend compilation tier (`Tier0Cold` / `Tier1Warm` / `Tier2Hot`).
     pub compile_tier: CompileTier,
     /// Pillar 6 `nounwind` guarantee (`-C panic=abort` / `-Z kfrc-no-unwind-mir` or proven
@@ -476,6 +478,7 @@ impl Function {
             semantic_loops: Vec::new(),
             container_elem_info: None,
             has_loops: false,
+            single_natural_loop: false,
             compile_tier: CompileTier::Tier1Warm,
             is_nounwind: false,
             deref_args: Vec::new(),
@@ -1468,6 +1471,8 @@ impl Function {
             });
         }
         self.has_loops = has_loops;
+        self.single_natural_loop = back_edges.first().is_some_and(|&(_, header)|
+            back_edges.iter().all(|&(_, target)| target == header));
 
         let preds = self.predecessors();
 
@@ -1488,6 +1493,10 @@ impl Function {
                             work.push(p);
                         }
                     }
+                }
+                // A path to the latch that bypasses the header is irreducible.
+                if header != BlockId(0) && in_loop[0] {
+                    self.single_natural_loop = false;
                 }
                 for (i, &member) in in_loop.iter().enumerate() {
                     if member {

@@ -1295,3 +1295,35 @@ fn returning_cold_calls_discount_work_without_changing_control_flow() {
         assert_eq!(sum.residual_cold_cost > 0, explicit_path || cold_target);
     }
 }
+
+
+#[test]
+fn branch_expectation_marks_only_the_low_probability_returning_edge() {
+    for expected in [false, true] {
+        let (types, unit, boolean, ..) = base_types();
+        let mut body = BodyBuilder::new("hint", FunctionAbi {
+            args: vec![PassMode::Direct], ret: PassMode::Ignore, c_variadic: false,
+        }, types);
+        let local = |ty| LocalDecl { ty, mutability: Mutability::Mut, name: None };
+        body.add_local(local(unit));
+        let arg = body.add_local(local(boolean));
+        let result = body.add_local(local(boolean));
+        body.set_arg_count(1);
+        body.push_statement(StatementKind::Assign(Place::local(result),
+            kfrc_body::Rvalue::Expect(Operand::Copy(Place::local(arg)), expected)));
+        body.finish_block(BodyTerm::SwitchInt {
+            discriminant: Operand::Copy(Place::local(result)),
+            targets: kfrc_body::SwitchTargets { cases: vec![(0, BodyBlockId(1))], otherwise: BodyBlockId(2) },
+        }, false);
+        body.finish_block(BodyTerm::Return, false);
+        body.finish_block(BodyTerm::Return, false);
+        let f = build_function(&body.finish()).unwrap();
+        let Terminator::Branch { then_target, else_target, .. } = f.blocks[0].term else { panic!("branch lost") };
+        for (value, edge) in [(true, then_target), (false, else_target)] {
+            let b = &f.blocks[edge.block.index()];
+            assert_eq!(b.cold_path_hint, value != expected);
+            assert!(!b.is_cold);
+            assert!(matches!(b.term, Terminator::Return(_)));
+        }
+    }
+}

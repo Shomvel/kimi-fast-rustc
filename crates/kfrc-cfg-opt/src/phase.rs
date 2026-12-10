@@ -444,6 +444,7 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         out.recompute_uses();
     } else {
         out.has_loops = input_ref.has_loops;
+        out.single_natural_loop = input_ref.single_natural_loop;
         out.recompute_uses();
     }
     (out, ctx.changed)

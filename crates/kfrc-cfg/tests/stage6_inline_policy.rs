@@ -599,8 +599,14 @@ fn price_a_shared_loop_in_a_warm_caller_but_bound_the_merged_body() {
     use kfrc_cfg::opt::forward::IncomingCalls;
     let caller = make_caller_calling("warm", "scan");
     let mut scan = make_chain_fn("scan", 19);
-    scan.has_loops = true;
-    scan.blocks[0].loop_depth = 1;
+    let exit = scan.new_block();
+    let ret = scan.blocks[0].term.clone();
+    let edge = |block| kfrc_cfg::ir::JumpTarget { block, args: kfrc_cfg::ir::RangeU32::EMPTY };
+    scan.blocks[0].term = Terminator::Branch {
+        cond: scan.param_values[0], then_target: edge(kfrc_cfg::ir::BlockId(0)), else_target: edge(exit),
+    };
+    scan.set_term(exit, ret);
+    scan.analyze_cfg_and_escapes();
     let sum = FunctionSummary::compute(&scan);
     let incoming = HashMap::from_iter([
         (
