@@ -127,3 +127,7 @@ pub(crate) fn sink_discarded_copies(f: &mut Function) {
         f.bump_def_epoch();
     }
 }
+
+#[cfg(test)]
+#[path = "discarded_tests.rs"]
+mod tests;
