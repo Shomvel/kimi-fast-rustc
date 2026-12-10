@@ -249,7 +249,7 @@ pub fn fused_forward_reduce(
     let input_preds = input.predecessors();
     let inline_cfg = PassEnv::get();
     // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
-    let priority_budget_allowed: Option<kfrc_body::fx_hash::HashSet<u32>> = if enable_inline {
+    let mut reservations = if enable_inline {
         InlinePolicy::prescan_call_priorities(&input, &dom, callees, inline_cfg)
     } else {
         None
@@ -633,9 +633,7 @@ pub fn fused_forward_reduce(
                 };
                 let cur_projected = projected_insts(input_live_insts, net_added_so_far);
                 let repeat_count = inlined_per_callee.get(&callee_sym).copied().unwrap_or(0);
-                let priority_approved = priority_budget_allowed
-                    .as_ref()
-                    .map(|set| set.contains(&old_v.0));
+                let reserved_growth = reservations.as_mut().map_or(0, |r| r.visit(old_v, in_loop));
 
                 // First evaluate without dry-run preview; if rejected purely by CostExceedsBenefit
                 // and arguments have constants/variants, run the lightweight dry-run preview!
@@ -657,7 +655,7 @@ pub fn fused_forward_reduce(
                     projected_insts: cur_projected,
                     hot_growth_used,
                     ord_growth_used,
-                    priority_approved,
+                    reserved_growth,
                     pruned_residual_preview: None,
                 };
                 let mut decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);

@@ -152,7 +152,7 @@ fn test_stage6_target_feature_strictly_before_always_inline() {
         projected_insts: 10,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert_eq!(
@@ -238,7 +238,7 @@ fn test_stage6_exported_named_asm_label_forbidden_even_once_but_numeric_allowed(
         projected_insts: 10,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert!(
@@ -331,7 +331,7 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
         projected_insts: 20,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert_eq!(
@@ -406,7 +406,7 @@ fn test_stage6_local_named_data_object_rejected_before_mutating_caller() {
         projected_insts: 10,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert_eq!(
@@ -465,7 +465,7 @@ fn test_stage6_continuous_l1i_penalty_and_projected_insts_prefix_blindness() {
         projected_insts: 80,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     let ctx_large_at_block0 = InlineSiteContext {
@@ -536,7 +536,7 @@ fn wrapper_exposes_leaf_only_in_a_compatible_feature_context() {
         projected_insts: 700,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     for (feature, expected) in [("pclmulqdq", true), ("avx2", false)] {
@@ -589,7 +589,7 @@ fn ordinary_site<'a>(
         projected_insts,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     }
 }

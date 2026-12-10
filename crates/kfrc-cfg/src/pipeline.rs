@@ -141,7 +141,6 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
 
 struct CallGraphInfo {
     sole: HashMap<String, String>,
-    dual_small: HashSet<String>,
     incoming: HashMap<String, IncomingCalls>,
     constant_callers: HashSet<String>,
 }
@@ -181,11 +180,10 @@ fn repeats_pair_call_result(func: &Function) -> bool {
     false
 }
 
-/// Compute sole-call-site & dual-small crate-internal non-address-taken callees for guaranteed
-/// zero-bloat inlining, plus exact reachable per-callee call counts for multi-caller throttling.
+/// Compute true single-use private callees and reachable edge counts. A second
+/// site is a second copy even when it occurs in the same function.
 fn compute_call_graph_info(
     irs: &HashMap<String, Function>,
-    sums: &HashMap<String, FunctionSummary>,
     internals: &HashSet<String>,
     addr_taken: &HashSet<String>,
     roots: &BTreeSet<String>,
@@ -255,7 +253,6 @@ fn compute_call_graph_info(
         }
     }
     let mut sole = HashMap::default();
-    let mut dual_small = HashSet::default();
     let mut incoming = HashMap::default();
     let mut constant_callers = HashSet::default();
     for (name, uses) in call_counts {
@@ -266,30 +263,12 @@ fn compute_call_graph_info(
             constant_callers.insert(sym.clone());
         }
         incoming.insert(sym.clone(), uses.incoming);
-        if uses.incoming.private {
-            if uses.incoming.distinct_callers == 1
-                && (count == 1
-                    || (count == 2
-                        && sums.get(&sym).is_some_and(|s| {
-                            s.atomic_or_leaf_dispatcher && !s.has_loops && s.hot_insts <= 45
-                        })))
-            {
-                sole.insert(sym, uses.last_caller.to_owned());
-            } else if count == 2
-                && sums.get(&sym).is_some_and(|s| {
-                    !s.has_loops
-                        && !s.is_cold_heavy_slowpath
-                        && s.live_insts <= 28
-                        && s.block_count <= 6
-                })
-            {
-                dual_small.insert(sym);
-            }
+        if uses.incoming.private && count == 1 {
+            sole.insert(sym, uses.last_caller.to_owned());
         }
     }
     CallGraphInfo {
         sole,
-        dual_small,
         incoming,
         constant_callers,
     }
@@ -724,7 +703,6 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     if optimize && inline {
         let initial = compute_call_graph_info(
             &s_irs,
-            &summaries,
             &internal_symbols,
             &address_taken,
             &root_symbols,
@@ -1007,7 +985,6 @@ pub fn run_crate_pipeline<E: ParExecutor>(
 
     let graph = compute_call_graph_info(
         &s_irs,
-        &summaries,
         &internal_symbols,
         &address_taken,
         &root_symbols,
@@ -1019,8 +996,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         &graph.constant_callers,
         &mut no_inline_symbols,
     );
-    let mut sole_call_sites: HashSet<String> = graph.sole.keys().cloned().collect();
-    sole_call_sites.extend(graph.dual_small);
+    let sole_call_sites: HashSet<String> = graph.sole.keys().cloned().collect();
     let final_incoming = graph.incoming;
 
     // Backend v3 M1 + Wave 2-A: Propagate physical 3-tier classification (`Tier0Cold` / `Tier1Warm` /

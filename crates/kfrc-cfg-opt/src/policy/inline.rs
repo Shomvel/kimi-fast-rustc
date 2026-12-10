@@ -19,7 +19,7 @@
 //!   Zen 4 32 KB L1I cache without hard cliff thresholds.
 
 use kfrc_body::DataBinding;
-use kfrc_body::fx_hash::HashSet;
+use kfrc_body::fx_hash::HashMap;
 use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::ir::{DomTree, Function, Opcode, SlotId, ValueFact, ValueId};
 use kfrc_cfg_ir::summary::{FunctionSummary, LoopProfile};
@@ -156,7 +156,8 @@ pub struct InlineSiteContext<'a> {
     pub projected_insts: usize,
     pub hot_growth_used: u32,
     pub ord_growth_used: u32,
-    pub priority_approved: Option<bool>,
+    /// Reserved growth for higher priority sites still ahead in this traversal.
+    pub reserved_growth: u32,
     pub pruned_residual_preview: Option<(u32, u32)>,
 }
 
@@ -214,6 +215,21 @@ fn exposes_feature_leaves(ctx: &InlineSiteContext<'_>, callees: &dyn CalleeProvi
     found
 }
 
+pub struct InlineReservations {
+    sites: HashMap<u32, u32>,
+    remaining: [u32; 2],
+}
+
+impl InlineReservations {
+    pub(crate) fn visit(&mut self, site: ValueId, in_loop: bool) -> u32 {
+        let remaining = &mut self.remaining[usize::from(in_loop)];
+        if let Some(reserved) = self.sites.remove(&site.0) {
+            *remaining -= reserved;
+            0 // May use unspent headroom, subject to the actual total.
+        } else { *remaining }
+    }
+}
+
 /// Stateless 3-stage `InlinePolicy` entrypoint.
 pub struct InlinePolicy;
 
@@ -225,7 +241,7 @@ impl InlinePolicy {
         dom: &DomTree,
         callees: &dyn CalleeProvider,
         inline_cfg: &PassEnv,
-    ) -> Option<HashSet<u32>> {
+    ) -> Option<InlineReservations> {
         let mut cands: Vec<(u64, u32, u32, bool)> = Vec::new(); // (priority, old_v, net_growth, in_loop)
         for &old_bb in &dom.rpo {
             let blk = &input.blocks[old_bb.index()];
@@ -313,19 +329,19 @@ impl InlinePolicy {
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let mut hot_used = 0u32;
         let mut ord_used = 0u32;
-        let mut approved = HashSet::default();
+        let mut approved = HashMap::default();
         for &(_, raw_v, ng, in_loop) in &cands {
             if in_loop {
                 if hot_used + ng <= inline_cfg.inline_hot_total {
                     hot_used += ng;
-                    approved.insert(raw_v);
+                    approved.insert(raw_v, ng);
                 }
             } else if ord_used + ng <= inline_cfg.inline_ord_total {
                 ord_used += ng;
-                approved.insert(raw_v);
+                approved.insert(raw_v, ng);
             }
         }
-        Some(approved)
+        Some(InlineReservations { sites: approved, remaining: [ord_used, hot_used] })
     }
 
     /// Stage A hard safety guardrails only (also used by nested tiny-leaf inlining).
@@ -608,9 +624,14 @@ impl InlinePolicy {
                         || (is_always_inline && (is_simd || body_insts <= 40))))
                 }
             }
-            LoopProfile::MultiOrLargeLoop => {
+            LoopProfile::MultiOrLargeLoop | LoopProfile::CompactLoopRegion { .. } => {
+                // A compact multi-header region is not a single loop: don't let
+                // it inherit ordinary-site admission or a speculative fusion
+                // bonus. At an actual hot loop, price its entire cloned region.
+                let compact_hot = matches!(summary.loop_profile, LoopProfile::CompactLoopRegion { .. })
+                    && in_loop && !in_rare_arm && merged_insts <= 400;
                 !in_cold
-                    && (is_fast_exit_hint
+                    && (compact_hot || is_fast_exit_hint
                         || (has_devirt && summary.live_insts <= 260)
                         || (is_sole
                             && ((in_loop
@@ -742,7 +763,10 @@ impl InlinePolicy {
         //   cost    = effective_hot_cost * l1i_penalty(projected_insts) + cold_penalty
         // P2: Do not let quadratic `l1i_penalty` crush sole-call-site or `#[target_feature]`
         // `#[inline]` SIMD helpers inside hot loops (e.g. `sha2::sha512::x86_avx2::sha512_update_x_avx2`).
-        let raw_penalty = l1i_penalty(ctx.projected_insts);
+        // Sample at the midpoint of this expansion: the marginal front-end cost
+        // depends on the resulting body as well as the size before the call.
+        let raw_penalty = l1i_penalty(ctx.projected_insts.saturating_add(
+            (summary.emitted_hot as usize).saturating_sub(savings as usize) / 2));
         let hot_loop_always_leaf = in_loop
             && !in_cold
             && is_always_inline
@@ -812,18 +836,35 @@ impl InlinePolicy {
         let hot_ins = remaining(summary.emitted_hot, effective_hot_cost, summary.residual_hot_cost);
         let cold_ins = remaining(summary.emitted_cold, effective_cold_cost, summary.residual_cold_cost);
         let footprint = hot_ins + cold_ins * 0.25;
-        let fanout = incoming.map_or(1, |i| i.distinct_callers).max(1);
-        // Each additional copy matters less than the first; avoid a cliff at
-        // any particular number of uses, including unrolled sites in one caller.
-        let duplication = if is_sole { 0.0 } else {
-            ((fanout as f64).log2() + (1.0 + f64::from(ctx.repeat_count)).log2()).min(4.0) / 12.0
-        };
-        let cost = ((f64::from(effective_hot_cost) + hot_ins) * 0.5 * penalty
-            + (cold_penalty + cold_ins * 0.25) * 0.5) * loop_factor
-            + frame_cost + footprint * duplication;
+        // One shared out-of-line body occupies space regardless of its call
+        // count. Charge the fraction of an additional copy at an ordinary
+        // site, and charge repetition within the actual loop at hot sites.
+        let copies = if in_loop { 1 + ctx.repeat_count as usize } else { call_sites_total.max(1) };
+        let duplication = if is_sole { 0.0 } else { 1.0 - 1.0 / copies as f64 };
+        let growth = (footprint - f64::from(savings)).max(0.0);
+        let local_cost = f64::from(effective_hot_cost) * penalty + cold_penalty;
+        // The small-loop premium and the fanout premium price the same cloned
+        // body. Use the larger premium, then add the independent frame cost.
+        // Cold instructions execute less often but occupy the full text when
+        // cloned. For shared, non-specialized sites keep that physical growth
+        // in the budget, separate from eliminated load/divide/call latency.
+        if !is_sole {
+            let boundary_ins = 2 + u32::from(summary.abi_param_regs.min(6)) / 2;
+            let cloned = (hot_ins + cold_ins).round() as u32;
+            let physical = cloned.saturating_sub(boundary_ins);
+            net_growth = net_growth.max(physical);
+        }
+        let cost = local_cost + ((loop_factor - 1.0) * local_cost).max(duplication * growth)
+            + frame_cost + if is_sole { 0.0 } else { cold_ins * 0.25 * duplication };
         let sret_bonus = if summary.sret_bytes >= 16 && !effective_cold_heavy_slowpath {
             let words = f64::from(summary.sret_bytes.div_ceil(8));
-            (words * if in_loop { 4.0 } else { 2.0 }).min(if in_loop { 48.0 } else { 32.0 })
+            // A compact straight-line producer can eliminate the return slot
+            // outright. Its cost includes address setup, not just copied words.
+            let scalarization = if !summary.has_loops && summary.block_count <= 8 {
+                24.0 / call_sites_total.max(1) as f64
+            } else { 0.0 };
+            (words * if in_loop { 4.0 } else { 2.0 } + scalarization)
+                .min(if in_loop { 48.0 } else { 32.0 })
         } else { 0.0 };
         // A small inner loop in a compact consumer can share loop state after
         // inlining; keep the credit proportional to the savings at this site.
@@ -970,16 +1011,13 @@ impl InlinePolicy {
             return InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit);
         }
 
-        // Stage B budget check (non-sole, non-free sites)
+        // Prescan ranks the sites, but cannot grant extra space after an
+        // earlier expansion consumed the reservation. Check actual headroom.
         if !is_sole {
-            let budget_ok = if ctx.priority_approved == Some(true) {
-                true
-            } else if in_loop {
-                ctx.hot_growth_used + net_growth <= inline_cfg.inline_hot_total
-            } else {
-                ctx.ord_growth_used + net_growth <= inline_cfg.inline_ord_total
-            };
-            if !budget_ok {
+            let (used, limit) = if in_loop {
+                (ctx.hot_growth_used, inline_cfg.inline_hot_total)
+            } else { (ctx.ord_growth_used, inline_cfg.inline_ord_total) };
+            if net_growth > limit.saturating_sub(used).saturating_sub(ctx.reserved_growth) {
                 return InlineDecision::Reject(InlineRejectReason::CallerBudgetExhausted);
             }
         }

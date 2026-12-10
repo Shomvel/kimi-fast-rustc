@@ -35,6 +35,8 @@ pub enum LoopProfile {
     None,
     /// Compact single/small loop (e.g. `memchr` SSE2 kernel, `udivmod` tiny loop).
     SingleSmallLoop { body_insts: u16, is_simd: bool },
+    /// Multiple headers, but a small total body; never eligible as a single loop.
+    CompactLoopRegion { body_insts: u16 },
     /// Multiple loops or large loop body.
     MultiOrLargeLoop,
 }
@@ -454,6 +456,7 @@ impl FunctionSummary {
         let mut emitted = [0u32; 2];
         let mut loop_body_insts = 0u32;
         let mut loop_has_simd = false;
+        let mut loop_blocks = 0usize;
         let mut param_derived = vec![false; func.num_insts()];
         let mut param_derived_mask: Vec<u8> = vec![0u8; func.num_insts()];
         for (pi, &p) in func.param_values.iter().enumerate() {
@@ -505,6 +508,7 @@ impl FunctionSummary {
             let count = &mut emitted[usize::from(block.infrequent())];
             *count += branch_insts;
             if block.loop_depth > 0 && !block.infrequent() {
+                loop_blocks += 1;
                 loop_body_insts += branch_insts;
             }
             for &v in &block.insts {
@@ -831,6 +835,8 @@ impl FunctionSummary {
                 body_insts: loop_body_insts as u16,
                 is_simd: loop_has_simd,
             }
+        } else if !func.single_natural_loop && (1..=6).contains(&loop_blocks) && loop_body_insts <= 48 {
+            LoopProfile::CompactLoopRegion { body_insts: loop_body_insts as u16 }
         } else {
             LoopProfile::MultiOrLargeLoop
         };
