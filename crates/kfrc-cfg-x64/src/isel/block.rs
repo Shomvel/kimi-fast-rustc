@@ -659,6 +659,24 @@ impl<'a> IselCtx<'a> {
         // Backend v3 M2: Build O(N) block-local S4 effect-epoch & 1B AliasDomain writer map.
         let effects = super::match_dag::BlockEffectMap::build(self.func, block);
         let inst_pos = &effects.inst_pos;
+        // The target-independent switch reducer has already turned many
+        // membership switches into Branch((mask >> index) & 1). The low
+        // bit of a 64-bit variable shift and BT use exactly the same low
+        // six index bits. Leave the reducer's separate range guard intact.
+        let bit_test = fused_test_and.and_then(|(_, shift, mask, _, cc)| {
+            let sr = self.func.inst(shift);
+            if mask != 1 || sr.op != Opcode::BinOp || decode_binop(sr.aux) != BinaryOp::Shr
+                || sr.is_pinned() || sr.uses != 1 || !inst_pos.contains_key(&shift)
+                || self.func.scalar_int_info(self.func.ty(shift)) != Some((64, false))
+                || self.const_u64(ValueId(sr.b)).is_some()
+            {
+                return None;
+            }
+            Some(super::terminator::BranchBitTest {
+                shift, bits: ValueId(sr.a), index: ValueId(sr.b),
+                cc: if cc == CondCode::Ne { CondCode::B } else { CondCode::Ae },
+            })
+        });
         let mut fused_cmp_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
         let mut skipped_loads: HashMap<ValueId, ()> = HashMap::default();
         // Require the load to survive all intervening effects up to the branch,
@@ -832,6 +850,7 @@ impl<'a> IselCtx<'a> {
             if let Some(fc) = fused_cmp_val {
                 pre_skipped.insert(fc);
             }
+            if let Some(bt) = bit_test { pre_skipped.insert(bt.shift); }
             if let Some(ft) = skipped_test_and {
                 pre_skipped.insert(ft);
             }
@@ -865,6 +884,7 @@ impl<'a> IselCtx<'a> {
             let rec = self.func.inst(v);
             if rec.is_dead()
                 || Some(v) == fused_cmp_val
+                || bit_test.is_some_and(|bt| v == bt.shift)
                 || Some(v) == skipped_test_and
                 || skipped_cmps.contains_key(&v)
                 || skipped_loads.contains_key(&v)
@@ -935,6 +955,7 @@ impl<'a> IselCtx<'a> {
                 fused_cmp_loads: &fused_cmp_loads,
                 fused_test_and,
                 mem_test,
+                bit_test,
                 suppress_trap_after_diverge_call,
             },
             out,

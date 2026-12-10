@@ -1,6 +1,15 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct BranchBitTest {
+    pub(super) shift: ValueId,
+    pub(super) bits: ValueId,
+    pub(super) index: ValueId,
+    pub(super) cc: CondCode,
+}
+
 pub(super) struct TermLowerCtx<'b> {
+    pub(super) bit_test: Option<BranchBitTest>,
     pub(super) fused_cmp_val: Option<ValueId>,
     pub(super) fused_cmp_loads: &'b HashMap<ValueId, (ValueId, bool)>,
     pub(super) mem_test: Option<(ValueId, ValueId, ValueId, CondCode)>,
@@ -18,6 +27,7 @@ impl<'a> IselCtx<'a> {
         mut out: Vec<MInst>,
     ) -> MBlock {
         let TermLowerCtx {
+            bit_test,
             mem_test,
             fused_cmp_val,
             fused_cmp_loads,
@@ -37,7 +47,12 @@ impl<'a> IselCtx<'a> {
                 then_target,
                 else_target,
             } => {
-                let cc = if let Some((_, load, mask, cc)) = mem_test {
+                let cc = if let Some(bt) = bit_test {
+                    let lhs = Reg::Virt(self.vreg_of(bt.bits));
+                    let rhs = Reg::Virt(self.vreg_of(bt.index));
+                    out.push(MInst::Bt { lhs, rhs });
+                    bt.cc
+                } else if let Some((_, load, mask, cc)) = mem_test {
                     let lr = self.func.inst(load);
                     let mem = self.select_mem_op(ValueId(lr.a),lr.aux as i32);
                     let bytes = self.func.scalar_int_info(self.func.ty(load)).unwrap().0 / 8;

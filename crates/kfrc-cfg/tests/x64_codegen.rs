@@ -1390,3 +1390,34 @@ fn stack_calls_share_one_outgoing_area_and_keep_rbp_allocatable() {
             if mem.base == Reg::Phys(PReg::Rsp) && mem.disp == offset)));
     }
 }
+
+#[test]
+fn reduced_membership_switch_uses_bt_without_wrapping_out_of_range_keys() {
+    use kfrc_cfg::codegen::isel::MInst;
+    let (types, ty, _, _) = make_u64_types();
+    let abi = FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic: false };
+    let mut f = Function::new("membership", abi, ty, types);
+    let key = f.add_param(ty, ValueFact::Unknown, 0);
+    let yes = f.add_param(ty, ValueFact::Unknown, 0);
+    let no = f.add_param(ty, ValueFact::Unknown, 0);
+    let entry = f.new_block();
+    let hit = f.new_block();
+    let miss = f.new_block();
+    f.blocks[hit.index()].term = Terminator::Return(Some(yes));
+    f.blocks[miss.index()].term = Terminator::Return(Some(no));
+    let jt = |block| JumpTarget { block, args: RangeU32::EMPTY };
+    let keys = [13, 22, 76];
+    f.blocks[entry.index()].term = Terminator::Switch {
+        discriminant: key,
+        cases: keys.map(|k| (k, jt(hit))).to_vec(),
+        otherwise: jt(miss),
+    };
+    assert_eq!(kfrc_cfg_opt::reducers::run_switch_lut(&mut f), 1);
+    assert!(f.blocks.iter().all(|b| !matches!(b.term, Terminator::Switch { .. })));
+    f.recompute_uses();
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f)).unwrap());
+    assert!(lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MInst::Bt { .. })));
+    for k in (0..150).chain([u64::MAX]) {
+        assert_eq!(eval_machine(&lowered.mfunc, &[k, 17, 29]).unwrap().0, if keys.contains(&k) { 17 } else { 29 });
+    }
+}
