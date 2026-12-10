@@ -11,3 +11,5 @@ In 18 matched pairs on the decode workload, cycles fell 9.24% (paired 95% interv
 Two earlier controls, disabling edge sinking of struct-return loads and disabling cold-result marking separately, each yielded the baseline ELF byte for byte. A separate attempt to thread block arguments earlier (5684181) changed code outside the valid path but left its 340 instructions and 41 stack writes intact; that attempt is not part of this patch.
 
 The workspace passed 467 tests including evaluation before and after lowering on six CFGs with multiple inputs, equality polarity, alternate constants, a shared successor and saturated use counts. [Test run](workspace.json).
+
+[Full 31-workload suite, independent regression repeat and Top20 compilation measurements](suite/report.md). In the same three-arm experiment, only base64 produced a changed executable. The other 27 workload entries had byte-identical ELFs; timing fluctuations in those programs do not measure an optimization effect.
