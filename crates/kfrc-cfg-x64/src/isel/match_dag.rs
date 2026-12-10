@@ -452,51 +452,7 @@ fn cover_absorbed_chain(
     }
 }
 
-/// Match only the zero-interleaved unpack chain: unpacking with arbitrary high
-/// bytes has different semantics. Every consumed producer must belong to this block.
-fn match_xmm_load(func: &Function, root: ValueId, effects: &BlockEffectMap)
-    -> Option<(crate::mir::XmmIntLoad, [Option<ValueId>; 3])>
-{
-    use kfrc_body::Simd128Op as S;
-    use kfrc_cfg_ir::ir::decode_simd128;
-    use crate::mir::XmmIntLoad;
-    if func.vec_width_bits(func.ty(root)) != Some(128) { return None; }
-    let single_local = |v: ValueId| {
-        let rec = func.inst(v);
-        effects.inst_pos.contains_key(&v) && rec.uses == 1 && !rec.is_dead() && !rec.is_pinned()
-    };
-    let unpack_zero = |v: ValueId, op| {
-        let rec = func.inst(v);
-        if rec.op != Opcode::VecBinOp || decode_simd128(rec.aux) != op { return None; }
-        let z = func.inst(ValueId(rec.b));
-        (z.op == Opcode::Const && matches!(func.consts[z.aux as usize], ConstData::VecZero))
-            .then_some(ValueId(rec.a))
-    };
-    let (insert, middle) = if func.inst(root).op == Opcode::VecUnary {
-        (root, None)
-    } else {
-        if !func.target_features.has_sse4_1() { return None; }
-        let mid = unpack_zero(root, S::UnpackLo16)?;
-        let insert = unpack_zero(mid, S::UnpackLo8)?;
-        if !single_local(mid) || !single_local(insert) { return None; }
-        (insert, Some(mid))
-    };
-    let ir = func.inst(insert);
-    if ir.op != Opcode::VecUnary || decode_simd128(ir.aux) != S::ScalarToVecZero { return None; }
-    let load = ValueId(ir.a);
-    let lr = func.inst(load);
-    if lr.op != Opcode::Load || !single_local(load) { return None; }
-    let kind = match (func.scalar_int_info(func.ty(load))?.0, middle.is_some()) {
-        (32, true) => XmmIntLoad::BytesToDwords,
-        (32, false) => XmmIntLoad::Dword,
-        (64, false) => XmmIntLoad::Qword,
-        _ => return None,
-    };
-    let pos = effects.inst_pos[&load];
-    let end = effects.inst_pos[&root];
-    (pos < end && effects.mem_safe_between(pos, end, lr.alias))
-        .then_some((kind, [Some(load), middle, middle.map(|_| insert)]))
-}
+mod xmm;
 
 /// Run the V8 reverse-RPO block-local DAG pattern matcher on `block`.
 pub(super) fn match_block_dag(
@@ -527,11 +483,12 @@ pub(super) fn match_block_dag(
 
         match rec.op {
             Opcode::VecUnary | Opcode::VecBinOp => {
-                if let Some((kind, nodes)) = match_xmm_load(func, v, effects)
-                    && let Some(load) = nodes[0]
-                    && nodes.iter().flatten().all(|n| !pre_skipped.contains(n) && !plan.covered.contains(n))
+                if let Some((kind, load, unpack)) = xmm::match_load(func, v, effects)
+                    && std::iter::once(&load).chain(unpack.iter().flatten())
+                        .all(|n| !pre_skipped.contains(n) && !plan.covered.contains(n))
                 {
-                    plan.covered.extend(nodes.into_iter().flatten());
+                    plan.covered.insert(load);
+                    plan.covered.extend(unpack.into_iter().flatten());
                     plan.matches.insert(v, DagMatch::XmmLoad { load, kind });
                     let lr = func.inst(load);
                     let addr = resolve_mem_addr(func, slot_offsets, ValueId(lr.a), lr.aux as i32);

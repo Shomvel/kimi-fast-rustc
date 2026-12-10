@@ -126,3 +126,46 @@ pub(super) fn fold_reloads(insts: &mut Vec<MInst>, reloads: &[usize]) {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_allocator_reloads_with_a_dead_result_can_fold() {
+        let tmp = Reg::Phys(PReg::R10);
+        let acc = Reg::Phys(PReg::Rax);
+        let mem = MemOp::base_disp(Reg::Phys(PReg::Rsp), 16);
+        let reload = MInst::Load {
+            dst: tmp,
+            mem,
+            bytes: 8,
+        };
+        let add = MInst::AluRR {
+            op: AluOp::Add,
+            dst: acc,
+            lhs: acc,
+            rhs: tmp,
+            is_32: false,
+        };
+        let ret = |r| MInst::Ret {
+            ret_regs: vec![r],
+            ret_xmms: vec![],
+        };
+        let base = vec![reload.clone(), add.clone(), ret(PReg::Rax)];
+        let mut insts = base.clone();
+        fold_reloads(&mut insts, &[]);
+        assert_eq!(insts, base); // Ordinary user load, same address shape.
+        fold_reloads(&mut insts, &[0]);
+        assert!(matches!(
+            insts[..],
+            [MInst::AluRM { op: AluOp::Add, .. }, MInst::Ret { .. }]
+        ));
+        for last in [ret(PReg::R10), MInst::Jmp { target: 1 }] {
+            let original = vec![reload.clone(), add.clone(), last];
+            let mut insts = original.clone();
+            fold_reloads(&mut insts, &[0]);
+            assert_eq!(insts, original);
+        }
+    }
+}
