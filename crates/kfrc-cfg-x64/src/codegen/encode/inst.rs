@@ -644,6 +644,13 @@ pub(super) fn emit_minst(
                     let d = phys(*dst);
                     emit_mem_op(bytes, true, &[0x8D], d as u8, *mem);
                 }
+                MInst::LeaTable { dst, align, data } => {
+                    let reg = phys(*dst) as u8;
+                    emit_rex(bytes,true,reg,0,0);
+                    bytes.extend_from_slice(&[0x8d,modrm(0,reg,5)]);
+                    ctx.value_tables.push((bytes.len(),*align,data.clone()));
+                    bytes.extend_from_slice(&[0;4]);
+                }
                 MInst::LeaSymbol {
                     dst,
                     symbol,

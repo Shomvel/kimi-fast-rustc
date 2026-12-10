@@ -344,6 +344,7 @@ pub enum MInst {
     /// Direct immediate-to-memory store (`mov [mem], imm32/imm16/imm8`), avoiding scratch regs!
     StoreImm { mem: MemOp, imm: i32, bytes: u8 },
     Lea { dst: Reg, mem: MemOp },
+    LeaTable { dst: Reg, align: u8, data: std::sync::Arc<[u8]> },
     LeaSymbol { dst: Reg, symbol: String, addend: i64, is_tls: bool },
     /// Load/store to an explicitly allocated local frame slot offset (`[rbp - offset]`).
     SlotAddr { dst: Reg, slot_offset: i32 },
@@ -607,7 +608,7 @@ impl MInst {
         match self {
             Self::MovImm { .. }
             | Self::SetCc { .. }
-            | Self::LeaSymbol { .. }
+            | Self::LeaSymbol { .. } | Self::LeaTable { .. }
             | Self::SlotAddr { .. }
             | Self::ZeroXmm { .. }
             | Self::MovFromXmm { .. }
@@ -765,7 +766,7 @@ impl MInst {
         match self {
             Self::MovImm { dst, .. }
             | Self::SetCc { dst, .. }
-            | Self::LeaSymbol { dst, .. }
+            | Self::LeaSymbol { dst, .. } | Self::LeaTable { dst, .. }
             | Self::SlotAddr { dst, .. }
             | Self::Mov { dst, .. }
             | Self::Mov32 { dst, .. }

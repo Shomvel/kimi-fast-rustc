@@ -31,6 +31,7 @@ pub(self) struct EncodeCtx<'a> {
     pub relocations: Vec<CodeRelocation>,
     pub label_offsets: HashMap<u32, usize>,
     pub fixups: Vec<(usize, u32, usize, bool)>,
+    pub value_tables: Vec<(usize, u8, std::sync::Arc<[u8]>)>,
     pub jump_tables: Vec<(usize, Vec<u32>)>,
     pub use_long_branch: Vec<bool>,
     pub branch_idx: usize,
@@ -50,6 +51,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         label_offsets: HashMap::default(),
         fixups: Vec::new(),
         jump_tables: Vec::new(),
+        value_tables: Vec::new(),
         use_long_branch: vec![false; frame.branch_count],
         branch_idx: 0,
         rets_seen: 0,
@@ -62,6 +64,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         ctx.label_offsets.clear();
         ctx.fixups.clear();
         ctx.jump_tables.clear();
+        ctx.value_tables.clear();
         ctx.branch_idx = 0;
         ctx.rets_seen = 0;
 
@@ -127,6 +130,12 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             {
                 padding = Some(pads);
                 continue;
+            }
+            for (patch, align, data) in &ctx.value_tables {
+                ctx.bytes.resize(ctx.bytes.len().next_multiple_of(usize::from(*align)), 0);
+                let delta = i32::try_from(ctx.bytes.len() - (*patch + 4)).expect("value table exceeds rel32");
+                ctx.bytes[*patch..*patch+4].copy_from_slice(&delta.to_le_bytes());
+                ctx.bytes.extend_from_slice(data);
             }
             // Emit inline 4-byte-aligned PC-relative jump tables at the tail of `.text` (0 relocs!).
             for (lea_patch, targets) in &ctx.jump_tables {

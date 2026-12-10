@@ -278,7 +278,7 @@ pub(super) fn push_inst_operands(
         }
         MInst::MovImm { dst, .. }
         | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
+        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
         | MInst::SlotAddr { dst, .. } => {
             def!(*dst);
             (0, NO_CLOBBER)
@@ -871,7 +871,7 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
         }
         MInst::MovImm { dst, .. }
         | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
+        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
         | MInst::SlotAddr { dst, .. } => {
             take!(dst);
         }
@@ -1360,7 +1360,7 @@ pub(crate) fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
     match inst {
         MInst::MovImm { dst, .. }
         | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
+        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
         | MInst::SlotAddr { dst, .. }
         | MInst::Mov { dst, .. }
         | MInst::Mov32 { dst, .. }

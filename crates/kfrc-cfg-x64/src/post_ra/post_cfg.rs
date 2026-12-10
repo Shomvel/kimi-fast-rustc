@@ -177,7 +177,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::TestRI { .. }
             | MInst::SetCc { .. }
             | MInst::CMov { .. }
-            | MInst::LeaSymbol { .. }
+            | MInst::LeaSymbol { .. } | MInst::LeaTable { .. }
             | MInst::SlotAddr { .. }
             | MInst::CallDirect { .. }
             | MInst::TailCallDirect { .. }
@@ -672,7 +672,7 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
         MInst::Trap => 2,
         MInst::CallDirect { .. } => 5,
         MInst::CallIndirect { .. } => 3,
-        MInst::LeaSymbol { .. } => 7,
+        MInst::LeaSymbol { .. } | MInst::LeaTable { .. } => 7,
         MInst::MovImm { imm, .. } => {
             if *imm == 0 {
                 2

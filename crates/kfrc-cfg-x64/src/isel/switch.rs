@@ -22,6 +22,7 @@ impl IselCtx<'_> {
     ) {
         let dv = Reg::Virt(self.vreg_of(discr));
         let is_32 = self.is_32_cmp(self.func.ty(discr), false);
+        if self.try_value_switch(dv, is_32, cases, default, out) { return; }
         let mut edges = HashMap::<(BlockId, Vec<ValueId>), u32>::default();
         let mut edge = |ctx: &mut Self, t: JumpTarget| {
             if t.args.is_empty() {
@@ -133,7 +134,7 @@ impl IselCtx<'_> {
         }
     }
 
-    fn switch_offset(
+    pub(super) fn switch_offset(
         &mut self,
         dv: Reg,
         lo: i32,

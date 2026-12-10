@@ -716,7 +716,7 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::SetCc { dst, .. }
         | MInst::CMov { dst, .. }
         | MInst::Lea { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
+        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
         | MInst::SlotAddr { dst, .. }
         | MInst::MovFromXmm { dst, .. }
         | MInst::MovHiFromXmm { dst, .. }

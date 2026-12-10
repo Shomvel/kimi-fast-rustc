@@ -79,6 +79,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
     };
 
     let cmp_operand = |v:u64, bytes:u8| { let shift = 64 - bytes * 8; (((v << shift) as i64) >> shift) as u64 };
+    let mut table_bases: HashMap<usize,u64> = HashMap::default();
     let eval_cc = |cc: CondCode, (l, r): (u64, u64)| -> bool {
         match cc {
             CondCode::E => l == r,
@@ -105,6 +106,15 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 return Err("machine eval step limit exceeded".into());
             }
             match inst {
+                MInst::LeaTable { dst, align, data } => {
+                    let base = *table_bases.entry(data.as_ptr() as usize).or_insert_with(|| {
+                        let off = stack.len().next_multiple_of(usize::from(*align));
+                        stack.resize(off, 0);
+                        stack.extend_from_slice(data);
+                        off as u64
+                    });
+                    regs[phys(*dst) as usize] = base;
+                }
                 MInst::MovImm { dst, imm } => regs[phys(*dst) as usize] = *imm as u64,
                 MInst::Mov { dst, src } => regs[phys(*dst) as usize] = regs[phys(*src) as usize],
                 MInst::Mov32 { dst, src } => {

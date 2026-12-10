@@ -1290,3 +1290,45 @@ fn switches_keep_distinct_arguments_for_the_same_join() {
         }
     }
 }
+
+#[test]
+fn dense_value_switches_select_default_and_preserve_signed_constants() {
+    use kfrc_cfg::codegen::isel::MInst;
+    for (values, format) in [
+        ([0,1,1,0,1],None),
+        ([0,201,2,3,92],Some((1,false))),
+        ([0,(-3i64) as u64,17,9,30],Some((1,true))),
+        ([0,65000,321,33,3000],Some((2,false))),
+        ([0,0x8333_aaaa,17000,19,2],Some((4,false))),
+        ([0,u64::MAX-2,1<<52,39,900000],Some((8,false))),
+    ] {
+        let (types,ty,_,_) = make_u64_types();
+        let mut f = Function::new("value_switch", FunctionAbi {args:vec![PassMode::Direct],ret:PassMode::Direct,c_variadic:false},ty,types);
+        let p=f.add_param(ty,ValueFact::Unknown,0);
+        let entry=f.new_block();
+        let targets:Vec<_>=values.iter().map(|&v|{
+            let b=f.new_block();
+            let c=f.add_const(ConstData::Scalar(v.into()));
+            let val=f.append_inst(b,InstRec::new(Opcode::Const,AliasDomain::NONE,c.0,0,0),ty,ValueFact::Const(v));
+            f.blocks[b.index()].term=Terminator::Return(Some(val));
+            JumpTarget{block:b,args:RangeU32::EMPTY}
+        }).collect();
+        let keys=[20u64,22,23,25];
+        let cases=keys.iter().copied().zip(targets.iter().copied()).collect();
+        f.blocks[entry.index()].term=Terminator::Switch{discriminant:p,cases,otherwise:targets[4]};
+        f.recompute_uses();
+        let lowered=lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f)).unwrap());
+        let insts=||lowered.mfunc.blocks.iter().flat_map(|b|&b.insts);
+        match format {
+            Some((w,signed))=>{
+                assert!(insts().any(|i|matches!(i,MInst::LeaTable{align,..} if *align==w)));
+                assert_eq!(insts().any(|i|matches!(i,MInst::LoadSx{src_bytes,..} if *src_bytes==w)),signed);
+            }
+            None=>assert!(insts().any(|i|matches!(i,MInst::Bt{..}))),
+        }
+        for k in (18..=27).chain([u64::MAX]) {
+            let expected=keys.iter().position(|&x|x==k).map_or(values[4],|i|values[i]);
+            assert_eq!(eval_machine(&lowered.mfunc,&[k]).unwrap().0,expected,"selector {k}");
+        }
+    }
+}

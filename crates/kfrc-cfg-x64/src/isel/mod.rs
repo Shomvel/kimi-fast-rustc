@@ -393,6 +393,7 @@ mod simd;
 mod slots;
 mod terminator;
 mod switch;
+mod value_switch;
 
 use self::slots::*;
 
