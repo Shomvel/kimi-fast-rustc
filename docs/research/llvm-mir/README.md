@@ -58,3 +58,4 @@
 | [research/llvm-mir/mapping-to-design.md](mapping-to-design.md) | 逐 pass 的 kfrc 承接状态 |
 | [recommendations.md](recommendations.md) | 对 design 的建议清单 |
 | [measurements.md](measurements.md) | 环境、开关、脚本、口径、已知结论的核对 |
+| [x64-backend-refactor.md](x64-backend-refactor.md) | x86-64 后端改动，四个实际负载与 LLVM 的同机对照、正确性与编译耗时验收 |
