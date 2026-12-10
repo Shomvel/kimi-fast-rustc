@@ -1332,3 +1332,40 @@ fn dense_value_switches_select_default_and_preserve_signed_constants() {
         }
     }
 }
+
+#[test]
+fn stack_calls_share_one_outgoing_area_and_keep_rbp_allocatable() {
+    use kfrc_cfg::ir::CalleeDecl;
+    use kfrc_cfg_x64::mir::{MInst, PReg, Reg};
+
+    let (types, u64_ty, _, _) = make_u64_types();
+    let abi = |n| FunctionAbi {
+        args: vec![PassMode::Direct; n], ret: PassMode::Direct, c_variadic: false,
+    };
+    let mut f = Function::new("two_stack_calls", abi(1), u64_ty, types);
+    let entry = f.new_block();
+    let mut v = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    for n in [11, 7] {
+        let callee = f.add_callee(CalleeDecl {
+            symbol: format!("consume_{n}"), abi: abi(n),
+            calling_conv: CallingConv::SysV, atomic_kind: None,
+        });
+        let (start, len) = f.push_extra(&vec![v.0; n]);
+        v = f.append_inst(entry, InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, start, len),
+            u64_ty, ValueFact::Unknown);
+    }
+    f.blocks[entry.index()].term = Terminator::Return(Some(v));
+    let lir = kfrc_cfg::LirFunction::try_seal(f).unwrap();
+    let machine = lower_to_x86_64(&lir).mfunc;
+    // Five stack arguments occupy 40 bytes; the second call reuses the
+    // 48-byte aligned reservation. The ordinary body never adjusts rsp.
+    assert_eq!(machine.outgoing_stack_bytes, 48);
+    assert!(machine.rbp_as_gpr);
+    let insts = machine.blocks.iter().flat_map(|b| &b.insts);
+    assert_eq!(insts.clone().filter(|i| matches!(i, MInst::CallDirect { .. })).count(), 2);
+    assert!(!insts.clone().any(|i| matches!(i, MInst::AluRI { dst: Reg::Phys(PReg::Rsp), .. })));
+    for offset in [0, 8, 16, 24, 32] {
+        assert!(insts.clone().any(|i| matches!(i, MInst::Store { mem, bytes: 8, .. }
+            if mem.base == Reg::Phys(PReg::Rsp) && mem.disp == offset)));
+    }
+}

@@ -780,3 +780,38 @@ pub(super) fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kfrc_body::{RecordedTypes, SizeAlign};
+
+    #[test]
+    fn density_packing_keeps_overlapping_colored_slots_together() {
+        let mut types = RecordedTypes::new();
+        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let mut f = Function::new("packed", FunctionAbi {
+            args: vec![], ret: PassMode::Ignore, c_variadic: false,
+        }, unit, types);
+        let mut add = |size, align| f.add_slot(kfrc_cfg_ir::ir::StackSlotDecl {
+            size, align, ty: unit, alias: kfrc_cfg_ir::alias::AliasDomain::NONE,
+            is_indirect_ret: false,
+        });
+        add(256, 16);
+        add(32, 16);
+        add(8, 8); // alias of an interior subrange of the second slot
+        add(320, 16);
+        let mut offsets = [-256, -288, -272, -608];
+        prioritize_locals(&f, &mut offsets, &[0, 40, 80, 0], 608, 16);
+
+        assert!(offsets[1].unsigned_abs() <= 128 || 608 + offsets[1] < 128);
+        assert_eq!(offsets[2] - offsets[1], 16);
+        let mut groups = [(offsets[0], 256), (offsets[1], 32), (offsets[3], 320)];
+        groups.sort();
+        assert_eq!(groups[0].0, -608);
+        for pair in groups.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0);
+        }
+        assert!(groups.iter().all(|&(start, size)| start % 16 == 0 && start + size <= 0));
+    }
+}
