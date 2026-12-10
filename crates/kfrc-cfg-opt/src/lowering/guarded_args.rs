@@ -134,3 +134,6 @@ pub(super) fn fold(f: &mut Function) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
