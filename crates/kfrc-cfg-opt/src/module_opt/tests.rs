@@ -318,3 +318,74 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
         assert_eq!(e1.value, e2.value, "multi-target fastpath mismatch for x={x_val}");
     }
 }
+
+#[test]
+fn cold_calls_share_setup_without_changing_site_arguments() {
+    use kfrc_cfg_ir::LirFunction;
+    let mut types = RecordedTypes::new();
+    let ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let mut work = Function::new("construct_error", test_abi(3, true), ty, types.clone());
+    let args: Vec<_> = (0..3).map(|_| add_param(&mut work, ty)).collect();
+    let bb = work.new_block();
+    let mut v = args[0];
+    for a in &args[1..] {
+        v = work.append_inst(
+            bb,
+            InstRec::binop(BinaryOp::Add, false, v.0, a.0),
+            ty,
+            ValueFact::Unknown,
+        );
+    }
+    work.blocks[bb.index()].term = Terminator::Return(Some(v));
+    let mut funcs = FxHashMap::default();
+    let syms: Vec<_> = (0..3).map(|i| format!("caller{i}")).collect();
+    for (i, s) in syms.iter().enumerate() {
+        let mut f = Function::new(s, test_abi(0, true), ty, types.clone());
+        let entry = f.new_block();
+        let cold = f.new_block();
+        f.blocks[entry.index()].term = Terminator::Goto(JumpTarget {
+            block: cold,
+            args: RangeU32::EMPTY,
+        });
+        f.blocks[cold.index()].is_cold = true;
+        let args = [9, 33, i as u64].map(|x| emit_const(&mut f, cold, x, ty).0);
+        let (a, b) = f.push_extra(&args);
+        let c = f.add_callee(CalleeDecl {
+            symbol: work.symbol.clone(),
+            abi: work.abi.clone(),
+            calling_conv: CallingConv::SysV,
+            atomic_kind: None,
+        });
+        let v = f.append_inst(
+            cold,
+            InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c.0, a, b),
+            ty,
+            ValueFact::Unknown,
+        );
+        f.blocks[cold.index()].term = Terminator::Return(Some(v));
+        f.recompute_uses();
+        funcs.insert(s.clone(), LirFunction::try_seal(f).unwrap());
+    }
+    let helpers = outline_cold_call_args(&mut funcs, &syms).unwrap();
+    assert_eq!(helpers.len(), 1);
+    let helper = &helpers[0];
+    assert_eq!(helper.param_values.len(), 1);
+    let callees = [
+        (work.symbol.clone(), &work),
+        (helper.symbol.clone(), helper.as_data()),
+    ]
+    .into_iter()
+    .collect();
+    for (i, s) in syms.iter().enumerate() {
+        assert_eq!(
+            eval_function(&funcs[s], &[], &callees).unwrap().value,
+            EvalValue::Scalar(42 + i as u64)
+        );
+    }
+}
