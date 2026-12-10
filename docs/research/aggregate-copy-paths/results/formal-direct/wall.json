@@ -1,0 +1,6202 @@
+{
+ "holdout:unicode-segmentation:graphemes-rev": [
+  {
+   "base": {
+    "wall_ns": 75457818
+   },
+   "llvm": {
+    "wall_ns": 50497077
+   },
+   "direct": {
+    "wall_ns": 75958209
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 74517046
+   },
+   "direct": {
+    "wall_ns": 77758673
+   },
+   "llvm": {
+    "wall_ns": 55635010
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 52699473
+   },
+   "direct": {
+    "wall_ns": 80645617
+   },
+   "base": {
+    "wall_ns": 75749957
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 80305967
+   },
+   "base": {
+    "wall_ns": 69507837
+   },
+   "llvm": {
+    "wall_ns": 54486375
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 78208388
+   },
+   "base": {
+    "wall_ns": 76138191
+   },
+   "llvm": {
+    "wall_ns": 47102551
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 55075480
+   },
+   "direct": {
+    "wall_ns": 79098554
+   },
+   "base": {
+    "wall_ns": 75765380
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 69852624
+   },
+   "direct": {
+    "wall_ns": 70236181
+   },
+   "llvm": {
+    "wall_ns": 44425032
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 66453911
+   },
+   "llvm": {
+    "wall_ns": 49267341
+   },
+   "direct": {
+    "wall_ns": 72740409
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 42785921
+   },
+   "base": {
+    "wall_ns": 64044705
+   },
+   "direct": {
+    "wall_ns": 60393042
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 48830266
+   },
+   "base": {
+    "wall_ns": 61682589
+   },
+   "direct": {
+    "wall_ns": 76444080
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 69678122
+   },
+   "direct": {
+    "wall_ns": 72098034
+   },
+   "llvm": {
+    "wall_ns": 51482176
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 69579372
+   },
+   "base": {
+    "wall_ns": 69944642
+   },
+   "llvm": {
+    "wall_ns": 50172540
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 51461095
+   },
+   "base": {
+    "wall_ns": 76015886
+   },
+   "direct": {
+    "wall_ns": 76789568
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 70314758
+   },
+   "llvm": {
+    "wall_ns": 44822568
+   },
+   "base": {
+    "wall_ns": 54588418
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 62985876
+   },
+   "llvm": {
+    "wall_ns": 44148215
+   },
+   "direct": {
+    "wall_ns": 69863650
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 72755312
+   },
+   "llvm": {
+    "wall_ns": 50705459
+   },
+   "base": {
+    "wall_ns": 69462218
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 72213839
+   },
+   "llvm": {
+    "wall_ns": 49944376
+   },
+   "base": {
+    "wall_ns": 67901365
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 47157113
+   },
+   "direct": {
+    "wall_ns": 61607756
+   },
+   "base": {
+    "wall_ns": 72552026
+   }
+  }
+ ],
+ "holdout:base64:decode": [
+  {
+   "base": {
+    "wall_ns": 50549776
+   },
+   "llvm": {
+    "wall_ns": 36215927
+   },
+   "direct": {
+    "wall_ns": 50871489
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 47861050
+   },
+   "direct": {
+    "wall_ns": 51608987
+   },
+   "llvm": {
+    "wall_ns": 36255168
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35143579
+   },
+   "direct": {
+    "wall_ns": 47990944
+   },
+   "base": {
+    "wall_ns": 50491208
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 50969477
+   },
+   "base": {
+    "wall_ns": 50961605
+   },
+   "llvm": {
+    "wall_ns": 35895307
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 51946163
+   },
+   "base": {
+    "wall_ns": 50775705
+   },
+   "llvm": {
+    "wall_ns": 36118091
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 36124180
+   },
+   "direct": {
+    "wall_ns": 49929424
+   },
+   "base": {
+    "wall_ns": 50705791
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 50486080
+   },
+   "direct": {
+    "wall_ns": 51068205
+   },
+   "llvm": {
+    "wall_ns": 33647312
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 48947030
+   },
+   "llvm": {
+    "wall_ns": 31936884
+   },
+   "direct": {
+    "wall_ns": 53069749
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 32160539
+   },
+   "base": {
+    "wall_ns": 53653466
+   },
+   "direct": {
+    "wall_ns": 52551020
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 34127513
+   },
+   "base": {
+    "wall_ns": 46336080
+   },
+   "direct": {
+    "wall_ns": 48677296
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 48358917
+   },
+   "direct": {
+    "wall_ns": 49184165
+   },
+   "llvm": {
+    "wall_ns": 36494797
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 52441196
+   },
+   "base": {
+    "wall_ns": 50268173
+   },
+   "llvm": {
+    "wall_ns": 36584460
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 36361696
+   },
+   "base": {
+    "wall_ns": 53172675
+   },
+   "direct": {
+    "wall_ns": 53775769
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 53303640
+   },
+   "llvm": {
+    "wall_ns": 38069601
+   },
+   "base": {
+    "wall_ns": 52904411
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 53210260
+   },
+   "llvm": {
+    "wall_ns": 37540776
+   },
+   "direct": {
+    "wall_ns": 83303115
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 48232017
+   },
+   "llvm": {
+    "wall_ns": 27574155
+   },
+   "base": {
+    "wall_ns": 34840273
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 33249524
+   },
+   "llvm": {
+    "wall_ns": 22856072
+   },
+   "base": {
+    "wall_ns": 35427185
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 23322042
+   },
+   "direct": {
+    "wall_ns": 35462948
+   },
+   "base": {
+    "wall_ns": 47742701
+   }
+  }
+ ],
+ "primary:semver": [
+  {
+   "base": {
+    "wall_ns": 20575999
+   },
+   "llvm": {
+    "wall_ns": 16125599
+   },
+   "direct": {
+    "wall_ns": 26819001
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 27738221
+   },
+   "direct": {
+    "wall_ns": 27418160
+   },
+   "llvm": {
+    "wall_ns": 16465779
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 16352770
+   },
+   "direct": {
+    "wall_ns": 27352392
+   },
+   "base": {
+    "wall_ns": 27770700
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 26872712
+   },
+   "base": {
+    "wall_ns": 27788457
+   },
+   "llvm": {
+    "wall_ns": 16328812
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 26822025
+   },
+   "base": {
+    "wall_ns": 28352975
+   },
+   "llvm": {
+    "wall_ns": 13818165
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 10412231
+   },
+   "direct": {
+    "wall_ns": 18989157
+   },
+   "base": {
+    "wall_ns": 22558716
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 25975745
+   },
+   "direct": {
+    "wall_ns": 25527411
+   },
+   "llvm": {
+    "wall_ns": 16025637
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 26022094
+   },
+   "llvm": {
+    "wall_ns": 16138158
+   },
+   "direct": {
+    "wall_ns": 26606893
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 16331918
+   },
+   "base": {
+    "wall_ns": 27492171
+   },
+   "direct": {
+    "wall_ns": 26909707
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 16421612
+   },
+   "base": {
+    "wall_ns": 27410079
+   },
+   "direct": {
+    "wall_ns": 27165912
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 21268599
+   },
+   "direct": {
+    "wall_ns": 20490470
+   },
+   "llvm": {
+    "wall_ns": 10622627
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 20584481
+   },
+   "base": {
+    "wall_ns": 20774716
+   },
+   "llvm": {
+    "wall_ns": 10263577
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 11679694
+   },
+   "base": {
+    "wall_ns": 24543745
+   },
+   "direct": {
+    "wall_ns": 22317603
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 24829424
+   },
+   "llvm": {
+    "wall_ns": 13741950
+   },
+   "base": {
+    "wall_ns": 22113487
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 23583573
+   },
+   "llvm": {
+    "wall_ns": 14678816
+   },
+   "direct": {
+    "wall_ns": 25694903
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 25996126
+   },
+   "llvm": {
+    "wall_ns": 15358297
+   },
+   "base": {
+    "wall_ns": 26831321
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 24616224
+   },
+   "llvm": {
+    "wall_ns": 13984643
+   },
+   "base": {
+    "wall_ns": 25065969
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 14307609
+   },
+   "direct": {
+    "wall_ns": 24914222
+   },
+   "base": {
+    "wall_ns": 26231339
+   }
+  }
+ ],
+ "primary:serde_json": [
+  {
+   "base": {
+    "wall_ns": 24940822
+   },
+   "llvm": {
+    "wall_ns": 15642572
+   },
+   "direct": {
+    "wall_ns": 24633179
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 24811958
+   },
+   "direct": {
+    "wall_ns": 25163126
+   },
+   "llvm": {
+    "wall_ns": 15774731
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 15749413
+   },
+   "direct": {
+    "wall_ns": 25038419
+   },
+   "base": {
+    "wall_ns": 25160171
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 24954332
+   },
+   "base": {
+    "wall_ns": 25550577
+   },
+   "llvm": {
+    "wall_ns": 15673950
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 24666030
+   },
+   "base": {
+    "wall_ns": 25010446
+   },
+   "llvm": {
+    "wall_ns": 15976085
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 15697385
+   },
+   "direct": {
+    "wall_ns": 25087521
+   },
+   "base": {
+    "wall_ns": 25188193
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 25279230
+   },
+   "direct": {
+    "wall_ns": 25233130
+   },
+   "llvm": {
+    "wall_ns": 16082482
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 24090995
+   },
+   "llvm": {
+    "wall_ns": 14805196
+   },
+   "direct": {
+    "wall_ns": 23947901
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 15880269
+   },
+   "base": {
+    "wall_ns": 25296095
+   },
+   "direct": {
+    "wall_ns": 24914181
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 15703835
+   },
+   "base": {
+    "wall_ns": 25232559
+   },
+   "direct": {
+    "wall_ns": 25062414
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 25181223
+   },
+   "direct": {
+    "wall_ns": 25079640
+   },
+   "llvm": {
+    "wall_ns": 15697055
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 25468413
+   },
+   "base": {
+    "wall_ns": 25042945
+   },
+   "llvm": {
+    "wall_ns": 15651796
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 15608141
+   },
+   "base": {
+    "wall_ns": 25620822
+   },
+   "direct": {
+    "wall_ns": 24806820
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 25012700
+   },
+   "llvm": {
+    "wall_ns": 15691456
+   },
+   "base": {
+    "wall_ns": 24985078
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 25029895
+   },
+   "llvm": {
+    "wall_ns": 15916124
+   },
+   "direct": {
+    "wall_ns": 24936956
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 24649423
+   },
+   "llvm": {
+    "wall_ns": 15753120
+   },
+   "base": {
+    "wall_ns": 25085589
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 24948033
+   },
+   "llvm": {
+    "wall_ns": 15686589
+   },
+   "base": {
+    "wall_ns": 24828143
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 15437105
+   },
+   "direct": {
+    "wall_ns": 23341300
+   },
+   "base": {
+    "wall_ns": 23805116
+   }
+  }
+ ],
+ "primary:adler2": [
+  {
+   "base": {
+    "wall_ns": 21496229
+   },
+   "llvm": {
+    "wall_ns": 30740939
+   },
+   "direct": {
+    "wall_ns": 21474949
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 20936269
+   },
+   "direct": {
+    "wall_ns": 21196169
+   },
+   "llvm": {
+    "wall_ns": 31147690
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 30654909
+   },
+   "direct": {
+    "wall_ns": 21313126
+   },
+   "base": {
+    "wall_ns": 21262089
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 21100287
+   },
+   "base": {
+    "wall_ns": 21234407
+   },
+   "llvm": {
+    "wall_ns": 31150774
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 21459245
+   },
+   "base": {
+    "wall_ns": 21498434
+   },
+   "llvm": {
+    "wall_ns": 30988842
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 30737985
+   },
+   "direct": {
+    "wall_ns": 21842531
+   },
+   "base": {
+    "wall_ns": 21606415
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 21414057
+   },
+   "direct": {
+    "wall_ns": 21402170
+   },
+   "llvm": {
+    "wall_ns": 30624865
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 20538423
+   },
+   "llvm": {
+    "wall_ns": 28652634
+   },
+   "direct": {
+    "wall_ns": 20553876
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 30262851
+   },
+   "base": {
+    "wall_ns": 23361191
+   },
+   "direct": {
+    "wall_ns": 21253777
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 30947248
+   },
+   "base": {
+    "wall_ns": 20989229
+   },
+   "direct": {
+    "wall_ns": 21165092
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 21227477
+   },
+   "direct": {
+    "wall_ns": 21243441
+   },
+   "llvm": {
+    "wall_ns": 30863923
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 21340997
+   },
+   "base": {
+    "wall_ns": 21312834
+   },
+   "llvm": {
+    "wall_ns": 31967761
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 33323406
+   },
+   "base": {
+    "wall_ns": 20705453
+   },
+   "direct": {
+    "wall_ns": 17514514
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 17190717
+   },
+   "llvm": {
+    "wall_ns": 28953806
+   },
+   "base": {
+    "wall_ns": 17952941
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 15218476
+   },
+   "llvm": {
+    "wall_ns": 25924779
+   },
+   "direct": {
+    "wall_ns": 17369435
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 19272592
+   },
+   "llvm": {
+    "wall_ns": 24478337
+   },
+   "base": {
+    "wall_ns": 15159889
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 15006807
+   },
+   "llvm": {
+    "wall_ns": 25200321
+   },
+   "base": {
+    "wall_ns": 18607273
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 24910286
+   },
+   "direct": {
+    "wall_ns": 16261161
+   },
+   "base": {
+    "wall_ns": 19500415
+   }
+  }
+ ],
+ "primary:base64": [
+  {
+   "base": {
+    "wall_ns": 22849273
+   },
+   "llvm": {
+    "wall_ns": 16194380
+   },
+   "direct": {
+    "wall_ns": 22939277
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 23060839
+   },
+   "direct": {
+    "wall_ns": 22897073
+   },
+   "llvm": {
+    "wall_ns": 16156354
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 16147331
+   },
+   "direct": {
+    "wall_ns": 23114640
+   },
+   "base": {
+    "wall_ns": 23233019
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 22963343
+   },
+   "base": {
+    "wall_ns": 23103154
+   },
+   "llvm": {
+    "wall_ns": 16410715
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 23434661
+   },
+   "base": {
+    "wall_ns": 23156763
+   },
+   "llvm": {
+    "wall_ns": 16344307
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 16535383
+   },
+   "direct": {
+    "wall_ns": 23252327
+   },
+   "base": {
+    "wall_ns": 23235392
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 23112777
+   },
+   "direct": {
+    "wall_ns": 20494457
+   },
+   "llvm": {
+    "wall_ns": 14462060
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 22104544
+   },
+   "llvm": {
+    "wall_ns": 15662072
+   },
+   "direct": {
+    "wall_ns": 21202850
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 13264583
+   },
+   "base": {
+    "wall_ns": 21651683
+   },
+   "direct": {
+    "wall_ns": 19715098
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 11901377
+   },
+   "base": {
+    "wall_ns": 18212140
+   },
+   "direct": {
+    "wall_ns": 19982427
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 18778190
+   },
+   "direct": {
+    "wall_ns": 19196118
+   },
+   "llvm": {
+    "wall_ns": 16828453
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 21622299
+   },
+   "base": {
+    "wall_ns": 19837781
+   },
+   "llvm": {
+    "wall_ns": 16367341
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 16247392
+   },
+   "base": {
+    "wall_ns": 21863532
+   },
+   "direct": {
+    "wall_ns": 21285484
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 21136230
+   },
+   "llvm": {
+    "wall_ns": 16449764
+   },
+   "base": {
+    "wall_ns": 20284442
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 19896920
+   },
+   "llvm": {
+    "wall_ns": 11760265
+   },
+   "direct": {
+    "wall_ns": 18208555
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 21260196
+   },
+   "llvm": {
+    "wall_ns": 14775451
+   },
+   "base": {
+    "wall_ns": 20430470
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 21795851
+   },
+   "llvm": {
+    "wall_ns": 11912203
+   },
+   "base": {
+    "wall_ns": 20277501
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 16250745
+   },
+   "direct": {
+    "wall_ns": 21379544
+   },
+   "base": {
+    "wall_ns": 17946932
+   }
+  }
+ ],
+ "primary:crc32fast": [
+  {
+   "base": {
+    "wall_ns": 5121018
+   },
+   "llvm": {
+    "wall_ns": 4791343
+   },
+   "direct": {
+    "wall_ns": 5188338
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5282730
+   },
+   "direct": {
+    "wall_ns": 5074487
+   },
+   "llvm": {
+    "wall_ns": 4981428
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4840226
+   },
+   "direct": {
+    "wall_ns": 5516682
+   },
+   "base": {
+    "wall_ns": 5531514
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 5122500
+   },
+   "base": {
+    "wall_ns": 5337493
+   },
+   "llvm": {
+    "wall_ns": 4805083
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 5311073
+   },
+   "base": {
+    "wall_ns": 5611966
+   },
+   "llvm": {
+    "wall_ns": 4847367
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4911713
+   },
+   "direct": {
+    "wall_ns": 5507017
+   },
+   "base": {
+    "wall_ns": 5202641
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5241107
+   },
+   "direct": {
+    "wall_ns": 5239365
+   },
+   "llvm": {
+    "wall_ns": 4635148
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5181909
+   },
+   "llvm": {
+    "wall_ns": 4591052
+   },
+   "direct": {
+    "wall_ns": 5202510
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4608499
+   },
+   "base": {
+    "wall_ns": 4976861
+   },
+   "direct": {
+    "wall_ns": 5123541
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4402440
+   },
+   "base": {
+    "wall_ns": 4767317
+   },
+   "direct": {
+    "wall_ns": 4924693
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 4793426
+   },
+   "direct": {
+    "wall_ns": 4895609
+   },
+   "llvm": {
+    "wall_ns": 4373707
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 4825875
+   },
+   "base": {
+    "wall_ns": 5080386
+   },
+   "llvm": {
+    "wall_ns": 4466516
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4574939
+   },
+   "base": {
+    "wall_ns": 4745795
+   },
+   "direct": {
+    "wall_ns": 4853186
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 4886015
+   },
+   "llvm": {
+    "wall_ns": 4906676
+   },
+   "base": {
+    "wall_ns": 4905675
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5216611
+   },
+   "llvm": {
+    "wall_ns": 4600156
+   },
+   "direct": {
+    "wall_ns": 5144513
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 5113327
+   },
+   "llvm": {
+    "wall_ns": 4657963
+   },
+   "base": {
+    "wall_ns": 5170962
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 5244283
+   },
+   "llvm": {
+    "wall_ns": 4728268
+   },
+   "base": {
+    "wall_ns": 5137372
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4585274
+   },
+   "direct": {
+    "wall_ns": 5269611
+   },
+   "base": {
+    "wall_ns": 5064903
+   }
+  }
+ ],
+ "primary:fastrand": [
+  {
+   "base": {
+    "wall_ns": 6228391
+   },
+   "llvm": {
+    "wall_ns": 5155178
+   },
+   "direct": {
+    "wall_ns": 5575511
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5492465
+   },
+   "direct": {
+    "wall_ns": 6141350
+   },
+   "llvm": {
+    "wall_ns": 4075237
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4198323
+   },
+   "direct": {
+    "wall_ns": 5443612
+   },
+   "base": {
+    "wall_ns": 5042981
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 4904202
+   },
+   "base": {
+    "wall_ns": 5015720
+   },
+   "llvm": {
+    "wall_ns": 4003660
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 5059626
+   },
+   "base": {
+    "wall_ns": 5411084
+   },
+   "llvm": {
+    "wall_ns": 4409941
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4306093
+   },
+   "direct": {
+    "wall_ns": 5330994
+   },
+   "base": {
+    "wall_ns": 6177113
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5296382
+   },
+   "direct": {
+    "wall_ns": 4979215
+   },
+   "llvm": {
+    "wall_ns": 4120496
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5146627
+   },
+   "llvm": {
+    "wall_ns": 3993695
+   },
+   "direct": {
+    "wall_ns": 5544954
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 4533786
+   },
+   "base": {
+    "wall_ns": 6014780
+   },
+   "direct": {
+    "wall_ns": 5828389
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5088409
+   },
+   "base": {
+    "wall_ns": 6265696
+   },
+   "direct": {
+    "wall_ns": 5119666
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5223902
+   },
+   "direct": {
+    "wall_ns": 5863523
+   },
+   "llvm": {
+    "wall_ns": 5294558
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 6078024
+   },
+   "base": {
+    "wall_ns": 4887987
+   },
+   "llvm": {
+    "wall_ns": 4960718
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5063201
+   },
+   "base": {
+    "wall_ns": 5993668
+   },
+   "direct": {
+    "wall_ns": 6159086
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 6031524
+   },
+   "llvm": {
+    "wall_ns": 5112985
+   },
+   "base": {
+    "wall_ns": 5937373
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 5935240
+   },
+   "llvm": {
+    "wall_ns": 5165756
+   },
+   "direct": {
+    "wall_ns": 6075972
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 6014199
+   },
+   "llvm": {
+    "wall_ns": 5254858
+   },
+   "base": {
+    "wall_ns": 5899486
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 6068350
+   },
+   "llvm": {
+    "wall_ns": 5191784
+   },
+   "base": {
+    "wall_ns": 6101570
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5106897
+   },
+   "direct": {
+    "wall_ns": 6122551
+   },
+   "base": {
+    "wall_ns": 6125356
+   }
+  }
+ ],
+ "primary:flate2": [
+  {
+   "base": {
+    "wall_ns": 22919407
+   },
+   "llvm": {
+    "wall_ns": 25648434
+   },
+   "direct": {
+    "wall_ns": 27337299
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 27340544
+   },
+   "direct": {
+    "wall_ns": 26644038
+   },
+   "llvm": {
+    "wall_ns": 25318839
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 25941603
+   },
+   "direct": {
+    "wall_ns": 27353754
+   },
+   "base": {
+    "wall_ns": 24561382
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 24879980
+   },
+   "base": {
+    "wall_ns": 18723117
+   },
+   "llvm": {
+    "wall_ns": 18197819
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 25226952
+   },
+   "base": {
+    "wall_ns": 22570893
+   },
+   "llvm": {
+    "wall_ns": 21219706
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 21974448
+   },
+   "direct": {
+    "wall_ns": 25304227
+   },
+   "base": {
+    "wall_ns": 22625215
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 20745713
+   },
+   "direct": {
+    "wall_ns": 19376118
+   },
+   "llvm": {
+    "wall_ns": 23040839
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 24468973
+   },
+   "llvm": {
+    "wall_ns": 22446788
+   },
+   "direct": {
+    "wall_ns": 24514381
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 24539560
+   },
+   "base": {
+    "wall_ns": 25093331
+   },
+   "direct": {
+    "wall_ns": 25298528
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 19821607
+   },
+   "base": {
+    "wall_ns": 21894357
+   },
+   "direct": {
+    "wall_ns": 23835152
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 21376621
+   },
+   "direct": {
+    "wall_ns": 23583634
+   },
+   "llvm": {
+    "wall_ns": 21350302
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 22090402
+   },
+   "base": {
+    "wall_ns": 21793497
+   },
+   "llvm": {
+    "wall_ns": 17753701
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 18170327
+   },
+   "base": {
+    "wall_ns": 19929419
+   },
+   "direct": {
+    "wall_ns": 19651231
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 20348949
+   },
+   "llvm": {
+    "wall_ns": 21406917
+   },
+   "base": {
+    "wall_ns": 22482161
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 23572016
+   },
+   "llvm": {
+    "wall_ns": 24957907
+   },
+   "direct": {
+    "wall_ns": 25504828
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 25465870
+   },
+   "llvm": {
+    "wall_ns": 25971718
+   },
+   "base": {
+    "wall_ns": 25473482
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 25507992
+   },
+   "llvm": {
+    "wall_ns": 26218230
+   },
+   "base": {
+    "wall_ns": 25433622
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 25358238
+   },
+   "direct": {
+    "wall_ns": 25566481
+   },
+   "base": {
+    "wall_ns": 25516325
+   }
+  }
+ ],
+ "primary:hashbrown": [
+  {
+   "base": {
+    "wall_ns": 7310185
+   },
+   "llvm": {
+    "wall_ns": 5705344
+   },
+   "direct": {
+    "wall_ns": 7248392
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7295903
+   },
+   "direct": {
+    "wall_ns": 7379137
+   },
+   "llvm": {
+    "wall_ns": 5658795
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5528009
+   },
+   "direct": {
+    "wall_ns": 7239007
+   },
+   "base": {
+    "wall_ns": 7430405
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7294881
+   },
+   "base": {
+    "wall_ns": 7331255
+   },
+   "llvm": {
+    "wall_ns": 5627338
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7359358
+   },
+   "base": {
+    "wall_ns": 7373550
+   },
+   "llvm": {
+    "wall_ns": 5724464
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5600927
+   },
+   "direct": {
+    "wall_ns": 7349934
+   },
+   "base": {
+    "wall_ns": 7329593
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7459908
+   },
+   "direct": {
+    "wall_ns": 7355683
+   },
+   "llvm": {
+    "wall_ns": 5640468
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7209082
+   },
+   "llvm": {
+    "wall_ns": 5200658
+   },
+   "direct": {
+    "wall_ns": 6839508
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5239045
+   },
+   "base": {
+    "wall_ns": 6852016
+   },
+   "direct": {
+    "wall_ns": 6724365
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5188199
+   },
+   "base": {
+    "wall_ns": 7028492
+   },
+   "direct": {
+    "wall_ns": 7178787
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7235833
+   },
+   "direct": {
+    "wall_ns": 6655312
+   },
+   "llvm": {
+    "wall_ns": 5182339
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 6599688
+   },
+   "base": {
+    "wall_ns": 6802421
+   },
+   "llvm": {
+    "wall_ns": 5148459
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5082510
+   },
+   "base": {
+    "wall_ns": 6920650
+   },
+   "direct": {
+    "wall_ns": 7054130
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 6994470
+   },
+   "llvm": {
+    "wall_ns": 5420618
+   },
+   "base": {
+    "wall_ns": 7175672
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7375421
+   },
+   "llvm": {
+    "wall_ns": 5756732
+   },
+   "direct": {
+    "wall_ns": 7428101
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7445018
+   },
+   "llvm": {
+    "wall_ns": 5903082
+   },
+   "base": {
+    "wall_ns": 7346189
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7429824
+   },
+   "llvm": {
+    "wall_ns": 5919867
+   },
+   "base": {
+    "wall_ns": 7508653
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5652655
+   },
+   "direct": {
+    "wall_ns": 7451015
+   },
+   "base": {
+    "wall_ns": 7412437
+   }
+  }
+ ],
+ "primary:httparse": [
+  {
+   "base": {
+    "wall_ns": 27425472
+   },
+   "llvm": {
+    "wall_ns": 17382304
+   },
+   "direct": {
+    "wall_ns": 22131415
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 22085465
+   },
+   "direct": {
+    "wall_ns": 22299707
+   },
+   "llvm": {
+    "wall_ns": 14937974
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 17298319
+   },
+   "direct": {
+    "wall_ns": 26027313
+   },
+   "base": {
+    "wall_ns": 26938150
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 23670835
+   },
+   "base": {
+    "wall_ns": 24805870
+   },
+   "llvm": {
+    "wall_ns": 15935192
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 19037630
+   },
+   "base": {
+    "wall_ns": 23193128
+   },
+   "llvm": {
+    "wall_ns": 16491877
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 17076326
+   },
+   "direct": {
+    "wall_ns": 28723360
+   },
+   "base": {
+    "wall_ns": 27416078
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 27887515
+   },
+   "direct": {
+    "wall_ns": 28924021
+   },
+   "llvm": {
+    "wall_ns": 17663767
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 29400526
+   },
+   "llvm": {
+    "wall_ns": 17812931
+   },
+   "direct": {
+    "wall_ns": 29439094
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 17833762
+   },
+   "base": {
+    "wall_ns": 29253676
+   },
+   "direct": {
+    "wall_ns": 29295590
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 17936637
+   },
+   "base": {
+    "wall_ns": 24956345
+   },
+   "direct": {
+    "wall_ns": 19215787
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 21141458
+   },
+   "direct": {
+    "wall_ns": 28878102
+   },
+   "llvm": {
+    "wall_ns": 17484918
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 27962387
+   },
+   "base": {
+    "wall_ns": 27879634
+   },
+   "llvm": {
+    "wall_ns": 17331579
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 17934734
+   },
+   "base": {
+    "wall_ns": 27882477
+   },
+   "direct": {
+    "wall_ns": 27803529
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 27803078
+   },
+   "llvm": {
+    "wall_ns": 17511378
+   },
+   "base": {
+    "wall_ns": 27891692
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 28223068
+   },
+   "llvm": {
+    "wall_ns": 17484647
+   },
+   "direct": {
+    "wall_ns": 26748836
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 28872825
+   },
+   "llvm": {
+    "wall_ns": 17008734
+   },
+   "base": {
+    "wall_ns": 27944991
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 28066795
+   },
+   "llvm": {
+    "wall_ns": 17406029
+   },
+   "base": {
+    "wall_ns": 28040916
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 17315584
+   },
+   "direct": {
+    "wall_ns": 27824680
+   },
+   "base": {
+    "wall_ns": 28085922
+   }
+  }
+ ],
+ "primary:itoa": [
+  {
+   "base": {
+    "wall_ns": 8030185
+   },
+   "llvm": {
+    "wall_ns": 6507048
+   },
+   "direct": {
+    "wall_ns": 8214090
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 8361603
+   },
+   "direct": {
+    "wall_ns": 8092778
+   },
+   "llvm": {
+    "wall_ns": 6397143
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6322151
+   },
+   "direct": {
+    "wall_ns": 8039930
+   },
+   "base": {
+    "wall_ns": 8259439
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 8103285
+   },
+   "base": {
+    "wall_ns": 8212309
+   },
+   "llvm": {
+    "wall_ns": 6558696
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 8068662
+   },
+   "base": {
+    "wall_ns": 8224606
+   },
+   "llvm": {
+    "wall_ns": 6509492
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6403953
+   },
+   "direct": {
+    "wall_ns": 8219369
+   },
+   "base": {
+    "wall_ns": 8176485
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 8097977
+   },
+   "direct": {
+    "wall_ns": 8107181
+   },
+   "llvm": {
+    "wall_ns": 6406437
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 8000400
+   },
+   "llvm": {
+    "wall_ns": 6460999
+   },
+   "direct": {
+    "wall_ns": 8126489
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6405957
+   },
+   "base": {
+    "wall_ns": 8089704
+   },
+   "direct": {
+    "wall_ns": 8215253
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6365295
+   },
+   "base": {
+    "wall_ns": 8090946
+   },
+   "direct": {
+    "wall_ns": 8173881
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 8374742
+   },
+   "direct": {
+    "wall_ns": 8122073
+   },
+   "llvm": {
+    "wall_ns": 6460569
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 8207411
+   },
+   "base": {
+    "wall_ns": 8087059
+   },
+   "llvm": {
+    "wall_ns": 6345095
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6425285
+   },
+   "base": {
+    "wall_ns": 8011728
+   },
+   "direct": {
+    "wall_ns": 8112659
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 8231065
+   },
+   "llvm": {
+    "wall_ns": 6397484
+   },
+   "base": {
+    "wall_ns": 7915373
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 8089594
+   },
+   "llvm": {
+    "wall_ns": 6383393
+   },
+   "direct": {
+    "wall_ns": 7981912
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7963184
+   },
+   "llvm": {
+    "wall_ns": 6442551
+   },
+   "base": {
+    "wall_ns": 8069905
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 8085959
+   },
+   "llvm": {
+    "wall_ns": 6173698
+   },
+   "base": {
+    "wall_ns": 7690144
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 5909721
+   },
+   "direct": {
+    "wall_ns": 7520209
+   },
+   "base": {
+    "wall_ns": 7538637
+   }
+  }
+ ],
+ "primary:memchr": [
+  {
+   "base": {
+    "wall_ns": 9563126
+   },
+   "llvm": {
+    "wall_ns": 8562153
+   },
+   "direct": {
+    "wall_ns": 9340432
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 9157177
+   },
+   "direct": {
+    "wall_ns": 9346401
+   },
+   "llvm": {
+    "wall_ns": 7711175
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 7788883
+   },
+   "direct": {
+    "wall_ns": 9482235
+   },
+   "base": {
+    "wall_ns": 9545080
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 9887223
+   },
+   "base": {
+    "wall_ns": 9844729
+   },
+   "llvm": {
+    "wall_ns": 8411918
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 9867643
+   },
+   "base": {
+    "wall_ns": 10115706
+   },
+   "llvm": {
+    "wall_ns": 8488143
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 8383706
+   },
+   "direct": {
+    "wall_ns": 9759321
+   },
+   "base": {
+    "wall_ns": 9953071
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 9667812
+   },
+   "direct": {
+    "wall_ns": 10133313
+   },
+   "llvm": {
+    "wall_ns": 8395784
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 9998621
+   },
+   "llvm": {
+    "wall_ns": 8430786
+   },
+   "direct": {
+    "wall_ns": 9939451
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 8610167
+   },
+   "base": {
+    "wall_ns": 9827533
+   },
+   "direct": {
+    "wall_ns": 9961814
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 8432088
+   },
+   "base": {
+    "wall_ns": 9943237
+   },
+   "direct": {
+    "wall_ns": 9858399
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 9946673
+   },
+   "direct": {
+    "wall_ns": 10001654
+   },
+   "llvm": {
+    "wall_ns": 8611618
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 9997138
+   },
+   "base": {
+    "wall_ns": 9867924
+   },
+   "llvm": {
+    "wall_ns": 8319470
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 8477516
+   },
+   "base": {
+    "wall_ns": 9931340
+   },
+   "direct": {
+    "wall_ns": 9908185
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 9936938
+   },
+   "llvm": {
+    "wall_ns": 8372759
+   },
+   "base": {
+    "wall_ns": 9986301
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 9817047
+   },
+   "llvm": {
+    "wall_ns": 8481643
+   },
+   "direct": {
+    "wall_ns": 9980063
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 10196537
+   },
+   "llvm": {
+    "wall_ns": 8358236
+   },
+   "base": {
+    "wall_ns": 9954463
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 9897007
+   },
+   "llvm": {
+    "wall_ns": 7655692
+   },
+   "base": {
+    "wall_ns": 7731977
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 8150675
+   },
+   "direct": {
+    "wall_ns": 8627933
+   },
+   "base": {
+    "wall_ns": 8841473
+   }
+  }
+ ],
+ "primary:percent-encoding": [
+  {
+   "base": {
+    "wall_ns": 52758190
+   },
+   "llvm": {
+    "wall_ns": 45872456
+   },
+   "direct": {
+    "wall_ns": 56028712
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 57320830
+   },
+   "direct": {
+    "wall_ns": 45346124
+   },
+   "llvm": {
+    "wall_ns": 41039218
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 41755033
+   },
+   "direct": {
+    "wall_ns": 43622957
+   },
+   "base": {
+    "wall_ns": 45403920
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 53706464
+   },
+   "base": {
+    "wall_ns": 52062387
+   },
+   "llvm": {
+    "wall_ns": 48066358
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 59927134
+   },
+   "base": {
+    "wall_ns": 55140388
+   },
+   "llvm": {
+    "wall_ns": 46669201
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 47259236
+   },
+   "direct": {
+    "wall_ns": 58058629
+   },
+   "base": {
+    "wall_ns": 57330875
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 58433962
+   },
+   "direct": {
+    "wall_ns": 58367663
+   },
+   "llvm": {
+    "wall_ns": 48253489
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 58407442
+   },
+   "llvm": {
+    "wall_ns": 65341811
+   },
+   "direct": {
+    "wall_ns": 59285300
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 46780648
+   },
+   "base": {
+    "wall_ns": 55985416
+   },
+   "direct": {
+    "wall_ns": 58878900
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 47662360
+   },
+   "base": {
+    "wall_ns": 58360241
+   },
+   "direct": {
+    "wall_ns": 59013181
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 58355304
+   },
+   "direct": {
+    "wall_ns": 59105540
+   },
+   "llvm": {
+    "wall_ns": 47543032
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 58541253
+   },
+   "base": {
+    "wall_ns": 58199780
+   },
+   "llvm": {
+    "wall_ns": 47559057
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 46649531
+   },
+   "base": {
+    "wall_ns": 55063753
+   },
+   "direct": {
+    "wall_ns": 57709204
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 56918647
+   },
+   "llvm": {
+    "wall_ns": 47030793
+   },
+   "base": {
+    "wall_ns": 57379529
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 57156675
+   },
+   "llvm": {
+    "wall_ns": 47146448
+   },
+   "direct": {
+    "wall_ns": 57480500
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 57708764
+   },
+   "llvm": {
+    "wall_ns": 47607449
+   },
+   "base": {
+    "wall_ns": 57216153
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 56000529
+   },
+   "llvm": {
+    "wall_ns": 41897918
+   },
+   "base": {
+    "wall_ns": 56635281
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 47354660
+   },
+   "direct": {
+    "wall_ns": 58038478
+   },
+   "base": {
+    "wall_ns": 57555483
+   }
+  }
+ ],
+ "primary:ryu": [
+  {
+   "base": {
+    "wall_ns": 7538778
+   },
+   "llvm": {
+    "wall_ns": 6944826
+   },
+   "direct": {
+    "wall_ns": 7720309
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7641422
+   },
+   "direct": {
+    "wall_ns": 7607440
+   },
+   "llvm": {
+    "wall_ns": 6970895
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6873709
+   },
+   "direct": {
+    "wall_ns": 7560750
+   },
+   "base": {
+    "wall_ns": 7743085
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7689833
+   },
+   "base": {
+    "wall_ns": 7693760
+   },
+   "llvm": {
+    "wall_ns": 6935482
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7595742
+   },
+   "base": {
+    "wall_ns": 7529442
+   },
+   "llvm": {
+    "wall_ns": 6919758
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6704465
+   },
+   "direct": {
+    "wall_ns": 7588372
+   },
+   "base": {
+    "wall_ns": 7581092
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7715733
+   },
+   "direct": {
+    "wall_ns": 7573069
+   },
+   "llvm": {
+    "wall_ns": 6861651
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7665577
+   },
+   "llvm": {
+    "wall_ns": 6830214
+   },
+   "direct": {
+    "wall_ns": 7312677
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6568081
+   },
+   "base": {
+    "wall_ns": 7088521
+   },
+   "direct": {
+    "wall_ns": 7292858
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6911817
+   },
+   "base": {
+    "wall_ns": 7563585
+   },
+   "direct": {
+    "wall_ns": 7434561
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7670184
+   },
+   "direct": {
+    "wall_ns": 7618278
+   },
+   "llvm": {
+    "wall_ns": 6978287
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7573750
+   },
+   "base": {
+    "wall_ns": 7851618
+   },
+   "llvm": {
+    "wall_ns": 6958174
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6896424
+   },
+   "base": {
+    "wall_ns": 7476364
+   },
+   "direct": {
+    "wall_ns": 7572658
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7460169
+   },
+   "llvm": {
+    "wall_ns": 6739799
+   },
+   "base": {
+    "wall_ns": 7742915
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 7715062
+   },
+   "llvm": {
+    "wall_ns": 6876593
+   },
+   "direct": {
+    "wall_ns": 7544776
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7766350
+   },
+   "llvm": {
+    "wall_ns": 6752377
+   },
+   "base": {
+    "wall_ns": 7321531
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 7653209
+   },
+   "llvm": {
+    "wall_ns": 6761940
+   },
+   "base": {
+    "wall_ns": 7162542
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 6511946
+   },
+   "direct": {
+    "wall_ns": 7179598
+   },
+   "base": {
+    "wall_ns": 7200570
+   }
+  }
+ ],
+ "primary:shlex": [
+  {
+   "base": {
+    "wall_ns": 55626157
+   },
+   "llvm": {
+    "wall_ns": 43555497
+   },
+   "direct": {
+    "wall_ns": 54886977
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 55069791
+   },
+   "direct": {
+    "wall_ns": 54705896
+   },
+   "llvm": {
+    "wall_ns": 44072433
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 44029689
+   },
+   "direct": {
+    "wall_ns": 54610652
+   },
+   "base": {
+    "wall_ns": 54489270
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 52033724
+   },
+   "base": {
+    "wall_ns": 55056933
+   },
+   "llvm": {
+    "wall_ns": 44487575
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 53271422
+   },
+   "base": {
+    "wall_ns": 52260513
+   },
+   "llvm": {
+    "wall_ns": 43429287
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 42646953
+   },
+   "direct": {
+    "wall_ns": 54203101
+   },
+   "base": {
+    "wall_ns": 54324912
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 55804065
+   },
+   "direct": {
+    "wall_ns": 54270181
+   },
+   "llvm": {
+    "wall_ns": 43505079
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 55227058
+   },
+   "llvm": {
+    "wall_ns": 40620731
+   },
+   "direct": {
+    "wall_ns": 53207746
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 43270779
+   },
+   "base": {
+    "wall_ns": 54203170
+   },
+   "direct": {
+    "wall_ns": 54779796
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 43127384
+   },
+   "base": {
+    "wall_ns": 54124292
+   },
+   "direct": {
+    "wall_ns": 54052085
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 54020886
+   },
+   "direct": {
+    "wall_ns": 54813316
+   },
+   "llvm": {
+    "wall_ns": 44682248
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 55259757
+   },
+   "base": {
+    "wall_ns": 55424093
+   },
+   "llvm": {
+    "wall_ns": 41481613
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 42947343
+   },
+   "base": {
+    "wall_ns": 52405282
+   },
+   "direct": {
+    "wall_ns": 53222319
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 54250300
+   },
+   "llvm": {
+    "wall_ns": 44097369
+   },
+   "base": {
+    "wall_ns": 54317622
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 54499395
+   },
+   "llvm": {
+    "wall_ns": 43258669
+   },
+   "direct": {
+    "wall_ns": 54247929
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 52307093
+   },
+   "llvm": {
+    "wall_ns": 43810389
+   },
+   "base": {
+    "wall_ns": 55104494
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 52550600
+   },
+   "llvm": {
+    "wall_ns": 41660341
+   },
+   "base": {
+    "wall_ns": 55143122
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 43421575
+   },
+   "direct": {
+    "wall_ns": 55196442
+   },
+   "base": {
+    "wall_ns": 55457343
+   }
+  }
+ ],
+ "primary:unicode-segmentation": [
+  {
+   "base": {
+    "wall_ns": 144436961
+   },
+   "llvm": {
+    "wall_ns": 91308924
+   },
+   "direct": {
+    "wall_ns": 130083254
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 140532210
+   },
+   "direct": {
+    "wall_ns": 146217404
+   },
+   "llvm": {
+    "wall_ns": 85752273
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 92452431
+   },
+   "direct": {
+    "wall_ns": 147858637
+   },
+   "base": {
+    "wall_ns": 146270724
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 144447988
+   },
+   "base": {
+    "wall_ns": 143037100
+   },
+   "llvm": {
+    "wall_ns": 90188943
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 148422244
+   },
+   "base": {
+    "wall_ns": 136811073
+   },
+   "llvm": {
+    "wall_ns": 90180381
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 92141274
+   },
+   "direct": {
+    "wall_ns": 144139794
+   },
+   "base": {
+    "wall_ns": 144882399
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 144950572
+   },
+   "direct": {
+    "wall_ns": 146062572
+   },
+   "llvm": {
+    "wall_ns": 90025797
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 141356496
+   },
+   "llvm": {
+    "wall_ns": 108396537
+   },
+   "direct": {
+    "wall_ns": 144953667
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 89727681
+   },
+   "base": {
+    "wall_ns": 145287839
+   },
+   "direct": {
+    "wall_ns": 143424731
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 91748495
+   },
+   "base": {
+    "wall_ns": 146979507
+   },
+   "direct": {
+    "wall_ns": 140862765
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 145432796
+   },
+   "direct": {
+    "wall_ns": 147286568
+   },
+   "llvm": {
+    "wall_ns": 92403518
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 142297018
+   },
+   "base": {
+    "wall_ns": 138711615
+   },
+   "llvm": {
+    "wall_ns": 84787515
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 83862776
+   },
+   "base": {
+    "wall_ns": 136490611
+   },
+   "direct": {
+    "wall_ns": 138236403
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 139067710
+   },
+   "llvm": {
+    "wall_ns": 85432472
+   },
+   "base": {
+    "wall_ns": 141450637
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 139063004
+   },
+   "llvm": {
+    "wall_ns": 89351325
+   },
+   "direct": {
+    "wall_ns": 147044736
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 131052928
+   },
+   "llvm": {
+    "wall_ns": 79967028
+   },
+   "base": {
+    "wall_ns": 94705642
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 112403683
+   },
+   "llvm": {
+    "wall_ns": 77541957
+   },
+   "base": {
+    "wall_ns": 143358712
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 90352939
+   },
+   "direct": {
+    "wall_ns": 131512709
+   },
+   "base": {
+    "wall_ns": 121265877
+   }
+  }
+ ],
+ "holdout:semver:parse": [
+  {
+   "base": {
+    "wall_ns": 31311646
+   },
+   "llvm": {
+    "wall_ns": 15467190
+   },
+   "direct": {
+    "wall_ns": 22553628
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 23165616
+   },
+   "direct": {
+    "wall_ns": 22670964
+   },
+   "llvm": {
+    "wall_ns": 14807419
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 15928834
+   },
+   "direct": {
+    "wall_ns": 32537026
+   },
+   "base": {
+    "wall_ns": 25636998
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 23832999
+   },
+   "base": {
+    "wall_ns": 30350853
+   },
+   "llvm": {
+    "wall_ns": 19933575
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 33171067
+   },
+   "base": {
+    "wall_ns": 34108975
+   },
+   "llvm": {
+    "wall_ns": 21488229
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 21212804
+   },
+   "direct": {
+    "wall_ns": 36949530
+   },
+   "base": {
+    "wall_ns": 36683639
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 36713043
+   },
+   "direct": {
+    "wall_ns": 36087034
+   },
+   "llvm": {
+    "wall_ns": 20287966
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 37039575
+   },
+   "llvm": {
+    "wall_ns": 21688569
+   },
+   "direct": {
+    "wall_ns": 37088988
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 21159696
+   },
+   "base": {
+    "wall_ns": 36969358
+   },
+   "direct": {
+    "wall_ns": 36924412
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 21088007
+   },
+   "base": {
+    "wall_ns": 37068157
+   },
+   "direct": {
+    "wall_ns": 37014447
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 36912854
+   },
+   "direct": {
+    "wall_ns": 36957351
+   },
+   "llvm": {
+    "wall_ns": 21049881
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 37022278
+   },
+   "base": {
+    "wall_ns": 36785793
+   },
+   "llvm": {
+    "wall_ns": 21266676
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 21094397
+   },
+   "base": {
+    "wall_ns": 36532022
+   },
+   "direct": {
+    "wall_ns": 36151481
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 34883568
+   },
+   "llvm": {
+    "wall_ns": 20311792
+   },
+   "base": {
+    "wall_ns": 37100535
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 36937551
+   },
+   "llvm": {
+    "wall_ns": 21146084
+   },
+   "direct": {
+    "wall_ns": 36863670
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 36374096
+   },
+   "llvm": {
+    "wall_ns": 21183790
+   },
+   "base": {
+    "wall_ns": 36691722
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 36838503
+   },
+   "llvm": {
+    "wall_ns": 21642120
+   },
+   "base": {
+    "wall_ns": 36616599
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 22518755
+   },
+   "direct": {
+    "wall_ns": 37399125
+   },
+   "base": {
+    "wall_ns": 36383280
+   }
+  }
+ ],
+ "holdout:semver:req": [
+  {
+   "base": {
+    "wall_ns": 74436466
+   },
+   "llvm": {
+    "wall_ns": 34679471
+   },
+   "direct": {
+    "wall_ns": 73317816
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 75984980
+   },
+   "direct": {
+    "wall_ns": 70818725
+   },
+   "llvm": {
+    "wall_ns": 34443848
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 34732640
+   },
+   "direct": {
+    "wall_ns": 70999425
+   },
+   "base": {
+    "wall_ns": 75941605
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 70624964
+   },
+   "base": {
+    "wall_ns": 73062112
+   },
+   "llvm": {
+    "wall_ns": 34729977
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 70468398
+   },
+   "base": {
+    "wall_ns": 75815225
+   },
+   "llvm": {
+    "wall_ns": 34735776
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 34008164
+   },
+   "direct": {
+    "wall_ns": 70054767
+   },
+   "base": {
+    "wall_ns": 64359418
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 77371953
+   },
+   "direct": {
+    "wall_ns": 72790864
+   },
+   "llvm": {
+    "wall_ns": 35895227
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 76922026
+   },
+   "llvm": {
+    "wall_ns": 35712743
+   },
+   "direct": {
+    "wall_ns": 71438926
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 34351369
+   },
+   "base": {
+    "wall_ns": 76384720
+   },
+   "direct": {
+    "wall_ns": 70444623
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 34409896
+   },
+   "base": {
+    "wall_ns": 75907493
+   },
+   "direct": {
+    "wall_ns": 70679866
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 79107557
+   },
+   "direct": {
+    "wall_ns": 70403270
+   },
+   "llvm": {
+    "wall_ns": 37486194
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 73489904
+   },
+   "base": {
+    "wall_ns": 78756450
+   },
+   "llvm": {
+    "wall_ns": 35929408
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35248355
+   },
+   "base": {
+    "wall_ns": 75171209
+   },
+   "direct": {
+    "wall_ns": 53888329
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 65757056
+   },
+   "llvm": {
+    "wall_ns": 26108395
+   },
+   "base": {
+    "wall_ns": 64413968
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 70136981
+   },
+   "llvm": {
+    "wall_ns": 36379773
+   },
+   "direct": {
+    "wall_ns": 59987264
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 55962012
+   },
+   "llvm": {
+    "wall_ns": 28495418
+   },
+   "base": {
+    "wall_ns": 68477379
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 73578156
+   },
+   "llvm": {
+    "wall_ns": 37814717
+   },
+   "base": {
+    "wall_ns": 75215345
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35623849
+   },
+   "direct": {
+    "wall_ns": 73002082
+   },
+   "base": {
+    "wall_ns": 63444404
+   }
+  }
+ ],
+ "holdout:semver:identifier": [
+  {
+   "base": {
+    "wall_ns": 98035022
+   },
+   "llvm": {
+    "wall_ns": 58919521
+   },
+   "direct": {
+    "wall_ns": 119232413
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 118395316
+   },
+   "direct": {
+    "wall_ns": 120469661
+   },
+   "llvm": {
+    "wall_ns": 65688793
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 67166221
+   },
+   "direct": {
+    "wall_ns": 115927311
+   },
+   "base": {
+    "wall_ns": 118727706
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 129011994
+   },
+   "base": {
+    "wall_ns": 131342804
+   },
+   "llvm": {
+    "wall_ns": 69062799
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 86051201
+   },
+   "base": {
+    "wall_ns": 86605072
+   },
+   "llvm": {
+    "wall_ns": 44387044
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 56812077
+   },
+   "direct": {
+    "wall_ns": 124507042
+   },
+   "base": {
+    "wall_ns": 117937610
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 123032849
+   },
+   "direct": {
+    "wall_ns": 125267063
+   },
+   "llvm": {
+    "wall_ns": 66063396
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 123779370
+   },
+   "llvm": {
+    "wall_ns": 66630086
+   },
+   "direct": {
+    "wall_ns": 120997403
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 68157799
+   },
+   "base": {
+    "wall_ns": 131713481
+   },
+   "direct": {
+    "wall_ns": 131595182
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 70335199
+   },
+   "base": {
+    "wall_ns": 129037022
+   },
+   "direct": {
+    "wall_ns": 127139595
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 129026046
+   },
+   "direct": {
+    "wall_ns": 132549515
+   },
+   "llvm": {
+    "wall_ns": 71108900
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 130307149
+   },
+   "base": {
+    "wall_ns": 128912816
+   },
+   "llvm": {
+    "wall_ns": 66802055
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 68034455
+   },
+   "base": {
+    "wall_ns": 118317660
+   },
+   "direct": {
+    "wall_ns": 120648780
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 120725796
+   },
+   "llvm": {
+    "wall_ns": 62287467
+   },
+   "base": {
+    "wall_ns": 108691058
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 107856897
+   },
+   "llvm": {
+    "wall_ns": 64966508
+   },
+   "direct": {
+    "wall_ns": 119976220
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 119873046
+   },
+   "llvm": {
+    "wall_ns": 63122751
+   },
+   "base": {
+    "wall_ns": 120005744
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 118281756
+   },
+   "llvm": {
+    "wall_ns": 64539687
+   },
+   "base": {
+    "wall_ns": 121863915
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 65121092
+   },
+   "direct": {
+    "wall_ns": 121254278
+   },
+   "base": {
+    "wall_ns": 121243022
+   }
+  }
+ ],
+ "holdout:regex-syntax:hir": [
+  {
+   "base": {
+    "wall_ns": 114517145
+   },
+   "llvm": {
+    "wall_ns": 52619733
+   },
+   "direct": {
+    "wall_ns": 113698436
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 113385927
+   },
+   "direct": {
+    "wall_ns": 112214207
+   },
+   "llvm": {
+    "wall_ns": 53693926
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 54226406
+   },
+   "direct": {
+    "wall_ns": 116279130
+   },
+   "base": {
+    "wall_ns": 114534431
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 113650163
+   },
+   "base": {
+    "wall_ns": 114918978
+   },
+   "llvm": {
+    "wall_ns": 51878912
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 112942010
+   },
+   "base": {
+    "wall_ns": 113498806
+   },
+   "llvm": {
+    "wall_ns": 52708727
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 52504029
+   },
+   "direct": {
+    "wall_ns": 109955017
+   },
+   "base": {
+    "wall_ns": 112950343
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 111025213
+   },
+   "direct": {
+    "wall_ns": 110669148
+   },
+   "llvm": {
+    "wall_ns": 52245031
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 113265816
+   },
+   "llvm": {
+    "wall_ns": 51419271
+   },
+   "direct": {
+    "wall_ns": 111955228
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 52919593
+   },
+   "base": {
+    "wall_ns": 114588863
+   },
+   "direct": {
+    "wall_ns": 107635744
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 52450440
+   },
+   "base": {
+    "wall_ns": 112493526
+   },
+   "direct": {
+    "wall_ns": 112492125
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 114542292
+   },
+   "direct": {
+    "wall_ns": 111621207
+   },
+   "llvm": {
+    "wall_ns": 50983868
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 111376681
+   },
+   "base": {
+    "wall_ns": 114224215
+   },
+   "llvm": {
+    "wall_ns": 53390290
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 52138330
+   },
+   "base": {
+    "wall_ns": 112500188
+   },
+   "direct": {
+    "wall_ns": 111821007
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 108399882
+   },
+   "llvm": {
+    "wall_ns": 51266433
+   },
+   "base": {
+    "wall_ns": 111235387
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 113241741
+   },
+   "llvm": {
+    "wall_ns": 53304060
+   },
+   "direct": {
+    "wall_ns": 112620739
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 114613259
+   },
+   "llvm": {
+    "wall_ns": 52064911
+   },
+   "base": {
+    "wall_ns": 110957892
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 111563871
+   },
+   "llvm": {
+    "wall_ns": 54267888
+   },
+   "base": {
+    "wall_ns": 113129292
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 53857142
+   },
+   "direct": {
+    "wall_ns": 113992536
+   },
+   "base": {
+    "wall_ns": 104979096
+   }
+  }
+ ],
+ "holdout:regex-syntax:ast": [
+  {
+   "base": {
+    "wall_ns": 127482809
+   },
+   "llvm": {
+    "wall_ns": 60356077
+   },
+   "direct": {
+    "wall_ns": 124471259
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 110347055
+   },
+   "direct": {
+    "wall_ns": 112173586
+   },
+   "llvm": {
+    "wall_ns": 57152289
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 60250569
+   },
+   "direct": {
+    "wall_ns": 119512043
+   },
+   "base": {
+    "wall_ns": 127151271
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 119914657
+   },
+   "base": {
+    "wall_ns": 125297718
+   },
+   "llvm": {
+    "wall_ns": 60665372
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 114932269
+   },
+   "base": {
+    "wall_ns": 123886711
+   },
+   "llvm": {
+    "wall_ns": 59829437
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 54863231
+   },
+   "direct": {
+    "wall_ns": 113723573
+   },
+   "base": {
+    "wall_ns": 126030650
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 127931734
+   },
+   "direct": {
+    "wall_ns": 126306634
+   },
+   "llvm": {
+    "wall_ns": 59490818
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 126978563
+   },
+   "llvm": {
+    "wall_ns": 54765023
+   },
+   "direct": {
+    "wall_ns": 102171953
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 61818252
+   },
+   "base": {
+    "wall_ns": 138975973
+   },
+   "direct": {
+    "wall_ns": 128045904
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 61458672
+   },
+   "base": {
+    "wall_ns": 126826634
+   },
+   "direct": {
+    "wall_ns": 122507522
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 125294514
+   },
+   "direct": {
+    "wall_ns": 121965096
+   },
+   "llvm": {
+    "wall_ns": 56915293
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 113742151
+   },
+   "base": {
+    "wall_ns": 118629920
+   },
+   "llvm": {
+    "wall_ns": 60595557
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 62175768
+   },
+   "base": {
+    "wall_ns": 117210708
+   },
+   "direct": {
+    "wall_ns": 120692135
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 124797088
+   },
+   "llvm": {
+    "wall_ns": 62160797
+   },
+   "base": {
+    "wall_ns": 123416434
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 130751185
+   },
+   "llvm": {
+    "wall_ns": 62373827
+   },
+   "direct": {
+    "wall_ns": 122442281
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 119529330
+   },
+   "llvm": {
+    "wall_ns": 64330513
+   },
+   "base": {
+    "wall_ns": 125664329
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 126423960
+   },
+   "llvm": {
+    "wall_ns": 62656490
+   },
+   "base": {
+    "wall_ns": 129905555
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 63734759
+   },
+   "direct": {
+    "wall_ns": 125233533
+   },
+   "base": {
+    "wall_ns": 125028165
+   }
+  }
+ ],
+ "holdout:regex-syntax:unicode": [
+  {
+   "base": {
+    "wall_ns": 81604787
+   },
+   "llvm": {
+    "wall_ns": 43385431
+   },
+   "direct": {
+    "wall_ns": 85100164
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 87494077
+   },
+   "direct": {
+    "wall_ns": 86729751
+   },
+   "llvm": {
+    "wall_ns": 40172447
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 41709645
+   },
+   "direct": {
+    "wall_ns": 85449479
+   },
+   "base": {
+    "wall_ns": 85765212
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 86854338
+   },
+   "base": {
+    "wall_ns": 86046593
+   },
+   "llvm": {
+    "wall_ns": 56262643
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 79765795
+   },
+   "base": {
+    "wall_ns": 83287262
+   },
+   "llvm": {
+    "wall_ns": 36064820
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 37885945
+   },
+   "direct": {
+    "wall_ns": 77255988
+   },
+   "base": {
+    "wall_ns": 71828690
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 70921208
+   },
+   "direct": {
+    "wall_ns": 70803492
+   },
+   "llvm": {
+    "wall_ns": 36059544
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 76931631
+   },
+   "llvm": {
+    "wall_ns": 33048813
+   },
+   "direct": {
+    "wall_ns": 57368411
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 26098590
+   },
+   "base": {
+    "wall_ns": 71013827
+   },
+   "direct": {
+    "wall_ns": 73818317
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 40656644
+   },
+   "base": {
+    "wall_ns": 78127396
+   },
+   "direct": {
+    "wall_ns": 76716849
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 81710083
+   },
+   "direct": {
+    "wall_ns": 82100220
+   },
+   "llvm": {
+    "wall_ns": 39907330
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 81727100
+   },
+   "base": {
+    "wall_ns": 78422168
+   },
+   "llvm": {
+    "wall_ns": 39212487
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 39289142
+   },
+   "base": {
+    "wall_ns": 82147611
+   },
+   "direct": {
+    "wall_ns": 82439068
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 82782204
+   },
+   "llvm": {
+    "wall_ns": 41275664
+   },
+   "base": {
+    "wall_ns": 83011478
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 82685619
+   },
+   "llvm": {
+    "wall_ns": 40287300
+   },
+   "direct": {
+    "wall_ns": 80308591
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 82459208
+   },
+   "llvm": {
+    "wall_ns": 39884425
+   },
+   "base": {
+    "wall_ns": 82272599
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 84901466
+   },
+   "llvm": {
+    "wall_ns": 40442343
+   },
+   "base": {
+    "wall_ns": 82371598
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 39616914
+   },
+   "direct": {
+    "wall_ns": 81784646
+   },
+   "base": {
+    "wall_ns": 79663502
+   }
+  }
+ ],
+ "holdout:base64:encode": [
+  {
+   "base": {
+    "wall_ns": 32244174
+   },
+   "llvm": {
+    "wall_ns": 30720688
+   },
+   "direct": {
+    "wall_ns": 31580098
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 31629112
+   },
+   "direct": {
+    "wall_ns": 32723406
+   },
+   "llvm": {
+    "wall_ns": 38568870
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 30543653
+   },
+   "direct": {
+    "wall_ns": 31549903
+   },
+   "base": {
+    "wall_ns": 31922171
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 31399488
+   },
+   "base": {
+    "wall_ns": 33696035
+   },
+   "llvm": {
+    "wall_ns": 32311146
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 36006414
+   },
+   "base": {
+    "wall_ns": 38145625
+   },
+   "llvm": {
+    "wall_ns": 36064631
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35875927
+   },
+   "direct": {
+    "wall_ns": 37860336
+   },
+   "base": {
+    "wall_ns": 35522157
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 35341435
+   },
+   "direct": {
+    "wall_ns": 35188506
+   },
+   "llvm": {
+    "wall_ns": 34064568
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 34744019
+   },
+   "llvm": {
+    "wall_ns": 33344156
+   },
+   "direct": {
+    "wall_ns": 35102447
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 34107402
+   },
+   "base": {
+    "wall_ns": 35715115
+   },
+   "direct": {
+    "wall_ns": 34125811
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 33678640
+   },
+   "base": {
+    "wall_ns": 34166722
+   },
+   "direct": {
+    "wall_ns": 34655074
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 34120772
+   },
+   "direct": {
+    "wall_ns": 33929236
+   },
+   "llvm": {
+    "wall_ns": 33167442
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 31361310
+   },
+   "base": {
+    "wall_ns": 33648923
+   },
+   "llvm": {
+    "wall_ns": 35960113
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 36982749
+   },
+   "base": {
+    "wall_ns": 33934152
+   },
+   "direct": {
+    "wall_ns": 35991020
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 31017805
+   },
+   "llvm": {
+    "wall_ns": 36041145
+   },
+   "base": {
+    "wall_ns": 35634214
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 34320853
+   },
+   "llvm": {
+    "wall_ns": 34906471
+   },
+   "direct": {
+    "wall_ns": 34084529
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 33430626
+   },
+   "llvm": {
+    "wall_ns": 32458838
+   },
+   "base": {
+    "wall_ns": 32899609
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 33651939
+   },
+   "llvm": {
+    "wall_ns": 32296273
+   },
+   "base": {
+    "wall_ns": 32986660
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 30834209
+   },
+   "direct": {
+    "wall_ns": 31243735
+   },
+   "base": {
+    "wall_ns": 32875042
+   }
+  }
+ ],
+ "holdout:base64:short": [
+  {
+   "base": {
+    "wall_ns": 57020481
+   },
+   "llvm": {
+    "wall_ns": 39707790
+   },
+   "direct": {
+    "wall_ns": 55547438
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 55222361
+   },
+   "direct": {
+    "wall_ns": 55104695
+   },
+   "llvm": {
+    "wall_ns": 39324274
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 39334509
+   },
+   "direct": {
+    "wall_ns": 54520226
+   },
+   "base": {
+    "wall_ns": 50738109
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 48754451
+   },
+   "base": {
+    "wall_ns": 53436870
+   },
+   "llvm": {
+    "wall_ns": 35648026
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 53830260
+   },
+   "base": {
+    "wall_ns": 52881266
+   },
+   "llvm": {
+    "wall_ns": 35848316
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35946704
+   },
+   "direct": {
+    "wall_ns": 53437271
+   },
+   "base": {
+    "wall_ns": 52545593
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 53123991
+   },
+   "direct": {
+    "wall_ns": 52698102
+   },
+   "llvm": {
+    "wall_ns": 35534305
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 49368093
+   },
+   "llvm": {
+    "wall_ns": 35238190
+   },
+   "direct": {
+    "wall_ns": 54105754
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35713094
+   },
+   "base": {
+    "wall_ns": 52242608
+   },
+   "direct": {
+    "wall_ns": 48514051
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 38308559
+   },
+   "base": {
+    "wall_ns": 53894458
+   },
+   "direct": {
+    "wall_ns": 54147095
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 54152194
+   },
+   "direct": {
+    "wall_ns": 53272715
+   },
+   "llvm": {
+    "wall_ns": 38378423
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 52581347
+   },
+   "base": {
+    "wall_ns": 51804079
+   },
+   "llvm": {
+    "wall_ns": 37423620
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 38827037
+   },
+   "base": {
+    "wall_ns": 53401568
+   },
+   "direct": {
+    "wall_ns": 53642650
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 55633268
+   },
+   "llvm": {
+    "wall_ns": 35516508
+   },
+   "base": {
+    "wall_ns": 58499932
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 58458679
+   },
+   "llvm": {
+    "wall_ns": 39864766
+   },
+   "direct": {
+    "wall_ns": 56809434
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 58946560
+   },
+   "llvm": {
+    "wall_ns": 43007233
+   },
+   "base": {
+    "wall_ns": 56418237
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 56132127
+   },
+   "llvm": {
+    "wall_ns": 38564994
+   },
+   "base": {
+    "wall_ns": 52257839
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35670108
+   },
+   "direct": {
+    "wall_ns": 53642829
+   },
+   "base": {
+    "wall_ns": 47887039
+   }
+  }
+ ],
+ "holdout:unicode-segmentation:graphemes-mixed": [
+  {
+   "base": {
+    "wall_ns": 40797145
+   },
+   "llvm": {
+    "wall_ns": 39436012
+   },
+   "direct": {
+    "wall_ns": 41032278
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 40913841
+   },
+   "direct": {
+    "wall_ns": 39681061
+   },
+   "llvm": {
+    "wall_ns": 36857391
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 39321660
+   },
+   "direct": {
+    "wall_ns": 41414942
+   },
+   "base": {
+    "wall_ns": 41756125
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 40610094
+   },
+   "base": {
+    "wall_ns": 38932115
+   },
+   "llvm": {
+    "wall_ns": 38134007
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 38988691
+   },
+   "base": {
+    "wall_ns": 39492426
+   },
+   "llvm": {
+    "wall_ns": 38777704
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 38231674
+   },
+   "direct": {
+    "wall_ns": 39260038
+   },
+   "base": {
+    "wall_ns": 38963572
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 39076091
+   },
+   "direct": {
+    "wall_ns": 38904715
+   },
+   "llvm": {
+    "wall_ns": 37744122
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 37399024
+   },
+   "llvm": {
+    "wall_ns": 37831883
+   },
+   "direct": {
+    "wall_ns": 39552397
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 38726126
+   },
+   "base": {
+    "wall_ns": 39416362
+   },
+   "direct": {
+    "wall_ns": 39411726
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 38691936
+   },
+   "base": {
+    "wall_ns": 39205905
+   },
+   "direct": {
+    "wall_ns": 39198136
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 39573789
+   },
+   "direct": {
+    "wall_ns": 40484336
+   },
+   "llvm": {
+    "wall_ns": 39272257
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 39483072
+   },
+   "base": {
+    "wall_ns": 39738096
+   },
+   "llvm": {
+    "wall_ns": 38633366
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 37902390
+   },
+   "base": {
+    "wall_ns": 37061798
+   },
+   "direct": {
+    "wall_ns": 39673388
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 38548941
+   },
+   "llvm": {
+    "wall_ns": 37315559
+   },
+   "base": {
+    "wall_ns": 40137554
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 39820830
+   },
+   "llvm": {
+    "wall_ns": 36485572
+   },
+   "direct": {
+    "wall_ns": 38887878
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 39201480
+   },
+   "llvm": {
+    "wall_ns": 38665525
+   },
+   "base": {
+    "wall_ns": 40536013
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 41487452
+   },
+   "llvm": {
+    "wall_ns": 38955261
+   },
+   "base": {
+    "wall_ns": 40597025
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 39987719
+   },
+   "direct": {
+    "wall_ns": 35646443
+   },
+   "base": {
+    "wall_ns": 30984605
+   }
+  }
+ ],
+ "holdout:unicode-segmentation:graphemes-ascii": [
+  {
+   "base": {
+    "wall_ns": 69257069
+   },
+   "llvm": {
+    "wall_ns": 68533684
+   },
+   "direct": {
+    "wall_ns": 68045511
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 67525510
+   },
+   "direct": {
+    "wall_ns": 59942747
+   },
+   "llvm": {
+    "wall_ns": 54404682
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 53296449
+   },
+   "direct": {
+    "wall_ns": 55743312
+   },
+   "base": {
+    "wall_ns": 70177411
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 70558003
+   },
+   "base": {
+    "wall_ns": 70012614
+   },
+   "llvm": {
+    "wall_ns": 67052660
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 68477249
+   },
+   "base": {
+    "wall_ns": 66463155
+   },
+   "llvm": {
+    "wall_ns": 66260932
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 68845802
+   },
+   "direct": {
+    "wall_ns": 67359591
+   },
+   "base": {
+    "wall_ns": 68562287
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 69509378
+   },
+   "direct": {
+    "wall_ns": 68572873
+   },
+   "llvm": {
+    "wall_ns": 67445900
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 67231980
+   },
+   "llvm": {
+    "wall_ns": 60246793
+   },
+   "direct": {
+    "wall_ns": 39704024
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 37723182
+   },
+   "base": {
+    "wall_ns": 54435990
+   },
+   "direct": {
+    "wall_ns": 63372125
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 43166843
+   },
+   "base": {
+    "wall_ns": 38453275
+   },
+   "direct": {
+    "wall_ns": 64862562
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 58190367
+   },
+   "direct": {
+    "wall_ns": 59132811
+   },
+   "llvm": {
+    "wall_ns": 47040057
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 64115130
+   },
+   "base": {
+    "wall_ns": 65824937
+   },
+   "llvm": {
+    "wall_ns": 64855572
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 64535892
+   },
+   "base": {
+    "wall_ns": 62839165
+   },
+   "direct": {
+    "wall_ns": 64476604
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 65469503
+   },
+   "llvm": {
+    "wall_ns": 65675073
+   },
+   "base": {
+    "wall_ns": 66788864
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 66398018
+   },
+   "llvm": {
+    "wall_ns": 65389655
+   },
+   "direct": {
+    "wall_ns": 65802483
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 66053351
+   },
+   "llvm": {
+    "wall_ns": 64890815
+   },
+   "base": {
+    "wall_ns": 66134202
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 68041755
+   },
+   "llvm": {
+    "wall_ns": 67086021
+   },
+   "base": {
+    "wall_ns": 70396180
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 67873412
+   },
+   "direct": {
+    "wall_ns": 68599572
+   },
+   "base": {
+    "wall_ns": 66327952
+   }
+  }
+ ],
+ "holdout:humantime:dur-parse": [
+  {
+   "base": {
+    "wall_ns": 172236575
+   },
+   "llvm": {
+    "wall_ns": 35753444
+   },
+   "direct": {
+    "wall_ns": 186153577
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 169880597
+   },
+   "direct": {
+    "wall_ns": 177513366
+   },
+   "llvm": {
+    "wall_ns": 42813241
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 43947836
+   },
+   "direct": {
+    "wall_ns": 173532018
+   },
+   "base": {
+    "wall_ns": 173781202
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 182394744
+   },
+   "base": {
+    "wall_ns": 192696550
+   },
+   "llvm": {
+    "wall_ns": 48343463
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 187272707
+   },
+   "base": {
+    "wall_ns": 190211108
+   },
+   "llvm": {
+    "wall_ns": 47286436
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 48028422
+   },
+   "direct": {
+    "wall_ns": 195708190
+   },
+   "base": {
+    "wall_ns": 188758257
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 192285972
+   },
+   "direct": {
+    "wall_ns": 193507104
+   },
+   "llvm": {
+    "wall_ns": 45446174
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 187496172
+   },
+   "llvm": {
+    "wall_ns": 45220125
+   },
+   "direct": {
+    "wall_ns": 193154696
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 44841526
+   },
+   "base": {
+    "wall_ns": 192424760
+   },
+   "direct": {
+    "wall_ns": 190379811
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 45147066
+   },
+   "base": {
+    "wall_ns": 177095949
+   },
+   "direct": {
+    "wall_ns": 180057914
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 188031897
+   },
+   "direct": {
+    "wall_ns": 184898842
+   },
+   "llvm": {
+    "wall_ns": 46816051
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 182922565
+   },
+   "base": {
+    "wall_ns": 172494803
+   },
+   "llvm": {
+    "wall_ns": 40641632
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 24958798
+   },
+   "base": {
+    "wall_ns": 172467941
+   },
+   "direct": {
+    "wall_ns": 169516070
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 173257697
+   },
+   "llvm": {
+    "wall_ns": 39182291
+   },
+   "base": {
+    "wall_ns": 170694229
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 186785746
+   },
+   "llvm": {
+    "wall_ns": 45803230
+   },
+   "direct": {
+    "wall_ns": 191864600
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 191341445
+   },
+   "llvm": {
+    "wall_ns": 48882023
+   },
+   "base": {
+    "wall_ns": 190082244
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 177430852
+   },
+   "llvm": {
+    "wall_ns": 32381913
+   },
+   "base": {
+    "wall_ns": 170039686
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 47104003
+   },
+   "direct": {
+    "wall_ns": 206597617
+   },
+   "base": {
+    "wall_ns": 191622577
+   }
+  }
+ ],
+ "holdout:humantime:dur-format": [
+  {
+   "base": {
+    "wall_ns": 47298686
+   },
+   "llvm": {
+    "wall_ns": 40824637
+   },
+   "direct": {
+    "wall_ns": 34850578
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 36542147
+   },
+   "direct": {
+    "wall_ns": 45817261
+   },
+   "llvm": {
+    "wall_ns": 45564442
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 45509650
+   },
+   "direct": {
+    "wall_ns": 49941934
+   },
+   "base": {
+    "wall_ns": 49439659
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 49421402
+   },
+   "base": {
+    "wall_ns": 49283425
+   },
+   "llvm": {
+    "wall_ns": 46042550
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 50297478
+   },
+   "base": {
+    "wall_ns": 49691508
+   },
+   "llvm": {
+    "wall_ns": 42361714
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 45667286
+   },
+   "direct": {
+    "wall_ns": 49197346
+   },
+   "base": {
+    "wall_ns": 49039849
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 48900189
+   },
+   "direct": {
+    "wall_ns": 48997656
+   },
+   "llvm": {
+    "wall_ns": 44656409
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 49219208
+   },
+   "llvm": {
+    "wall_ns": 45813627
+   },
+   "direct": {
+    "wall_ns": 49242464
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 45114697
+   },
+   "base": {
+    "wall_ns": 48324095
+   },
+   "direct": {
+    "wall_ns": 48368892
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 44587455
+   },
+   "base": {
+    "wall_ns": 50300611
+   },
+   "direct": {
+    "wall_ns": 56185156
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 58749175
+   },
+   "direct": {
+    "wall_ns": 58424086
+   },
+   "llvm": {
+    "wall_ns": 51619402
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 57096885
+   },
+   "base": {
+    "wall_ns": 51564528
+   },
+   "llvm": {
+    "wall_ns": 39246578
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 41830277
+   },
+   "base": {
+    "wall_ns": 53842198
+   },
+   "direct": {
+    "wall_ns": 54480718
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 52855668
+   },
+   "llvm": {
+    "wall_ns": 47959318
+   },
+   "base": {
+    "wall_ns": 55281970
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 55269162
+   },
+   "llvm": {
+    "wall_ns": 51570949
+   },
+   "direct": {
+    "wall_ns": 54736270
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 55058495
+   },
+   "llvm": {
+    "wall_ns": 50898009
+   },
+   "base": {
+    "wall_ns": 55393838
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 55838536
+   },
+   "llvm": {
+    "wall_ns": 51981325
+   },
+   "base": {
+    "wall_ns": 55104354
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 49696504
+   },
+   "direct": {
+    "wall_ns": 50807493
+   },
+   "base": {
+    "wall_ns": 38155930
+   }
+  }
+ ],
+ "holdout:humantime:ts-parse": [
+  {
+   "base": {
+    "wall_ns": 97848160
+   },
+   "llvm": {
+    "wall_ns": 30211805
+   },
+   "direct": {
+    "wall_ns": 92600122
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 91690887
+   },
+   "direct": {
+    "wall_ns": 89593589
+   },
+   "llvm": {
+    "wall_ns": 33908584
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 34092781
+   },
+   "direct": {
+    "wall_ns": 92316217
+   },
+   "base": {
+    "wall_ns": 90482023
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 92007612
+   },
+   "base": {
+    "wall_ns": 93424490
+   },
+   "llvm": {
+    "wall_ns": 36480465
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 96475169
+   },
+   "base": {
+    "wall_ns": 74033369
+   },
+   "llvm": {
+    "wall_ns": 32781111
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 32481772
+   },
+   "direct": {
+    "wall_ns": 92095284
+   },
+   "base": {
+    "wall_ns": 94230181
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 97502222
+   },
+   "direct": {
+    "wall_ns": 96000127
+   },
+   "llvm": {
+    "wall_ns": 35795396
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 95297933
+   },
+   "llvm": {
+    "wall_ns": 34813202
+   },
+   "direct": {
+    "wall_ns": 98236934
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 36121878
+   },
+   "base": {
+    "wall_ns": 99399028
+   },
+   "direct": {
+    "wall_ns": 98093209
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 35849337
+   },
+   "base": {
+    "wall_ns": 97813650
+   },
+   "direct": {
+    "wall_ns": 93553624
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 86681508
+   },
+   "direct": {
+    "wall_ns": 89396763
+   },
+   "llvm": {
+    "wall_ns": 37139294
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 93752974
+   },
+   "base": {
+    "wall_ns": 98576975
+   },
+   "llvm": {
+    "wall_ns": 37997291
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 36458332
+   },
+   "base": {
+    "wall_ns": 96029732
+   },
+   "direct": {
+    "wall_ns": 97502732
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 97102572
+   },
+   "llvm": {
+    "wall_ns": 34732541
+   },
+   "base": {
+    "wall_ns": 92874085
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 90683405
+   },
+   "llvm": {
+    "wall_ns": 35865462
+   },
+   "direct": {
+    "wall_ns": 97296393
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 99930958
+   },
+   "llvm": {
+    "wall_ns": 36189257
+   },
+   "base": {
+    "wall_ns": 95701338
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 98739079
+   },
+   "llvm": {
+    "wall_ns": 37649451
+   },
+   "base": {
+    "wall_ns": 98095503
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 37385725
+   },
+   "direct": {
+    "wall_ns": 98617316
+   },
+   "base": {
+    "wall_ns": 97708943
+   }
+  }
+ ],
+ "holdout:humantime:ts-format": [
+  {
+   "base": {
+    "wall_ns": 48414781
+   },
+   "llvm": {
+    "wall_ns": 38082749
+   },
+   "direct": {
+    "wall_ns": 48175812
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 50450717
+   },
+   "direct": {
+    "wall_ns": 50672200
+   },
+   "llvm": {
+    "wall_ns": 40410295
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 40381931
+   },
+   "direct": {
+    "wall_ns": 50743357
+   },
+   "base": {
+    "wall_ns": 50350536
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 41480151
+   },
+   "base": {
+    "wall_ns": 48619309
+   },
+   "llvm": {
+    "wall_ns": 40814741
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 46080997
+   },
+   "base": {
+    "wall_ns": 46191704
+   },
+   "llvm": {
+    "wall_ns": 36851152
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 40128491
+   },
+   "direct": {
+    "wall_ns": 53083770
+   },
+   "base": {
+    "wall_ns": 53178001
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 53505613
+   },
+   "direct": {
+    "wall_ns": 53674067
+   },
+   "llvm": {
+    "wall_ns": 44406254
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 53532514
+   },
+   "llvm": {
+    "wall_ns": 45063901
+   },
+   "direct": {
+    "wall_ns": 53974788
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 44129687
+   },
+   "base": {
+    "wall_ns": 53602228
+   },
+   "direct": {
+    "wall_ns": 50245619
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 43804539
+   },
+   "base": {
+    "wall_ns": 53530841
+   },
+   "direct": {
+    "wall_ns": 51225331
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 51603638
+   },
+   "direct": {
+    "wall_ns": 44761015
+   },
+   "llvm": {
+    "wall_ns": 35825682
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 48605859
+   },
+   "base": {
+    "wall_ns": 47810313
+   },
+   "llvm": {
+    "wall_ns": 40222483
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 42935395
+   },
+   "base": {
+    "wall_ns": 50343407
+   },
+   "direct": {
+    "wall_ns": 45423130
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 41816857
+   },
+   "llvm": {
+    "wall_ns": 39561240
+   },
+   "base": {
+    "wall_ns": 50209646
+   }
+  },
+  {
+   "base": {
+    "wall_ns": 48644566
+   },
+   "llvm": {
+    "wall_ns": 44564071
+   },
+   "direct": {
+    "wall_ns": 51997469
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 50471618
+   },
+   "llvm": {
+    "wall_ns": 40721572
+   },
+   "base": {
+    "wall_ns": 47180288
+   }
+  },
+  {
+   "direct": {
+    "wall_ns": 48480199
+   },
+   "llvm": {
+    "wall_ns": 41142275
+   },
+   "base": {
+    "wall_ns": 50341964
+   }
+  },
+  {
+   "llvm": {
+    "wall_ns": 40030175
+   },
+   "direct": {
+    "wall_ns": 49589254
+   },
+   "base": {
+    "wall_ns": 46454497
+   }
+  }
+ ]
+}

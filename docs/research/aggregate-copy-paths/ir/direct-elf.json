@@ -1,0 +1,12 @@
+{
+ "semver": {
+  "sha256": "09ad70847de7be90ea9691f933470e31666b4a3c1441ed16ebcded0c3c097354",
+  "ck": "SEMVER_CK=0x80591fd9accc1280",
+  "matches_production": true
+ },
+ "serde_json": {
+  "sha256": "9c031899250229b0d9e50d2544343f627d2ce4328565baf2f060dda2c357f657",
+  "ck": "SERDEJSON_CK=0x2283b3cc0cc19400",
+  "matches_production": true
+ }
+}

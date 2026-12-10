@@ -1,0 +1,988 @@
+{
+ "semver": {
+  "elf": {
+   "base": {
+    "sha256": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+    "text_sha256": "32b66d2f6ade627ae93d5bf1e5fc01c4eefab0c3ab5b56d0574b88e862db950e",
+    "text_bytes": 276384,
+    "expected": "SEMVER_CK=0x80591fd9accc1280"
+   },
+   "construct": {
+    "sha256": "55e64fff033b9642665bb09e130f6ce797cfe788977656906ef8600f98fc9218",
+    "text_sha256": "5373e8913e515335c30b5d6b36532f206e69ab06e1853f2e458e4376189a1728",
+    "text_bytes": 276320,
+    "expected": "SEMVER_CK=0x80591fd9accc1280"
+   },
+   "llvm": {
+    "sha256": "8a0bb453c8236b88121a5a374fbbcea69c15e7096f426db18e8b009a0edc535e",
+    "text_sha256": "76365c214eea51488fb4f143f322660dc4360a0cf97491a1b0030d2993bb9f94",
+    "text_bytes": 267440,
+    "expected": "SEMVER_CK=0x80591fd9accc1280"
+   }
+  },
+  "pmu": [
+   {
+    "base": {
+     "cycles": 76461858,
+     "instructions": 161560775
+    },
+    "construct": {
+     "cycles": 75391378,
+     "instructions": 161112506
+    },
+    "llvm": {
+     "cycles": 42178678,
+     "instructions": 99320238
+    }
+   },
+   {
+    "construct": {
+     "cycles": 69864455,
+     "instructions": 161112430
+    },
+    "base": {
+     "cycles": 68073005,
+     "instructions": 161561160
+    },
+    "llvm": {
+     "cycles": 34935610,
+     "instructions": 99319532
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 32636237,
+     "instructions": 99320201
+    },
+    "construct": {
+     "cycles": 52368891,
+     "instructions": 161112805
+    },
+    "base": {
+     "cycles": 59503654,
+     "instructions": 161560759
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 31320098,
+     "instructions": 99319562
+    },
+    "base": {
+     "cycles": 66330627,
+     "instructions": 161560760
+    },
+    "construct": {
+     "cycles": 50176180,
+     "instructions": 161112123
+    }
+   },
+   {
+    "construct": {
+     "cycles": 48953850,
+     "instructions": 161112930
+    },
+    "base": {
+     "cycles": 68985338,
+     "instructions": 161560449
+    },
+    "llvm": {
+     "cycles": 37636806,
+     "instructions": 99320380
+    }
+   },
+   {
+    "construct": {
+     "cycles": 74341072,
+     "instructions": 161112932
+    },
+    "llvm": {
+     "cycles": 38758685,
+     "instructions": 99319934
+    },
+    "base": {
+     "cycles": 68456417,
+     "instructions": 161560863
+    }
+   },
+   {
+    "base": {
+     "cycles": 68123636,
+     "instructions": 161560799
+    },
+    "construct": {
+     "cycles": 68133030,
+     "instructions": 161112661
+    },
+    "llvm": {
+     "cycles": 37916442,
+     "instructions": 99319930
+    }
+   },
+   {
+    "construct": {
+     "cycles": 68166667,
+     "instructions": 161112657
+    },
+    "llvm": {
+     "cycles": 38494063,
+     "instructions": 99319631
+    },
+    "base": {
+     "cycles": 69222428,
+     "instructions": 161560776
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 38049128,
+     "instructions": 99319989
+    },
+    "base": {
+     "cycles": 61345479,
+     "instructions": 161560297
+    },
+    "construct": {
+     "cycles": 63350694,
+     "instructions": 161112393
+    }
+   },
+   {
+    "construct": {
+     "cycles": 69658264,
+     "instructions": 161112740
+    },
+    "llvm": {
+     "cycles": 39605074,
+     "instructions": 99319831
+    },
+    "base": {
+     "cycles": 69731762,
+     "instructions": 161560472
+    }
+   },
+   {
+    "base": {
+     "cycles": 69581661,
+     "instructions": 161561157
+    },
+    "llvm": {
+     "cycles": 39907897,
+     "instructions": 99320189
+    },
+    "construct": {
+     "cycles": 68525045,
+     "instructions": 161113034
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 39257048,
+     "instructions": 99319676
+    },
+    "construct": {
+     "cycles": 67566210,
+     "instructions": 161112511
+    },
+    "base": {
+     "cycles": 69402022,
+     "instructions": 161560636
+    }
+   },
+   {
+    "base": {
+     "cycles": 69435339,
+     "instructions": 161561010
+    },
+    "llvm": {
+     "cycles": 39272607,
+     "instructions": 99319851
+    },
+    "construct": {
+     "cycles": 67882617,
+     "instructions": 161112724
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 40701298,
+     "instructions": 99319498
+    },
+    "base": {
+     "cycles": 73830760,
+     "instructions": 161560667
+    },
+    "construct": {
+     "cycles": 62688241,
+     "instructions": 161112880
+    }
+   },
+   {
+    "construct": {
+     "cycles": 65070191,
+     "instructions": 161112896
+    },
+    "base": {
+     "cycles": 65866447,
+     "instructions": 161560499
+    },
+    "llvm": {
+     "cycles": 38297334,
+     "instructions": 99319851
+    }
+   },
+   {
+    "base": {
+     "cycles": 67608692,
+     "instructions": 161560856
+    },
+    "llvm": {
+     "cycles": 39553690,
+     "instructions": 99319859
+    },
+    "construct": {
+     "cycles": 57323403,
+     "instructions": 161112513
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 32684826,
+     "instructions": 99320391
+    },
+    "construct": {
+     "cycles": 57605858,
+     "instructions": 161112439
+    },
+    "base": {
+     "cycles": 57464169,
+     "instructions": 161560797
+    }
+   },
+   {
+    "base": {
+     "cycles": 58809590,
+     "instructions": 161560439
+    },
+    "construct": {
+     "cycles": 56877057,
+     "instructions": 161112702
+    },
+    "llvm": {
+     "cycles": 32858296,
+     "instructions": 99319623
+    }
+   }
+  ],
+  "stats": {
+   "cycles": [
+    -1.5218,
+    -7.6383,
+    -0.1054
+   ],
+   "instructions": [
+    -0.2774,
+    -0.2775,
+    -0.2772
+   ],
+   "wall_ns": [
+    -1.4483,
+    -5.2333,
+    4.888
+   ]
+  },
+  "wall": [
+   {
+    "base": {
+     "wall_ns": 44754568
+    },
+    "construct": {
+     "wall_ns": 25267312
+    },
+    "llvm": {
+     "wall_ns": 9676987
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 16777107
+    },
+    "base": {
+     "wall_ns": 18797579
+    },
+    "llvm": {
+     "wall_ns": 15791466
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 15605819
+    },
+    "construct": {
+     "wall_ns": 26556218
+    },
+    "base": {
+     "wall_ns": 26042056
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 15948863
+    },
+    "base": {
+     "wall_ns": 24677647
+    },
+    "construct": {
+     "wall_ns": 23386199
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 24534993
+    },
+    "base": {
+     "wall_ns": 25785731
+    },
+    "llvm": {
+     "wall_ns": 14097533
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 19229138
+    },
+    "llvm": {
+     "wall_ns": 9351950
+    },
+    "base": {
+     "wall_ns": 16578237
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 24312169
+    },
+    "construct": {
+     "wall_ns": 24255213
+    },
+    "llvm": {
+     "wall_ns": 12563421
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 15091035
+    },
+    "llvm": {
+     "wall_ns": 11605202
+    },
+    "base": {
+     "wall_ns": 22350713
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 13806666
+    },
+    "base": {
+     "wall_ns": 22415261
+    },
+    "construct": {
+     "wall_ns": 23345035
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 27652092
+    },
+    "llvm": {
+     "wall_ns": 11378742
+    },
+    "base": {
+     "wall_ns": 14907640
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 18465912
+    },
+    "llvm": {
+     "wall_ns": 12890161
+    },
+    "construct": {
+     "wall_ns": 29194918
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 15650975
+    },
+    "construct": {
+     "wall_ns": 25364508
+    },
+    "base": {
+     "wall_ns": 26281664
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 27050839
+    },
+    "llvm": {
+     "wall_ns": 15641622
+    },
+    "construct": {
+     "wall_ns": 26665391
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 15818328
+    },
+    "base": {
+     "wall_ns": 28187627
+    },
+    "construct": {
+     "wall_ns": 31009263
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 32033499
+    },
+    "base": {
+     "wall_ns": 30308540
+    },
+    "llvm": {
+     "wall_ns": 16091657
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 27224452
+    },
+    "llvm": {
+     "wall_ns": 15676624
+    },
+    "construct": {
+     "wall_ns": 26823809
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 15948883
+    },
+    "construct": {
+     "wall_ns": 28483071
+    },
+    "base": {
+     "wall_ns": 30451725
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 29087457
+    },
+    "construct": {
+     "wall_ns": 27492332
+    },
+    "llvm": {
+     "wall_ns": 18877760
+    }
+   }
+  ]
+ },
+ "serde_json": {
+  "elf": {
+   "base": {
+    "sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+    "text_sha256": "7750d09e980fbf1a259585036a4c327ae4ec49039ac20eb7f4bc494de00f2c4c",
+    "text_bytes": 305968,
+    "expected": "SERDEJSON_CK=0x2283b3cc0cc19400"
+   },
+   "construct": {
+    "sha256": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+    "text_sha256": "7750d09e980fbf1a259585036a4c327ae4ec49039ac20eb7f4bc494de00f2c4c",
+    "text_bytes": 305968,
+    "expected": "SERDEJSON_CK=0x2283b3cc0cc19400"
+   },
+   "llvm": {
+    "sha256": "a38d56efd964cc77d99481303bae78ea980639bc5cf8aa879254aa7c8f078fe7",
+    "text_sha256": "d3d046e484be22f70b6aa170e372445f9296af95b94d022f2acd5833084ad9a6",
+    "text_bytes": 290560,
+    "expected": "SERDEJSON_CK=0x2283b3cc0cc19400"
+   }
+  },
+  "pmu": [
+   {
+    "base": {
+     "cycles": 71879509,
+     "instructions": 141456395
+    },
+    "construct": {
+     "cycles": 71454466,
+     "instructions": 141455866
+    },
+    "llvm": {
+     "cycles": 41705543,
+     "instructions": 91546500
+    }
+   },
+   {
+    "construct": {
+     "cycles": 71702174,
+     "instructions": 141455861
+    },
+    "base": {
+     "cycles": 71802825,
+     "instructions": 141455883
+    },
+    "llvm": {
+     "cycles": 25125515,
+     "instructions": 91546501
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 26289486,
+     "instructions": 91546250
+    },
+    "construct": {
+     "cycles": 51228684,
+     "instructions": 141455878
+    },
+    "base": {
+     "cycles": 62488105,
+     "instructions": 141456053
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 39626580,
+     "instructions": 91546308
+    },
+    "base": {
+     "cycles": 62169155,
+     "instructions": 141455376
+    },
+    "construct": {
+     "cycles": 62372955,
+     "instructions": 141455687
+    }
+   },
+   {
+    "construct": {
+     "cycles": 57626901,
+     "instructions": 141455575
+    },
+    "base": {
+     "cycles": 60414396,
+     "instructions": 141482680
+    },
+    "llvm": {
+     "cycles": 34220184,
+     "instructions": 91546557
+    }
+   },
+   {
+    "construct": {
+     "cycles": 46909857,
+     "instructions": 141455945
+    },
+    "llvm": {
+     "cycles": 31394391,
+     "instructions": 91546311
+    },
+    "base": {
+     "cycles": 70219674,
+     "instructions": 141455707
+    }
+   },
+   {
+    "base": {
+     "cycles": 69547865,
+     "instructions": 141455674
+    },
+    "construct": {
+     "cycles": 59168944,
+     "instructions": 141456134
+    },
+    "llvm": {
+     "cycles": 31905648,
+     "instructions": 91546848
+    }
+   },
+   {
+    "construct": {
+     "cycles": 58208367,
+     "instructions": 141456237
+    },
+    "llvm": {
+     "cycles": 32725810,
+     "instructions": 91546212
+    },
+    "base": {
+     "cycles": 45404305,
+     "instructions": 141455415
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 25334510,
+     "instructions": 91546358
+    },
+    "base": {
+     "cycles": 58410865,
+     "instructions": 141455830
+    },
+    "construct": {
+     "cycles": 64431363,
+     "instructions": 141455866
+    }
+   },
+   {
+    "construct": {
+     "cycles": 64683847,
+     "instructions": 141456160
+    },
+    "llvm": {
+     "cycles": 38967600,
+     "instructions": 91546511
+    },
+    "base": {
+     "cycles": 64619868,
+     "instructions": 141455977
+    }
+   },
+   {
+    "base": {
+     "cycles": 65083098,
+     "instructions": 141456357
+    },
+    "llvm": {
+     "cycles": 38827687,
+     "instructions": 91546094
+    },
+    "construct": {
+     "cycles": 64823899,
+     "instructions": 141456165
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 39416686,
+     "instructions": 91546566
+    },
+    "construct": {
+     "cycles": 64438836,
+     "instructions": 141456184
+    },
+    "base": {
+     "cycles": 64391142,
+     "instructions": 141456040
+    }
+   },
+   {
+    "base": {
+     "cycles": 64645460,
+     "instructions": 141455791
+    },
+    "llvm": {
+     "cycles": 38927494,
+     "instructions": 91546616
+    },
+    "construct": {
+     "cycles": 64501401,
+     "instructions": 141455510
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 39046250,
+     "instructions": 91546457
+    },
+    "base": {
+     "cycles": 64791929,
+     "instructions": 141456097
+    },
+    "construct": {
+     "cycles": 64546990,
+     "instructions": 141455870
+    }
+   },
+   {
+    "construct": {
+     "cycles": 64756721,
+     "instructions": 141455829
+    },
+    "base": {
+     "cycles": 65176409,
+     "instructions": 141455472
+    },
+    "llvm": {
+     "cycles": 39051898,
+     "instructions": 91546757
+    }
+   },
+   {
+    "base": {
+     "cycles": 66279077,
+     "instructions": 141456176
+    },
+    "llvm": {
+     "cycles": 38626219,
+     "instructions": 91546386
+    },
+    "construct": {
+     "cycles": 64963878,
+     "instructions": 141455880
+    }
+   },
+   {
+    "llvm": {
+     "cycles": 39362866,
+     "instructions": 91546576
+    },
+    "construct": {
+     "cycles": 64956011,
+     "instructions": 141456279
+    },
+    "base": {
+     "cycles": 64551721,
+     "instructions": 141455673
+    }
+   },
+   {
+    "base": {
+     "cycles": 64903665,
+     "instructions": 141456089
+    },
+    "construct": {
+     "cycles": 64356705,
+     "instructions": 141455622
+    },
+    "llvm": {
+     "cycles": 39976259,
+     "instructions": 91546408
+    }
+   }
+  ],
+  "stats": {
+   "cycles": [
+    -0.3881,
+    -1.3141,
+    0.0741
+   ],
+   "instructions": [
+    0.0,
+    -0.0002,
+    0.0002
+   ],
+   "wall_ns": [
+    0.1581,
+    -0.6271,
+    3.62
+   ]
+  },
+  "wall": [
+   {
+    "base": {
+     "wall_ns": 20121979
+    },
+    "construct": {
+     "wall_ns": 20098273
+    },
+    "llvm": {
+     "wall_ns": 12914447
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 19719404
+    },
+    "base": {
+     "wall_ns": 18892684
+    },
+    "llvm": {
+     "wall_ns": 12191842
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 12170862
+    },
+    "construct": {
+     "wall_ns": 19502337
+    },
+    "base": {
+     "wall_ns": 20112123
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 12751163
+    },
+    "base": {
+     "wall_ns": 20102999
+    },
+    "construct": {
+     "wall_ns": 20483330
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 21174368
+    },
+    "base": {
+     "wall_ns": 20584793
+    },
+    "llvm": {
+     "wall_ns": 12757181
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 20214317
+    },
+    "llvm": {
+     "wall_ns": 12855378
+    },
+    "base": {
+     "wall_ns": 20434297
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 20175949
+    },
+    "construct": {
+     "wall_ns": 20139235
+    },
+    "llvm": {
+     "wall_ns": 15537976
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 20687988
+    },
+    "llvm": {
+     "wall_ns": 15226819
+    },
+    "base": {
+     "wall_ns": 23818648
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 15199218
+    },
+    "base": {
+     "wall_ns": 26841856
+    },
+    "construct": {
+     "wall_ns": 28335599
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 25561403
+    },
+    "llvm": {
+     "wall_ns": 18507313
+    },
+    "base": {
+     "wall_ns": 25129865
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 26337048
+    },
+    "llvm": {
+     "wall_ns": 16288673
+    },
+    "construct": {
+     "wall_ns": 25852561
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 16417927
+    },
+    "construct": {
+     "wall_ns": 26438691
+    },
+    "base": {
+     "wall_ns": 23391076
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 18087524
+    },
+    "llvm": {
+     "wall_ns": 18330068
+    },
+    "construct": {
+     "wall_ns": 26715135
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 12868900
+    },
+    "base": {
+     "wall_ns": 25946011
+    },
+    "construct": {
+     "wall_ns": 25955124
+    }
+   },
+   {
+    "construct": {
+     "wall_ns": 25259610
+    },
+    "base": {
+     "wall_ns": 25533362
+    },
+    "llvm": {
+     "wall_ns": 15966219
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 25656887
+    },
+    "llvm": {
+     "wall_ns": 16867012
+    },
+    "construct": {
+     "wall_ns": 27726956
+    }
+   },
+   {
+    "llvm": {
+     "wall_ns": 16794442
+    },
+    "construct": {
+     "wall_ns": 26526002
+    },
+    "base": {
+     "wall_ns": 26451660
+    }
+   },
+   {
+    "base": {
+     "wall_ns": 25831218
+    },
+    "construct": {
+     "wall_ns": 25806021
+    },
+    "llvm": {
+     "wall_ns": 16139249
+    }
+   }
+  ]
+ }
+}

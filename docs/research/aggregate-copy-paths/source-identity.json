@@ -1,0 +1,52 @@
+{
+  "base": {
+    "revision": "a61dc9bae6f6a0d97b212dd0eeb95ea4fbde3937",
+    "source": "current.tar.gz",
+    "input_sha256": "826f428c2a5b6a6e6af6bbc398fd7254effd25b58f2f6e3e7ba1d542c03a2c5f"
+  },
+  "relay": {
+    "revision": "889c23a75944aa86e7e13cf84f9ae40ffb3b7c5d",
+    "source": "relay.patch",
+    "input_sha256": "5ab6de772d87d2833a2b52630f7432a04271b8b08ce15d083527459235179b1c"
+  },
+  "pinfix": {
+    "revision": "a41ee30082cf594b4e550969df689c99740116e5",
+    "source": "pinfix.patch",
+    "input_sha256": "62e4985a99cdb7b7d83de988bbe7d99b498c03fb661511735ea58378040dd965"
+  },
+  "discard": {
+    "revision": "c92a26448044aa5edaa7ef558e0409dbbba4c31f",
+    "source": "discard.patch",
+    "input_sha256": "1879a78acfb896b88bc6e60d7363099771a16cfa8f5ecfd89e824553b490af4c"
+  },
+  "lifetime": {
+    "revision": "3f97ae15a08201c3e44101da781553ea0a5efb65",
+    "source": "lifetime.patch",
+    "input_sha256": "80c1c686fad966f0f837ce55852bdb2e3089308fad9b0ffaa0848ea8ef81e3d1"
+  },
+  "both": {
+    "revision": "e6c32acde6ef41a7d860d98a693efc04123ec37f",
+    "source": "both.patch",
+    "input_sha256": "d4a9d1dd346a6a6d170303f3a8ea8d58d10198b935a2a15963a5202983934db2"
+  },
+  "late": {
+    "revision": "378aea07f052df07b7bfdf4f876fea0adcec72f3",
+    "source": "late.patch",
+    "input_sha256": "9709304f6b67b6d918243bfbcfe203bae57779ba462a81908723b04bb050e4a9"
+  },
+  "construct": {
+    "revision": "3a3be140418c0a13c6c465f291ba9319ea844aa5",
+    "source": "construct.patch",
+    "input_sha256": "c28a7a95d8b42ed56aea3f1a48770ad6343ecafa9b21a383fea1a5d3814f33b7"
+  },
+  "direct": {
+    "revision": "e72d816fb39bd8d52ba59e5a654fba225c38891a",
+    "source": "direct.patch",
+    "input_sha256": "0a1028d9fdfe776e0cb578526888f8e470651c91f9ac738a966249d0a22aa7b8"
+  },
+  "offset": {
+    "revision": "cc892a8b10e9a19aebef29abdf845b204b53b685",
+    "source": "offset.patch",
+    "input_sha256": "8b03681176ace87e94cf146e194ff48c346b560c84010851f5d09efee4c87f65"
+  }
+}

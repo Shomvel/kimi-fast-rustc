@@ -1,0 +1,7876 @@
+{
+ "holdout:unicode-segmentation:graphemes-rev": [
+  {
+   "direct": {
+    "instructions": 621449123,
+    "cycles": 205978747
+   },
+   "base": {
+    "instructions": 620568361,
+    "cycles": 196710346
+   },
+   "llvm": {
+    "instructions": 364042318,
+    "cycles": 142993961
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 364042188,
+    "cycles": 141447817
+   },
+   "direct": {
+    "instructions": 621448821,
+    "cycles": 217944086
+   },
+   "base": {
+    "instructions": 620568163,
+    "cycles": 215490529
+   }
+  },
+  {
+   "base": {
+    "instructions": 620568213,
+    "cycles": 215827621
+   },
+   "direct": {
+    "instructions": 621448982,
+    "cycles": 217847035
+   },
+   "llvm": {
+    "instructions": 364042279,
+    "cycles": 130596666
+   }
+  },
+  {
+   "direct": {
+    "instructions": 621449087,
+    "cycles": 202939920
+   },
+   "llvm": {
+    "instructions": 364042621,
+    "cycles": 135829529
+   },
+   "base": {
+    "instructions": 620568303,
+    "cycles": 212155755
+   }
+  },
+  {
+   "base": {
+    "instructions": 620567898,
+    "cycles": 175310652
+   },
+   "llvm": {
+    "instructions": 364041982,
+    "cycles": 133698171
+   },
+   "direct": {
+    "instructions": 621448860,
+    "cycles": 189828995
+   }
+  },
+  {
+   "base": {
+    "instructions": 620567824,
+    "cycles": 210156628
+   },
+   "llvm": {
+    "instructions": 364041938,
+    "cycles": 144735322
+   },
+   "direct": {
+    "instructions": 621449465,
+    "cycles": 215351491
+   }
+  },
+  {
+   "base": {
+    "instructions": 620568012,
+    "cycles": 218590726
+   },
+   "llvm": {
+    "instructions": 364041799,
+    "cycles": 133673565
+   },
+   "direct": {
+    "instructions": 621449821,
+    "cycles": 184928978
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 364041911,
+    "cycles": 135833726
+   },
+   "direct": {
+    "instructions": 621449668,
+    "cycles": 223886198
+   },
+   "base": {
+    "instructions": 620568394,
+    "cycles": 193102246
+   }
+  },
+  {
+   "direct": {
+    "instructions": 621449217,
+    "cycles": 218420208
+   },
+   "base": {
+    "instructions": 620567881,
+    "cycles": 207307566
+   },
+   "llvm": {
+    "instructions": 364042621,
+    "cycles": 144582751
+   }
+  },
+  {
+   "base": {
+    "instructions": 620567810,
+    "cycles": 179327217
+   },
+   "direct": {
+    "instructions": 621449374,
+    "cycles": 187279931
+   },
+   "llvm": {
+    "instructions": 364041996,
+    "cycles": 143207022
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 364041745,
+    "cycles": 155914083
+   },
+   "base": {
+    "instructions": 620568334,
+    "cycles": 214204917
+   },
+   "direct": {
+    "instructions": 621448847,
+    "cycles": 186626532
+   }
+  },
+  {
+   "base": {
+    "instructions": 620567855,
+    "cycles": 202941211
+   },
+   "direct": {
+    "instructions": 621449195,
+    "cycles": 213444500
+   },
+   "llvm": {
+    "instructions": 364042940,
+    "cycles": 156893268
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 364042433,
+    "cycles": 154478991
+   },
+   "direct": {
+    "instructions": 621449030,
+    "cycles": 224207432
+   },
+   "base": {
+    "instructions": 620567575,
+    "cycles": 215060899
+   }
+  },
+  {
+   "direct": {
+    "instructions": 621449648,
+    "cycles": 202736782
+   },
+   "base": {
+    "instructions": 620567696,
+    "cycles": 195908026
+   },
+   "llvm": {
+    "instructions": 364039530,
+    "cycles": 155011442
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 364042282,
+    "cycles": 147113200
+   },
+   "base": {
+    "instructions": 620568095,
+    "cycles": 205972821
+   },
+   "direct": {
+    "instructions": 621449120,
+    "cycles": 221699368
+   }
+  },
+  {
+   "direct": {
+    "instructions": 621449255,
+    "cycles": 224274626
+   },
+   "llvm": {
+    "instructions": 364042268,
+    "cycles": 133214649
+   },
+   "base": {
+    "instructions": 620567862,
+    "cycles": 190561937
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 364042057,
+    "cycles": 159203175
+   },
+   "base": {
+    "instructions": 620567947,
+    "cycles": 214373309
+   },
+   "direct": {
+    "instructions": 621449351,
+    "cycles": 220533480
+   }
+  },
+  {
+   "direct": {
+    "instructions": 621449290,
+    "cycles": 187395713
+   },
+   "llvm": {
+    "instructions": 364042556,
+    "cycles": 130301656
+   },
+   "base": {
+    "instructions": 620568427,
+    "cycles": 197883620
+   }
+  }
+ ],
+ "holdout:base64:decode": [
+  {
+   "direct": {
+    "instructions": 533501806,
+    "cycles": 160952940
+   },
+   "base": {
+    "instructions": 533501724,
+    "cycles": 161056237
+   },
+   "llvm": {
+    "instructions": 385649912,
+    "cycles": 111689646
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 385649980,
+    "cycles": 113524249
+   },
+   "direct": {
+    "instructions": 533501609,
+    "cycles": 161233502
+   },
+   "base": {
+    "instructions": 533501426,
+    "cycles": 159866390
+   }
+  },
+  {
+   "base": {
+    "instructions": 533501580,
+    "cycles": 154049903
+   },
+   "direct": {
+    "instructions": 533501004,
+    "cycles": 137367319
+   },
+   "llvm": {
+    "instructions": 385649450,
+    "cycles": 83314099
+   }
+  },
+  {
+   "direct": {
+    "instructions": 533501350,
+    "cycles": 169931976
+   },
+   "llvm": {
+    "instructions": 385649479,
+    "cycles": 117071781
+   },
+   "base": {
+    "instructions": 533501474,
+    "cycles": 166446081
+   }
+  },
+  {
+   "base": {
+    "instructions": 533501761,
+    "cycles": 165370809
+   },
+   "llvm": {
+    "instructions": 385649340,
+    "cycles": 128306436
+   },
+   "direct": {
+    "instructions": 533501096,
+    "cycles": 153244519
+   }
+  },
+  {
+   "base": {
+    "instructions": 533501363,
+    "cycles": 146359039
+   },
+   "llvm": {
+    "instructions": 385650002,
+    "cycles": 93166366
+   },
+   "direct": {
+    "instructions": 533501540,
+    "cycles": 151469099
+   }
+  },
+  {
+   "base": {
+    "instructions": 533501508,
+    "cycles": 171953777
+   },
+   "llvm": {
+    "instructions": 385649641,
+    "cycles": 121173274
+   },
+   "direct": {
+    "instructions": 533501623,
+    "cycles": 160482360
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 385649641,
+    "cycles": 102347686
+   },
+   "direct": {
+    "instructions": 533501669,
+    "cycles": 158147309
+   },
+   "base": {
+    "instructions": 533501388,
+    "cycles": 157979870
+   }
+  },
+  {
+   "direct": {
+    "instructions": 533501708,
+    "cycles": 154943738
+   },
+   "base": {
+    "instructions": 533501374,
+    "cycles": 154289517
+   },
+   "llvm": {
+    "instructions": 385649928,
+    "cycles": 106216312
+   }
+  },
+  {
+   "base": {
+    "instructions": 533501842,
+    "cycles": 160865479
+   },
+   "direct": {
+    "instructions": 533501565,
+    "cycles": 160154456
+   },
+   "llvm": {
+    "instructions": 385649488,
+    "cycles": 111645435
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 385649725,
+    "cycles": 111294087
+   },
+   "base": {
+    "instructions": 533501900,
+    "cycles": 153736141
+   },
+   "direct": {
+    "instructions": 533501405,
+    "cycles": 160764641
+   }
+  },
+  {
+   "base": {
+    "instructions": 533501255,
+    "cycles": 143354568
+   },
+   "direct": {
+    "instructions": 533501818,
+    "cycles": 151761010
+   },
+   "llvm": {
+    "instructions": 385649821,
+    "cycles": 109242861
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 385649493,
+    "cycles": 100651224
+   },
+   "direct": {
+    "instructions": 533501609,
+    "cycles": 155744931
+   },
+   "base": {
+    "instructions": 533501888,
+    "cycles": 152524154
+   }
+  },
+  {
+   "direct": {
+    "instructions": 533501568,
+    "cycles": 144117461
+   },
+   "base": {
+    "instructions": 533501763,
+    "cycles": 144316543
+   },
+   "llvm": {
+    "instructions": 385649896,
+    "cycles": 104352433
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 385649355,
+    "cycles": 103565265
+   },
+   "base": {
+    "instructions": 533501453,
+    "cycles": 147170898
+   },
+   "direct": {
+    "instructions": 533501623,
+    "cycles": 155671166
+   }
+  },
+  {
+   "direct": {
+    "instructions": 533501240,
+    "cycles": 170467602
+   },
+   "llvm": {
+    "instructions": 385649282,
+    "cycles": 122866609
+   },
+   "base": {
+    "instructions": 533501815,
+    "cycles": 170577117
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 385649829,
+    "cycles": 122278385
+   },
+   "base": {
+    "instructions": 533501919,
+    "cycles": 143964891
+   },
+   "direct": {
+    "instructions": 533501682,
+    "cycles": 142348049
+   }
+  },
+  {
+   "direct": {
+    "instructions": 533501324,
+    "cycles": 155279979
+   },
+   "llvm": {
+    "instructions": 385649764,
+    "cycles": 121702106
+   },
+   "base": {
+    "instructions": 533501677,
+    "cycles": 169321901
+   }
+  }
+ ],
+ "primary:semver": [
+  {
+   "direct": {
+    "instructions": 159929678,
+    "cycles": 69677651
+   },
+   "base": {
+    "instructions": 161561829,
+    "cycles": 71961894
+   },
+   "llvm": {
+    "instructions": 99321457,
+    "cycles": 36219870
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 99320712,
+    "cycles": 37478846
+   },
+   "direct": {
+    "instructions": 159930154,
+    "cycles": 70689445
+   },
+   "base": {
+    "instructions": 161562696,
+    "cycles": 74115672
+   }
+  },
+  {
+   "base": {
+    "instructions": 161562220,
+    "cycles": 71872814
+   },
+   "direct": {
+    "instructions": 159929674,
+    "cycles": 69862939
+   },
+   "llvm": {
+    "instructions": 99321169,
+    "cycles": 34788637
+   }
+  },
+  {
+   "direct": {
+    "instructions": 159930294,
+    "cycles": 69725626
+   },
+   "llvm": {
+    "instructions": 99321174,
+    "cycles": 41060110
+   },
+   "base": {
+    "instructions": 161562268,
+    "cycles": 72601743
+   }
+  },
+  {
+   "base": {
+    "instructions": 161561660,
+    "cycles": 72214762
+   },
+   "llvm": {
+    "instructions": 99321169,
+    "cycles": 40869791
+   },
+   "direct": {
+    "instructions": 159930182,
+    "cycles": 62913943
+   }
+  },
+  {
+   "base": {
+    "instructions": 161561744,
+    "cycles": 70626160
+   },
+   "llvm": {
+    "instructions": 99320681,
+    "cycles": 39090802
+   },
+   "direct": {
+    "instructions": 159930260,
+    "cycles": 57575267
+   }
+  },
+  {
+   "base": {
+    "instructions": 161562071,
+    "cycles": 66545215
+   },
+   "llvm": {
+    "instructions": 99321103,
+    "cycles": 32664515
+   },
+   "direct": {
+    "instructions": 159929821,
+    "cycles": 56796242
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 99321706,
+    "cycles": 33684525
+   },
+   "direct": {
+    "instructions": 159929501,
+    "cycles": 52882920
+   },
+   "base": {
+    "instructions": 161562352,
+    "cycles": 70147907
+   }
+  },
+  {
+   "direct": {
+    "instructions": 159930294,
+    "cycles": 41478251
+   },
+   "base": {
+    "instructions": 161562152,
+    "cycles": 46389972
+   },
+   "llvm": {
+    "instructions": 99321215,
+    "cycles": 31490711
+   }
+  },
+  {
+   "base": {
+    "instructions": 161561699,
+    "cycles": 63393506
+   },
+   "direct": {
+    "instructions": 159929547,
+    "cycles": 67568576
+   },
+   "llvm": {
+    "instructions": 99321347,
+    "cycles": 39558766
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 99320950,
+    "cycles": 39912397
+   },
+   "base": {
+    "instructions": 161562418,
+    "cycles": 74252512
+   },
+   "direct": {
+    "instructions": 159929987,
+    "cycles": 69432601
+   }
+  },
+  {
+   "base": {
+    "instructions": 161561932,
+    "cycles": 73567502
+   },
+   "direct": {
+    "instructions": 159929911,
+    "cycles": 70799669
+   },
+   "llvm": {
+    "instructions": 99321091,
+    "cycles": 40121690
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 99321298,
+    "cycles": 40650980
+   },
+   "direct": {
+    "instructions": 159930356,
+    "cycles": 71863521
+   },
+   "base": {
+    "instructions": 161562176,
+    "cycles": 74153229
+   }
+  },
+  {
+   "direct": {
+    "instructions": 159930089,
+    "cycles": 70220797
+   },
+   "base": {
+    "instructions": 161561955,
+    "cycles": 73870956
+   },
+   "llvm": {
+    "instructions": 99321220,
+    "cycles": 40680766
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 99321471,
+    "cycles": 40069939
+   },
+   "base": {
+    "instructions": 161562099,
+    "cycles": 72962013
+   },
+   "direct": {
+    "instructions": 159929953,
+    "cycles": 69763055
+   }
+  },
+  {
+   "direct": {
+    "instructions": 159930301,
+    "cycles": 70100599
+   },
+   "llvm": {
+    "instructions": 99320911,
+    "cycles": 39758113
+   },
+   "base": {
+    "instructions": 161562280,
+    "cycles": 72521148
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 99321066,
+    "cycles": 39504873
+   },
+   "base": {
+    "instructions": 161561707,
+    "cycles": 71710725
+   },
+   "direct": {
+    "instructions": 159930340,
+    "cycles": 70764074
+   }
+  },
+  {
+   "direct": {
+    "instructions": 159930183,
+    "cycles": 70618416
+   },
+   "llvm": {
+    "instructions": 99321257,
+    "cycles": 35042756
+   },
+   "base": {
+    "instructions": 161562027,
+    "cycles": 70236731
+   }
+  }
+ ],
+ "primary:serde_json": [
+  {
+   "direct": {
+    "instructions": 141028005,
+    "cycles": 65698478
+   },
+   "base": {
+    "instructions": 141457155,
+    "cycles": 65965348
+   },
+   "llvm": {
+    "instructions": 91547745,
+    "cycles": 40172500
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 91548353,
+    "cycles": 40263901
+   },
+   "direct": {
+    "instructions": 141028286,
+    "cycles": 65491284
+   },
+   "base": {
+    "instructions": 141456585,
+    "cycles": 66083631
+   }
+  },
+  {
+   "base": {
+    "instructions": 141457099,
+    "cycles": 62064077
+   },
+   "direct": {
+    "instructions": 141027962,
+    "cycles": 65569056
+   },
+   "llvm": {
+    "instructions": 91548281,
+    "cycles": 40125877
+   }
+  },
+  {
+   "direct": {
+    "instructions": 141027994,
+    "cycles": 65555382
+   },
+   "llvm": {
+    "instructions": 91547732,
+    "cycles": 40161514
+   },
+   "base": {
+    "instructions": 141457011,
+    "cycles": 66271096
+   }
+  },
+  {
+   "base": {
+    "instructions": 141456747,
+    "cycles": 65794320
+   },
+   "llvm": {
+    "instructions": 91547529,
+    "cycles": 37998514
+   },
+   "direct": {
+    "instructions": 141028303,
+    "cycles": 63585886
+   }
+  },
+  {
+   "base": {
+    "instructions": 141457363,
+    "cycles": 63672944
+   },
+   "llvm": {
+    "instructions": 91547714,
+    "cycles": 37892556
+   },
+   "direct": {
+    "instructions": 141027777,
+    "cycles": 64308849
+   }
+  },
+  {
+   "base": {
+    "instructions": 141456842,
+    "cycles": 62506878
+   },
+   "llvm": {
+    "instructions": 91548310,
+    "cycles": 36108410
+   },
+   "direct": {
+    "instructions": 141027664,
+    "cycles": 43546302
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 91547814,
+    "cycles": 32035195
+   },
+   "direct": {
+    "instructions": 141028584,
+    "cycles": 49119310
+   },
+   "base": {
+    "instructions": 141456780,
+    "cycles": 55106547
+   }
+  },
+  {
+   "direct": {
+    "instructions": 141027905,
+    "cycles": 56225837
+   },
+   "base": {
+    "instructions": 141457053,
+    "cycles": 61942864
+   },
+   "llvm": {
+    "instructions": 91547997,
+    "cycles": 39812551
+   }
+  },
+  {
+   "base": {
+    "instructions": 141457305,
+    "cycles": 66663791
+   },
+   "direct": {
+    "instructions": 141028593,
+    "cycles": 66134675
+   },
+   "llvm": {
+    "instructions": 91547774,
+    "cycles": 40089398
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 91547472,
+    "cycles": 39895779
+   },
+   "base": {
+    "instructions": 141456968,
+    "cycles": 65360203
+   },
+   "direct": {
+    "instructions": 141028502,
+    "cycles": 64411859
+   }
+  },
+  {
+   "base": {
+    "instructions": 141457191,
+    "cycles": 67052692
+   },
+   "direct": {
+    "instructions": 141028136,
+    "cycles": 65703432
+   },
+   "llvm": {
+    "instructions": 91548341,
+    "cycles": 39687672
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 91547562,
+    "cycles": 39825801
+   },
+   "direct": {
+    "instructions": 141027706,
+    "cycles": 65804583
+   },
+   "base": {
+    "instructions": 141456856,
+    "cycles": 66506005
+   }
+  },
+  {
+   "direct": {
+    "instructions": 141027571,
+    "cycles": 65510665
+   },
+   "base": {
+    "instructions": 141457027,
+    "cycles": 66412535
+   },
+   "llvm": {
+    "instructions": 91547706,
+    "cycles": 40369735
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 91547833,
+    "cycles": 39699685
+   },
+   "base": {
+    "instructions": 141456973,
+    "cycles": 66747897
+   },
+   "direct": {
+    "instructions": 141027970,
+    "cycles": 65598305
+   }
+  },
+  {
+   "direct": {
+    "instructions": 141027843,
+    "cycles": 66521648
+   },
+   "llvm": {
+    "instructions": 91547261,
+    "cycles": 40199378
+   },
+   "base": {
+    "instructions": 141456997,
+    "cycles": 66997986
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 91547574,
+    "cycles": 40735561
+   },
+   "base": {
+    "instructions": 141457162,
+    "cycles": 66952938
+   },
+   "direct": {
+    "instructions": 141028440,
+    "cycles": 65888583
+   }
+  },
+  {
+   "direct": {
+    "instructions": 141027920,
+    "cycles": 65941922
+   },
+   "llvm": {
+    "instructions": 91547725,
+    "cycles": 40280223
+   },
+   "base": {
+    "instructions": 141457067,
+    "cycles": 66686237
+   }
+  }
+ ],
+ "primary:adler2": [
+  {
+   "direct": {
+    "instructions": 183149855,
+    "cycles": 56529110
+   },
+   "base": {
+    "instructions": 183149699,
+    "cycles": 55790460
+   },
+   "llvm": {
+    "instructions": 281289713,
+    "cycles": 83907691
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 281289064,
+    "cycles": 83370939
+   },
+   "direct": {
+    "instructions": 183149902,
+    "cycles": 56536291
+   },
+   "base": {
+    "instructions": 183149903,
+    "cycles": 55804559
+   }
+  },
+  {
+   "base": {
+    "instructions": 183149457,
+    "cycles": 56076054
+   },
+   "direct": {
+    "instructions": 183149468,
+    "cycles": 55260478
+   },
+   "llvm": {
+    "instructions": 281289359,
+    "cycles": 83742893
+   }
+  },
+  {
+   "direct": {
+    "instructions": 183149781,
+    "cycles": 53790380
+   },
+   "llvm": {
+    "instructions": 281289582,
+    "cycles": 79055516
+   },
+   "base": {
+    "instructions": 183150072,
+    "cycles": 58557812
+   }
+  },
+  {
+   "base": {
+    "instructions": 183149774,
+    "cycles": 58682455
+   },
+   "llvm": {
+    "instructions": 281289666,
+    "cycles": 93500333
+   },
+   "direct": {
+    "instructions": 183150075,
+    "cycles": 56663509
+   }
+  },
+  {
+   "base": {
+    "instructions": 183149663,
+    "cycles": 58057156
+   },
+   "llvm": {
+    "instructions": 281289348,
+    "cycles": 93295836
+   },
+   "direct": {
+    "instructions": 183149859,
+    "cycles": 52497028
+   }
+  },
+  {
+   "base": {
+    "instructions": 183149378,
+    "cycles": 42157003
+   },
+   "llvm": {
+    "instructions": 281289277,
+    "cycles": 75556336
+   },
+   "direct": {
+    "instructions": 183149679,
+    "cycles": 53407281
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 281289630,
+    "cycles": 84138564
+   },
+   "direct": {
+    "instructions": 183149468,
+    "cycles": 54834623
+   },
+   "base": {
+    "instructions": 183149818,
+    "cycles": 54953478
+   }
+  },
+  {
+   "direct": {
+    "instructions": 183149857,
+    "cycles": 54027115
+   },
+   "base": {
+    "instructions": 183149670,
+    "cycles": 54044306
+   },
+   "llvm": {
+    "instructions": 281289914,
+    "cycles": 72193241
+   }
+  },
+  {
+   "base": {
+    "instructions": 183149874,
+    "cycles": 45721626
+   },
+   "direct": {
+    "instructions": 183150089,
+    "cycles": 48601210
+   },
+   "llvm": {
+    "instructions": 281289476,
+    "cycles": 81352944
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 281289347,
+    "cycles": 81582487
+   },
+   "base": {
+    "instructions": 183149519,
+    "cycles": 45136631
+   },
+   "direct": {
+    "instructions": 183149836,
+    "cycles": 60121389
+   }
+  },
+  {
+   "base": {
+    "instructions": 183150168,
+    "cycles": 61832520
+   },
+   "direct": {
+    "instructions": 183149774,
+    "cycles": 62382188
+   },
+   "llvm": {
+    "instructions": 281289311,
+    "cycles": 88189398
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 281289681,
+    "cycles": 82008322
+   },
+   "direct": {
+    "instructions": 183149305,
+    "cycles": 50416550
+   },
+   "base": {
+    "instructions": 183149629,
+    "cycles": 52215641
+   }
+  },
+  {
+   "direct": {
+    "instructions": 183149484,
+    "cycles": 48839446
+   },
+   "base": {
+    "instructions": 183149951,
+    "cycles": 49316136
+   },
+   "llvm": {
+    "instructions": 281289330,
+    "cycles": 83481170
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 281289249,
+    "cycles": 81450579
+   },
+   "base": {
+    "instructions": 183150059,
+    "cycles": 51554569
+   },
+   "direct": {
+    "instructions": 183150053,
+    "cycles": 51817739
+   }
+  },
+  {
+   "direct": {
+    "instructions": 183149776,
+    "cycles": 43660838
+   },
+   "llvm": {
+    "instructions": 281289577,
+    "cycles": 81986847
+   },
+   "base": {
+    "instructions": 183149659,
+    "cycles": 52964842
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 281289768,
+    "cycles": 84021260
+   },
+   "base": {
+    "instructions": 183149407,
+    "cycles": 51695862
+   },
+   "direct": {
+    "instructions": 183149128,
+    "cycles": 52361561
+   }
+  },
+  {
+   "direct": {
+    "instructions": 183149148,
+    "cycles": 60001437
+   },
+   "llvm": {
+    "instructions": 281289729,
+    "cycles": 84358458
+   },
+   "base": {
+    "instructions": 183149668,
+    "cycles": 53208128
+   }
+  }
+ ],
+ "primary:base64": [
+  {
+   "direct": {
+    "instructions": 174492272,
+    "cycles": 60110932
+   },
+   "base": {
+    "instructions": 174489491,
+    "cycles": 47000343
+   },
+   "llvm": {
+    "instructions": 120576500,
+    "cycles": 28909482
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 120572995,
+    "cycles": 33483983
+   },
+   "direct": {
+    "instructions": 174471546,
+    "cycles": 52187583
+   },
+   "base": {
+    "instructions": 174510399,
+    "cycles": 58378928
+   }
+  },
+  {
+   "base": {
+    "instructions": 174507794,
+    "cycles": 52112840
+   },
+   "direct": {
+    "instructions": 174492223,
+    "cycles": 41974692
+   },
+   "llvm": {
+    "instructions": 120583737,
+    "cycles": 25327438
+   }
+  },
+  {
+   "direct": {
+    "instructions": 174492727,
+    "cycles": 42284868
+   },
+   "llvm": {
+    "instructions": 120583690,
+    "cycles": 25647097
+   },
+   "base": {
+    "instructions": 174510454,
+    "cycles": 55227500
+   }
+  },
+  {
+   "base": {
+    "instructions": 174489612,
+    "cycles": 57677308
+   },
+   "llvm": {
+    "instructions": 120580364,
+    "cycles": 42375665
+   },
+   "direct": {
+    "instructions": 174492774,
+    "cycles": 53377174
+   }
+  },
+  {
+   "base": {
+    "instructions": 174510463,
+    "cycles": 54836765
+   },
+   "llvm": {
+    "instructions": 120576473,
+    "cycles": 38146342
+   },
+   "direct": {
+    "instructions": 174471087,
+    "cycles": 54118578
+   }
+  },
+  {
+   "base": {
+    "instructions": 174510332,
+    "cycles": 54658777
+   },
+   "llvm": {
+    "instructions": 120573171,
+    "cycles": 32431655
+   },
+   "direct": {
+    "instructions": 174492189,
+    "cycles": 62198562
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 120583345,
+    "cycles": 45130302
+   },
+   "direct": {
+    "instructions": 174492854,
+    "cycles": 58666322
+   },
+   "base": {
+    "instructions": 174510138,
+    "cycles": 44807384
+   }
+  },
+  {
+   "direct": {
+    "instructions": 174471161,
+    "cycles": 50126026
+   },
+   "base": {
+    "instructions": 174510841,
+    "cycles": 51105070
+   },
+   "llvm": {
+    "instructions": 120583200,
+    "cycles": 43356996
+   }
+  },
+  {
+   "base": {
+    "instructions": 174489509,
+    "cycles": 62718161
+   },
+   "direct": {
+    "instructions": 174471006,
+    "cycles": 57478330
+   },
+   "llvm": {
+    "instructions": 120576261,
+    "cycles": 40460127
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 120583501,
+    "cycles": 40063006
+   },
+   "base": {
+    "instructions": 174510361,
+    "cycles": 57614144
+   },
+   "direct": {
+    "instructions": 174492328,
+    "cycles": 58190861
+   }
+  },
+  {
+   "base": {
+    "instructions": 174489892,
+    "cycles": 58011878
+   },
+   "direct": {
+    "instructions": 174492846,
+    "cycles": 51923407
+   },
+   "llvm": {
+    "instructions": 120578443,
+    "cycles": 41206144
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 120583716,
+    "cycles": 36574453
+   },
+   "direct": {
+    "instructions": 174471382,
+    "cycles": 54405702
+   },
+   "base": {
+    "instructions": 174510470,
+    "cycles": 57242812
+   }
+  },
+  {
+   "direct": {
+    "instructions": 174492551,
+    "cycles": 57806594
+   },
+   "base": {
+    "instructions": 174489768,
+    "cycles": 58408588
+   },
+   "llvm": {
+    "instructions": 120578165,
+    "cycles": 40517477
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 120583414,
+    "cycles": 40619937
+   },
+   "base": {
+    "instructions": 174506718,
+    "cycles": 59991484
+   },
+   "direct": {
+    "instructions": 174492131,
+    "cycles": 59392356
+   }
+  },
+  {
+   "direct": {
+    "instructions": 174492497,
+    "cycles": 61031947
+   },
+   "llvm": {
+    "instructions": 120583609,
+    "cycles": 39622983
+   },
+   "base": {
+    "instructions": 174478956,
+    "cycles": 59896523
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 120583471,
+    "cycles": 41336832
+   },
+   "base": {
+    "instructions": 174510646,
+    "cycles": 60338024
+   },
+   "direct": {
+    "instructions": 174471475,
+    "cycles": 60423194
+   }
+  },
+  {
+   "direct": {
+    "instructions": 174470914,
+    "cycles": 60798883
+   },
+   "llvm": {
+    "instructions": 120582993,
+    "cycles": 38913352
+   },
+   "base": {
+    "instructions": 174489544,
+    "cycles": 51132974
+   }
+  }
+ ],
+ "primary:crc32fast": [
+  {
+   "direct": {
+    "instructions": 16843309,
+    "cycles": 9482683
+   },
+   "base": {
+    "instructions": 16842853,
+    "cycles": 9048010
+   },
+   "llvm": {
+    "instructions": 7075524,
+    "cycles": 7793181
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 7075194,
+    "cycles": 8049141
+   },
+   "direct": {
+    "instructions": 16843177,
+    "cycles": 9376656
+   },
+   "base": {
+    "instructions": 16843332,
+    "cycles": 9425325
+   }
+  },
+  {
+   "base": {
+    "instructions": 16843266,
+    "cycles": 9615980
+   },
+   "direct": {
+    "instructions": 16843362,
+    "cycles": 9574750
+   },
+   "llvm": {
+    "instructions": 7075559,
+    "cycles": 8262162
+   }
+  },
+  {
+   "direct": {
+    "instructions": 16843025,
+    "cycles": 9584007
+   },
+   "llvm": {
+    "instructions": 7075486,
+    "cycles": 8297455
+   },
+   "base": {
+    "instructions": 16843277,
+    "cycles": 9577406
+   }
+  },
+  {
+   "base": {
+    "instructions": 16843227,
+    "cycles": 9691250
+   },
+   "llvm": {
+    "instructions": 7075175,
+    "cycles": 8336251
+   },
+   "direct": {
+    "instructions": 16842932,
+    "cycles": 9639094
+   }
+  },
+  {
+   "base": {
+    "instructions": 16843133,
+    "cycles": 9594169
+   },
+   "llvm": {
+    "instructions": 7075304,
+    "cycles": 8293279
+   },
+   "direct": {
+    "instructions": 16843349,
+    "cycles": 9582295
+   }
+  },
+  {
+   "base": {
+    "instructions": 16843266,
+    "cycles": 9673754
+   },
+   "llvm": {
+    "instructions": 7074922,
+    "cycles": 8286666
+   },
+   "direct": {
+    "instructions": 16843062,
+    "cycles": 9591545
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 7075539,
+    "cycles": 8268239
+   },
+   "direct": {
+    "instructions": 16843465,
+    "cycles": 9568010
+   },
+   "base": {
+    "instructions": 16843411,
+    "cycles": 9746689
+   }
+  },
+  {
+   "direct": {
+    "instructions": 16843578,
+    "cycles": 9597168
+   },
+   "base": {
+    "instructions": 16843471,
+    "cycles": 9565791
+   },
+   "llvm": {
+    "instructions": 7075268,
+    "cycles": 8831689
+   }
+  },
+  {
+   "base": {
+    "instructions": 16843583,
+    "cycles": 10193663
+   },
+   "direct": {
+    "instructions": 16842851,
+    "cycles": 10032980
+   },
+   "llvm": {
+    "instructions": 7075588,
+    "cycles": 8106253
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 7075277,
+    "cycles": 8193539
+   },
+   "base": {
+    "instructions": 16843631,
+    "cycles": 10979973
+   },
+   "direct": {
+    "instructions": 16843895,
+    "cycles": 10851768
+   }
+  },
+  {
+   "base": {
+    "instructions": 16842997,
+    "cycles": 10739876
+   },
+   "direct": {
+    "instructions": 16843274,
+    "cycles": 10584354
+   },
+   "llvm": {
+    "instructions": 7075902,
+    "cycles": 6980649
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 7074977,
+    "cycles": 7387544
+   },
+   "direct": {
+    "instructions": 16843487,
+    "cycles": 10427619
+   },
+   "base": {
+    "instructions": 16843230,
+    "cycles": 8683816
+   }
+  },
+  {
+   "direct": {
+    "instructions": 16843106,
+    "cycles": 10785297
+   },
+   "base": {
+    "instructions": 16842995,
+    "cycles": 10474664
+   },
+   "llvm": {
+    "instructions": 7075531,
+    "cycles": 9206364
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 7075381,
+    "cycles": 9194678
+   },
+   "base": {
+    "instructions": 16843519,
+    "cycles": 10596898
+   },
+   "direct": {
+    "instructions": 16843330,
+    "cycles": 10584411
+   }
+  },
+  {
+   "direct": {
+    "instructions": 16843698,
+    "cycles": 10548348
+   },
+   "llvm": {
+    "instructions": 7075202,
+    "cycles": 9238495
+   },
+   "base": {
+    "instructions": 16843251,
+    "cycles": 10568862
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 7074950,
+    "cycles": 10038961
+   },
+   "base": {
+    "instructions": 16843605,
+    "cycles": 10827202
+   },
+   "direct": {
+    "instructions": 16843260,
+    "cycles": 10844061
+   }
+  },
+  {
+   "direct": {
+    "instructions": 16843337,
+    "cycles": 10819218
+   },
+   "llvm": {
+    "instructions": 7075163,
+    "cycles": 9581690
+   },
+   "base": {
+    "instructions": 16843403,
+    "cycles": 10846270
+   }
+  }
+ ],
+ "primary:fastrand": [
+  {
+   "direct": {
+    "instructions": 44152279,
+    "cycles": 14331370
+   },
+   "base": {
+    "instructions": 44152475,
+    "cycles": 13436616
+   },
+   "llvm": {
+    "instructions": 30962283,
+    "cycles": 11687187
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 30962559,
+    "cycles": 11694905
+   },
+   "direct": {
+    "instructions": 44152488,
+    "cycles": 14279669
+   },
+   "base": {
+    "instructions": 44152570,
+    "cycles": 14475769
+   }
+  },
+  {
+   "base": {
+    "instructions": 44152342,
+    "cycles": 14046955
+   },
+   "direct": {
+    "instructions": 44152460,
+    "cycles": 14902460
+   },
+   "llvm": {
+    "instructions": 30962106,
+    "cycles": 11934658
+   }
+  },
+  {
+   "direct": {
+    "instructions": 44152105,
+    "cycles": 15143075
+   },
+   "llvm": {
+    "instructions": 30961747,
+    "cycles": 11847513
+   },
+   "base": {
+    "instructions": 44152519,
+    "cycles": 15078599
+   }
+  },
+  {
+   "base": {
+    "instructions": 44152221,
+    "cycles": 15181085
+   },
+   "llvm": {
+    "instructions": 30961870,
+    "cycles": 11872710
+   },
+   "direct": {
+    "instructions": 44152572,
+    "cycles": 16202889
+   }
+  },
+  {
+   "base": {
+    "instructions": 44152395,
+    "cycles": 12293046
+   },
+   "llvm": {
+    "instructions": 30961943,
+    "cycles": 9687491
+   },
+   "direct": {
+    "instructions": 44152440,
+    "cycles": 12253481
+   }
+  },
+  {
+   "base": {
+    "instructions": 44152217,
+    "cycles": 12361854
+   },
+   "llvm": {
+    "instructions": 30961945,
+    "cycles": 9850328
+   },
+   "direct": {
+    "instructions": 44152575,
+    "cycles": 12270050
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 30962398,
+    "cycles": 10021337
+   },
+   "direct": {
+    "instructions": 44152294,
+    "cycles": 12519524
+   },
+   "base": {
+    "instructions": 44152649,
+    "cycles": 12072064
+   }
+  },
+  {
+   "direct": {
+    "instructions": 44152386,
+    "cycles": 11954422
+   },
+   "base": {
+    "instructions": 44152027,
+    "cycles": 11651477
+   },
+   "llvm": {
+    "instructions": 30962167,
+    "cycles": 9790179
+   }
+  },
+  {
+   "base": {
+    "instructions": 44152412,
+    "cycles": 13496711
+   },
+   "direct": {
+    "instructions": 44152278,
+    "cycles": 12432211
+   },
+   "llvm": {
+    "instructions": 30961870,
+    "cycles": 10754447
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 30962297,
+    "cycles": 10310867
+   },
+   "base": {
+    "instructions": 44151990,
+    "cycles": 11926123
+   },
+   "direct": {
+    "instructions": 44152019,
+    "cycles": 12744409
+   }
+  },
+  {
+   "base": {
+    "instructions": 44152080,
+    "cycles": 14269209
+   },
+   "direct": {
+    "instructions": 44151865,
+    "cycles": 15469596
+   },
+   "llvm": {
+    "instructions": 30961982,
+    "cycles": 12173664
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 30961667,
+    "cycles": 10945410
+   },
+   "direct": {
+    "instructions": 44151743,
+    "cycles": 13427032
+   },
+   "base": {
+    "instructions": 44152053,
+    "cycles": 15287053
+   }
+  },
+  {
+   "direct": {
+    "instructions": 44152258,
+    "cycles": 15439199
+   },
+   "base": {
+    "instructions": 44152523,
+    "cycles": 13659586
+   },
+   "llvm": {
+    "instructions": 30961985,
+    "cycles": 11156428
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 30962106,
+    "cycles": 13225909
+   },
+   "base": {
+    "instructions": 44152119,
+    "cycles": 15492490
+   },
+   "direct": {
+    "instructions": 44152234,
+    "cycles": 13473401
+   }
+  },
+  {
+   "direct": {
+    "instructions": 44152302,
+    "cycles": 14374373
+   },
+   "llvm": {
+    "instructions": 30962576,
+    "cycles": 13263821
+   },
+   "base": {
+    "instructions": 44152642,
+    "cycles": 14535916
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 30961830,
+    "cycles": 10916931
+   },
+   "base": {
+    "instructions": 44152882,
+    "cycles": 13386700
+   },
+   "direct": {
+    "instructions": 44152002,
+    "cycles": 13413882
+   }
+  },
+  {
+   "direct": {
+    "instructions": 44152535,
+    "cycles": 13333015
+   },
+   "llvm": {
+    "instructions": 30962305,
+    "cycles": 10960438
+   },
+   "base": {
+    "instructions": 44152074,
+    "cycles": 13322050
+   }
+  }
+ ],
+ "primary:flate2": [
+  {
+   "direct": {
+    "instructions": 115016363,
+    "cycles": 49016804
+   },
+   "base": {
+    "instructions": 115017406,
+    "cycles": 49152723
+   },
+   "llvm": {
+    "instructions": 114950231,
+    "cycles": 49886382
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 114950252,
+    "cycles": 54070665
+   },
+   "direct": {
+    "instructions": 115016460,
+    "cycles": 54429594
+   },
+   "base": {
+    "instructions": 115017431,
+    "cycles": 54162437
+   }
+  },
+  {
+   "base": {
+    "instructions": 115017545,
+    "cycles": 54343805
+   },
+   "direct": {
+    "instructions": 115016500,
+    "cycles": 54356818
+   },
+   "llvm": {
+    "instructions": 114949834,
+    "cycles": 52891757
+   }
+  },
+  {
+   "direct": {
+    "instructions": 115016289,
+    "cycles": 50331605
+   },
+   "llvm": {
+    "instructions": 114950285,
+    "cycles": 50593407
+   },
+   "base": {
+    "instructions": 115017092,
+    "cycles": 50914735
+   }
+  },
+  {
+   "base": {
+    "instructions": 115016964,
+    "cycles": 51336743
+   },
+   "llvm": {
+    "instructions": 114950001,
+    "cycles": 50983394
+   },
+   "direct": {
+    "instructions": 115017159,
+    "cycles": 49684072
+   }
+  },
+  {
+   "base": {
+    "instructions": 115017094,
+    "cycles": 49749960
+   },
+   "llvm": {
+    "instructions": 114949805,
+    "cycles": 48984691
+   },
+   "direct": {
+    "instructions": 115015942,
+    "cycles": 49955077
+   }
+  },
+  {
+   "base": {
+    "instructions": 115017161,
+    "cycles": 45400198
+   },
+   "llvm": {
+    "instructions": 114950214,
+    "cycles": 48960481
+   },
+   "direct": {
+    "instructions": 115015975,
+    "cycles": 49577689
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 114951127,
+    "cycles": 49946989
+   },
+   "direct": {
+    "instructions": 115016791,
+    "cycles": 50742101
+   },
+   "base": {
+    "instructions": 115016578,
+    "cycles": 51794051
+   }
+  },
+  {
+   "direct": {
+    "instructions": 115016280,
+    "cycles": 50349176
+   },
+   "base": {
+    "instructions": 115017358,
+    "cycles": 50053210
+   },
+   "llvm": {
+    "instructions": 114949740,
+    "cycles": 46946497
+   }
+  },
+  {
+   "base": {
+    "instructions": 115016893,
+    "cycles": 38191868
+   },
+   "direct": {
+    "instructions": 115016244,
+    "cycles": 47001209
+   },
+   "llvm": {
+    "instructions": 114949668,
+    "cycles": 46007696
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 114949951,
+    "cycles": 44711926
+   },
+   "base": {
+    "instructions": 115016946,
+    "cycles": 36909232
+   },
+   "direct": {
+    "instructions": 115015972,
+    "cycles": 42972092
+   }
+  },
+  {
+   "base": {
+    "instructions": 115017594,
+    "cycles": 50844826
+   },
+   "direct": {
+    "instructions": 115016269,
+    "cycles": 51351693
+   },
+   "llvm": {
+    "instructions": 114949929,
+    "cycles": 51492306
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 114950100,
+    "cycles": 51311505
+   },
+   "direct": {
+    "instructions": 115016508,
+    "cycles": 51195730
+   },
+   "base": {
+    "instructions": 115017006,
+    "cycles": 51353586
+   }
+  },
+  {
+   "direct": {
+    "instructions": 115016147,
+    "cycles": 51365224
+   },
+   "base": {
+    "instructions": 115017036,
+    "cycles": 51945961
+   },
+   "llvm": {
+    "instructions": 114949976,
+    "cycles": 50409318
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 114949797,
+    "cycles": 48350422
+   },
+   "base": {
+    "instructions": 115017294,
+    "cycles": 44060582
+   },
+   "direct": {
+    "instructions": 115016416,
+    "cycles": 47428930
+   }
+  },
+  {
+   "direct": {
+    "instructions": 115016251,
+    "cycles": 46778994
+   },
+   "llvm": {
+    "instructions": 114949623,
+    "cycles": 47576029
+   },
+   "base": {
+    "instructions": 115017088,
+    "cycles": 46720256
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 114949756,
+    "cycles": 47020362
+   },
+   "base": {
+    "instructions": 115017874,
+    "cycles": 48731886
+   },
+   "direct": {
+    "instructions": 115016502,
+    "cycles": 47333871
+   }
+  },
+  {
+   "direct": {
+    "instructions": 115016273,
+    "cycles": 48961640
+   },
+   "llvm": {
+    "instructions": 114949951,
+    "cycles": 47105299
+   },
+   "base": {
+    "instructions": 115017158,
+    "cycles": 48420243
+   }
+  }
+ ],
+ "primary:hashbrown": [
+  {
+   "direct": {
+    "instructions": 42951187,
+    "cycles": 14860626
+   },
+   "base": {
+    "instructions": 42950928,
+    "cycles": 15656445
+   },
+   "llvm": {
+    "instructions": 29734812,
+    "cycles": 10871507
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 29734641,
+    "cycles": 9309756
+   },
+   "direct": {
+    "instructions": 42950921,
+    "cycles": 15617129
+   },
+   "base": {
+    "instructions": 42950556,
+    "cycles": 13217294
+   }
+  },
+  {
+   "base": {
+    "instructions": 42950316,
+    "cycles": 15856023
+   },
+   "direct": {
+    "instructions": 42950345,
+    "cycles": 13977777
+   },
+   "llvm": {
+    "instructions": 29735132,
+    "cycles": 11412670
+   }
+  },
+  {
+   "direct": {
+    "instructions": 42950947,
+    "cycles": 15172131
+   },
+   "llvm": {
+    "instructions": 29734794,
+    "cycles": 10434502
+   },
+   "base": {
+    "instructions": 42951377,
+    "cycles": 14714397
+   }
+  },
+  {
+   "base": {
+    "instructions": 42950833,
+    "cycles": 15693983
+   },
+   "llvm": {
+    "instructions": 29734586,
+    "cycles": 11209162
+   },
+   "direct": {
+    "instructions": 42950692,
+    "cycles": 16073638
+   }
+  },
+  {
+   "base": {
+    "instructions": 42950693,
+    "cycles": 15683218
+   },
+   "llvm": {
+    "instructions": 29734296,
+    "cycles": 10633190
+   },
+   "direct": {
+    "instructions": 42950850,
+    "cycles": 14050240
+   }
+  },
+  {
+   "base": {
+    "instructions": 42950951,
+    "cycles": 14841617
+   },
+   "llvm": {
+    "instructions": 29734522,
+    "cycles": 10749997
+   },
+   "direct": {
+    "instructions": 42951272,
+    "cycles": 11956398
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 29734360,
+    "cycles": 10795060
+   },
+   "direct": {
+    "instructions": 42951113,
+    "cycles": 13742058
+   },
+   "base": {
+    "instructions": 42950449,
+    "cycles": 15762462
+   }
+  },
+  {
+   "direct": {
+    "instructions": 42950739,
+    "cycles": 14234996
+   },
+   "base": {
+    "instructions": 42950835,
+    "cycles": 15394374
+   },
+   "llvm": {
+    "instructions": 29734684,
+    "cycles": 8847204
+   }
+  },
+  {
+   "base": {
+    "instructions": 42950596,
+    "cycles": 9669016
+   },
+   "direct": {
+    "instructions": 42950496,
+    "cycles": 11580618
+   },
+   "llvm": {
+    "instructions": 29734533,
+    "cycles": 10078103
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 29734444,
+    "cycles": 10849324
+   },
+   "base": {
+    "instructions": 42950759,
+    "cycles": 12137260
+   },
+   "direct": {
+    "instructions": 42950665,
+    "cycles": 12817120
+   }
+  },
+  {
+   "base": {
+    "instructions": 42950646,
+    "cycles": 12051839
+   },
+   "direct": {
+    "instructions": 42950854,
+    "cycles": 15578631
+   },
+   "llvm": {
+    "instructions": 29734434,
+    "cycles": 10997718
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 29734272,
+    "cycles": 11158254
+   },
+   "direct": {
+    "instructions": 42950617,
+    "cycles": 12467689
+   },
+   "base": {
+    "instructions": 42951040,
+    "cycles": 15838737
+   }
+  },
+  {
+   "direct": {
+    "instructions": 42950522,
+    "cycles": 15697934
+   },
+   "base": {
+    "instructions": 42950663,
+    "cycles": 15853395
+   },
+   "llvm": {
+    "instructions": 29734644,
+    "cycles": 11221039
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 29735055,
+    "cycles": 14195418
+   },
+   "base": {
+    "instructions": 42950515,
+    "cycles": 15543762
+   },
+   "direct": {
+    "instructions": 42950736,
+    "cycles": 15846285
+   }
+  },
+  {
+   "direct": {
+    "instructions": 42950640,
+    "cycles": 15559381
+   },
+   "llvm": {
+    "instructions": 29735022,
+    "cycles": 10539256
+   },
+   "base": {
+    "instructions": 42950822,
+    "cycles": 14980936
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 29734625,
+    "cycles": 8733761
+   },
+   "base": {
+    "instructions": 42951120,
+    "cycles": 11132236
+   },
+   "direct": {
+    "instructions": 42951227,
+    "cycles": 15261448
+   }
+  },
+  {
+   "direct": {
+    "instructions": 42950768,
+    "cycles": 15176248
+   },
+   "llvm": {
+    "instructions": 29734550,
+    "cycles": 10870135
+   },
+   "base": {
+    "instructions": 42951272,
+    "cycles": 15177692
+   }
+  }
+ ],
+ "primary:httparse": [
+  {
+   "direct": {
+    "instructions": 193637347,
+    "cycles": 75501195
+   },
+   "base": {
+    "instructions": 193877387,
+    "cycles": 75492174
+   },
+   "llvm": {
+    "instructions": 134117466,
+    "cycles": 45057824
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 134117386,
+    "cycles": 44512237
+   },
+   "direct": {
+    "instructions": 193637635,
+    "cycles": 75377640
+   },
+   "base": {
+    "instructions": 193877655,
+    "cycles": 75604543
+   }
+  },
+  {
+   "base": {
+    "instructions": 193877476,
+    "cycles": 75637116
+   },
+   "direct": {
+    "instructions": 193637737,
+    "cycles": 75603643
+   },
+   "llvm": {
+    "instructions": 134117907,
+    "cycles": 45838932
+   }
+  },
+  {
+   "direct": {
+    "instructions": 193637371,
+    "cycles": 81221170
+   },
+   "llvm": {
+    "instructions": 134117499,
+    "cycles": 48087735
+   },
+   "base": {
+    "instructions": 193878004,
+    "cycles": 81756507
+   }
+  },
+  {
+   "base": {
+    "instructions": 193877396,
+    "cycles": 81491208
+   },
+   "llvm": {
+    "instructions": 134117247,
+    "cycles": 48235899
+   },
+   "direct": {
+    "instructions": 193637429,
+    "cycles": 81316617
+   }
+  },
+  {
+   "base": {
+    "instructions": 193877815,
+    "cycles": 81560468
+   },
+   "llvm": {
+    "instructions": 134117656,
+    "cycles": 48465767
+   },
+   "direct": {
+    "instructions": 193637128,
+    "cycles": 81046464
+   }
+  },
+  {
+   "base": {
+    "instructions": 193877416,
+    "cycles": 81577666
+   },
+   "llvm": {
+    "instructions": 134117605,
+    "cycles": 48387048
+   },
+   "direct": {
+    "instructions": 193637203,
+    "cycles": 77804941
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 134117509,
+    "cycles": 46877899
+   },
+   "direct": {
+    "instructions": 193637587,
+    "cycles": 80498650
+   },
+   "base": {
+    "instructions": 193877700,
+    "cycles": 80533942
+   }
+  },
+  {
+   "direct": {
+    "instructions": 193637509,
+    "cycles": 80663104
+   },
+   "base": {
+    "instructions": 193877542,
+    "cycles": 80803519
+   },
+   "llvm": {
+    "instructions": 134117808,
+    "cycles": 47637102
+   }
+  },
+  {
+   "base": {
+    "instructions": 193877693,
+    "cycles": 80779101
+   },
+   "direct": {
+    "instructions": 193637225,
+    "cycles": 80435790
+   },
+   "llvm": {
+    "instructions": 134117796,
+    "cycles": 48031973
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 134117487,
+    "cycles": 48228434
+   },
+   "base": {
+    "instructions": 193877612,
+    "cycles": 80465925
+   },
+   "direct": {
+    "instructions": 193637609,
+    "cycles": 80160410
+   }
+  },
+  {
+   "base": {
+    "instructions": 193877630,
+    "cycles": 80278579
+   },
+   "direct": {
+    "instructions": 193637225,
+    "cycles": 80209656
+   },
+   "llvm": {
+    "instructions": 134117949,
+    "cycles": 46725480
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 134117442,
+    "cycles": 47564681
+   },
+   "direct": {
+    "instructions": 193637688,
+    "cycles": 79737674
+   },
+   "base": {
+    "instructions": 193877958,
+    "cycles": 58679998
+   }
+  },
+  {
+   "direct": {
+    "instructions": 193637933,
+    "cycles": 54497995
+   },
+   "base": {
+    "instructions": 193877685,
+    "cycles": 64910376
+   },
+   "llvm": {
+    "instructions": 134117250,
+    "cycles": 40081290
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 134118240,
+    "cycles": 45564322
+   },
+   "base": {
+    "instructions": 193877832,
+    "cycles": 78847574
+   },
+   "direct": {
+    "instructions": 193637138,
+    "cycles": 68929001
+   }
+  },
+  {
+   "direct": {
+    "instructions": 193637511,
+    "cycles": 65239290
+   },
+   "llvm": {
+    "instructions": 134117411,
+    "cycles": 39341080
+   },
+   "base": {
+    "instructions": 193877743,
+    "cycles": 82827570
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 134117564,
+    "cycles": 47907699
+   },
+   "base": {
+    "instructions": 193877715,
+    "cycles": 81167569
+   },
+   "direct": {
+    "instructions": 193637798,
+    "cycles": 81278470
+   }
+  },
+  {
+   "direct": {
+    "instructions": 193637367,
+    "cycles": 81229942
+   },
+   "llvm": {
+    "instructions": 134117507,
+    "cycles": 48405519
+   },
+   "base": {
+    "instructions": 193877433,
+    "cycles": 81503759
+   }
+  }
+ ],
+ "primary:itoa": [
+  {
+   "direct": {
+    "instructions": 45859376,
+    "cycles": 21172825
+   },
+   "base": {
+    "instructions": 45859576,
+    "cycles": 21217360
+   },
+   "llvm": {
+    "instructions": 33990990,
+    "cycles": 15613580
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 33990109,
+    "cycles": 15628060
+   },
+   "direct": {
+    "instructions": 45859805,
+    "cycles": 21094452
+   },
+   "base": {
+    "instructions": 45859591,
+    "cycles": 21194923
+   }
+  },
+  {
+   "base": {
+    "instructions": 45859666,
+    "cycles": 21158828
+   },
+   "direct": {
+    "instructions": 45859407,
+    "cycles": 21126190
+   },
+   "llvm": {
+    "instructions": 33990597,
+    "cycles": 15537327
+   }
+  },
+  {
+   "direct": {
+    "instructions": 45859714,
+    "cycles": 21143281
+   },
+   "llvm": {
+    "instructions": 33990277,
+    "cycles": 15634943
+   },
+   "base": {
+    "instructions": 45859364,
+    "cycles": 21133537
+   }
+  },
+  {
+   "base": {
+    "instructions": 45859844,
+    "cycles": 21165856
+   },
+   "llvm": {
+    "instructions": 33990409,
+    "cycles": 15593988
+   },
+   "direct": {
+    "instructions": 45859574,
+    "cycles": 21112997
+   }
+  },
+  {
+   "base": {
+    "instructions": 45859651,
+    "cycles": 21151197
+   },
+   "llvm": {
+    "instructions": 33990507,
+    "cycles": 15632171
+   },
+   "direct": {
+    "instructions": 45859336,
+    "cycles": 21153200
+   }
+  },
+  {
+   "base": {
+    "instructions": 45859202,
+    "cycles": 21137526
+   },
+   "llvm": {
+    "instructions": 33989947,
+    "cycles": 15602754
+   },
+   "direct": {
+    "instructions": 45859456,
+    "cycles": 21153398
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 33990063,
+    "cycles": 15596127
+   },
+   "direct": {
+    "instructions": 45859882,
+    "cycles": 21167358
+   },
+   "base": {
+    "instructions": 45859881,
+    "cycles": 21139910
+   }
+  },
+  {
+   "direct": {
+    "instructions": 45859640,
+    "cycles": 21144396
+   },
+   "base": {
+    "instructions": 45859316,
+    "cycles": 21181481
+   },
+   "llvm": {
+    "instructions": 33990626,
+    "cycles": 15612859
+   }
+  },
+  {
+   "base": {
+    "instructions": 45860019,
+    "cycles": 21173520
+   },
+   "direct": {
+    "instructions": 45859697,
+    "cycles": 21077276
+   },
+   "llvm": {
+    "instructions": 33990455,
+    "cycles": 15629110
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 33990066,
+    "cycles": 15605183
+   },
+   "base": {
+    "instructions": 45859510,
+    "cycles": 21092891
+   },
+   "direct": {
+    "instructions": 45859627,
+    "cycles": 21091108
+   }
+  },
+  {
+   "base": {
+    "instructions": 45859260,
+    "cycles": 21179246
+   },
+   "direct": {
+    "instructions": 45859300,
+    "cycles": 21133390
+   },
+   "llvm": {
+    "instructions": 33990234,
+    "cycles": 15630782
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 33990229,
+    "cycles": 15542717
+   },
+   "direct": {
+    "instructions": 45859220,
+    "cycles": 21123393
+   },
+   "base": {
+    "instructions": 45859608,
+    "cycles": 21112972
+   }
+  },
+  {
+   "direct": {
+    "instructions": 45859257,
+    "cycles": 21139752
+   },
+   "base": {
+    "instructions": 45859767,
+    "cycles": 21191724
+   },
+   "llvm": {
+    "instructions": 33990146,
+    "cycles": 15638530
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 33990305,
+    "cycles": 15617981
+   },
+   "base": {
+    "instructions": 45859796,
+    "cycles": 21140001
+   },
+   "direct": {
+    "instructions": 45859748,
+    "cycles": 21125966
+   }
+  },
+  {
+   "direct": {
+    "instructions": 45859669,
+    "cycles": 21173462
+   },
+   "llvm": {
+    "instructions": 33990234,
+    "cycles": 15622447
+   },
+   "base": {
+    "instructions": 45859149,
+    "cycles": 21167748
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 33990313,
+    "cycles": 15618201
+   },
+   "base": {
+    "instructions": 45859699,
+    "cycles": 21144499
+   },
+   "direct": {
+    "instructions": 45859988,
+    "cycles": 21069525
+   }
+  },
+  {
+   "direct": {
+    "instructions": 45859650,
+    "cycles": 21068638
+   },
+   "llvm": {
+    "instructions": 33990871,
+    "cycles": 15639840
+   },
+   "base": {
+    "instructions": 45859668,
+    "cycles": 21148587
+   }
+  }
+ ],
+ "primary:memchr": [
+  {
+   "direct": {
+    "instructions": 70983018,
+    "cycles": 25182709
+   },
+   "base": {
+    "instructions": 70982987,
+    "cycles": 25281272
+   },
+   "llvm": {
+    "instructions": 58036726,
+    "cycles": 21375189
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 58037201,
+    "cycles": 21048095
+   },
+   "direct": {
+    "instructions": 70982979,
+    "cycles": 25204708
+   },
+   "base": {
+    "instructions": 70982699,
+    "cycles": 25224800
+   }
+  },
+  {
+   "base": {
+    "instructions": 70983030,
+    "cycles": 25241948
+   },
+   "direct": {
+    "instructions": 70982859,
+    "cycles": 25449947
+   },
+   "llvm": {
+    "instructions": 58036523,
+    "cycles": 21024044
+   }
+  },
+  {
+   "direct": {
+    "instructions": 70982879,
+    "cycles": 25257848
+   },
+   "llvm": {
+    "instructions": 58036979,
+    "cycles": 21017094
+   },
+   "base": {
+    "instructions": 70983155,
+    "cycles": 25181251
+   }
+  },
+  {
+   "base": {
+    "instructions": 70982452,
+    "cycles": 25200937
+   },
+   "llvm": {
+    "instructions": 58036999,
+    "cycles": 20013076
+   },
+   "direct": {
+    "instructions": 70982962,
+    "cycles": 21251156
+   }
+  },
+  {
+   "base": {
+    "instructions": 70982819,
+    "cycles": 22097129
+   },
+   "llvm": {
+    "instructions": 58036714,
+    "cycles": 15915787
+   },
+   "direct": {
+    "instructions": 70983022,
+    "cycles": 18999341
+   }
+  },
+  {
+   "base": {
+    "instructions": 70983050,
+    "cycles": 22787784
+   },
+   "llvm": {
+    "instructions": 58036489,
+    "cycles": 21007051
+   },
+   "direct": {
+    "instructions": 70982522,
+    "cycles": 24477116
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 58036977,
+    "cycles": 16596123
+   },
+   "direct": {
+    "instructions": 70982975,
+    "cycles": 17616369
+   },
+   "base": {
+    "instructions": 70983290,
+    "cycles": 22031768
+   }
+  },
+  {
+   "direct": {
+    "instructions": 70983114,
+    "cycles": 24220066
+   },
+   "base": {
+    "instructions": 70982782,
+    "cycles": 23521333
+   },
+   "llvm": {
+    "instructions": 58036616,
+    "cycles": 18843762
+   }
+  },
+  {
+   "base": {
+    "instructions": 70983198,
+    "cycles": 23913729
+   },
+   "direct": {
+    "instructions": 70983283,
+    "cycles": 24131921
+   },
+   "llvm": {
+    "instructions": 58036688,
+    "cycles": 19900119
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 58036835,
+    "cycles": 20540784
+   },
+   "base": {
+    "instructions": 70982771,
+    "cycles": 24232321
+   },
+   "direct": {
+    "instructions": 70983281,
+    "cycles": 21647756
+   }
+  },
+  {
+   "base": {
+    "instructions": 70982796,
+    "cycles": 20447873
+   },
+   "direct": {
+    "instructions": 70983308,
+    "cycles": 22291198
+   },
+   "llvm": {
+    "instructions": 58036537,
+    "cycles": 18279537
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 58037006,
+    "cycles": 18186659
+   },
+   "direct": {
+    "instructions": 70982914,
+    "cycles": 23179060
+   },
+   "base": {
+    "instructions": 70983182,
+    "cycles": 23175292
+   }
+  },
+  {
+   "direct": {
+    "instructions": 70983010,
+    "cycles": 23720818
+   },
+   "base": {
+    "instructions": 70983350,
+    "cycles": 22892335
+   },
+   "llvm": {
+    "instructions": 58036726,
+    "cycles": 19275006
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 58036791,
+    "cycles": 18829704
+   },
+   "base": {
+    "instructions": 70982861,
+    "cycles": 23479316
+   },
+   "direct": {
+    "instructions": 70982509,
+    "cycles": 23042816
+   }
+  },
+  {
+   "direct": {
+    "instructions": 70983020,
+    "cycles": 23214839
+   },
+   "llvm": {
+    "instructions": 58037175,
+    "cycles": 19322160
+   },
+   "base": {
+    "instructions": 70982754,
+    "cycles": 22994827
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 58036582,
+    "cycles": 19164645
+   },
+   "base": {
+    "instructions": 70983163,
+    "cycles": 22753596
+   },
+   "direct": {
+    "instructions": 70983202,
+    "cycles": 23409923
+   }
+  },
+  {
+   "direct": {
+    "instructions": 70983310,
+    "cycles": 23128434
+   },
+   "llvm": {
+    "instructions": 58036738,
+    "cycles": 19123139
+   },
+   "base": {
+    "instructions": 70982781,
+    "cycles": 22748286
+   }
+  }
+ ],
+ "primary:percent-encoding": [
+  {
+   "direct": {
+    "instructions": 475914942,
+    "cycles": 145035971
+   },
+   "base": {
+    "instructions": 475915200,
+    "cycles": 144550186
+   },
+   "llvm": {
+    "instructions": 373214367,
+    "cycles": 116521872
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 373214768,
+    "cycles": 119879148
+   },
+   "direct": {
+    "instructions": 475914316,
+    "cycles": 145848599
+   },
+   "base": {
+    "instructions": 475914853,
+    "cycles": 145560320
+   }
+  },
+  {
+   "base": {
+    "instructions": 475914384,
+    "cycles": 144050455
+   },
+   "direct": {
+    "instructions": 475914231,
+    "cycles": 146424519
+   },
+   "llvm": {
+    "instructions": 373215068,
+    "cycles": 130269024
+   }
+  },
+  {
+   "direct": {
+    "instructions": 475914982,
+    "cycles": 158979663
+   },
+   "llvm": {
+    "instructions": 373214575,
+    "cycles": 100343580
+   },
+   "base": {
+    "instructions": 475914218,
+    "cycles": 118368595
+   }
+  },
+  {
+   "base": {
+    "instructions": 475914851,
+    "cycles": 151564639
+   },
+   "llvm": {
+    "instructions": 373214944,
+    "cycles": 122543835
+   },
+   "direct": {
+    "instructions": 475914434,
+    "cycles": 152522816
+   }
+  },
+  {
+   "base": {
+    "instructions": 475914402,
+    "cycles": 157474547
+   },
+   "llvm": {
+    "instructions": 373214623,
+    "cycles": 124714188
+   },
+   "direct": {
+    "instructions": 475914760,
+    "cycles": 158719960
+   }
+  },
+  {
+   "base": {
+    "instructions": 475914501,
+    "cycles": 157002302
+   },
+   "llvm": {
+    "instructions": 373214728,
+    "cycles": 128863258
+   },
+   "direct": {
+    "instructions": 475914217,
+    "cycles": 160979408
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 373214872,
+    "cycles": 125401608
+   },
+   "direct": {
+    "instructions": 475914644,
+    "cycles": 128202540
+   },
+   "base": {
+    "instructions": 475914132,
+    "cycles": 136186909
+   }
+  },
+  {
+   "direct": {
+    "instructions": 475914178,
+    "cycles": 134850206
+   },
+   "base": {
+    "instructions": 475914715,
+    "cycles": 122866621
+   },
+   "llvm": {
+    "instructions": 373214947,
+    "cycles": 126133616
+   }
+  },
+  {
+   "base": {
+    "instructions": 475914537,
+    "cycles": 154712870
+   },
+   "direct": {
+    "instructions": 475914934,
+    "cycles": 143751419
+   },
+   "llvm": {
+    "instructions": 373214927,
+    "cycles": 114661095
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 373215036,
+    "cycles": 116791623
+   },
+   "base": {
+    "instructions": 475914374,
+    "cycles": 142596790
+   },
+   "direct": {
+    "instructions": 475914516,
+    "cycles": 161852061
+   }
+  },
+  {
+   "base": {
+    "instructions": 475914544,
+    "cycles": 164391895
+   },
+   "direct": {
+    "instructions": 475914598,
+    "cycles": 164717734
+   },
+   "llvm": {
+    "instructions": 373214460,
+    "cycles": 136046913
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 373214876,
+    "cycles": 135694838
+   },
+   "direct": {
+    "instructions": 475914887,
+    "cycles": 164445847
+   },
+   "base": {
+    "instructions": 475914675,
+    "cycles": 164685559
+   }
+  },
+  {
+   "direct": {
+    "instructions": 475914381,
+    "cycles": 164396289
+   },
+   "base": {
+    "instructions": 475914455,
+    "cycles": 164584275
+   },
+   "llvm": {
+    "instructions": 373214600,
+    "cycles": 137038845
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 373214843,
+    "cycles": 132287682
+   },
+   "base": {
+    "instructions": 475914428,
+    "cycles": 150973217
+   },
+   "direct": {
+    "instructions": 475914691,
+    "cycles": 160877872
+   }
+  },
+  {
+   "direct": {
+    "instructions": 475914486,
+    "cycles": 154542347
+   },
+   "llvm": {
+    "instructions": 373214427,
+    "cycles": 123726480
+   },
+   "base": {
+    "instructions": 475914399,
+    "cycles": 154728420
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 373214772,
+    "cycles": 128110227
+   },
+   "base": {
+    "instructions": 475914665,
+    "cycles": 158865237
+   },
+   "direct": {
+    "instructions": 475914648,
+    "cycles": 157665412
+   }
+  },
+  {
+   "direct": {
+    "instructions": 475914727,
+    "cycles": 143624553
+   },
+   "llvm": {
+    "instructions": 373214665,
+    "cycles": 107544111
+   },
+   "base": {
+    "instructions": 475914468,
+    "cycles": 144785049
+   }
+  }
+ ],
+ "primary:ryu": [
+  {
+   "direct": {
+    "instructions": 35501945,
+    "cycles": 15453626
+   },
+   "base": {
+    "instructions": 35502144,
+    "cycles": 14426240
+   },
+   "llvm": {
+    "instructions": 26985520,
+    "cycles": 11816474
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 26985732,
+    "cycles": 12822066
+   },
+   "direct": {
+    "instructions": 35502292,
+    "cycles": 14922109
+   },
+   "base": {
+    "instructions": 35502152,
+    "cycles": 16476533
+   }
+  },
+  {
+   "base": {
+    "instructions": 35502301,
+    "cycles": 15034840
+   },
+   "direct": {
+    "instructions": 35502337,
+    "cycles": 16306596
+   },
+   "llvm": {
+    "instructions": 26985239,
+    "cycles": 14046863
+   }
+  },
+  {
+   "direct": {
+    "instructions": 35502338,
+    "cycles": 15793469
+   },
+   "llvm": {
+    "instructions": 26985761,
+    "cycles": 12973973
+   },
+   "base": {
+    "instructions": 35502582,
+    "cycles": 16131090
+   }
+  },
+  {
+   "base": {
+    "instructions": 35501985,
+    "cycles": 15474603
+   },
+   "llvm": {
+    "instructions": 26985438,
+    "cycles": 15737132
+   },
+   "direct": {
+    "instructions": 35502854,
+    "cycles": 17442971
+   }
+  },
+  {
+   "base": {
+    "instructions": 35502149,
+    "cycles": 15933519
+   },
+   "llvm": {
+    "instructions": 26985697,
+    "cycles": 13574716
+   },
+   "direct": {
+    "instructions": 35502106,
+    "cycles": 17646654
+   }
+  },
+  {
+   "base": {
+    "instructions": 35502196,
+    "cycles": 17651243
+   },
+   "llvm": {
+    "instructions": 26985597,
+    "cycles": 13185249
+   },
+   "direct": {
+    "instructions": 35502309,
+    "cycles": 16534928
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 26985423,
+    "cycles": 15608334
+   },
+   "direct": {
+    "instructions": 35502118,
+    "cycles": 17590703
+   },
+   "base": {
+    "instructions": 35502476,
+    "cycles": 14903085
+   }
+  },
+  {
+   "direct": {
+    "instructions": 35502057,
+    "cycles": 15934031
+   },
+   "base": {
+    "instructions": 35502777,
+    "cycles": 17867454
+   },
+   "llvm": {
+    "instructions": 26985636,
+    "cycles": 15393291
+   }
+  },
+  {
+   "base": {
+    "instructions": 35502669,
+    "cycles": 15539158
+   },
+   "direct": {
+    "instructions": 35502248,
+    "cycles": 16305486
+   },
+   "llvm": {
+    "instructions": 26999060,
+    "cycles": 13855465
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 26985897,
+    "cycles": 14581877
+   },
+   "base": {
+    "instructions": 35502628,
+    "cycles": 16727668
+   },
+   "direct": {
+    "instructions": 35502143,
+    "cycles": 18063389
+   }
+  },
+  {
+   "base": {
+    "instructions": 35502082,
+    "cycles": 18225896
+   },
+   "direct": {
+    "instructions": 35502315,
+    "cycles": 18200044
+   },
+   "llvm": {
+    "instructions": 26985892,
+    "cycles": 15788649
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 26985801,
+    "cycles": 13519231
+   },
+   "direct": {
+    "instructions": 35501846,
+    "cycles": 15909759
+   },
+   "base": {
+    "instructions": 35502091,
+    "cycles": 14992312
+   }
+  },
+  {
+   "direct": {
+    "instructions": 35501998,
+    "cycles": 14133721
+   },
+   "base": {
+    "instructions": 35502150,
+    "cycles": 16597468
+   },
+   "llvm": {
+    "instructions": 26985467,
+    "cycles": 14621399
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 26985745,
+    "cycles": 15098252
+   },
+   "base": {
+    "instructions": 35502542,
+    "cycles": 17503167
+   },
+   "direct": {
+    "instructions": 35502380,
+    "cycles": 17517642
+   }
+  },
+  {
+   "direct": {
+    "instructions": 35502060,
+    "cycles": 17523350
+   },
+   "llvm": {
+    "instructions": 26985647,
+    "cycles": 15236911
+   },
+   "base": {
+    "instructions": 35502124,
+    "cycles": 18106071
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 26986177,
+    "cycles": 15309150
+   },
+   "base": {
+    "instructions": 35502184,
+    "cycles": 17531604
+   },
+   "direct": {
+    "instructions": 35502263,
+    "cycles": 18127616
+   }
+  },
+  {
+   "direct": {
+    "instructions": 35502375,
+    "cycles": 17490851
+   },
+   "llvm": {
+    "instructions": 26985292,
+    "cycles": 15284277
+   },
+   "base": {
+    "instructions": 35502060,
+    "cycles": 17547473
+   }
+  }
+ ],
+ "primary:shlex": [
+  {
+   "direct": {
+    "instructions": 387318940,
+    "cycles": 150859884
+   },
+   "base": {
+    "instructions": 387319297,
+    "cycles": 151965112
+   },
+   "llvm": {
+    "instructions": 286342691,
+    "cycles": 120872813
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 286342640,
+    "cycles": 121519391
+   },
+   "direct": {
+    "instructions": 387319328,
+    "cycles": 151055173
+   },
+   "base": {
+    "instructions": 387319479,
+    "cycles": 152042697
+   }
+  },
+  {
+   "base": {
+    "instructions": 387319057,
+    "cycles": 150684859
+   },
+   "direct": {
+    "instructions": 387319550,
+    "cycles": 145901491
+   },
+   "llvm": {
+    "instructions": 286342608,
+    "cycles": 109285591
+   }
+  },
+  {
+   "direct": {
+    "instructions": 387319273,
+    "cycles": 115867055
+   },
+   "llvm": {
+    "instructions": 286342337,
+    "cycles": 107779450
+   },
+   "base": {
+    "instructions": 387319283,
+    "cycles": 130416986
+   }
+  },
+  {
+   "base": {
+    "instructions": 387319318,
+    "cycles": 110361369
+   },
+   "llvm": {
+    "instructions": 286342842,
+    "cycles": 106189850
+   },
+   "direct": {
+    "instructions": 387319261,
+    "cycles": 124152437
+   }
+  },
+  {
+   "base": {
+    "instructions": 387318647,
+    "cycles": 128006613
+   },
+   "llvm": {
+    "instructions": 286342321,
+    "cycles": 101683667
+   },
+   "direct": {
+    "instructions": 387319381,
+    "cycles": 126726896
+   }
+  },
+  {
+   "base": {
+    "instructions": 387318699,
+    "cycles": 133377046
+   },
+   "llvm": {
+    "instructions": 286342137,
+    "cycles": 107624797
+   },
+   "direct": {
+    "instructions": 387318967,
+    "cycles": 140184509
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 286342152,
+    "cycles": 112956317
+   },
+   "direct": {
+    "instructions": 387319509,
+    "cycles": 150882216
+   },
+   "base": {
+    "instructions": 387319068,
+    "cycles": 152776854
+   }
+  },
+  {
+   "direct": {
+    "instructions": 387319592,
+    "cycles": 154616883
+   },
+   "base": {
+    "instructions": 387319650,
+    "cycles": 153329105
+   },
+   "llvm": {
+    "instructions": 286342459,
+    "cycles": 120059982
+   }
+  },
+  {
+   "base": {
+    "instructions": 387319607,
+    "cycles": 154514897
+   },
+   "direct": {
+    "instructions": 387319055,
+    "cycles": 155864931
+   },
+   "llvm": {
+    "instructions": 286342561,
+    "cycles": 117726916
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 286342577,
+    "cycles": 118341815
+   },
+   "base": {
+    "instructions": 387318908,
+    "cycles": 150805895
+   },
+   "direct": {
+    "instructions": 387319289,
+    "cycles": 148925153
+   }
+  },
+  {
+   "base": {
+    "instructions": 387319255,
+    "cycles": 147711200
+   },
+   "direct": {
+    "instructions": 387319086,
+    "cycles": 141706704
+   },
+   "llvm": {
+    "instructions": 286342308,
+    "cycles": 108969364
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 286342650,
+    "cycles": 110391026
+   },
+   "direct": {
+    "instructions": 387319077,
+    "cycles": 143581505
+   },
+   "base": {
+    "instructions": 387319454,
+    "cycles": 149716625
+   }
+  },
+  {
+   "direct": {
+    "instructions": 387319368,
+    "cycles": 150477504
+   },
+   "base": {
+    "instructions": 387319443,
+    "cycles": 149858573
+   },
+   "llvm": {
+    "instructions": 286342234,
+    "cycles": 112670045
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 286342802,
+    "cycles": 118243145
+   },
+   "base": {
+    "instructions": 387318905,
+    "cycles": 151452245
+   },
+   "direct": {
+    "instructions": 387319224,
+    "cycles": 151125699
+   }
+  },
+  {
+   "direct": {
+    "instructions": 387319274,
+    "cycles": 151627570
+   },
+   "llvm": {
+    "instructions": 286342588,
+    "cycles": 121157140
+   },
+   "base": {
+    "instructions": 387318905,
+    "cycles": 149964911
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 286342679,
+    "cycles": 77782212
+   },
+   "base": {
+    "instructions": 387318839,
+    "cycles": 119981921
+   },
+   "direct": {
+    "instructions": 387319533,
+    "cycles": 86288174
+   }
+  },
+  {
+   "direct": {
+    "instructions": 387318896,
+    "cycles": 91380982
+   },
+   "llvm": {
+    "instructions": 286342129,
+    "cycles": 93274643
+   },
+   "base": {
+    "instructions": 387319405,
+    "cycles": 117091115
+   }
+  }
+ ],
+ "primary:unicode-segmentation": [
+  {
+   "direct": {
+    "instructions": 1108027761,
+    "cycles": 415310905
+   },
+   "base": {
+    "instructions": 1106959946,
+    "cycles": 412946371
+   },
+   "llvm": {
+    "instructions": 631162633,
+    "cycles": 254503836
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 631162630,
+    "cycles": 256919234
+   },
+   "direct": {
+    "instructions": 1108028105,
+    "cycles": 415138309
+   },
+   "base": {
+    "instructions": 1106960450,
+    "cycles": 411079003
+   }
+  },
+  {
+   "base": {
+    "instructions": 1106960437,
+    "cycles": 403029995
+   },
+   "direct": {
+    "instructions": 1108028563,
+    "cycles": 397919607
+   },
+   "llvm": {
+    "instructions": 631163518,
+    "cycles": 246302614
+   }
+  },
+  {
+   "direct": {
+    "instructions": 1108028618,
+    "cycles": 400567585
+   },
+   "llvm": {
+    "instructions": 631163056,
+    "cycles": 247320149
+   },
+   "base": {
+    "instructions": 1106960466,
+    "cycles": 421608513
+   }
+  },
+  {
+   "base": {
+    "instructions": 1106960557,
+    "cycles": 418483346
+   },
+   "llvm": {
+    "instructions": 631163183,
+    "cycles": 250933839
+   },
+   "direct": {
+    "instructions": 1108027979,
+    "cycles": 405525957
+   }
+  },
+  {
+   "base": {
+    "instructions": 1106960748,
+    "cycles": 414567359
+   },
+   "llvm": {
+    "instructions": 631162743,
+    "cycles": 241445137
+   },
+   "direct": {
+    "instructions": 1108028183,
+    "cycles": 366621252
+   }
+  },
+  {
+   "base": {
+    "instructions": 1106960111,
+    "cycles": 384817681
+   },
+   "llvm": {
+    "instructions": 631163004,
+    "cycles": 234099780
+   },
+   "direct": {
+    "instructions": 1108028665,
+    "cycles": 385890547
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 631163450,
+    "cycles": 232565260
+   },
+   "direct": {
+    "instructions": 1108028612,
+    "cycles": 385651246
+   },
+   "base": {
+    "instructions": 1106960444,
+    "cycles": 385737467
+   }
+  },
+  {
+   "direct": {
+    "instructions": 1108028358,
+    "cycles": 415317393
+   },
+   "base": {
+    "instructions": 1106960433,
+    "cycles": 439142325
+   },
+   "llvm": {
+    "instructions": 631162993,
+    "cycles": 266125594
+   }
+  },
+  {
+   "base": {
+    "instructions": 1106960417,
+    "cycles": 387705061
+   },
+   "direct": {
+    "instructions": 1108028372,
+    "cycles": 448475040
+   },
+   "llvm": {
+    "instructions": 631162822,
+    "cycles": 245959441
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 631162778,
+    "cycles": 237498282
+   },
+   "base": {
+    "instructions": 1106960547,
+    "cycles": 334770910
+   },
+   "direct": {
+    "instructions": 1108028197,
+    "cycles": 319957041
+   }
+  },
+  {
+   "base": {
+    "instructions": 1106959895,
+    "cycles": 408351989
+   },
+   "direct": {
+    "instructions": 1108028123,
+    "cycles": 360586585
+   },
+   "llvm": {
+    "instructions": 631162599,
+    "cycles": 235186511
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 631162963,
+    "cycles": 253871593
+   },
+   "direct": {
+    "instructions": 1108028178,
+    "cycles": 367028549
+   },
+   "base": {
+    "instructions": 1106960157,
+    "cycles": 374662030
+   }
+  },
+  {
+   "direct": {
+    "instructions": 1108028581,
+    "cycles": 391339662
+   },
+   "base": {
+    "instructions": 1106960390,
+    "cycles": 384361398
+   },
+   "llvm": {
+    "instructions": 631162944,
+    "cycles": 232945155
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 631163042,
+    "cycles": 231588216
+   },
+   "base": {
+    "instructions": 1106960656,
+    "cycles": 387389310
+   },
+   "direct": {
+    "instructions": 1108028136,
+    "cycles": 389706867
+   }
+  },
+  {
+   "direct": {
+    "instructions": 1108028032,
+    "cycles": 377867476
+   },
+   "llvm": {
+    "instructions": 631162716,
+    "cycles": 221096969
+   },
+   "base": {
+    "instructions": 1106960113,
+    "cycles": 347076713
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 631162884,
+    "cycles": 203452505
+   },
+   "base": {
+    "instructions": 1106959986,
+    "cycles": 335359707
+   },
+   "direct": {
+    "instructions": 1108028539,
+    "cycles": 403492467
+   }
+  },
+  {
+   "direct": {
+    "instructions": 1108028041,
+    "cycles": 387460660
+   },
+   "llvm": {
+    "instructions": 631162797,
+    "cycles": 227114456
+   },
+   "base": {
+    "instructions": 1106960595,
+    "cycles": 374378833
+   }
+  }
+ ],
+ "holdout:semver:parse": [
+  {
+   "direct": {
+    "instructions": 277999327,
+    "cycles": 104446369
+   },
+   "base": {
+    "instructions": 277998947,
+    "cycles": 98608681
+   },
+   "llvm": {
+    "instructions": 173267363,
+    "cycles": 49676849
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 173266546,
+    "cycles": 53892250
+   },
+   "direct": {
+    "instructions": 277999096,
+    "cycles": 100186111
+   },
+   "base": {
+    "instructions": 277999050,
+    "cycles": 79750148
+   }
+  },
+  {
+   "base": {
+    "instructions": 277998961,
+    "cycles": 107179941
+   },
+   "direct": {
+    "instructions": 277998990,
+    "cycles": 101293497
+   },
+   "llvm": {
+    "instructions": 173266719,
+    "cycles": 55588989
+   }
+  },
+  {
+   "direct": {
+    "instructions": 277998986,
+    "cycles": 105552356
+   },
+   "llvm": {
+    "instructions": 173267379,
+    "cycles": 46289815
+   },
+   "base": {
+    "instructions": 277999296,
+    "cycles": 100227815
+   }
+  },
+  {
+   "base": {
+    "instructions": 277999141,
+    "cycles": 107407754
+   },
+   "llvm": {
+    "instructions": 173267092,
+    "cycles": 63921323
+   },
+   "direct": {
+    "instructions": 277999147,
+    "cycles": 109860803
+   }
+  },
+  {
+   "base": {
+    "instructions": 277999252,
+    "cycles": 106826318
+   },
+   "llvm": {
+    "instructions": 173266726,
+    "cycles": 53130630
+   },
+   "direct": {
+    "instructions": 277999802,
+    "cycles": 97625381
+   }
+  },
+  {
+   "base": {
+    "instructions": 277999243,
+    "cycles": 104372199
+   },
+   "llvm": {
+    "instructions": 173267572,
+    "cycles": 59259356
+   },
+   "direct": {
+    "instructions": 277999329,
+    "cycles": 100150683
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 173267011,
+    "cycles": 59711582
+   },
+   "direct": {
+    "instructions": 277999311,
+    "cycles": 100585993
+   },
+   "base": {
+    "instructions": 277999322,
+    "cycles": 102484816
+   }
+  },
+  {
+   "direct": {
+    "instructions": 277999608,
+    "cycles": 100829453
+   },
+   "base": {
+    "instructions": 277998824,
+    "cycles": 101904356
+   },
+   "llvm": {
+    "instructions": 173267198,
+    "cycles": 57062496
+   }
+  },
+  {
+   "base": {
+    "instructions": 277999199,
+    "cycles": 101238402
+   },
+   "direct": {
+    "instructions": 277999055,
+    "cycles": 100748994
+   },
+   "llvm": {
+    "instructions": 173266752,
+    "cycles": 60092275
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 173266955,
+    "cycles": 65655297
+   },
+   "base": {
+    "instructions": 277998993,
+    "cycles": 103507320
+   },
+   "direct": {
+    "instructions": 277999171,
+    "cycles": 103740981
+   }
+  },
+  {
+   "base": {
+    "instructions": 277999055,
+    "cycles": 104041237
+   },
+   "direct": {
+    "instructions": 277998908,
+    "cycles": 107713542
+   },
+   "llvm": {
+    "instructions": 173266778,
+    "cycles": 60317376
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 173267679,
+    "cycles": 59984960
+   },
+   "direct": {
+    "instructions": 277999660,
+    "cycles": 104905162
+   },
+   "base": {
+    "instructions": 277999289,
+    "cycles": 104021022
+   }
+  },
+  {
+   "direct": {
+    "instructions": 277999292,
+    "cycles": 105199910
+   },
+   "base": {
+    "instructions": 277999563,
+    "cycles": 104744433
+   },
+   "llvm": {
+    "instructions": 173267359,
+    "cycles": 59579240
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 173266865,
+    "cycles": 60243385
+   },
+   "base": {
+    "instructions": 277999432,
+    "cycles": 104807154
+   },
+   "direct": {
+    "instructions": 277999604,
+    "cycles": 104984780
+   }
+  },
+  {
+   "direct": {
+    "instructions": 277999253,
+    "cycles": 104809656
+   },
+   "llvm": {
+    "instructions": 173266570,
+    "cycles": 59494991
+   },
+   "base": {
+    "instructions": 277999496,
+    "cycles": 104322272
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 173267111,
+    "cycles": 59322463
+   },
+   "base": {
+    "instructions": 277999138,
+    "cycles": 99807052
+   },
+   "direct": {
+    "instructions": 277999017,
+    "cycles": 93954778
+   }
+  },
+  {
+   "direct": {
+    "instructions": 277998976,
+    "cycles": 92407341
+   },
+   "llvm": {
+    "instructions": 173267342,
+    "cycles": 56223066
+   },
+   "base": {
+    "instructions": 277998860,
+    "cycles": 96039373
+   }
+  }
+ ],
+ "holdout:semver:req": [
+  {
+   "direct": {
+    "instructions": 517932051,
+    "cycles": 178469246
+   },
+   "base": {
+    "instructions": 527531991,
+    "cycles": 217899985
+   },
+   "llvm": {
+    "instructions": 267732964,
+    "cycles": 102467615
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267733375,
+    "cycles": 103326993
+   },
+   "direct": {
+    "instructions": 517932129,
+    "cycles": 205476389
+   },
+   "base": {
+    "instructions": 527531865,
+    "cycles": 226137220
+   }
+  },
+  {
+   "base": {
+    "instructions": 527531940,
+    "cycles": 221943089
+   },
+   "direct": {
+    "instructions": 517929223,
+    "cycles": 174566956
+   },
+   "llvm": {
+    "instructions": 267733232,
+    "cycles": 78182770
+   }
+  },
+  {
+   "direct": {
+    "instructions": 517931722,
+    "cycles": 139843594
+   },
+   "llvm": {
+    "instructions": 267733036,
+    "cycles": 88351593
+   },
+   "base": {
+    "instructions": 527531814,
+    "cycles": 222249189
+   }
+  },
+  {
+   "base": {
+    "instructions": 527531451,
+    "cycles": 219496238
+   },
+   "llvm": {
+    "instructions": 267733447,
+    "cycles": 99286336
+   },
+   "direct": {
+    "instructions": 517931684,
+    "cycles": 198762380
+   }
+  },
+  {
+   "base": {
+    "instructions": 527531765,
+    "cycles": 213401071
+   },
+   "llvm": {
+    "instructions": 267733186,
+    "cycles": 101825157
+   },
+   "direct": {
+    "instructions": 517932186,
+    "cycles": 161793123
+   }
+  },
+  {
+   "base": {
+    "instructions": 527531873,
+    "cycles": 228152736
+   },
+   "llvm": {
+    "instructions": 267732688,
+    "cycles": 99561003
+   },
+   "direct": {
+    "instructions": 517931733,
+    "cycles": 202997240
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267733018,
+    "cycles": 101192703
+   },
+   "direct": {
+    "instructions": 517931699,
+    "cycles": 203933045
+   },
+   "base": {
+    "instructions": 527531677,
+    "cycles": 195928764
+   }
+  },
+  {
+   "direct": {
+    "instructions": 517932181,
+    "cycles": 140129237
+   },
+   "base": {
+    "instructions": 527531464,
+    "cycles": 208898336
+   },
+   "llvm": {
+    "instructions": 267733205,
+    "cycles": 97961632
+   }
+  },
+  {
+   "base": {
+    "instructions": 527531400,
+    "cycles": 192471069
+   },
+   "direct": {
+    "instructions": 517932180,
+    "cycles": 189176558
+   },
+   "llvm": {
+    "instructions": 267732961,
+    "cycles": 98279147
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267733266,
+    "cycles": 96449538
+   },
+   "base": {
+    "instructions": 527532366,
+    "cycles": 208167084
+   },
+   "direct": {
+    "instructions": 517931544,
+    "cycles": 199610368
+   }
+  },
+  {
+   "base": {
+    "instructions": 527531553,
+    "cycles": 215569361
+   },
+   "direct": {
+    "instructions": 517931711,
+    "cycles": 207650520
+   },
+   "llvm": {
+    "instructions": 267733252,
+    "cycles": 99998587
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267733259,
+    "cycles": 86983949
+   },
+   "direct": {
+    "instructions": 517931930,
+    "cycles": 189194942
+   },
+   "base": {
+    "instructions": 527531753,
+    "cycles": 218852415
+   }
+  },
+  {
+   "direct": {
+    "instructions": 517931662,
+    "cycles": 190541327
+   },
+   "base": {
+    "instructions": 527531612,
+    "cycles": 194206946
+   },
+   "llvm": {
+    "instructions": 267733226,
+    "cycles": 86214149
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267733244,
+    "cycles": 84653099
+   },
+   "base": {
+    "instructions": 527531650,
+    "cycles": 211655761
+   },
+   "direct": {
+    "instructions": 517931547,
+    "cycles": 185020431
+   }
+  },
+  {
+   "direct": {
+    "instructions": 517931706,
+    "cycles": 185028998
+   },
+   "llvm": {
+    "instructions": 267733068,
+    "cycles": 70378689
+   },
+   "base": {
+    "instructions": 527531544,
+    "cycles": 166998475
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267732906,
+    "cycles": 89342860
+   },
+   "base": {
+    "instructions": 527531570,
+    "cycles": 236239657
+   },
+   "direct": {
+    "instructions": 517931866,
+    "cycles": 222814838
+   }
+  },
+  {
+   "direct": {
+    "instructions": 517932344,
+    "cycles": 226833651
+   },
+   "llvm": {
+    "instructions": 267732612,
+    "cycles": 98014517
+   },
+   "base": {
+    "instructions": 527532358,
+    "cycles": 213215811
+   }
+  }
+ ],
+ "holdout:semver:identifier": [
+  {
+   "direct": {
+    "instructions": 748315953,
+    "cycles": 309785098
+   },
+   "base": {
+    "instructions": 748315582,
+    "cycles": 315468418
+   },
+   "llvm": {
+    "instructions": 555147118,
+    "cycles": 166782842
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 555146951,
+    "cycles": 177099865
+   },
+   "direct": {
+    "instructions": 748316220,
+    "cycles": 303543875
+   },
+   "base": {
+    "instructions": 748315709,
+    "cycles": 267547110
+   }
+  },
+  {
+   "base": {
+    "instructions": 748315542,
+    "cycles": 278269454
+   },
+   "direct": {
+    "instructions": 748315633,
+    "cycles": 264869562
+   },
+   "llvm": {
+    "instructions": 555146475,
+    "cycles": 176601562
+   }
+  },
+  {
+   "direct": {
+    "instructions": 748316247,
+    "cycles": 295823180
+   },
+   "llvm": {
+    "instructions": 555147114,
+    "cycles": 168214944
+   },
+   "base": {
+    "instructions": 748315673,
+    "cycles": 277046368
+   }
+  },
+  {
+   "base": {
+    "instructions": 748315453,
+    "cycles": 305384292
+   },
+   "llvm": {
+    "instructions": 555146906,
+    "cycles": 169254618
+   },
+   "direct": {
+    "instructions": 748315885,
+    "cycles": 319952725
+   }
+  },
+  {
+   "base": {
+    "instructions": 748316084,
+    "cycles": 329410343
+   },
+   "llvm": {
+    "instructions": 555146902,
+    "cycles": 180218087
+   },
+   "direct": {
+    "instructions": 748315916,
+    "cycles": 338677428
+   }
+  },
+  {
+   "base": {
+    "instructions": 748315569,
+    "cycles": 338774064
+   },
+   "llvm": {
+    "instructions": 555147360,
+    "cycles": 193117389
+   },
+   "direct": {
+    "instructions": 748316135,
+    "cycles": 376446497
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 555147118,
+    "cycles": 202056044
+   },
+   "direct": {
+    "instructions": 748316020,
+    "cycles": 327811200
+   },
+   "base": {
+    "instructions": 748315591,
+    "cycles": 269167023
+   }
+  },
+  {
+   "direct": {
+    "instructions": 748315684,
+    "cycles": 313435053
+   },
+   "base": {
+    "instructions": 748315892,
+    "cycles": 264540112
+   },
+   "llvm": {
+    "instructions": 555146614,
+    "cycles": 153423884
+   }
+  },
+  {
+   "base": {
+    "instructions": 748315789,
+    "cycles": 300062240
+   },
+   "direct": {
+    "instructions": 748315464,
+    "cycles": 326142468
+   },
+   "llvm": {
+    "instructions": 555146769,
+    "cycles": 175804077
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 555146834,
+    "cycles": 176786491
+   },
+   "base": {
+    "instructions": 748315710,
+    "cycles": 325929533
+   },
+   "direct": {
+    "instructions": 748315828,
+    "cycles": 326117909
+   }
+  },
+  {
+   "base": {
+    "instructions": 748315895,
+    "cycles": 326418178
+   },
+   "direct": {
+    "instructions": 748316112,
+    "cycles": 327168835
+   },
+   "llvm": {
+    "instructions": 555147012,
+    "cycles": 167464457
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 555146587,
+    "cycles": 166906383
+   },
+   "direct": {
+    "instructions": 748315754,
+    "cycles": 303788687
+   },
+   "base": {
+    "instructions": 748315773,
+    "cycles": 304063814
+   }
+  },
+  {
+   "direct": {
+    "instructions": 748315770,
+    "cycles": 304478678
+   },
+   "base": {
+    "instructions": 748315531,
+    "cycles": 305615248
+   },
+   "llvm": {
+    "instructions": 555146884,
+    "cycles": 168829496
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 555147023,
+    "cycles": 169561607
+   },
+   "base": {
+    "instructions": 748316122,
+    "cycles": 301836007
+   },
+   "direct": {
+    "instructions": 748315560,
+    "cycles": 330405673
+   }
+  },
+  {
+   "direct": {
+    "instructions": 748315902,
+    "cycles": 331535400
+   },
+   "llvm": {
+    "instructions": 555146888,
+    "cycles": 174912191
+   },
+   "base": {
+    "instructions": 748316094,
+    "cycles": 332178855
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 555146781,
+    "cycles": 174924467
+   },
+   "base": {
+    "instructions": 748316231,
+    "cycles": 330857290
+   },
+   "direct": {
+    "instructions": 748315962,
+    "cycles": 294627919
+   }
+  },
+  {
+   "direct": {
+    "instructions": 748315946,
+    "cycles": 271423853
+   },
+   "llvm": {
+    "instructions": 555147185,
+    "cycles": 175745909
+   },
+   "base": {
+    "instructions": 748315658,
+    "cycles": 347610042
+   }
+  }
+ ],
+ "holdout:regex-syntax:hir": [
+  {
+   "direct": {
+    "instructions": 492592901,
+    "cycles": 310584748
+   },
+   "base": {
+    "instructions": 494727866,
+    "cycles": 311768434
+   },
+   "llvm": {
+    "instructions": 295921703,
+    "cycles": 134030450
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 295921755,
+    "cycles": 139119520
+   },
+   "direct": {
+    "instructions": 492592619,
+    "cycles": 328046985
+   },
+   "base": {
+    "instructions": 494727661,
+    "cycles": 336067273
+   }
+  },
+  {
+   "base": {
+    "instructions": 494728017,
+    "cycles": 332983335
+   },
+   "direct": {
+    "instructions": 492593364,
+    "cycles": 328149295
+   },
+   "llvm": {
+    "instructions": 295921176,
+    "cycles": 153110826
+   }
+  },
+  {
+   "direct": {
+    "instructions": 492593022,
+    "cycles": 325669291
+   },
+   "llvm": {
+    "instructions": 295921091,
+    "cycles": 153035498
+   },
+   "base": {
+    "instructions": 494728196,
+    "cycles": 332255730
+   }
+  },
+  {
+   "base": {
+    "instructions": 494727719,
+    "cycles": 331001832
+   },
+   "llvm": {
+    "instructions": 295921722,
+    "cycles": 154114160
+   },
+   "direct": {
+    "instructions": 492592726,
+    "cycles": 330353314
+   }
+  },
+  {
+   "base": {
+    "instructions": 494727791,
+    "cycles": 330008872
+   },
+   "llvm": {
+    "instructions": 295921291,
+    "cycles": 152897273
+   },
+   "direct": {
+    "instructions": 492592735,
+    "cycles": 325134538
+   }
+  },
+  {
+   "base": {
+    "instructions": 494728197,
+    "cycles": 329442182
+   },
+   "llvm": {
+    "instructions": 295921154,
+    "cycles": 152841083
+   },
+   "direct": {
+    "instructions": 492592657,
+    "cycles": 316969390
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 295921629,
+    "cycles": 144464512
+   },
+   "direct": {
+    "instructions": 492592580,
+    "cycles": 318536503
+   },
+   "base": {
+    "instructions": 494727789,
+    "cycles": 315498993
+   }
+  },
+  {
+   "direct": {
+    "instructions": 492592404,
+    "cycles": 315528778
+   },
+   "base": {
+    "instructions": 494727590,
+    "cycles": 298700675
+   },
+   "llvm": {
+    "instructions": 295922010,
+    "cycles": 134468317
+   }
+  },
+  {
+   "base": {
+    "instructions": 494727433,
+    "cycles": 288648974
+   },
+   "direct": {
+    "instructions": 492593077,
+    "cycles": 314856531
+   },
+   "llvm": {
+    "instructions": 295921802,
+    "cycles": 158669640
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 295922030,
+    "cycles": 159265733
+   },
+   "base": {
+    "instructions": 494727481,
+    "cycles": 329210923
+   },
+   "direct": {
+    "instructions": 492592879,
+    "cycles": 334951351
+   }
+  },
+  {
+   "base": {
+    "instructions": 494727974,
+    "cycles": 337426078
+   },
+   "direct": {
+    "instructions": 492592760,
+    "cycles": 342132268
+   },
+   "llvm": {
+    "instructions": 295921354,
+    "cycles": 161875573
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 295921388,
+    "cycles": 160793553
+   },
+   "direct": {
+    "instructions": 492592993,
+    "cycles": 338012201
+   },
+   "base": {
+    "instructions": 494728023,
+    "cycles": 340572200
+   }
+  },
+  {
+   "direct": {
+    "instructions": 492592538,
+    "cycles": 333437743
+   },
+   "base": {
+    "instructions": 494728044,
+    "cycles": 339761741
+   },
+   "llvm": {
+    "instructions": 295921365,
+    "cycles": 161768600
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 295921532,
+    "cycles": 162894476
+   },
+   "base": {
+    "instructions": 494728009,
+    "cycles": 345231982
+   },
+   "direct": {
+    "instructions": 492592919,
+    "cycles": 335745046
+   }
+  },
+  {
+   "direct": {
+    "instructions": 492593205,
+    "cycles": 339680492
+   },
+   "llvm": {
+    "instructions": 295921651,
+    "cycles": 159582206
+   },
+   "base": {
+    "instructions": 494727623,
+    "cycles": 336441438
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 295921775,
+    "cycles": 151193732
+   },
+   "base": {
+    "instructions": 494727961,
+    "cycles": 288607964
+   },
+   "direct": {
+    "instructions": 492592704,
+    "cycles": 328049249
+   }
+  },
+  {
+   "direct": {
+    "instructions": 492592469,
+    "cycles": 327487414
+   },
+   "llvm": {
+    "instructions": 295921716,
+    "cycles": 155673984
+   },
+   "base": {
+    "instructions": 494727733,
+    "cycles": 310401235
+   }
+  }
+ ],
+ "holdout:regex-syntax:ast": [
+  {
+   "direct": {
+    "instructions": 569110012,
+    "cycles": 355335080
+   },
+   "base": {
+    "instructions": 573967945,
+    "cycles": 346613473
+   },
+   "llvm": {
+    "instructions": 353177405,
+    "cycles": 176206198
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 353177475,
+    "cycles": 170837693
+   },
+   "direct": {
+    "instructions": 569110201,
+    "cycles": 352636206
+   },
+   "base": {
+    "instructions": 573967869,
+    "cycles": 351443757
+   }
+  },
+  {
+   "base": {
+    "instructions": 573967728,
+    "cycles": 352865304
+   },
+   "direct": {
+    "instructions": 569109925,
+    "cycles": 350535724
+   },
+   "llvm": {
+    "instructions": 353177165,
+    "cycles": 171432847
+   }
+  },
+  {
+   "direct": {
+    "instructions": 569110582,
+    "cycles": 346029627
+   },
+   "llvm": {
+    "instructions": 353177288,
+    "cycles": 166804535
+   },
+   "base": {
+    "instructions": 573967892,
+    "cycles": 350722269
+   }
+  },
+  {
+   "base": {
+    "instructions": 573968358,
+    "cycles": 351362871
+   },
+   "llvm": {
+    "instructions": 353177309,
+    "cycles": 166869691
+   },
+   "direct": {
+    "instructions": 569109828,
+    "cycles": 354211836
+   }
+  },
+  {
+   "base": {
+    "instructions": 573968407,
+    "cycles": 350903284
+   },
+   "llvm": {
+    "instructions": 353177312,
+    "cycles": 154064893
+   },
+   "direct": {
+    "instructions": 569109945,
+    "cycles": 328161844
+   }
+  },
+  {
+   "base": {
+    "instructions": 573967847,
+    "cycles": 342008173
+   },
+   "llvm": {
+    "instructions": 353177169,
+    "cycles": 161454613
+   },
+   "direct": {
+    "instructions": 569110015,
+    "cycles": 362394160
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 353176836,
+    "cycles": 155027221
+   },
+   "direct": {
+    "instructions": 569109924,
+    "cycles": 341111492
+   },
+   "base": {
+    "instructions": 573968121,
+    "cycles": 342004288
+   }
+  },
+  {
+   "direct": {
+    "instructions": 569109774,
+    "cycles": 348145003
+   },
+   "base": {
+    "instructions": 573967956,
+    "cycles": 341189478
+   },
+   "llvm": {
+    "instructions": 353177710,
+    "cycles": 145034998
+   }
+  },
+  {
+   "base": {
+    "instructions": 573968147,
+    "cycles": 289464879
+   },
+   "direct": {
+    "instructions": 569110431,
+    "cycles": 335832480
+   },
+   "llvm": {
+    "instructions": 353177210,
+    "cycles": 143634754
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 353177089,
+    "cycles": 143629070
+   },
+   "base": {
+    "instructions": 573967847,
+    "cycles": 346983810
+   },
+   "direct": {
+    "instructions": 569109922,
+    "cycles": 333606357
+   }
+  },
+  {
+   "base": {
+    "instructions": 573968149,
+    "cycles": 336270634
+   },
+   "direct": {
+    "instructions": 569110210,
+    "cycles": 325465742
+   },
+   "llvm": {
+    "instructions": 353177769,
+    "cycles": 165243455
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 353176802,
+    "cycles": 165960301
+   },
+   "direct": {
+    "instructions": 569110544,
+    "cycles": 348870076
+   },
+   "base": {
+    "instructions": 573968343,
+    "cycles": 327431200
+   }
+  },
+  {
+   "direct": {
+    "instructions": 569110343,
+    "cycles": 322932471
+   },
+   "base": {
+    "instructions": 573967990,
+    "cycles": 328584232
+   },
+   "llvm": {
+    "instructions": 353177596,
+    "cycles": 164422008
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 353177120,
+    "cycles": 165475523
+   },
+   "base": {
+    "instructions": 573968246,
+    "cycles": 360760432
+   },
+   "direct": {
+    "instructions": 569109649,
+    "cycles": 341970931
+   }
+  },
+  {
+   "direct": {
+    "instructions": 569110503,
+    "cycles": 357593135
+   },
+   "llvm": {
+    "instructions": 353177115,
+    "cycles": 176604165
+   },
+   "base": {
+    "instructions": 573968056,
+    "cycles": 367410569
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 353177016,
+    "cycles": 181349563
+   },
+   "base": {
+    "instructions": 573967543,
+    "cycles": 362364461
+   },
+   "direct": {
+    "instructions": 569109922,
+    "cycles": 358225036
+   }
+  },
+  {
+   "direct": {
+    "instructions": 569109579,
+    "cycles": 353361173
+   },
+   "llvm": {
+    "instructions": 353178114,
+    "cycles": 170960282
+   },
+   "base": {
+    "instructions": 573967754,
+    "cycles": 364912930
+   }
+  }
+ ],
+ "holdout:regex-syntax:unicode": [
+  {
+   "direct": {
+    "instructions": 560176609,
+    "cycles": 236824251
+   },
+   "base": {
+    "instructions": 560525388,
+    "cycles": 237895258
+   },
+   "llvm": {
+    "instructions": 313648046,
+    "cycles": 120725213
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 313648446,
+    "cycles": 119857366
+   },
+   "direct": {
+    "instructions": 560176724,
+    "cycles": 236238987
+   },
+   "base": {
+    "instructions": 560525485,
+    "cycles": 236299354
+   }
+  },
+  {
+   "base": {
+    "instructions": 560525605,
+    "cycles": 236046779
+   },
+   "direct": {
+    "instructions": 560176304,
+    "cycles": 238880699
+   },
+   "llvm": {
+    "instructions": 313648094,
+    "cycles": 121057199
+   }
+  },
+  {
+   "direct": {
+    "instructions": 560168873,
+    "cycles": 246820402
+   },
+   "llvm": {
+    "instructions": 313648170,
+    "cycles": 123230977
+   },
+   "base": {
+    "instructions": 560525498,
+    "cycles": 248233735
+   }
+  },
+  {
+   "base": {
+    "instructions": 560525935,
+    "cycles": 247669425
+   },
+   "llvm": {
+    "instructions": 313648189,
+    "cycles": 122888326
+   },
+   "direct": {
+    "instructions": 560174406,
+    "cycles": 246814570
+   }
+  },
+  {
+   "base": {
+    "instructions": 560525656,
+    "cycles": 231468000
+   },
+   "llvm": {
+    "instructions": 313647918,
+    "cycles": 114267103
+   },
+   "direct": {
+    "instructions": 560173715,
+    "cycles": 225164000
+   }
+  },
+  {
+   "base": {
+    "instructions": 560525467,
+    "cycles": 225422886
+   },
+   "llvm": {
+    "instructions": 313648493,
+    "cycles": 114360066
+   },
+   "direct": {
+    "instructions": 560171784,
+    "cycles": 224170808
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 313648161,
+    "cycles": 115137443
+   },
+   "direct": {
+    "instructions": 560176947,
+    "cycles": 225510504
+   },
+   "base": {
+    "instructions": 560525806,
+    "cycles": 225875860
+   }
+  },
+  {
+   "direct": {
+    "instructions": 560176515,
+    "cycles": 225698297
+   },
+   "base": {
+    "instructions": 560525732,
+    "cycles": 225449426
+   },
+   "llvm": {
+    "instructions": 313648592,
+    "cycles": 113963136
+   }
+  },
+  {
+   "base": {
+    "instructions": 560525930,
+    "cycles": 226388787
+   },
+   "direct": {
+    "instructions": 560176791,
+    "cycles": 226084375
+   },
+   "llvm": {
+    "instructions": 313647894,
+    "cycles": 115351511
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 313648230,
+    "cycles": 114050286
+   },
+   "base": {
+    "instructions": 560518230,
+    "cycles": 227256076
+   },
+   "direct": {
+    "instructions": 560176554,
+    "cycles": 224573704
+   }
+  },
+  {
+   "base": {
+    "instructions": 560525490,
+    "cycles": 226140709
+   },
+   "direct": {
+    "instructions": 560176891,
+    "cycles": 226862379
+   },
+   "llvm": {
+    "instructions": 313647997,
+    "cycles": 113914823
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 313648356,
+    "cycles": 115614472
+   },
+   "direct": {
+    "instructions": 560176323,
+    "cycles": 226782617
+   },
+   "base": {
+    "instructions": 560525462,
+    "cycles": 227512419
+   }
+  },
+  {
+   "direct": {
+    "instructions": 560176496,
+    "cycles": 226770138
+   },
+   "base": {
+    "instructions": 560525700,
+    "cycles": 204950747
+   },
+   "llvm": {
+    "instructions": 313648143,
+    "cycles": 98974283
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 313647902,
+    "cycles": 88571529
+   },
+   "base": {
+    "instructions": 560525834,
+    "cycles": 201558576
+   },
+   "direct": {
+    "instructions": 560176598,
+    "cycles": 226252208
+   }
+  },
+  {
+   "direct": {
+    "instructions": 560173855,
+    "cycles": 247324031
+   },
+   "llvm": {
+    "instructions": 313648179,
+    "cycles": 121115577
+   },
+   "base": {
+    "instructions": 560523002,
+    "cycles": 244683531
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 313647969,
+    "cycles": 121581005
+   },
+   "base": {
+    "instructions": 560525891,
+    "cycles": 226140140
+   },
+   "direct": {
+    "instructions": 560176673,
+    "cycles": 203419458
+   }
+  },
+  {
+   "direct": {
+    "instructions": 560176825,
+    "cycles": 243537162
+   },
+   "llvm": {
+    "instructions": 313647984,
+    "cycles": 128689224
+   },
+   "base": {
+    "instructions": 560525486,
+    "cycles": 246584099
+   }
+  }
+ ],
+ "holdout:base64:encode": [
+  {
+   "direct": {
+    "instructions": 301777947,
+    "cycles": 100075722
+   },
+   "base": {
+    "instructions": 301778135,
+    "cycles": 78474057
+   },
+   "llvm": {
+    "instructions": 292767068,
+    "cycles": 89850441
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 292767844,
+    "cycles": 92775936
+   },
+   "direct": {
+    "instructions": 301778408,
+    "cycles": 102585684
+   },
+   "base": {
+    "instructions": 301778232,
+    "cycles": 105155366
+   }
+  },
+  {
+   "base": {
+    "instructions": 301777866,
+    "cycles": 95550829
+   },
+   "direct": {
+    "instructions": 301778969,
+    "cycles": 77074730
+   },
+   "llvm": {
+    "instructions": 292767521,
+    "cycles": 81272206
+   }
+  },
+  {
+   "direct": {
+    "instructions": 301778445,
+    "cycles": 85309694
+   },
+   "llvm": {
+    "instructions": 292767667,
+    "cycles": 77358241
+   },
+   "base": {
+    "instructions": 301778518,
+    "cycles": 92289509
+   }
+  },
+  {
+   "base": {
+    "instructions": 301778021,
+    "cycles": 87854815
+   },
+   "llvm": {
+    "instructions": 292767129,
+    "cycles": 87477722
+   },
+   "direct": {
+    "instructions": 301778760,
+    "cycles": 82963070
+   }
+  },
+  {
+   "base": {
+    "instructions": 301778767,
+    "cycles": 74667181
+   },
+   "llvm": {
+    "instructions": 292767522,
+    "cycles": 71012379
+   },
+   "direct": {
+    "instructions": 301778790,
+    "cycles": 73177728
+   }
+  },
+  {
+   "base": {
+    "instructions": 301778626,
+    "cycles": 78617681
+   },
+   "llvm": {
+    "instructions": 292767839,
+    "cycles": 98470516
+   },
+   "direct": {
+    "instructions": 301778388,
+    "cycles": 74434035
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 292767519,
+    "cycles": 87168114
+   },
+   "direct": {
+    "instructions": 301778604,
+    "cycles": 92080609
+   },
+   "base": {
+    "instructions": 301778456,
+    "cycles": 104096370
+   }
+  },
+  {
+   "direct": {
+    "instructions": 301778257,
+    "cycles": 109862568
+   },
+   "base": {
+    "instructions": 301778602,
+    "cycles": 118536832
+   },
+   "llvm": {
+    "instructions": 292767040,
+    "cycles": 116905216
+   }
+  },
+  {
+   "base": {
+    "instructions": 301778208,
+    "cycles": 118477651
+   },
+   "direct": {
+    "instructions": 301778443,
+    "cycles": 118461144
+   },
+   "llvm": {
+    "instructions": 292767197,
+    "cycles": 116418159
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 292767148,
+    "cycles": 116622641
+   },
+   "base": {
+    "instructions": 301778693,
+    "cycles": 118561354
+   },
+   "direct": {
+    "instructions": 301778368,
+    "cycles": 118521236
+   }
+  },
+  {
+   "base": {
+    "instructions": 301777901,
+    "cycles": 118477572
+   },
+   "direct": {
+    "instructions": 301777951,
+    "cycles": 118398772
+   },
+   "llvm": {
+    "instructions": 292766996,
+    "cycles": 111435950
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 292767324,
+    "cycles": 97956284
+   },
+   "direct": {
+    "instructions": 301778265,
+    "cycles": 103802077
+   },
+   "base": {
+    "instructions": 301778186,
+    "cycles": 104202847
+   }
+  },
+  {
+   "direct": {
+    "instructions": 301778092,
+    "cycles": 108163531
+   },
+   "base": {
+    "instructions": 301778331,
+    "cycles": 103773084
+   },
+   "llvm": {
+    "instructions": 292767336,
+    "cycles": 100210614
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 292767042,
+    "cycles": 100811185
+   },
+   "base": {
+    "instructions": 301778906,
+    "cycles": 100780682
+   },
+   "direct": {
+    "instructions": 301778012,
+    "cycles": 101244924
+   }
+  },
+  {
+   "direct": {
+    "instructions": 301778473,
+    "cycles": 101561899
+   },
+   "llvm": {
+    "instructions": 292767191,
+    "cycles": 95702824
+   },
+   "base": {
+    "instructions": 301777842,
+    "cycles": 96311264
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 292767537,
+    "cycles": 75061164
+   },
+   "base": {
+    "instructions": 301778458,
+    "cycles": 73051875
+   },
+   "direct": {
+    "instructions": 301777902,
+    "cycles": 92977739
+   }
+  },
+  {
+   "direct": {
+    "instructions": 301778535,
+    "cycles": 89931846
+   },
+   "llvm": {
+    "instructions": 292767343,
+    "cycles": 93056050
+   },
+   "base": {
+    "instructions": 301778356,
+    "cycles": 94282194
+   }
+  }
+ ],
+ "holdout:base64:short": [
+  {
+   "direct": {
+    "instructions": 457594180,
+    "cycles": 158061677
+   },
+   "base": {
+    "instructions": 457593383,
+    "cycles": 152593039
+   },
+   "llvm": {
+    "instructions": 336971326,
+    "cycles": 106966337
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 336971239,
+    "cycles": 100260469
+   },
+   "direct": {
+    "instructions": 457594154,
+    "cycles": 129932190
+   },
+   "base": {
+    "instructions": 457593355,
+    "cycles": 118399510
+   }
+  },
+  {
+   "base": {
+    "instructions": 457593890,
+    "cycles": 122347092
+   },
+   "direct": {
+    "instructions": 457593860,
+    "cycles": 141769445
+   },
+   "llvm": {
+    "instructions": 336971341,
+    "cycles": 91693702
+   }
+  },
+  {
+   "direct": {
+    "instructions": 457594040,
+    "cycles": 126189844
+   },
+   "llvm": {
+    "instructions": 336970976,
+    "cycles": 89700500
+   },
+   "base": {
+    "instructions": 457593884,
+    "cycles": 142287410
+   }
+  },
+  {
+   "base": {
+    "instructions": 457594041,
+    "cycles": 125235139
+   },
+   "llvm": {
+    "instructions": 336970906,
+    "cycles": 97283738
+   },
+   "direct": {
+    "instructions": 457593960,
+    "cycles": 165945091
+   }
+  },
+  {
+   "base": {
+    "instructions": 457594169,
+    "cycles": 167071636
+   },
+   "llvm": {
+    "instructions": 336971024,
+    "cycles": 115698307
+   },
+   "direct": {
+    "instructions": 457593969,
+    "cycles": 165617692
+   }
+  },
+  {
+   "base": {
+    "instructions": 457594275,
+    "cycles": 151797654
+   },
+   "llvm": {
+    "instructions": 336971483,
+    "cycles": 111115960
+   },
+   "direct": {
+    "instructions": 457593996,
+    "cycles": 163507465
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 336971601,
+    "cycles": 113303428
+   },
+   "direct": {
+    "instructions": 457593618,
+    "cycles": 165319228
+   },
+   "base": {
+    "instructions": 457594141,
+    "cycles": 164623434
+   }
+  },
+  {
+   "direct": {
+    "instructions": 457594068,
+    "cycles": 158862781
+   },
+   "base": {
+    "instructions": 457593623,
+    "cycles": 109620767
+   },
+   "llvm": {
+    "instructions": 336970614,
+    "cycles": 109693593
+   }
+  },
+  {
+   "base": {
+    "instructions": 457593437,
+    "cycles": 114848965
+   },
+   "direct": {
+    "instructions": 457593939,
+    "cycles": 156159035
+   },
+   "llvm": {
+    "instructions": 336970944,
+    "cycles": 87773415
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 336970763,
+    "cycles": 102863042
+   },
+   "base": {
+    "instructions": 457594063,
+    "cycles": 144824688
+   },
+   "direct": {
+    "instructions": 457593667,
+    "cycles": 145567124
+   }
+  },
+  {
+   "base": {
+    "instructions": 457593899,
+    "cycles": 151461132
+   },
+   "direct": {
+    "instructions": 457593608,
+    "cycles": 133769704
+   },
+   "llvm": {
+    "instructions": 336970999,
+    "cycles": 97449629
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 336971084,
+    "cycles": 111405440
+   },
+   "direct": {
+    "instructions": 457593881,
+    "cycles": 156635275
+   },
+   "base": {
+    "instructions": 457593858,
+    "cycles": 157155928
+   }
+  },
+  {
+   "direct": {
+    "instructions": 457593711,
+    "cycles": 157441906
+   },
+   "base": {
+    "instructions": 457593793,
+    "cycles": 157357007
+   },
+   "llvm": {
+    "instructions": 336970975,
+    "cycles": 111348023
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 336970826,
+    "cycles": 110988644
+   },
+   "base": {
+    "instructions": 457593678,
+    "cycles": 157282021
+   },
+   "direct": {
+    "instructions": 457593629,
+    "cycles": 157051470
+   }
+  },
+  {
+   "direct": {
+    "instructions": 457593420,
+    "cycles": 157287938
+   },
+   "llvm": {
+    "instructions": 336971130,
+    "cycles": 111441991
+   },
+   "base": {
+    "instructions": 457594020,
+    "cycles": 157441338
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 336970788,
+    "cycles": 111207500
+   },
+   "base": {
+    "instructions": 457593797,
+    "cycles": 157748915
+   },
+   "direct": {
+    "instructions": 457593663,
+    "cycles": 157058286
+   }
+  },
+  {
+   "direct": {
+    "instructions": 457593333,
+    "cycles": 156784005
+   },
+   "llvm": {
+    "instructions": 336970571,
+    "cycles": 110860504
+   },
+   "base": {
+    "instructions": 457593949,
+    "cycles": 157187045
+   }
+  }
+ ],
+ "holdout:unicode-segmentation:graphemes-mixed": [
+  {
+   "direct": {
+    "instructions": 278833910,
+    "cycles": 121177155
+   },
+   "base": {
+    "instructions": 278833810,
+    "cycles": 120923918
+   },
+   "llvm": {
+    "instructions": 269815689,
+    "cycles": 118477009
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 269815712,
+    "cycles": 117483495
+   },
+   "direct": {
+    "instructions": 278833696,
+    "cycles": 120254228
+   },
+   "base": {
+    "instructions": 278834291,
+    "cycles": 121317538
+   }
+  },
+  {
+   "base": {
+    "instructions": 278833719,
+    "cycles": 121905676
+   },
+   "direct": {
+    "instructions": 278833744,
+    "cycles": 123883047
+   },
+   "llvm": {
+    "instructions": 269815946,
+    "cycles": 114543173
+   }
+  },
+  {
+   "direct": {
+    "instructions": 278833465,
+    "cycles": 121530697
+   },
+   "llvm": {
+    "instructions": 269815925,
+    "cycles": 117928086
+   },
+   "base": {
+    "instructions": 278833636,
+    "cycles": 121297202
+   }
+  },
+  {
+   "base": {
+    "instructions": 278833916,
+    "cycles": 122362599
+   },
+   "llvm": {
+    "instructions": 269815753,
+    "cycles": 81530846
+   },
+   "direct": {
+    "instructions": 278833726,
+    "cycles": 120349555
+   }
+  },
+  {
+   "base": {
+    "instructions": 278833592,
+    "cycles": 117868225
+   },
+   "llvm": {
+    "instructions": 269815265,
+    "cycles": 95623612
+   },
+   "direct": {
+    "instructions": 278833747,
+    "cycles": 112745911
+   }
+  },
+  {
+   "base": {
+    "instructions": 278833889,
+    "cycles": 109237369
+   },
+   "llvm": {
+    "instructions": 269815473,
+    "cycles": 96700764
+   },
+   "direct": {
+    "instructions": 278833564,
+    "cycles": 109856620
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 269815331,
+    "cycles": 93671035
+   },
+   "direct": {
+    "instructions": 278834010,
+    "cycles": 70647980
+   },
+   "base": {
+    "instructions": 278833449,
+    "cycles": 95853860
+   }
+  },
+  {
+   "direct": {
+    "instructions": 278833906,
+    "cycles": 111828859
+   },
+   "base": {
+    "instructions": 278834059,
+    "cycles": 105979929
+   },
+   "llvm": {
+    "instructions": 269816031,
+    "cycles": 86360473
+   }
+  },
+  {
+   "base": {
+    "instructions": 278833939,
+    "cycles": 113139077
+   },
+   "direct": {
+    "instructions": 278833947,
+    "cycles": 113007043
+   },
+   "llvm": {
+    "instructions": 269815371,
+    "cycles": 113987408
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 269815575,
+    "cycles": 110802869
+   },
+   "base": {
+    "instructions": 278833825,
+    "cycles": 113855640
+   },
+   "direct": {
+    "instructions": 278833919,
+    "cycles": 112650664
+   }
+  },
+  {
+   "base": {
+    "instructions": 278833615,
+    "cycles": 113045689
+   },
+   "direct": {
+    "instructions": 278833636,
+    "cycles": 112694799
+   },
+   "llvm": {
+    "instructions": 269815713,
+    "cycles": 112403073
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 269815255,
+    "cycles": 110616753
+   },
+   "direct": {
+    "instructions": 278833837,
+    "cycles": 113772301
+   },
+   "base": {
+    "instructions": 278833641,
+    "cycles": 113853518
+   }
+  },
+  {
+   "direct": {
+    "instructions": 278833707,
+    "cycles": 114443976
+   },
+   "base": {
+    "instructions": 278833620,
+    "cycles": 116675378
+   },
+   "llvm": {
+    "instructions": 269815606,
+    "cycles": 110896847
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 269815393,
+    "cycles": 111214350
+   },
+   "base": {
+    "instructions": 278833717,
+    "cycles": 113928949
+   },
+   "direct": {
+    "instructions": 278833601,
+    "cycles": 112840155
+   }
+  },
+  {
+   "direct": {
+    "instructions": 278833753,
+    "cycles": 112564303
+   },
+   "llvm": {
+    "instructions": 269815725,
+    "cycles": 112094850
+   },
+   "base": {
+    "instructions": 278834100,
+    "cycles": 114181807
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 269815115,
+    "cycles": 107115949
+   },
+   "base": {
+    "instructions": 278834166,
+    "cycles": 102929566
+   },
+   "direct": {
+    "instructions": 278834217,
+    "cycles": 102515800
+   }
+  },
+  {
+   "direct": {
+    "instructions": 278833935,
+    "cycles": 107322256
+   },
+   "llvm": {
+    "instructions": 269815355,
+    "cycles": 83935586
+   },
+   "base": {
+    "instructions": 278833849,
+    "cycles": 115266469
+   }
+  }
+ ],
+ "holdout:unicode-segmentation:graphemes-ascii": [
+  {
+   "direct": {
+    "instructions": 479387383,
+    "cycles": 188688529
+   },
+   "base": {
+    "instructions": 479387612,
+    "cycles": 188848964
+   },
+   "llvm": {
+    "instructions": 469612680,
+    "cycles": 185975269
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 469612291,
+    "cycles": 186021905
+   },
+   "direct": {
+    "instructions": 479387335,
+    "cycles": 190931351
+   },
+   "base": {
+    "instructions": 479387046,
+    "cycles": 190154483
+   }
+  },
+  {
+   "base": {
+    "instructions": 479387491,
+    "cycles": 176158761
+   },
+   "direct": {
+    "instructions": 479387478,
+    "cycles": 175384070
+   },
+   "llvm": {
+    "instructions": 469612354,
+    "cycles": 182229748
+   }
+  },
+  {
+   "direct": {
+    "instructions": 479386806,
+    "cycles": 186016329
+   },
+   "llvm": {
+    "instructions": 469612518,
+    "cycles": 164107173
+   },
+   "base": {
+    "instructions": 479386907,
+    "cycles": 132247021
+   }
+  },
+  {
+   "base": {
+    "instructions": 479387297,
+    "cycles": 154568036
+   },
+   "llvm": {
+    "instructions": 469611966,
+    "cycles": 185270221
+   },
+   "direct": {
+    "instructions": 479387181,
+    "cycles": 188697907
+   }
+  },
+  {
+   "base": {
+    "instructions": 479387521,
+    "cycles": 187629196
+   },
+   "llvm": {
+    "instructions": 469612381,
+    "cycles": 184527672
+   },
+   "direct": {
+    "instructions": 479387424,
+    "cycles": 174336657
+   }
+  },
+  {
+   "base": {
+    "instructions": 479387401,
+    "cycles": 155385605
+   },
+   "llvm": {
+    "instructions": 469612139,
+    "cycles": 170673976
+   },
+   "direct": {
+    "instructions": 479387114,
+    "cycles": 191256595
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 469612065,
+    "cycles": 183851352
+   },
+   "direct": {
+    "instructions": 479387337,
+    "cycles": 189417068
+   },
+   "base": {
+    "instructions": 479386875,
+    "cycles": 196040267
+   }
+  },
+  {
+   "direct": {
+    "instructions": 479387274,
+    "cycles": 197711232
+   },
+   "base": {
+    "instructions": 479386900,
+    "cycles": 198061711
+   },
+   "llvm": {
+    "instructions": 469612356,
+    "cycles": 195413540
+   }
+  },
+  {
+   "base": {
+    "instructions": 479386758,
+    "cycles": 146244197
+   },
+   "direct": {
+    "instructions": 479387330,
+    "cycles": 150168345
+   },
+   "llvm": {
+    "instructions": 469611841,
+    "cycles": 170498328
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 469612295,
+    "cycles": 159838663
+   },
+   "base": {
+    "instructions": 479387588,
+    "cycles": 176487364
+   },
+   "direct": {
+    "instructions": 479387315,
+    "cycles": 187149016
+   }
+  },
+  {
+   "base": {
+    "instructions": 479387095,
+    "cycles": 198296478
+   },
+   "direct": {
+    "instructions": 479387744,
+    "cycles": 148716221
+   },
+   "llvm": {
+    "instructions": 469612024,
+    "cycles": 163543642
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 469611995,
+    "cycles": 162739621
+   },
+   "direct": {
+    "instructions": 479387296,
+    "cycles": 187526245
+   },
+   "base": {
+    "instructions": 479387170,
+    "cycles": 187613344
+   }
+  },
+  {
+   "direct": {
+    "instructions": 479387498,
+    "cycles": 187557806
+   },
+   "base": {
+    "instructions": 479387327,
+    "cycles": 200771436
+   },
+   "llvm": {
+    "instructions": 469612045,
+    "cycles": 201117002
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 469612423,
+    "cycles": 201112541
+   },
+   "base": {
+    "instructions": 479387162,
+    "cycles": 206785984
+   },
+   "direct": {
+    "instructions": 479387028,
+    "cycles": 206054139
+   }
+  },
+  {
+   "direct": {
+    "instructions": 479387258,
+    "cycles": 204738872
+   },
+   "llvm": {
+    "instructions": 469612406,
+    "cycles": 186100973
+   },
+   "base": {
+    "instructions": 479387125,
+    "cycles": 161438936
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 469612367,
+    "cycles": 189663684
+   },
+   "base": {
+    "instructions": 479387244,
+    "cycles": 197708560
+   },
+   "direct": {
+    "instructions": 479387516,
+    "cycles": 197040473
+   }
+  },
+  {
+   "direct": {
+    "instructions": 479387716,
+    "cycles": 154738208
+   },
+   "llvm": {
+    "instructions": 469611806,
+    "cycles": 170637158
+   },
+   "base": {
+    "instructions": 479387344,
+    "cycles": 147603683
+   }
+  }
+ ],
+ "holdout:humantime:dur-parse": [
+  {
+   "direct": {
+    "instructions": 988016225,
+    "cycles": 546026070
+   },
+   "base": {
+    "instructions": 988015829,
+    "cycles": 544333313
+   },
+   "llvm": {
+    "instructions": 329764004,
+    "cycles": 125244321
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 329763965,
+    "cycles": 126655623
+   },
+   "direct": {
+    "instructions": 988016090,
+    "cycles": 512299779
+   },
+   "base": {
+    "instructions": 988016108,
+    "cycles": 510673157
+   }
+  },
+  {
+   "base": {
+    "instructions": 988016298,
+    "cycles": 512426657
+   },
+   "direct": {
+    "instructions": 988015843,
+    "cycles": 510974819
+   },
+   "llvm": {
+    "instructions": 329764072,
+    "cycles": 127255453
+   }
+  },
+  {
+   "direct": {
+    "instructions": 988016270,
+    "cycles": 547554248
+   },
+   "llvm": {
+    "instructions": 329764279,
+    "cycles": 127550943
+   },
+   "base": {
+    "instructions": 988016034,
+    "cycles": 544521230
+   }
+  },
+  {
+   "base": {
+    "instructions": 988016571,
+    "cycles": 543266021
+   },
+   "llvm": {
+    "instructions": 329764237,
+    "cycles": 127001467
+   },
+   "direct": {
+    "instructions": 988016653,
+    "cycles": 543090954
+   }
+  },
+  {
+   "base": {
+    "instructions": 988016201,
+    "cycles": 501043922
+   },
+   "llvm": {
+    "instructions": 329763777,
+    "cycles": 121220294
+   },
+   "direct": {
+    "instructions": 988016482,
+    "cycles": 549192874
+   }
+  },
+  {
+   "base": {
+    "instructions": 988016061,
+    "cycles": 465073828
+   },
+   "llvm": {
+    "instructions": 329764078,
+    "cycles": 107577370
+   },
+   "direct": {
+    "instructions": 988016073,
+    "cycles": 500617805
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 329764050,
+    "cycles": 140495919
+   },
+   "direct": {
+    "instructions": 988016031,
+    "cycles": 566880142
+   },
+   "base": {
+    "instructions": 988015935,
+    "cycles": 558883740
+   }
+  },
+  {
+   "direct": {
+    "instructions": 988016947,
+    "cycles": 547910157
+   },
+   "base": {
+    "instructions": 988015887,
+    "cycles": 543324908
+   },
+   "llvm": {
+    "instructions": 329764109,
+    "cycles": 127639798
+   }
+  },
+  {
+   "base": {
+    "instructions": 988016305,
+    "cycles": 543250556
+   },
+   "direct": {
+    "instructions": 988016718,
+    "cycles": 550482715
+   },
+   "llvm": {
+    "instructions": 329763649,
+    "cycles": 126719406
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 329764354,
+    "cycles": 126586271
+   },
+   "base": {
+    "instructions": 988016294,
+    "cycles": 521843335
+   },
+   "direct": {
+    "instructions": 988016637,
+    "cycles": 563658218
+   }
+  },
+  {
+   "base": {
+    "instructions": 988016253,
+    "cycles": 560678431
+   },
+   "direct": {
+    "instructions": 988016148,
+    "cycles": 567045829
+   },
+   "llvm": {
+    "instructions": 329764121,
+    "cycles": 140773948
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 329763699,
+    "cycles": 114480943
+   },
+   "direct": {
+    "instructions": 988016284,
+    "cycles": 520906041
+   },
+   "base": {
+    "instructions": 988016481,
+    "cycles": 494345370
+   }
+  },
+  {
+   "direct": {
+    "instructions": 988016091,
+    "cycles": 511093661
+   },
+   "base": {
+    "instructions": 988016633,
+    "cycles": 510278402
+   },
+   "llvm": {
+    "instructions": 329763869,
+    "cycles": 113003653
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 329764304,
+    "cycles": 105219710
+   },
+   "base": {
+    "instructions": 988016085,
+    "cycles": 505771817
+   },
+   "direct": {
+    "instructions": 988016226,
+    "cycles": 513900944
+   }
+  },
+  {
+   "direct": {
+    "instructions": 988016183,
+    "cycles": 517128127
+   },
+   "llvm": {
+    "instructions": 329764026,
+    "cycles": 132144143
+   },
+   "base": {
+    "instructions": 988016051,
+    "cycles": 534024576
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 329764467,
+    "cycles": 111498409
+   },
+   "base": {
+    "instructions": 988016177,
+    "cycles": 469814830
+   },
+   "direct": {
+    "instructions": 988016100,
+    "cycles": 526883253
+   }
+  },
+  {
+   "direct": {
+    "instructions": 988016493,
+    "cycles": 561099073
+   },
+   "llvm": {
+    "instructions": 329763503,
+    "cycles": 138388511
+   },
+   "base": {
+    "instructions": 988015984,
+    "cycles": 546716948
+   }
+  }
+ ],
+ "holdout:humantime:dur-format": [
+  {
+   "direct": {
+    "instructions": 427344504,
+    "cycles": 144544895
+   },
+   "base": {
+    "instructions": 427344159,
+    "cycles": 145428250
+   },
+   "llvm": {
+    "instructions": 389392688,
+    "cycles": 135146018
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 389392994,
+    "cycles": 135545498
+   },
+   "direct": {
+    "instructions": 427344083,
+    "cycles": 145572304
+   },
+   "base": {
+    "instructions": 427343849,
+    "cycles": 145637130
+   }
+  },
+  {
+   "base": {
+    "instructions": 427344226,
+    "cycles": 144887242
+   },
+   "direct": {
+    "instructions": 427344642,
+    "cycles": 151577410
+   },
+   "llvm": {
+    "instructions": 389392675,
+    "cycles": 117218699
+   }
+  },
+  {
+   "direct": {
+    "instructions": 427344656,
+    "cycles": 151685081
+   },
+   "llvm": {
+    "instructions": 389393039,
+    "cycles": 127682343
+   },
+   "base": {
+    "instructions": 427344144,
+    "cycles": 127192402
+   }
+  },
+  {
+   "base": {
+    "instructions": 427344145,
+    "cycles": 151885162
+   },
+   "llvm": {
+    "instructions": 389392971,
+    "cycles": 142090254
+   },
+   "direct": {
+    "instructions": 427344364,
+    "cycles": 135223215
+   }
+  },
+  {
+   "base": {
+    "instructions": 427344153,
+    "cycles": 143619277
+   },
+   "llvm": {
+    "instructions": 389392823,
+    "cycles": 137627019
+   },
+   "direct": {
+    "instructions": 427344472,
+    "cycles": 134937425
+   }
+  },
+  {
+   "base": {
+    "instructions": 427344361,
+    "cycles": 127023923
+   },
+   "llvm": {
+    "instructions": 389392908,
+    "cycles": 112410691
+   },
+   "direct": {
+    "instructions": 427344171,
+    "cycles": 127878500
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 389392603,
+    "cycles": 109625489
+   },
+   "direct": {
+    "instructions": 427344144,
+    "cycles": 115450390
+   },
+   "base": {
+    "instructions": 427344239,
+    "cycles": 120768721
+   }
+  },
+  {
+   "direct": {
+    "instructions": 427344114,
+    "cycles": 132840981
+   },
+   "base": {
+    "instructions": 427344517,
+    "cycles": 144917579
+   },
+   "llvm": {
+    "instructions": 389392407,
+    "cycles": 134526092
+   }
+  },
+  {
+   "base": {
+    "instructions": 427344266,
+    "cycles": 140311594
+   },
+   "direct": {
+    "instructions": 427344275,
+    "cycles": 130938794
+   },
+   "llvm": {
+    "instructions": 389392475,
+    "cycles": 114271032
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 389393079,
+    "cycles": 119128276
+   },
+   "base": {
+    "instructions": 427344304,
+    "cycles": 155772147
+   },
+   "direct": {
+    "instructions": 427344579,
+    "cycles": 155464964
+   }
+  },
+  {
+   "base": {
+    "instructions": 427344296,
+    "cycles": 143280724
+   },
+   "direct": {
+    "instructions": 427344044,
+    "cycles": 145935873
+   },
+   "llvm": {
+    "instructions": 389392614,
+    "cycles": 120582022
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 389393166,
+    "cycles": 122703685
+   },
+   "direct": {
+    "instructions": 427344181,
+    "cycles": 145319354
+   },
+   "base": {
+    "instructions": 427344061,
+    "cycles": 160708629
+   }
+  },
+  {
+   "direct": {
+    "instructions": 427344126,
+    "cycles": 167385485
+   },
+   "base": {
+    "instructions": 427344330,
+    "cycles": 167783895
+   },
+   "llvm": {
+    "instructions": 389392739,
+    "cycles": 155268387
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 389392793,
+    "cycles": 148781575
+   },
+   "base": {
+    "instructions": 427344171,
+    "cycles": 168201076
+   },
+   "direct": {
+    "instructions": 427344294,
+    "cycles": 168030771
+   }
+  },
+  {
+   "direct": {
+    "instructions": 427344326,
+    "cycles": 160483338
+   },
+   "llvm": {
+    "instructions": 389393079,
+    "cycles": 146962319
+   },
+   "base": {
+    "instructions": 427344145,
+    "cycles": 156672803
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 389392826,
+    "cycles": 146562467
+   },
+   "base": {
+    "instructions": 427344445,
+    "cycles": 154261273
+   },
+   "direct": {
+    "instructions": 427344795,
+    "cycles": 152206532
+   }
+  },
+  {
+   "direct": {
+    "instructions": 427344667,
+    "cycles": 154365653
+   },
+   "llvm": {
+    "instructions": 389393197,
+    "cycles": 145120957
+   },
+   "base": {
+    "instructions": 427344633,
+    "cycles": 156067565
+   }
+  }
+ ],
+ "holdout:humantime:ts-parse": [
+  {
+   "direct": {
+    "instructions": 647515889,
+    "cycles": 286054723
+   },
+   "base": {
+    "instructions": 647515916,
+    "cycles": 280744806
+   },
+   "llvm": {
+    "instructions": 300263928,
+    "cycles": 103186945
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 300263628,
+    "cycles": 102625147
+   },
+   "direct": {
+    "instructions": 647516126,
+    "cycles": 273213650
+   },
+   "base": {
+    "instructions": 647516272,
+    "cycles": 296427504
+   }
+  },
+  {
+   "base": {
+    "instructions": 647515894,
+    "cycles": 297184401
+   },
+   "direct": {
+    "instructions": 647516108,
+    "cycles": 296464554
+   },
+   "llvm": {
+    "instructions": 300263939,
+    "cycles": 109154100
+   }
+  },
+  {
+   "direct": {
+    "instructions": 647516068,
+    "cycles": 266885939
+   },
+   "llvm": {
+    "instructions": 300264144,
+    "cycles": 101134836
+   },
+   "base": {
+    "instructions": 647516298,
+    "cycles": 265701026
+   }
+  },
+  {
+   "base": {
+    "instructions": 647515936,
+    "cycles": 250184520
+   },
+   "llvm": {
+    "instructions": 300263916,
+    "cycles": 77168245
+   },
+   "direct": {
+    "instructions": 647516044,
+    "cycles": 286522047
+   }
+  },
+  {
+   "base": {
+    "instructions": 647515810,
+    "cycles": 297987380
+   },
+   "llvm": {
+    "instructions": 300263831,
+    "cycles": 110259117
+   },
+   "direct": {
+    "instructions": 647516224,
+    "cycles": 298094450
+   }
+  },
+  {
+   "base": {
+    "instructions": 647516290,
+    "cycles": 296984321
+   },
+   "llvm": {
+    "instructions": 300263818,
+    "cycles": 110069840
+   },
+   "direct": {
+    "instructions": 647516020,
+    "cycles": 298280418
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 300264155,
+    "cycles": 109847848
+   },
+   "direct": {
+    "instructions": 647515727,
+    "cycles": 297334066
+   },
+   "base": {
+    "instructions": 647516100,
+    "cycles": 299390569
+   }
+  },
+  {
+   "direct": {
+    "instructions": 647515897,
+    "cycles": 297022689
+   },
+   "base": {
+    "instructions": 647515609,
+    "cycles": 296854022
+   },
+   "llvm": {
+    "instructions": 300263574,
+    "cycles": 109448896
+   }
+  },
+  {
+   "base": {
+    "instructions": 647516214,
+    "cycles": 296400090
+   },
+   "direct": {
+    "instructions": 647515868,
+    "cycles": 296086518
+   },
+   "llvm": {
+    "instructions": 300264032,
+    "cycles": 109586225
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 300264457,
+    "cycles": 109418298
+   },
+   "base": {
+    "instructions": 647515954,
+    "cycles": 297391805
+   },
+   "direct": {
+    "instructions": 647515772,
+    "cycles": 296805438
+   }
+  },
+  {
+   "base": {
+    "instructions": 647515852,
+    "cycles": 296296982
+   },
+   "direct": {
+    "instructions": 647516484,
+    "cycles": 297229588
+   },
+   "llvm": {
+    "instructions": 300263735,
+    "cycles": 110179880
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 300263619,
+    "cycles": 109144289
+   },
+   "direct": {
+    "instructions": 647516354,
+    "cycles": 276325812
+   },
+   "base": {
+    "instructions": 647516106,
+    "cycles": 289119300
+   }
+  },
+  {
+   "direct": {
+    "instructions": 647515958,
+    "cycles": 291243803
+   },
+   "base": {
+    "instructions": 647515839,
+    "cycles": 290159191
+   },
+   "llvm": {
+    "instructions": 300263976,
+    "cycles": 107714858
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 300264494,
+    "cycles": 109227399
+   },
+   "base": {
+    "instructions": 647515894,
+    "cycles": 286137868
+   },
+   "direct": {
+    "instructions": 647515820,
+    "cycles": 262278276
+   }
+  },
+  {
+   "direct": {
+    "instructions": 647516225,
+    "cycles": 290544578
+   },
+   "llvm": {
+    "instructions": 300264081,
+    "cycles": 108677787
+   },
+   "base": {
+    "instructions": 647515984,
+    "cycles": 264680190
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 300263763,
+    "cycles": 99468626
+   },
+   "base": {
+    "instructions": 647515893,
+    "cycles": 296657473
+   },
+   "direct": {
+    "instructions": 647515910,
+    "cycles": 292584095
+   }
+  },
+  {
+   "direct": {
+    "instructions": 647516114,
+    "cycles": 283432170
+   },
+   "llvm": {
+    "instructions": 300263849,
+    "cycles": 103788329
+   },
+   "base": {
+    "instructions": 647516112,
+    "cycles": 286030266
+   }
+  }
+ ],
+ "holdout:humantime:ts-format": [
+  {
+   "direct": {
+    "instructions": 327326080,
+    "cycles": 142492986
+   },
+   "base": {
+    "instructions": 327325851,
+    "cycles": 142567212
+   },
+   "llvm": {
+    "instructions": 267862367,
+    "cycles": 114410882
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267861745,
+    "cycles": 113564092
+   },
+   "direct": {
+    "instructions": 327325658,
+    "cycles": 142635709
+   },
+   "base": {
+    "instructions": 327326020,
+    "cycles": 135608077
+   }
+  },
+  {
+   "base": {
+    "instructions": 327326035,
+    "cycles": 138818732
+   },
+   "direct": {
+    "instructions": 327326551,
+    "cycles": 140765169
+   },
+   "llvm": {
+    "instructions": 267861868,
+    "cycles": 107510520
+   }
+  },
+  {
+   "direct": {
+    "instructions": 327326190,
+    "cycles": 141146395
+   },
+   "llvm": {
+    "instructions": 267861828,
+    "cycles": 123338093
+   },
+   "base": {
+    "instructions": 327326437,
+    "cycles": 153934409
+   }
+  },
+  {
+   "base": {
+    "instructions": 327326225,
+    "cycles": 154445828
+   },
+   "llvm": {
+    "instructions": 267861692,
+    "cycles": 126773466
+   },
+   "direct": {
+    "instructions": 327325801,
+    "cycles": 154222218
+   }
+  },
+  {
+   "base": {
+    "instructions": 327326188,
+    "cycles": 153795807
+   },
+   "llvm": {
+    "instructions": 267861723,
+    "cycles": 125726509
+   },
+   "direct": {
+    "instructions": 327326195,
+    "cycles": 126092139
+   }
+  },
+  {
+   "base": {
+    "instructions": 327325784,
+    "cycles": 109330719
+   },
+   "llvm": {
+    "instructions": 267861646,
+    "cycles": 86580098
+   },
+   "direct": {
+    "instructions": 327326344,
+    "cycles": 121489321
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267861865,
+    "cycles": 112907307
+   },
+   "direct": {
+    "instructions": 327326219,
+    "cycles": 145317683
+   },
+   "base": {
+    "instructions": 327325857,
+    "cycles": 134539306
+   }
+  },
+  {
+   "direct": {
+    "instructions": 327325642,
+    "cycles": 133508463
+   },
+   "base": {
+    "instructions": 327325894,
+    "cycles": 136507724
+   },
+   "llvm": {
+    "instructions": 267862043,
+    "cycles": 113493553
+   }
+  },
+  {
+   "base": {
+    "instructions": 327326220,
+    "cycles": 137578307
+   },
+   "direct": {
+    "instructions": 327326036,
+    "cycles": 143865538
+   },
+   "llvm": {
+    "instructions": 267861830,
+    "cycles": 115748536
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267861856,
+    "cycles": 117632110
+   },
+   "base": {
+    "instructions": 327325809,
+    "cycles": 144222684
+   },
+   "direct": {
+    "instructions": 327326137,
+    "cycles": 144804261
+   }
+  },
+  {
+   "base": {
+    "instructions": 327325816,
+    "cycles": 145734563
+   },
+   "direct": {
+    "instructions": 327325613,
+    "cycles": 148448709
+   },
+   "llvm": {
+    "instructions": 267861738,
+    "cycles": 120049143
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267861922,
+    "cycles": 116611249
+   },
+   "direct": {
+    "instructions": 327325985,
+    "cycles": 141307799
+   },
+   "base": {
+    "instructions": 327326145,
+    "cycles": 143426899
+   }
+  },
+  {
+   "direct": {
+    "instructions": 327325890,
+    "cycles": 143320636
+   },
+   "base": {
+    "instructions": 327326662,
+    "cycles": 144252559
+   },
+   "llvm": {
+    "instructions": 267862157,
+    "cycles": 116382082
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267861910,
+    "cycles": 116280287
+   },
+   "base": {
+    "instructions": 327326284,
+    "cycles": 144493114
+   },
+   "direct": {
+    "instructions": 327326555,
+    "cycles": 144303897
+   }
+  },
+  {
+   "direct": {
+    "instructions": 327325877,
+    "cycles": 147832078
+   },
+   "llvm": {
+    "instructions": 267861720,
+    "cycles": 121939711
+   },
+   "base": {
+    "instructions": 327326082,
+    "cycles": 149631290
+   }
+  },
+  {
+   "llvm": {
+    "instructions": 267862016,
+    "cycles": 121714089
+   },
+   "base": {
+    "instructions": 327326472,
+    "cycles": 135832896
+   },
+   "direct": {
+    "instructions": 327326292,
+    "cycles": 133006569
+   }
+  },
+  {
+   "direct": {
+    "instructions": 327325745,
+    "cycles": 122045762
+   },
+   "llvm": {
+    "instructions": 267861836,
+    "cycles": 100576116
+   },
+   "base": {
+    "instructions": 327326181,
+    "cycles": 127338568
+   }
+  }
+ ]
+}

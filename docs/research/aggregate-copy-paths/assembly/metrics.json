@@ -1,0 +1,77 @@
+{
+ "base-comparator": {
+  "sha": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+  "ck": "SEMVER_CK=0x80591fd9accc1280",
+  "bytes": 2213,
+  "start": "0x16c40",
+  "inst": 492,
+  "read": 37,
+  "write": 68,
+  "rep_movs": 0,
+  "calls_memcpy": [
+   "0x16e99",
+   "0x16eb3"
+  ],
+  "calls_insert": [],
+  "ret": [
+   "0x16ecc"
+  ]
+ },
+ "base-visit_map": {
+  "sha": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+  "ck": "SERDEJSON_CK=0x2283b3cc0cc19400",
+  "bytes": 3027,
+  "start": "0x1ff40",
+  "inst": 528,
+  "read": 101,
+  "write": 112,
+  "rep_movs": 0,
+  "calls_memcpy": [
+   "0x20599"
+  ],
+  "calls_insert": [
+   "0x20220",
+   "0x20381"
+  ],
+  "ret": [
+   "0x20041"
+  ]
+ },
+ "direct-comparator": {
+  "sha": "09ad70847de7be90ea9691f933470e31666b4a3c1441ed16ebcded0c3c097354",
+  "ck": "SEMVER_CK=0x80591fd9accc1280",
+  "bytes": 2162,
+  "start": "0x16c40",
+  "inst": 483,
+  "read": 34,
+  "write": 64,
+  "rep_movs": 0,
+  "calls_memcpy": [
+   "0x16e6d"
+  ],
+  "calls_insert": [],
+  "ret": [
+   "0x16e86"
+  ]
+ },
+ "direct-visit_map": {
+  "sha": "9c031899250229b0d9e50d2544343f627d2ce4328565baf2f060dda2c357f657",
+  "ck": "SERDEJSON_CK=0x2283b3cc0cc19400",
+  "bytes": 3043,
+  "start": "0x1ff00",
+  "inst": 530,
+  "read": 101,
+  "write": 112,
+  "rep_movs": 0,
+  "calls_memcpy": [
+   "0x20519"
+  ],
+  "calls_insert": [
+   "0x201d8",
+   "0x20339"
+  ],
+  "ret": [
+   "0x20001"
+  ]
+ }
+}
