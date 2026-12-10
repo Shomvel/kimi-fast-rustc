@@ -38,6 +38,7 @@ mod operands;
 mod pre_ra;
 mod ssa;
 mod spill_fold;
+mod frequency;
 
 use frame::{finalize_local_rsp_frame, needs_stack_to_stack_scratch, restore_local_rsp_to_rbp, rewrite_neg_rbp_to_rsp};
 use gap_resolver::emit_gap_edits;
@@ -460,6 +461,10 @@ pub fn allocate_registers_wimmer_with_ipra(
         for &av in &block_args[bi] {
             ra.add_arg(WVReg(av.0));
         }
+    }
+
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("static_freq") {
+        frequency::estimate(&mut ra, &mfunc.blocks);
     }
 
     // 5. Run Wimmer allocator (try `rbp_as_gpr` first if zero-frame candidate).

@@ -612,6 +612,10 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
         mfunc.blocks = keep;
     }
 
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("emit_layout") {
+        super::layout::place(&mut mfunc.blocks);
+    }
+
     // Invert `Jcc(cc, next_lbl); Jmp(other)` -> `Jcc(!cc, other)` (removes taken `Jmp` + shrinks `.text`!).
     for bi in 0..mfunc.blocks.len().saturating_sub(1) {
         let next_lbl = mfunc.blocks[bi + 1].label;

@@ -7,6 +7,7 @@
 //! - [`inst`]: per-instruction `MInst` machine-code emission (`emit_minst`)
 //! - `mod.rs`: `EncodeCtx` + 2-pass `rel8` short-branch relaxation driver (`encode_x86_64`)
 
+mod align;
 mod flags;
 mod frame;
 mod inst;
@@ -54,6 +55,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         rets_seen: 0,
     };
 
+    let mut padding: Option<Vec<u8>> = None;
     loop {
         ctx.bytes.clear();
         ctx.relocations.clear();
@@ -69,14 +71,8 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
 
         for (bi, block) in mfunc.blocks.iter().enumerate() {
-            if let Some(want_align) = frame.block_want_align[bi] {
-                let rem = ctx.bytes.len() & (want_align - 1);
-                if rem != 0 {
-                    let pad = want_align - rem;
-                    if pad <= 8 || block.loop_depth == frame.max_loop_depth {
-                        emit_nop_padding(&mut ctx.bytes, pad);
-                    }
-                }
+            if let Some(ref pads) = padding {
+                emit_nop_padding(&mut ctx.bytes, usize::from(pads[bi]));
             }
             ctx.label_offsets.insert(block.label, ctx.bytes.len());
             if frame.prologue_at_bi == Some(bi) {
@@ -123,6 +119,15 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             }
         }
         if !widened {
+            // Final instruction lengths are known. Choose padding subject to the
+            // displacement budget of every short jump that crosses a loop header.
+            if padding.is_none() && frame.max_loop_depth > 0
+                && !kfrc_cfg_ir::PassEnv::get().is_disabled("align_loops")
+                && let Some(pads) = align::plan(&ctx, fn_align() as usize)
+            {
+                padding = Some(pads);
+                continue;
+            }
             // Emit inline 4-byte-aligned PC-relative jump tables at the tail of `.text` (0 relocs!).
             for (lea_patch, targets) in &ctx.jump_tables {
                 while (ctx.bytes.len() & 3) != 0 {

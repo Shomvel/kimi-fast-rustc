@@ -1,3 +1,4 @@
+mod layout;
 pub(crate) mod peephole;
 pub(crate) mod post_cfg;
 pub(crate) mod shrink_wrap;
