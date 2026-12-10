@@ -87,7 +87,13 @@ pub(super) fn fold(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {
         let prior = if bb == exit {
             tail.next()
         } else if tail.next().is_none() {
-            last_effects(f, bb).next()
+            // The input is still read at the original first copy. Preserve
+            // StorageDead instructions after it, including the source's end;
+            // only a lifetime transition of the staging slot invalidates it.
+            last_effects(f, bb).find(|&v| {
+                let r = f.inst(v);
+                r.op != Opcode::StorageDead || r.aux == slot.0
+            })
         } else {
             None
         };
