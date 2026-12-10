@@ -11,6 +11,7 @@
 
 pub mod abi_lower;
 mod checked_tuple;
+mod result_layout;
 pub mod post_lir;
 mod sret_edge;
 
@@ -55,6 +56,9 @@ pub fn lower_sir_to_lir_tracked(
 /// Lower raw `Function` data in place to L-IR form without sealing (internal helper).
 pub fn lower_data_to_lir_in_place(data: &mut Function, optimize: bool) {
     let env = PassEnv::get();
+    if optimize && !env.is_disabled("cold_result") {
+        result_layout::mark_err_returns(data);
+    }
     if optimize && !env.is_disabled("sret_edge") {
         sret_edge::sink_result_lanes(data);
     }

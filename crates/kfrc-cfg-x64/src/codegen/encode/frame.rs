@@ -1,7 +1,6 @@
 //! Function frame layout analysis (RBP/RSP/dynamic realignment/shrink-wrap/shared epilogue),
 //! prologue & epilogue emission, and hot loop-header alignment planning.
 
-use kfrc_body::fx_hash::HashMap;
 
 use crate::mir::{MFunc, MInst, MemOp, PReg, Reg};
 use crate::post_ra::shrink_wrap::{
@@ -30,7 +29,6 @@ pub(super) struct FrameLayout {
     pub branch_count: usize,
     pub share_epilogue: bool,
     pub max_loop_depth: u16,
-    pub block_want_align: Vec<Option<usize>>,
     pub sw_bb0_insts: Option<Vec<MInst>>,
 }
 
@@ -165,69 +163,8 @@ impl FrameLayout {
     };
 
 
-    // Stage S1: Align only compact hot loop headers (`<= 48` insts and innermost or tiny <=4-block
-    // loop) to 16B — avoids spraying 0..15B NOP padding onto huge outer parser loops!
-    let mut lbl_to_pos: HashMap<u32, usize> = HashMap::default();
-    let mut max_loop_depth = 0u16;
-    for (bi, b) in mfunc.blocks.iter().enumerate() {
-        lbl_to_pos.insert(b.label, bi);
-        if !b.is_cold {
-            max_loop_depth = max_loop_depth.max(b.loop_depth);
-        }
-    }
-    let mut align_loop_header = vec![false; mfunc.blocks.len()];
-    if mfunc.blocks.len() <= 200 {
-        for (bi, b) in mfunc.blocks.iter().enumerate() {
-            for inst in &b.insts {
-                let target_opt = match *inst {
-                    MInst::Jmp { target } | MInst::Jcc { target, .. } => Some(target),
-                    _ => None,
-                };
-                if let Some(t) = target_opt
-                    && let Some(&tbi) = lbl_to_pos.get(&t)
-                    && tbi <= bi
-                    && mfunc.blocks[tbi].loop_depth > 0
-                    && !mfunc.blocks[tbi].is_cold
-                    && tbi > 0
-                    && mfunc.blocks[tbi].insts.len() <= 48
-                    && (mfunc.blocks[tbi].loop_depth == max_loop_depth || bi - tbi <= 4)
-                {
-                    align_loop_header[tbi] = true;
-                }
-            }
-        }
-    }
-
-    // Hoist loop-invariant per-block alignment, shrink-wrap remapped bb0, and flag-liveness tables
-    // out of the `rel8` branch-relaxation loop!
-    let block_want_align: Vec<Option<usize>> = mfunc
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(bi, block)| {
-            if !align_loop_header[bi] {
-                return None;
-            }
-            let is_simd_loop = block.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    MInst::Simd128Xmm { .. }
-                        | MInst::LoadXmm128 { .. } | MInst::LoadXmmInt { .. }
-                        | MInst::StoreXmm128 { .. }
-                        | MInst::SimdWideXmm { .. }
-                        | MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVecWide { .. }
-                )
-            });
-            Some(
-                if is_simd_loop && block.loop_depth == max_loop_depth && block.insts.len() <= 24 {
-                    32usize
-                } else {
-                    16usize
-                },
-            )
-        })
-        .collect();
+    let max_loop_depth = mfunc.blocks.iter().filter(|b| !b.is_cold)
+        .map(|b| b.loop_depth).max().unwrap_or(0);
 
     let sw_bb0_insts: Option<Vec<MInst>> = shrink_wrap.as_ref().and_then(|sw| {
         if sw.sunk_entry_moves.is_empty() || mfunc.blocks.is_empty() {
@@ -259,7 +196,6 @@ impl FrameLayout {
             branch_count,
             share_epilogue,
             max_loop_depth,
-            block_want_align,
             sw_bb0_insts,
         }
     }
@@ -284,11 +220,17 @@ impl FrameLayout {
         } else if self.needs_rbp_frame {
             emit_push(bytes, PReg::Rbp);
             emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
-            if self.aligned_frame_sub_bytes > 0 {
-                emit_sub_rsp_imm(bytes, self.aligned_frame_sub_bytes as i32);
+            // Keep locals next to rbp, and outgoing args below all saved registers.
+            let below_saves = if self.has_cs { mfunc.outgoing_stack_bytes } else { 0 };
+            let above_saves = self.aligned_frame_sub_bytes - below_saves;
+            if above_saves != 0 {
+                emit_sub_rsp_imm(bytes, above_saves as i32);
             }
             for &cs in &mfunc.used_callee_saved {
                 emit_push(bytes, cs);
+            }
+            if below_saves != 0 {
+                emit_sub_rsp_imm(bytes, below_saves as i32);
             }
         } else {
             if self.has_cs {
@@ -323,6 +265,9 @@ impl FrameLayout {
             }
             emit_pop(bytes, PReg::Rbp);
         } else if self.needs_rbp_frame {
+            if self.has_cs && mfunc.outgoing_stack_bytes != 0 {
+                emit_add_rsp_imm(bytes, mfunc.outgoing_stack_bytes as i32);
+            }
             for &cs in mfunc.used_callee_saved.iter().rev() {
                 emit_pop(bytes, cs);
             }

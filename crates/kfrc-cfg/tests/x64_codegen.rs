@@ -624,7 +624,7 @@ fn test_wave_f6_r11_aliasing_and_shared_types_overlay() {
             func_allows_avx: false,
             ret_is_wide_vec: false,
             max_local_slot_align: 8,
-            dynamic_realign_outgoing_bytes: 0,
+            outgoing_stack_bytes: 0,
             calling_conv: kfrc_cfg::ir::CallingConv::SysV,
             is_nounwind: false,
             section_tier: kfrc_body::CodeSectionTier::Normal,
@@ -873,7 +873,7 @@ fn test_inline_asm_end_to_end_and_encoders() {
             func_allows_avx: false,
             ret_is_wide_vec: false,
             max_local_slot_align: 8,
-            dynamic_realign_outgoing_bytes: 0,
+            outgoing_stack_bytes: 0,
             calling_conv: kfrc_cfg::ir::CallingConv::SysV,
             is_nounwind: false,
             section_tier: kfrc_body::CodeSectionTier::Normal,
@@ -1254,5 +1254,170 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
         assert_eq!(v0.join(LatticeVal::variant(1)).as_single_variant(), None);
         // Joining identical known variants preserves the single variant.
         assert_eq!(v0.join(LatticeVal::variant(0)).as_single_variant(), Some(0));
+    }
+}
+
+#[test]
+fn switches_keep_distinct_arguments_for_the_same_join() {
+    use kfrc_cfg::codegen::isel::MInst;
+    for (keys, bitmap, table) in [
+        (vec![0, 3, 9, 12, 63], true, false),
+        (vec![10, 12, 13, 14, 16, 17, 18, 19], false, true),
+        (vec![2, 300, 1000, 1001, 5000, 8000, 10000, 30000, u64::MAX], false, false),
+    ] {
+        let (types, ty, _, _) = make_u64_types();
+        let abi = FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic: false };
+        let mut f = Function::new("edge_switch", abi, ty, types);
+        let p: Vec<_> = (0..3)
+            .map(|i| f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, i, 0, 0), ty, ValueFact::Unknown))
+            .collect();
+        f.param_values = p.clone();
+        f.param_tys = vec![ty; 3];
+        let entry = f.new_block();
+        let join = f.new_block();
+        let result = f.add_block_param(join, ty);
+        f.blocks[join.index()].term = Terminator::Return(Some(result));
+        let cases = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                (k, JumpTarget { block: join, args: f.push_edge_args(&[p[if bitmap || i % 2 == 0 { 1 } else { 2 }]]) })
+            })
+            .collect();
+        let otherwise = JumpTarget { block: join, args: f.push_edge_args(&[p[0]]) };
+        f.blocks[entry.index()].term = Terminator::Switch { discriminant: p[0], cases, otherwise };
+        let lir = kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f)).unwrap();
+        let lowered = lower_to_x86_64(&lir);
+        let insts = || lowered.mfunc.blocks.iter().flat_map(|b| &b.insts);
+        assert_eq!(insts().any(|i| matches!(i, MInst::Bt { .. })), bitmap);
+        assert_eq!(insts().any(|i| matches!(i, MInst::JumpTable { .. })), table);
+        for k in keys.iter().flat_map(|k| [k.wrapping_sub(1), *k, k.wrapping_add(1)]) {
+            let want = keys.iter().position(|&x| x == k).map_or(k, |i| if bitmap || i % 2 == 0 { 123 } else { 456 });
+            assert_eq!(eval_machine(&lowered.mfunc, &[k, 123, 456]).unwrap().0, want, "selector {k}");
+        }
+    }
+}
+
+#[test]
+fn dense_value_switches_select_default_and_preserve_signed_constants() {
+    use kfrc_cfg::codegen::isel::MInst;
+    for (values, format) in [
+        ([0, 1, 1, 0, 1], None),
+        ([0, 201, 2, 3, 92], Some((1, false))),
+        ([0, (-3i64) as u64, 17, 9, 30], Some((1, true))),
+        ([0, 65000, 321, 33, 3000], Some((2, false))),
+        ([0, 0x8333_aaaa, 17000, 19, 2], Some((4, false))),
+        ([0, u64::MAX - 2, 1 << 52, 39, 900000], Some((8, false))),
+    ] {
+        let (types, ty, _, _) = make_u64_types();
+        let mut f = Function::new(
+            "value_switch",
+            FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false },
+            ty,
+            types,
+        );
+        let p = f.add_param(ty, ValueFact::Unknown, 0);
+        let entry = f.new_block();
+        let targets: Vec<_> = values
+            .iter()
+            .map(|&v| {
+                let b = f.new_block();
+                let c = f.add_const(ConstData::Scalar(v.into()));
+                let val = f.append_inst(
+                    b,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                    ty,
+                    ValueFact::Const(v),
+                );
+                f.blocks[b.index()].term = Terminator::Return(Some(val));
+                JumpTarget { block: b, args: RangeU32::EMPTY }
+            })
+            .collect();
+        let keys = [20u64, 22, 23, 25];
+        let cases = keys.iter().copied().zip(targets.iter().copied()).collect();
+        f.blocks[entry.index()].term = Terminator::Switch { discriminant: p, cases, otherwise: targets[4] };
+        f.recompute_uses();
+        let lowered =
+            lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f)).unwrap());
+        let insts = || lowered.mfunc.blocks.iter().flat_map(|b| &b.insts);
+        match format {
+            Some((w, signed)) => {
+                assert!(insts().any(|i| matches!(i,MInst::LeaTable{align,..} if *align==w)));
+                assert_eq!(insts().any(|i| matches!(i,MInst::LoadSx{src_bytes,..} if *src_bytes==w)), signed);
+            }
+            None => assert!(insts().any(|i| matches!(i, MInst::Bt { .. }))),
+        }
+        for k in (18..=27).chain([u64::MAX]) {
+            let expected = keys.iter().position(|&x| x == k).map_or(values[4], |i| values[i]);
+            assert_eq!(eval_machine(&lowered.mfunc, &[k]).unwrap().0, expected, "selector {k}");
+        }
+    }
+}
+
+#[test]
+fn stack_calls_share_one_outgoing_area_and_keep_rbp_allocatable() {
+    use kfrc_cfg::ir::CalleeDecl;
+    use kfrc_cfg_x64::mir::{MInst, PReg, Reg};
+
+    let (types, u64_ty, _, _) = make_u64_types();
+    let abi = |n| FunctionAbi {
+        args: vec![PassMode::Direct; n], ret: PassMode::Direct, c_variadic: false,
+    };
+    let mut f = Function::new("two_stack_calls", abi(1), u64_ty, types);
+    let entry = f.new_block();
+    let mut v = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    for n in [11, 7] {
+        let callee = f.add_callee(CalleeDecl {
+            symbol: format!("consume_{n}"), abi: abi(n),
+            calling_conv: CallingConv::SysV, atomic_kind: None,
+        });
+        let (start, len) = f.push_extra(&vec![v.0; n]);
+        v = f.append_inst(entry, InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, start, len),
+            u64_ty, ValueFact::Unknown);
+    }
+    f.blocks[entry.index()].term = Terminator::Return(Some(v));
+    let lir = kfrc_cfg::LirFunction::try_seal(f).unwrap();
+    let machine = lower_to_x86_64(&lir).mfunc;
+    // Five stack arguments occupy 40 bytes; the second call reuses the
+    // 48-byte aligned reservation. The ordinary body never adjusts rsp.
+    assert_eq!(machine.outgoing_stack_bytes, 48);
+    assert!(machine.rbp_as_gpr);
+    let insts = machine.blocks.iter().flat_map(|b| &b.insts);
+    assert_eq!(insts.clone().filter(|i| matches!(i, MInst::CallDirect { .. })).count(), 2);
+    assert!(!insts.clone().any(|i| matches!(i, MInst::AluRI { dst: Reg::Phys(PReg::Rsp), .. })));
+    for offset in [0, 8, 16, 24, 32] {
+        assert!(insts.clone().any(|i| matches!(i, MInst::Store { mem, bytes: 8, .. }
+            if mem.base == Reg::Phys(PReg::Rsp) && mem.disp == offset)));
+    }
+}
+
+#[test]
+fn reduced_membership_switch_uses_bt_without_wrapping_out_of_range_keys() {
+    use kfrc_cfg::codegen::isel::MInst;
+    let (types, ty, _, _) = make_u64_types();
+    let abi = FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic: false };
+    let mut f = Function::new("membership", abi, ty, types);
+    let key = f.add_param(ty, ValueFact::Unknown, 0);
+    let yes = f.add_param(ty, ValueFact::Unknown, 0);
+    let no = f.add_param(ty, ValueFact::Unknown, 0);
+    let entry = f.new_block();
+    let hit = f.new_block();
+    let miss = f.new_block();
+    f.blocks[hit.index()].term = Terminator::Return(Some(yes));
+    f.blocks[miss.index()].term = Terminator::Return(Some(no));
+    let jt = |block| JumpTarget { block, args: RangeU32::EMPTY };
+    let keys = [13, 22, 76];
+    f.blocks[entry.index()].term = Terminator::Switch {
+        discriminant: key,
+        cases: keys.map(|k| (k, jt(hit))).to_vec(),
+        otherwise: jt(miss),
+    };
+    assert_eq!(kfrc_cfg_opt::reducers::run_switch_lut(&mut f), 1);
+    assert!(f.blocks.iter().all(|b| !matches!(b.term, Terminator::Switch { .. })));
+    f.recompute_uses();
+    let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f)).unwrap());
+    assert!(lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MInst::Bt { .. })));
+    for k in (0..150).chain([u64::MAX]) {
+        assert_eq!(eval_machine(&lowered.mfunc, &[k, 17, 29]).unwrap().0, if keys.contains(&k) { 17 } else { 29 });
     }
 }

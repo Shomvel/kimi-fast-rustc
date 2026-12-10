@@ -1,6 +1,8 @@
 //! Module-level Forge-inspired optimization passes (`ipcp`, `argfacts`, and `fastpath`).
 
 mod argfacts;
+mod cold_args;
+pub use cold_args::outline as outline_cold_call_args;
 mod fastpath;
 mod ipcp;
 #[cfg(test)]

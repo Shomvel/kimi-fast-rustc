@@ -401,7 +401,7 @@ pub(super) enum DagMatch {
         lhs_val: ValueId,
         mem_ptr: ValueId,
         mem_off: i32,
-        is_32: bool,
+        bytes: u8,
     },
     /// 3-op compound `lea dst, [base + idx*scale + disp]`
     Lea3Op {
@@ -502,7 +502,7 @@ pub(super) fn match_block_dag(
                 let store_off = rec.aux as i32;
                 let val_id = ValueId(rec.b);
                 if let Some((bits, _)) = func.scalar_int_info(func.ty(val_id))
-                    && (bits == 32 || bits == 64)
+                    && matches!(bits, 8 | 16 | 32 | 64)
                     && let Some(&bpos) = effects.inst_pos.get(&val_id)
                     && bpos < pi
                 {
@@ -634,7 +634,7 @@ pub(super) fn match_block_dag(
                 let bop = decode_binop(rec.aux);
                 let mut matched = false;
                 if let Some((bits, _)) = func.scalar_int_info(func.ty(v))
-                    && (bits == 32 || bits == 64)
+                    && matches!(bits, 8 | 16 | 32 | 64)
                     && let Some((alu_op, comm)) = binop_to_rmw_alu(bop)
                 {
                     let lhs_id = ValueId(rec.a);
@@ -684,7 +684,7 @@ pub(super) fn match_block_dag(
                                 lhs_val: other_v,
                                 mem_ptr,
                                 mem_off,
-                                is_32: bits == 32,
+                                bytes: bits / 8,
                             },
                         );
                         let res = resolve_mem_addr(func, slot_offsets, mem_ptr, mem_off);
@@ -946,7 +946,7 @@ impl<'a> IselCtx<'a> {
                 lhs_val,
                 mem_ptr,
                 mem_off,
-                is_32,
+                bytes,
             } => {
                 let mem = self.select_mem_op(mem_ptr, mem_off);
                 let lhs = self.ensure_gpr_vreg(lhs_val, out);
@@ -956,8 +956,9 @@ impl<'a> IselCtx<'a> {
                     dst: Reg::Virt(dst),
                     lhs: Reg::Virt(lhs),
                     mem,
-                    is_32,
+                    bytes,
                 });
+                if bytes < 4 { self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out); }
             }
             DagMatch::Lea3Op {
                 base_val,

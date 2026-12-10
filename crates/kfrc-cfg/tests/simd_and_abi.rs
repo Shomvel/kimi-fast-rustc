@@ -898,7 +898,7 @@ fn test_sha_aes_f16c_simd_encodings() {
         func_allows_avx: false,
         ret_is_wide_vec: false,
         max_local_slot_align: 8,
-        dynamic_realign_outgoing_bytes: 0,
+        outgoing_stack_bytes: 0,
         calling_conv: kfrc_cfg::ir::CallingConv::SysV,
         is_nounwind: false,
         section_tier: kfrc_body::CodeSectionTier::Normal,

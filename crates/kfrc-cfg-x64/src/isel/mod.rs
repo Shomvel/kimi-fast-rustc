@@ -368,7 +368,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         func_allows_avx,
         ret_is_wide_vec,
         max_local_slot_align: isel.max_local_slot_align,
-        dynamic_realign_outgoing_bytes: 0,
+        outgoing_stack_bytes: 0,
         calling_conv: func.calling_conv,
         is_nounwind: func.is_nounwind,
         section_tier: func.compile_tier.section_tier(),
@@ -389,6 +389,8 @@ mod mem;
 mod simd;
 mod slots;
 mod terminator;
+mod switch;
+mod value_switch;
 
 use self::slots::*;
 

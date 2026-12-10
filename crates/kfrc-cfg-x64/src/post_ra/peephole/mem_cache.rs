@@ -525,7 +525,7 @@ pub(super) fn run_mem_cache_pass(
                     | MInst::SetCc { dst, .. }
                     | MInst::CMov { dst, .. }
                     | MInst::Lea { dst, .. }
-                    | MInst::LeaSymbol { dst, .. }
+                    | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
                     | MInst::SlotAddr { dst, .. }
                     | MInst::Load { dst, .. }
                     | MInst::LoadSx { dst, .. }

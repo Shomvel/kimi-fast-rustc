@@ -421,6 +421,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         let nb = slow.new_block();
         slow.blocks[nb.index()].loop_depth = func.blocks[old_b.index()].loop_depth;
         slow.blocks[nb.index()].is_cold = func.blocks[old_b.index()].is_cold;
+        slow.blocks[nb.index()].returns_err = func.blocks[old_b.index()].returns_err;
         bmap.insert(old_b, nb);
         // Single-target `idx == 0` gets its params from `slow.param_values`, not block params.
         if needs_selector || idx > 0 {

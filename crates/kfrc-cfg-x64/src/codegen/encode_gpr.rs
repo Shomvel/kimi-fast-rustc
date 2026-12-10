@@ -114,6 +114,21 @@ pub(super) fn emit_mov_r64_imm64(bytes: &mut Vec<u8>, dst: PReg, val: u64) {
     bytes.extend_from_slice(&val.to_le_bytes());
 }
 
+pub(super) fn emit_wide_mul(bytes: &mut Vec<u8>, lhs: PReg, rhs: PReg, signed: bool) {
+    // The implicit accumulator can hold either factor. Keep the other in its
+    // allocated register, including RDX (read before MUL writes the high word).
+    let operand = if rhs == PReg::Rax {
+        lhs
+    } else {
+        if lhs != PReg::Rax {
+            emit_mov_rr(bytes, PReg::Rax, lhs);
+        }
+        rhs
+    };
+    emit_rex(bytes, true, 0, 0, operand as u8);
+    bytes.extend_from_slice(&[0xF7, modrm(3, if signed { 5 } else { 4 }, operand as u8)]);
+}
+
 pub(super) fn emit_setcc_zext(bytes: &mut Vec<u8>, dst: PReg, cc: CondCode) {
     let opc = match cc {
         CondCode::E => 0x94,
@@ -295,6 +310,40 @@ pub(super) fn emit_sub_rsp_imm(bytes: &mut Vec<u8>, imm: i32) {
 
 pub(super) fn emit_add_rsp_imm(bytes: &mut Vec<u8>, imm: i32) {
     emit_alu_ri_w(bytes, true, 0, PReg::Rsp, imm);
+}
+
+/// The byte forms of the group-1 ALU, CMP and TEST opcodes precede the
+/// corresponding word/dword/qword opcode by one. Byte registers 4..7 need REX.
+pub(super) fn emit_int_mem_reg(out: &mut Vec<u8>, width: u8, opcode: u8, reg: u8, mem: MemOp) {
+    match width {
+        1 => emit_mem_op_byte(out, &[opcode - 1], reg, mem),
+        2 | 4 | 8 => {
+            if width == 2 {
+                out.push(0x66);
+            }
+            emit_mem_op(out, width == 8, &[opcode], reg, mem);
+        }
+        _ => unreachable!("invalid x86 ALU width {width}"),
+    }
+}
+
+pub(super) fn emit_group1_mem_imm(out: &mut Vec<u8>, width: u8, sub: u8, mem: MemOp, imm: i32) {
+    if width == 1 {
+        emit_mem_op(out, false, &[0x80], sub, mem);
+        out.push(imm as u8);
+        return;
+    }
+    if width == 2 {
+        out.push(0x66);
+    }
+    let imm = if width == 2 { i32::from(imm as i16) } else { imm };
+    if let Ok(short) = i8::try_from(imm) {
+        emit_mem_op(out, width == 8, &[0x83], sub, mem);
+        out.push(short as u8);
+    } else {
+        emit_mem_op(out, width == 8, &[0x81], sub, mem);
+        out.extend_from_slice(&imm.to_le_bytes()[..usize::from(width.min(4))]);
+    }
 }
 
 pub(super) fn emit_mem_op_byte(bytes: &mut Vec<u8>, opcodes: &[u8], reg: u8, mem: MemOp) {

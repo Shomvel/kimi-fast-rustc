@@ -16,16 +16,17 @@ impl<'a> IselCtx<'a> {
         if let Some((load_v, mem_is_lhs)) = fused_load {
             let lrec = self.func.inst(load_v);
             let mem = self.select_mem_op(ValueId(lrec.a), lrec.aux as i32);
+            let bytes = self.func.scalar_int_info(self.func.ty(load_v)).unwrap().0 / 8;
             if mem_is_lhs {
                 if let Some(imm) = self.const_i32(rhs_id) {
-                    out.push(MInst::CmpMI { mem, imm, is_32 });
+                    out.push(MInst::CmpMI { mem, imm, bytes });
                 } else {
                     let rhs = self.vreg_of(rhs_id);
                     out.push(MInst::CmpRM {
                         reg: Reg::Virt(rhs),
                         mem,
                         mem_is_lhs: true,
-                        is_32,
+                        bytes,
                     });
                 }
             } else {
@@ -34,7 +35,7 @@ impl<'a> IselCtx<'a> {
                     reg: Reg::Virt(lhs),
                     mem,
                     mem_is_lhs: false,
-                    is_32,
+                    bytes,
                 });
             }
             return;

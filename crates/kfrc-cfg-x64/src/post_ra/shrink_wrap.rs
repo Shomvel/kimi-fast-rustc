@@ -61,9 +61,9 @@ fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
         | MInst::AtomicStore { mem, src, .. }
         | MInst::AluMR { mem, src, .. } => mem_ok(mem) && reg_ok(*src),
         MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. } => mem_ok(mem),
-        MInst::CmpRM { reg, mem, .. } => reg_ok(*reg) && mem_ok(mem),
+        MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => reg_ok(*reg) && mem_ok(mem),
         MInst::AluRM { dst, lhs, mem, .. } => reg_ok(*dst) && reg_ok(*lhs) && mem_ok(mem),
         MInst::Jcc { .. } | MInst::Ret { .. } => true,
         MInst::TailCallDirect { args, .. } => args.iter().all(|&r| reg_ok(r)),
@@ -171,11 +171,11 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
             *src = map_r(*src);
         }
         MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. } => {
             *mem = map_m(*mem);
         }
-        MInst::CmpRM { reg, mem, .. } => {
+        MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => {
             *reg = map_r(*reg);
             *mem = map_m(*mem);
         }
@@ -240,8 +240,8 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
         MInst::CmpRR { .. }
         | MInst::CmpRI { .. }
         | MInst::TestRI { .. }
-        | MInst::CmpRM { .. }
-        | MInst::CmpMI { .. }
+        | MInst::CmpRM { .. } | MInst::TestRM { .. }
+        | MInst::CmpMI { .. } | MInst::TestMI { .. }
         | MInst::Store { .. }
         | MInst::StoreImm { .. }
         | MInst::AluMI { .. }

@@ -1842,6 +1842,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     func.blocks[cont_bb.index()].term = orig_term;
                     func.blocks[cont_bb.index()].loop_depth = cur_depth;
                     func.blocks[cont_bb.index()].is_cold = cur_cold;
+                    func.blocks[cont_bb.index()].returns_err = func.blocks[bi].returns_err;
 
                     // Rewrite `v` dead and emit unsigned `cond = Lt(idx, len)` in `bi`.
                     func.inst_mut(v).mark_dead();

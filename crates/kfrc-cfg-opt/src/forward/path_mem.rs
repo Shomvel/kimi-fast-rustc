@@ -360,6 +360,20 @@ impl PathFacts {
             return None;
         }
 
+        // In N-bit arithmetic, x - y is zero exactly when x == y, even if the
+        // subtraction wraps. A dominating strict comparison also proves x != y.
+        if let Some(c) = b_const
+            && let Some((x, y, want_equal)) = difference_zero_test(out, a, op, is_signed, c)
+        {
+            for &(known, _, lhs, rhs) in &self.known_cmps {
+                if ((lhs == x && rhs == y) || (lhs == y && rhs == x))
+                    && let Some(equal) = cmp_implies(known, BinaryOp::Eq)
+                {
+                    return Some(equal == want_equal);
+                }
+            }
+        }
+
         // 1. Direct & swapped comparison implication + constant bound tightening.
         for &(kop, ks, ka, kb) in &self.known_cmps {
             if ks != is_signed {
@@ -500,6 +514,40 @@ impl PathFacts {
         }
         None
     }
+}
+
+/// Recognize predicates equivalent to equality (or inequality) of a subtraction's operands.
+fn difference_zero_test(
+    out: &Function,
+    diff: ValueId,
+    op: BinaryOp,
+    signed: bool,
+    rhs: u64,
+) -> Option<(ValueId, ValueId, bool)> {
+    let rec = out.inst(diff);
+    if rec.op != Opcode::BinOp
+        || !matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+    {
+        return None;
+    }
+    let ty = out.ty(diff);
+    let x = ValueId(rec.a);
+    let y = ValueId(rec.b);
+    let TypeShape::Int { width, signed: ty_signed } = out.types.shape(ty) else {
+        return None;
+    };
+    if width.bits(64) > 64 || out.ty(x) != ty || out.ty(y) != ty {
+        return None;
+    }
+    let unsigned = !signed && !ty_signed;
+    let want_equal = match (op, rhs) {
+        (BinaryOp::Eq, 0) => true,
+        (BinaryOp::Ne, 0) => false,
+        (BinaryOp::Le, 0) | (BinaryOp::Lt, 1) if unsigned => true,
+        (BinaryOp::Gt, 0) | (BinaryOp::Ge, 1) if unsigned => false,
+        _ => return None,
+    };
+    Some((x, y, want_equal))
 }
 
 pub(super) fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {

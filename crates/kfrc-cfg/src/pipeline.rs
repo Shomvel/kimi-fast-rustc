@@ -1273,6 +1273,18 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 lowered_map.insert(slow_sym, slow);
             }
         }
+        if !pass_env.is_disabled("cold_args") {
+            for helper in crate::opt::module_opt::outline_cold_call_args(&mut lowered_map, &live_order)
+                .map_err(|e| format!("kfrc-cfg: cold_args: {e}"))?
+            {
+                let sym = helper.symbol.clone();
+                internal_symbols.insert(sym.clone());
+                merged_helpers.push(sym.clone());
+                live_lir.insert(sym.clone());
+                work_symbols.push(sym.clone());
+                lowered_map.insert(sym, helper);
+            }
+        }
         live_lir_for_encode = Some(live_lir);
     }
 

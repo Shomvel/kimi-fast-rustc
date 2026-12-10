@@ -1044,7 +1044,7 @@ fn test_stage2b_l44_nine_wide_vec_args_triggers_dynamic_realign() {
     );
     let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
     assert!(
-        lowered.mfunc.dynamic_realign_outgoing_bytes >= 32,
+        lowered.mfunc.outgoing_stack_bytes >= 32,
         "L44: dynamic realign must statically reserve >= 32B outgoing stack-arg space"
     );
     assert!(

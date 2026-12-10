@@ -377,6 +377,11 @@ pub(super) fn emit_minst(
                         emit_mov_rr(bytes, d, res);
                     }
                 }
+                MInst::Bt { lhs, rhs } => {
+                    let (bits, index) = (phys(*lhs) as u8, phys(*rhs) as u8);
+                    emit_rex(bytes, true, index, 0, bits);
+                    bytes.extend_from_slice(&[0x0f, 0xa3, modrm(3, index, bits)]);
+                }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
                     let l = phys(*lhs);
                     let r = phys(*rhs);
@@ -423,32 +428,34 @@ pub(super) fn emit_minst(
                     reg,
                     mem,
                     mem_is_lhs,
-                    is_32,
+                    bytes: w,
                 } => {
                     let r = phys(*reg);
                     let opcode = if *mem_is_lhs { 0x39 } else { 0x3B };
-                    emit_mem_op(bytes, !*is_32, &[opcode], r as u8, *mem);
+                    emit_int_mem_reg(bytes, *w, opcode, r as u8, *mem);
                 }
-                MInst::CmpMI { mem, imm, is_32 } => {
-                    if let Ok(i8v) = i8::try_from(*imm) {
-                        emit_mem_op(bytes, !*is_32, &[0x83], 7, *mem);
-                        bytes.push(i8v as u8);
-                    } else {
-                        emit_mem_op(bytes, !*is_32, &[0x81], 7, *mem);
-                        bytes.extend_from_slice(&imm.to_le_bytes());
-                    }
+                MInst::TestRM { reg, mem, bytes: w } => {
+                    emit_int_mem_reg(bytes,*w,0x85,phys(*reg) as u8,*mem);
+                }
+                MInst::TestMI { mem, imm, bytes: w } => {
+                    if *w == 2 { bytes.push(0x66); }
+                    emit_mem_op(bytes,*w==8,&[if *w==1 {0xf6} else {0xf7}],0,*mem);
+                    bytes.extend_from_slice(&imm.to_le_bytes()[..usize::from((*w).min(4))]);
+                }
+                MInst::CmpMI { mem, imm, bytes: w } => {
+                    emit_group1_mem_imm(bytes,*w,7,*mem,*imm);
                 }
                 MInst::AluRM {
                     op,
                     dst,
                     lhs,
                     mem,
-                    is_32,
+                    bytes: w,
                 } => {
                     let d = phys(*dst);
                     let l = phys(*lhs);
                     if d != l {
-                        emit_mov_rr_w(bytes, !*is_32, d, l);
+                        emit_mov_rr_w(bytes, *w == 8, d, l);
                     }
                     let opcode = match op {
                         AluOp::Add => 0x03,
@@ -458,7 +465,7 @@ pub(super) fn emit_minst(
                         AluOp::Xor => 0x33,
                         _ => 0x03,
                     };
-                    emit_mem_op(bytes, !*is_32, &[opcode], d as u8, *mem);
+                    emit_int_mem_reg(bytes, *w, opcode, d as u8, *mem);
                 }
                 MInst::AluMI {
                     op,
@@ -474,14 +481,7 @@ pub(super) fn emit_minst(
                         AluOp::Xor => 6,
                         _ => 0,
                     };
-                    let rex_w = *w == 8;
-                    if let Ok(i8v) = i8::try_from(*imm) {
-                        emit_mem_op(bytes, rex_w, &[0x83], sub, *mem);
-                        bytes.push(i8v as u8);
-                    } else {
-                        emit_mem_op(bytes, rex_w, &[0x81], sub, *mem);
-                        bytes.extend_from_slice(&imm.to_le_bytes());
-                    }
+                    emit_group1_mem_imm(bytes, *w, sub, *mem, *imm);
                 }
                 MInst::AluMR {
                     op,
@@ -498,7 +498,7 @@ pub(super) fn emit_minst(
                         AluOp::Xor => 0x31,
                         _ => 0x01,
                     };
-                    emit_mem_op(bytes, *w == 8, &[opcode], s as u8, *mem);
+                    emit_int_mem_reg(bytes,*w,opcode,s as u8,*mem);
                 }
                 MInst::SetCc { dst, cc } => {
                     let d = phys(*dst);
@@ -643,6 +643,13 @@ pub(super) fn emit_minst(
                 MInst::Lea { dst, mem } => {
                     let d = phys(*dst);
                     emit_mem_op(bytes, true, &[0x8D], d as u8, *mem);
+                }
+                MInst::LeaTable { dst, align, data } => {
+                    let reg = phys(*dst) as u8;
+                    emit_rex(bytes,true,reg,0,0);
+                    bytes.extend_from_slice(&[0x8d,modrm(0,reg,5)]);
+                    ctx.value_tables.push((bytes.len(),*align,data.clone()));
+                    bytes.extend_from_slice(&[0;4]);
                 }
                 MInst::LeaSymbol {
                     dst,
@@ -833,24 +840,7 @@ pub(super) fn emit_minst(
                     let d = phys(*dst);
                     let l = phys(*lhs);
                     let r = phys(*rhs);
-                    if r == PReg::Rax && l == PReg::R11 {
-                        // `xchg rax, r11` (`49 93`) — swaps without clobbering `r10`!
-                        bytes.extend_from_slice(&[0x49, 0x93]);
-                    } else if r == PReg::Rax {
-                        emit_mov_rr(bytes, PReg::R11, PReg::Rax);
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                    } else {
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                        if r != PReg::R11 {
-                            emit_mov_rr(bytes, PReg::R11, r);
-                        }
-                    }
-                    // mul r11 (`49 F7 E3`) / imul r11 (`49 F7 EB`)
-                    bytes.extend_from_slice(&[0x49, 0xF7, if *signed { 0xEB } else { 0xE3 }]);
+                    emit_wide_mul(bytes, l, r, *signed);
                     if d != PReg::Rdx {
                         emit_mov_rr(bytes, d, PReg::Rdx);
                     }
@@ -866,23 +856,7 @@ pub(super) fn emit_minst(
                     let dhi = phys(*dst_hi);
                     let l = phys(*lhs);
                     let r = phys(*rhs);
-                    if r == PReg::Rax && l == PReg::R11 {
-                        bytes.extend_from_slice(&[0x49, 0x93]);
-                    } else if r == PReg::Rax {
-                        emit_mov_rr(bytes, PReg::R11, PReg::Rax);
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                    } else {
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                        if r != PReg::R11 {
-                            emit_mov_rr(bytes, PReg::R11, r);
-                        }
-                    }
-                    // Single hardware `mul r11` / `imul r11`: produces low 64 in `rax`, high 64 in `rdx`!
-                    bytes.extend_from_slice(&[0x49, 0xF7, if *signed { 0xEB } else { 0xE3 }]);
+                    emit_wide_mul(bytes, l, r, *signed);
                     if dlo == PReg::Rdx && dhi == PReg::Rax {
                         // `xchg rax, rdx` (`48 92`)
                         bytes.extend_from_slice(&[0x48, 0x92]);

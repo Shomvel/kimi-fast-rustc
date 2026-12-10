@@ -1,8 +1,18 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct BranchBitTest {
+    pub(super) shift: ValueId,
+    pub(super) bits: ValueId,
+    pub(super) index: ValueId,
+    pub(super) cc: CondCode,
+}
+
 pub(super) struct TermLowerCtx<'b> {
+    pub(super) bit_test: Option<BranchBitTest>,
     pub(super) fused_cmp_val: Option<ValueId>,
     pub(super) fused_cmp_loads: &'b HashMap<ValueId, (ValueId, bool)>,
+    pub(super) mem_test: Option<(ValueId, ValueId, ValueId, CondCode)>,
     pub(super) fused_test_and: Option<(ValueId, ValueId, i32, bool, CondCode)>,
     pub(super) suppress_trap_after_diverge_call: bool,
 }
@@ -17,6 +27,8 @@ impl<'a> IselCtx<'a> {
         mut out: Vec<MInst>,
     ) -> MBlock {
         let TermLowerCtx {
+            bit_test,
+            mem_test,
             fused_cmp_val,
             fused_cmp_loads,
             fused_test_and,
@@ -35,7 +47,22 @@ impl<'a> IselCtx<'a> {
                 then_target,
                 else_target,
             } => {
-                let cc = if let Some((_, x_id, mask, is_32, cc)) = fused_test_and {
+                let cc = if let Some(bt) = bit_test {
+                    let lhs = Reg::Virt(self.vreg_of(bt.bits));
+                    let rhs = Reg::Virt(self.vreg_of(bt.index));
+                    out.push(MInst::Bt { lhs, rhs });
+                    bt.cc
+                } else if let Some((_, load, mask, cc)) = mem_test {
+                    let lr = self.func.inst(load);
+                    let mem = self.select_mem_op(ValueId(lr.a),lr.aux as i32);
+                    let bytes = self.func.scalar_int_info(self.func.ty(load)).unwrap().0 / 8;
+                    if let Some(imm) = self.const_i32(mask) {
+                        out.push(MInst::TestMI { mem, imm, bytes });
+                    } else {
+                        out.push(MInst::TestRM { reg: Reg::Virt(self.vreg_of(mask)), mem, bytes });
+                    }
+                    cc
+                } else if let Some((_, x_id, mask, is_32, cc)) = fused_test_and {
                     let xv = self.vreg_of(x_id);
                     out.push(MInst::TestRI {
                         lhs: Reg::Virt(xv),
@@ -49,6 +76,8 @@ impl<'a> IselCtx<'a> {
                     binop_to_cc(decode_binop(crec.aux), crec.is_signed()).unwrap()
                 } else {
                     let cv = self.vreg_of(*cond);
+                    let carry = self.val_to_vreg_hi[cond.index()].is_none()
+                        && checked_carry_is_live(&out, Reg::Virt(cv));
                     if let Some(hi) = self.val_to_vreg_hi[cond.index()] {
                         let tmp = self.alloc_vreg();
                         out.push(MInst::AluRR {
@@ -63,7 +92,7 @@ impl<'a> IselCtx<'a> {
                             imm: 0,
                             is_32: false,
                         });
-                    } else {
+                    } else if !carry {
                         let is_32 = self.is_32_cmp(self.func.ty(*cond), false);
                         out.push(MInst::CmpRI {
                             lhs: Reg::Virt(cv),
@@ -71,7 +100,7 @@ impl<'a> IselCtx<'a> {
                             is_32,
                         });
                     }
-                    CondCode::Ne
+                    if carry { CondCode::B } else { CondCode::Ne }
                 };
 
                 let then_has_args = !then_target.args.is_empty();
@@ -156,250 +185,7 @@ impl<'a> IselCtx<'a> {
                 cases,
                 otherwise,
             } => {
-                let dv = self.vreg_of(*discriminant);
-                let is_32 = self.is_32_cmp(self.func.ty(*discriminant), false);
-
-                // Group consecutive sorted keys sharing the exact same empty-arg target into
-                // compact unsigned range checks: `(dv - lo) <= (hi - lo)` (9B vs 60B for `'0'..='9'`!).
-                let mut sorted: Vec<(u64, JumpTarget)> = cases.clone();
-                sorted.sort_by_key(|&(k, _)| k);
-
-                // 64-bit Bitmask Switch Lowering: when ALL `>= 5` cases jump to one single
-                // empty-arg target `t` (classic `matches!(b, b' ' | b'\t' | b',' | ...)`) and
-                // span `< 64` (not a single contiguous range), emit one compact bitmask test!
-                let all_same_target = sorted.len() >= 5
-                    && otherwise.args.is_empty()
-                    && sorted[0].1.args.is_empty()
-                    && sorted.iter().all(|&(_, jt)| {
-                        jt.block == sorted[0].1.block && jt.args.is_empty()
-                    });
-                if all_same_target {
-                    let lo = sorted[0].0;
-                    let hi = sorted[sorted.len() - 1].0;
-                    let span = hi.wrapping_sub(lo);
-                    let is_contiguous = span as usize + 1 == sorted.len();
-                    if !is_contiguous
-                        && span < 64
-                        && let Ok(lo_i32) = i32::try_from(lo as i64)
-                    {
-                        let mut mask = 0u64;
-                        for &(k, _) in &sorted {
-                            mask |= 1u64 << (k - lo);
-                        }
-                        let shifted_idx = if lo_i32 == 0 {
-                            dv
-                        } else {
-                            let tmp = self.alloc_vreg();
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sub,
-                                dst: Reg::Virt(tmp),
-                                lhs: Reg::Virt(dv),
-                                imm: lo_i32,
-                                is_32,
-                            });
-                            tmp
-                        };
-                        out.push(MInst::CmpRI {
-                            lhs: Reg::Virt(shifted_idx),
-                            imm: span as i32,
-                            is_32,
-                        });
-                        out.push(MInst::Jcc {
-                            cc: CondCode::A,
-                            target: otherwise.block.0,
-                        });
-                        let mask_v = self.alloc_vreg();
-                        out.push(MInst::MovImm {
-                            dst: Reg::Virt(mask_v),
-                            imm: mask as i64,
-                        });
-                        let bit_v = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(bit_v),
-                            lhs: Reg::Virt(mask_v),
-                            rhs: Reg::Virt(shifted_idx),
-                            is_32: false,
-                        });
-                        out.push(MInst::TestRI {
-                            lhs: Reg::Virt(bit_v),
-                            imm: 1,
-                            is_32: true,
-                        });
-                        out.push(MInst::Jcc {
-                            cc: CondCode::Ne,
-                            target: sorted[0].1.block.0,
-                        });
-                        if fallthrough != Some(otherwise.block) {
-                            out.push(MInst::Jmp {
-                                target: otherwise.block.0,
-                            });
-                        }
-                        // Done lowering this Switch!
-                        sorted.clear();
-                    }
-                }
-                if !sorted.is_empty()
-                    && otherwise.args.is_empty()
-                    && sorted.len() >= 6
-                    && sorted.iter().all(|(_, jt)| jt.args.is_empty())
-                {
-                    let lo = sorted[0].0;
-                    let hi = sorted[sorted.len() - 1].0;
-                    let span = hi.wrapping_sub(lo);
-                    if span <= 255
-                        && (sorted.len() as u64) * 10 >= (span + 1) * 3
-                        && let Ok(lo_i32) = i32::try_from(lo as i64)
-                    {
-                        let mut distinct: Vec<u32> = Vec::new();
-                        for &(_, jt) in &sorted {
-                            if !distinct.contains(&jt.block.0) {
-                                distinct.push(jt.block.0);
-                            }
-                        }
-                        if distinct.len() >= 3 {
-                            let idx_v = if lo_i32 == 0 {
-                                if is_32 {
-                                    let z = self.alloc_vreg();
-                                    out.push(MInst::Mov32 {
-                                        dst: Reg::Virt(z),
-                                        src: Reg::Virt(dv),
-                                    });
-                                    z
-                                } else {
-                                    dv
-                                }
-                            } else {
-                                let tmp = self.alloc_vreg();
-                                out.push(MInst::AluRI {
-                                    op: AluOp::Sub,
-                                    dst: Reg::Virt(tmp),
-                                    lhs: Reg::Virt(dv),
-                                    imm: lo_i32,
-                                    is_32,
-                                });
-                                tmp
-                            };
-                            out.push(MInst::CmpRI {
-                                lhs: Reg::Virt(idx_v),
-                                imm: span as i32,
-                                is_32,
-                            });
-                            out.push(MInst::Jcc {
-                                cc: CondCode::A,
-                                target: otherwise.block.0,
-                            });
-                            let mut targets = vec![otherwise.block.0; (span + 1) as usize];
-                            for &(k, jt) in &sorted {
-                                targets[(k - lo) as usize] = jt.block.0;
-                            }
-                            let jt_tmp = self.alloc_vreg();
-                            out.push(MInst::JumpTable {
-                                idx: Reg::Virt(idx_v),
-                                tmp: Reg::Virt(jt_tmp),
-                                targets,
-                            });
-                            sorted.clear();
-                        }
-                    }
-                }
-                if !sorted.is_empty() {
-                let mut idx = 0usize;
-                while idx < sorted.len() {
-                    let (lo, t) = sorted[idx];
-                    let mut run_end = idx;
-                    if t.args.is_empty() {
-                        while run_end + 1 < sorted.len()
-                            && sorted[run_end + 1].0 == sorted[run_end].0.wrapping_add(1)
-                            && sorted[run_end + 1].1.block == t.block
-                            && sorted[run_end + 1].1.args.is_empty()
-                        {
-                            run_end += 1;
-                        }
-                    }
-                    let hi = sorted[run_end].0;
-                    let span = hi.wrapping_sub(lo);
-                    if run_end >= idx + 2
-                        && let Ok(lo_i32) = i32::try_from(lo as i64)
-                        && let Ok(span_i32) = i32::try_from(span as i64)
-                        && span_i32 >= 0
-                    {
-                        let tested = if lo_i32 == 0 {
-                            dv
-                        } else {
-                            let tmp = self.alloc_vreg();
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sub,
-                                dst: Reg::Virt(tmp),
-                                lhs: Reg::Virt(dv),
-                                imm: lo_i32,
-                                is_32,
-                            });
-                            tmp
-                        };
-                        out.push(MInst::CmpRI {
-                            lhs: Reg::Virt(tested),
-                            imm: span_i32,
-                            is_32,
-                        });
-                        out.push(MInst::Jcc {
-                            cc: CondCode::Be,
-                            target: t.block.0,
-                        });
-                        idx = run_end + 1;
-                        continue;
-                    }
-
-                    let k = lo;
-                    if let Ok(imm) = i32::try_from(k as i64) {
-                        out.push(MInst::CmpRI {
-                            lhs: Reg::Virt(dv),
-                            imm,
-                            is_32,
-                        });
-                    } else {
-                        let tmp = self.alloc_vreg();
-                        out.push(MInst::MovImm {
-                            dst: Reg::Virt(tmp),
-                            imm: k as i64,
-                        });
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(dv),
-                            rhs: Reg::Virt(tmp),
-                            is_32: false,
-                        });
-                    }
-                    if t.args.is_empty() {
-                        out.push(MInst::Jcc {
-                            cc: CondCode::E,
-                            target: t.block.0,
-                        });
-                    } else {
-                        let tramp_lbl = self.alloc_synth_label();
-                        out.push(MInst::Jcc {
-                            cc: CondCode::E,
-                            target: tramp_lbl,
-                        });
-                        let mut tramp_insts = Vec::new();
-                        self.emit_edge_copies(t, &mut tramp_insts);
-                        tramp_insts.push(MInst::Jmp { target: t.block.0 });
-                        self.extra_blocks.push(MBlock {
-                            label: tramp_lbl,
-                            loop_depth: block.loop_depth,
-                            is_cold: block.is_cold,
-                            is_diverging: false,
-                            insts: tramp_insts,
-                        });
-                    }
-                    idx += 1;
-                }
-                self.emit_edge_copies(*otherwise, &mut out);
-                if !self.extra_blocks.is_empty() || fallthrough != Some(otherwise.block) {
-                    out.push(MInst::Jmp {
-                        target: otherwise.block.0,
-                    });
-                }
-                }
+                self.lower_switch(*discriminant, cases, *otherwise, block, fallthrough, &mut out);
             }
             Terminator::Return(ret_opt) => {
                 let mut ret_regs = Vec::new();
@@ -623,4 +409,22 @@ impl<'a> IselCtx<'a> {
         }
     }
 
+}
+
+/// Only cross copies: they preserve flags, and may rename the boolean when the
+/// checked pair is unpacked. ISel dead-def elimination keeps any shared value.
+pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
+    let mut iter = insts.iter().rev();
+    while let Some(inst) = iter.next() {
+        match *inst {
+            MInst::Mov { dst, src } | MInst::Mov32 { dst, src } => {
+                if dst == value { value = src; }
+            }
+            MInst::SetCc { dst, cc: CondCode::B } if dst == value => {
+                return matches!(iter.next(), Some(MInst::AddCarry { .. } | MInst::MulWide { signed: false, .. }));
+            }
+            _ => break,
+        }
+    }
+    false
 }

@@ -173,8 +173,8 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                 let eff_z = *is_32 || (*op == crate::isel::AluOp::And && *imm >= 0);
                 set_z(&mut zext32, *dst, eff_z);
             }
-            MInst::AluRM { dst, is_32, .. }
-            | MInst::UnaryNeg { dst, is_32, .. }
+            MInst::AluRM { dst, bytes, .. } => set_z(&mut zext32, *dst, *bytes == 4),
+            MInst::UnaryNeg { dst, is_32, .. }
             | MInst::UnaryNot { dst, is_32, .. } => {
                 set_z(&mut zext32, *dst, *is_32);
             }
@@ -202,7 +202,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                 }
             }
             MInst::Lea { dst, .. }
-            | MInst::LeaSymbol { dst, .. }
+            | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
             | MInst::SlotAddr { dst, .. }
             | MInst::LoadSx { dst, .. } => {
                 set_z(&mut zext32, *dst, false);

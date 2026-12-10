@@ -195,6 +195,12 @@ impl SemanticTypes<'_> {
         self.types.static_slice_tails.get(&ty).copied()
     }
 
+    /// Index of Err for the producer-identified core::result::Result type.
+    pub fn result_err(&self, ty: TyId) -> Option<u32> {
+        self.types.base_for(ty).and_then(|b| b.result_err.get(&ty))
+            .or_else(|| self.types.result_err.get(&ty)).copied()
+    }
+
     pub fn is_ordering(&self, ty: TyId) -> bool {
         if let Some(base) = self.types.base_for(ty)
             && base.ordering.contains(&ty)
@@ -443,6 +449,7 @@ pub struct RecordedTypes {
     thin_unsized: HashSet<TyId>,
     static_slice_tails: HashMap<TyId, u32>,
     ordering: HashSet<TyId>,
+    result_err: HashMap<TyId, u32>,
     semantic_aggregates: HashMap<TyId, SemanticAggregate>,
     semantic_discriminants: HashMap<TyId, Vec<u128>>,
     semantic_inhabited_variants: HashMap<TyId, Vec<u32>>,
@@ -624,6 +631,10 @@ impl RecordedTypes {
     pub fn record_static_slice_tail(&mut self, ty: TyId, field: u32) {
         self.record_unsized(ty);
         self.static_slice_tails.insert(ty, field);
+    }
+
+    pub fn record_result_err(&mut self, ty: TyId, variant: u32) {
+        self.result_err.insert(ty, variant);
     }
 
     pub fn record_ordering(&mut self, ty: TyId) {
@@ -859,6 +870,7 @@ impl RecordedTypes {
             && !src.thin_unsized.contains(&ty)
             && !src.static_slice_tails.contains_key(&ty)
             && !src.ordering.contains(&ty)
+            && !src.result_err.contains_key(&ty)
             && !src.semantic_aggregates.contains_key(&ty)
             && !src.semantic_discriminants.contains_key(&ty)
             && !src.semantic_inhabited_variants.contains_key(&ty)
@@ -889,6 +901,9 @@ impl RecordedTypes {
             && self.semantic().static_slice_tail(dst_ty).is_none()
         {
             self.record_static_slice_tail(dst_ty, tail);
+        }
+        if let Some(err) = src.semantic().result_err(ty) {
+            self.record_result_err(dst_ty, err);
         }
         if src.semantic().is_ordering(ty) && !self.semantic().is_ordering(dst_ty) {
             self.record_ordering(dst_ty);

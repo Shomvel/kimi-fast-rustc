@@ -52,6 +52,14 @@ fn main() {
             }
         }};
     }
+    for v in [0u64, 0xfeed_1234, u64::MAX] {
+        let first = v.wrapping_mul(31).wrapping_add(3);
+        record(&mut checks, &mut digest,
+            candidate::outgoing_calls(black_box(foreign::read_stack_args), v),
+            first.wrapping_mul(31).wrapping_add(7) ^ v);
+        record(&mut checks, &mut digest, candidate::incoming_and_outgoing(1, 2, 3, 4, 5, 6, v),
+            v.wrapping_mul(31).wrapping_add(19) ^ v);
+    }
     for raw in 0..2 {
         test_scalar!(
             boolean,

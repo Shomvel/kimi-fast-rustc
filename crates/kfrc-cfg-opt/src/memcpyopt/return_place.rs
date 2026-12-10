@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) fn forward_return_stores(f: &mut Function) -> bool {
+pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
     let Some(si) = f.slots.iter().position(|slot| slot.is_indirect_ret) else {
         return false;
     };
@@ -24,13 +24,10 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
         return false;
     }
 
-    let is_addr = |v: ValueId| {
-        if !v.is_valid() {
-            return false;
-        }
-        let rec = f.inst(v);
-        rec.op == Opcode::SlotAddr && rec.aux == slot.0
-    };
+    // Projected stores frequently survive ABI lowering as a FieldAddr followed
+    // by Store(+0). Keep the validated displacement when retargeting the store.
+    let offset = |v| trace_slot_offset(f, v).and_then(|(s, off)| (s == slot).then_some(off));
+    let is_addr = |v| offset(v).is_some();
     let mut matched = None;
     for (bi, b) in f.blocks.iter().enumerate() {
         if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) {
@@ -48,7 +45,7 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                     let args = f.extra_slice(r.a, r.b);
                     if args.len() != 3
                         || ValueId(args[0]) != dst
-                        || !is_addr(ValueId(args[1]))
+                        || offset(ValueId(args[1])) != Some(0)
                         || const_copy_bytes(f, r) != Some(u64::from(f.slots[si].size))
                     {
                         return false;
@@ -98,8 +95,11 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                 let Some(sa) = f.types.size_align(f.ty(ValueId(r.b))) else {
                     return false;
                 };
-                if !matches!(sa.size, 1 | 2 | 4 | 8)
-                    || u64::from(r.aux) + sa.size > u64::from(f.slots[si].size)
+                let off = offset(ValueId(r.a)).unwrap() + u64::from(r.aux);
+                if !(matches!(sa.size, 1 | 2 | 4 | 8)
+                    || f.vec_width_bits(f.ty(ValueId(r.b))).is_some()
+                        && matches!(sa.size, 16 | 32 | 64))
+                    || off + sa.size > u64::from(f.slots[si].size)
                 {
                     return false;
                 }
@@ -112,7 +112,9 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                 // callee-local source cannot overlap the caller's return place.
                 if !matches!(b.term, Terminator::Goto(t) if t.block == exit)
                     || const_copy_bytes(f, r) != Some(u64::from(f.slots[si].size))
-                    || !matches!(trace_slot_offset(f, ValueId(*src)), Some((s, src_off)) if s != slot && src_off + u64::from(f.slots[si].size) <= u64::from(f.slots[s.index()].size))
+                    || offset(ValueId(*out)) != Some(0)
+                    || !matches!(trace_slot_offset(f, ValueId(*src)), Some((s, src_off))
+                        if s != slot && src_off + u64::from(f.slots[si].size) <= u64::from(f.slots[s.index()].size))
                 {
                     return false;
                 }
@@ -159,7 +161,9 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                 r.b = b;
                 r.alias = alias;
             } else {
+                let (_, off) = trace_slot_offset(f, ValueId(old.a)).unwrap();
                 let r = f.inst_mut(v);
+                r.aux += off as u32;
                 r.a = dst.0;
                 r.alias = alias;
             }
@@ -195,6 +199,7 @@ mod tests {
         build: BlockId,
         dst: ValueId,
         addr: ValueId,
+        field: ValueId,
         old: ValueId,
         n: ValueId,
         record: kfrc_body::TyId,
@@ -261,9 +266,15 @@ mod tests {
             word,
             ValueFact::Unknown,
         );
+        let field = f.append_inst(
+            build,
+            InstRec::new(Opcode::FieldAddr, local, 8, addr.0, 0),
+            ptr,
+            ValueFact::NonNull,
+        );
         f.append_inst(
             build,
-            InstRec::new(Opcode::Store, local, 8, addr.0, old.0),
+            InstRec::new(Opcode::Store, local, 0, field.0, old.0),
             word,
             ValueFact::Unknown,
         );
@@ -285,6 +296,7 @@ mod tests {
             build,
             dst,
             addr,
+            field,
             old,
             n,
             record,
@@ -307,6 +319,84 @@ mod tests {
         assert_eq!(expected, (16, 0x1122334455667788));
         assert!(forward_return_stores(&mut f));
         assert_eq!(run(&f), expected);
+    }
+
+    #[test]
+    fn observed_or_out_of_bounds_scratch_is_not_redirected() {
+        let Fixture {
+            f,
+            old,
+            addr,
+            field,
+            build,
+            dst,
+            ..
+        } = fixture();
+        let mut observed = f.clone();
+        observed.inst_mut(old).a = addr.0;
+        assert!(
+            !forward_return_stores(&mut observed),
+            "a read of the scratch must see its previous write"
+        );
+        let mut out_of_bounds = f.clone();
+        out_of_bounds.inst_mut(field).aux = 12;
+        assert!(!forward_return_stores(&mut out_of_bounds));
+
+        let mut escaped = f.clone();
+        let word = f.ty(old);
+        escaped.append_inst(
+            build,
+            InstRec::new(
+                Opcode::Store,
+                AliasDomain::SHARED_UNKNOWN,
+                0,
+                dst.0,
+                field.0,
+            ),
+            word,
+            ValueFact::Unknown,
+        );
+        assert!(
+            !forward_return_stores(&mut escaped),
+            "a projected scratch address escapes"
+        );
+    }
+
+    #[test]
+    fn vector_store_uses_the_original_caller_value() {
+        let Fixture {
+            f: mut wide,
+            build,
+            dst,
+            addr,
+            old,
+            ..
+        } = fixture();
+        let local = AliasDomain::local(0);
+        let word = wide.ty(old);
+        let vec = wide.types.intern(
+            TypeShape::Simd {
+                element: word,
+                lanes: 2,
+                nominal: None,
+            },
+            Some(SizeAlign { size: 16, align: 8 }),
+        );
+        let val = wide.append_inst(
+            build,
+            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
+            vec,
+            ValueFact::Unknown,
+        );
+        wide.append_inst(
+            build,
+            InstRec::new(Opcode::Store, local, 0, addr.0, val.0),
+            vec,
+            ValueFact::Unknown,
+        );
+        let expected_wide = run(&wide);
+        assert!(forward_return_stores(&mut wide));
+        assert_eq!(run(&wide), expected_wide);
     }
 
     #[test]
@@ -361,6 +451,10 @@ mod tests {
         external.inst_mut(copy).a = a;
         external.inst_mut(copy).b = b;
         assert!(!forward_return_stores(&mut external));
+
+        let mut undersized = staged.clone();
+        undersized.slots[src_slot.index()].size = 8;
+        assert!(!forward_return_stores(&mut undersized));
 
         let mut modified = staged.clone();
         modified.append_inst(

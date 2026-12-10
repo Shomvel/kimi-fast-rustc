@@ -224,7 +224,8 @@ impl BlockPredecessors<'_> {
 
 /// What the registers mirror at the start of every block: what they mirror
 /// at the end of each of its predecessors (the entry block starts with
-/// nothing). `None` when the facts did not settle in a few rounds.
+/// nothing). A block revisited too often takes no incoming facts. Its local
+/// transfer still runs and invalidates downstream facts before we use them.
 pub(crate) fn mirrors_at_block_starts(
     f: &RaFunc,
     env: &RegEnv,
@@ -235,103 +236,98 @@ pub(crate) fn mirrors_at_block_starts(
     ranges: &[(u32, u32)],
     predecessors: BlockPredecessors<'_>,
     outs: &mut Vec<Option<Holds>>,
-) -> Option<Vec<Holds>> {
+) -> Vec<Holds> {
     let nb = f.blocks.len();
     outs.clear();
     outs.resize(nb, None);
     let mut ins: Vec<Holds> = vec![Holds::new(); nb];
-    let mut dirty = vec![true; nb];
-    for _ in 0..8 {
-        let mut again = false;
-        let mut ri_hint = 0usize;
-        for b in 0..nb {
-            if !std::mem::replace(&mut dirty[b], false) {
-                continue;
-            }
-            // The facts every predecessor seen so far agrees on (a back
-            // edge not walked yet agrees with anything: it is checked on
-            // the next round).
-            let mut inb: Option<Holds> = None;
-            if b > 0 {
-                for &p in predecessors.at(b) {
-                    let Some(po) = &outs[p as usize] else { continue };
-                    match &mut inb {
-                        None => inb = Some(po.clone()),
-                        Some(cur) => cur.retain(|h| po.contains(h)),
-                    }
+    const MAX_VISITS: u8 = 32;
+    let mut pending: std::collections::VecDeque<_> = (0..nb).collect();
+    let mut queued = vec![true; nb];
+    let mut visits = vec![0u8; nb];
+    while let Some(b) = pending.pop_front() {
+        queued[b] = false;
+        visits[b] += 1;
+        // The facts every predecessor seen so far agrees on (a back
+        // edge not walked yet agrees with anything: it is checked on
+        // the next round).
+        let mut inb: Option<Holds> = None;
+        if b > 0 && visits[b] < MAX_VISITS {
+            for &p in predecessors.at(b) {
+                let Some(po) = &outs[p as usize] else { continue };
+                match &mut inb {
+                    None => inb = Some(po.clone()),
+                    Some(cur) => cur.retain(|h| po.contains(h)),
                 }
             }
-            let inb = inb.unwrap_or_default();
-            if outs[b].is_some() && same_holds(&inb, &ins[b]) {
-                continue;
-            }
-            let mut holds = inb.clone();
-            ins[b] = inb;
-            let blk = &f.blocks[b];
-            let (mut ei, ee) = (ranges[b].0 as usize, ranges[b].1 as usize);
-            while ri_hint < remat_defs.len() && remat_defs[ri_hint] < blk.inst_start {
-                ri_hint += 1;
-            }
-            let mut ri = ri_hint;
-            let has_block_remat = ri < remat_defs.len() && remat_defs[ri] < blk.inst_end;
-            // What holds right after an invoking call.
-            let tail = after_invoking_call(f, b);
-            let mut at_call: Option<Holds> = None;
-            if !(holds.is_empty() && ei == ee && !has_block_remat) {
-                let mut i = blk.inst_start;
-                while i < blk.inst_end {
-                    if holds.is_empty() {
-                        let next_edit = if ei < ee { edits[ei].gap } else { blk.inst_end };
-                        let next_remat = if ri < remat_defs.len() { remat_defs[ri] } else { blk.inst_end };
-                        let next_i = next_edit.min(next_remat).min(blk.inst_end);
-                        if next_i >= blk.inst_end {
-                            break;
-                        }
-                        if next_i > i {
-                            i = next_i;
-                        }
+        }
+        let inb = inb.unwrap_or_default();
+        if outs[b].is_some() && same_holds(&inb, &ins[b]) {
+            continue;
+        }
+        let mut holds = inb.clone();
+        ins[b] = inb;
+        let blk = &f.blocks[b];
+        let (mut ei, ee) = (ranges[b].0 as usize, ranges[b].1 as usize);
+        let mut ri = remat_defs.partition_point(|&i| i < blk.inst_start);
+        let has_block_remat = ri < remat_defs.len() && remat_defs[ri] < blk.inst_end;
+        // What holds right after an invoking call.
+        let tail = after_invoking_call(f, b);
+        let mut at_call: Option<Holds> = None;
+        if !(holds.is_empty() && ei == ee && !has_block_remat) {
+            let mut i = blk.inst_start;
+            while i < blk.inst_end {
+                if holds.is_empty() {
+                    let next_edit = if ei < ee { edits[ei].gap } else { blk.inst_end };
+                    let next_remat = if ri < remat_defs.len() { remat_defs[ri] } else { blk.inst_end };
+                    let next_i = next_edit.min(next_remat).min(blk.inst_end);
+                    if next_i >= blk.inst_end {
+                        break;
                     }
-                    if tail == Some(i) && ei < ee {
-                        at_call = Some(holds.clone());
+                    if next_i > i {
+                        i = next_i;
                     }
-                    while ei < ee && edits[ei].gap <= i {
-                        forward_edit(&mut holds, edits[ei]);
-                        ei += 1;
-                    }
-                    while ri < remat_defs.len() && remat_defs[ri] < i {
-                        ri += 1;
-                    }
-                    let is_remat = ri < remat_defs.len() && remat_defs[ri] == i;
-                    if is_remat {
-                        ri += 1;
-                    }
-                    forward_inst(f, env, allocs, rematted, is_remat, &mut holds, i);
-                    i += 1;
                 }
-                while ei < ee {
+                if tail == Some(i) && ei < ee {
+                    at_call = Some(holds.clone());
+                }
+                while ei < ee && edits[ei].gap <= i {
                     forward_edit(&mut holds, edits[ei]);
                     ei += 1;
                 }
+                while ri < remat_defs.len() && remat_defs[ri] < i {
+                    ri += 1;
+                }
+                let is_remat = ri < remat_defs.len() && remat_defs[ri] == i;
+                if is_remat {
+                    ri += 1;
+                }
+                forward_inst(f, env, allocs, rematted, is_remat, &mut holds, i);
+                i += 1;
             }
-            // The unwind edge leaves from the call: the successors get
-            // what holds both there and at the end of the block.
-            if let Some(c) = at_call {
-                holds.retain(|h| c.contains(h));
-            }
-            if outs[b].as_ref().is_some_and(|o| same_holds(o, &holds)) {
-                continue;
-            }
-            outs[b] = Some(holds);
-            for &s in f.block_succs(b) {
-                dirty[s as usize] = true;
-                again |= s as usize <= b;
+            while ei < ee {
+                forward_edit(&mut holds, edits[ei]);
+                ei += 1;
             }
         }
-        if !again {
-            return Some(ins);
+        // The unwind edge leaves from the call: the successors get
+        // what holds both there and at the end of the block.
+        if let Some(c) = at_call {
+            holds.retain(|h| c.contains(h));
+        }
+        if outs[b].as_ref().is_some_and(|o| same_holds(o, &holds)) {
+            continue;
+        }
+        outs[b] = Some(holds);
+        for &succ in f.block_succs(b) {
+            let succ = succ as usize;
+            if visits[succ] < MAX_VISITS && !queued[succ] {
+                pending.push_back(succ);
+                queued[succ] = true;
+            }
         }
     }
-    None
+    ins
 }
 
 /// Reloads in a block with several predecessors, before anything touches
@@ -350,6 +346,7 @@ pub(crate) fn mirrors_at_block_starts(
 /// `edits` changed.
 pub(crate) fn hoist_partial_reloads(
     f: &RaFunc,
+    env: &RegEnv,
     allocs: &[PReg],
     edits: &mut Vec<Edit>,
     ranges: &[(u32, u32)],
@@ -394,7 +391,7 @@ pub(crate) fn hoist_partial_reloads(
                         && e.class.slot_units() == 1
                         && matches!((o.from, o.to), (Loc::Stack(t), Loc::Reg(_)) if t + 1 == s || s + 1 == t)
                 };
-                let paired = (k > 0 && pairs(&all[k - 1])) || all.get(k + 1).is_some_and(pairs);
+                let paired = env.has_pair_ldst && ((k > 0 && pairs(&all[k - 1])) || all.get(k + 1).is_some_and(pairs));
                 if !regs.contains(q) && !written && !mirrored && !paired {
                     let has = |p: u32| outs[p as usize].as_ref().is_some_and(|o| o.contains(&fact));
                     let around = ps.iter().any(|&p| p as usize >= h && has(p));
@@ -551,8 +548,7 @@ pub(crate) fn forward_reloads_with_preds(
     let mut outs: Vec<Option<Holds>> = Vec::new();
     let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
     let mut hoisted_any = false;
-    if let Some(i) = &ins
-        && hoist_partial_reloads(f, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, i)
+    if hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, &ins)
     {
         hoisted_any = true;
         ranges = block_edits(f, &out.edits);
@@ -569,25 +565,12 @@ pub(crate) fn forward_reloads_with_preds(
     let mut holds = Holds::new();
     let mut ri = 0usize;
     for (b, blk) in f.blocks.iter().enumerate() {
-        match &ins {
-            Some(ins) => holds.clone_from(&ins[b]),
-            // Unsettled: only what a block's single predecessor, the block
-            // right before it, leaves.
-            None => {
-                let s = predecessors.offsets[b] as usize;
-                let e = predecessors.offsets[b + 1] as usize;
-                if !(b > 0 && e - s == 1 && predecessors.blocks[s] == b as u32 - 1) {
-                    holds.clear();
-                }
-            }
-        }
+        holds.clone_from(&ins[b]);
         let (mut ei, ee) = (ranges[b].0 as usize, ranges[b].1 as usize);
         while ri < remat_defs.len() && remat_defs[ri] < blk.inst_start {
             ri += 1;
         }
         let has_block_remat = ri < remat_defs.len() && remat_defs[ri] < blk.inst_end;
-        let tail = if ins.is_none() { after_invoking_call(f, b) } else { None };
-        let mut at_call: Option<Holds> = None;
         if !(holds.is_empty() && ei == ee && !has_block_remat) {
             let mut i = blk.inst_start;
             while i < blk.inst_end {
@@ -601,9 +584,6 @@ pub(crate) fn forward_reloads_with_preds(
                     if next_i > i {
                         i = next_i;
                     }
-                }
-                if tail == Some(i) && ei < ee {
-                    at_call = Some(holds.clone());
                 }
                 while ei < ee && edits[ei].gap <= i {
                     let orig = edits[ei];
@@ -640,9 +620,7 @@ pub(crate) fn forward_reloads_with_preds(
                 ei += 1;
             }
         }
-        if let Some(c) = at_call {
-            holds.retain(|h| c.contains(h));
-        }
+
     }
     if track_dead_remat {
         out.dead_remat_defs.retain(|&(v, _)| !forwarded_remat[v as usize]);
@@ -801,8 +779,8 @@ pub(crate) fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                         && !written.contains(r)
                         && !(e.class.is_vector() && partly.contains(r))
                         && !units(s, e.class).any(|x| get(&touched, x))
-                        && !(k > 0 && pairs(&list[k - 1]))
-                        && !(k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]))
+                        && !(env.has_pair_ldst && k > 0 && pairs(&list[k - 1]))
+                        && !(env.has_pair_ldst && k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]))
                         && succs.iter().any(|&t| !reads(t))
                         && succs.iter().all(|&t| !reads(t) || takes(t))
                     {

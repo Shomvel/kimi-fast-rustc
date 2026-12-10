@@ -312,19 +312,22 @@ pub enum MInst {
     },
     /// Hardware byte-swap (`rol16` / `bswap32` / `bswap64`).
     Bswap { bits: u8, dst: Reg, src: Reg },
+    Bt { lhs: Reg, rhs: Reg }, // CF = lhs[rhs % 64]
     CmpRR { lhs: Reg, rhs: Reg, is_32: bool },
     CmpRI { lhs: Reg, imm: i32, is_32: bool },
     /// Bit-test immediate (`test reg, imm`), fusing `(x & imm) == 0 / != 0` without scratch regs!
     TestRI { lhs: Reg, imm: i32, is_32: bool },
     /// Memory-operand comparison (`cmp [mem], reg` if `mem_is_lhs`, else `cmp reg, [mem]`).
-    CmpRM { reg: Reg, mem: MemOp, mem_is_lhs: bool, is_32: bool },
+    CmpRM { reg: Reg, mem: MemOp, mem_is_lhs: bool, bytes: u8 },
     /// Direct memory-immediate comparison (`cmp [mem], imm`).
-    CmpMI { mem: MemOp, imm: i32, is_32: bool },
+    CmpMI { mem: MemOp, imm: i32, bytes: u8 },
+    TestMI { mem: MemOp, imm: i32, bytes: u8 },
+    TestRM { reg: Reg, mem: MemOp, bytes: u8 },
     /// Memory-operand ALU (`dst = lhs op [mem]`, for Add/Sub/And/Or/Xor, `TiedDef(1)`).
-    AluRM { op: AluOp, dst: Reg, lhs: Reg, mem: MemOp, is_32: bool },
-    /// In-place memory-immediate RMW ALU (`op [mem], imm`, for Add/Sub/And/Or/Xor, `bytes` in `4|8`).
+    AluRM { op: AluOp, dst: Reg, lhs: Reg, mem: MemOp, bytes: u8 },
+    /// In-place memory-immediate RMW ALU (`op [mem], imm`, for Add/Sub/And/Or/Xor, `bytes` in `1|2|4|8`).
     AluMI { op: AluOp, mem: MemOp, imm: i32, bytes: u8 },
-    /// In-place memory-register RMW ALU (`op [mem], src`, for Add/Sub/And/Or/Xor, `bytes` in `4|8`).
+    /// In-place memory-register RMW ALU (`op [mem], src`, for Add/Sub/And/Or/Xor, `bytes` in `1|2|4|8`).
     AluMR { op: AluOp, mem: MemOp, src: Reg, bytes: u8 },
     SetCc { dst: Reg, cc: CondCode },
     CMov { dst: Reg, cc: CondCode, src: Reg, fallback: Reg, is_32: bool },
@@ -341,6 +344,7 @@ pub enum MInst {
     /// Direct immediate-to-memory store (`mov [mem], imm32/imm16/imm8`), avoiding scratch regs!
     StoreImm { mem: MemOp, imm: i32, bytes: u8 },
     Lea { dst: Reg, mem: MemOp },
+    LeaTable { dst: Reg, align: u8, data: std::sync::Arc<[u8]> },
     LeaSymbol { dst: Reg, symbol: String, addend: i64, is_tls: bool },
     /// Load/store to an explicitly allocated local frame slot offset (`[rbp - offset]`).
     SlotAddr { dst: Reg, slot_offset: i32 },
@@ -580,8 +584,8 @@ impl MInst {
             | Self::AtomicStore { mem, .. }
             | Self::StoreImm { mem, .. }
             | Self::Lea { mem, .. }
-            | Self::CmpRM { mem, .. }
-            | Self::CmpMI { mem, .. }
+            | Self::CmpRM { mem, .. } | Self::TestRM { mem, .. }
+            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
             | Self::AluRM { mem, .. }
             | Self::AluMI { mem, .. }
             | Self::AluMR { mem, .. }
@@ -604,7 +608,7 @@ impl MInst {
         match self {
             Self::MovImm { .. }
             | Self::SetCc { .. }
-            | Self::LeaSymbol { .. }
+            | Self::LeaSymbol { .. } | Self::LeaTable { .. }
             | Self::SlotAddr { .. }
             | Self::ZeroXmm { .. }
             | Self::MovFromXmm { .. }
@@ -648,7 +652,7 @@ impl MInst {
             | Self::AddCarry { lhs, rhs, .. }
             | Self::AluOverflow { lhs, rhs, .. }
             | Self::AdcRR { lhs, rhs, .. }
-            | Self::CmpRR { lhs, rhs, .. } => {
+            | Self::CmpRR { lhs, rhs, .. } | Self::Bt { lhs, rhs } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -676,9 +680,9 @@ impl MInst {
             | Self::StoreVecWide { mem, .. }
             | Self::Lea { mem, .. }
             | Self::StoreImm { mem, .. }
-            | Self::CmpMI { mem, .. }
+            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
             | Self::AluMI { mem, .. } => visit_mem(mem, &mut f),
-            Self::CmpRM { reg, mem, .. } => {
+            Self::CmpRM { reg, mem, .. } | Self::TestRM { reg, mem, .. } => {
                 f(*reg);
                 visit_mem(mem, &mut f);
             }
@@ -762,7 +766,7 @@ impl MInst {
         match self {
             Self::MovImm { dst, .. }
             | Self::SetCc { dst, .. }
-            | Self::LeaSymbol { dst, .. }
+            | Self::LeaSymbol { dst, .. } | Self::LeaTable { dst, .. }
             | Self::SlotAddr { dst, .. }
             | Self::Mov { dst, .. }
             | Self::Mov32 { dst, .. }
@@ -849,11 +853,12 @@ impl MInst {
                     f(d);
                 }
             }
-            Self::CmpRR { .. }
+            Self::Bt { .. }
+            | Self::CmpRR { .. }
             | Self::CmpRI { .. }
             | Self::TestRI { .. }
-            | Self::CmpRM { .. }
-            | Self::CmpMI { .. }
+            | Self::CmpRM { .. } | Self::TestRM { .. }
+            | Self::CmpMI { .. } | Self::TestMI { .. }
             | Self::Store { .. }
             | Self::AtomicStore { .. }
             | Self::StoreImm { .. }
@@ -1102,8 +1107,8 @@ pub struct MFunc {
     pub ret_is_wide_vec: bool,
     /// Maximum alignment of any local user `StackSlot` (`> 16` triggers dynamic frame realignment).
     pub max_local_slot_align: u32,
-    /// Pre-reserved outgoing stack-argument bytes at `[rsp + 0 ..]` when dynamic frame realignment is active.
-    pub dynamic_realign_outgoing_bytes: u32,
+    /// Maximum outgoing stack argument area; starts at `rsp` after the prologue.
+    pub outgoing_stack_bytes: u32,
     /// Calling convention of this function (Pillar 2 `ColdPreserveMost` / `WideMultiRegReturn` / `SysV`).
     pub calling_conv: kfrc_cfg_ir::ir::CallingConv,
     /// Pillar 6 `nounwind` guarantee (`true` when panic=abort or MIR unwind-elided).

@@ -237,6 +237,8 @@ pub struct BlockData {
     pub loop_depth: u16,
     /// Cold path flag (panics, bounds check failure, unlikely error blocks).
     pub is_cold: bool,
+    /// Layout hint captured before lowering erases a known Err constructor.
+    pub returns_err: bool,
     /// Frequency only: cold_path and returning cold calls say nothing about reachability.
     pub cold_path_hint: bool,
     /// Flow-sensitive escape state at block entry and exit.
@@ -263,6 +265,7 @@ impl BlockData {
             term: Terminator::Unreachable,
             loop_depth: 0,
             is_cold: false,
+            returns_err: false,
             cold_path_hint: false,
             escape_in: EscapeState::EMPTY,
             escape_out: EscapeState::EMPTY,
@@ -1541,7 +1544,7 @@ impl Function {
         // 3. Cold-path propagation (backward pass: any block whose every successor is cold
         //    or that ends in Trap/Unreachable is marked cold).
         for b in &mut self.blocks {
-            b.is_cold = b.term.is_cold_exit();
+            b.is_cold = b.term.is_cold_exit() || b.returns_err;
         }
         for &bb in rpo.iter().rev() {
             if self.blocks[bb.index()].is_cold {

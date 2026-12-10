@@ -22,10 +22,12 @@ pub(super) fn assign_colored_slot_offsets(
     let mut slot_max = vec![0usize; n_slots];
     let mut slot_addr_escaped = vec![false; n_slots];
     let mut slot_has_addr = vec![false; n_slots];
+    let mut access_count = vec![0u64; n_slots];
     let n_rpo = rpo.len();
 
     for (ri, &bb) in rpo.iter().enumerate() {
         let block = &func.blocks[bb.index()];
+        let weight = if block.is_cold { 1 } else { 8 << block.loop_depth.min(6) };
         for &v in &block.insts {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -69,12 +71,14 @@ pub(super) fn assign_colored_slot_offsets(
                 }
                 Opcode::Load => {
                     if let Some((si, _)) = val_slot[rec.a as usize] {
+                        access_count[si] += weight;
                         slot_min[si] = slot_min[si].min(ri);
                         slot_max[si] = slot_max[si].max(ri);
                     }
                 }
                 Opcode::Store => {
                     if let Some((si, _)) = val_slot[rec.a as usize] {
+                        access_count[si] += weight;
                         slot_min[si] = slot_min[si].min(ri);
                         slot_max[si] = slot_max[si].max(ri);
                     }
@@ -452,6 +456,10 @@ pub(super) fn assign_colored_slot_offsets(
         }
     }
 
+    if *local_frame_bytes > 128 && placed.len() > 1 {
+        prioritize_locals(func, slot_offsets, &access_count, *local_frame_bytes, max_local_slot_align);
+    }
+
     // Zero-sized slots are skipped above; never leave them at `[rbp + 0]` (saved `%rbp`).
     let mut used_zst = false;
     let zst_off = -((*local_frame_bytes).max(8) as i32);
@@ -465,6 +473,82 @@ pub(super) fn assign_colored_slot_offsets(
         *local_frame_bytes = (*local_frame_bytes).max(8);
     }
     max_local_slot_align
+}
+
+/// Move *groups* of overlapping colored slots together, preserving the
+/// alignment and relative address of every member. RA chooses the frame
+/// register later: unless RSP is mandatory, require a non-regression in
+/// both short-displacement windows. Never grow the frame for locality.
+fn prioritize_locals(func: &Function, offsets: &mut [i32], counts: &[u64], frame: u32, max_align: u32) {
+    struct Group {
+        lo: u32,
+        hi: u32,
+        align: u32,
+        heat: u64,
+    }
+    let mut items = Vec::new();
+    for (i, (&disp, slot)) in offsets.iter().zip(&func.slots).enumerate() {
+        if disp >= 0 { continue; }
+        let hi = disp.unsigned_abs();
+        let align = slot.align.max(8);
+        let lo = hi - align_up(slot.size.max(8), align);
+        items.push((lo, hi, align, i));
+    }
+    items.sort_unstable();
+    let mut groups = Vec::<Group>::new();
+    let mut group_of = Vec::with_capacity(items.len());
+    for &(lo, hi, align, i) in &items {
+        if let Some(g) = groups.last_mut() && lo < g.hi {
+            g.hi = g.hi.max(hi);
+            g.align = g.align.max(align);
+            g.heat += counts[i];
+        } else {
+            groups.push(Group { lo, hi, align, heat: counts[i] });
+        }
+        group_of.push(groups.len() - 1);
+    }
+    if groups.len() < 2 { return; }
+    let mut order: Vec<_> = (0..groups.len()).collect();
+    order.sort_by_key(|&i| {
+        let g = &groups[i];
+        (std::cmp::Reverse(g.heat.saturating_mul(64) / u64::from(g.hi - g.lo)), i)
+    });
+    let top = align_up(frame, max_align.max(16));
+    let score = |ends: &[u32]| {
+        let mut hits = (0u64, 0u64);
+        for (&end, &(_, _, _, i)) in ends.iter().zip(&items) {
+            if end <= 128 { hits.0 += counts[i]; }
+            if top - end < 128 { hits.1 += counts[i]; }
+        }
+        hits
+    };
+    let mut ends: Vec<_> = items.iter().map(|&(_, hi, _, _)| hi).collect();
+    let mut best = score(&ends);
+    let mut starts = vec![0; groups.len()];
+    for _ in 0..2 {
+        let mut next = 0u64;
+        for &i in &order {
+            let g = &groups[i];
+            let phase = (u64::from(g.lo).wrapping_sub(next)) % u64::from(g.align);
+            starts[i] = next + phase;
+            next = starts[i] + u64::from(g.hi - g.lo);
+        }
+        if next <= u64::from(frame) {
+            for ((end, &i), &(_, hi, _, _)) in ends.iter_mut().zip(&group_of).zip(&items) {
+                *end = starts[i] as u32 + (hi - groups[i].lo);
+            }
+            let hits = score(&ends);
+            if (max_align > 16 && hits.1 > best.1)
+                || (max_align <= 16 && hits != best && hits.0 >= best.0 && hits.1 >= best.1)
+            {
+                best = hits;
+                for (&end, &(_, _, _, i)) in ends.iter().zip(&items) {
+                    offsets[i] = -(end as i32);
+                }
+            }
+        }
+        order.reverse();
+    }
 }
 
 /// Collect stack slot indices written by any `< 16B` store so 16-byte
@@ -632,7 +716,7 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::SetCc { dst, .. }
         | MInst::CMov { dst, .. }
         | MInst::Lea { dst, .. }
-        | MInst::LeaSymbol { dst, .. }
+        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
         | MInst::SlotAddr { dst, .. }
         | MInst::MovFromXmm { dst, .. }
         | MInst::MovHiFromXmm { dst, .. }
@@ -695,4 +779,39 @@ pub(super) fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
             used[v.0 as usize] = true;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kfrc_body::{RecordedTypes, SizeAlign};
+
+    #[test]
+    fn density_packing_keeps_overlapping_colored_slots_together() {
+        let mut types = RecordedTypes::new();
+        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let mut f = Function::new("packed", FunctionAbi {
+            args: vec![], ret: PassMode::Ignore, c_variadic: false,
+        }, unit, types);
+        let mut add = |size, align| f.add_slot(kfrc_cfg_ir::ir::StackSlotDecl {
+            size, align, ty: unit, alias: kfrc_cfg_ir::alias::AliasDomain::NONE,
+            is_indirect_ret: false,
+        });
+        add(256, 16);
+        add(32, 16);
+        add(8, 8); // alias of an interior subrange of the second slot
+        add(320, 16);
+        let mut offsets = [-256, -288, -272, -608];
+        prioritize_locals(&f, &mut offsets, &[0, 40, 80, 0], 608, 16);
+
+        assert!(offsets[1].unsigned_abs() <= 128 || 608 + offsets[1] < 128);
+        assert_eq!(offsets[2] - offsets[1], 16);
+        let mut groups = [(offsets[0], 256), (offsets[1], 32), (offsets[3], 320)];
+        groups.sort();
+        assert_eq!(groups[0].0, -608);
+        for pair in groups.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0);
+        }
+        assert!(groups.iter().all(|&(start, size)| start % 16 == 0 && start + size <= 0));
+    }
 }

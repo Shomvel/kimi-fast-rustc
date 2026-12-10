@@ -3,7 +3,7 @@ use kfrc_cfg_ir::ir::SlotId;
 
 mod subword;
 
-/// Return `(byte_size, is_signed, bank_tag)` if `ty` fits in one scalar/pointer/vector register.
+/// Return the byte size, signedness and register bank of a promotable scalar, pair or vector.
 /// `bank_tag`: `0` = GPR / 16B scalar pair, `1` = Float (Bank 1), `2` = SIMD Vector (Bank 1, 16/32/64B).
 /// L6 + Stage 2b: Separates `bank_tag` so `u64`/`f64`/`Vec128`/`Vec256`/`Vec512` NEVER cross-alias!
 pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool, u8)> {
@@ -18,7 +18,7 @@ pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool,
         };
     }
     if let Some((bits, signed)) = func.scalar_int_info(ty) {
-        return Some((bits.div_ceil(8).clamp(1, 8) as u32, signed, 0));
+        return Some((u32::from(bits.div_ceil(8)), signed, 0));
     }
     if matches!(
         func.types.shape(ty),
@@ -39,6 +39,12 @@ pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool,
         return Some((sa.size as u32, false, 0));
     }
     None
+}
+
+/// The pair splitter handles aggregate and fat-pointer words. A 128-bit integer
+/// is a typed scalar even though its value occupies two GPRs.
+fn is_aggregate_word_pair(func: &Function, ty: TyId) -> bool {
+    single_reg_layout(func, ty) == Some((16, false, 0)) && func.scalar_int_info(ty).is_none()
 }
 
 /// Returns `true` iff `ty` is a `TypeShape::Simd` or a pure aggregate (struct/tuple/array)
@@ -592,7 +598,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         iter_changed = true;
                         continue;
                     }
-                    if single_reg_layout(func, val_ty) == Some((16, false, 0))
+                    if is_aggregate_word_pair(func, val_ty)
                         && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
                         && slot_acc[si]
                             .iter()
@@ -719,7 +725,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     && let Some(off) = base_off.checked_add(rec.aux)
                 {
                     let load_ty = func.ty(v);
-                    if single_reg_layout(func, load_ty) == Some((16, false, 0))
+                    if is_aggregate_word_pair(func, load_ty)
                         && slot_acc[si]
                             .iter()
                             .any(|&(o, s, _)| s <= 8 && o < off + 16 && o + s > off)

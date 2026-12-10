@@ -78,6 +78,8 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
         base.wrapping_add(idx).wrapping_add(m.disp as i64 as u64)
     };
 
+    let cmp_operand = |v:u64, bytes:u8| { let shift = 64 - bytes * 8; (((v << shift) as i64) >> shift) as u64 };
+    let mut table_bases: HashMap<usize,u64> = HashMap::default();
     let eval_cc = |cc: CondCode, (l, r): (u64, u64)| -> bool {
         match cc {
             CondCode::E => l == r,
@@ -104,6 +106,15 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 return Err("machine eval step limit exceeded".into());
             }
             match inst {
+                MInst::LeaTable { dst, align, data } => {
+                    let base = *table_bases.entry(data.as_ptr() as usize).or_insert_with(|| {
+                        let off = stack.len().next_multiple_of(usize::from(*align));
+                        stack.resize(off, 0);
+                        stack.extend_from_slice(data);
+                        off as u64
+                    });
+                    regs[phys(*dst) as usize] = base;
+                }
                 MInst::MovImm { dst, imm } => regs[phys(*dst) as usize] = *imm as u64,
                 MInst::Mov { dst, src } => regs[phys(*dst) as usize] = regs[phys(*src) as usize],
                 MInst::Mov32 { dst, src } => {
@@ -272,6 +283,10 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         let p = u128::from(l) * u128::from(r);
                         (p as u64, (p >> 64) as u64)
                     };
+                    if !signed {
+                        last_cf = hi != 0;
+                        last_cmp = (0, u64::from(last_cf));
+                    }
                     regs[phys(*dst_lo) as usize] = lo;
                     regs[phys(*dst_hi) as usize] = hi;
                 }
@@ -374,6 +389,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     let r = regs[phys(*rhs) as usize];
                     let (sum, cf) = l.overflowing_add(r);
                     last_cf = cf;
+                    last_cmp = (0, u64::from(cf)); // CF consumed by B/Ae after checked add.
                     regs[phys(*dst_lo) as usize] = sum;
                     if let Some(c) = carry {
                         regs[phys(*c) as usize] = u64::from(cf);
@@ -1159,6 +1175,11 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         xmms[dx] = out;
                     }
                 }
+                MInst::Bt { lhs, rhs } => {
+                    let bit = (regs[phys(*lhs) as usize] >> (regs[phys(*rhs) as usize] & 63)) & 1;
+                    // Only CF is consumed by Bt's users (B / Ae).
+                    last_cmp = (0, bit);
+                }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
@@ -1185,62 +1206,42 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     last_cmp = (masked, 0);
                 }
-                MInst::CmpRM {
-                    reg,
-                    mem,
-                    mem_is_lhs,
-                    is_32,
-                } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let m = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
+                MInst::CmpRM { reg, mem, mem_is_lhs, bytes } => {
+                    let m = read_mem(&stack, calc_addr(&regs,*mem), *bytes)?;
                     let r = regs[phys(*reg) as usize];
-                    let (l, rv) = if *mem_is_lhs { (m, r) } else { (r, m) };
-                    last_cmp = if *is_32 {
-                        (l as u32 as i32 as i64 as u64, rv as u32 as i32 as i64 as u64)
-                    } else {
-                        (l, rv)
-                    };
+                    let (m,r) = (cmp_operand(m,*bytes),cmp_operand(r,*bytes));
+                    last_cmp = if *mem_is_lhs { (m,r) } else { (r,m) };
                 }
-                MInst::CmpMI { mem, imm, is_32 } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let m = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
-                    last_cmp = if *is_32 {
-                        (m as u32 as i32 as i64 as u64, *imm as i64 as u64)
-                    } else {
-                        (m, *imm as i64 as u64)
-                    };
+                MInst::TestRM { reg, mem, bytes } => {
+                    let m = read_mem(&stack,calc_addr(&regs,*mem),*bytes)?;
+                    last_cmp = (cmp_operand(m & regs[phys(*reg) as usize],*bytes),0);
                 }
-                MInst::AluRM {
-                    op,
-                    dst,
-                    lhs,
-                    mem,
-                    is_32,
-                } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let r = read_mem(&stack, addr, if *is_32 { 4 } else { 8 })?;
+                MInst::TestMI { mem, imm, bytes } => {
+                    let m = read_mem(&stack,calc_addr(&regs,*mem),*bytes)?;
+                    last_cmp = (cmp_operand(m & (*imm as i64 as u64),*bytes),0);
+                }
+                MInst::CmpMI { mem, imm, bytes } => {
+                    let m = read_mem(&stack, calc_addr(&regs,*mem), *bytes)?;
+                    last_cmp = (cmp_operand(m,*bytes),cmp_operand(*imm as i64 as u64,*bytes));
+                }
+                MInst::AluRM { op, dst, lhs, mem, bytes } => {
+                    let r = read_mem(&stack,calc_addr(&regs,*mem),*bytes)?;
                     let l = regs[phys(*lhs) as usize];
-                    regs[phys(*dst) as usize] = if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = r as u32;
-                        u64::from(match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            _ => l32,
-                        })
-                    } else {
-                        match op {
-                            AluOp::Add => l.wrapping_add(r),
-                            AluOp::Sub => l.wrapping_sub(r),
-                            AluOp::And => l & r,
-                            AluOp::Or => l | r,
-                            AluOp::Xor => l ^ r,
-                            _ => l,
-                        }
+                    let val = match op {
+                        AluOp::Add => l.wrapping_add(r),
+                        AluOp::Sub => l.wrapping_sub(r),
+                        AluOp::And => l & r,
+                        AluOp::Or => l | r,
+                        AluOp::Xor => l ^ r,
+                        _ => unreachable!(),
                     };
+                    regs[phys(*dst) as usize] = match bytes {
+                        1 => (l & !0xff) | (val & 0xff),
+                        2 => (l & !0xffff) | (val & 0xffff),
+                        4 => u64::from(val as u32),
+                        8 => val,
+                        _ => unreachable!(),
+                    }
                 }
                 MInst::AluMI {
                     op,

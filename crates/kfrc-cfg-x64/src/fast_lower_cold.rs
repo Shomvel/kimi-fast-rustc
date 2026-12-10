@@ -723,7 +723,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
     } else {
         0
     };
-    mfunc.total_frame_bytes = align_up(frame_off, 16);
+    mfunc.total_frame_bytes = align_up(frame_off, 16) + mfunc.outgoing_stack_bytes;
     mfunc.rbp_as_gpr = false;
 
     let is_cold_preserve_most = mfunc.calling_conv == CallingConv::ColdPreserveMost;

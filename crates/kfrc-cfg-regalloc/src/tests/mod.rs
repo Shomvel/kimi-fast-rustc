@@ -474,6 +474,7 @@ fn env(nregs: usize) -> RegEnv {
     callee.insert(PReg(nregs as u8 - 2));
     callee.insert(PReg(nregs as u8 - 1));
     RegEnv {
+        has_pair_ldst: true,
         allocatable: [(0..nregs as u8).map(PReg).collect(), vec![PReg(100), PReg(101)]],
         callee_saved: callee,
         partially_saved: PRegSet::EMPTY,

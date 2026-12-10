@@ -1,6 +1,52 @@
 use super::*;
 
 
+/// Permute whole, already-colored slots within each width class. This preserves
+/// physical alignment, frame size and any sharing chosen by the allocator.
+pub(super) fn prioritize_spills(ra: &RaFunc, blocks: &[MBlock], out: &mut RaOutput, base: u32) {
+    if base >= 128 || base + out.num_spill_slots * 8 <= 128 {
+        return;
+    }
+    let n = out.num_spill_slots as usize;
+    let mut heat = vec![0u64; n];
+    let mut widths = vec![0u32; n];
+    let mut b = 0;
+    for edit in &out.edits {
+        while b + 1 < blocks.len() && edit.gap >= ra.blocks[b].inst_end {
+            b += 1;
+        }
+        let weight = if blocks[b].is_cold { 1 } else { 8 << blocks[b].loop_depth.min(6) };
+        for loc in [edit.from, edit.to] {
+            if let Loc::Stack(s) = loc {
+                let si = s as usize;
+                widths[si] = edit.class.slot_units();
+                heat[si] += weight;
+            }
+        }
+    }
+    let mut remap: Vec<u32> = (0..out.num_spill_slots).collect();
+    for width in RegClass::BUCKET_UNITS {
+        let positions: Vec<_> = (0..n).filter(|&i| widths[i] == width).collect();
+        if !positions.first().is_some_and(|&p| base + (p as u32) * 8 < 128)
+            || !positions.last().is_some_and(|&p| base + (p as u32 + width) * 8 > 128)
+        {
+            continue;
+        }
+        let mut ranked = positions.clone();
+        ranked.sort_by_key(|&p| (std::cmp::Reverse(heat[p]), p));
+        for (old, new) in ranked.into_iter().zip(positions) {
+            remap[old] = new as u32;
+        }
+    }
+    for edit in &mut out.edits {
+        for loc in [&mut edit.from, &mut edit.to] {
+            if let Loc::Stack(s) = loc {
+                *s = remap[*s as usize];
+            }
+        }
+    }
+}
+
 pub(super) fn needs_stack_to_stack_scratch(edits: &[Edit]) -> bool {
     let mut i = 0;
     while i < edits.len() {
@@ -54,8 +100,8 @@ pub(super) fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluRM { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::AluMR { mem, .. } => rw_mem(mem),
@@ -87,8 +133,8 @@ pub(super) fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluRM { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::AluMR { mem, .. } => rw_mem(mem),
@@ -121,8 +167,8 @@ pub(super) fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluRM { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::AluMR { mem, .. } => rw_mem(mem),

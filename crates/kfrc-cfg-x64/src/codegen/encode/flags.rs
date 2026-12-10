@@ -31,8 +31,8 @@ pub(super) fn compute_block_flags_live(
             MInst::CmpRR { .. }
             | MInst::CmpRI { .. }
             | MInst::TestRI { .. }
-            | MInst::CmpRM { .. }
-            | MInst::CmpMI { .. }
+            | MInst::CmpRM { .. } | MInst::TestRM { .. }
+            | MInst::CmpMI { .. } | MInst::TestMI { .. }
             | MInst::AluRM { .. }
             | MInst::AluMI { .. }
             | MInst::AluMR { .. }

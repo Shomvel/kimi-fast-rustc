@@ -7,6 +7,7 @@
 //! - [`inst`]: per-instruction `MInst` machine-code emission (`emit_minst`)
 //! - `mod.rs`: `EncodeCtx` + 2-pass `rel8` short-branch relaxation driver (`encode_x86_64`)
 
+mod align;
 mod flags;
 mod frame;
 mod inst;
@@ -30,6 +31,7 @@ pub(self) struct EncodeCtx<'a> {
     pub relocations: Vec<CodeRelocation>,
     pub label_offsets: HashMap<u32, usize>,
     pub fixups: Vec<(usize, u32, usize, bool)>,
+    pub value_tables: Vec<(usize, u8, std::sync::Arc<[u8]>)>,
     pub jump_tables: Vec<(usize, Vec<u32>)>,
     pub use_long_branch: Vec<bool>,
     pub branch_idx: usize,
@@ -49,17 +51,20 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         label_offsets: HashMap::default(),
         fixups: Vec::new(),
         jump_tables: Vec::new(),
+        value_tables: Vec::new(),
         use_long_branch: vec![false; frame.branch_count],
         branch_idx: 0,
         rets_seen: 0,
     };
 
+    let mut padding: Option<Vec<u8>> = None;
     loop {
         ctx.bytes.clear();
         ctx.relocations.clear();
         ctx.label_offsets.clear();
         ctx.fixups.clear();
         ctx.jump_tables.clear();
+        ctx.value_tables.clear();
         ctx.branch_idx = 0;
         ctx.rets_seen = 0;
 
@@ -69,14 +74,8 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
 
         for (bi, block) in mfunc.blocks.iter().enumerate() {
-            if let Some(want_align) = frame.block_want_align[bi] {
-                let rem = ctx.bytes.len() & (want_align - 1);
-                if rem != 0 {
-                    let pad = want_align - rem;
-                    if pad <= 8 || block.loop_depth == frame.max_loop_depth {
-                        emit_nop_padding(&mut ctx.bytes, pad);
-                    }
-                }
+            if let Some(ref pads) = padding {
+                emit_nop_padding(&mut ctx.bytes, usize::from(pads[bi]));
             }
             ctx.label_offsets.insert(block.label, ctx.bytes.len());
             if frame.prologue_at_bi == Some(bi) {
@@ -123,6 +122,21 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             }
         }
         if !widened {
+            // Final instruction lengths are known. Choose padding subject to the
+            // displacement budget of every short jump that crosses a loop header.
+            if padding.is_none() && frame.max_loop_depth > 0
+                && !kfrc_cfg_ir::PassEnv::get().is_disabled("align_loops")
+                && let Some(pads) = align::plan(&ctx, fn_align() as usize)
+            {
+                padding = Some(pads);
+                continue;
+            }
+            for (patch, align, data) in &ctx.value_tables {
+                ctx.bytes.resize(ctx.bytes.len().next_multiple_of(usize::from(*align)), 0);
+                let delta = i32::try_from(ctx.bytes.len() - (*patch + 4)).expect("value table exceeds rel32");
+                ctx.bytes[*patch..*patch+4].copy_from_slice(&delta.to_le_bytes());
+                ctx.bytes.extend_from_slice(data);
+            }
             // Emit inline 4-byte-aligned PC-relative jump tables at the tail of `.text` (0 relocs!).
             for (lea_patch, targets) in &ctx.jump_tables {
                 while (ctx.bytes.len() & 3) != 0 {

@@ -659,11 +659,58 @@ impl<'a> IselCtx<'a> {
         // Backend v3 M2: Build O(N) block-local S4 effect-epoch & 1B AliasDomain writer map.
         let effects = super::match_dag::BlockEffectMap::build(self.func, block);
         let inst_pos = &effects.inst_pos;
+        // The target-independent switch reducer has already turned many
+        // membership switches into Branch((mask >> index) & 1). The low
+        // bit of a 64-bit variable shift and BT use exactly the same low
+        // six index bits. Leave the reducer's separate range guard intact.
+        let bit_test = fused_test_and.and_then(|(_, shift, mask, _, cc)| {
+            let sr = self.func.inst(shift);
+            if mask != 1 || sr.op != Opcode::BinOp || decode_binop(sr.aux) != BinaryOp::Shr
+                || sr.is_pinned() || sr.uses != 1 || !inst_pos.contains_key(&shift)
+                || self.func.scalar_int_info(self.func.ty(shift)) != Some((64, false))
+                || self.const_u64(ValueId(sr.b)).is_some()
+            {
+                return None;
+            }
+            Some(super::terminator::BranchBitTest {
+                shift, bits: ValueId(sr.a), index: ValueId(sr.b),
+                cc: if cc == CondCode::Ne { CondCode::B } else { CondCode::Ae },
+            })
+        });
         let mut fused_cmp_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
         let mut skipped_loads: HashMap<ValueId, ()> = HashMap::default();
+        // Require the load to survive all intervening effects up to the branch,
+        // not just up to the BitAnd which originally consumed it.
+        let mem_test = (|| {
+            let Terminator::Branch { cond, .. } = block.term else { return None };
+            let (and, cc) = if let Some(cmp) = fused_cmp_val {
+                let cr = self.func.inst(cmp);
+                if self.const_i32(ValueId(cr.b)) != Some(0) { return None; }
+                let cc = match decode_binop(cr.aux) {
+                    BinaryOp::Eq => CondCode::E, BinaryOp::Ne => CondCode::Ne, _ => return None,
+                };
+                (ValueId(cr.a), cc)
+            } else { (cond, CondCode::Ne) };
+            let ar = self.func.inst(and);
+            if ar.op != Opcode::BinOp || decode_binop(ar.aux) != BinaryOp::BitAnd
+                || ar.uses != 1 || !inst_pos.contains_key(&and) { return None; }
+            let a = ValueId(ar.a);
+            let b = ValueId(ar.b);
+            for (load,mask) in [(a,b),(b,a)] {
+                let lr = self.func.inst(load);
+                if lr.op != Opcode::Load || lr.is_pinned() || lr.uses != 1
+                    || self.func.ty(load) != self.func.ty(mask)
+                    || !matches!(self.func.scalar_int_info(self.func.ty(load)),Some((8|16|32|64,_))) { continue; }
+                if let Some(&pos) = inst_pos.get(&load)
+                    && effects.mem_safe_between(pos,block.insts.len(),lr.alias)
+                { return Some((and,load,mask,cc)); }
+            }
+            None
+        })();
+        if let Some((_,load,_,_)) = mem_test { skipped_loads.insert(load,()); }
         for (pi, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
-            if rec.is_dead() || rec.op != Opcode::BinOp || fused_test_and.is_some() && Some(v) == fused_cmp_val {
+            if rec.is_dead() || rec.op != Opcode::BinOp || (fused_test_and.is_some() || mem_test.is_some()) && Some(v) == fused_cmp_val {
                 continue;
             }
             if binop_to_cc(decode_binop(rec.aux), rec.is_signed()).is_none()
@@ -682,38 +729,42 @@ impl<'a> IselCtx<'a> {
             };
             let lhs_id = ValueId(rec.a);
             let rhs_id = ValueId(rec.b);
-            let is_32 = self.is_32_cmp(self.func.ty(lhs_id), rec.is_signed());
-            let req_bytes: u8 = if is_32 { 4 } else { 8 };
-            let can_fuse_load = |cand: ValueId, skipped: &HashMap<ValueId, ()>| -> bool {
-                let lrec = self.func.inst(cand);
-                if lrec.is_dead()
-                    || lrec.op != Opcode::Load
-                    || lrec.uses != 1
-                    || skipped.contains_key(&cand)
-                {
-                    return false;
+            let can_fuse = |cand: ValueId, other: ValueId, lhs: bool| -> Option<ValueId> {
+                let cand_rec = self.func.inst(cand);
+                let is_cast = cand_rec.op == Opcode::Cast;
+                let load = if is_cast { ValueId(cand_rec.a) } else { cand };
+                let lr = self.func.inst(load);
+                if lr.op != Opcode::Load || lr.is_pinned() || lr.uses != 1 || skipped_loads.contains_key(&load) {
+                    return None;
                 }
-                let lbytes = self
-                    .func
-                    .scalar_int_info(self.func.ty(cand))
-                    .map_or(8, |(bits, _)| (bits.div_ceil(8)).clamp(1, 8));
-                if lbytes != req_bytes {
-                    return false;
+                let (bits, signed) = self.func.scalar_int_info(self.func.ty(load))?;
+                if !matches!(bits, 8 | 16 | 32 | 64) { return None; }
+                let eq = matches!(decode_binop(rec.aux), BinaryOp::Eq | BinaryOp::Ne);
+                if bits < 32 && !eq && signed != rec.is_signed() { return None; }
+                if is_cast {
+                    // Narrow only when the original comparison constant can be
+                    // represented by exactly the extension that we are removing.
+                    let (dest_bits, dest_signed) = self.func.scalar_int_info(self.func.ty(cand))?;
+                    if !lhs || bits >= dest_bits || bits > 16 || (signed && !dest_signed)
+                        || decode_cast(cand_rec.aux) != CastKind::IntToInt || cand_rec.uses != 1
+                        || !inst_pos.contains_key(&cand) { return None; }
+                    let k = i64::from(self.const_i32(other)?);
+                    let min = if signed { -(1i64 << (bits - 1)) } else { 0 };
+                    let max = (1i64 << (bits - u8::from(signed))) - 1;
+                    if k < min || k > max { return None; }
+                } else if self.func.ty(other) != self.func.ty(cand) {
+                    return None;
                 }
-                if let Some(&lpos) = inst_pos.get(&cand)
-                    && lpos < exec_pos
-                    && effects.mem_safe_between(lpos, exec_pos, lrec.alias)
-                {
-                    return true;
-                }
-                false
+                let pos = *inst_pos.get(&load)?;
+                (pos < exec_pos && effects.mem_safe_between(pos,exec_pos,lr.alias)).then_some(load)
             };
-            if can_fuse_load(lhs_id, &skipped_loads) {
-                fused_cmp_loads.insert(v, (lhs_id, true));
-                skipped_loads.insert(lhs_id, ());
-            } else if self.const_i32(rhs_id).is_none() && can_fuse_load(rhs_id, &skipped_loads) {
-                fused_cmp_loads.insert(v, (rhs_id, false));
-                skipped_loads.insert(rhs_id, ());
+            if let Some(load) = can_fuse(lhs_id,rhs_id,true) {
+                fused_cmp_loads.insert(v,(load,true));
+                skipped_loads.insert(load,());
+                skipped_loads.insert(lhs_id,());
+            } else if let Some(load) = can_fuse(rhs_id,lhs_id,false) {
+                fused_cmp_loads.insert(v,(load,false));
+                skipped_loads.insert(load,());
             }
         }
 
@@ -790,7 +841,7 @@ impl<'a> IselCtx<'a> {
             }
         }
 
-        let skipped_test_and = fused_test_and.map(|t| t.0);
+        let skipped_test_and = mem_test.map(|t| t.0).or_else(|| fused_test_and.map(|t| t.0));
         // Backend v3 M2: V8 Reverse-RPO Block-Local DAG Pattern Matcher (Tier 1 / Tier 2).
         let dag_plan = if self.func.compile_tier != kfrc_cfg_ir::ir::CompileTier::Tier0Cold
             && !kfrc_cfg_ir::PassEnv::get().is_disabled("dag_isel")
@@ -799,6 +850,7 @@ impl<'a> IselCtx<'a> {
             if let Some(fc) = fused_cmp_val {
                 pre_skipped.insert(fc);
             }
+            if let Some(bt) = bit_test { pre_skipped.insert(bt.shift); }
             if let Some(ft) = skipped_test_and {
                 pre_skipped.insert(ft);
             }
@@ -832,6 +884,7 @@ impl<'a> IselCtx<'a> {
             let rec = self.func.inst(v);
             if rec.is_dead()
                 || Some(v) == fused_cmp_val
+                || bit_test.is_some_and(|bt| v == bt.shift)
                 || Some(v) == skipped_test_and
                 || skipped_cmps.contains_key(&v)
                 || skipped_loads.contains_key(&v)
@@ -901,6 +954,8 @@ impl<'a> IselCtx<'a> {
                 fused_cmp_val,
                 fused_cmp_loads: &fused_cmp_loads,
                 fused_test_and,
+                mem_test,
+                bit_test,
                 suppress_trap_after_diverge_call,
             },
             out,

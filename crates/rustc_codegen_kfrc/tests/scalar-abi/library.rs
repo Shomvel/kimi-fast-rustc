@@ -153,3 +153,20 @@ pub fn pair_boundary(a: u64, b: u64, c: u64, d: u64, e: u64, p: foreign::Pair, t
 pub fn call_boundary(f: foreign::BoundaryFn, value: foreign::Pair, tail: u64) -> u64 {
     f(1, 2, 4, 8, 16, value, tail)
 }
+
+// Keep a value live across differently-targeted calls using the same outgoing slots.
+#[inline(never)]
+pub fn outgoing_calls(f: foreign::StackFn, v: u64) -> u64 {
+    unsafe {
+        let a = foreign::read_stack_args(1, 2, 3, 4, 5, 6, v, 3);
+        f(6, 5, 4, 3, 2, 1, a, 7) ^ v
+    }
+}
+
+// An incoming stack arg retains the RBP frame; pushes of callee-saved
+// registers must stay outside the space written by the two outgoing arguments.
+#[inline(never)]
+pub extern "C" fn incoming_and_outgoing(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, v: u64) -> u64 {
+    let result = unsafe { foreign::read_stack_args(a, b, c, d, e, f, v, 19) };
+    result ^ v
+}
