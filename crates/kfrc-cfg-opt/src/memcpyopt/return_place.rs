@@ -24,9 +24,11 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
         return false;
     }
 
-    if super::return_relay::fold(f, slot, dst) {
-        return true;
-    }
+    forward_whole_return(f, slot, dst) || super::return_relay::fold(f, slot, dst)
+}
+
+fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {
+    let si = slot.index();
 
     // Projected stores frequently survive ABI lowering as a FieldAddr followed
     // by Store(+0). Keep the validated displacement when retargeting the store.

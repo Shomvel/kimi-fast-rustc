@@ -58,7 +58,7 @@ pub(super) fn fold(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {
     let size = u64::from(f.slots[slot.index()].size);
     let operands = |v| {
         let r = f.inst(v);
-        if r.op != Opcode::CopyBytes || r.is_pinned() || const_copy_bytes(f, r) != Some(size) {
+        if r.op != Opcode::CopyBytes || const_copy_bytes(f, r) != Some(size) {
             return None;
         }
         let [to, from, _] = *f.extra_slice(r.a, r.b) else {
