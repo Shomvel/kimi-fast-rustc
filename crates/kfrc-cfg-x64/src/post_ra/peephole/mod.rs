@@ -72,7 +72,7 @@ mod tests {
             func_allows_avx: false,
             ret_is_wide_vec: false,
             max_local_slot_align: 0,
-            dynamic_realign_outgoing_bytes: 0,
+            outgoing_stack_bytes: 0,
             calling_conv: kfrc_cfg_ir::ir::CallingConv::SysV,
             is_nounwind: false,
             section_tier: kfrc_body::CodeSectionTier::Normal,

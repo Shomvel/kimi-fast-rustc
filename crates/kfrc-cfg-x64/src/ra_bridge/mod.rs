@@ -224,7 +224,7 @@ pub fn allocate_registers_wimmer_with_ipra(
     // (freeing `%rbp` as a 14th allocatable callee-saved GPR and omitting `push rbp; mov rsp, rbp`!).
     // Eligible whenever there is NO dynamic realignment (`max_local_slot_align <= 16`),
     // NO incoming stack arguments (`[rbp + disp]` with `disp >= 0`),
-    // NO index-reg `%rbp` memory refs, and NO mid-function `%rsp` adjustments (`>6`-arg outgoing calls).
+    // NO index-reg `%rbp` memory refs, and NO mid-function `%rsp` adjustments.
     let mut uses_pos_rbp_mem = false;
     let mut has_rsp_adjust = false;
     let mut rbp_mem_refs = 0usize;
@@ -258,7 +258,8 @@ pub fn allocate_registers_wimmer_with_ipra(
                 | MInst::AluRM { mem, .. }
                 | MInst::AluMI { mem, .. }
                 | MInst::AluMR { mem, .. } => {
-                    if mem.base == Reg::Phys(PReg::Rsp)
+                    if (mem.base == Reg::Phys(PReg::Rsp)
+                        && !(mem.index.is_none() && (0..mfunc.outgoing_stack_bytes as i32).contains(&mem.disp)))
                         || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rsp))
                     {
                         has_rsp_adjust = true;
@@ -276,7 +277,8 @@ pub fn allocate_registers_wimmer_with_ipra(
                 MInst::SimdWideXmm {
                     rhs_mem: Some(mem), ..
                 } => {
-                    if mem.base == Reg::Phys(PReg::Rsp)
+                    if (mem.base == Reg::Phys(PReg::Rsp)
+                        && !(mem.index.is_none() && (0..mfunc.outgoing_stack_bytes as i32).contains(&mem.disp)))
                         || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rsp))
                     {
                         has_rsp_adjust = true;
@@ -615,11 +617,11 @@ pub fn allocate_registers_wimmer_with_ipra(
     let total_spill_slots = ra_out.num_spill_slots + u32::from(needs_emergency_slot);
     let rbp_used_as_gpr = ra_out.used.contains(to_wpreg(PReg::Rbp));
     let has_any_frame =
-        total_spill_slots > 0 || mfunc.local_frame_bytes > 0 || mfunc.dynamic_realign_outgoing_bytes > 0;
+        total_spill_slots > 0 || mfunc.local_frame_bytes > 0 || mfunc.outgoing_stack_bytes > 0;
     // Choose RSP fixed-frame whenever `%rbp` is needed as a GPR, OR when there is a frame
     // eligible for RSP addressing with few `[rbp - off]` refs (saves `push rbp; mov rsp, rbp; leave`).
     let use_rsp_frame = can_use_rsp_frame
-        && (rbp_used_as_gpr || (has_any_frame && rbp_mem_refs <= 4 && total_spill_slots <= 2));
+        && (rbp_used_as_gpr || mfunc.outgoing_stack_bytes != 0 || (has_any_frame && rbp_mem_refs <= 4 && total_spill_slots <= 2));
     let rbp_as_gpr = !use_dynamic_realign && (rbp_used_as_gpr || use_rsp_frame);
 
     let frame_reg = if use_rsp_frame || use_dynamic_realign {
@@ -640,7 +642,7 @@ pub fn allocate_registers_wimmer_with_ipra(
         //   [rsp + local_base .. rsp + top)               : local slots (max_align aligned top)
         // Incoming stack args stay at `[rbp + 16 + ...]` (untouched positive RBP offsets).
         let max_align = mfunc.max_local_slot_align.max(16);
-        spill_base = align_up(mfunc.dynamic_realign_outgoing_bytes, 16);
+        spill_base = align_up(mfunc.outgoing_stack_bytes, 16);
         let local_base = align_up(spill_base + total_spill_slots * 8, max_align);
         let top = align_up(local_base + mfunc.local_frame_bytes, max_align);
         rsp_local_top = top as i32;
@@ -653,14 +655,14 @@ pub fn allocate_registers_wimmer_with_ipra(
         }
         mfunc.total_frame_bytes = top;
     } else if use_rsp_frame {
-        let local_base = align_up(total_spill_slots * 8, 16);
+        spill_base = mfunc.outgoing_stack_bytes;
+        let local_base = align_up(spill_base + total_spill_slots * 8, 16);
         let top = if has_any_frame {
             align_up(local_base + mfunc.local_frame_bytes, 16)
         } else {
             0
         };
         rsp_local_top = top as i32;
-        spill_base = 0;
         for rk in &mut remat_info {
             if let RematKind::Slot(off) = rk
                 && *off < 0
@@ -689,7 +691,7 @@ pub fn allocate_registers_wimmer_with_ipra(
             align_up(local_shift as u32 + mfunc.local_frame_bytes, 16)
         } else {
             align_up(spill_base + total_spill_slots * 8, 16)
-        };
+        } + mfunc.outgoing_stack_bytes;
     }
 
     let spill_disp = |slot: u32, class: RegClass| -> i32 {

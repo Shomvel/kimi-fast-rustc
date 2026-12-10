@@ -284,11 +284,17 @@ impl FrameLayout {
         } else if self.needs_rbp_frame {
             emit_push(bytes, PReg::Rbp);
             emit_mov_rr(bytes, PReg::Rbp, PReg::Rsp);
-            if self.aligned_frame_sub_bytes > 0 {
-                emit_sub_rsp_imm(bytes, self.aligned_frame_sub_bytes as i32);
+            // Keep locals next to rbp, and outgoing args below all saved registers.
+            let below_saves = if self.has_cs { mfunc.outgoing_stack_bytes } else { 0 };
+            let above_saves = self.aligned_frame_sub_bytes - below_saves;
+            if above_saves != 0 {
+                emit_sub_rsp_imm(bytes, above_saves as i32);
             }
             for &cs in &mfunc.used_callee_saved {
                 emit_push(bytes, cs);
+            }
+            if below_saves != 0 {
+                emit_sub_rsp_imm(bytes, below_saves as i32);
             }
         } else {
             if self.has_cs {
@@ -323,6 +329,9 @@ impl FrameLayout {
             }
             emit_pop(bytes, PReg::Rbp);
         } else if self.needs_rbp_frame {
+            if self.has_cs && mfunc.outgoing_stack_bytes != 0 {
+                emit_add_rsp_imm(bytes, mfunc.outgoing_stack_bytes as i32);
+            }
             for &cs in mfunc.used_callee_saved.iter().rev() {
                 emit_pop(bytes, cs);
             }

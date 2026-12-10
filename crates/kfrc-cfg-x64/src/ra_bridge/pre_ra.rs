@@ -486,7 +486,6 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
         next_vreg += 1;
         v
     };
-    let use_dynamic_realign = mfunc.max_local_slot_align > 16;
     let frame_stack_align = mfunc.max_local_slot_align.max(16);
     let mut max_outgoing_bytes = 0u32;
     let vreg_classes = &mfunc.vreg_classes;
@@ -522,8 +521,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                            stack_args: Vec<CallStackArg>,
                            alloc_v: &mut dyn FnMut() -> VReg,
                            max_outgoing_bytes: &mut u32,
-                           out: &mut Vec<MInst>|
-     -> i32 {
+                           out: &mut Vec<MInst>| {
         let mut end_off: u32 = 0;
         for sa in &stack_args {
             let item_end = match *sa {
@@ -545,21 +543,8 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
             }
             end_off = end_off.max(off);
         }
-        let stack_alloc = align_up(end_off, frame_stack_align) as i32;
-        if stack_alloc > 0 {
-            if use_dynamic_realign {
-                // Invariant 2: static outgoing stack-arg reservation at [rsp + 0 ..],
-                // never adjust rsp dynamically mid-function!
-                *max_outgoing_bytes = (*max_outgoing_bytes).max(stack_alloc as u32);
-            } else {
-                out.push(MInst::AluRI {
-                    op: AluOp::Sub,
-                    dst: Reg::Phys(PReg::Rsp),
-                    lhs: Reg::Phys(PReg::Rsp),
-                    imm: stack_alloc,
-                    is_32: false,
-                });
-            }
+        if end_off != 0 {
+            *max_outgoing_bytes = (*max_outgoing_bytes).max(end_off);
             for sa in all_stack {
                 match sa {
                     CallStackArg::Gpr { val, offset } => {
@@ -618,7 +603,6 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                 }
             }
         }
-        stack_alloc
     };
 
     for blk in &mut mfunc.blocks {
@@ -639,7 +623,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     preserve_most,
                     extra_rets,
                 } => {
-                    let stack_alloc = emit_stack_args(
+                    emit_stack_args(
                         &args,
                         stack_args,
                         &mut alloc_v,
@@ -692,15 +676,6 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         preserve_most,
                         extra_rets: phys_extra_rets,
                     });
-                    if stack_alloc > 0 && !use_dynamic_realign {
-                        out.push(MInst::AluRI {
-                            op: AluOp::Add,
-                            dst: Reg::Phys(PReg::Rsp),
-                            lhs: Reg::Phys(PReg::Rsp),
-                            imm: stack_alloc,
-                            is_32: false,
-                        });
-                    }
                     if let Some(r) = ret {
                         if r != Reg::Phys(PReg::Rax) {
                             out.push(MInst::Mov {
@@ -740,7 +715,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     has_wide_vec_arg,
                     varargs_al,
                 } => {
-                    let stack_alloc = emit_stack_args(
+                    emit_stack_args(
                         &args,
                         stack_args,
                         &mut alloc_v,
@@ -793,15 +768,6 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         has_wide_vec_arg,
                         varargs_al,
                     });
-                    if stack_alloc > 0 && !use_dynamic_realign {
-                        out.push(MInst::AluRI {
-                            op: AluOp::Add,
-                            dst: Reg::Phys(PReg::Rsp),
-                            lhs: Reg::Phys(PReg::Rsp),
-                            imm: stack_alloc,
-                            is_32: false,
-                        });
-                    }
                     if let Some(r) = ret {
                         if r != Reg::Phys(PReg::Rax) {
                             out.push(MInst::Mov {
@@ -1155,9 +1121,5 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
     if mfunc.vreg_classes.len() < next_vreg as usize {
         mfunc.vreg_classes.resize(next_vreg as usize, RegClass::Int);
     }
-    mfunc.dynamic_realign_outgoing_bytes = if use_dynamic_realign {
-        align_up(max_outgoing_bytes, frame_stack_align)
-    } else {
-        0
-    };
+    mfunc.outgoing_stack_bytes = align_up(max_outgoing_bytes, frame_stack_align);
 }

@@ -1104,8 +1104,8 @@ pub struct MFunc {
     pub ret_is_wide_vec: bool,
     /// Maximum alignment of any local user `StackSlot` (`> 16` triggers dynamic frame realignment).
     pub max_local_slot_align: u32,
-    /// Pre-reserved outgoing stack-argument bytes at `[rsp + 0 ..]` when dynamic frame realignment is active.
-    pub dynamic_realign_outgoing_bytes: u32,
+    /// Maximum outgoing stack argument area; starts at `rsp` after the prologue.
+    pub outgoing_stack_bytes: u32,
     /// Calling convention of this function (Pillar 2 `ColdPreserveMost` / `WideMultiRegReturn` / `SysV`).
     pub calling_conv: kfrc_cfg_ir::ir::CallingConv,
     /// Pillar 6 `nounwind` guarantee (`true` when panic=abort or MIR unwind-elided).
