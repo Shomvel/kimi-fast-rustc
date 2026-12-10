@@ -20,7 +20,7 @@ pub(crate) use discarded::sink_discarded_copies;
 mod inplace_nrvo;
 mod return_place;
 mod return_relay;
-pub(crate) use self::return_place::forward_return_stores;
+pub(crate) use self::return_place::forward_final_return;
 mod uninit_splat;
 mod store_merge;
 

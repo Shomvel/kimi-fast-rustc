@@ -3,28 +3,28 @@
 
 use super::*;
 
-pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
-    let Some(si) = f.slots.iter().position(|slot| slot.is_indirect_ret) else {
-        return false;
-    };
+fn return_place(f: &Function) -> Option<(SlotId, ValueId)> {
+    let si = f.slots.iter().position(|slot| slot.is_indirect_ret)?;
     let slot = SlotId(si as u32);
-    if f.is_slot_retired(slot) {
-        return false;
-    }
-    let Some(&dst) = f.param_values.first() else {
-        return false;
-    };
-    let TypeShape::PlaceAddress { pointee } = f.types.shape(f.return_ty) else {
-        return false;
-    };
-    if f.ty(dst) != f.return_ty
-        || *pointee != f.slots[si].ty
-        || f.abi.ret != kfrc_body::PassMode::Direct
-    {
-        return false;
-    }
+    let dst = *f.param_values.first()?;
+    let TypeShape::PlaceAddress { pointee } = f.types.shape(f.return_ty) else { return None };
+    (!f.is_slot_retired(slot)
+        && f.ty(dst) == f.return_ty
+        && *pointee == f.slots[si].ty
+        && f.abi.ret == kfrc_body::PassMode::Direct)
+        .then_some((slot, dst))
+}
 
-    forward_whole_return(f, slot, dst) || super::return_relay::fold(f, slot, dst)
+pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
+    return_place(f).is_some_and(|(slot, dst)| forward_whole_return(f, slot, dst))
+}
+
+/// Keep a shared epilogue for inlining and aggregate simplification in S-IR.
+/// Once layout is fixed, a full-copy predecessor can return independently.
+pub(crate) fn forward_final_return(f: &mut Function) -> bool {
+    return_place(f).is_some_and(|(slot, dst)| {
+        forward_whole_return(f, slot, dst) || super::return_relay::fold(f, slot, dst)
+    })
 }
 
 fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {

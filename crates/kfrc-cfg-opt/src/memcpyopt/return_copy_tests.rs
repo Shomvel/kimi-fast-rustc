@@ -151,7 +151,7 @@ fn adjacent_local_return_copies_skip_staging_without_changing_other_arm() {
         assert_eq!(output(&f, seed), expected);
     }
     assert!(
-        forward_return_stores(&mut f),
+        forward_final_return(&mut f),
         "adjacent private return copies should coalesce"
     );
     assert_eq!(copies(&f, ret), 1);
@@ -185,7 +185,7 @@ fn partially_overlapping_caller_source_keeps_a_disjoint_snapshot() {
     let (a, b) = f.push_extra(&[staging.0, src.0, count.0]);
     f.inst_mut(first).a = a;
     f.inst_mut(first).b = b;
-    assert!(!forward_return_stores(&mut f));
+    assert!(!forward_final_return(&mut f));
     assert_eq!(output(&f, 23), [97, 101, 101]);
 }
 
@@ -226,7 +226,7 @@ fn return_copy_preserves_the_snapshot_across_observations_and_mutations() {
         insts.retain(|&v| v != last);
         insts.push(last);
         let original = f.clone();
-        forward_return_stores(&mut f);
+        forward_final_return(&mut f);
         for seed in [23, u64::MAX] {
             let expected = [if mutate_staging { seed } else { 16 }, seed, 101];
             assert_eq!(output(&original, seed), expected);
@@ -345,13 +345,13 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
     let marker = ended_staging.inst_mut(end_tmp);
     marker.aux = 1;
     marker.alias = AliasDomain::local(1);
-    assert!(!forward_return_stores(&mut ended_staging));
+    assert!(!forward_final_return(&mut ended_staging));
     assert!(
         matches!(ended_staging.blocks[success.index()].term, Terminator::Goto(t) if t.block == exit)
     );
 
     let original = f.clone();
-    assert!(forward_return_stores(&mut f));
+    assert!(forward_final_return(&mut f));
     // StorageDead is a no-op in the IR evaluator. Check the emitted order
     // and both copy operands as well as running the semantic oracle below.
     let live: Vec<_> = f.blocks[success.index()]
@@ -397,7 +397,7 @@ fn a_single_full_copy_predecessor_still_retires_its_result_slot() {
         .insts
         .retain(|&v| v != staging && v != first);
     f.blocks[0].insts.extend([staging, first]);
-    assert!(forward_return_stores(&mut f));
+    assert!(forward_final_return(&mut f));
     assert!(f.is_slot_retired(SlotId(1)));
     assert_eq!(output(&f, 23), [16, 23, 101]);
 }
@@ -430,6 +430,6 @@ fn a_published_staging_pointer_is_not_treated_as_private() {
     ops.pop();
     let where_first = ops.iter().position(|&v| v == first).unwrap();
     ops.insert(where_first, publish);
-    assert!(!forward_return_stores(&mut f));
+    assert!(!forward_final_return(&mut f));
     assert_eq!(copies(&f, ret), 2);
 }

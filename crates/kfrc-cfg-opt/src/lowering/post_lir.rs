@@ -629,7 +629,7 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     let env = PassEnv::get();
     // Threading return edges exposes final-destination stores that did not
     // jump directly to the ABI return block earlier in the pipeline.
-    if optimize && !env.is_disabled("memcpyopt") && crate::memcpyopt::forward_return_stores(func) {
+    if optimize && !env.is_disabled("memcpyopt") && crate::memcpyopt::forward_final_return(func) {
         func.recompute_uses();
     }
     // Widen related loop-carried lanes exposed by ABI lowering and CFG cleanup.
