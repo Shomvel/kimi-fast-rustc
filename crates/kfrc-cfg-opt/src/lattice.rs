@@ -294,6 +294,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
     // Cap fixpoint rounds for worst-case O(N) compile time guarantee (widening to Bottom if needed).
     const MAX_ROUNDS: u32 = 8;
 
+    let mut scoped_inputs = Vec::new();
     while changed && iterations < MAX_ROUNDS {
         changed = false;
         iterations += 1;
@@ -310,9 +311,15 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                 if rec.is_dead() {
                     continue;
                 }
-                if rec.op == Opcode::Assume && vals[rec.a as usize].as_const() == Some(0) {
-                    assumed_false = true;
-                    break;
+                if rec.op == Opcode::Assume {
+                    let cond = ValueId(rec.a);
+                    if vals[cond.index()].as_const() == Some(0) {
+                        assumed_false = true;
+                        break;
+                    }
+                    if let Some((x, narrower)) = assumed_integer_range(func, cond, &vals) {
+                        scoped_inputs.push((x, std::mem::replace(&mut vals[x.index()], narrower)));
+                    }
                 }
                 let next = eval_inst_lattice(func, v, &vals);
                 let merged = if iterations >= MAX_ROUNDS - 1 && next != vals[v.index()] {
@@ -325,6 +332,11 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                     vals[v.index()] = merged;
                     changed = true;
                 }
+            }
+            // The assumption constrains later instructions in this block, never
+            // the defining SSA value at other uses (or on another predecessor).
+            for (x, original) in scoped_inputs.drain(..).rev() {
+                vals[x.index()] = original;
             }
             if assumed_false {
                 continue;
@@ -512,6 +524,42 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         reachable_blocks: reachable,
         iterations,
     }
+}
+
+/// Intersect a scalar operand with an explicit unsigned comparison. Only a
+/// literal RHS is accepted, so optimistic values from a partial loop iteration
+/// cannot become a permanent restriction.
+fn assumed_integer_range(func: &Function, cond: ValueId, vals: &[LatticeVal]) -> Option<(ValueId, LatticeVal)> {
+    let cmp = func.inst(cond);
+    if cmp.op != Opcode::BinOp || cmp.is_signed() { return None; }
+    let (x, rhs) = (ValueId(cmp.a), ValueId(cmp.b));
+    let (bits, signed) = func.scalar_int_info(func.ty(x))?;
+    if signed || !(1..=64).contains(&bits) || func.ty(rhs) != func.ty(x) { return None; }
+    let literal = func.inst(rhs);
+    if literal.op != Opcode::Const { return None; }
+    let ConstData::Scalar(c) = func.consts[literal.aux as usize] else { return None };
+    let mask = u64::MAX >> (64 - bits);
+    let bound = c as u64 & mask;
+    let (lower, upper) = match decode_binop(cmp.aux) {
+        BinaryOp::Lt => (0, bound.checked_sub(1)?),
+        BinaryOp::Le => (0, bound),
+        BinaryOp::Gt => (bound.checked_add(1)?, mask),
+        BinaryOp::Ge => (bound, mask),
+        BinaryOp::Eq => (bound, bound),
+        BinaryOp::Ne if bound == 0 => (1, mask),
+        _ => return None,
+    };
+    let old = vals[x.index()];
+    if old == LatticeVal::Top { return None; }
+    let (kz, ko, lo, hi) = unpack_bits_range(old);
+    let (lo, hi) = (lo.max(lower), hi.min(upper));
+    if lo > hi { return None; }
+    let LatticeVal::Known { known_zero, known_one, .. } = LatticeVal::range(lo, hi) else { unreachable!() };
+    let new = LatticeVal::Known {
+        known_zero: kz | known_zero, known_one: ko | known_one, umin: lo, umax: hi,
+        variant_mask: 0, non_null: lo != 0,
+    };
+    (new != old).then_some((x, new))
 }
 
 fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> LatticeVal {
@@ -754,6 +802,20 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 && let Ok(res) = kfrc_cfg_ir::eval::eval_binop_typed(op, lc, rc, bits, signed)
             {
                 return LatticeVal::constant(res);
+            }
+            // x - x % k is floor(x / k) * k. Independent intervals lose
+            // the correlation near zero and treat the subtraction as wrapping.
+            if op == BinaryOp::Sub && !signed {
+                let rem = func.inst(ValueId(rec.b));
+                if rem.op == Opcode::BinOp && decode_binop(rem.aux) == BinaryOp::Rem
+                    && rem.a == rec.a && !rem.is_signed()
+                    && func.ty(ValueId(rec.b)) == lhs_ty
+                    && let Some(k) = vals[rem.b as usize].as_const().filter(|&k| k != 0)
+                {
+                    let (_, _, lo, hi) = unpack_bits_range(l);
+                    let hi = hi.min(u64::MAX >> (64 - bits));
+                    return LatticeVal::range(lo - lo % k, hi - hi % k);
+                }
             }
             eval_binop_abstract(op, l, r, bits, signed)
         }

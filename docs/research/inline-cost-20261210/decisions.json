@@ -1,0 +1,218 @@
+[
+ {
+  "crate": "hashbrown",
+  "caller": "insert",
+  "callee": "hash_one",
+  "decisions": {
+   "base": {
+    "Reject(CostExceedsBenefit)": 2
+   },
+   "candidate": {
+    "Inline": 1
+   },
+   "v7": {
+    "Inline": 1
+   }
+  },
+  "samples": [
+   "inherited_hot=true sites=1 distinct=1 loop=None live=9 hot=18 cold=0 slots=2+2 merged=223 cost=18.0 benefit=33.0"
+  ]
+ },
+ {
+  "crate": "hashbrown",
+  "caller": "get",
+  "callee": "4find",
+  "decisions": {
+   "base": {
+    "Reject(LoopProfileDisallowed)": 3
+   },
+   "candidate": {
+    "Reject(LoopProfileDisallowed)": 4
+   },
+   "v7": {
+    "Reject(CostExceedsBenefit)": 4
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=79 hot=44 cold=4 slots=0+0 merged=84 cost=60.8 benefit=33.0",
+   "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=79 hot=44 cold=4 slots=1+0 merged=84 cost=60.8 benefit=33.0"
+  ]
+ },
+ {
+  "crate": "hashbrown",
+  "caller": "remove",
+  "callee": "4find",
+  "decisions": {
+   "base": {
+    "Reject(LoopProfileDisallowed)": 3
+   },
+   "candidate": {
+    "Reject(LoopProfileDisallowed)": 5
+   },
+   "v7": {
+    "Reject(CostExceedsBenefit)": 4
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=79 hot=44 cold=4 slots=3+0 merged=103 cost=60.8 benefit=33.0",
+   "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=79 hot=44 cold=4 slots=5+0 merged=113 cost=60.8 benefit=33.0"
+  ]
+ },
+ {
+  "crate": "base64",
+  "caller": "decode_complete_quads",
+  "callee": "decode_chunk_8",
+  "decisions": {
+   "base": {
+    "Reject(CostExceedsBenefit)": 16
+   },
+   "candidate": {
+    "Reject(CostExceedsBenefit)": 16
+   },
+   "v7": {
+    "Reject(CostExceedsBenefit)": 4,
+    "Inline": 4,
+    "Reject(CallerBudgetExhausted)": 2
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=4 distinct=1 loop=None live=230 hot=150 cold=0 slots=18+9 merged=658 cost=203.2 benefit=292.0",
+   "inherited_hot=false sites=4 distinct=1 loop=None live=230 hot=150 cold=0 slots=27+9 merged=819 cost=216.8 benefit=292.0"
+  ]
+ },
+ {
+  "crate": "itoa",
+  "caller": "fmt",
+  "callee": "enc_16lsd",
+  "decisions": {
+   "base": {
+    "Reject(LoopProfileDisallowed)": 4
+   },
+   "candidate": {
+    "Reject(LoopProfileDisallowed)": 4
+   },
+   "v7": {
+    "Reject(LoopProfileDisallowed)": 4
+   }
+  },
+  "samples": []
+ },
+ {
+  "crate": "semver",
+  "caller": "matches_req",
+  "callee": "matches_impl",
+  "decisions": {
+   "base": {
+    "Inline": 1
+   },
+   "candidate": {
+    "Reject(CostExceedsBenefit)": 2
+   },
+   "v7": {
+    "Inline": 1
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=2 distinct=2 loop=None live=14 hot=57 cold=0 slots=4+0 merged=102 cost=57.0 benefit=76.0"
+  ]
+ },
+ {
+  "crate": "semver",
+  "caller": "comparator",
+  "callee": "numeric_identifier",
+  "decisions": {
+   "base": {
+    "Reject(LoopProfileDisallowed)": 12
+   },
+   "candidate": {
+    "Reject(LoopProfileDisallowed)": 12
+   },
+   "v7": {
+    "Reject(LoopProfileDisallowed)": 12
+   }
+  },
+  "samples": []
+ },
+ {
+  "crate": "serde_json",
+  "caller": "visit_map",
+  "callee": "next_entry",
+  "decisions": {
+   "base": {
+    "Reject(CostExceedsBenefit)": 6,
+    "Reject(FrameOrSlotBudgetExceeded)": 3,
+    "Inline": 1
+   },
+   "candidate": {
+    "Reject(CostExceedsBenefit)": 14
+   },
+   "v7": {
+    "Inline": 6
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=1 distinct=1 loop=None live=64 hot=56 cold=0 slots=29+4 merged=305 cost=68.7 benefit=123.0",
+   "inherited_hot=false sites=1 distinct=1 loop=None live=64 hot=56 cold=0 slots=9+4 merged=136 cost=56.1 benefit=303.0"
+  ]
+ },
+ {
+  "crate": "percent-encoding",
+  "caller": "fmt",
+  "callee": "4next",
+  "decisions": {
+   "base": {
+    "Reject(CostExceedsBenefit)": 2
+   },
+   "candidate": {
+    "Reject(CostExceedsBenefit)": 2
+   },
+   "v7": {
+    "Reject(CostExceedsBenefit)": 2
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=1+6 merged=100 cost=108.0 benefit=99.0",
+   "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=6+6 merged=107 cost=108.0 benefit=99.0"
+  ]
+ },
+ {
+  "crate": "percent-encoding",
+  "caller": "SpecExtendStr",
+  "callee": "4next",
+  "decisions": {
+   "base": {
+    "Reject(CostExceedsBenefit)": 4
+   },
+   "candidate": {
+    "Reject(CostExceedsBenefit)": 3
+   },
+   "v7": {
+    "Reject(CostExceedsBenefit)": 3
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=1+6 merged=112 cost=108.0 benefit=99.0",
+   "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=1+6 merged=117 cost=108.0 benefit=99.0"
+  ]
+ },
+ {
+  "crate": "unicode-segmentation",
+  "caller": "",
+  "callee": "InCB_Extend",
+  "decisions": {
+   "base": {
+    "Inline": 5
+   },
+   "candidate": {
+    "Inline": 5
+   },
+   "v7": {
+    "Inline": 5
+   }
+  },
+  "samples": [
+   "inherited_hot=false sites=1 distinct=1 loop=SingleSmallLoop { body_insts: 15, is_simd: false } live=40 hot=28 cold=0 slots=6+0 merged=227 cost=28.0 benefit=267.0",
+   "inherited_hot=false sites=1 distinct=1 loop=SingleSmallLoop { body_insts: 15, is_simd: false } live=40 hot=28 cold=0 slots=7+0 merged=228 cost=28.0 benefit=267.0"
+  ]
+ }
+]

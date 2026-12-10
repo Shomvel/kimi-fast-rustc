@@ -633,6 +633,16 @@ fn finish_cfg_codegen(
                     callee.atomic_kind = Some(kind);
                 }
             }
+            // Only a definition with no operations and a unit return is a
+            // removable cold hint. Keep calls to all other cold functions.
+            let empty_cold = body.is_cold && body.arg_count == 0
+                && matches!(func.types.shape(func.return_ty), kfrc_body::TypeShape::Unit)
+                && func.blocks.len() == 1
+                && matches!(func.blocks[0].term, kfrc_cfg::ir::Terminator::Return(_))
+                && func.blocks[0].insts.iter().all(|&v| {
+                    let r = func.inst(v);
+                    r.is_dead() || matches!(r.op, kfrc_cfg::ir::Opcode::Const)
+                });
             let func = if pre_opt {
                 kfrc_cfg::opt::optimize_function(
                     func,
@@ -644,18 +654,37 @@ fn finish_cfg_codegen(
                 func
             };
             let sum = FunctionSummary::compute(&func);
-            Ok::<_, String>((sym, func, sum))
+            Ok::<_, String>((sym, func, sum, empty_cold))
         }
     });
 
     let mut s_irs: HashMap<String, kfrc_cfg::ir::Function> = HashMap::default();
     let mut summaries: HashMap<String, FunctionSummary> = HashMap::default();
     let mut work_symbols = Vec::with_capacity(built.len());
+    let mut empty_cold_locals = HashSet::default();
     for res in built {
-        let (sym, func, sum) = res.map_err(|e| format!("kfrc-cfg: {e}"))?;
+        let (sym, func, sum, empty_cold) = res.map_err(|e| format!("kfrc-cfg: {e}"))?;
+        if empty_cold && internal_symbols.contains(&sym) {
+            empty_cold_locals.insert(sym.clone());
+        }
         work_symbols.push(sym.clone());
         summaries.insert(sym.clone(), sum);
         s_irs.insert(sym, func);
+    }
+    if optimize && !empty_cold_locals.is_empty() {
+        for (symbol, f) in &mut s_irs {
+            if !f.callees.iter().any(|c| empty_cold_locals.contains(&c.symbol)) { continue; }
+            f.recompute_uses();
+            let calls: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).copied().filter(|&v| {
+                let r = f.inst(v);
+                !r.is_dead() && r.op == kfrc_cfg::ir::Opcode::Call && r.uses == 0 && r.b == 0
+                    && empty_cold_locals.contains(&f.callees[r.aux as usize].symbol)
+            }).collect();
+            if !calls.is_empty() {
+                for v in calls { f.mark_dead(v); }
+                summaries.insert(symbol.clone(), FunctionSummary::compute(f));
+            }
+        }
     }
     kfrc_cfg::summary::compute_module_fnattrs(&s_irs, &mut summaries);
     let t_build = phase_timings.then(std::time::Instant::now);

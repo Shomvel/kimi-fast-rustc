@@ -68,12 +68,36 @@ fn wrapper_specialization_needs_a_common_constant_position_in_reachable_calls() 
     }
     let graph = compute_call_graph_info(
         &irs,
-        &HashMap::default(),
         &HashSet::default(),
         &HashSet::default(),
         &BTreeSet::from(["entry".into()]),
     );
-    assert_eq!(graph.counts["shared"], 2);
+    assert_eq!(graph.incoming["shared"].sites, 2);
+    assert_eq!(graph.incoming["shared"].distinct_callers, 1);
     assert!(graph.constant_callers.contains("shared"));
     assert!(!graph.constant_callers.contains("mixed"));
+
+    let private = compute_call_graph_info(&irs, &HashSet::from_iter(["shared".into()]),
+        &HashSet::default(), &BTreeSet::from(["entry".into()]));
+    assert!(!private.sole.contains_key("shared")); // two sites, same caller
+
+    // A call in a non-cold loop makes the target warm for one more call boundary.
+    // Duplicate call instructions from one function still count as one caller.
+    let mut loop_caller = caller("loop", false);
+    loop_caller.blocks[0].loop_depth = 1;
+    irs.insert("loop".into(), loop_caller);
+    let roots = BTreeSet::from(["entry".into(), "loop".into()]);
+    for cold in [false, true] {
+        irs.get_mut("loop").unwrap().blocks[0].is_cold = cold;
+        let graph = compute_call_graph_info(
+            &irs,
+            &HashSet::default(),
+            &HashSet::default(),
+            &roots,
+        );
+        let uses = graph.incoming["shared"];
+        assert_eq!((uses.sites, uses.distinct_callers), (3, 2));
+        assert_eq!(uses.in_hot_loop, !cold);
+        assert!(!graph.incoming["mixed"].in_hot_loop);
+    }
 }

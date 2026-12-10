@@ -666,25 +666,25 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                         // L28: If this Load may read any pending Copy-Pair destination store
                         // (e.g. `dst[0]=src[0]; x=dst[0]; dst[1]=src[1]`), flush the Copy-Pair
                         // window IMMEDIATELY before the Load executes so `x` sees `dst[0]`!
+                        let indexed = trace_indexed_offset(func, ValueId(rec.a));
+                        let eff_alias = if !rec.alias.is_frozen_or_const()
+                            && indexed.is_some_and(|(base, _)| is_readonly_rodata_ptr(func, base.root_val()))
+                        {
+                            AliasDomain::READONLY_CONST
+                        } else {
+                            rec.alias
+                        };
                         if let Some((_, _, _, dst_alias, _)) = active_key
-                            && write_may_clobber_read(dst_alias, rec.alias, block_escape)
+                            && write_may_clobber_read(dst_alias, eff_alias, block_escape)
                         {
                             flush_copy(&mut active_key, &mut run, &mut plans);
                         }
                         let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v));
                         if rec.uses == 1
                             && matches!(bytes, 1 | 2 | 4)
-                            && let Some((src_base, base_off)) =
-                                trace_indexed_offset(func, ValueId(rec.a))
+                            && let Some((src_base, base_off)) = indexed
                             && let Some(src_off) = base_off.checked_add(i64::from(rec.aux))
                         {
-                            let eff_alias = if !rec.alias.is_frozen_or_const()
-                                && is_readonly_rodata_ptr(func, src_base.root_val())
-                            {
-                                AliasDomain::READONLY_CONST
-                            } else {
-                                rec.alias
-                            };
                             pending_loads.insert(
                                 v,
                                 (

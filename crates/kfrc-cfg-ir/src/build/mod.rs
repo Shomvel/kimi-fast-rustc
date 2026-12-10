@@ -83,7 +83,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     // 1. Classify locals: only locals whose address is taken, dynamically indexed,
     //    indirect ABI, or compound aggregates that don't fit 1-2 word SSA need a StackSlot.
-    let needs_slot = classify_slot_locals(body);
+    let statements = slots::enum_constructors(body);
+    let needs_slot = classify_slot_locals(body, &statements);
     let mut local_slots: Vec<Option<SlotId>> = vec![None; body.locals.len()];
     for (li, decl) in body.locals.iter().enumerate() {
         if needs_slot[li] {
@@ -175,12 +176,13 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let mut mir_to_cfg: Vec<Option<BlockId>> = vec![None; body.blocks.len()];
     for &mbb in &mir_rpo {
         let cbb = func.new_block();
+        func.blocks[cbb.index()].cold_path_hint = body.block(mbb).cold_path_hint;
         mir_to_cfg[mbb.index()] = Some(cbb);
     }
 
     let mir_preds = body.predecessors();
     let mir_idom = compute_body_idom(body, &mir_rpo, &mir_preds);
-    let (live_in, live_words) = compute_ssa_live_in(body, &needs_slot, &mir_rpo);
+    let (live_in, live_words) = compute_ssa_live_in(body, &statements, &needs_slot, &mir_rpo);
 
     // Join blocks (in-degree >= 2) get block params for each live-in SSA local.
     let mut block_param_locals: Vec<Vec<LocalId>> = vec![Vec::new(); func.blocks.len()];
@@ -330,6 +332,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         src_cfg: BlockId,
         mir_block: BodyBlockId,
     }
+    let mut expectations = HashMap::default();
     let mut pending_terms: Vec<PendingTerm> = Vec::new();
 
     for &mbb in &mir_rpo {
@@ -360,12 +363,14 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             env: &mut env,
             unique_counter: &mut unique_counter,
             frozen_counter: &mut frozen_counter,
+            expectations: &mut expectations,
             field_unique_domains: &mut field_unique_domains,
             usize_ty,
             unit_ty,
         };
 
-        for stmt in body.block_statements(mbb) {
+        let range = &body.block(mbb).statements;
+        for stmt in &statements[range.start as usize..range.end as usize] {
             ctx.lower_statement(stmt)?;
         }
 
@@ -553,6 +558,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         env: &mut env,
                         unique_counter: &mut unique_counter,
                         frozen_counter: &mut frozen_counter,
+                        expectations: &mut expectations,
                         field_unique_domains: &mut field_unique_domains,
                         usize_ty,
                         unit_ty,
@@ -673,6 +679,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         env: &mut env,
                         unique_counter: &mut unique_counter,
                         frozen_counter: &mut frozen_counter,
+                        expectations: &mut expectations,
                         field_unique_domains: &mut field_unique_domains,
                         usize_ty,
                         unit_ty,
@@ -752,6 +759,24 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         func.blocks[pt.src_cfg.index()].term = term;
     }
 
+    apply_branch_expectations(&mut func, &expectations);
+    if body.callee_hints.values().any(|hint| hint.cold) {
+        let cold: Vec<_> = func
+            .callees
+            .iter()
+            .map(|c| {
+                body.callee_hints
+                    .get(&c.symbol)
+                    .is_some_and(|hint| hint.cold)
+            })
+            .collect();
+        for block in &mut func.blocks {
+            block.cold_path_hint |= block.insts.iter().any(|&v| {
+                let inst = func.inst_table.get(v);
+                !inst.is_dead() && inst.op == Opcode::Call && cold[inst.aux as usize]
+            });
+        }
+    }
     func.analyze_cfg_and_escapes();
     func.recompute_uses();
 
@@ -937,6 +962,7 @@ fn emit_undef_or_zero(func: &mut Function, bb: BlockId, ty: TyId) -> ValueId {
 }
 
 struct BlockLowerCtx<'a> {
+    expectations: &'a mut HashMap<ValueId, bool>,
     pub(super) body: &'a Body,
     pub(super) func: &'a mut Function,
     pub(super) bb: BlockId,
@@ -950,3 +976,54 @@ struct BlockLowerCtx<'a> {
     pub(super) unit_ty: TyId,
 }
 
+
+
+impl BlockLowerCtx<'_> {
+    fn expect_bool(&mut self, input: ValueId, expected: bool) -> ValueId {
+        // Give the hint its own SSA use: two hints on the same input may disagree.
+        let value = self.func.append_inst(self.bb,
+            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, input.0, 0),
+            self.func.ty(input), self.func.fact(input));
+        self.expectations.insert(value, expected);
+        value
+    }
+}
+
+fn apply_branch_expectations(func: &mut Function, expectations: &HashMap<ValueId, bool>) {
+    if expectations.is_empty() { return; }
+    let preds = func.predecessors();
+    for bi in 0..func.blocks.len() {
+        let Terminator::Branch { cond: mut value, then_target, else_target } = func.blocks[bi].term
+            else { continue };
+        let mut inverted = false;
+        for _ in 0..16 {
+            if let Some(&expected) = expectations.get(&value) {
+                let rare = if expected ^ inverted { else_target } else { then_target }.block;
+                if rare != BlockId(0) && preds[rare.index()].len() == 1 {
+                    func.blocks[rare.index()].cold_path_hint = true;
+                }
+                break;
+            }
+            let rec = func.inst(value);
+            match rec.op {
+                Opcode::Copy => value = ValueId(rec.a),
+                Opcode::UnaryOp if rec.aux == encode_unop(UnaryOp::Not) => {
+                    inverted = !inverted;
+                    value = ValueId(rec.a);
+                }
+                Opcode::BlockParam if preds[rec.a as usize].len() == 1 => {
+                    let mut arg = None;
+                    let parent = preds[rec.a as usize][0];
+                    func.blocks[parent.index()].term.for_each_target(|edge| {
+                        if edge.block.0 == rec.a {
+                            arg = func.edge_arg_slice(edge.args).get(rec.aux as usize).copied();
+                        }
+                    });
+                    let Some(next) = arg else { break };
+                    value = next;
+                }
+                _ => break,
+            }
+        }
+    }
+}

@@ -345,6 +345,8 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         let new_bb = output.new_block();
         output.blocks[new_bb.index()].loop_depth = input_ref.blocks[old_bb.index()].loop_depth;
         output.blocks[new_bb.index()].is_cold = input_ref.blocks[old_bb.index()].is_cold;
+        output.blocks[new_bb.index()].cold_path_hint =
+            input_ref.blocks[old_bb.index()].cold_path_hint;
         output.blocks[new_bb.index()].required_features =
             input_ref.blocks[old_bb.index()].required_features;
         output.blocks[new_bb.index()].is_feature_guard =
@@ -442,6 +444,7 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         out.recompute_uses();
     } else {
         out.has_loops = input_ref.has_loops;
+        out.single_natural_loop = input_ref.single_natural_loop;
         out.recompute_uses();
     }
     (out, ctx.changed)

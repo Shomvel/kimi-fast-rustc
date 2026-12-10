@@ -286,14 +286,11 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     }
 
     let mut ordered_blocks: Vec<BlockId> = Vec::with_capacity(rpo.len());
-    for &bb in &rpo {
-        if !func.blocks[bb.index()].is_cold {
-            ordered_blocks.push(bb);
-        }
-    }
-    for &bb in &rpo {
-        if func.blocks[bb.index()].is_cold {
-            ordered_blocks.push(bb);
+    // ABI parameter binding belongs to entry, even for a cold function.
+    if let Some((&entry, rest)) = rpo.split_first() {
+        ordered_blocks.push(entry);
+        for cold in [false, true] {
+            ordered_blocks.extend(rest.iter().copied().filter(|bb| func.blocks[bb.index()].infrequent() == cold));
         }
     }
 

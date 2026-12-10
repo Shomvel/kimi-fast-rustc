@@ -1,0 +1,3312 @@
+{
+ "semver": {
+  "parse": [
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19366394
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19209229
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19052434
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19291081
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19150070
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19269960
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19355068
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19156421
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19389028
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19687767
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19297001
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19302559
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19288598
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19209419
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19302839
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19136690
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19163852
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19307117
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19212303
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19311273
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19101577
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19415318
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19324843
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19110310
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19205413
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19230061
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19169309
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19345744
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19153796
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19657862
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19050412
+    },
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19450721
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 20655037
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19124512
+    }
+   },
+   {
+    "semantic": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19342658
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19109790
+    }
+   }
+  ],
+  "req": [
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47745266
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48628100
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47590355
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 49066938
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48238315
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47767621
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47767970
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47950835
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47693800
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 49698384
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47902652
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47351416
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 49143583
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47475503
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48368401
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47396584
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47483284
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48803203
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48074641
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 49362711
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 50161909
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 51858481
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 50079495
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47468352
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48518245
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47831647
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47919989
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48180290
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48219318
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48962731
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48504396
+    },
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 49191334
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 49307128
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47675363
+    }
+   },
+   {
+    "semantic": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48036624
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47176083
+    }
+   }
+  ],
+  "identifier": [
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 45243858
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36431320
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36541135
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44804690
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36768366
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44941284
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44863438
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36641766
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44843367
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36781556
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44896597
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36638301
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44824689
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36576628
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44884980
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36509949
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36596598
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44832121
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36540385
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44789817
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36580424
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 45037590
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44949807
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36522446
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36615818
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 45057218
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36547545
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44803568
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36668617
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 45069106
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36600875
+    },
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44904780
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44848525
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36437800
+    }
+   },
+   {
+    "semantic": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44865020
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36436568
+    }
+   }
+  ]
+ },
+ "base64": {
+  "encode": [
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17558195
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17470844
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17482192
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17592837
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17575491
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17511525
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17598574
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17517224
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17508460
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17542291
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17569953
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17523201
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17546938
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17507609
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17508800
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17587938
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17548811
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17596493
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17597374
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17518305
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17539086
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17542211
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17540348
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17515291
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17493917
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17562230
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17546667
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17489863
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17603452
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17554069
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17552948
+    },
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17513708
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17520639
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17565446
+    }
+   },
+   {
+    "semantic": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17490804
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17545326
+    }
+   }
+  ],
+  "decode": [
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27226865
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27209059
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27124752
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 28150279
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27846865
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27260296
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27140366
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27374627
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27283349
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27201719
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27201236
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27168677
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27110281
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27143521
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27126435
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27343611
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27203390
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27159315
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27511994
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27207596
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27283149
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27175998
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27211843
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27107336
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27278534
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27186666
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27251733
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27266456
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27378282
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27669949
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27138332
+    },
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27135769
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27131422
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27172495
+    }
+   },
+   {
+    "semantic": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27314637
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27316350
+    }
+   }
+  ],
+  "short": [
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27678853
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27904510
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 28238703
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27683500
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27735599
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27617311
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27685945
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27785964
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27611502
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27896961
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27818462
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27667646
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 29405810
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27919553
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27621397
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27698422
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27713434
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27677821
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27789267
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27595349
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27676970
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27749869
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27689779
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27702089
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27697160
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27622338
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27706525
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27787056
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27702830
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27686444
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27738512
+    },
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27901366
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27839444
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27669008
+    }
+   },
+   {
+    "semantic": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27574686
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27660775
+    }
+   }
+  ]
+ },
+ "unicode-segmentation": {
+  "graphemes-mixed": [
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 18098495
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17654439
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17714369
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17666087
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17803923
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17857613
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17703031
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17735460
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17712025
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17776442
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17729872
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17664344
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17774310
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17820237
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17752125
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 18091204
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17713256
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17626156
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17695029
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17759547
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17684104
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17586097
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17734198
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17761198
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17680187
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17680229
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17789411
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17796983
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17777023
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 18411493
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17759617
+    },
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17656573
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17695511
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17727638
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17724785
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17931905
+    }
+   }
+  ],
+  "graphemes-ascii": [
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27873254
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28342618
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28384410
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 29772611
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28383510
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27899643
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27846533
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28330138
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27889339
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 29506572
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27862558
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28407454
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27917220
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28346334
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27842197
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28347144
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28478210
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28027717
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28350450
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 29783347
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28353394
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27898863
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27936429
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28400615
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28450860
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28409238
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28387185
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27857990
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28496798
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27927626
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28442046
+    },
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27901377
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27873034
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28334936
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27890621
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28311722
+    }
+   }
+  ],
+  "graphemes-rev": [
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35461417
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35646494
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35627776
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35395718
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35585352
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35434056
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35990191
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35915567
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35537572
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35997079
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35430701
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35729609
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35383450
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35744352
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35371892
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35609518
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35817721
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35395578
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35862529
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35419995
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35641557
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35428778
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35382899
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35635058
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35646655
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35479503
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35588146
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35481919
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35725722
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35443710
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35716358
+    },
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35474095
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35519263
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35682157
+    }
+   },
+   {
+    "semantic": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35394797
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35692743
+    }
+   }
+  ]
+ },
+ "humantime": {
+  "dur-parse": [
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 186572120
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190657593
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191211321
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187341182
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190663351
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 186705179
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 186534252
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190161909
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187443205
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190617111
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187455524
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 192704621
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187031068
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191815979
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187217907
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190984092
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191358613
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 186796315
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190332094
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 186964798
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190419316
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187043517
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187710846
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190978804
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191428238
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 186195526
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190477493
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187731837
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190486417
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187419390
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191045003
+    },
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187779649
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 187013901
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 189992386
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 186586772
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191122479
+    }
+   }
+  ],
+  "dur-format": [
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25250164
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24353340
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24238596
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24781520
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24238536
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24846808
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25370233
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24279157
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25005727
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24136834
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24680551
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24219349
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24959467
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24231586
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24989753
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24331036
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24284176
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24898045
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24182022
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25056713
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24298146
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24965295
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24937455
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24231237
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24268381
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24919949
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24275122
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25185837
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24240941
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24968091
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24813830
+    },
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25219417
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25135551
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24197195
+    }
+   },
+   {
+    "semantic": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24986628
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24326490
+    }
+   }
+  ],
+  "ts-parse": [
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66934787
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94546588
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94186950
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66285754
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94037185
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66419284
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 68011680
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94113550
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66160807
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93981793
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66386674
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94571225
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 68368845
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94714821
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66407496
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94242193
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94178147
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66319855
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94037707
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66399504
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94216995
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66067777
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 67128248
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94136454
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94308903
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 67427294
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93963345
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66321208
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94031347
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66594757
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94237606
+    },
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66363451
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66351463
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94140259
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66412985
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94226279
+    }
+   }
+  ],
+  "ts-format": [
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29379061
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29193133
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29340002
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29411380
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29600072
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29243668
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29352471
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29188425
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29256297
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29164610
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29367233
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29172381
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29218840
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29188957
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29347493
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29294414
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29141935
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29285942
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29152071
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29196067
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29343638
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29181174
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29212732
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29221585
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29226593
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29314684
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29302668
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29280262
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29189948
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29197840
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29221745
+    },
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29229977
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29212731
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29217028
+    }
+   },
+   {
+    "semantic": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29328356
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29305621
+    }
+   }
+  ]
+ }
+}

@@ -17,7 +17,7 @@ use crate::ir::Function;
 ///   `heap2stack`, `rotate`, `bce`, `licm`, `promote`, `runroll`, `unroll`, `memcpyopt`,
 ///   `straight_line_dse`, `endian_combine`, `store_merge`, `legalize`, `shrink_wrap`).
 /// - `KFRC_PRINT_AFTER=<pass>`: print dumped IR to stderr right after the named pass.
-/// - `KFRC_FN_ALIGN=16|32|64`: function entry alignment in ELF `.text` (default `16`).
+/// - `KFRC_FN_ALIGN=16|32|64`: override loop/SIMD entry alignment (default: 64 B for hot or SIMD functions, 32 B for other loops).
 /// - `KFRC_INLINE_ORDINARY`, `KFRC_INLINE_HOT`, `KFRC_INLINE_HOT_TOTAL`,
 ///   `KFRC_INLINE_ORD_TOTAL`, `KFRC_INLINE_STATS=1`: inliner cost budgets & telemetry.
 #[derive(Debug)]
@@ -27,6 +27,7 @@ pub struct PassEnv {
     pub disabled: HashSet<String>,
     pub print_after: Option<String>,
     pub fn_align: u64,
+    pub hot_simd_align: u64,
     pub inline_ordinary: u32,
     pub inline_hot: u32,
     pub inline_hot_total: u32,
@@ -71,15 +72,15 @@ impl PassEnv {
             let fn_align = std::env::var("KFRC_FN_ALIGN")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
-                .filter(|&a| a.is_power_of_two() && (16..=64).contains(&a))
-                .unwrap_or(32);
+                .filter(|&a| a.is_power_of_two() && (16..=64).contains(&a));
             PassEnv {
                 verify,
                 verify_each_pass,
                 disabled,
                 print_after,
-                fn_align,
-                inline_ordinary: env_u32("KFRC_INLINE_ORDINARY", 8),
+                fn_align: fn_align.unwrap_or(32),
+                hot_simd_align: fn_align.unwrap_or(64),
+                inline_ordinary: env_u32("KFRC_INLINE_ORDINARY", 16),
                 inline_hot: env_u32("KFRC_INLINE_HOT", 68),
                 inline_hot_total: env_u32("KFRC_INLINE_HOT_TOTAL", 360),
                 inline_ord_total: env_u32("KFRC_INLINE_ORD_TOTAL", 64),

@@ -116,13 +116,16 @@ impl<'tcx> Converter<'tcx> {
             }
             "likely" | "unlikely" => {
                 intrinsic_arity(name, &args, 1)?;
-                assign(self, Rvalue::Use(args[0]));
+                assign(self, Rvalue::Expect(args[0], name == "likely"));
             }
             "select_unpredictable" => {
                 intrinsic_arity(name, &args, 3)?;
                 return self.intrinsic_select(&args, destination, target);
             }
-            "cold_path" => intrinsic_arity(name, &args, 0)?,
+            "cold_path" => {
+                intrinsic_arity(name, &args, 0)?;
+                self.builder.mark_cold_path();
+            }
             "unreachable" => return Ok(Terminator::Unreachable),
             "abort" => return Ok(self.intrinsic_libcall("abort", Vec::new(), None, None, unwind)),
             "assume" => {

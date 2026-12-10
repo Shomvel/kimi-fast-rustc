@@ -1,0 +1,3312 @@
+{
+ "semver": {
+  "parse": [
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19194629
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19275351
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 22394755
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 23191909
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19138245
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19491675
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19151334
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 25469031
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 22509467
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19432957
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19579818
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19151715
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 21538733
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 20476871
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19011736
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19099788
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 24977514
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 20987156
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19097163
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19112257
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19148950
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 22553994
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19225747
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19033257
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19164485
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 22229998
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19221371
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19629882
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19234669
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19079378
+    }
+   },
+   {
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19220348
+    },
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19132006
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19890292
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19194329
+    }
+   },
+   {
+    "budget": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19118065
+    },
+    "base": {
+     "workload": "parse",
+     "iterations": 400000,
+     "checksum": 9666685,
+     "elapsed_ns": 19110673
+    }
+   }
+  ],
+  "req": [
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42745036
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48025638
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48591095
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42495953
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47232209
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42827900
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42669323
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48098858
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 46383097
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48451186
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 44101197
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 51103509
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42947078
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47499570
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42802622
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47219189
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 49428540
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42635661
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48022183
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 43132276
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 52612952
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42381542
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42918255
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47324898
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48180340
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42571466
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47204397
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42508241
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48304766
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42641932
+    }
+   },
+   {
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47992879
+    },
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 43357843
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 43044074
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 48162793
+    }
+   },
+   {
+    "budget": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 42979447
+    },
+    "base": {
+     "workload": "req",
+     "iterations": 400000,
+     "checksum": 400000,
+     "elapsed_ns": 47291738
+    }
+   }
+  ],
+  "identifier": [
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44919684
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36650876
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36413699
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44869499
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36515182
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44874867
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44870810
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36482532
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44863430
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36461351
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44996139
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36702283
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 45042008
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36420570
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44786635
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36524545
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36509503
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44867667
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36485328
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 45307174
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36851906
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44825713
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44921036
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36422201
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36481201
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44785192
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36426639
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44858923
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36519898
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 45221296
+    }
+   },
+   {
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36468242
+    },
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44866604
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44935017
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 36666848
+    }
+   },
+   {
+    "budget": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 44897340
+    },
+    "base": {
+     "workload": "identifier",
+     "iterations": 30000,
+     "checksum": 30750000,
+     "elapsed_ns": 37210032
+    }
+   }
+  ]
+ },
+ "base64": {
+  "encode": [
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17534423
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17503787
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17510897
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17488634
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17527322
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17563826
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17461813
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17492980
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17514021
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17509726
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17532410
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17456666
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17502695
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17494042
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17454082
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17580291
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17527442
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17519129
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17555433
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17471949
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17510156
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17539510
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17483606
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17504868
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17510146
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17590425
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17526280
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17509123
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17524317
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17500652
+    }
+   },
+   {
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17484417
+    },
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17555074
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17538518
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17550877
+    }
+   },
+   {
+    "budget": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17556274
+    },
+    "base": {
+     "workload": "encode",
+     "iterations": 10000,
+     "checksum": 55493921,
+     "elapsed_ns": 17540101
+    }
+   }
+  ],
+  "decode": [
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27215808
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27142518
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27300685
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27103190
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27108166
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27198353
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27207586
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27207035
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27191542
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27244050
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27416829
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27339584
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27177751
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27235237
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27246114
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27421526
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27242939
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27292153
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27231512
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27196539
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27354906
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27151692
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27246915
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27134186
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27224922
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27260305
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27269197
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27347085
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27284441
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27130881
+    }
+   },
+   {
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27110560
+    },
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27249950
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27158973
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27161507
+    }
+   },
+   {
+    "budget": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27267324
+    },
+    "base": {
+     "workload": "decode",
+     "iterations": 10000,
+     "checksum": 42229339,
+     "elapsed_ns": 27131151
+    }
+   }
+  ],
+  "short": [
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27651381
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 28727553
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27693524
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 28066443
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27632442
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27692822
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27586714
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27712032
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 28101755
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27870218
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27701536
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27661366
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27569007
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27791289
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27714406
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27903318
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27670580
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27677079
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27794254
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27523680
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27936447
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27607354
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27596238
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27875948
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 28851949
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27781886
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27611701
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27587925
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27649958
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 28968635
+    }
+   },
+   {
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27596399
+    },
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27732062
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27705211
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27720134
+    }
+   },
+   {
+    "budget": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27633664
+    },
+    "base": {
+     "workload": "short",
+     "iterations": 200000,
+     "checksum": 55990625,
+     "elapsed_ns": 27663109
+    }
+   }
+  ]
+ },
+ "unicode-segmentation": {
+  "graphemes-mixed": [
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 18323194
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17816936
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 18124517
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17678949
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17804358
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17632859
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17851437
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17727302
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17882945
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17942844
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 18110736
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17651146
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17661162
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17669925
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17761963
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17750546
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17646419
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17670787
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17664847
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17663645
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 18142534
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17633341
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17658658
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17705018
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17711859
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17644857
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17707843
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17695423
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17757267
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17665307
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17756205
+    },
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17666730
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17681293
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17786049
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17670125
+    },
+    "base": {
+     "workload": "graphemes-mixed",
+     "iterations": 200,
+     "checksum": 4502913975839704316,
+     "elapsed_ns": 17708563
+    }
+   }
+  ],
+  "graphemes-ascii": [
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27906643
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28493342
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28337188
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27872061
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28297740
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27827133
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28534946
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28432231
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27883208
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28695636
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27907835
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28344428
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 29409585
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28957969
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27888465
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28524209
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28369236
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27928435
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28380043
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27841756
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28551850
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27891951
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 29335294
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28489746
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28341916
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27875516
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28377969
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27880104
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28366072
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27876989
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28424188
+    },
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27858592
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27921094
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28382225
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 27899473
+    },
+    "base": {
+     "workload": "graphemes-ascii",
+     "iterations": 200,
+     "checksum": 18227791836399012924,
+     "elapsed_ns": 28686470
+    }
+   }
+  ],
+  "graphemes-rev": [
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35548524
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35661543
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35831326
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35417798
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35684577
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35426450
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35404167
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35608844
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35177167
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35594551
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35327702
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35512638
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35701272
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35680500
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35427772
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35603104
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35647140
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35338819
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35669944
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35148093
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35794993
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35393761
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35415575
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35842424
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35780671
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35352650
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35688543
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35323737
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35761252
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35444087
+    }
+   },
+   {
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35619629
+    },
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 36519338
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35514963
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35735953
+    }
+   },
+   {
+    "budget": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35437686
+    },
+    "base": {
+     "workload": "graphemes-rev",
+     "iterations": 400,
+     "checksum": 12754887892209847992,
+     "elapsed_ns": 35730716
+    }
+   }
+  ]
+ },
+ "humantime": {
+  "dur-parse": [
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 152652253
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191562252
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 192170151
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151060137
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190601422
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 152455327
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151373235
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190370076
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151586865
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 189661043
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151550271
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190934951
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151773695
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190204397
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 153308666
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190701262
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 192038085
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 152230270
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190664958
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151794567
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190601923
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151704703
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 152092133
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 189980622
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190409615
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 152023881
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190899208
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151879104
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190732268
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151371694
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191416333
+    },
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 151183232
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 152739303
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 190462103
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 152674385
+    },
+    "base": {
+     "workload": "dur-parse",
+     "iterations": 500000,
+     "checksum": 9931678550000,
+     "elapsed_ns": 191537595
+    }
+   }
+  ],
+  "dur-format": [
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24922131
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24382512
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24350335
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24920780
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24156474
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24903684
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24942893
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24137736
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25237915
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24198097
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24901059
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24184887
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24953099
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24153519
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24941340
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24225768
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24215343
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24947729
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24283866
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24986048
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24265187
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25169622
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 25005657
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24371587
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24223073
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24668020
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24247080
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24961992
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24187170
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24961871
+    }
+   },
+   {
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24271487
+    },
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24943634
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24972346
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24205407
+    }
+   },
+   {
+    "budget": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24936693
+    },
+    "base": {
+     "workload": "dur-format",
+     "iterations": 100000,
+     "checksum": 9619162,
+     "elapsed_ns": 24205708
+    }
+   }
+  ],
+  "ts-parse": [
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66587569
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93895475
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93613702
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 67155179
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93993352
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66577605
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66683073
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93927995
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66817134
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93958109
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66687549
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93877298
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66699117
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93546703
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66645156
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93546043
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93925581
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66429493
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93489488
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66572688
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93823027
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66641130
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66638696
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93847484
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93933813
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66765937
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93843057
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66749802
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93881926
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66651325
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 94395585
+    },
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66739177
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 66518997
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93879392
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 73093688
+    },
+    "base": {
+     "workload": "ts-parse",
+     "iterations": 1000000,
+     "checksum": 10339638455182523344,
+     "elapsed_ns": 93776007
+    }
+   }
+  ],
+  "ts-format": [
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29335995
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29205859
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29749224
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29245739
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29379150
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29622083
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29422925
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29217757
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29300943
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29364076
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29245358
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29185119
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29320842
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29162936
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29273271
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29184088
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29450697
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29367463
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29434703
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29332009
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29203537
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29355054
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29357727
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29319160
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29182574
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29327132
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29148734
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29324949
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29201984
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29330447
+    }
+   },
+   {
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29170496
+    },
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29358138
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29299169
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29311257
+    }
+   },
+   {
+    "budget": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29713902
+    },
+    "base": {
+     "workload": "ts-format",
+     "iterations": 400000,
+     "checksum": 32966122,
+     "elapsed_ns": 29205049
+    }
+   }
+  ]
+ }
+}

@@ -35,6 +35,8 @@ pub enum LoopProfile {
     None,
     /// Compact single/small loop (e.g. `memchr` SSE2 kernel, `udivmod` tiny loop).
     SingleSmallLoop { body_insts: u16, is_simd: bool },
+    /// Multiple headers, but a small total body; never eligible as a single loop.
+    CompactLoopRegion { body_insts: u16 },
     /// Multiple loops or large loop body.
     MultiOrLargeLoop,
 }
@@ -127,6 +129,10 @@ pub struct FunctionSummary {
     pub symbol: String,
     pub live_insts: u32,
     pub hot_insts: u32,
+    /// Estimated emitted scalar instructions before call-site simplification.
+    /// Independent of latency: e.g. a divide occupies one instruction.
+    pub emitted_hot: u32,
+    pub emitted_cold: u32,
     /// Machine-weighted residual work units for hot (non-cold) blocks (`NetBenefitInliner`).
     pub residual_hot_cost: u32,
     /// Machine-weighted residual work units for cold blocks (weighted by alpha=0.25 at callsites).
@@ -443,12 +449,14 @@ impl FunctionSummary {
         let mut cold_insts = 0u32;
         let mut residual_hot_cost = 0u32;
         let mut residual_cold_cost = 0u32;
+        let mut structural_cold_cost = 0u32;
         let mut param_const_discount = [0u16; 8];
         let mut param_sroa_discount = [0u16; 8];
         let mut param_devirt_discount = [0u16; 8];
-        let mut loop_block_count = 0u32;
+        let mut emitted = [0u32; 2];
         let mut loop_body_insts = 0u32;
         let mut loop_has_simd = false;
+        let mut loop_blocks = 0usize;
         let mut param_derived = vec![false; func.num_insts()];
         let mut param_derived_mask: Vec<u8> = vec![0u8; func.num_insts()];
         for (pi, &p) in func.param_values.iter().enumerate() {
@@ -491,8 +499,17 @@ impl FunctionSummary {
         let mut switches_on_param = false;
 
         for block in &func.blocks {
-            if block.loop_depth > 0 && !block.is_cold {
-                loop_block_count += 1;
+            // Count dispatch separately; gotos can fall through after layout.
+            let branch_insts = match &block.term {
+                Terminator::Branch { .. } => 1,
+                Terminator::Switch { cases, .. } => cases.len().min(4) as u32,
+                _ => 0,
+            };
+            let count = &mut emitted[usize::from(block.infrequent())];
+            *count += branch_insts;
+            if block.loop_depth > 0 && !block.infrequent() {
+                loop_blocks += 1;
+                loop_body_insts += branch_insts;
             }
             for &v in &block.insts {
                 let rec = func.inst(v);
@@ -563,24 +580,33 @@ impl FunctionSummary {
                     Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => 1,
                     _ => 1,
                 };
+                let emitted_insts = match rec.op {
+                    Opcode::BinOp => 1,
+                    Opcode::Call | Opcode::CallIndirect => 1 + rec.b.min(6) / 2,
+                    _ => res_cost,
+                };
+                *count = count.saturating_add(emitted_insts);
                 if block.is_cold {
                     if !is_free {
                         cold_insts += 1;
                     }
-                    residual_cold_cost = residual_cold_cost.saturating_add(res_cost);
+                    structural_cold_cost = structural_cold_cost.saturating_add(res_cost);
                 } else {
                     if !is_free {
                         hot_insts += 1;
                     }
-                    residual_hot_cost = residual_hot_cost.saturating_add(res_cost);
+
                     if block.loop_depth > 0 {
-                        if !is_free {
-                            loop_body_insts += 1;
-                        }
+                        if !block.infrequent() { loop_body_insts += emitted_insts; }
                         if matches!(rec.op, Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3) {
                             loop_has_simd = true;
                         }
                     }
+                }
+                if block.infrequent() {
+                    residual_cold_cost = residual_cold_cost.saturating_add(res_cost);
+                } else {
+                    residual_hot_cost = residual_hot_cost.saturating_add(res_cost);
                 }
                 // Accumulate per-parameter SROA & devirt & const-divisor discounts!
                 if !block.is_cold {
@@ -804,11 +830,13 @@ impl FunctionSummary {
 
         let loop_profile = if !func.has_loops {
             LoopProfile::None
-        } else if loop_block_count <= 6 && loop_body_insts <= 48 {
+        } else if func.single_natural_loop && loop_body_insts <= 48 {
             LoopProfile::SingleSmallLoop {
                 body_insts: loop_body_insts as u16,
                 is_simd: loop_has_simd,
             }
+        } else if !func.single_natural_loop && (1..=6).contains(&loop_blocks) && loop_body_insts <= 48 {
+            LoopProfile::CompactLoopRegion { body_insts: loop_body_insts as u16 }
         } else {
             LoopProfile::MultiOrLargeLoop
         };
@@ -833,11 +861,13 @@ impl FunctionSummary {
 
         let is_cold_heavy_slowpath = (cold_insts > 0 && hot_insts == 0)
             || (residual_cold_cost >= 24 && residual_cold_cost > residual_hot_cost.saturating_mul(2))
-            || (residual_cold_cost >= 48 && live_insts > 40);
+            || (structural_cold_cost >= 48 && live_insts > 40);
         let mut summary = Self {
             symbol: func.symbol.clone(),
             live_insts,
             hot_insts,
+            emitted_hot: emitted[0],
+            emitted_cold: emitted[1],
             residual_hot_cost,
             residual_cold_cost,
             sret_bytes,

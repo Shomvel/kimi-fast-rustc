@@ -1205,7 +1205,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 Some(kfrc_body::DataObject {
                     symbol: desc_sym,
                     binding: kfrc_body::DataBinding::Local,
-                    bytes,
+                    bytes: bytes.into(),
                     align: 8,
                     writable: false,
                     thread_local: false,

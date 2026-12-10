@@ -1,0 +1,1 @@
+Run `bash run.sh OUTPUT /absolute/path/to/librustc_codegen_kfrc.so` on x86-64 Linux with the matching rustc toolchain. The Rust library loads a field of a static table, follows a pointer stored in that table, and observes a write through a possibly aliasing table entry. The independent C driver checks all 9,216 individual results before comparing the LLVM and KFRC checksums.

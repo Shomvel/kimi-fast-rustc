@@ -541,21 +541,21 @@ mod bss_tests {
         let data = vec![
             DataObject {
                 symbol: "zero_mut".into(),
-                bytes: vec![0; 4096],
+                bytes: vec![0; 4096].into(),
                 align: 16,
                 writable: true,
                 ..Default::default()
             },
             DataObject {
                 symbol: "nonzero_mut".into(),
-                bytes: vec![1, 0, 0, 0],
+                bytes: vec![1, 0, 0, 0].into(),
                 align: 4,
                 writable: true,
                 ..Default::default()
             },
             DataObject {
                 symbol: "zero_ro".into(),
-                bytes: vec![0; 64],
+                bytes: vec![0; 64].into(),
                 align: 8,
                 writable: false,
                 ..Default::default()
@@ -620,7 +620,7 @@ mod bss_tests {
         };
         let d1 = DataObject {
             symbol: "ro_unnamed_1".into(),
-            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
             align: 4,
             writable: false,
             unnamed_address: true,
@@ -628,7 +628,7 @@ mod bss_tests {
         };
         let d2 = DataObject {
             symbol: "ro_unnamed_2".into(),
-            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
             align: 8,
             writable: false,
             unnamed_address: true,
@@ -636,7 +636,7 @@ mod bss_tests {
         };
         let d3 = DataObject {
             symbol: "ro_named".into(),
-            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            bytes: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
             align: 8,
             writable: false,
             unnamed_address: false,

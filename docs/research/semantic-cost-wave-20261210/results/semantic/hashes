@@ -1,0 +1,3 @@
+4169d82cd2c6a58f212d0c6873b9ac417b2d33d751c93dab57d07af333067edd  semantic/librustc_codegen_kfrc.so
+b4b2d9506d1041ea453b4caa6947bdbcf5601184f89e301a6aef069acec95102  base/librustc_codegen_kfrc.so
+db5f6f53a395ac0cf91ccb16bed3591517f6e27f6543fe5372fde91b6d9b72ef  /tmp/semantic.patch
