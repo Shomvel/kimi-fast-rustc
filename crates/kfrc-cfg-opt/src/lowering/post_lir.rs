@@ -605,6 +605,9 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
 /// Run the full 3-step L2 `post_lir` sequence on unsealed L-IR `func`.
 pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Step 1: RPO copy/pack/i128 constant & identity cleanup + shared dead-slot DSE + linear DCE.
+    if optimize {
+        super::guarded_args::fold(func);
+    }
     let term_folded = lir_cleanup(func);
 
     // Step 1.5 (C3): Erase non-single-block `StorageLive`/`StorageDead` markers before CFG layout
