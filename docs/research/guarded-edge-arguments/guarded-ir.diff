@@ -1,0 +1,92 @@
+--- before.lir
+
++++ after.lir
+
+@@ -61,7 +61,7 @@
+
+     v46: u8 = const 0  ; fact=Const(0)  ; uses=43
+     v47: u64 = ExtractWord(aux=0, a=2, b=0)  ; uses=1
+     v48: () = StorageLive(aux=1, a=0, b=0)  ; uses=0
+-    v49: usize = ExtractWord(aux=1, a=3, b=0)  ; fact=UnsignedRange { min: 0, max: 9223372036854775807 }  ; uses=0
++    v49: usize = ExtractWord(aux=1, a=3, b=0)  ; fact=UnsignedRange { min: 0, max: 9223372036854775807 }  ; uses=5
+     v50: addr(t#a57dab797dff9292-2174359ef8052c03) = slot_addr s1  ; fact=UnsignedRange { min: 8, max: 18446744073709551608 }  ; uses=6
+     v51: addr(t#a57dab797dff9292-2174359ef8052c03) = call @_RNvNtNtNtCs2gPXRUVJHRq_6base646engine15general_purpose6decode18complete_quads_len(v50, v1, v47, v49, v4)  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=0
+     v52: usize = const 16  ; fact=Const(16)  ; uses=1
+@@ -85,14 +85,14 @@
+
+     v68: usize = binop.BitAnd v57, v67  ; fact=UnsignedRange { min: 0, max: 31 }  ; uses=2
+     v69: usize = binop.Sub v57, v68  ; fact=UnsignedRange { min: 0, max: 18446744073709551584 }  ; uses=9
+     v70: &t#3d5d23f119102832-ead02b0ee3987b3f = const &.Lkfrc_1a75627b77da3786__RNvNtNtNtCs2gPXRUVJHRq_6base646engine15general_purpose6decode13decode_helper_alloc387+0  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=1
+-    v71: usize = ExtractWord(aux=1, a=1, b=0)  ; fact=UnsignedRange { min: 0, max: 9223372036854775807 }  ; uses=0
++    v71: usize = ExtractWord(aux=1, a=1, b=0)  ; fact=UnsignedRange { min: 0, max: 9223372036854775807 }  ; uses=4
+     v72: bool = binop.Le v69, v71  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+     br v72 ? bb3 : bb2
+   bb2(): ; depth=0 cold=true esc_in=0x2/0x0
+     v73: ! = call @_ZN4core5slice5index16slice_index_fail17hf1918ccaba3e9ba3E(v43, v69, v71, v70)  ; uses=0
+     trap(AssertFailed)
+   bb3(): ; depth=0 cold=false esc_in=0x2/0x0
+-    v74: *const () = ExtractWord(aux=0, a=1, b=0)  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=0
++    v74: *const () = ExtractWord(aux=0, a=1, b=0)  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=1
+     v75: *const u8 = cast.PtrToPtr v74  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=2
+     v76: usize = binop.BitAnd v69, v67  ; fact=UnsignedRange { min: 0, max: 31 }  ; uses=1
+     v77: usize = binop.Sub v69, v76  ; uses=1
+@@ -101,7 +101,7 @@
+
+     v80: usize = const 5  ; fact=Const(5)  ; uses=2
+     v81: usize = const 24  ; fact=Const(24)  ; uses=3
+     v82: &t#3d5d23f119102832-ead02b0ee3987b3f = const &.Lkfrc_1a75627b77da3786__RNvNtNtNtCs2gPXRUVJHRq_6base646engine15general_purpose6decode13decode_helper_alloc389+0  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=1
+-    v83: *const () = ExtractWord(aux=0, a=3, b=0)  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=0
++    v83: *const () = ExtractWord(aux=0, a=3, b=0)  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=1
+     v84: *mut u8 = cast.PtrToPtr v83  ; fact=UnsignedRange { min: 1, max: 18446744073709551615 }  ; uses=2
+     v85: usize = const 8  ; fact=Const(8)  ; uses=1
+     v86: u64 = const 6  ; fact=Const(6)  ; uses=3
+@@ -416,7 +416,7 @@
+
+     v359: u64 = binop.Shr v17, v277  ; fact=UnsignedRange { min: 0, max: 255 }  ; uses=1
+     v360: u8 = cast.IntToInt v359  ; fact=UnsignedRange { min: 0, max: 255 }  ; uses=1
+     v361: isize = binop.Ne v13, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+-    br v361 ? bb24(v13, v354, v356, v358, v360) : bb24(v107, v43, v45, v44, v46)
++    goto bb24(v13, v354, v356, v358, v360)
+   bb24(v18: u8, v19: u64, v20: u32, v21: u16, v22: u8): ; depth=1 cold=false esc_in=0x20100004020002/0x2
+     v362: isize = binop.Ne v18, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+     br v362 ? bb25 : bb10(v282, v283, v284)
+@@ -651,7 +651,7 @@
+
+     v546: u16 = load.+13 v89 [local(2)]  ; fact=UnsignedRange { min: 0, max: 65535 }  ; uses=1
+     v547: u8 = load.+15 v89 [local(2)]  ; fact=UnsignedRange { min: 0, max: 255 }  ; uses=1
+     v548: isize = binop.Ne v543, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+-    br v548 ? bb51(v543, v544, v545, v546, v547) : bb51(v107, v43, v45, v44, v46)
++    goto bb51(v543, v544, v545, v546, v547)
+   bb51(v23: u8, v24: u64, v25: u32, v26: u16, v27: u8): ; depth=1 cold=false esc_in=0x20100004000002/0x2
+     v549: () = StorageDead(aux=2, a=0, b=0)  ; uses=0
+     v550: isize = binop.Ne v23, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+@@ -862,7 +862,7 @@
+
+     v718: u16 = load.+13 v134 [local(3)]  ; fact=UnsignedRange { min: 0, max: 65535 }  ; uses=1
+     v719: u8 = load.+15 v134 [local(3)]  ; fact=UnsignedRange { min: 0, max: 255 }  ; uses=1
+     v720: isize = binop.Ne v715, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+-    br v720 ? bb72(v715, v716, v717, v718, v719) : bb72(v107, v43, v45, v44, v46)
++    goto bb72(v715, v716, v717, v718, v719)
+   bb72(v28: u8, v29: u64, v30: u32, v31: u16, v32: u8): ; depth=1 cold=false esc_in=0x20100004000002/0x2
+     v721: () = StorageDead(aux=3, a=0, b=0)  ; uses=0
+     v722: isize = binop.Ne v28, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+@@ -1061,7 +1061,7 @@
+
+     v878: u16 = load.+13 v161 [local(4)]  ; fact=UnsignedRange { min: 0, max: 65535 }  ; uses=1
+     v879: u8 = load.+15 v161 [local(4)]  ; fact=UnsignedRange { min: 0, max: 255 }  ; uses=1
+     v880: isize = binop.Ne v875, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+-    br v880 ? bb93(v875, v876, v877, v878, v879) : bb93(v107, v43, v45, v44, v46)
++    goto bb93(v875, v876, v877, v878, v879)
+   bb93(v33: u8, v34: u64, v35: u32, v36: u16, v37: u8): ; depth=1 cold=false esc_in=0x20100004000002/0x2
+     v881: () = StorageDead(aux=4, a=0, b=0)  ; uses=0
+     v882: isize = binop.Ne v33, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+@@ -1260,7 +1260,7 @@
+
+     v1038: u16 = load.+13 v198 [local(5)]  ; fact=UnsignedRange { min: 0, max: 65535 }  ; uses=1
+     v1039: u8 = load.+15 v198 [local(5)]  ; fact=UnsignedRange { min: 0, max: 255 }  ; uses=1
+     v1040: isize = binop.Ne v1035, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
+-    br v1040 ? bb114(v1035, v1036, v1037, v1038, v1039) : bb114(v107, v43, v45, v44, v46)
++    goto bb114(v1035, v1036, v1037, v1038, v1039)
+   bb114(v38: u8, v39: u64, v40: u32, v41: u16, v42: u8): ; depth=1 cold=false esc_in=0x20100004000002/0x2
+     v1041: () = StorageDead(aux=5, a=0, b=0)  ; uses=0
+     v1042: isize = binop.Ne v38, v107  ; fact=UnsignedRange { min: 0, max: 1 }  ; uses=1
