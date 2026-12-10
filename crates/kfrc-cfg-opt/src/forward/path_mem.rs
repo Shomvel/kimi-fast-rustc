@@ -681,9 +681,8 @@ pub(super) fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off:
 
 /// A dynamic index changes the offset, not the allocation. Stop at loads:
 /// a pointer fetched from a constant table can point at writable storage.
-pub(super) fn indexed_literal_load(f: &Function, addr: ValueId) -> bool {
-    if f.data_objects.is_empty() || f.inst(addr).op != Opcode::IndexAddr { return false; }
-    let mut base = ValueId(f.inst(addr).a);
+pub(super) fn reads_literal_storage(f: &Function, mut base: ValueId) -> bool {
+    if f.data_objects.is_empty() { return false; }
     for _ in 0..8 {
         let r = f.inst(base);
         let sym = match r.op {
@@ -693,10 +692,17 @@ pub(super) fn indexed_literal_load(f: &Function, addr: ValueId) -> bool {
                 _ => return false,
             },
             Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => { base = ValueId(r.a); continue; }
-            Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => { base = ValueId(r.a); continue; }
+            Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
+                && f.types.size_align(f.ty(base)).is_some_and(|l| l.size == 8)
+                && f.types.size_align(f.ty(ValueId(r.a))).is_some_and(|l| l.size == 8) =>
+            {
+                base = ValueId(r.a);
+                continue;
+            }
             _ => return false,
         };
-        return sym.is_some_and(|name| f.data_objects.iter().any(|obj| obj.symbol == *name && obj.shareable_table()));
+        return sym.is_some_and(|name| f.data_objects.iter().any(|obj| obj.symbol == *name
+            && obj.binding == kfrc_body::DataBinding::Local && !obj.writable && !obj.thread_local));
     }
     false
 }

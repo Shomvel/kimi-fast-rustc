@@ -475,15 +475,16 @@ pub(super) fn reduce_single_inst(
             }
 
             // Test the selected arm's zero-ness without materializing its payload.
-            if is_int_64 && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            if let Some((bits, _)) = int_info && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                let mask = u64::MAX >> (64 - bits);
                 for (value, zero) in [(l, r), (r, l)] {
                     let sel = out.inst(value);
                     if sel.op != Opcode::Select || const_scalar_of(out, zero) != Some(0) { continue; }
                     let cond = ValueId(sel.aux);
                     if out.ty(cond) != ty || !matches!(out.types.shape(ty), TypeShape::Bool) { continue; }
                     let truth = |v: ValueId| match out.fact(v) {
-                        ValueFact::UnsignedRange { min: 1.., .. } => Some(true),
-                        _ => const_scalar_of(out, v).map(|n| n != 0),
+                        ValueFact::UnsignedRange { min: 1.., max } if max <= mask => Some(true),
+                        _ => const_scalar_of(out, v).map(|n| n & mask != 0),
                     };
                     if let (Some(t), Some(e)) = (truth(ValueId(sel.a)), truth(ValueId(sel.b)))
                         && t != e
@@ -2098,7 +2099,7 @@ pub(super) fn reduce_single_inst(
                 }
             }
             let addr_dom = out.value_ptr_alias(addr);
-            let reader_dom = if indexed_literal_load(out, addr) {
+            let reader_dom = if rec.alias == AliasDomain::READONLY_CONST || reads_literal_storage(out, addr) {
                 AliasDomain::READONLY_CONST
             } else if rec.alias.is_none()
                 || addr_dom == AliasDomain::SHARED_UNKNOWN

@@ -221,20 +221,27 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
 
 /// Return the stored operands in memory order only when they cover both words
 /// exactly. Source field order can differ from rustc's physical layout.
-fn aggregate_store_words(func: &Function, value: ValueId) -> Option<[ValueId; 2]> {
+fn aggregate_store_words(func: &Function, value: ValueId, offset: u32,
+                         accesses: &[(u32, u32, TyId)]) -> Option<[ValueId; 2]> {
     let make = func.inst(value);
     if make.op != Opcode::MakeAggregate || make.b != 2 {
         return None;
     }
     let ty = func.ty(value);
-    if func.types.size_align(ty)?.size != 16 {
+    if func.types.size_align(ty)?.size != 16 || func.types.semantic().is_opaque_union(ty) {
         return None;
     }
     let fields = &func.types.aggregate(ty)?.fields;
     let [first, second] = fields.as_slice() else { return None };
-    // Split reference-bearing pairs read through their scalar fields. Plain
-    // integer pairs can already stay packed in registers.
-    if !fields.iter().any(|f| matches!(func.types.shape(f.ty), TypeShape::Reference { .. })) {
+    // For a plain pair keep its packed representation unless there is a scalar
+    // consumer of each physical word. Width alone does not prove field layout.
+    if !fields.iter().any(|f| matches!(func.types.shape(f.ty), TypeShape::Reference { .. }))
+        && !fields.iter().all(|f| {
+            u32::try_from(f.offset).ok().and_then(|delta| offset.checked_add(delta))
+                .is_some_and(|address| accesses.iter().any(|&(o, size, ty)|
+                    o == address && size == 8 && ty == f.ty))
+        })
+    {
         return None;
     }
     let args = func.extra_slice(make.a, make.b);
@@ -567,7 +574,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         && off.checked_add(16).is_some_and(|end| end <= func.slots[si].size)
                         && slot_acc[si].iter().any(|&(o, s, _)| s <= 8 && o >= off && o < off + 16)
                     {
-                        aggregate_store_words(func, val_id).map(|words| (8, words))
+                        aggregate_store_words(func, val_id, off, &slot_acc[si]).map(|words| (8, words))
                     } else if off == 0 && val_op == Opcode::Const {
                         packed_i32_initializer(func, si, val_id, &slot_acc[si], &mut new_insts)
                             .map(|words| (4, words))
