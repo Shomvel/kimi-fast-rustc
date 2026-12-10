@@ -2,6 +2,8 @@
 
 The comparison baseline is `365fd6d` (#49). The four workloads and expected checksums are the ones from [the pair-producer experiment](pair-producer-runtime.csv). Timing comparisons below use newly built binaries on the same Linux x86-64 machine within each experiment. The older CSV identifies the workloads; its timings should not be divided into those from another machine.
 
+For the subsequent semver and serde_json work measured against this compiler, see [the parser follow-up](parser-followup.md).
+
 ## What changed
 
 | Area | Behavior and limits |
