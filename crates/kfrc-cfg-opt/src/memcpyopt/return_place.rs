@@ -81,6 +81,7 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
             return false;
         }
         let mut block_writes = Vec::new();
+        let mut copying = false;
         for &v in &b.insts {
             let r = f.inst(v);
             if r.is_dead() || v == copy {
@@ -103,7 +104,27 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                     return false;
                 }
                 block_writes.push(v);
+            } else if r.op == Opcode::CopyBytes
+                && let [out, src, _] = f.extra_slice(r.a, r.b)
+                && is_addr(ValueId(*out))
+            {
+                // Preserve the non-overlap contract of CopyBytes: a distinct,
+                // callee-local source cannot overlap the caller's return place.
+                if !matches!(b.term, Terminator::Goto(t) if t.block == exit)
+                    || const_copy_bytes(f, r) != Some(u64::from(f.slots[si].size))
+                    || !matches!(trace_slot_offset(f, ValueId(*src)), Some((s, _)) if s != slot)
+                {
+                    return false;
+                }
+                copying = true;
+                block_writes.push(v);
             } else {
+                // A copy's source bytes, unlike a scalar store's SSA value,
+                // are read when the copy executes. Do not delay that read
+                // across a call, a store, a trap or a lifetime boundary.
+                if copying && !matches!(r.op, Opcode::Const | Opcode::SlotAddr) {
+                    return false;
+                }
                 f.for_each_operand(v, |op| escapes |= is_addr(op));
                 if escapes {
                     return false;
@@ -129,9 +150,19 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
     for (bi, stores) in writes {
         let alias = f.ptr_access_alias(dst);
         for &v in &stores {
-            let r = f.inst_mut(v);
-            r.a = dst.0;
-            r.alias = alias;
+            let old = f.inst(v);
+            if old.op == Opcode::CopyBytes {
+                let args = f.extra_slice(old.a, old.b);
+                let (a, b) = f.push_extra(&[dst.0, args[1], args[2]]);
+                let r = f.inst_mut(v);
+                r.a = a;
+                r.b = b;
+                r.alias = alias;
+            } else {
+                let r = f.inst_mut(v);
+                r.a = dst.0;
+                r.alias = alias;
+            }
         }
         let mut iter = stores.iter().peekable();
         f.blocks[bi].insts.retain(|v| {
