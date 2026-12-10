@@ -1,0 +1,127 @@
+use super::*;
+use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
+use kfrc_cfg_ir::alias::AliasDomain;
+use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+use kfrc_cfg_ir::ir::{ConstData, InstRec, JumpTarget, ValueFact, encode_cast};
+use kfrc_cfg_ir::verify::verify_function;
+
+#[test]
+fn guard_polarity_and_payload_lifetime() {
+    for direct in [false, true] {
+        for wide_bool in [false, true] {
+            let mut types = RecordedTypes::new();
+            let ty = types.intern_shape(TypeShape::Int {
+                width: IntegerWidth::W32,
+                signed: false,
+            });
+            let bit = types.intern_shape(TypeShape::Bool);
+            let mut f = Function::new(
+                "guarded_payload",
+                FunctionAbi {
+                    args: vec![PassMode::Direct],
+                    ret: PassMode::Direct,
+                    c_variadic: false,
+                },
+                ty,
+                types,
+            );
+            let x = f.add_param(ty, ValueFact::Unknown, 0);
+            let [entry, yes, no, join] = std::array::from_fn(|_| f.new_block());
+            let phi = f.add_block_param(join, ty);
+            let [zero, one, limit, error] = [0u64, 1, 10, 81].map(|k| {
+                let c = f.add_const(ConstData::Scalar(k.into()));
+                f.append_inst(
+                    entry,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                    ty,
+                    ValueFact::Const(k),
+                )
+            });
+            let cmp = f.append_inst(
+                entry,
+                InstRec::binop(BinaryOp::Lt, false, x.0, limit.0),
+                bit,
+                ValueFact::Unknown,
+            );
+            let cond = if wide_bool {
+                f.append_inst(
+                    entry,
+                    InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        encode_cast(CastKind::IntToInt),
+                        cmp.0,
+                        0,
+                    ),
+                    ty,
+                    ValueFact::Unknown,
+                )
+            } else {
+                cmp
+            };
+            let (a, b) = if direct { (one, zero) } else { (zero, one) };
+            let tag = f.append_inst(
+                entry,
+                InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, a.0, b.0),
+                ty,
+                ValueFact::Unknown,
+            );
+            let payload = f.append_inst(
+                entry,
+                InstRec::new(Opcode::Select, AliasDomain::NONE, cmp.0, x.0, error.0),
+                ty,
+                ValueFact::Unknown,
+            );
+            let edge = |block| JumpTarget {
+                block,
+                args: Default::default(),
+            };
+            let (t, e) = if direct { (yes, no) } else { (no, yes) };
+            f.set_term(
+                entry,
+                Terminator::Branch {
+                    cond: tag,
+                    then_target: edge(t),
+                    else_target: edge(e),
+                },
+            );
+            for (bb, k) in [(yes, limit), (no, one)] {
+                let val = f.append_inst(
+                    bb,
+                    InstRec::binop(BinaryOp::Add, false, payload.0, k.0),
+                    ty,
+                    ValueFact::Unknown,
+                );
+                let args = f.push_edge_args(&[val]);
+                f.set_term(bb, Terminator::Goto(JumpTarget { block: join, args }));
+            }
+            // At the confluence the payload may come from either side.
+            let result = f.append_inst(
+                join,
+                InstRec::binop(BinaryOp::Add, false, phi.0, payload.0),
+                ty,
+                ValueFact::Unknown,
+            );
+            f.set_term(join, Terminator::Return(Some(result)));
+            let before = f.clone();
+            fold(&mut f);
+            assert!(
+                matches!(f.blocks[entry.index()].term,Terminator::Branch{cond,..} if cond==cmp)
+            );
+            assert_eq!(f.inst(result).b, payload.0);
+            for (bb, chosen) in [(yes, x), (no, error)] {
+                assert_eq!(f.inst(f.blocks[bb.index()].insts[0]).a, chosen.0);
+            }
+            verify_function(&before).unwrap();
+            verify_function(&f).unwrap();
+            for n in 0..=255 {
+                let run = |f| {
+                    eval_function(f, &[EvalValue::Scalar(n)], &Default::default())
+                        .unwrap()
+                        .value
+                };
+                assert_eq!(run(&before), run(&f));
+            }
+        }
+    }
+}
