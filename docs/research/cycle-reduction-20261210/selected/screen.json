@@ -1,0 +1,10 @@
+{
+ "hashes": {
+  "base": "a8d7053318a3e51373a5ea0a699cb136fb531e37d64fe4164a82721157ae0f2f",
+  "safe": "a8d7053318a3e51373a5ea0a699cb136fb531e37d64fe4164a82721157ae0f2f"
+ },
+ "mode": "graphemes-rev",
+ "iterations": 400,
+ "expected": 12754887892209847992,
+ "result": "same ELF as main; no performance difference attributable to machine code"
+}

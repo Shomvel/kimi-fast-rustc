@@ -1,0 +1,13 @@
+{
+ "primary_previous_sha_matches": {
+  "base": 15,
+  "llvm": 15
+ },
+ "holdout_previous_sha_matches": {
+  "semver": true,
+  "regex-syntax": true,
+  "base64": true,
+  "unicode-segmentation": true,
+  "humantime": true
+ }
+}

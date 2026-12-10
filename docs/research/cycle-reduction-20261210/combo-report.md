@@ -1,5 +1,7 @@
 # combo / main 0d68067
 
+**Superseded experiment:** these measurements used the broader return-place rule. See the [shipping version](README.md) and the [same-path retest](commonpath-report.md).
+
 |driver|墙钟|周期|指令|IPC|编译|库 .text|ELF .text|
 |---|---:|---:|---:|---:|---:|---:|---:|
 |adler2|-50.30%|-47.19%|-49.56%|-4.48%|+2.51%|+17.62%|+0.09%|

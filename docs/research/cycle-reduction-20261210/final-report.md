@@ -1,5 +1,7 @@
 # KFRC 三项优化实测：main 0d68067 → 4744783
 
+**Superseded experiment:** these measurements used the broader return-place rule. See the [shipping version](README.md) and the [same-path retest](commonpath-report.md).
+
 在同一台 HK E2B Linux x86-64 主机使用相同 rustc 1.94.1 / LLVM 21.1.8，库和 driver 都采用 opt-level=3、mir-opt-level=0。原始驱动在 CPU 2 顺序交错；机器码采证与正式计时分开。三个单项都单独对照 0d68067；组合以完整树 50205fd1d186699e95160d33282ec36790d7f825 正式验证。
 
 |候选 / main|墙钟 [95% CI]|周期 [95% CI]|指令 [95% CI]|IPC|主集编译|15 库 .text 合计|改变 ELF 数|
