@@ -15,6 +15,7 @@ mod guarded_args;
 mod result_layout;
 pub mod post_lir;
 mod sret_edge;
+mod stored_guard;
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_cfg_ir::ir::{FuncFlags, Function, Opcode};

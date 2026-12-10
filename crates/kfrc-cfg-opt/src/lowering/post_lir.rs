@@ -620,7 +620,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Step 2: Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
     let before_blocks = func.blocks.len();
     crate::forward::cleanup_layout_cfg(func);
-    if term_folded || func.blocks.len() != before_blocks || func.has_loops {
+    let threaded = optimize && !PassEnv::get().is_disabled("stored_guard")
+        && super::stored_guard::thread(func);
+    if threaded || term_folded || func.blocks.len() != before_blocks || func.has_loops {
         func.analyze_cfg_and_escapes();
     }
 

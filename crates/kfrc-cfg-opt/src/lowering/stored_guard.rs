@@ -1,0 +1,224 @@
+//! Thread a final scalar store past a join that only reloads a local slot to
+//! dispatch on its tag. Other predecessors still execute the original join.
+use kfrc_body::fx_hash::HashMap;
+use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
+use kfrc_cfg_ir::ir::{BlockId, Function, JumpTarget, Opcode, Terminator, ValueId, decode_binop};
+
+struct Guard {
+    load: ValueId,
+    literal: ValueId,
+    equal: JumpTarget,
+    other: JumpTarget,
+}
+
+fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
+    let b = &f.blocks[bb.index()];
+    if !b.params.is_empty() || b.is_feature_guard || b.insts.len() > 32 {
+        return None;
+    }
+    let Terminator::Branch {
+        cond,
+        then_target,
+        else_target,
+    } = b.term
+    else {
+        return None;
+    };
+    if then_target.block == else_target.block || !b.insts.contains(&cond) {
+        return None;
+    }
+    let cmp = f.inst(cond);
+    if cmp.op != Opcode::BinOp {
+        return None;
+    }
+    let (equal, other) = match decode_binop(cmp.aux) {
+        BinaryOp::Eq => (then_target, else_target),
+        BinaryOp::Ne => (else_target, then_target),
+        _ => return None,
+    };
+    if [bb, BlockId(0)].contains(&equal.block) || [bb, BlockId(0)].contains(&other.block) {
+        return None;
+    }
+    let (a, bval) = (ValueId(cmp.a), ValueId(cmp.b));
+    let (mut load, literal) = if f.inst(a).op == Opcode::Const {
+        (bval, a)
+    } else {
+        (a, bval)
+    };
+    let ty = f.ty(literal);
+    if f.inst(literal).op != Opcode::Const
+        || f.ty(load) != ty
+        || !matches!(f.types.shape(ty), TypeShape::Int { .. })
+        || !matches!(f.scalar_int_info(ty)?.0, 8 | 16 | 32 | 64)
+    {
+        return None;
+    }
+    // CFG coalescing represents the former join parameter as a Copy.
+    if f.inst(load).op == Opcode::Copy {
+        load = ValueId(f.inst(load).a);
+    }
+    let tag = f.inst(load);
+    if !b.insts.contains(&load) || f.ty(load) != ty || tag.op != Opcode::Load {
+        return None;
+    }
+    let addr = f.inst(ValueId(tag.a));
+    if addr.op != Opcode::SlotAddr || !tag.alias.is_local() {
+        return None;
+    }
+    let slot = &f.slots[addr.aux as usize];
+    if slot.is_indirect_ret || slot.alias != tag.alias {
+        return None;
+    }
+    for &v in &b.insts {
+        let r = f.inst(v);
+        if r.is_dead() {
+            continue;
+        }
+        if r.is_pinned() {
+            return None;
+        }
+        match r.op {
+            Opcode::Copy | Opcode::Const => (),
+            Opcode::BinOp if v == cond => (),
+            Opcode::Load
+                if r.a == tag.a
+                    && r.alias == tag.alias
+                    && matches!(f.types.shape(f.ty(v)), TypeShape::Int { .. })
+                    && u64::from(r.aux).checked_add(f.types.size_align(f.ty(v))?.size)?
+                        <= u64::from(slot.size) =>
+            {
+                ()
+            }
+            _ => return None,
+        }
+    }
+    Some(Guard {
+        load,
+        literal,
+        equal,
+        other,
+    })
+}
+
+// Every definition we skip must remain available at every surviving use.
+// Count uses inside the join and on its untaken arm only; bail on saturation.
+fn uses_confined(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -> bool {
+    let b = &f.blocks[bb.index()];
+    let mut counts: HashMap<_, u32> = b
+        .insts
+        .iter()
+        .copied()
+        .filter(|&v| !f.inst(v).is_dead())
+        .map(|v| (v, 0))
+        .collect();
+    let mut count = |v| {
+        if let Some(n) = counts.get_mut(&v) {
+            *n += 1;
+        }
+    };
+    let Terminator::Branch { cond, .. } = b.term else {
+        return false;
+    };
+    count(cond);
+    // Deliberately exclude equal.args: values on the new edge must already
+    // dominate the join, not be defined by any instruction we skip.
+    for &v in f.edge_arg_slice(g.other.args) {
+        count(v);
+    }
+    for &v in &b.insts {
+        if !f.inst(v).is_dead() {
+            f.for_each_operand(v, &mut count);
+        }
+    }
+    if preds[g.other.block.index()] == [bb] {
+        let other = &f.blocks[g.other.block.index()];
+        for &v in &other.insts {
+            if !f.inst(v).is_dead() {
+                f.for_each_operand(v, &mut count);
+            }
+        }
+        // Other uses (e.g. a return or a further successor) conservatively veto.
+    }
+    counts.into_iter().all(|(v, n)| {
+        let uses = f.inst(v).uses;
+        uses != u8::MAX && u32::from(uses) == n
+    })
+}
+
+pub(super) fn thread(f: &mut Function) -> bool {
+    if f.slots.is_empty() {
+        return false;
+    }
+    let mut sites: Vec<_> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, _)| {
+            let bb = BlockId(i as u32);
+            guard(f, bb).map(|g| (bb, g))
+        })
+        .collect();
+    if sites.is_empty() {
+        return false;
+    }
+    // Only reachable instructions contribute to recompute_uses().
+    let mut live = vec![false; f.blocks.len()];
+    for bb in f.compute_rpo() {
+        live[bb.index()] = true;
+    }
+    sites.retain(|(bb, _)| live[bb.index()]);
+    let preds = f.predecessors();
+    f.recompute_uses();
+    let mut edits = Vec::new();
+    for (bb, g) in sites {
+        let tag = f.inst(g.load);
+        if !uses_confined(f, bb, &g, &preds) {
+            continue;
+        }
+        for &p in &preds[bb.index()] {
+            let b = &f.blocks[p.index()];
+            if !live[p.index()]
+                || b.required_features != f.blocks[g.equal.block.index()].required_features
+                || b.required_features != f.blocks[bb.index()].required_features
+                || !matches!(b.term, Terminator::Goto(t) if t.block == bb && t.args.len == 0)
+            {
+                continue;
+            }
+            let Some(store) = b
+                .insts
+                .iter()
+                .rev()
+                .map(|&v| f.inst(v))
+                .find(|r| !r.is_dead())
+            else {
+                continue;
+            };
+            // The final store and first reload address the identical bytes;
+            // no call, alias write or lifetime transition intervenes.
+            if store.op == Opcode::Store
+                && store.a == tag.a
+                && store.aux == tag.aux
+                && store.alias == tag.alias
+                && ValueId(store.b) == g.literal
+            {
+                edits.push((p, g.equal));
+            }
+        }
+    }
+    let changed = !edits.is_empty();
+    for (p, mut dest) in edits {
+        // Later passes may rewrite one edge in place; give it its own operands.
+        if dest.args.len != 0 {
+            let args = f.edge_arg_slice(dest.args).to_vec();
+            dest.args = f.push_edge_args(&args);
+        }
+        f.set_term(p, Terminator::Goto(dest));
+    }
+    if changed {
+        f.recompute_uses();
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests;

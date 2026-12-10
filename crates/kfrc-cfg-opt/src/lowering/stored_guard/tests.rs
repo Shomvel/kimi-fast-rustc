@@ -1,0 +1,213 @@
+use super::*;
+use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_cfg_ir::alias::AliasDomain;
+use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+use kfrc_cfg_ir::ir::{ConstData, InstRec, RangeU32, StackSlotDecl, ValueFact, inst_flags};
+use kfrc_cfg_ir::verify::verify_function;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Case {
+    Plain,
+    SuccessReadsLane,
+    ForwardArgument,
+    ForwardLane,
+    Overwrite,
+    PinnedLane,
+    SharedArm,
+}
+
+// Simulate two constructors feeding the same reload block. The error producer
+// supplies caller data; the success producer supplies only the tag.
+fn check(case: Case, op: BinaryOp) {
+    let mut types = RecordedTypes::new();
+    let byte = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let buf = types.intern(
+        TypeShape::Array {
+            element: byte,
+            length: 2,
+        },
+        Some(SizeAlign { size: 2, align: 1 }),
+    );
+    let ptr = types.intern(
+        TypeShape::PlaceAddress { pointee: buf },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let unit = types.intern_shape(TypeShape::Unit);
+    let mut f = Function::new(
+        "stored_guard",
+        FunctionAbi {
+            args: vec![PassMode::Direct; 2],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        byte,
+        types,
+    );
+    let route = f.add_param(bit, ValueFact::Unknown, 0);
+    let payload = f.add_param(byte, ValueFact::Unknown, 0);
+    let [entry, success, failure, join, hit, miss] = std::array::from_fn(|_| f.new_block());
+    let local = AliasDomain::local(0);
+    let slot = f.add_slot(StackSlotDecl {
+        ty: buf,
+        size: 2,
+        align: 1,
+        alias: local,
+        is_indirect_ret: false,
+    });
+    let none = AliasDomain::NONE;
+    let addr = f.append_inst(
+        entry,
+        InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
+        ptr,
+        ValueFact::Unknown,
+    );
+    let [k, z] = [4, 0].map(|x| {
+        let id = f.add_const(ConstData::Scalar(x));
+        f.append_inst(
+            entry,
+            InstRec::new(Opcode::Const, none, id.0, 0, 0),
+            byte,
+            ValueFact::Const(x as u64),
+        )
+    });
+    let store = |f: &mut Function, bb, off, val: ValueId| {
+        f.append_inst(
+            bb,
+            InstRec::new(Opcode::Store, local, off, addr.0, val.0),
+            unit,
+            ValueFact::Unknown,
+        )
+    };
+    store(&mut f, entry, 1, z);
+    let edge = |block| JumpTarget {
+        block,
+        args: RangeU32::default(),
+    };
+    f.set_term(
+        entry,
+        Terminator::Branch {
+            cond: route,
+            then_target: edge(success),
+            else_target: edge(failure),
+        },
+    );
+    store(&mut f, success, 0, k);
+    if case == Case::Overwrite {
+        store(&mut f, success, 0, z);
+    }
+    store(&mut f, failure, 0, z);
+    store(&mut f, failure, 1, payload);
+    for bb in [success, failure] {
+        f.set_term(bb, Terminator::Goto(edge(join)));
+    }
+    let [tag, lane] = [0, 1].map(|off| {
+        let mut r = InstRec::new(Opcode::Load, local, off, addr.0, 0);
+        if case == Case::PinnedLane && off == 1 {
+            r.flags |= inst_flags::PINNED;
+        }
+        f.append_inst(join, r, byte, ValueFact::Unknown)
+    });
+    let tag = f.append_inst(
+        join,
+        InstRec::new(Opcode::Copy, none, 0, tag.0, 0),
+        byte,
+        ValueFact::Unknown,
+    );
+    let cond = f.append_inst(
+        join,
+        InstRec::binop(op, false, k.0, tag.0),
+        bit,
+        ValueFact::Unknown,
+    );
+    let carried = matches!(case, Case::ForwardArgument | Case::ForwardLane)
+        .then(|| f.add_block_param(hit, byte));
+    let mut equal = edge(hit);
+    if carried.is_some() {
+        equal.args = f.push_edge_args(&[if case == Case::ForwardLane {
+            lane
+        } else {
+            payload
+        }]);
+    }
+    let unequal = edge(miss);
+    let (then_target, else_target) = if op == BinaryOp::Eq {
+        (equal, unequal)
+    } else {
+        (unequal, equal)
+    };
+    f.set_term(
+        join,
+        Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        },
+    );
+    f.set_term(
+        hit,
+        if case == Case::SharedArm {
+            Terminator::Goto(edge(miss))
+        } else {
+            Terminator::Return(Some(carried.unwrap_or(if case == Case::SuccessReadsLane {
+                lane
+            } else {
+                k
+            })))
+        },
+    );
+    let result = f.append_inst(
+        miss,
+        InstRec::binop(BinaryOp::Add, false, lane.0, k.0),
+        byte,
+        ValueFact::Unknown,
+    );
+    f.set_term(miss, Terminator::Return(Some(result)));
+    verify_function(&f).unwrap();
+    let original = f.clone();
+    assert_eq!(
+        thread(&mut f),
+        matches!(case, Case::Plain | Case::ForwardArgument),
+        "{case:?}"
+    );
+    if case == Case::ForwardArgument {
+        let Terminator::Goto(target) = f.blocks[success.index()].term else {
+            panic!()
+        };
+        assert_eq!(target.block, hit);
+        assert_ne!(target.args, equal.args);
+        assert_eq!(f.edge_arg_slice(target.args), &[payload]);
+    }
+    assert!(matches!(f.blocks[failure.index()].term, Terminator::Goto(t) if t.block == join));
+    verify_function(&f).unwrap();
+    for route in [0, 1] {
+        for data in [0, 1, 37, 251] {
+            let args = [route, data].map(EvalValue::Scalar);
+            let run = |f| eval_function(f, &args, &Default::default()).unwrap().value;
+            assert_eq!(run(&original), run(&f), "{case:?}, {route}, {data}");
+        }
+    }
+}
+
+#[test]
+fn only_bypass_the_proven_store_when_skipped_reads_are_unobserved() {
+    for op in [BinaryOp::Eq, BinaryOp::Ne] {
+        for case in [
+            Case::Plain,
+            Case::SuccessReadsLane,
+            Case::ForwardArgument,
+            Case::ForwardLane,
+            Case::Overwrite,
+            Case::PinnedLane,
+            Case::SharedArm,
+        ] {
+            check(case, op);
+        }
+    }
+}
