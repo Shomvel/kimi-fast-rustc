@@ -371,6 +371,7 @@ impl BlockEffectMap {
 /// Fused DAG pattern selected for a root instruction in a basic block.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DagMatch {
+    XmmLoad { load: ValueId, kind: crate::mir::XmmIntLoad },
     /// `Store(addr, BinOp(Load(addr), imm32))` -> `MInst::AluMI`
     RmwImm {
         op: AluOp,
@@ -451,6 +452,8 @@ fn cover_absorbed_chain(
     }
 }
 
+mod xmm;
+
 /// Run the V8 reverse-RPO block-local DAG pattern matcher on `block`.
 pub(super) fn match_block_dag(
     func: &Function,
@@ -479,6 +482,19 @@ pub(super) fn match_block_dag(
         }
 
         match rec.op {
+            Opcode::VecUnary | Opcode::VecBinOp => {
+                if let Some((kind, load, unpack)) = xmm::match_load(func, v, effects)
+                    && std::iter::once(&load).chain(unpack.iter().flatten())
+                        .all(|n| !pre_skipped.contains(n) && !plan.covered.contains(n))
+                {
+                    plan.covered.insert(load);
+                    plan.covered.extend(unpack.into_iter().flatten());
+                    plan.matches.insert(v, DagMatch::XmmLoad { load, kind });
+                    let lr = func.inst(load);
+                    let addr = resolve_mem_addr(func, slot_offsets, ValueId(lr.a), lr.aux as i32);
+                    cover_absorbed_chain(func, effects, &addr.absorbed, &mut plan.covered);
+                }
+            }
             // 1. In-place Memory RMW: `Store(addr, BinOp(Load(addr), imm/reg))`
             Opcode::Store => {
                 let mut matched_rmw = false;
@@ -896,6 +912,12 @@ impl<'a> IselCtx<'a> {
                     src: Reg::Virt(src),
                     bytes,
                 });
+            }
+            DagMatch::XmmLoad { load, kind } => {
+                let lr = self.func.inst(load);
+                let mem = self.select_mem_op(ValueId(lr.a), lr.aux as i32);
+                let xmm = crate::mir::XmmOperand::Virt(self.vreg_of(v));
+                out.push(MInst::LoadXmmInt { xmm, mem, kind });
             }
             DagMatch::LoadExt {
                 mem_ptr,

@@ -56,7 +56,7 @@ pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         | MInst::LoadSx { mem, .. }
         | MInst::AtomicLoad { mem, .. }
         | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
+        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::AtomicStore { mem, .. }

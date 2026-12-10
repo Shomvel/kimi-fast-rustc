@@ -252,6 +252,20 @@ pub struct MInlineAsm {
     pub xmm_clobber_mask: u16,
 }
 
+/// A narrow integer memory operand loaded directly into XMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XmmIntLoad {
+    Dword,
+    Qword,
+    BytesToDwords,
+}
+
+impl XmmIntLoad {
+    pub(crate) fn bytes(self) -> u8 {
+        if self == Self::Qword { 8 } else { 4 }
+    }
+}
+
 /// Compact x86-64 virtual/physical machine instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MInst {
@@ -422,6 +436,7 @@ pub enum MInst {
     StoreFloat { src: XmmOperand, mem: MemOp, is_f32: bool },
     /// Direct 128-bit unaligned memory load into XMM (`movdqu xmm, [mem]` / `vmovdqu`).
     LoadXmm128 { xmm: XmmOperand, mem: MemOp },
+    LoadXmmInt { xmm: XmmOperand, mem: MemOp, kind: XmmIntLoad },
     /// Direct 128-bit unaligned store from XMM to memory (`movdqu [mem], xmm` / `vmovdqu`).
     StoreXmm128 { mem: MemOp, xmm: XmmOperand },
     /// Scalar SSE2/VEX float binary op `dst = lhs op rhs` (`Add`/`Sub`/`Mul`/`Div`).
@@ -557,7 +572,7 @@ impl MInst {
             | Self::AtomicLoad { mem, .. }
             | Self::LoadFloat { mem, .. }
             | Self::StoreFloat { mem, .. }
-            | Self::LoadXmm128 { mem, .. }
+            | Self::LoadXmm128 { mem, .. } | Self::LoadXmmInt { mem, .. }
             | Self::StoreXmm128 { mem, .. }
             | Self::LoadVecWide { mem, .. }
             | Self::StoreVecWide { mem, .. }
@@ -655,7 +670,7 @@ impl MInst {
             | Self::AtomicLoad { mem, .. }
             | Self::LoadFloat { mem, .. }
             | Self::StoreFloat { mem, .. }
-            | Self::LoadXmm128 { mem, .. }
+            | Self::LoadXmm128 { mem, .. } | Self::LoadXmmInt { mem, .. }
             | Self::StoreXmm128 { mem, .. }
             | Self::LoadVecWide { mem, .. }
             | Self::StoreVecWide { mem, .. }
@@ -856,7 +871,7 @@ impl MInst {
             | Self::MovXmm { .. }
             | Self::LoadFloat { .. }
             | Self::StoreFloat { .. }
-            | Self::LoadXmm128 { .. }
+            | Self::LoadXmm128 { .. } | Self::LoadXmmInt { .. }
             | Self::StoreXmm128 { .. }
             | Self::ZeroVecWide { .. }
             | Self::LoadVecWide { .. }
@@ -980,7 +995,7 @@ impl MInst {
             | Self::FloatToFloatXmm { dst, .. }
             | Self::IntToFloatXmm { dst, .. }
             | Self::FloatUnaryXmm { dst, .. } => f(*dst),
-            Self::MovToXmm { xmm, .. } | Self::LoadXmm128 { xmm, .. } => f(*xmm),
+            Self::MovToXmm { xmm, .. } | Self::LoadXmm128 { xmm, .. } | Self::LoadXmmInt { xmm, .. } => f(*xmm),
             Self::LoadVecWide { reg, .. } => f(*reg),
             Self::MovHiToXmm { dst, tmp, .. } => {
                 f(*dst);

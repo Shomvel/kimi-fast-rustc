@@ -15,6 +15,7 @@ enum Case {
     ExtraUse,
     OtherRoot,
     ExitPhi,
+    Countdown,
 }
 
 fn fixture(case: Case) -> Function {
@@ -22,10 +23,7 @@ fn fixture(case: Case) -> Function {
     let mut int = |width: IntegerWidth, signed: bool, size: u64| {
         t.intern(
             TypeShape::Int { width, signed },
-            Some(SizeAlign {
-                size,
-                align: size,
-            }),
+            Some(SizeAlign { size, align: size }),
         )
     };
     let byte = int(IntegerWidth::W8, false, 1);
@@ -71,6 +69,20 @@ fn fixture(case: Case) -> Function {
     let mut feedback = Vec::new();
     let mut accum = [ValueId::NONE; 4];
     let mut sum = [ValueId::NONE; 4];
+    let cursor = if case == Case::Countdown {
+        let p = f.add_block_param(head, ptr);
+        seeds.push(base);
+        let inc = f.append_inst(
+            head,
+            InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, 4, p.0, 0),
+            ptr,
+            ValueFact::Unknown,
+        );
+        feedback.push(inc);
+        p
+    } else {
+        base
+    };
     // Distinct near-overflow initial state, interleaved sum/accumulator params,
     // permuted address order, a scalar counter, and a false-polarity self-edge.
     for i in [3, 0, 2, 1] {
@@ -87,7 +99,7 @@ fn fixture(case: Case) -> Function {
         let root = if i == 3 && case == Case::OtherRoot {
             other
         } else {
-            base
+            cursor
         };
         let v = f.append_inst(
             head,
@@ -140,20 +152,26 @@ fn fixture(case: Case) -> Function {
         feedback.extend([y, x]);
     }
     let count = f.add_block_param(head, word);
+    let (op, inc, test, bound) = if case == Case::Countdown {
+        let four = c(&mut f, 4);
+        (BinaryOp::Sub, four, BinaryOp::Lt, four)
+    } else {
+        (BinaryOp::Add, one, BinaryOp::Ge, limit)
+    };
     let n = f.append_inst(
         head,
-        InstRec::binop(BinaryOp::Add, false, count.0, one.0),
+        InstRec::binop(op, false, count.0, inc.0),
         word,
         ValueFact::Unknown,
     );
     let cond = f.append_inst(
         head,
-        InstRec::binop(BinaryOp::Ge, false, n.0, limit.0),
+        InstRec::binop(test, false, n.0, bound.0),
         flag,
         ValueFact::Unknown,
     );
     feedback.push(n);
-    seeds.push(zero);
+    seeds.push(if case == Case::Countdown { limit } else { zero });
     let args = f.push_edge_args(&seeds);
     f.set_term(entry, Terminator::Goto(JumpTarget { block: head, args }));
     let args = f.push_edge_args(&feedback);
@@ -242,5 +260,38 @@ fn unsupported_memory_and_liveout_shapes_remain_scalar() {
         Case::ExitPhi,
     ] {
         assert!(!run(&mut fixture(case)));
+    }
+}
+
+#[test]
+fn strip_mined_loop_preserves_all_lanes_and_does_not_read_past_last_chunk() {
+    let scalar = fixture(Case::Countdown);
+    let mut wide = scalar.clone();
+    assert!(run(&mut wide));
+    assert_eq!(wide.blocks.len(), scalar.blocks.len() + 1);
+    crate::lowering::post_lir::lir_cleanup(&mut wide);
+    verify_function(&wide).unwrap();
+    for len in (4..=80).chain([128, 259, 1231]) {
+        for offset in [0, 1, 7, 15] {
+            let eval = |f: &Function| {
+                let mut mem = Memory::new();
+                let base = mem.alloc(offset + len / 4 * 4, 1) + offset as u64;
+                let bytes: Vec<_> = (0..len / 4 * 4).map(|n| (n * 199 + 153) as u8).collect();
+                mem.write_bytes(base, &bytes).unwrap();
+                eval_function_with_memory(
+                    f,
+                    &[
+                        EvalValue::Scalar(base),
+                        EvalValue::Scalar(base),
+                        EvalValue::Scalar(len as u64),
+                    ],
+                    &Default::default(),
+                    &mut mem,
+                )
+                .unwrap()
+                .value
+            };
+            assert_eq!(eval(&wide), eval(&scalar), "offset={offset}, len={len}");
+        }
     }
 }

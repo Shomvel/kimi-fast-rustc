@@ -506,6 +506,15 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         if *is_f32 { 4 } else { 8 },
                     )?;
                 }
+                MInst::LoadXmmInt { xmm, mem, kind } => {
+                    let value = read_mem(&stack, calc_addr(&regs, *mem), kind.bytes())?;
+                    let packed = if *kind == crate::mir::XmmIntLoad::BytesToDwords {
+                        (0..4).fold(0, |n, i| n | (u128::from((value >> (8 * i)) & 255) << (32 * i)))
+                    } else {
+                        u128::from(value)
+                    };
+                    set_xmm_u128(&mut xmms, xmm.to_phys().0 as usize, packed);
+                }
                 MInst::LoadXmm128 { xmm, mem } => {
                     let addr = calc_addr(&regs, *mem);
                     let lo = read_mem(&stack, addr, 8)?;
@@ -842,13 +851,15 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             }
                             set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
                         }
-                        kfrc_body::Simd128Op::UnpackLo8 | kfrc_body::Simd128Op::UnpackLo16 => {
-                            let width = if *op == kfrc_body::Simd128Op::UnpackLo8 { 1 } else { 2 };
+                        kfrc_body::Simd128Op::UnpackLo8 | kfrc_body::Simd128Op::UnpackLo16 | kfrc_body::Simd128Op::UnpackHi8 | kfrc_body::Simd128Op::UnpackHi16 => {
+                            use kfrc_body::Simd128Op::*;
+                            let width = if matches!(op, UnpackLo8 | UnpackHi8) { 1 } else { 2 };
+                            let offset = if matches!(op, UnpackHi8 | UnpackHi16) { 8 } else { 0 };
                             let (a,b) = (a128.to_le_bytes(),b128.to_le_bytes());
                             let mut out = [0u8;16];
                             for i in (0..8).step_by(width) {
-                                out[2*i..2*i+width].copy_from_slice(&a[i..i+width]);
-                                out[2*i+width..2*i+2*width].copy_from_slice(&b[i..i+width]);
+                                out[2*i..2*i+width].copy_from_slice(&a[offset+i..offset+i+width]);
+                                out[2*i+width..2*i+2*width].copy_from_slice(&b[offset+i..offset+i+width]);
                             }
                             set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
                         }
@@ -856,6 +867,15 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             let lo = a128 as u64;
                             let hi = b128 as u64;
                             set_xmm_u128(&mut xmms, dx, u128::from(lo) | (u128::from(hi) << 64));
+                        }
+                        kfrc_body::Simd128Op::Shl16Imm(imm) => {
+                            let ab = a128.to_le_bytes();
+                            let mut out = [0u8; 16];
+                            for i in (0..16).step_by(2) {
+                                let v = u16::from_le_bytes([ab[i], ab[i+1]]);
+                                out[i..i+2].copy_from_slice(&v.checked_shl(u32::from(*imm)).unwrap_or(0).to_le_bytes());
+                            }
+                            set_xmm_u128(&mut xmms, dx, u128::from_le_bytes(out));
                         }
                         kfrc_body::Simd128Op::Shl32Imm(imm) => {
                             let ab = a128.to_le_bytes();
@@ -1085,11 +1105,13 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                                     }
                                 }
                             }
-                            kfrc_body::Simd128Op::UnpackLo8 | kfrc_body::Simd128Op::UnpackLo16 => {
-                                let width = if *op == kfrc_body::Simd128Op::UnpackLo8 { 1 } else { 2 };
+                            kfrc_body::Simd128Op::UnpackLo8 | kfrc_body::Simd128Op::UnpackLo16 | kfrc_body::Simd128Op::UnpackHi8 | kfrc_body::Simd128Op::UnpackHi16 => {
+                                use kfrc_body::Simd128Op::*;
+                                let width = if matches!(op, UnpackLo8 | UnpackHi8) { 1 } else { 2 };
+                                let offset = if matches!(op, UnpackHi8 | UnpackHi16) { 8 } else { 0 };
                                 for lane in (0..len).step_by(16) {
                                     for i in (0..8).step_by(width) {
-                                        let (d,s) = (lane+2*i,lane+i);
+                                        let (d,s) = (lane+2*i,lane+offset+i);
                                         out[d..d+width].copy_from_slice(&ab[s..s+width]);
                                         out[d+width..d+2*width].copy_from_slice(&bb[s..s+width]);
                                     }
