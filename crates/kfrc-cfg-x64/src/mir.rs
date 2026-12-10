@@ -318,14 +318,16 @@ pub enum MInst {
     /// Bit-test immediate (`test reg, imm`), fusing `(x & imm) == 0 / != 0` without scratch regs!
     TestRI { lhs: Reg, imm: i32, is_32: bool },
     /// Memory-operand comparison (`cmp [mem], reg` if `mem_is_lhs`, else `cmp reg, [mem]`).
-    CmpRM { reg: Reg, mem: MemOp, mem_is_lhs: bool, is_32: bool },
+    CmpRM { reg: Reg, mem: MemOp, mem_is_lhs: bool, bytes: u8 },
     /// Direct memory-immediate comparison (`cmp [mem], imm`).
-    CmpMI { mem: MemOp, imm: i32, is_32: bool },
+    CmpMI { mem: MemOp, imm: i32, bytes: u8 },
+    TestMI { mem: MemOp, imm: i32, bytes: u8 },
+    TestRM { reg: Reg, mem: MemOp, bytes: u8 },
     /// Memory-operand ALU (`dst = lhs op [mem]`, for Add/Sub/And/Or/Xor, `TiedDef(1)`).
-    AluRM { op: AluOp, dst: Reg, lhs: Reg, mem: MemOp, is_32: bool },
-    /// In-place memory-immediate RMW ALU (`op [mem], imm`, for Add/Sub/And/Or/Xor, `bytes` in `4|8`).
+    AluRM { op: AluOp, dst: Reg, lhs: Reg, mem: MemOp, bytes: u8 },
+    /// In-place memory-immediate RMW ALU (`op [mem], imm`, for Add/Sub/And/Or/Xor, `bytes` in `1|2|4|8`).
     AluMI { op: AluOp, mem: MemOp, imm: i32, bytes: u8 },
-    /// In-place memory-register RMW ALU (`op [mem], src`, for Add/Sub/And/Or/Xor, `bytes` in `4|8`).
+    /// In-place memory-register RMW ALU (`op [mem], src`, for Add/Sub/And/Or/Xor, `bytes` in `1|2|4|8`).
     AluMR { op: AluOp, mem: MemOp, src: Reg, bytes: u8 },
     SetCc { dst: Reg, cc: CondCode },
     CMov { dst: Reg, cc: CondCode, src: Reg, fallback: Reg, is_32: bool },
@@ -581,8 +583,8 @@ impl MInst {
             | Self::AtomicStore { mem, .. }
             | Self::StoreImm { mem, .. }
             | Self::Lea { mem, .. }
-            | Self::CmpRM { mem, .. }
-            | Self::CmpMI { mem, .. }
+            | Self::CmpRM { mem, .. } | Self::TestRM { mem, .. }
+            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
             | Self::AluRM { mem, .. }
             | Self::AluMI { mem, .. }
             | Self::AluMR { mem, .. }
@@ -677,9 +679,9 @@ impl MInst {
             | Self::StoreVecWide { mem, .. }
             | Self::Lea { mem, .. }
             | Self::StoreImm { mem, .. }
-            | Self::CmpMI { mem, .. }
+            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
             | Self::AluMI { mem, .. } => visit_mem(mem, &mut f),
-            Self::CmpRM { reg, mem, .. } => {
+            Self::CmpRM { reg, mem, .. } | Self::TestRM { reg, mem, .. } => {
                 f(*reg);
                 visit_mem(mem, &mut f);
             }
@@ -854,8 +856,8 @@ impl MInst {
             | Self::CmpRR { .. }
             | Self::CmpRI { .. }
             | Self::TestRI { .. }
-            | Self::CmpRM { .. }
-            | Self::CmpMI { .. }
+            | Self::CmpRM { .. } | Self::TestRM { .. }
+            | Self::CmpMI { .. } | Self::TestMI { .. }
             | Self::Store { .. }
             | Self::AtomicStore { .. }
             | Self::StoreImm { .. }

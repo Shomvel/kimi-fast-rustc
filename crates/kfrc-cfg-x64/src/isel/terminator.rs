@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct TermLowerCtx<'b> {
     pub(super) fused_cmp_val: Option<ValueId>,
     pub(super) fused_cmp_loads: &'b HashMap<ValueId, (ValueId, bool)>,
+    pub(super) mem_test: Option<(ValueId, ValueId, ValueId, CondCode)>,
     pub(super) fused_test_and: Option<(ValueId, ValueId, i32, bool, CondCode)>,
     pub(super) suppress_trap_after_diverge_call: bool,
 }
@@ -17,6 +18,7 @@ impl<'a> IselCtx<'a> {
         mut out: Vec<MInst>,
     ) -> MBlock {
         let TermLowerCtx {
+            mem_test,
             fused_cmp_val,
             fused_cmp_loads,
             fused_test_and,
@@ -35,7 +37,17 @@ impl<'a> IselCtx<'a> {
                 then_target,
                 else_target,
             } => {
-                let cc = if let Some((_, x_id, mask, is_32, cc)) = fused_test_and {
+                let cc = if let Some((_, load, mask, cc)) = mem_test {
+                    let lr = self.func.inst(load);
+                    let mem = self.select_mem_op(ValueId(lr.a),lr.aux as i32);
+                    let bytes = self.func.scalar_int_info(self.func.ty(load)).unwrap().0 / 8;
+                    if let Some(imm) = self.const_i32(mask) {
+                        out.push(MInst::TestMI { mem, imm, bytes });
+                    } else {
+                        out.push(MInst::TestRM { reg: Reg::Virt(self.vreg_of(mask)), mem, bytes });
+                    }
+                    cc
+                } else if let Some((_, x_id, mask, is_32, cc)) = fused_test_and {
                     let xv = self.vreg_of(x_id);
                     out.push(MInst::TestRI {
                         lhs: Reg::Virt(xv),

@@ -65,8 +65,8 @@ pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluRM { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::AluMR { mem, .. } => shift_mem_if_local(mem, shift),

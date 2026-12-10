@@ -54,8 +54,8 @@ pub(super) fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluRM { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::AluMR { mem, .. } => rw_mem(mem),
@@ -87,8 +87,8 @@ pub(super) fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluRM { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::AluMR { mem, .. } => rw_mem(mem),
@@ -121,8 +121,8 @@ pub(super) fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
         | MInst::StoreVecWide { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluRM { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::AluMR { mem, .. } => rw_mem(mem),

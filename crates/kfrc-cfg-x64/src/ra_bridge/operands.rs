@@ -420,7 +420,7 @@ pub(super) fn push_inst_operands(
             (0, NO_CLOBBER)
         }
         MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. } => {
             use_mem!(mem);
             (0, NO_CLOBBER)
@@ -504,7 +504,7 @@ pub(super) fn push_inst_operands(
             use_r!(*lhs);
             (0, NO_CLOBBER)
         }
-        MInst::CmpRM { reg, mem, .. } => {
+        MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => {
             use_r!(*reg);
             use_mem!(mem);
             (0, NO_CLOBBER)
@@ -974,7 +974,7 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take_x!(xmm);
         }
         MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. } => {
             take_mem!(mem);
         }
@@ -1044,7 +1044,7 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
         MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
             take!(lhs);
         }
-        MInst::CmpRM { reg, mem, .. } => {
+        MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => {
             take!(reg);
             take_mem!(mem);
         }
@@ -1268,7 +1268,7 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::AtomicLoad { mem, .. }
         | MInst::Lea { mem, .. }
         | MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. }
+        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. }
         | MInst::LoadFloat { mem, .. }
         | MInst::StoreFloat { mem, .. }
@@ -1276,7 +1276,7 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::StoreXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::StoreVecWide { mem, .. } => mem_f!(mem),
-        MInst::CmpRM { reg, mem, .. } => {
+        MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => {
             f(reg);
             mem_f!(mem);
         }

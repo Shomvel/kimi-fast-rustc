@@ -428,32 +428,34 @@ pub(super) fn emit_minst(
                     reg,
                     mem,
                     mem_is_lhs,
-                    is_32,
+                    bytes: w,
                 } => {
                     let r = phys(*reg);
                     let opcode = if *mem_is_lhs { 0x39 } else { 0x3B };
-                    emit_mem_op(bytes, !*is_32, &[opcode], r as u8, *mem);
+                    emit_int_mem_reg(bytes, *w, opcode, r as u8, *mem);
                 }
-                MInst::CmpMI { mem, imm, is_32 } => {
-                    if let Ok(i8v) = i8::try_from(*imm) {
-                        emit_mem_op(bytes, !*is_32, &[0x83], 7, *mem);
-                        bytes.push(i8v as u8);
-                    } else {
-                        emit_mem_op(bytes, !*is_32, &[0x81], 7, *mem);
-                        bytes.extend_from_slice(&imm.to_le_bytes());
-                    }
+                MInst::TestRM { reg, mem, bytes: w } => {
+                    emit_int_mem_reg(bytes,*w,0x85,phys(*reg) as u8,*mem);
+                }
+                MInst::TestMI { mem, imm, bytes: w } => {
+                    if *w == 2 { bytes.push(0x66); }
+                    emit_mem_op(bytes,*w==8,&[if *w==1 {0xf6} else {0xf7}],0,*mem);
+                    bytes.extend_from_slice(&imm.to_le_bytes()[..usize::from((*w).min(4))]);
+                }
+                MInst::CmpMI { mem, imm, bytes: w } => {
+                    emit_group1_mem_imm(bytes,*w,7,*mem,*imm);
                 }
                 MInst::AluRM {
                     op,
                     dst,
                     lhs,
                     mem,
-                    is_32,
+                    bytes: w,
                 } => {
                     let d = phys(*dst);
                     let l = phys(*lhs);
                     if d != l {
-                        emit_mov_rr_w(bytes, !*is_32, d, l);
+                        emit_mov_rr_w(bytes, *w == 8, d, l);
                     }
                     let opcode = match op {
                         AluOp::Add => 0x03,
@@ -463,7 +465,7 @@ pub(super) fn emit_minst(
                         AluOp::Xor => 0x33,
                         _ => 0x03,
                     };
-                    emit_mem_op(bytes, !*is_32, &[opcode], d as u8, *mem);
+                    emit_int_mem_reg(bytes, *w, opcode, d as u8, *mem);
                 }
                 MInst::AluMI {
                     op,
@@ -479,14 +481,7 @@ pub(super) fn emit_minst(
                         AluOp::Xor => 6,
                         _ => 0,
                     };
-                    let rex_w = *w == 8;
-                    if let Ok(i8v) = i8::try_from(*imm) {
-                        emit_mem_op(bytes, rex_w, &[0x83], sub, *mem);
-                        bytes.push(i8v as u8);
-                    } else {
-                        emit_mem_op(bytes, rex_w, &[0x81], sub, *mem);
-                        bytes.extend_from_slice(&imm.to_le_bytes());
-                    }
+                    emit_group1_mem_imm(bytes, *w, sub, *mem, *imm);
                 }
                 MInst::AluMR {
                     op,
@@ -503,7 +498,7 @@ pub(super) fn emit_minst(
                         AluOp::Xor => 0x31,
                         _ => 0x01,
                     };
-                    emit_mem_op(bytes, *w == 8, &[opcode], s as u8, *mem);
+                    emit_int_mem_reg(bytes,*w,opcode,s as u8,*mem);
                 }
                 MInst::SetCc { dst, cc } => {
                     let d = phys(*dst);

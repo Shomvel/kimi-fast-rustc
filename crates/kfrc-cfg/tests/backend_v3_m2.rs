@@ -637,7 +637,7 @@ fn test_v3_m2_dag_isel_rmw_alumem_loadsx_and_lea3op_bit_exact() {
             match inst {
                 MInst::AluMI { op: AluOp::Add, imm: 7, bytes: 8, .. } => has_alumi = true,
                 MInst::AluMR { op: AluOp::Xor, bytes: 8, .. } => has_alumr = true,
-                MInst::AluRM { op: AluOp::Add, is_32: false, .. } => has_alurm = true,
+                MInst::AluRM { op: AluOp::Add, bytes: 8, .. } => has_alurm = true,
                 MInst::LoadSx { src_bytes: 1, .. } => has_loadsx = true,
                 MInst::Lea { mem, .. } if mem.index.is_some_and(|(_, sc)| sc == 4) => {
                     has_lea_scaled = true;
@@ -855,4 +855,37 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
     );
     let got_ok = eval_machine(&ok_mach.mfunc, &[10, 20]).expect("eval").0;
     assert_eq!(got_ok, 30);
+}
+
+#[test]
+fn narrowing_cmp_requires_a_representable_constant() {
+    for (width, bytes) in [(IntegerWidth::W8,1),(IntegerWidth::W16,2)] {
+        let (mut types,u64_ty,_,_,_,_,_,unit_ty) = make_int_types();
+        let bool_ty = types.intern(TypeShape::Bool,Some(SizeAlign { size:1,align:1 }));
+        let narrow = types.intern(TypeShape::Int { width,signed:false },Some(SizeAlign { size:bytes,align:bytes }));
+        let ptr = types.intern(TypeShape::RawPointer { pointee:u64_ty,mutability:Mutability::Mut },Some(SizeAlign {size:8,align:8}));
+        let limit = 1u64 << (bytes*8);
+        for k in [limit-1,limit] {
+            let mut f = Function::new("narrow_cmp",FunctionAbi { args:vec![PassMode::Direct;2],ret:PassMode::Direct,c_variadic:false },bool_ty,types.clone());
+            let addr = f.add_param(ptr,ValueFact::Unknown,0);
+            let bits = f.add_param(u64_ty,ValueFact::Unknown,0);
+            let bb = f.new_block();
+            f.append_inst(bb,InstRec::new(Opcode::Store,AliasDomain::SHARED_UNKNOWN,0,addr.0,bits.0),unit_ty,ValueFact::Unknown);
+            let ld = f.append_inst(bb,InstRec::new(Opcode::Load,AliasDomain::SHARED_UNKNOWN,0,addr.0,0),narrow,ValueFact::Unknown);
+            let wide = f.append_inst(bb,InstRec::new(Opcode::Cast,AliasDomain::NONE,encode_cast(CastKind::IntToInt),ld.0,0),u64_ty,ValueFact::Unknown);
+            let cid = f.add_const(ConstData::Scalar(k.into()));
+            let imm = f.append_inst(bb,InstRec::new(Opcode::Const,AliasDomain::NONE,cid.0,0,0),u64_ty,ValueFact::Const(k));
+            let res = f.append_inst(bb,InstRec::new(Opcode::BinOp,AliasDomain::NONE,encode_binop(BinaryOp::Eq),wide.0,imm.0),bool_ty,ValueFact::Unknown);
+            f.blocks[bb.index()].term = Terminator::Return(Some(res));
+            f.recompute_uses();
+            let lir = lower_sir_to_lir(SirFunction::new(f)).unwrap();
+            let lowered = lower_to_x86_64(&lir);
+            let folded = lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,MInst::CmpMI { bytes:w,.. } if u64::from(*w)==bytes));
+            assert_eq!(folded,k<limit);
+            for x in [0,k,k-1,k+1,u64::MAX] {
+                let got=eval_machine(&lowered.mfunc,&[1024,x]).unwrap().0;
+                assert_eq!(got,u64::from(x & (limit-1) == k));
+            }
+        }
+    }
 }

@@ -116,10 +116,10 @@ pub(crate) fn eliminate_dead_spill_stores(
                     on_access(si, false)
                 });
             }
-            MInst::CmpRM { mem, is_32, .. }
-            | MInst::CmpMI { mem, is_32, .. }
-            | MInst::AluRM { mem, is_32, .. } => {
-                mark_overlapping_reads(*mem, if *is_32 { 4 } else { 8 }, &mut |si| {
+            MInst::CmpRM { mem, bytes, .. } | MInst::TestRM { mem, bytes, .. }
+            | MInst::CmpMI { mem, bytes, .. } | MInst::TestMI { mem, bytes, .. }
+            | MInst::AluRM { mem, bytes, .. } => {
+                mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| {
                     on_access(si, false)
                 });
             }
@@ -650,8 +650,8 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
                         Some(
                             MInst::CmpRR { .. }
                                 | MInst::CmpRI { .. }
-                                | MInst::CmpRM { .. }
-                                | MInst::CmpMI { .. }
+                                | MInst::CmpRM { .. } | MInst::TestRM { .. }
+                                | MInst::CmpMI { .. } | MInst::TestMI { .. }
                                 | MInst::TestRI { .. }
                         )
                     ) {
@@ -694,8 +694,8 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
         | MInst::StoreXmm128 { .. }
         | MInst::StoreVecWide { .. }
         | MInst::Lea { .. }
-        | MInst::CmpRM { .. }
-        | MInst::CmpMI { .. }
+        | MInst::CmpRM { .. } | MInst::TestRM { .. }
+        | MInst::CmpMI { .. } | MInst::TestMI { .. }
         | MInst::AluRM { .. } => 4,
         MInst::Jmp { .. } | MInst::Mov32 { .. } => 2,
         _ => 3,
