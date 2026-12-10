@@ -17,6 +17,7 @@ pub(super) struct CachedTyRecord<'tcx> {
     pub(super) is_freeze: bool,
     pub(super) field_permissions: Option<Vec<kfrc_body::FieldPerm>>,
     pub(super) is_ordering: bool,
+    pub(super) result_err: Option<u32>,
     pub(super) maybe_uninit_inner: Option<Ty<'tcx>>,
     pub(super) semantic_inhabited_variants: Option<Vec<u32>>,
     pub(super) is_unsized: bool,
@@ -91,6 +92,14 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         rust_layout.and_then(|l| scalar_validity(tcx, l.backend_repr))
     } else {
         None
+    };
+    let result_err = match ty.kind() {
+        ty::Adt(def, _) if def.is_enum()
+            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) =>
+            def.variants().iter_enumerated()
+                .find(|(_, v)| v.name == rustc_span::sym::Err)
+                .map(|(i, _)| i.as_u32()),
+        _ => None,
     };
     let is_ordering = matches!(
         ty.kind(),
@@ -235,6 +244,7 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         is_freeze,
         field_permissions,
         is_ordering,
+        result_err,
         maybe_uninit_inner,
         semantic_inhabited_variants,
         is_unsized,
@@ -344,6 +354,9 @@ impl<'tcx> Converter<'tcx> {
         }
         if let Some(perms) = rec.field_permissions {
             self.builder.types().record_field_permissions(id, perms);
+        }
+        if let Some(err) = rec.result_err {
+            self.builder.types().record_result_err(id, err);
         }
         if rec.is_ordering {
             self.builder.types().record_ordering(id);

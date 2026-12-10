@@ -1159,6 +1159,9 @@ pub fn merge_linear_blocks(func: &mut Function) {
                 func.blocks[bb.index()].insts.push(bp);
             }
             func.blocks[bb.index()].insts.extend(dst_insts);
+            let err = func.blocks[dst.index()].returns_err;
+            func.blocks[bb.index()].returns_err |= err;
+            func.blocks[bb.index()].is_cold |= err;
             func.blocks[bb.index()].term = dst_term;
             merged_any = true;
             break;

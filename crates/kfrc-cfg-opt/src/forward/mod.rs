@@ -294,6 +294,7 @@ pub fn fused_forward_reduce(
         let new_bb = out.new_block();
         out.blocks[new_bb.index()].loop_depth = input.blocks[old_bb.index()].loop_depth;
         out.blocks[new_bb.index()].is_cold = input.blocks[old_bb.index()].is_cold;
+        out.blocks[new_bb.index()].returns_err = input.blocks[old_bb.index()].returns_err;
         out.blocks[new_bb.index()].required_features =
             input.blocks[old_bb.index()].required_features;
         out.blocks[new_bb.index()].is_feature_guard = input.blocks[old_bb.index()].is_feature_guard;
