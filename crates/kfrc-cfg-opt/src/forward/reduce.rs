@@ -1396,6 +1396,10 @@ pub(super) fn reduce_single_inst(
             // `(x + y) - x -> y`, `(y + x) - x -> y`, `x - (x - y) -> y`, `(x - y) + y -> x`!
             // Directly folds `SliceLen(&buf[i..i + 32]) = (i + 32) - i -> 32`, crushing chunk BCE!
             if is_int_64 && matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
+                if let Some(index) = byte_address_difference(out, l, r, ty) {
+                    stats.constants_folded += 1;
+                    return index;
+                }
                 let lrec = out.inst(l);
                 if lrec.op == Opcode::BinOp
                     && matches!(decode_binop(lrec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
@@ -2934,6 +2938,50 @@ pub(super) fn reduce_single_inst(
                 }
             }
         }
+    }
+}
+
+/// Integerized byte addresses still obey (base + index) - base == index.
+fn byte_address_difference(
+    out: &Function,
+    end: ValueId,
+    base: ValueId,
+    ty: TyId,
+) -> Option<ValueId> {
+    if !matches!(out.inst(end).op, Opcode::Copy | Opcode::Cast | Opcode::IndexAddr) {
+        return None;
+    }
+    // Only strip representation-preserving casts. A narrowing conversion or
+    // extraction from a wide pointer changes the subtraction and must survive.
+    let address_bits = |mut v| -> Option<ValueId> {
+        for _ in 0..6 {
+            if out.scalar_int_info(out.ty(v))?.0 != 64 {
+                return None;
+            }
+            let r = out.inst(v);
+            let no_op = r.op == Opcode::Copy
+                || (r.op == Opcode::Cast
+                    && matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::IntToInt));
+            if !no_op {
+                return Some(v);
+            }
+            v = ValueId(r.a);
+        }
+        None
+    };
+    let addr = out.inst(address_bits(end)?);
+    if addr.op != Opcode::IndexAddr || addr.aux != 1 {
+        return None;
+    }
+    let index = ValueId(addr.b);
+    if out.ty(index) == ty
+        && matches!(out.types.shape(ty), TypeShape::Int { .. })
+        && out.scalar_int_info(ty)?.0 == 64
+        && address_bits(ValueId(addr.a))? == address_bits(base)?
+    {
+        Some(index)
+    } else {
+        None
     }
 }
 
