@@ -351,6 +351,27 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
     );
 
     let original = f.clone();
+    // Before inlining, the success and fallback paths must still share an
+    // epilogue. Exercise the early production entry point (other memcpy
+    // simplifications on its path may change the instruction forms).
+    let mut early = original.clone();
+    crate::memcpyopt::run_memcpyopt(&mut early);
+    assert!(matches!(early.blocks[success.index()].term, Terminator::Goto(t) if t.block == exit));
+    assert!(matches!(early.blocks[observe.index()].term, Terminator::Goto(t) if t.block == exit));
+
+    let mut late = early.clone();
+    crate::lowering::post_lir::run_post_lir(&mut late, true);
+    // CFG cleanup can expose whole-slot retirement as well. Either final
+    // rewrite must leave the success copy writing directly to the caller.
+    let final_copy = late.inst(first);
+    assert_eq!(final_copy.op, Opcode::CopyBytes);
+    assert!(!final_copy.is_dead());
+    assert_eq!(
+        late.extra_slice(final_copy.a, final_copy.b),
+        &[dst.0, tmp.0, count.0]
+    );
+
+    assert!(!forward_return_stores(&mut f));
     assert!(forward_final_return(&mut f));
     // StorageDead is a no-op in the IR evaluator. Check the emitted order
     // and both copy operands as well as running the semantic oracle below.
@@ -375,7 +396,7 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
     assert!(!f.is_slot_retired(SlotId(1)));
     for seed in [16, 0, 23, u64::MAX] {
         let expected = [16, 16, if seed == 16 { 101 } else { seed }];
-        for version in [&original, &f] {
+        for version in [&original, &early, &late, &f] {
             assert_eq!(output(version, seed), expected);
         }
     }
