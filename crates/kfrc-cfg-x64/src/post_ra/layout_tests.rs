@@ -1,0 +1,156 @@
+//! Verify final placement with actual rel8 displacements and machine evaluation.
+use super::*;
+use crate::mir::CondCode;
+fn bb(label: u32, depth: u16, insts: Vec<MInst>) -> MBlock {
+    MBlock {
+        label,
+        loop_depth: depth,
+        is_cold: false,
+        is_diverging: false,
+        insts,
+    }
+}
+fn machine(blocks: Vec<MBlock>) -> MFunc {
+    use kfrc_body::{FunctionAbi, PassMode, RecordedTypes, SizeAlign, TypeShape};
+    use kfrc_cfg_ir::{
+        LirFunction,
+        ir::{Function, Terminator},
+    };
+    let mut types = RecordedTypes::new();
+    let ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let mut f = Function::new(
+        "placement",
+        FunctionAbi {
+            args: vec![],
+            ret: PassMode::Ignore,
+            c_variadic: false,
+        },
+        ty,
+        types,
+    );
+    let entry = f.new_block();
+    f.blocks[entry.index()].term = Terminator::Return(None);
+    let mut m = crate::isel::select_instructions(&LirFunction::try_seal(f).unwrap());
+    m.rbp_as_gpr = true;
+    m.blocks = blocks;
+    m
+}
+fn mov(dst: PReg, imm: i64) -> MInst {
+    MInst::MovImm {
+        dst: Reg::Phys(dst),
+        imm,
+    }
+}
+fn ret() -> MInst {
+    MInst::Ret {
+        ret_regs: vec![PReg::Rax],
+        ret_xmms: vec![],
+    }
+}
+fn j(t: u32) -> MInst {
+    MInst::Jmp { target: t }
+}
+fn je(t: u32) -> MInst {
+    MInst::Jcc {
+        cc: CondCode::E,
+        target: t,
+    }
+}
+fn cmp() -> MInst {
+    MInst::CmpRI {
+        lhs: Reg::Phys(PReg::Rdi),
+        imm: 0,
+        is_32: false,
+    }
+}
+
+#[test]
+fn placed_diamond_preserves_both_edges_and_live_flags() {
+    let mut m = machine(vec![
+        bb(9, 0, vec![cmp(), je(8)]),
+        bb(7, 0, vec![mov(PReg::Rax, 12), j(5)]),
+        bb(8, 0, vec![mov(PReg::Rax, 19)]),
+        bb(5, 0, vec![ret()]),
+    ]);
+    m.blocks[1].is_cold = true;
+    super::layout::place(&mut m.blocks);
+    assert_eq!(
+        m.blocks.iter().map(|b| b.label).collect::<Vec<_>>(),
+        [9, 8, 5, 7]
+    );
+    for (input, expected) in [(0, 19), (1, 12)] {
+        assert_eq!(crate::eval::eval_machine(&m, &[input]).unwrap().0, expected);
+    }
+}
+#[test]
+fn edge_copy_cannot_clobber_the_other_path() {
+    for (alternate, hoisted) in [
+        (mov(PReg::Rax, 7), true),
+        (
+            MInst::Mov {
+                dst: Reg::Phys(PReg::Rcx),
+                src: Reg::Phys(PReg::Rax),
+            },
+            false,
+        ),
+    ] {
+        let mut b = vec![
+            bb(0, 0, vec![cmp(), je(2)]),
+            bb(1, 0, vec![alternate, ret()]),
+            bb(2, 0, vec![mov(PReg::Rax, 0), j(3)]),
+            bb(3, 0, vec![ret()]),
+        ];
+        super::edge_hoist::run(&mut b, None, (0, 0));
+        assert_eq!(b[2].insts.len() == 1, hoisted);
+        assert_eq!(b[0].insts.len() == 3, hoisted);
+    }
+}
+
+#[test]
+fn loop_padding_obeys_short_branch_slack_in_large_functions() {
+    // 2-byte entry jump, 5-byte mov, 2-byte loop back edge. 120 bytes
+    // before the return leave the entry branch exactly at +127.
+    let make = |fill: usize| {
+        let mut b = vec![
+            bb(0, 0, vec![je(3)]),
+            bb(1, 1, vec![mov(PReg::Rax, 0x12345678), je(1)]),
+            bb(2, 0, (0..fill).map(|_| MInst::Trap).collect()),
+            bb(3, 0, vec![ret()]),
+        ];
+        // >200 blocks without changing any actual PC offsets.
+        b.extend((4..206).map(|label| bb(label, 0, vec![])));
+        crate::encode::encode_x86_64(&machine(b)).bytes
+    };
+    let find_mov = |code: &[u8]| {
+        code.windows(5)
+            .position(|x| x == [0xb8, 0x78, 0x56, 0x34, 0x12])
+            .unwrap()
+    };
+    let roomy = make(0);
+    assert_eq!(find_mov(&roomy), 32);
+    let tight = make(60); // ud2 is two bytes.
+    assert_eq!(&tight[..2], &[0x74, 127]);
+    assert_eq!(find_mov(&tight), 2);
+}
+
+#[test]
+fn folded_fallthrough_keeps_flags_for_join() {
+    let mut m = machine(vec![
+        bb(0, 0, vec![cmp(), je(1)]),
+        bb(
+            1,
+            0,
+            vec![
+                MInst::SetCc {
+                    cc: CondCode::E,
+                    dst: Reg::Phys(PReg::Rax),
+                },
+                ret(),
+            ],
+        ),
+    ]);
+    super::post_alloc_cfg_cleanup(&mut m);
+    for (input, expected) in [(0, 1), (11, 0)] {
+        assert_eq!(crate::eval::eval_machine(&m, &[input]).unwrap().0, expected);
+    }
+}

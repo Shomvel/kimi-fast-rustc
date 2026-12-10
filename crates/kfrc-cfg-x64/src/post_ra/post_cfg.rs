@@ -634,32 +634,13 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
         }
     }
 
-    // Strip zero-offset fallthrough `Jmp`/`Jcc` targeting the immediately following block
-    // (and any dead `Cmp`/`Test` whose sole consumer was that stripped `Jcc`)!
+    // A fallthrough branch can disappear. Its comparison must remain: a
+    // tail-merged successor can consume the same flags in a setcc or cmov.
     for bi in 0..mfunc.blocks.len().saturating_sub(1) {
-        let next_lbl = mfunc.blocks[bi + 1].label;
-        while let Some(last) = mfunc.blocks[bi].insts.last() {
-            match *last {
-                MInst::Jmp { target } if target == next_lbl => {
-                    mfunc.blocks[bi].insts.pop();
-                }
-                MInst::Jcc { target, .. } if target == next_lbl => {
-                    mfunc.blocks[bi].insts.pop();
-                    if matches!(
-                        mfunc.blocks[bi].insts.last(),
-                        Some(
-                            MInst::CmpRR { .. }
-                                | MInst::CmpRI { .. }
-                                | MInst::CmpRM { .. } | MInst::TestRM { .. }
-                                | MInst::CmpMI { .. } | MInst::TestMI { .. }
-                                | MInst::TestRI { .. }
-                        )
-                    ) {
-                        mfunc.blocks[bi].insts.pop();
-                    }
-                }
-                _ => break,
-            }
+        let next = mfunc.blocks[bi + 1].label;
+        let insts = &mut mfunc.blocks[bi].insts;
+        while matches!(insts.last(), Some(MInst::Jmp { target } | MInst::Jcc { target, .. }) if *target == next) {
+            insts.pop();
         }
     }
 }
