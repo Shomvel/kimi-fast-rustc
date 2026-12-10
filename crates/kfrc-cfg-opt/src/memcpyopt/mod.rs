@@ -15,6 +15,8 @@
 //!    - Merges nested wrapper slots (`dst = FieldAddr(outer_slot, base_off)`).
 
 mod copy_fwd;
+mod discarded;
+pub(crate) use discarded::sink_discarded_copies;
 mod inplace_nrvo;
 mod return_place;
 mod return_relay;
