@@ -119,6 +119,7 @@ mod copy_optimization_tests {
         let arg = PReg(0).into();
         let clobbers = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)));
         let env = RegEnv {
+            has_pair_ldst: true,
             allocatable: [vec![PReg(1), PReg(0)], vec![]],
             callee_saved: PRegSet::EMPTY.with(PReg(1)),
             partially_saved: PRegSet::EMPTY,
@@ -145,6 +146,7 @@ mod copy_optimization_tests {
     #[test]
     fn argument_copy_preserves_other_fixed_values_before_and_after_it() {
         let env = RegEnv {
+            has_pair_ldst: true,
             allocatable: [vec![PReg(0), PReg(1)], vec![]],
             callee_saved: PRegSet::EMPTY,
             partially_saved: PRegSet::EMPTY,
@@ -232,6 +234,7 @@ mod copy_optimization_tests {
         let mut allocator = RegAllocator::default();
         const PAIRS: &[(PReg, PReg)] = &[(PReg(19), PReg(20))];
         let mut env = RegEnv {
+            has_pair_ldst: true,
             allocatable: [vec![PReg(0), PReg(19), PReg(20)], vec![]],
             callee_saved: PRegSet::EMPTY,
             partially_saved: PRegSet::EMPTY,
@@ -274,6 +277,7 @@ mod hotness_eviction_tests {
 
     fn int_env(n: u8) -> RegEnv {
         RegEnv {
+            has_pair_ldst: true,
             allocatable: [(0..n).map(PReg).collect(), vec![]],
             callee_saved: PRegSet::EMPTY,
             partially_saved: PRegSet::EMPTY,
@@ -840,6 +844,7 @@ fn split_value_matches_most_switch_edges() {
     let p02 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)).with(PReg(2)));
     let p01 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)).with(PReg(1)));
     let env = RegEnv {
+        has_pair_ldst: true,
         allocatable: [vec![PReg(0), PReg(1), PReg(2)], vec![]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
@@ -880,6 +885,7 @@ fn merge_coalesces_three_of_four_predecessors() {
     let p0 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(1)));
     let p1 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)));
     let env = RegEnv {
+        has_pair_ldst: true,
         allocatable: [vec![PReg(0), PReg(1)], vec![]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
@@ -939,6 +945,7 @@ fn vector_recolor_respects_partial_call_clobbers() {
     let vector = f.new_vreg(RegClass::Vec128);
     let (caller, partial, full) = (PReg(64), PReg(65), PReg(66));
     let env = RegEnv {
+        has_pair_ldst: true,
         allocatable: [vec![], vec![caller, partial, full]],
         callee_saved: PRegSet::EMPTY.with(partial).with(full),
         partially_saved: PRegSet::EMPTY.with(partial),
@@ -971,6 +978,7 @@ fn recoloring_does_not_add_vector_cycle_spills() {
     let [a, b, x, y] = std::array::from_fn(|_| f.new_vreg(RegClass::Vec128));
     let (r0, r1, r2) = (PReg(64), PReg(65), PReg(66));
     let env = RegEnv {
+        has_pair_ldst: true,
         allocatable: [vec![], vec![r0, r1, r2]],
         callee_saved: PRegSet::EMPTY,
         partially_saved: PRegSet::EMPTY,
@@ -1461,10 +1469,10 @@ fn moves_after_a_call_that_ends_a_block_are_not_made_on_its_unwind_edge() {
 }
 
 #[test]
-fn unsettled_forward_reloads_do_not_cross_unwind_edge() {
+fn long_reverse_chain_forwards_without_crossing_unwind_edge() {
     // Same invoking block B0 -> (B1, B2) where B1 is B0's single-pred
-    // layout successor, plus a 9-block reverse chain so
-    // `mirrors_at_block_starts` hits its round limit and returns None.
+    // layout successor. B3 stores p4 in s1 and reaches B4 through nine
+    // reverse edges. Only that reload may be forwarded.
     let j: &[(Option<u8>, &[u8])] = &[(None, &[]), (None, &[])];
     let mut blocks: Vec<EditTestBlock<'_>> = vec![
         (&[(Some(3), &[]), (Some(4), &[]), (None, &[0, 1, 2]), (None, &[])], &[1, 2]),
@@ -1485,10 +1493,11 @@ fn unsettled_forward_reloads_do_not_cross_unwind_edge() {
         mv(4, Loc::Stack(0), p1),
         mv(6, Loc::Stack(0), p1),
         mv(9, p4, Loc::Stack(1)),
+        mv(10, Loc::Stack(1), p4),
     ];
     let mut o = RaOutput { allocs, edits: edits.clone(), num_spill_slots: 2, ..Default::default() };
     forward_reloads(&f, &env(5), &mut o);
-    assert_eq!(o.edits, edits);
+    assert_eq!(o.edits, edits[..edits.len() - 1]);
 }
 
 /// `color_spill_slots` on `edits` (of a function with `slots` slots).
@@ -1594,7 +1603,7 @@ fn slots_of_calls_in_a_row_share_the_frame() {
     // Each call finds two values live, and no two calls the same ones:
     // two places do for all six.
     let mut f = RaFunc::default();
-    let e = RegEnv { allocatable: [(0..4).map(PReg).collect(), vec![]], callee_saved: PRegSet::EMPTY, partially_saved: PRegSet::EMPTY };
+    let e = RegEnv { has_pair_ldst: true, allocatable: [(0..4).map(PReg).collect(), vec![]], callee_saved: PRegSet::EMPTY, partially_saved: PRegSet::EMPTY };
     let c = f.add_clobber_set((0..4).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r))));
     f.begin_block();
     for _ in 0..3 {

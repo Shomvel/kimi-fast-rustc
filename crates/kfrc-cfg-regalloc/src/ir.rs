@@ -66,6 +66,8 @@ use crate::reg::*;
 /// The register file description the allocator works with.
 #[derive(Clone, Debug)]
 pub struct RegEnv {
+    /// Adjacent single-unit spill moves can be encoded as one load/store pair.
+    pub has_pair_ldst: bool,
     /// Allocatable registers per bank ([`RegClass::bank`]), in preference
     /// order. Put caller-saved registers first.
     pub allocatable: [Vec<PReg>; RegClass::NUM_BANKS],

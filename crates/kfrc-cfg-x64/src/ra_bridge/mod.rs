@@ -37,6 +37,7 @@ mod gap_resolver;
 mod operands;
 mod pre_ra;
 mod ssa;
+mod spill_fold;
 
 use frame::{finalize_local_rsp_frame, needs_stack_to_stack_scratch, restore_local_rsp_to_rbp, rewrite_neg_rbp_to_rsp};
 use gap_resolver::emit_gap_edits;
@@ -166,6 +167,7 @@ fn make_reg_env(allow_rbp: bool) -> RegEnv {
     }
     let xmms: Vec<WPReg> = (0..16u8).map(to_wxmm).collect();
     RegEnv {
+        has_pair_ldst: false,
         allocatable: [ints, xmms],
         callee_saved,
         partially_saved: PRegSet::EMPTY,
@@ -738,7 +740,9 @@ pub fn allocate_registers_wimmer_with_ipra(
     };
 
     let mut new_blocks = Vec::with_capacity(n_blocks);
+    let mut reloads = Vec::new();
     for mut blk in std::mem::take(&mut mfunc.blocks) {
+        reloads.clear();
         let mut out: Vec<MInst> = Vec::with_capacity(blk.insts.len() + 8);
         for mut inst in blk.insts.drain(..) {
             // Emit all edits scheduled for gap `global_i` (immediately before this instruction).
@@ -754,6 +758,7 @@ pub fn allocate_registers_wimmer_with_ipra(
                     &spill_disp,
                     emergency_disp,
                     &mut out,
+                    &mut reloads,
                 );
             }
 
@@ -810,6 +815,7 @@ pub fn allocate_registers_wimmer_with_ipra(
             }
             out.push(inst);
         }
+        spill_fold::fold_reloads(&mut out, &reloads);
         peephole_phys_block(&mut out, false, frame_opt, spill_range);
         new_blocks.push(MBlock {
             label: blk.label,

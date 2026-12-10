@@ -7,6 +7,7 @@ pub(super) fn emit_gap_edits(
     spill_disp: &impl Fn(u32, RegClass) -> i32,
     emergency_disp: i32,
     out: &mut Vec<MInst>,
+    reloads: &mut Vec<usize>,
 ) {
     let mut r11_live = false;
     for (ei, e) in gap_edits.iter().enumerate() {
@@ -236,6 +237,7 @@ pub(super) fn emit_gap_edits(
                 });
             }
             (Loc::Stack(s), to) if dst_phys(to).is_some() => {
+                reloads.push(out.len());
                 out.push(MInst::Load {
                     dst: Reg::Phys(dst_phys(to).unwrap()),
                     mem: MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s, RegClass::Int)),

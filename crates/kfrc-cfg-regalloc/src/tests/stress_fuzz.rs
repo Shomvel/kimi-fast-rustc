@@ -92,7 +92,7 @@ fn venv(nf: usize) -> (RegEnv, PRegSet, PRegSet) {
             clob.insert(*r);
         }
     }
-    (RegEnv { allocatable: [ints, floats], callee_saved: callee, partially_saved: partial }, clob, partial)
+    (RegEnv { has_pair_ldst: true, allocatable: [ints, floats], callee_saved: callee, partially_saved: partial }, clob, partial)
 }
 
 fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
