@@ -25,7 +25,7 @@ fn consumer(inst: &MInst, tmp: Reg, mem: MemOp, dead_after: bool) -> Option<MIns
                 dst,
                 lhs,
                 mem,
-                is_32,
+                bytes: if is_32 { 4 } else { 8 },
             })
         }
         MInst::CmpRR { lhs, rhs, is_32 }
@@ -35,11 +35,11 @@ fn consumer(inst: &MInst, tmp: Reg, mem: MemOp, dead_after: bool) -> Option<MIns
                 reg: if lhs == tmp { rhs } else { lhs },
                 mem,
                 mem_is_lhs: lhs == tmp,
-                is_32,
+                bytes: if is_32 { 4 } else { 8 },
             })
         }
         MInst::CmpRI { lhs, imm, is_32 } if lhs == tmp && dead_after => {
-            Some(MInst::CmpMI { mem, imm, is_32 })
+            Some(MInst::CmpMI { mem, imm, bytes: if is_32 { 4 } else { 8 } })
         }
         _ => None,
     }
