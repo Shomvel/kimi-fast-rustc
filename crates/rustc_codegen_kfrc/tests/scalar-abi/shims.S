@@ -451,3 +451,18 @@ poison_stack_c:
 
 .globl check_signed_wrapper
 .set check_signed_wrapper, check_c_signed8
+
+.text
+.globl read_stack_args
+.type read_stack_args, @function
+read_stack_args:
+    leaq 8(%rsp), %rax
+    testq $15, %rax
+    jne .Lbad_stack_alignment
+    movq 8(%rsp), %rax
+    imulq $31, %rax
+    addq 16(%rsp), %rax
+    ret
+.Lbad_stack_alignment:
+    ud2
+.size read_stack_args, .-read_stack_args

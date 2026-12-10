@@ -90,3 +90,8 @@ unsafe extern "C" {
     pub fn poison_stack_rust(function: RustStack, number: u64, predicate: u64) -> u64;
     pub fn poison_stack_c(function: CStack, number: u64, predicate: u64) -> u64;
 }
+
+pub type StackFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+unsafe extern "C" {
+    pub fn read_stack_args(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, x: u64, y: u64) -> u64;
+}
