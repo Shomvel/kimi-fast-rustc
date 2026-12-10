@@ -1,4 +1,10 @@
-# Aggregate construction, discard and return: rejected e72d816 experiment
+# Aggregate copy optimization
+
+[Selected 901994a full report and independent repeats](shared-exit/report.md) · [production ELF identities](shared-exit/binary-controls.json) · [477 workspace tests](shared-exit/workspace-tests.json).
+
+The selected implementation keeps a shared return for copies that x86 lowers inline and splits it only when the edge avoids an out-of-line copy. This restores the original Unicode and short-base64 executables, while retaining the optimized semver and serde_json executables byte for byte. These controls connect the exact historical assembly below with the final revision. The code and test commits are separate; the test commit changes only test fixtures and assertions.
+
+## Rejected intermediate e72d816
 
 [Measured suite and independent repeats](report.md) · [paired runtime and hardware counters](results/formal-direct/) · [compile and code size](compile.json) · [source identities](source-identity.json) · [477 workspace tests](workspace-tests.json).
 
