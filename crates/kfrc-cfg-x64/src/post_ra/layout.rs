@@ -18,6 +18,52 @@ fn falls_through(b: &MBlock) -> bool {
         )
 }
 
+// If no lanes matched, a vector scan often just advances to its next chunk.
+// Keep this common outer-loop edge adjacent rather than falling through into
+// a nested loop that verifies candidate lanes.
+fn mask_zero_taken(b: &MBlock) -> Option<bool> {
+    let mut ops = b.insts.as_slice();
+    if let [prefix @ .., MInst::Jmp { .. }] = ops {
+        ops = prefix;
+    }
+    let [
+        prefix @ ..,
+        MInst::CmpRI { lhs, imm: 0, .. },
+        MInst::Jcc { cc, .. },
+    ] = ops
+    else {
+        return None;
+    };
+    let taken = match cc {
+        CondCode::E => true,
+        CondCode::Ne => false,
+        _ => return None,
+    };
+    let mut tested = *lhs;
+    for inst in prefix.iter().rev() {
+        match *inst {
+            MInst::Mov { dst, src }
+            | MInst::Mov32 { dst, src }
+            | MInst::Movsx {
+                dst,
+                src,
+                src_bits: 32,
+            } if dst == tested => tested = src,
+            MInst::Simd128Xmm {
+                bitmask_dst: Some(dst),
+                ..
+            }
+            | MInst::SimdWideXmm {
+                bitmask_dst: Some(dst),
+                is_512: false,
+                ..
+            } if dst == tested => return Some(taken),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Follow the hottest outgoing edge to build a fallthrough chain. Prefer the
 /// existing fallthrough on ties; a back edge never starts a new chain.
 pub(super) fn place(blocks: &mut Vec<MBlock>) {
@@ -103,11 +149,33 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
             order.push(i);
             placed[i] = true;
             let [ft, other] = next(i);
-            let best = [other, ft]
-                .into_iter()
-                .flatten()
-                .filter(|&j| j > i && !placed[j] && slow[j] == slow[i])
-                .max_by_key(|&j| blocks[j].loop_depth);
+            let latch = if let (Some(a), Some(b)) = (ft, other)
+                && !slow[i]
+                && blocks[i].loop_depth > 0
+                && let Some(taken) = mask_zero_taken(&blocks[i])
+            {
+                let (zero, hit) = if taken { (b, a) } else { (a, b) };
+                let is_latch = matches!(&blocks[zero].insts[..],
+                    [MInst::Lea { dst, mem }, MInst::Jmp { .. }]
+                        if *dst == mem.base && mem.index.is_none() && mem.disp != 0)
+                    && matches!(next(zero), [Some(head), None] if head <= i
+                    && (head == i || next(head).contains(&Some(i))))
+                    && zero > i
+                    && !placed[zero]
+                    && !slow[zero]
+                    && blocks[zero].loop_depth == blocks[i].loop_depth
+                    && blocks[hit].loop_depth >= blocks[i].loop_depth;
+                is_latch.then_some(zero)
+            } else {
+                None
+            };
+            let best = latch.or_else(|| {
+                [other, ft]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&j| j > i && !placed[j] && slow[j] == slow[i])
+                    .max_by_key(|&j| blocks[j].loop_depth)
+            });
             match best {
                 Some(j) => i = j,
                 None => break,

@@ -154,3 +154,67 @@ fn folded_fallthrough_keeps_flags_for_join() {
         assert_eq!(crate::eval::eval_machine(&m, &[input]).unwrap().0, expected);
     }
 }
+
+#[test]
+fn a_mask_miss_falls_into_the_scan_step_only_for_the_tested_register() {
+    use crate::mir::XmmOperand;
+    let scan = Reg::Phys(PReg::Rdi);
+    let mask = Reg::Phys(PReg::Rax);
+    let xmm = XmmOperand::phys(0);
+    for cc in [CondCode::E, CondCode::Ne] {
+        for (tester, advance, should_place) in
+            [(mask, 32, true), (scan, 32, false), (mask, 0, false)]
+        {
+            let check = vec![
+                MInst::SimdWideXmm {
+                    op: kfrc_body::Simd128Op::Bitmask8,
+                    dst: xmm,
+                    lhs: xmm,
+                    rhs: xmm,
+                    rhs_mem: None,
+                    is_512: false,
+                    bitmask_dst: Some(mask),
+                    tmp: None,
+                },
+                MInst::Movsx {
+                    dst: mask,
+                    src: mask,
+                    src_bits: 32,
+                },
+                MInst::Mov32 {
+                    dst: mask,
+                    src: mask,
+                },
+                MInst::CmpRI {
+                    lhs: tester,
+                    imm: 0,
+                    is_32: true,
+                },
+                MInst::Jcc {
+                    cc,
+                    target: if cc == CondCode::E { 3 } else { 2 },
+                },
+                j(if cc == CondCode::E { 2 } else { 3 }),
+            ];
+            let mut blocks = vec![
+                bb(0, 1, vec![cmp(), je(4)]),
+                bb(1, 1, check),
+                bb(2, 2, vec![mov(PReg::Rax, 9), j(4)]),
+                bb(
+                    3,
+                    1,
+                    vec![
+                        MInst::Lea {
+                            dst: scan,
+                            mem: MemOp::base_disp(scan, advance),
+                        },
+                        j(0),
+                    ],
+                ),
+                bb(4, 0, vec![ret()]),
+            ];
+            super::layout::place(&mut blocks);
+            assert_eq!(blocks[2].label, if should_place { 3 } else { 2 });
+        }
+    }
+}
