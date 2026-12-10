@@ -1,0 +1,370 @@
+{
+ "sha": {
+  "main": {
+   "elf": "68e2e4c2d8bc88015ae917be53bef82e95959e62ca501aad7e5d92eb179f7add",
+   "rlib": "98532ffa7df71b8b5c9cc0bb44904647b617461af92f9365f092ca2e4c4c5075",
+   "text": "674d4c9245e9d4f18c6aff48adcf7d167905029c122b50d18c7af8fc2d7bb3ed",
+   "text_bytes": 287120
+  },
+  "no-layout": {
+   "elf": "5fcc8fe6d766896cf9efade0fbd98e2d98a3558a877a79cf6b113517f71f1657",
+   "rlib": "22b73aa3cdfcfe8e9f77a784252e5e5d5d48d25b4044adf65031c24b402a4132",
+   "text": "ab1d461cc8acf2d28226dffdcde3efe6331cf0d9cc9787e8ab65044de81c3b8a",
+   "text_bytes": 287056
+  }
+ },
+ "corpus_lines": 491,
+ "checksums": {
+  "encode": 55493921,
+  "decode": 42229339,
+  "short": 55990625
+ },
+ "count": 10000,
+ "stats": {
+  "wall_ns": [
+   1.0115736122711105,
+   -0.05814241425063926,
+   2.8048953339491867
+  ],
+  "cycles": [
+   2.0103629063392248,
+   -1.8264693399606124,
+   5.595775807971792
+  ],
+  "instructions": [
+   -1.4668451516271497,
+   -1.466870507514051,
+   -1.4667826903120074
+  ]
+ },
+ "raw": {
+  "wall": [
+   {
+    "no-layout": {
+     "wall_ns": 60034856
+    },
+    "main": {
+     "wall_ns": 60015396
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 57438950
+    },
+    "no-layout": {
+     "wall_ns": 59891541
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 60320645
+    },
+    "main": {
+     "wall_ns": 59647965
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 58737498
+    },
+    "no-layout": {
+     "wall_ns": 60472703
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 61552764
+    },
+    "no-layout": {
+     "wall_ns": 60177049
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 60323920
+    },
+    "main": {
+     "wall_ns": 58915435
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 60172522
+    },
+    "no-layout": {
+     "wall_ns": 60241626
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 61342668
+    },
+    "main": {
+     "wall_ns": 59797199
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 59225401
+    },
+    "no-layout": {
+     "wall_ns": 59137327
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 58882136
+    },
+    "no-layout": {
+     "wall_ns": 58033341
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 59632983
+    },
+    "no-layout": {
+     "wall_ns": 60166935
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 58461174
+    },
+    "no-layout": {
+     "wall_ns": 36313545
+    }
+   },
+   {
+    "main": {
+     "wall_ns": 34249576
+    },
+    "no-layout": {
+     "wall_ns": 40911368
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 34290458
+    },
+    "main": {
+     "wall_ns": 34013211
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 35162718
+    },
+    "main": {
+     "wall_ns": 34081985
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 34548756
+    },
+    "main": {
+     "wall_ns": 33095945
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 35409098
+    },
+    "main": {
+     "wall_ns": 34493092
+    }
+   },
+   {
+    "no-layout": {
+     "wall_ns": 34648636
+    },
+    "main": {
+     "wall_ns": 35301806
+    }
+   }
+  ],
+  "pmu": [
+   {
+    "main": {
+     "cycles": 119318694,
+     "instructions": 588320000
+    },
+    "no-layout": {
+     "cycles": 110430663,
+     "instructions": 579689910
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 115129539,
+     "instructions": 579689774
+    },
+    "main": {
+     "cycles": 109837902,
+     "instructions": 588320153
+    }
+   },
+   {
+    "main": {
+     "cycles": 112005190,
+     "instructions": 588319736
+    },
+    "no-layout": {
+     "cycles": 116350635,
+     "instructions": 579690335
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 115338265,
+     "instructions": 579690546
+    },
+    "main": {
+     "cycles": 111964149,
+     "instructions": 588320133
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 110559856,
+     "instructions": 579690743
+    },
+    "main": {
+     "cycles": 109457447,
+     "instructions": 588319675
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 110042238,
+     "instructions": 579690010
+    },
+    "main": {
+     "cycles": 111801157,
+     "instructions": 588320025
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 109441602,
+     "instructions": 579690250
+    },
+    "main": {
+     "cycles": 115990508,
+     "instructions": 588320058
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 122276882,
+     "instructions": 579690126
+    },
+    "main": {
+     "cycles": 109194541,
+     "instructions": 588319924
+    }
+   },
+   {
+    "main": {
+     "cycles": 108881066,
+     "instructions": 588319492
+    },
+    "no-layout": {
+     "cycles": 115229204,
+     "instructions": 579690216
+    }
+   },
+   {
+    "main": {
+     "cycles": 110201013,
+     "instructions": 588319704
+    },
+    "no-layout": {
+     "cycles": 109622160,
+     "instructions": 579690367
+    }
+   },
+   {
+    "main": {
+     "cycles": 108967194,
+     "instructions": 588320054
+    },
+    "no-layout": {
+     "cycles": 109581663,
+     "instructions": 579690087
+    }
+   },
+   {
+    "main": {
+     "cycles": 111659659,
+     "instructions": 588320022
+    },
+    "no-layout": {
+     "cycles": 109337493,
+     "instructions": 579690334
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 115299115,
+     "instructions": 579690386
+    },
+    "main": {
+     "cycles": 135376767,
+     "instructions": 588319729
+    }
+   },
+   {
+    "main": {
+     "cycles": 168195977,
+     "instructions": 588320000
+    },
+    "no-layout": {
+     "cycles": 179262756,
+     "instructions": 579690715
+    }
+   },
+   {
+    "main": {
+     "cycles": 166273427,
+     "instructions": 588320141
+    },
+    "no-layout": {
+     "cycles": 182000490,
+     "instructions": 579690320
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 166362191,
+     "instructions": 579690170
+    },
+    "main": {
+     "cycles": 179583002,
+     "instructions": 588320285
+    }
+   },
+   {
+    "main": {
+     "cycles": 170334996,
+     "instructions": 588319856
+    },
+    "no-layout": {
+     "cycles": 179467013,
+     "instructions": 579690055
+    }
+   },
+   {
+    "no-layout": {
+     "cycles": 181602656,
+     "instructions": 579690316
+    },
+    "main": {
+     "cycles": 169755907,
+     "instructions": 588319855
+    }
+   }
+  ]
+ }
+}
