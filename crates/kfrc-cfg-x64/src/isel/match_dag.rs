@@ -518,6 +518,7 @@ pub(super) fn match_block_dag(
                         && let TypeShape::Int { width, .. } = func.types.shape(func.ty(src))
                         && width.bits(64) > bits && width.bits(64) <= 64
                         && func.inst(src).op != Opcode::Const
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("store_low")
                     {
                         plan.covered.insert(val_id);
                         plan.matches.insert(v, DagMatch::StoreLow { src, bytes: bits / 8 });

@@ -622,7 +622,9 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
 pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Step 1: RPO copy/pack/i128 constant & identity cleanup + shared dead-slot DSE + linear DCE.
     if optimize {
-        super::select_guard::fold(func);
+        if !PassEnv::get().is_disabled("select_guard") {
+            super::select_guard::fold(func);
+        }
         super::guarded_args::fold(func);
         super::range_pair::fold(func);
         if !PassEnv::get().is_disabled("memcpyopt") {

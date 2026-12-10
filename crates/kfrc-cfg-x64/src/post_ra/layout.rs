@@ -153,6 +153,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
                 && !slow[i]
                 && blocks[i].loop_depth > 0
                 && let Some(taken) = mask_zero_taken(&blocks[i])
+                && !kfrc_cfg_ir::PassEnv::get().is_disabled("scan_latch")
             {
                 let (zero, hit) = if taken { (b, a) } else { (a, b) };
                 let is_latch = matches!(&blocks[zero].insts[..],
