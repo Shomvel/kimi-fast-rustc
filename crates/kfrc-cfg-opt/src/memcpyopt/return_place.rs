@@ -212,6 +212,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        sized_fixture(16)
+    }
+
+    fn sized_fixture(size: u32) -> Fixture {
         let mut types = RecordedTypes::new();
         let word = types.intern(
             TypeShape::Int {
@@ -222,9 +226,12 @@ mod tests {
         );
         let record = types.intern(
             TypeShape::Adt {
-                name: "TwoWords".into(),
+                name: "Record".into(),
             },
-            Some(SizeAlign { size: 16, align: 8 }),
+            Some(SizeAlign {
+                size: u64::from(size),
+                align: if size.is_multiple_of(8) { 8 } else { 1 },
+            }),
         );
         let ptr = types.intern(
             TypeShape::PlaceAddress { pointee: record },
@@ -236,13 +243,13 @@ mod tests {
             c_variadic: false,
         };
         let mut f = Function::new("construct", abi, ptr, types);
-        let dst = f.add_param(ptr, ValueFact::NonNull, 16);
+        let dst = f.add_param(ptr, ValueFact::NonNull, size);
         let build = f.new_block();
         let ret = f.new_block();
         let local = AliasDomain::local(0);
         let slot = f.add_slot(StackSlotDecl {
             ty: record,
-            size: 16,
+            size,
             align: 8,
             alias: local,
             is_indirect_ret: true,
@@ -253,12 +260,12 @@ mod tests {
             ptr,
             ValueFact::NonNull,
         );
-        let cid = f.add_const(ConstData::Scalar(16));
+        let cid = f.add_const(ConstData::Scalar(size.into()));
         let n = f.append_inst(
             build,
             InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
             word,
-            ValueFact::Const(16),
+            ValueFact::Const(size.into()),
         );
         f.append_inst(
             build,

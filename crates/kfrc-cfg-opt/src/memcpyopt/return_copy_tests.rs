@@ -12,6 +12,10 @@ struct Chain {
 }
 
 fn chain() -> Chain {
+    sized_chain(16)
+}
+
+fn sized_chain(size: u32) -> Chain {
     let Fixture {
         mut f,
         build,
@@ -21,18 +25,18 @@ fn chain() -> Chain {
         old,
         record,
         ..
-    } = fixture();
+    } = sized_fixture(size);
     let Terminator::Goto(exit) = f.blocks[build.index()].term else {
         unreachable!()
     };
     let ret = exit.block;
     let last = f.blocks[ret.index()].insts[0];
-    // Keep the fixture's construction: tmp = [16, original destination word].
+    // The first two words are the copy size and the old destination word.
     f.slots[0].is_indirect_ret = false;
     let alias = AliasDomain::local(1);
     let slot = f.add_slot(StackSlotDecl {
         ty: record,
-        size: 16,
+        size,
         align: 8,
         alias,
         is_indirect_ret: true,
@@ -250,7 +254,22 @@ fn jump(f: &mut Function, from: BlockId, to: BlockId) {
 // observe: read the old caller destination into an external counter; goto exit
 // exit: memcpy(dst,ret,N); return dst
 #[test]
-fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
+fn shared_epilogue_only_bypasses_an_out_of_line_copy() {
+    // Explicit decisions at each boundary. Give the predecessor the opposite
+    // temperature so it cannot stand in for the epilogue's copy decision.
+    for (size, cold_exit, split) in [
+        (16, true, false),
+        (17, true, true),
+        (16, false, false),
+        (64, false, false),
+        (65, false, true),
+        (80, false, true),
+    ] {
+        check_shared_exit(size, cold_exit, split);
+    }
+}
+
+fn check_shared_exit(size: u32, cold_exit: bool, split: bool) {
     let Chain {
         mut f,
         ret: exit,
@@ -260,9 +279,11 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
         count,
         dst,
         ..
-    } = chain();
+    } = sized_chain(size);
     let entry = BlockId(0);
     let [success, fallback, observe] = std::array::from_fn(|_| f.new_block());
+    f.blocks[exit.index()].is_cold = cold_exit;
+    f.blocks[success.index()].is_cold = !cold_exit;
     f.blocks[exit.index()]
         .insts
         .retain(|&v| v != staging && v != first);
@@ -304,8 +325,8 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
             else_target: jt(fallback),
         },
     );
-    // The fallback puts 16 first even for seed != 16. Publishing to dst early
-    // would cause observe to record 16 rather than seed.
+    // The fallback writes size as its first word even when seed differs.
+    // The intervening block must still observe the old caller word.
     for off in [0, 8] {
         f.append_inst(
             fallback,
@@ -320,6 +341,33 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
             ValueFact::Unknown,
         );
     }
+    let byte = f.types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    for (block, addr, alias, val) in [
+        (entry, tmp, AliasDomain::local(0), 0xa5),
+        (fallback, staging, AliasDomain::local(1), 0x7b),
+    ] {
+        let id = f.add_const(ConstData::Scalar(val));
+        let fill = f.append_inst(
+            block,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+            byte,
+            ValueFact::Const(val as u64),
+        );
+        for off in 16..size {
+            f.append_inst(
+                block,
+                InstRec::new(Opcode::Store, alias, off, addr.0, fill.0),
+                byte,
+                ValueFact::Unknown,
+            );
+        }
+    }
     let before = f.append_inst(
         observe,
         InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
@@ -331,7 +379,7 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
         InstRec::new(
             Opcode::Store,
             AliasDomain::SHARED_UNKNOWN,
-            16,
+            size,
             dst.0,
             before.0,
         ),
@@ -363,16 +411,23 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
     crate::lowering::post_lir::run_post_lir(&mut late, true);
     // CFG cleanup can expose whole-slot retirement as well. Either final
     // rewrite must leave the success copy writing directly to the caller.
-    let final_copy = late.inst(first);
-    assert_eq!(final_copy.op, Opcode::CopyBytes);
-    assert!(!final_copy.is_dead());
-    assert_eq!(
-        late.extra_slice(final_copy.a, final_copy.b),
-        &[dst.0, tmp.0, count.0]
-    );
-
+    // The CFG analysis may recompute synthetic cold bits. For a block large
+    // enough to call memcpy at either temperature the pipeline must bypass.
+    if size > 64 {
+        let final_copy = late.inst(first);
+        assert_eq!(final_copy.op, Opcode::CopyBytes);
+        assert!(!final_copy.is_dead());
+        assert_eq!(
+            late.extra_slice(final_copy.a, final_copy.b),
+            &[dst.0, tmp.0, count.0]
+        );
+    }
     assert!(!forward_return_stores(&mut f));
-    assert!(forward_final_return(&mut f));
+    assert_eq!(
+        forward_final_return(&mut f),
+        split,
+        "size={size} cold_exit={cold_exit}"
+    );
     // StorageDead is a no-op in the IR evaluator. Check the emitted order
     // and both copy operands as well as running the semantic oracle below.
     let live: Vec<_> = f.blocks[success.index()]
@@ -387,17 +442,45 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
     );
     assert_eq!(
         f.extra_slice(live[0].a, live[0].b),
-        &[dst.0, tmp.0, count.0]
+        &[if split { dst.0 } else { staging.0 }, tmp.0, count.0]
     );
     assert_eq!(live[1].aux, f.inst(tmp).aux);
-    assert!(matches!(f.blocks[success.index()].term,Terminator::Return(Some(p)) if p==dst));
+    if split {
+        assert!(matches!(f.blocks[success.index()].term,Terminator::Return(Some(p)) if p==dst));
+    } else {
+        assert!(matches!(f.blocks[success.index()].term,Terminator::Goto(t) if t.block==exit));
+    }
     assert!(matches!(f.blocks[observe.index()].term,Terminator::Goto(t) if t.block==exit));
     assert_eq!(copies(&f, exit), 1);
     assert!(!f.is_slot_retired(SlotId(1)));
-    for seed in [16, 0, 23, u64::MAX] {
-        let expected = [16, 16, if seed == 16 { 101 } else { seed }];
+    let n = u64::from(size);
+    for seed in [n, 0, 23, u64::MAX] {
+        let success = seed == n;
+        let mut expected = vec![if success { 0xa5 } else { 0x7b }; size as usize];
+        for chunk in expected[..16].chunks_exact_mut(8) {
+            chunk.copy_from_slice(&n.to_le_bytes());
+        }
+        expected.extend_from_slice(&(if success { 101u64 } else { seed }).to_le_bytes());
         for version in [&original, &early, &late, &f] {
-            assert_eq!(output(version, seed), expected);
+            kfrc_cfg_ir::verify::verify_function(version).unwrap();
+            let mut mem = Memory::new();
+            let p = mem.alloc(expected.len(), 8);
+            mem.write_bytes(p, &vec![0xcc; expected.len()]).unwrap();
+            mem.write_u64(p, seed).unwrap();
+            mem.write_u64(p + n, 101).unwrap();
+            let r = eval_function_with_memory(
+                version,
+                &[EvalValue::Scalar(p)],
+                &HashMap::default(),
+                &mut mem,
+            )
+            .unwrap();
+            assert_eq!(r.value, EvalValue::Scalar(p));
+            assert_eq!(
+                mem.read_bytes(p, expected.len()).unwrap(),
+                expected,
+                "size={size}, seed={seed}"
+            );
         }
     }
 }
