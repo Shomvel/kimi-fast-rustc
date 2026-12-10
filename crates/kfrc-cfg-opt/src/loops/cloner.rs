@@ -10,18 +10,19 @@ use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, RangeU32, 
 
 use super::clone_inst_into_block;
 
-/// Linear cold-trap spine representation: a single-entry linear chain of blocks
-/// `spine[0] -> spine[1] -> ... -> spine[k]` where every intermediate `spine[i]` (`i < k`)
-/// branches between `spine[i+1]` and a diverging cold trap block `cold_bb` (e.g. bounds checks).
+/// Traps belong to the original spine; a shared exit retains its original CFG and edge arguments.
+pub(super) enum Exit {
+    CloneTrap(BlockId, Vec<ValueId>),
+    Shared(JumpTarget),
+}
+
 pub(super) struct ColdTrapSpine {
     /// Ordered hot blocks from first body block to latch.
     pub(super) spine: Vec<BlockId>,
-    /// For each `i < spine.len() - 1`: `(cond_val, cold_bb, next_is_then)`.
-    pub(super) side_exits: Vec<(ValueId, BlockId, bool)>,
+    /// For each intermediate block: condition, side exit, and polarity of the continuing edge.
+    pub(super) side_exits: Vec<(ValueId, Exit, bool)>,
     /// Live instructions for each spine block.
     pub(super) spine_insts: Vec<Vec<ValueId>>,
-    /// Live instructions for each side cold block.
-    pub(super) cold_insts: Vec<Vec<ValueId>>,
     /// Total live instruction count across `spine`.
     pub(super) total_spine_insts: usize,
     /// True if any spine block has a cold-trap branch or explicit `BoundsCheck`.
@@ -64,6 +65,18 @@ impl FullUnrollBudget {
 /// and `RuntimeUnroll`.
 pub(super) struct LoopSpineCloner;
 
+impl ColdTrapSpine {
+    pub(super) fn cloned_exits(&self) -> impl Iterator<Item = BlockId> + '_ {
+        self.side_exits.iter().filter_map(|(_, e, _)| match e {
+            Exit::CloneTrap(b, _) => Some(*b),
+            Exit::Shared(_) => None,
+        })
+    }
+    pub(super) fn shared_exits(&self) -> bool {
+        self.side_exits.iter().any(|(_, e, _)| matches!(e, Exit::Shared(_)))
+    }
+}
+
 impl LoopSpineCloner {
     pub(super) fn is_diverging_cold_trap_block(
         func: &Function,
@@ -99,11 +112,11 @@ impl LoopSpineCloner {
         first_bb: BlockId,
         header: BlockId,
         max_spine_blocks: usize,
+        early_exit_latch: Option<BlockId>,
     ) -> Option<ColdTrapSpine> {
         let mut spine = Vec::new();
         let mut side_exits = Vec::new();
         let mut spine_insts = Vec::new();
-        let mut cold_insts = Vec::new();
         let mut seen: HashSet<BlockId> = HashSet::default();
         let mut total_spine_insts = 0usize;
         let mut has_bounds_guard = false;
@@ -145,7 +158,6 @@ impl LoopSpineCloner {
                         | Opcode::InlineAsm
                         | Opcode::HeapAlloc
                         | Opcode::HeapFree
-                        | Opcode::SlotAddr
                         | Opcode::CopyBytes
                 ) {
                     return None;
@@ -175,8 +187,7 @@ impl LoopSpineCloner {
                             .copied()
                             .filter(|&v| !func.inst(v).is_dead())
                             .collect();
-                        side_exits.push((cond, else_target.block, true));
-                        cold_insts.push(clive);
+                        side_exits.push((cond, Exit::CloneTrap(else_target.block, clive), true));
                         has_bounds_guard = true;
                         cur = then_target.block;
                     } else if then_target.args.is_empty()
@@ -189,10 +200,23 @@ impl LoopSpineCloner {
                             .copied()
                             .filter(|&v| !func.inst(v).is_dead())
                             .collect();
-                        side_exits.push((cond, then_target.block, false));
-                        cold_insts.push(clive);
+                        side_exits.push((cond, Exit::CloneTrap(then_target.block, clive), false));
                         has_bounds_guard = true;
                         cur = else_target.block;
+                    } else if let Some(latch) = early_exit_latch {
+                        let (next, side, next_is_then) = match (
+                            dom.dominates(then_target.block, latch),
+                            dom.dominates(else_target.block, latch),
+                        ) {
+                            (true, false) => (then_target, else_target, true),
+                            (false, true) => (else_target, then_target, false),
+                            _ => return None,
+                        };
+                        if !next.args.is_empty() || seen.contains(&side.block) {
+                            return None;
+                        }
+                        side_exits.push((cond, Exit::Shared(side), next_is_then));
+                        cur = next.block;
                     } else {
                         return None;
                     }
@@ -205,7 +229,6 @@ impl LoopSpineCloner {
             spine,
             side_exits,
             spine_insts,
-            cold_insts,
             total_spine_insts,
             has_bounds_guard,
         })
@@ -234,39 +257,43 @@ impl LoopSpineCloner {
                 map.insert(iv, cloned);
             }
             if si < last_idx {
-                let (side_cond, orig_cold_bb, next_is_then) = cs.side_exits[si];
+                let (side_cond, side, next_is_then) = &cs.side_exits[si];
                 let next_bb = func.new_block();
                 func.blocks[next_bb.index()].loop_depth = depth;
                 func.blocks[next_bb.index()].is_cold = false;
-                let new_cold = func.new_block();
-                func.blocks[new_cold.index()].loop_depth = 0;
-                func.blocks[new_cold.index()].is_cold = true;
-                let mut cold_map = map.clone();
-                for &civ in &cs.cold_insts[si] {
-                    let cloned = clone_inst_into_block(func, new_cold, civ, &cold_map);
-                    cold_map.insert(civ, cloned);
-                }
-                func.blocks[new_cold.index()].term =
-                    func.blocks[orig_cold_bb.index()].term.clone();
-                let mapped_cond = *map.get(&side_cond).unwrap_or(&side_cond);
+                let side_target = match side {
+                    Exit::CloneTrap(orig, insts) => {
+                        let bb = func.new_block();
+                        func.blocks[bb.index()].is_cold = true;
+                        let mut local_map = map.clone();
+                        for &v in insts {
+                            let nv = clone_inst_into_block(func, bb, v, &local_map);
+                            local_map.insert(v, nv);
+                        }
+                        func.blocks[bb.index()].term = func.blocks[orig.index()].term.clone();
+                        JumpTarget { block: bb, args: RangeU32::EMPTY }
+                    }
+                    Exit::Shared(target) => {
+                        let args = func.edge_arg_slice(target.args).iter()
+                            .map(|a| *map.get(a).unwrap_or(a)).collect::<Vec<_>>();
+                        JumpTarget { block: target.block, args: func.push_edge_args(&args) }
+                    }
+                };
+                let mapped_cond = *map.get(side_cond).unwrap_or(side_cond);
                 let next_t = JumpTarget {
                     block: next_bb,
                     args: RangeU32::EMPTY,
                 };
-                let cold_t = JumpTarget {
-                    block: new_cold,
-                    args: RangeU32::EMPTY,
-                };
-                func.blocks[cur_bb.index()].term = if next_is_then {
+                func.blocks[cur_bb.index()].term = if *next_is_then {
                     Terminator::Branch {
                         cond: mapped_cond,
                         then_target: next_t,
-                        else_target: cold_t,
+                        else_target: side_target,
                     }
                 } else {
                     Terminator::Branch {
                         cond: mapped_cond,
-                        then_target: cold_t,
+                        then_target: side_target,
                         else_target: next_t,
                     }
                 };

@@ -1,0 +1,50 @@
+{
+ "base": {
+  "sha256": "729081ab50f6457d377803359bb8e877a12c195a2f6c1b27e56b2845f29ce3ef",
+  "symbol_bytes": 1153,
+  "static_insts": 304,
+  "mul_imul_pairs_within3": 6,
+  "pair_examples": [
+   "['mul', 'r11'] + ['imul', 'r13,r13,0xf4240']",
+   "['mul', 'r11'] + ['imul', 'r12,r12,0xf4240']",
+   "['mul', 'r11'] + ['imul', 'r12,r12,0xf4240']",
+   "['mul', 'r11'] + ['imul', 'r8,r13']",
+   "['mul', 'r11'] + ['imul', 'r9,r13']",
+   "['mul', 'r11'] + ['imul', 'r9,r13']"
+  ],
+  "calls": 8,
+  "mul": 15,
+  "imul": 7,
+  "div": 1,
+  "branch_ins": 35,
+  "stack_refs": 54
+ },
+ "combo": {
+  "sha256": "52edb34ab77a49cf869746c0f49b46aaeba0f50d7fc2eb81999d7b7f89a7d994",
+  "symbol_bytes": 928,
+  "static_insts": 241,
+  "mul_imul_pairs_within3": 0,
+  "pair_examples": [],
+  "calls": 7,
+  "mul": 14,
+  "imul": 1,
+  "div": 1,
+  "branch_ins": 32,
+  "stack_refs": 37
+ },
+ "llvm": {
+  "sha256": "e68e188e97befc45260ab19474c2f2a090f539dbe51027085a6f724376542585",
+  "symbol_bytes": 792,
+  "static_insts": 190,
+  "mul_imul_pairs_within3": 1,
+  "pair_examples": [
+   "['mul', 'r15'] + ['imul', 'rax,rdx,0xf4240']"
+  ],
+  "calls": 5,
+  "mul": 9,
+  "imul": 2,
+  "div": 1,
+  "branch_ins": 16,
+  "stack_refs": 7
+ }
+}

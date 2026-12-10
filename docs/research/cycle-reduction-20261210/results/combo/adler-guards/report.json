@@ -1,0 +1,54 @@
+{
+ "sse2-llvm": {
+  "features": "+sse2,-sse4.1",
+  "elf": "e88fd657f64bb0dd7d37b9a25b218460872da970f9a6d8a9df2dd54ff9bdd697",
+  "rlib": "cffa32b178e23f33b5aa85d09c063e960b90ff3e49b3ca63d4b52bee03c1f22e",
+  "cases": 2040,
+  "matched_simd": {
+   "pmovzxbd": 0,
+   "punpcklbw": 4,
+   "punpcklwd": 4,
+   "psadbw": 0,
+   "pmaddwd": 0
+  }
+ },
+ "sse2-combo": {
+  "features": "+sse2,-sse4.1",
+  "elf": "d413f4b08e4f394dd1c00f503330e11e63a0258a7ba073e55b1ab3525c4208d3",
+  "rlib": "75ffb74bb4b62fd93d98a9c650114922ff5798556327e3eb130db2a1b7442112",
+  "cases": 2040,
+  "matched_simd": {
+   "pmovzxbd": 0,
+   "punpcklbw": 6,
+   "punpcklwd": 6,
+   "psadbw": 0,
+   "pmaddwd": 0
+  }
+ },
+ "sse41-llvm": {
+  "features": "+sse4.1",
+  "elf": "b94574e6565113a3b140cf4716f59474d4e18628f243bb671cc0004454c27c25",
+  "rlib": "6db8484ab9dc762b74009aad1f0deb462af1edc984ab8173eee106828f750642",
+  "cases": 2040,
+  "matched_simd": {
+   "pmovzxbd": 5,
+   "punpcklbw": 0,
+   "punpcklwd": 0,
+   "psadbw": 0,
+   "pmaddwd": 0
+  }
+ },
+ "sse41-combo": {
+  "features": "+sse4.1",
+  "elf": "21df56609bd58dbeb0b19041ea925a41c74baa31440887fd1175dfba079750da",
+  "rlib": "99224e98090749a054e79507a286e1a4de0ddbcdfe0658a4cc5d7142d2010f4d",
+  "cases": 2040,
+  "matched_simd": {
+   "pmovzxbd": 2,
+   "punpcklbw": 4,
+   "punpcklwd": 4,
+   "psadbw": 0,
+   "pmaddwd": 0
+  }
+ }
+}

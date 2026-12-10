@@ -298,6 +298,10 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     let ca = scalar_const_u64(func, a);
                     let cb = scalar_const_u64(func, b);
                     let bop = decode_binop(rec.aux);
+                    if let Some(answer) = crate::wide_int::compare(func, bop, rec.is_signed(), a, b) {
+                        fold_to_scalar_const(func, v, u64::from(answer));
+                        continue;
+                    }
                     if let (Some(va), Some(vb)) = (ca, cb)
                         && let Some((op_bits, _)) = func.scalar_int_info(func.ty(a))
                         && let Some((op_bits_b, _)) = func.scalar_int_info(func.ty(b))
@@ -623,6 +627,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     }
     if optimize && func.has_loops && distribute_loop_selects(func) {
         lir_cleanup(func);
+    }
+    if optimize && crate::wide_int::reuse_low_products(func) {
+        func.recompute_uses();
     }
     crate::fsched::run_sink_constants(func);
     if optimize && !env.is_disabled("fsched") {

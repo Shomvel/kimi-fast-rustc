@@ -1301,6 +1301,25 @@ pub(super) fn emit_minst(
                         emit_mem_op(bytes, false, &[0x0F, 0x11], x, *mem);
                     }
                 }
+                MInst::LoadXmmInt { xmm, mem, kind } => {
+                    use crate::mir::XmmIntLoad::*;
+                    let x = xmm.to_phys().0;
+                    let (prefix, pp, map, opcode) = match kind {
+                        Dword => (0x66, 1, 1, 0x6e),
+                        Qword => (0xf3, 2, 1, 0x7e),
+                        BytesToDwords => (0x66, 1, 2, 0x31),
+                    };
+                    if use_vex_128 {
+                        emit_vex_mem(bytes, map, pp, 0, 0, opcode, x, 0, *mem);
+                    } else {
+                        bytes.push(prefix);
+                        if map == 2 {
+                            emit_mem_op(bytes, false, &[0x0f, 0x38, opcode], x, *mem);
+                        } else {
+                            emit_mem_op(bytes, false, &[0x0f, opcode], x, *mem);
+                        }
+                    }
+                }
                 MInst::LoadXmm128 { xmm, mem } => {
                     let x = xmm.to_phys().0;
                     if use_vex_128 {

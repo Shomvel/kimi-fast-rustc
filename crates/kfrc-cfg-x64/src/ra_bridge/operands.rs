@@ -409,7 +409,7 @@ pub(super) fn push_inst_operands(
             use_mem!(mem);
             (0, NO_CLOBBER)
         }
-        MInst::LoadXmm128 { xmm, mem } => {
+        MInst::LoadXmm128 { xmm, mem } | MInst::LoadXmmInt { xmm, mem, .. } => {
             def_x!(*xmm);
             use_mem!(mem);
             (0, NO_CLOBBER)
@@ -965,7 +965,7 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take_x!(src);
             take_mem!(mem);
         }
-        MInst::LoadXmm128 { xmm, mem } => {
+        MInst::LoadXmm128 { xmm, mem } | MInst::LoadXmmInt { xmm, mem, .. } => {
             take_x!(xmm);
             take_mem!(mem);
         }
@@ -1272,7 +1272,7 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::AluMI { mem, .. }
         | MInst::LoadFloat { mem, .. }
         | MInst::StoreFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
+        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
         | MInst::StoreXmm128 { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::StoreVecWide { mem, .. } => mem_f!(mem),
@@ -1552,7 +1552,7 @@ pub(crate) fn rewrite_inst_defs_xmm(inst: &mut MInst, mut f: impl FnMut(&mut Xmm
         | MInst::FloatToFloatXmm { dst, .. }
         | MInst::IntToFloatXmm { dst, .. }
         | MInst::FloatUnaryXmm { dst, .. } => f(dst),
-        MInst::MovToXmm { xmm, .. } | MInst::LoadXmm128 { xmm, .. } => f(xmm),
+        MInst::MovToXmm { xmm, .. } | MInst::LoadXmm128 { xmm, .. } | MInst::LoadXmmInt { xmm, .. } => f(xmm),
         MInst::LoadVecWide { reg, .. } => f(reg),
         MInst::MovHiToXmm { dst, tmp, .. } => {
             f(dst);

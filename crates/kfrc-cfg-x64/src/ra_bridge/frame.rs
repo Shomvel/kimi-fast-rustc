@@ -45,7 +45,7 @@ pub(super) fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
         | MInst::LoadSx { mem, .. }
         | MInst::AtomicLoad { mem, .. }
         | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
+        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::AtomicStore { mem, .. }
@@ -78,7 +78,7 @@ pub(super) fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
         | MInst::LoadSx { mem, .. }
         | MInst::AtomicLoad { mem, .. }
         | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
+        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::AtomicStore { mem, .. }
@@ -112,7 +112,7 @@ pub(super) fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
         | MInst::LoadSx { mem, .. }
         | MInst::AtomicLoad { mem, .. }
         | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. }
+        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
         | MInst::LoadVecWide { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::AtomicStore { mem, .. }

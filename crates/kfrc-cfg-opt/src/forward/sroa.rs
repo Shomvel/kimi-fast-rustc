@@ -1,6 +1,8 @@
 use super::*;
 use kfrc_cfg_ir::ir::SlotId;
 
+mod subword;
+
 /// Return `(byte_size, is_signed, bank_tag)` if `ty` fits in one scalar/pointer/vector register.
 /// `bank_tag`: `0` = GPR / 16B scalar pair, `1` = Float (Bank 1), `2` = SIMD Vector (Bank 1, 16/32/64B).
 /// L6 + Stage 2b: Separates `bank_tag` so `u64`/`f64`/`Vec128`/`Vec256`/`Vec512` NEVER cross-alias!
@@ -1324,6 +1326,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         }
     }
 
+    let mut subword_plans = HashMap::default();
     for si in 0..n_slots {
         if ineligible[si] {
             continue;
@@ -1371,6 +1374,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             }
         }
         if overlaps {
+            if !has_field_escapes && !has_cold_escapes {
+                subword::plan(func, &dom, si, &mut fields, &stores_of_slot[si], &loads_of_slot[si],
+                              &storage_lives_of_slot[si], &mut subword_plans);
+            }
             continue;
         }
 
@@ -1968,6 +1975,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 func.inst_table.get_mut(v).mark_dead();
             }
         }
+    }
+    if !subword_plans.is_empty() {
+        subword::rewrite(func, &dom.rpo, &subword_plans);
+        promoted_any = true;
     }
     promoted_any
 }

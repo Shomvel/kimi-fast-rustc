@@ -97,6 +97,7 @@ active_suites=(
     static-loads
     storage-representation
     switches
+    wide-integer
 )
 
 if [ "$all_e2e" -eq 1 ]; then

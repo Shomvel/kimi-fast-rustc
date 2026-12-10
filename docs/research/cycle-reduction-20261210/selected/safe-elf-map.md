@@ -1,0 +1,26 @@
+# 全部 ELF 指纹及来源映射
+
+每行先给 safe 对应的 SHA256，并列出其他逐字节相同的臂。base=main 0d68067，abc=上轮完整三项组合（d599f31），early=去掉后布局触发，cover=加完整覆盖守卫。符号、对象文件和源代码相似都不等同于最终 ELF 相同。
+
+|套件|库（或 driver）|safe ELF SHA256|与 safe 相同的臂|
+|---|---|---|---|
+|primary|adler2|52404a09ab121bc9f28fb93a4e0c2f2ed024340afd6ecff0e785995df9a829fe|独有|
+|primary|base64|29e3c919065de6e9e480cf516dde36a4063ddad96fa3299dc89b1a4b8d71c4e1|独有|
+|primary|crc32fast|957ea0e785c3d16039cdd99418e14a2d152d259fb1d9611eac12080f5da005a9|base|
+|primary|fastrand|423c52b1ab0261837aa3df0e5f3b27d933640c9a889fb7bd3332e689b6b9af07|独有|
+|primary|flate2|edbb824df219f969fdf76a513f617ee00f090bc2dd2a9d0ff795a32976c3935d|base|
+|primary|hashbrown|d0affcd9f9e0ec9ccc811721b011e0b99563e10974126e48c7e1cef446471f0e|独有|
+|primary|httparse|f80e335ccac0bb8816369eaa9a4dbc836930b0b435530dd92a3de820eb5a7739|独有|
+|primary|itoa|d09d6dec77e761711c62ffd37f7bd53fec12bd1fe571e0cb9acd8a42468ab379|base, early, cover|
+|primary|memchr|213bb50f97712e6deb06e261a1ca388b164870f1751db9cf066ba0084e43e404|独有|
+|primary|percent-encoding|7b9a5e64f824a3d7c5f0aea7fadc3ce578817864b5b08ac32c209806df6a5f4e|base|
+|primary|ryu|31cec5cc8f068fbaf6ddca5ca12fc9edfdb1df70e151369a075747806c3cdec0|base, early, cover, abc|
+|primary|semver|99836459116daf09779a07be8dfa021aa197c8c4a5c8253517d8a53e5d6513dd|base|
+|primary|serde_json|e4ce704de513cc883b00afbca35e5329cfcd9900ce5f4a9dc11dcf94e911208f|独有|
+|primary|shlex|bacd40d49f3b02de3e32906ffda716290ef251393ef09581fbb21f61796f57ff|base|
+|primary|unicode-segmentation|b988ed2c669e6d9ed03d70947360f82a8af243e99bbefbed8f929b06b264ba41|base|
+|holdout|semver|4fa6205af607b10efc746a77cf0a4ee5093c09e7b301d619ac5b7a292b4fc2ee|base|
+|holdout|regex-syntax|8c5817ec5ce6e2adaf1e55acea1d868249bc2db424558e7f15153580f83cf8d1|独有|
+|holdout|base64|81f5a3c9cf3625e3d14385647d3eaabe4b88a5062e4a364924ac8419a9f98540|独有|
+|holdout|unicode-segmentation|a8d7053318a3e51373a5ea0a699cb136fb531e37d64fe4164a82721157ae0f2f|base, cover|
+|holdout|humantime|6ef40590597e8b8d06ec2eb38deb8bbf63ab474a22d397d9bff753413773f711|独有|

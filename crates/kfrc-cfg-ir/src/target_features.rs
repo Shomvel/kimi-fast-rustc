@@ -551,7 +551,7 @@ pub fn simd_legality(
             | Bitmask32 | Bitmask64 | PsadBw | PmaddWd | Shl32 | Splat8 | Splat16 | Splat32
             | Splat64 | ShrU16Imm(_) | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_)
             | Shl64Imm(_) | PackSsDw | PackSsWb | PackUsWb | Pshufd(_) | Pslldq(_) | Psrldq(_)
-            | UnpackLo8 | UnpackLo16 | PunpcklQdq | PunpckhQdq | ScalarToVecZero | ExtractLane0 => true,
+            | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ScalarToVecZero | ExtractLane0 => true,
             // SSSE3
             Pshufb | PmaddUbSw | Palignr(_) => tf.has_ssse3(),
             // SSE4.1
@@ -584,7 +584,7 @@ pub fn simd_legality(
             | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpLtU8 | MinU8 | MaxU8 | MinS8 | MaxS8
             | Pshufb | Bitmask8 | Splat8 | Palignr(_) | Perm2x128(_) | ShrU16Imm(_)
             | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | Pshufd(_)
-            | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackLo16 | PunpcklQdq | PunpckhQdq | ExtractLane0 | Insert128(_)
+            | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ExtractLane0 | Insert128(_)
             | Extract128(_) | ZeroExt128To256 => true,
             // 256-bit VPCLMULQDQ explicitly requires `vpclmulqdq` (NOT implied by avx2+pclmulqdq!).
             Pclmul00 | Pclmul01 | Pclmul10 | Pclmul11 => tf.has_vpclmulqdq(),

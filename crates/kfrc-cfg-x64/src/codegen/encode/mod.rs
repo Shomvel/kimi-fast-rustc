@@ -150,7 +150,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         b.insts.iter().any(|i| {
             matches!(
                 i,
-                MInst::Simd128Xmm { .. } | MInst::LoadXmm128 { .. } | MInst::StoreXmm128 { .. }
+                MInst::Simd128Xmm { .. } | MInst::LoadXmm128 { .. } | MInst::LoadXmmInt { .. } | MInst::StoreXmm128 { .. }
             )
         })
     });
