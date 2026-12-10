@@ -99,6 +99,19 @@ pub(super) fn plan(
         {
             continue;
         }
+        // A 128-bit (or larger) aggregate built from u32 lanes is already split
+        // into word pairs by the aggregate forwarder. Repacking each pair into
+        // u64 only to unpack both halves hides independent lanes from SLP.
+        if f.slots[slot].size >= 16
+            && bytes == 8
+            && ws.clone().all(|s| s.5 == bytes)
+            && rs.clone().all(|r| r.4 == 4 && (r.3 - base) % 4 == 0)
+            && [base, base + 4]
+                .iter()
+                .all(|off| rs.clone().any(|r| r.3 == *off))
+        {
+            continue;
+        }
         let init_rec = f.inst(st);
         let single = (ws.clone().count() == 1).then_some(value);
         let mut record = |v, off, width| {
@@ -410,6 +423,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn keep_both_u32_lanes_visible_to_slp() {
+        let mut f = fixture(4, 0, true, false, false);
+        f.slots[0].size = 16;
+        let bb = BlockId(2);
+        let first = *f.blocks[bb.index()].insts.last().unwrap();
+        let mut rec = f.inst(first);
+        rec.aux = 4;
+        let second = f.append_inst(bb, rec, f.ty(first), ValueFact::Unknown);
+        let sum = f.append_inst(
+            bb,
+            InstRec::binop(BinaryOp::Add, false, first.0, second.0),
+            f.ty(first),
+            ValueFact::Unknown,
+        );
+        f.blocks[bb.index()].term = Terminator::Return(Some(sum));
+        assert!(!promote_local_slots_once(
+            &mut f,
+            &mut ForwardStats::default()
+        ));
+        assert_eq!(
+            (f.inst(first).op, f.inst(second).op),
+            (Opcode::Load, Opcode::Load)
+        );
     }
 
     #[test]
