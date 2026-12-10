@@ -1,0 +1,19 @@
+inline-temperature 0
+scalar-abi 0
+storage-representation 0
+semantic-ir 1
+
+changed:0
+changed:3
+changed:6
+changed:9
+changed:12
+sum:105 final:15
+
+9bbd78dd312feaa6ba866012d27901bd03fd567d3e1ea8e661b16af47424f01a  /tmp/shlex-oracle.rs
+42876e14dc419d09297452e0659c32714291651ec38d21297d16becdc9ac9bdc  results/v7/shlex/base.exe
+820b2bc383c0711384ded40c065512c08a4f66d6e973f2be905a9d0a08c409fa  results/v7/shlex/base.out
+d185f1c4f248b4710140327de2144e099769bfa2809d82989dda8789a84e89dd  results/v7/shlex/llvm.exe
+820b2bc383c0711384ded40c065512c08a4f66d6e973f2be905a9d0a08c409fa  results/v7/shlex/llvm.out
+b680f75da59f78b897701a7ab855cfe8b5ed112ffd8ed4992c85aa50c9fb4e08  results/v7/shlex/v7.exe
+820b2bc383c0711384ded40c065512c08a4f66d6e973f2be905a9d0a08c409fa  results/v7/shlex/v7.out
