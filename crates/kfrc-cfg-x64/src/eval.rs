@@ -1146,6 +1146,11 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         xmms[dx] = out;
                     }
                 }
+                MInst::Bt { lhs, rhs } => {
+                    let bit = (regs[phys(*lhs) as usize] >> (regs[phys(*rhs) as usize] & 63)) & 1;
+                    // Only CF is consumed by Bt's users (B / Ae).
+                    last_cmp = (0, bit);
+                }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];

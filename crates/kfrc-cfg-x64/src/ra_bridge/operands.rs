@@ -495,7 +495,7 @@ pub(super) fn push_inst_operands(
             }
             (0, NO_CLOBBER)
         }
-        MInst::CmpRR { lhs, rhs, .. } => {
+        MInst::CmpRR { lhs, rhs, .. } | MInst::Bt { lhs, rhs } => {
             use_r!(*lhs);
             use_r!(*rhs);
             (0, NO_CLOBBER)
@@ -1037,7 +1037,7 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
                 }
             }
         }
-        MInst::CmpRR { lhs, rhs, .. } => {
+        MInst::CmpRR { lhs, rhs, .. } | MInst::Bt { lhs, rhs } => {
             take!(lhs);
             take!(rhs);
         }
@@ -1246,7 +1246,7 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::AddCarry { lhs, rhs, .. }
         | MInst::AluOverflow { lhs, rhs, .. }
         | MInst::AdcRR { lhs, rhs, .. }
-        | MInst::CmpRR { lhs, rhs, .. } => {
+        | MInst::CmpRR { lhs, rhs, .. } | MInst::Bt { lhs, rhs } => {
             f(lhs);
             f(rhs);
         }

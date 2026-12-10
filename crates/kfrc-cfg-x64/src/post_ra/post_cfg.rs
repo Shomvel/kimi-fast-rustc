@@ -171,6 +171,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::AluOverflow { .. }
             | MInst::AdcRR { .. }
             | MInst::AdcRI { .. }
+            | MInst::Bt { .. }
             | MInst::CmpRR { .. }
             | MInst::CmpRI { .. }
             | MInst::TestRI { .. }

@@ -312,6 +312,7 @@ pub enum MInst {
     },
     /// Hardware byte-swap (`rol16` / `bswap32` / `bswap64`).
     Bswap { bits: u8, dst: Reg, src: Reg },
+    Bt { lhs: Reg, rhs: Reg }, // CF = lhs[rhs % 64]
     CmpRR { lhs: Reg, rhs: Reg, is_32: bool },
     CmpRI { lhs: Reg, imm: i32, is_32: bool },
     /// Bit-test immediate (`test reg, imm`), fusing `(x & imm) == 0 / != 0` without scratch regs!
@@ -648,7 +649,7 @@ impl MInst {
             | Self::AddCarry { lhs, rhs, .. }
             | Self::AluOverflow { lhs, rhs, .. }
             | Self::AdcRR { lhs, rhs, .. }
-            | Self::CmpRR { lhs, rhs, .. } => {
+            | Self::CmpRR { lhs, rhs, .. } | Self::Bt { lhs, rhs } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -849,7 +850,8 @@ impl MInst {
                     f(d);
                 }
             }
-            Self::CmpRR { .. }
+            Self::Bt { .. }
+            | Self::CmpRR { .. }
             | Self::CmpRI { .. }
             | Self::TestRI { .. }
             | Self::CmpRM { .. }

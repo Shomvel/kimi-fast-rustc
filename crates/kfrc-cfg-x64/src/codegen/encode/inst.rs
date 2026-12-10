@@ -377,6 +377,11 @@ pub(super) fn emit_minst(
                         emit_mov_rr(bytes, d, res);
                     }
                 }
+                MInst::Bt { lhs, rhs } => {
+                    let (bits, index) = (phys(*lhs) as u8, phys(*rhs) as u8);
+                    emit_rex(bytes, true, index, 0, bits);
+                    bytes.extend_from_slice(&[0x0f, 0xa3, modrm(3, index, bits)]);
+                }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
                     let l = phys(*lhs);
                     let r = phys(*rhs);

@@ -392,6 +392,7 @@ mod mem;
 mod simd;
 mod slots;
 mod terminator;
+mod switch;
 
 use self::slots::*;
 

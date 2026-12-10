@@ -1256,3 +1256,37 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
         assert_eq!(v0.join(LatticeVal::variant(0)).as_single_variant(), Some(0));
     }
 }
+
+#[test]
+fn switches_keep_distinct_arguments_for_the_same_join() {
+    use kfrc_cfg::codegen::isel::MInst;
+    for (keys, bitmap, table) in [
+        (vec![0, 3, 9, 12, 63], true, false),
+        (vec![10, 12, 13, 14, 16, 17, 18, 19], false, true),
+        (vec![2, 300, 1000, 1001, 5000, 8000, 10000, 30000, u64::MAX], false, false),
+    ] {
+        let (types, ty, _, _) = make_u64_types();
+        let abi = FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic:false };
+        let mut f = Function::new("edge_switch",abi,ty,types);
+        let p: Vec<_> = (0..3).map(|i| f.alloc_inst(InstRec::new(Opcode::Param,AliasDomain::NONE,i,0,0),ty,ValueFact::Unknown)).collect();
+        f.param_values = p.clone();
+        f.param_tys = vec![ty;3];
+        let entry = f.new_block();
+        let join = f.new_block();
+        let result = f.add_block_param(join,ty);
+        f.blocks[join.index()].term = Terminator::Return(Some(result));
+        let cases = keys.iter().enumerate().map(|(i,&k)| (k,JumpTarget { block:join,
+            args:f.push_edge_args(&[p[if bitmap || i%2==0 {1} else {2}]]) })).collect();
+        let otherwise = JumpTarget { block:join,args:f.push_edge_args(&[p[0]]) };
+        f.blocks[entry.index()].term = Terminator::Switch { discriminant:p[0],cases,otherwise };
+        let lir = kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f)).unwrap();
+        let lowered = lower_to_x86_64(&lir);
+        let insts = || lowered.mfunc.blocks.iter().flat_map(|b| &b.insts);
+        assert_eq!(insts().any(|i| matches!(i,MInst::Bt{..})), bitmap);
+        assert_eq!(insts().any(|i| matches!(i,MInst::JumpTable{..})), table);
+        for k in keys.iter().flat_map(|k| [k.wrapping_sub(1), *k, k.wrapping_add(1)]) {
+            let want = keys.iter().position(|&x| x==k).map_or(k, |i| if bitmap || i%2==0 { 123 } else { 456 });
+            assert_eq!(eval_machine(&lowered.mfunc,&[k,123,456]).unwrap().0, want, "selector {k}");
+        }
+    }
+}
