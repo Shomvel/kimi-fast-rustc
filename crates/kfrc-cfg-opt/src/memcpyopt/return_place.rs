@@ -195,8 +195,18 @@ mod tests {
     use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
     use kfrc_cfg_ir::ir::{JumpTarget, RangeU32, StackSlotDecl};
 
-    #[test]
-    fn caller_memory_is_read_before_construction_is_committed() {
+    struct Fixture {
+        f: Function,
+        build: BlockId,
+        dst: ValueId,
+        addr: ValueId,
+        field: ValueId,
+        old: ValueId,
+        n: ValueId,
+        record: kfrc_body::TyId,
+    }
+
+    fn fixture() -> Fixture {
         let mut types = RecordedTypes::new();
         let word = types.intern(
             TypeShape::Int {
@@ -282,25 +292,89 @@ mod tests {
         );
         f.blocks[ret.index()].term = Terminator::Return(Some(dst));
 
+        Fixture {
+            f,
+            build,
+            dst,
+            addr,
+            field,
+            old,
+            n,
+            record,
+        }
+    }
+
+    fn run(func: &Function) -> (u64, u64) {
+        let mut mem = Memory::new();
+        let p = mem.alloc(16, 8);
+        mem.write_u64(p, 0x1122334455667788).unwrap();
+        eval_function_with_memory(func, &[EvalValue::Scalar(p)], &HashMap::default(), &mut mem)
+            .unwrap();
+        (mem.read_u64(p).unwrap(), mem.read_u64(p + 8).unwrap())
+    }
+
+    #[test]
+    fn caller_memory_is_read_before_construction_is_committed() {
+        let Fixture { mut f, .. } = fixture();
+        let expected = run(&f);
+        assert_eq!(expected, (16, 0x1122334455667788));
+        assert!(forward_return_stores(&mut f));
+        assert_eq!(run(&f), expected);
+    }
+
+    #[test]
+    fn observed_or_out_of_bounds_scratch_is_not_redirected() {
+        let Fixture {
+            f,
+            old,
+            addr,
+            field,
+            build,
+            dst,
+            ..
+        } = fixture();
         let mut observed = f.clone();
         observed.inst_mut(old).a = addr.0;
         assert!(
             !forward_return_stores(&mut observed),
             "a read of the scratch must see its previous write"
         );
-        let run = |func: &Function| {
-            let mut mem = Memory::new();
-            let p = mem.alloc(16, 8);
-            mem.write_u64(p, 0x1122334455667788).unwrap();
-            eval_function_with_memory(func, &[EvalValue::Scalar(p)], &HashMap::default(), &mut mem)
-                .unwrap();
-            (mem.read_u64(p).unwrap(), mem.read_u64(p + 8).unwrap())
-        };
         let mut out_of_bounds = f.clone();
         out_of_bounds.inst_mut(field).aux = 12;
         assert!(!forward_return_stores(&mut out_of_bounds));
 
-        let mut wide = f.clone();
+        let mut escaped = f.clone();
+        let word = f.ty(old);
+        escaped.append_inst(
+            build,
+            InstRec::new(
+                Opcode::Store,
+                AliasDomain::SHARED_UNKNOWN,
+                0,
+                dst.0,
+                field.0,
+            ),
+            word,
+            ValueFact::Unknown,
+        );
+        assert!(
+            !forward_return_stores(&mut escaped),
+            "a projected scratch address escapes"
+        );
+    }
+
+    #[test]
+    fn vector_store_uses_the_original_caller_value() {
+        let Fixture {
+            f: mut wide,
+            build,
+            dst,
+            addr,
+            old,
+            ..
+        } = fixture();
+        let local = AliasDomain::local(0);
+        let word = wide.ty(old);
         let vec = wide.types.intern(
             TypeShape::Simd {
                 element: word,
@@ -324,10 +398,77 @@ mod tests {
         let expected_wide = run(&wide);
         assert!(forward_return_stores(&mut wide));
         assert_eq!(run(&wide), expected_wide);
+    }
 
-        let expected = run(&f);
-        assert_eq!(expected, (16, 0x1122334455667788));
-        assert!(forward_return_stores(&mut f));
-        assert_eq!(run(&f), expected);
+    #[test]
+    fn local_copy_preserves_snapshot_and_requires_disjoint_source() {
+        let Fixture {
+            f: mut staged,
+            build,
+            dst,
+            addr,
+            old,
+            n,
+            record,
+            ..
+        } = fixture();
+        let local = AliasDomain::local(0);
+        let word = staged.ty(old);
+        let ptr = staged.ty(addr);
+        let src_alias = AliasDomain::local(1);
+        let src_slot = staged.add_slot(StackSlotDecl {
+            ty: record,
+            size: 16,
+            align: 8,
+            alias: src_alias,
+            is_indirect_ret: false,
+        });
+        let src = staged.append_inst(
+            build,
+            InstRec::new(Opcode::SlotAddr, src_alias, src_slot.0, 0, 0),
+            ptr,
+            ValueFact::NonNull,
+        );
+        for (off, value) in [(0, old), (8, n)] {
+            staged.append_inst(
+                build,
+                InstRec::new(Opcode::Store, src_alias, off, src.0, value.0),
+                word,
+                ValueFact::Unknown,
+            );
+        }
+        let (a, b) = staged.push_extra(&[addr.0, src.0, n.0]);
+        let copy = staged.append_inst(
+            build,
+            InstRec::new(Opcode::CopyBytes, local, 1, a, b),
+            word,
+            ValueFact::Unknown,
+        );
+
+        // Retargeting a non-overlapping copy from an external pointer could
+        // make it overlap with the caller's result. A separate local is safe.
+        let mut external = staged.clone();
+        let (a, b) = external.push_extra(&[addr.0, dst.0, n.0]);
+        external.inst_mut(copy).a = a;
+        external.inst_mut(copy).b = b;
+        assert!(!forward_return_stores(&mut external));
+
+        let mut modified = staged.clone();
+        modified.append_inst(
+            build,
+            InstRec::new(Opcode::Store, src_alias, 0, src.0, n.0),
+            word,
+            ValueFact::Unknown,
+        );
+        assert_eq!(run(&modified), (0x1122334455667788, 16));
+        assert!(
+            !forward_return_stores(&mut modified),
+            "the source is rewritten after the snapshot"
+        );
+
+        let expected_staged = run(&staged);
+        assert_eq!(expected_staged, (0x1122334455667788, 16));
+        assert!(forward_return_stores(&mut staged));
+        assert_eq!(run(&staged), expected_staged);
     }
 }
