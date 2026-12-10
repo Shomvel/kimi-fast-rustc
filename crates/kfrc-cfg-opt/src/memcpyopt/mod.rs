@@ -17,6 +17,7 @@
 mod copy_fwd;
 mod inplace_nrvo;
 mod return_place;
+pub(crate) use self::return_place::forward_return_stores;
 mod store_merge;
 
 pub use self::copy_fwd::run_dead_slot_dse;

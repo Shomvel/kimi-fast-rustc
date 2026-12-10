@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) fn forward_return_stores(f: &mut Function) -> bool {
+pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
     let Some(si) = f.slots.iter().position(|slot| slot.is_indirect_ret) else {
         return false;
     };
@@ -24,13 +24,10 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
         return false;
     }
 
-    let is_addr = |v: ValueId| {
-        if !v.is_valid() {
-            return false;
-        }
-        let rec = f.inst(v);
-        rec.op == Opcode::SlotAddr && rec.aux == slot.0
-    };
+    // Projected stores frequently survive ABI lowering as a FieldAddr followed
+    // by Store(+0). Keep the validated displacement when retargeting the store.
+    let offset = |v| trace_slot_offset(f, v).and_then(|(s, off)| (s == slot).then_some(off));
+    let is_addr = |v| offset(v).is_some();
     let mut matched = None;
     for (bi, b) in f.blocks.iter().enumerate() {
         if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) {
@@ -48,7 +45,7 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                     let args = f.extra_slice(r.a, r.b);
                     if args.len() != 3
                         || ValueId(args[0]) != dst
-                        || !is_addr(ValueId(args[1]))
+                        || offset(ValueId(args[1])) != Some(0)
                         || const_copy_bytes(f, r) != Some(u64::from(f.slots[si].size))
                     {
                         return false;
@@ -98,8 +95,11 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                 let Some(sa) = f.types.size_align(f.ty(ValueId(r.b))) else {
                     return false;
                 };
-                if !matches!(sa.size, 1 | 2 | 4 | 8)
-                    || u64::from(r.aux) + sa.size > u64::from(f.slots[si].size)
+                let off = offset(ValueId(r.a)).unwrap() + u64::from(r.aux);
+                if !(matches!(sa.size, 1 | 2 | 4 | 8)
+                    || f.vec_width_bits(f.ty(ValueId(r.b))).is_some()
+                        && matches!(sa.size, 16 | 32 | 64))
+                    || off + sa.size > u64::from(f.slots[si].size)
                 {
                     return false;
                 }
@@ -114,6 +114,9 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                     || const_copy_bytes(f, r) != Some(u64::from(f.slots[si].size))
                     || !matches!(trace_slot_offset(f, ValueId(*src)), Some((s, _)) if s != slot)
                 {
+                    return false;
+                }
+                if offset(ValueId(*out)) != Some(0) {
                     return false;
                 }
                 copying = true;
@@ -159,7 +162,9 @@ pub(super) fn forward_return_stores(f: &mut Function) -> bool {
                 r.b = b;
                 r.alias = alias;
             } else {
+                let (_, off) = trace_slot_offset(f, ValueId(old.a)).unwrap();
                 let r = f.inst_mut(v);
+                r.aux += off as u32;
                 r.a = dst.0;
                 r.alias = alias;
             }
