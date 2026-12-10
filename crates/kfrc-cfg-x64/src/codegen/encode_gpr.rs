@@ -299,30 +299,34 @@ pub(super) fn emit_add_rsp_imm(bytes: &mut Vec<u8>, imm: i32) {
 
 /// The byte forms of the group-1 ALU, CMP and TEST opcodes precede the
 /// corresponding word/dword/qword opcode by one. Byte registers 4..7 need REX.
-pub(super) fn emit_int_mem_reg(out: &mut Vec<u8>, width:u8, opcode:u8, reg:u8, mem:MemOp) {
+pub(super) fn emit_int_mem_reg(out: &mut Vec<u8>, width: u8, opcode: u8, reg: u8, mem: MemOp) {
     match width {
-        1 => emit_mem_op_byte(out,&[opcode-1],reg,mem),
+        1 => emit_mem_op_byte(out, &[opcode - 1], reg, mem),
         2 | 4 | 8 => {
-            if width == 2 { out.push(0x66); }
-            emit_mem_op(out,width == 8,&[opcode],reg,mem);
+            if width == 2 {
+                out.push(0x66);
+            }
+            emit_mem_op(out, width == 8, &[opcode], reg, mem);
         }
         _ => unreachable!("invalid x86 ALU width {width}"),
     }
 }
 
-pub(super) fn emit_group1_mem_imm(out:&mut Vec<u8>, width:u8, sub:u8, mem:MemOp, imm:i32) {
+pub(super) fn emit_group1_mem_imm(out: &mut Vec<u8>, width: u8, sub: u8, mem: MemOp, imm: i32) {
     if width == 1 {
-        emit_mem_op(out,false,&[0x80],sub,mem);
+        emit_mem_op(out, false, &[0x80], sub, mem);
         out.push(imm as u8);
         return;
     }
-    if width == 2 { out.push(0x66); }
+    if width == 2 {
+        out.push(0x66);
+    }
     let imm = if width == 2 { i32::from(imm as i16) } else { imm };
     if let Ok(short) = i8::try_from(imm) {
-        emit_mem_op(out,width==8,&[0x83],sub,mem);
+        emit_mem_op(out, width == 8, &[0x83], sub, mem);
         out.push(short as u8);
     } else {
-        emit_mem_op(out,width==8,&[0x81],sub,mem);
+        emit_mem_op(out, width == 8, &[0x81], sub, mem);
         out.extend_from_slice(&imm.to_le_bytes()[..usize::from(width.min(4))]);
     }
 }

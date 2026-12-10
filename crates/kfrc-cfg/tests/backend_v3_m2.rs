@@ -859,32 +859,158 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
 
 #[test]
 fn narrowing_cmp_requires_a_representable_constant() {
-    for (width, bytes) in [(IntegerWidth::W8,1),(IntegerWidth::W16,2)] {
-        let (mut types,u64_ty,_,_,_,_,_,unit_ty) = make_int_types();
-        let bool_ty = types.intern(TypeShape::Bool,Some(SizeAlign { size:1,align:1 }));
-        let narrow = types.intern(TypeShape::Int { width,signed:false },Some(SizeAlign { size:bytes,align:bytes }));
-        let ptr = types.intern(TypeShape::RawPointer { pointee:u64_ty,mutability:Mutability::Mut },Some(SizeAlign {size:8,align:8}));
-        let limit = 1u64 << (bytes*8);
-        for k in [limit-1,limit] {
-            let mut f = Function::new("narrow_cmp",FunctionAbi { args:vec![PassMode::Direct;2],ret:PassMode::Direct,c_variadic:false },bool_ty,types.clone());
-            let addr = f.add_param(ptr,ValueFact::Unknown,0);
-            let bits = f.add_param(u64_ty,ValueFact::Unknown,0);
+    for (width, bytes) in [(IntegerWidth::W8, 1), (IntegerWidth::W16, 2)] {
+        let (mut types, u64_ty, _, _, _, _, _, unit_ty) = make_int_types();
+        let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let narrow =
+            types.intern(TypeShape::Int { width, signed: false }, Some(SizeAlign { size: bytes, align: bytes }));
+        let ptr = types.intern(
+            TypeShape::RawPointer { pointee: u64_ty, mutability: Mutability::Mut },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let limit = 1u64 << (bytes * 8);
+        for k in [limit - 1, limit] {
+            let mut f = Function::new(
+                "narrow_cmp",
+                FunctionAbi { args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false },
+                bool_ty,
+                types.clone(),
+            );
+            let addr = f.add_param(ptr, ValueFact::Unknown, 0);
+            let bits = f.add_param(u64_ty, ValueFact::Unknown, 0);
             let bb = f.new_block();
-            f.append_inst(bb,InstRec::new(Opcode::Store,AliasDomain::SHARED_UNKNOWN,0,addr.0,bits.0),unit_ty,ValueFact::Unknown);
-            let ld = f.append_inst(bb,InstRec::new(Opcode::Load,AliasDomain::SHARED_UNKNOWN,0,addr.0,0),narrow,ValueFact::Unknown);
-            let wide = f.append_inst(bb,InstRec::new(Opcode::Cast,AliasDomain::NONE,encode_cast(CastKind::IntToInt),ld.0,0),u64_ty,ValueFact::Unknown);
+            f.append_inst(
+                bb,
+                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, addr.0, bits.0),
+                unit_ty,
+                ValueFact::Unknown,
+            );
+            let ld = f.append_inst(
+                bb,
+                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
+                narrow,
+                ValueFact::Unknown,
+            );
+            let wide = f.append_inst(
+                bb,
+                InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), ld.0, 0),
+                u64_ty,
+                ValueFact::Unknown,
+            );
             let cid = f.add_const(ConstData::Scalar(k.into()));
-            let imm = f.append_inst(bb,InstRec::new(Opcode::Const,AliasDomain::NONE,cid.0,0,0),u64_ty,ValueFact::Const(k));
-            let res = f.append_inst(bb,InstRec::new(Opcode::BinOp,AliasDomain::NONE,encode_binop(BinaryOp::Eq),wide.0,imm.0),bool_ty,ValueFact::Unknown);
+            let imm = f.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                u64_ty,
+                ValueFact::Const(k),
+            );
+            let res = f.append_inst(
+                bb,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), wide.0, imm.0),
+                bool_ty,
+                ValueFact::Unknown,
+            );
             f.blocks[bb.index()].term = Terminator::Return(Some(res));
             f.recompute_uses();
             let lir = lower_sir_to_lir(SirFunction::new(f)).unwrap();
             let lowered = lower_to_x86_64(&lir);
-            let folded = lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,MInst::CmpMI { bytes:w,.. } if u64::from(*w)==bytes));
-            assert_eq!(folded,k<limit);
-            for x in [0,k,k-1,k+1,u64::MAX] {
-                let got=eval_machine(&lowered.mfunc,&[1024,x]).unwrap().0;
-                assert_eq!(got,u64::from(x & (limit-1) == k));
+            let folded = lowered
+                .mfunc
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i,MInst::CmpMI { bytes:w,.. } if u64::from(*w)==bytes));
+            assert_eq!(folded, k < limit);
+            for x in [0, k, k - 1, k + 1, u64::MAX] {
+                let got = eval_machine(&lowered.mfunc, &[1024, x]).unwrap().0;
+                assert_eq!(got, u64::from(x & (limit - 1) == k));
+            }
+        }
+    }
+}
+
+#[test]
+fn subword_rmw_preserves_neighbors_and_tests_see_only_the_loaded_word() {
+    use kfrc_cfg::ir::{JumpTarget, RangeU32};
+    for (width, bytes) in [(IntegerWidth::W8, 1), (IntegerWidth::W16, 2)] {
+        for immediate in [false, true] {
+            let (mut types, u64_ty, _, _, _, _, _, unit_ty) = make_int_types();
+            let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+            let ty =
+                types.intern(TypeShape::Int { width, signed: false }, Some(SizeAlign { size: bytes, align: bytes }));
+            let ptr = types.intern(
+                TypeShape::RawPointer { pointee: u64_ty, mutability: Mutability::Mut },
+                Some(SizeAlign { size: 8, align: 8 }),
+            );
+            let mut f = Function::new(
+                "narrow_rmw_test",
+                FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic: false },
+                u64_ty,
+                types,
+            );
+            let addr = f.add_param(ptr, ValueFact::Unknown, 0);
+            let seed = f.add_param(u64_ty, ValueFact::Unknown, 0);
+            let mask = f.add_param(ty, ValueFact::Unknown, 0);
+            let b = f.new_block();
+            let yes = f.new_block();
+            let no = f.new_block();
+            let alias = AliasDomain::SHARED_UNKNOWN;
+            f.append_inst(b, InstRec::new(Opcode::Store, alias, 0, addr.0, seed.0), unit_ty, ValueFact::Unknown);
+            let ld = f.append_inst(b, InstRec::new(Opcode::Load, alias, 1, addr.0, 0), ty, ValueFact::Unknown);
+            let cid = f.add_const(ConstData::Scalar(3));
+            let three =
+                f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), ty, ValueFact::Const(3));
+            let rhs = if immediate { three } else { mask };
+            let add = f.append_inst(
+                b,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), ld.0, rhs.0),
+                ty,
+                ValueFact::Unknown,
+            );
+            f.append_inst(b, InstRec::new(Opcode::Store, alias, 1, addr.0, add.0), unit_ty, ValueFact::Unknown);
+            let reloaded = f.append_inst(b, InstRec::new(Opcode::Load, alias, 1, addr.0, 0), ty, ValueFact::Unknown);
+            let and = f.append_inst(
+                b,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitAnd), reloaded.0, rhs.0),
+                ty,
+                ValueFact::Unknown,
+            );
+            let zero = f.add_const(ConstData::Scalar(0));
+            let zero =
+                f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0), ty, ValueFact::Const(0));
+            let cond = f.append_inst(
+                b,
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Ne), and.0, zero.0),
+                bool_ty,
+                ValueFact::Unknown,
+            );
+            let jt = |block| JumpTarget { block, args: RangeU32::EMPTY };
+            f.blocks[b.index()].term = Terminator::Branch { cond, then_target: jt(yes), else_target: jt(no) };
+            let wide = f.append_inst(yes, InstRec::new(Opcode::Load, alias, 0, addr.0, 0), u64_ty, ValueFact::Unknown);
+            f.blocks[yes.index()].term = Terminator::Return(Some(wide));
+            f.blocks[no.index()].term = Terminator::Return(Some(seed));
+            f.compile_tier = CompileTier::Tier2Hot;
+            f.recompute_uses();
+            let lowered = lower_to_x86_64(&lower_sir_to_lir(SirFunction::new(f)).unwrap());
+            let insts = || lowered.mfunc.blocks.iter().flat_map(|b| &b.insts);
+            assert!(insts().any(|i| match i {
+                MInst::TestMI { bytes: w, .. } => immediate && u64::from(*w) == bytes,
+                MInst::TestRM { bytes: w, .. } => !immediate && u64::from(*w) == bytes,
+                _ => false,
+            }));
+            assert!(insts().any(|i| match i {
+                MInst::AluMI { bytes: w, .. } => immediate && u64::from(*w) == bytes,
+                MInst::AluMR { bytes: w, .. } => !immediate && u64::from(*w) == bytes,
+                _ => false,
+            }));
+            let m = (1u64 << (bytes * 8)) - 1;
+            for x in [0, 0xabcdefabcdefabcd, u64::MAX] {
+                for arg in [0, 1, 0x1234, 0xff, u64::MAX] {
+                    let rhs = if immediate { 3 } else { arg & m };
+                    let value = ((x >> 8).wrapping_add(rhs)) & m;
+                    let want = if value & rhs == 0 { x } else { (x & !(m << 8)) | (value << 8) };
+                    assert_eq!(eval_machine(&lowered.mfunc, &[1024, x, arg]).unwrap().0, want);
+                }
             }
         }
     }
