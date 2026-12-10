@@ -1,0 +1,395 @@
+{
+  "commit_A": "365fd6dfa6eabd112dc73a007820c8f4cef622a0",
+  "commit_B": "382f18e9211ff2a6514916b9e6b3e154800af164",
+  "totals": {
+    "A/LLVM": {
+      "wall_ns": 1.367033826749898,
+      "cycles": 1.4028919279633578,
+      "instructions": 1.5492091795399896,
+      "compile": 0.8513297483324443,
+      "top20_compile": 0.7994993693385081
+    },
+    "B/LLVM": {
+      "wall_ns": 1.3338029221219367,
+      "cycles": 1.3651556982125506,
+      "instructions": 1.5102338226468437,
+      "compile": 0.8509784398225867,
+      "top20_compile": 0.801923465958769
+    },
+    "B/A": {
+      "wall_ns": 0.9739303337968038,
+      "cycles": 0.9701493160097361,
+      "instructions": 0.9748420409907511,
+      "compile": 0.9995873414378555,
+      "top20_compile": 1.0030320181769081
+    }
+  },
+  "drivers": {
+    "A/LLVM": {
+      "adler2": {
+        "wall_ns": 1.2513032389095964,
+        "cycles": 1.232145668797787,
+        "instructions": 1.290282792030093,
+        "compile": 0.9669198140265577,
+        "same": false,
+        "text_delta": 640
+      },
+      "base64": {
+        "wall_ns": 1.5715828003322598,
+        "cycles": 1.6146644649187076,
+        "instructions": 1.5929453001217366,
+        "compile": 0.8694533123019292,
+        "same": false,
+        "text_delta": 4736
+      },
+      "crc32fast": {
+        "wall_ns": 1.0844294027371786,
+        "cycles": 1.1054777769146549,
+        "instructions": 2.3532378913178627,
+        "compile": 0.8575348475641879,
+        "same": false,
+        "text_delta": 2496
+      },
+      "fastrand": {
+        "wall_ns": 1.4897239570974454,
+        "cycles": 1.580987570780029,
+        "instructions": 1.9758545316142502,
+        "compile": 0.9203637973679883,
+        "same": false,
+        "text_delta": 4944
+      },
+      "flate2": {
+        "wall_ns": 1.0099046497817055,
+        "cycles": 1.0077810643270078,
+        "instructions": 1.0005222170254986,
+        "compile": 0.992630660210953,
+        "same": false,
+        "text_delta": 9056
+      },
+      "hashbrown": {
+        "wall_ns": 1.3845946829891638,
+        "cycles": 1.5453696611088257,
+        "instructions": 1.5586011405087237,
+        "compile": 0.9529561298336082,
+        "same": false,
+        "text_delta": 2416
+      },
+      "httparse": {
+        "wall_ns": 1.647242351954616,
+        "cycles": 1.6960288757085067,
+        "instructions": 1.8598358592022124,
+        "compile": 0.7887249869114084,
+        "same": false,
+        "text_delta": 1696
+      },
+      "itoa": {
+        "wall_ns": 1.3318703711643618,
+        "cycles": 1.3776326924671007,
+        "instructions": 1.3888747267566415,
+        "compile": 0.8884379129870703,
+        "same": false,
+        "text_delta": 848
+      },
+      "memchr": {
+        "wall_ns": 1.1270385058465886,
+        "cycles": 1.1421682150240533,
+        "instructions": 1.3538817009749726,
+        "compile": 0.6729157690886897,
+        "same": false,
+        "text_delta": 4672
+      },
+      "percent-encoding": {
+        "wall_ns": 1.266225127692004,
+        "cycles": 1.266769007173477,
+        "instructions": 1.3669178966331716,
+        "compile": 0.8714472253480336,
+        "same": false,
+        "text_delta": 2384
+      },
+      "ryu": {
+        "wall_ns": 1.1230735699457883,
+        "cycles": 1.14415234285361,
+        "instructions": 1.3630718530377335,
+        "compile": 0.9399602822127479,
+        "same": false,
+        "text_delta": 848
+      },
+      "semver": {
+        "wall_ns": 1.841413863577897,
+        "cycles": 1.9080466746589608,
+        "instructions": 1.733383210808519,
+        "compile": 0.7802365713656167,
+        "same": false,
+        "text_delta": 7920
+      },
+      "serde_json": {
+        "wall_ns": 1.7590559542327324,
+        "cycles": 1.8143183547113546,
+        "instructions": 1.6979142412780976,
+        "compile": 0.9022614325844796,
+        "same": false,
+        "text_delta": 14144
+      },
+      "shlex": {
+        "wall_ns": 1.3055279224022478,
+        "cycles": 1.3324093070173282,
+        "instructions": 1.3453223895091813,
+        "compile": 0.8328438854398779,
+        "same": false,
+        "text_delta": 1072
+      },
+      "unicode-segmentation": {
+        "wall_ns": 1.6473443474606495,
+        "cycles": 1.6608242326409086,
+        "instructions": 1.8482739105674815,
+        "compile": 0.6291761262400357,
+        "same": false,
+        "text_delta": 8208
+      }
+    },
+    "B/LLVM": {
+      "adler2": {
+        "wall_ns": 1.2591639890949002,
+        "cycles": 1.2389046239772061,
+        "instructions": 1.2911103000797766,
+        "compile": 0.9911188789626579,
+        "same": false,
+        "text_delta": 688
+      },
+      "base64": {
+        "wall_ns": 1.5272298588467192,
+        "cycles": 1.569946731347029,
+        "instructions": 1.564052253681136,
+        "compile": 0.8770481091057495,
+        "same": false,
+        "text_delta": 4736
+      },
+      "crc32fast": {
+        "wall_ns": 1.1312927174906253,
+        "cycles": 1.1632309378984322,
+        "instructions": 2.3810385363666984,
+        "compile": 0.868248528769298,
+        "same": false,
+        "text_delta": 2560
+      },
+      "fastrand": {
+        "wall_ns": 1.4070481871899316,
+        "cycles": 1.481432686759299,
+        "instructions": 1.9758622220942124,
+        "compile": 0.9101309278701103,
+        "same": false,
+        "text_delta": 4976
+      },
+      "flate2": {
+        "wall_ns": 1.009064556107453,
+        "cycles": 1.0079142272927633,
+        "instructions": 1.000522964986505,
+        "compile": 0.9757307511095651,
+        "same": false,
+        "text_delta": 9184
+      },
+      "hashbrown": {
+        "wall_ns": 1.369051279999934,
+        "cycles": 1.5218077638174383,
+        "instructions": 1.4453611639903399,
+        "compile": 0.9564177957729678,
+        "same": false,
+        "text_delta": 2416
+      },
+      "httparse": {
+        "wall_ns": 1.5366919018630736,
+        "cycles": 1.5732200231525342,
+        "instructions": 1.591863867755544,
+        "compile": 0.7957993286422111,
+        "same": false,
+        "text_delta": 1856
+      },
+      "itoa": {
+        "wall_ns": 1.2813681921097788,
+        "cycles": 1.321018781211606,
+        "instructions": 1.3476947200675733,
+        "compile": 0.9067878183817817,
+        "same": false,
+        "text_delta": 912
+      },
+      "memchr": {
+        "wall_ns": 1.0648924633970136,
+        "cycles": 1.0750212814404378,
+        "instructions": 1.3538787767540366,
+        "compile": 0.682735923486271,
+        "same": false,
+        "text_delta": 4736
+      },
+      "percent-encoding": {
+        "wall_ns": 1.169490246992754,
+        "cycles": 1.1631200083835287,
+        "instructions": 1.2911979866988263,
+        "compile": 0.88477506377558,
+        "same": false,
+        "text_delta": 2416
+      },
+      "ryu": {
+        "wall_ns": 1.125572000537589,
+        "cycles": 1.140290477339971,
+        "instructions": 1.3465867291964413,
+        "compile": 0.9405460039932525,
+        "same": false,
+        "text_delta": 976
+      },
+      "semver": {
+        "wall_ns": 1.78168167895588,
+        "cycles": 1.8496819447849222,
+        "instructions": 1.7192849420902185,
+        "compile": 0.7713246456084266,
+        "same": false,
+        "text_delta": 8336
+      },
+      "serde_json": {
+        "wall_ns": 1.7462422155414534,
+        "cycles": 1.8171401141092356,
+        "instructions": 1.6957838932195624,
+        "compile": 0.8787450970761839,
+        "same": false,
+        "text_delta": 15040
+      },
+      "shlex": {
+        "wall_ns": 1.2889356443698046,
+        "cycles": 1.2907683820162061,
+        "instructions": 1.3345666426281722,
+        "compile": 0.8170564544124308,
+        "same": false,
+        "text_delta": 1200
+      },
+      "unicode-segmentation": {
+        "wall_ns": 1.6071759522564153,
+        "cycles": 1.6128331038097454,
+        "instructions": 1.7962166688198,
+        "compile": 0.6106277198287172,
+        "same": false,
+        "text_delta": 8032
+      }
+    },
+    "B/A": {
+      "adler2": {
+        "wall_ns": 1.0047428401669576,
+        "cycles": 1.0048057352412725,
+        "instructions": 1.000641102461985,
+        "compile": 1.0250269614760792,
+        "same": false,
+        "text_delta": 48
+      },
+      "base64": {
+        "wall_ns": 0.9710883776605788,
+        "cycles": 0.9712951331858519,
+        "instructions": 0.9818606992714415,
+        "compile": 1.008735140457068,
+        "same": false,
+        "text_delta": 0
+      },
+      "crc32fast": {
+        "wall_ns": 1.043473361198335,
+        "cycles": 1.0524826407165344,
+        "instructions": 1.0118211222860385,
+        "compile": 1.0124935811478009,
+        "same": false,
+        "text_delta": 64
+      },
+      "fastrand": {
+        "wall_ns": 0.9419709330635839,
+        "cycles": 0.9370489096988879,
+        "instructions": 1.0000036450341458,
+        "compile": 0.9888817122890519,
+        "same": false,
+        "text_delta": 32
+      },
+      "flate2": {
+        "wall_ns": 0.9977685266796321,
+        "cycles": 1.0002322765301737,
+        "instructions": 1.0000009086086736,
+        "compile": 0.9829746251261307,
+        "same": false,
+        "text_delta": 128
+      },
+      "hashbrown": {
+        "wall_ns": 0.9810776637986665,
+        "cycles": 0.9393459842977709,
+        "instructions": 0.9273421092953155,
+        "compile": 1.0036325554041654,
+        "same": false,
+        "text_delta": 0
+      },
+      "httparse": {
+        "wall_ns": 0.9307706339296777,
+        "cycles": 0.9291092684848858,
+        "instructions": 0.8559162710151171,
+        "compile": 1.0089693389308045,
+        "same": false,
+        "text_delta": 160
+      },
+      "itoa": {
+        "wall_ns": 0.9622182503284609,
+        "cycles": 0.959763007238068,
+        "instructions": 0.9703481340640854,
+        "compile": 1.0206541223944574,
+        "same": false,
+        "text_delta": 64
+      },
+      "memchr": {
+        "wall_ns": 0.9448589818327091,
+        "cycles": 0.9409232852000902,
+        "instructions": 0.9999998918258446,
+        "compile": 1.0145934377654435,
+        "same": false,
+        "text_delta": 64
+      },
+      "percent-encoding": {
+        "wall_ns": 0.922745068746307,
+        "cycles": 0.9189249271894011,
+        "instructions": 0.9446051238596838,
+        "compile": 1.0152939134348882,
+        "same": false,
+        "text_delta": 32
+      },
+      "ryu": {
+        "wall_ns": 0.9982700368815322,
+        "cycles": 0.9956704237318013,
+        "instructions": 0.9879064955303807,
+        "compile": 1.0006231346064174,
+        "same": false,
+        "text_delta": 128
+      },
+      "semver": {
+        "wall_ns": 0.966122193628588,
+        "cycles": 0.9742354911827538,
+        "instructions": 0.9918672563062347,
+        "compile": 0.9885779184362098,
+        "same": false,
+        "text_delta": 416
+      },
+      "serde_json": {
+        "wall_ns": 0.9978872091101636,
+        "cycles": 1.0001986897254764,
+        "instructions": 0.9987458607746051,
+        "compile": 0.9739362288367636,
+        "same": false,
+        "text_delta": 896
+      },
+      "shlex": {
+        "wall_ns": 0.9810975732286533,
+        "cycles": 0.9670147529324102,
+        "instructions": 0.9920050970070922,
+        "compile": 0.9810439491680861,
+        "same": false,
+        "text_delta": 128
+      },
+      "unicode-segmentation": {
+        "wall_ns": 0.97210664142186,
+        "cycles": 0.9702368785068354,
+        "instructions": 0.9718347885792757,
+        "compile": 0.9705195323888655,
+        "same": false,
+        "text_delta": -176
+      }
+    }
+  }
+}

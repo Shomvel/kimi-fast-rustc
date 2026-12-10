@@ -1,0 +1,36 @@
+{
+ "v5": {
+  "adler2": true,
+  "base64": true,
+  "crc32fast": true,
+  "fastrand": true,
+  "flate2": true,
+  "hashbrown": true,
+  "httparse": true,
+  "itoa": true,
+  "memchr": true,
+  "percent-encoding": false,
+  "ryu": true,
+  "semver": true,
+  "serde_json": true,
+  "shlex": true,
+  "unicode-segmentation": true
+ },
+ "v6": {
+  "adler2": true,
+  "base64": true,
+  "crc32fast": true,
+  "fastrand": true,
+  "flate2": true,
+  "hashbrown": true,
+  "httparse": true,
+  "itoa": true,
+  "memchr": true,
+  "percent-encoding": true,
+  "ryu": true,
+  "semver": false,
+  "serde_json": false,
+  "shlex": true,
+  "unicode-segmentation": false
+ }
+}

@@ -104,7 +104,7 @@ pub fn emit_cpu_caps_runtime_shim() -> (EncodedFunction, DataObject) {
     let caps_data = DataObject {
         symbol: CPU_CAPS_SYMBOL.to_owned(),
         binding: DataBinding::Weak { hidden: true },
-        bytes: vec![0u8],
+        bytes: vec![0u8].into(),
         align: 1,
         writable: true,
         thread_local: false,

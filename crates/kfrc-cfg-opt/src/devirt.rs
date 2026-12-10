@@ -1034,7 +1034,7 @@ mod tests {
         // Two distinct vtables whose slot +24 both point to the SAME concrete method `@impl_method`!
         let make_vt = |name: &str| DataObject {
             symbol: name.into(),
-            bytes: vec![0u8; 32],
+            bytes: vec![0u8; 32].into(),
             align: 8,
             writable: false,
             thread_local: false,

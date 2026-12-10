@@ -283,7 +283,7 @@ fn test_stage5_stb_local_alpha_rename_and_l50_pending_asm_protection() {
         ".Llocal_tbl".to_owned(),
         DataObject {
             symbol: ".Llocal_tbl".to_owned(),
-            bytes: vec![1, 2, 3, 4],
+            bytes: vec![1, 2, 3, 4].into(),
             align: 4,
             writable: false,
             binding: DataBinding::Local,
@@ -410,7 +410,7 @@ fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
         "up_named_static".into(),
         DataObject {
             symbol: "up_named_static".into(),
-            bytes: vec![1, 2, 3, 4],
+            bytes: vec![1, 2, 3, 4].into(),
             align: 4,
             writable: false,
             unnamed_address: false,
@@ -422,7 +422,7 @@ fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
         "up_anon_rodata".into(),
         DataObject {
             symbol: "up_anon_rodata".into(),
-            bytes: vec![5, 6, 7, 8],
+            bytes: vec![5, 6, 7, 8].into(),
             align: 4,
             writable: false,
             unnamed_address: true,
@@ -526,7 +526,7 @@ fn test_stage5_fat_lto_strong_beats_weak_for_both_func_and_data() {
         "SHARED_DATA".into(),
         DataObject {
             symbol: "SHARED_DATA".into(),
-            bytes: vec![1, 0, 0, 0],
+            bytes: vec![1, 0, 0, 0].into(),
             align: 4,
             writable: false,
             binding: DataBinding::Weak { hidden: false },
@@ -546,7 +546,7 @@ fn test_stage5_fat_lto_strong_beats_weak_for_both_func_and_data() {
         "SHARED_DATA".into(),
         DataObject {
             symbol: "SHARED_DATA".into(),
-            bytes: vec![42, 0, 0, 0],
+            bytes: vec![42, 0, 0, 0].into(),
             align: 4,
             writable: false,
             binding: DataBinding::Global { hidden: false },
@@ -628,7 +628,7 @@ fn test_stage5_fat_lto_strong_beats_weak_for_both_func_and_data() {
     );
     let winning_data = &merged.all_data["SHARED_DATA"];
     assert_eq!(
-        winning_data.bytes,
+        winning_data.bytes.as_slice(),
         vec![42, 0, 0, 0],
         "Fat LTO must select strong dependency `SHARED_DATA` ([42]) over local weak ([1])"
     );

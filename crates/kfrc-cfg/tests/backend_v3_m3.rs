@@ -77,7 +77,7 @@ fn make_base_types() -> (
 fn make_rodata_vtable(vtable_sym: &str, method_sym: &str) -> DataObject {
     DataObject {
         symbol: vtable_sym.to_owned(),
-        bytes: vec![0u8; 32],
+        bytes: vec![0u8; 32].into(),
         align: 8,
         writable: false,
         thread_local: false,

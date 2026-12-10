@@ -168,9 +168,11 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             )
         })
     });
-    let align = if mfunc.blocks.first().is_some_and(|b| b.is_cold) {
+    let align = if mfunc.section_tier == kfrc_body::CodeSectionTier::Hot || frame.uses_wide_vec || has_simd128 {
+        kfrc_cfg_ir::PassEnv::get().hot_simd_align
+    } else if mfunc.blocks.first().is_some_and(|b| b.is_cold) {
         1
-    } else if frame.max_loop_depth > 0 || frame.uses_wide_vec || has_simd128 {
+    } else if frame.max_loop_depth > 0 {
         fn_align()
     } else if ctx.bytes.len() <= 32 {
         4

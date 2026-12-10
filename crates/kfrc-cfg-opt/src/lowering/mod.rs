@@ -13,6 +13,7 @@ pub mod abi_lower;
 mod checked_tuple;
 mod result_layout;
 pub mod post_lir;
+mod sret_edge;
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_cfg_ir::ir::{FuncFlags, Function, Opcode};
@@ -57,6 +58,9 @@ pub fn lower_data_to_lir_in_place(data: &mut Function, optimize: bool) {
     let env = PassEnv::get();
     if optimize && !env.is_disabled("cold_result") {
         result_layout::mark_err_returns(data);
+    }
+    if optimize && !env.is_disabled("sret_edge") {
+        sret_edge::sink_result_lanes(data);
     }
     abi_lower::lower_abi_and_semantics(data);
     if data.compute_flags().has(FuncFlags::HAS_I128) && !env.is_disabled("legalize") {

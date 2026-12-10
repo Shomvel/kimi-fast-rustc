@@ -281,3 +281,71 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
         }
     }
 }
+
+#[test]
+fn only_private_typed_copies_can_drop_demand_free_bytes() {
+    for (typed, outgoing, narrowed) in [(true,false,true),(true,true,false),(false,false,false)] {
+        let (mut f, first) = copy_through_tagged_slot(32,true,false);
+        if typed {f.inst_mut(first).flags |= kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;}
+        let raw = *f.blocks[0].insts.last().unwrap();
+        if !outgoing { f.mark_dead(raw); }
+        super::super::byte_demand::narrow_private_copies(&mut f);
+        assert_eq!(f.inst(first).is_dead(), narrowed);
+        let mut memory = Memory::new();
+        let from = memory.alloc(32,1);
+        let to = memory.alloc(32,1);
+        let bytes: Vec<u8> = (0..32).map(|x| 131u8.wrapping_add(x*3)).collect();
+        memory.write_bytes(from,&bytes).unwrap();
+        let ret=eval_function_with_memory(&f,&[EvalValue::Scalar(from),EvalValue::Scalar(to)],&Default::default(),&mut memory).unwrap();
+        assert_eq!(ret.value,EvalValue::Scalar(131));
+        if outgoing {assert_eq!(memory.read_bytes(to,32).unwrap(),bytes);}
+    }
+}
+
+#[test]
+fn a_move_reader_stops_at_source_reinitialization() {
+    for boundary in 0..=5 {
+        let (mut f,site)=copy_through_tagged_slot(32,false,false);
+        let raw=*f.blocks[0].insts.last().unwrap();
+        f.mark_dead(raw);
+        let base_args=f.inst(site);
+        let tmp=ValueId(f.extra_slice(base_args.a,3)[0]); let size=ValueId(f.extra_slice(base_args.a,3)[2]);
+        let mut slot=f.slots[0].clone();slot.alias=AliasDomain::local(1);
+        let id=f.add_slot(slot);
+        let addr=f.alloc_inst(InstRec::new(Opcode::SlotAddr,AliasDomain::local(1),id.0,0,0),f.ty(tmp),ValueFact::NonNull);
+        let write=|f:&mut Function| f.alloc_inst(InstRec::new(Opcode::Store,AliasDomain::local(1),0,addr.0,size.0),f.ty(site),ValueFact::Unknown);
+        let put=write(&mut f);
+        let i=f.blocks[0].insts.iter().position(|v|*v==site).unwrap();
+        f.blocks[0].insts.splice(i..i,[addr,put]);
+        f.extra[base_args.a as usize+1]=addr.0;
+        f.inst_mut(site).flags|=kfrc_cfg_ir::ir::inst_flags::TYPED_COPY|kfrc_cfg_ir::ir::inst_flags::MOVED_SOURCE;
+        let field=*f.blocks[0].insts.iter().find(|v| f.inst(**v).op==Opcode::Load).unwrap();
+        if boundary != 0 {
+            let val=if boundary==1 {write(&mut f)} else {
+                let op=if boundary%2==0 {Opcode::StorageDead} else {Opcode::StorageLive};
+                let slot=if boundary<4 {id.0} else {0};
+                f.alloc_inst(InstRec::new(op,AliasDomain::local(slot),slot,0,0),f.ty(site),ValueFact::Unknown)
+            };
+            f.blocks[0].insts.insert(i+3,val);
+        }
+        super::super::byte_demand::narrow_private_copies(&mut f);
+        assert_eq!(f.inst(field).a==addr.0,boundary==0);
+    }
+}
+
+#[test]
+fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
+    for off in [48, 63, 64, 96, 128] {
+        let (mut f,site)=copy_through_tagged_slot(32,true,false);
+        f.slots[0].size=off+32;
+        let r=f.inst(site);
+        let root=ValueId(f.extra_slice(r.a,r.b)[0]);
+        let field=f.alloc_inst(InstRec::new(Opcode::FieldAddr,AliasDomain::local(0),off,root.0,0),f.ty(root),ValueFact::Unknown);
+        let pos=f.blocks[0].insts.iter().position(|&v| v==site).unwrap();
+        f.blocks[0].insts.insert(pos,field);
+        f.extra[r.a as usize]=field.0;
+        f.inst_mut(site).flags|=kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;
+        super::super::byte_demand::narrow_private_copies(&mut f);
+        assert!(!f.inst(site).is_dead(),"raw observers retain every copied byte at {off}");
+    }
+}

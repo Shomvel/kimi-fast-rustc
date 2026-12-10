@@ -948,7 +948,7 @@ fn test_wave1_memcpyopt_copy_chain_narrow_copy_and_devirt() {
         always_inline: None,
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let (opt_caller, cstats) = optimize_function(caller, &provider, OptConfig::default());
     verify_function_strict(&opt_caller).unwrap();

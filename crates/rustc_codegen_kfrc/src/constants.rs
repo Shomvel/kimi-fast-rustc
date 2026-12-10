@@ -265,7 +265,7 @@ impl<'tcx> ConstantCx<'tcx> {
         builder.add_data_object(DataObject {
             symbol,
             binding,
-            bytes,
+            bytes: bytes.into(),
             align: allocation.align.bytes(),
             writable,
             thread_local,

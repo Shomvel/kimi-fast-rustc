@@ -249,7 +249,7 @@ fn build_u32_sum_reduction_loop(tier: CompileTier, data_bytes: Vec<u8>) -> Funct
     f.data_objects.push(DataObject {
         symbol: "test_u32_arr".to_owned(),
         binding: DataBinding::Local,
-        bytes: data_bytes,
+        bytes: data_bytes.into(),
         align: 16,
         writable: false,
         thread_local: false,
@@ -560,7 +560,7 @@ fn test_v3_m5_cpuid_avx2_multiversioning_and_forced_sse2_fallback() {
     f_sse2.data_objects.push(DataObject {
         symbol: CPU_CAPS_SYMBOL.to_owned(),
         binding: DataBinding::Weak { hidden: true },
-        bytes: vec![CPU_CAP_INITIALIZED],
+        bytes: vec![CPU_CAP_INITIALIZED].into(),
         align: 1,
         writable: true,
         thread_local: false,
@@ -579,7 +579,7 @@ fn test_v3_m5_cpuid_avx2_multiversioning_and_forced_sse2_fallback() {
     f_avx2.data_objects.push(DataObject {
         symbol: CPU_CAPS_SYMBOL.to_owned(),
         binding: DataBinding::Weak { hidden: true },
-        bytes: vec![CPU_CAP_INITIALIZED | CPU_CAP_AVX2_BMI2],
+        bytes: vec![CPU_CAP_INITIALIZED | CPU_CAP_AVX2_BMI2].into(),
         align: 1,
         writable: true,
         thread_local: false,

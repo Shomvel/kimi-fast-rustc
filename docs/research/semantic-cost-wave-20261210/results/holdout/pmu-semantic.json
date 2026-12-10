@@ -1,0 +1,2532 @@
+{
+ "semver": {
+  "parse": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20304271,
+     "instructions": 304931743,
+     "cycles": 71418631,
+     "checksum": 9666685
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20205834,
+     "instructions": 306597456,
+     "cycles": 70712488,
+     "checksum": 9666685
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20162860,
+     "instructions": 306597869,
+     "cycles": 70695780,
+     "checksum": 9666685
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20189970,
+     "instructions": 304931712,
+     "cycles": 71102428,
+     "checksum": 9666685
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20381536,
+     "instructions": 304931054,
+     "cycles": 71660751,
+     "checksum": 9666685
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20038683,
+     "instructions": 306597799,
+     "cycles": 70202329,
+     "checksum": 9666685
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20110189,
+     "instructions": 306597664,
+     "cycles": 70766833,
+     "checksum": 9666685
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20248347,
+     "instructions": 304931141,
+     "cycles": 70978432,
+     "checksum": 9666685
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20280455,
+     "instructions": 304931761,
+     "cycles": 71223754,
+     "checksum": 9666685
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20073625,
+     "instructions": 306597683,
+     "cycles": 70370242,
+     "checksum": 9666685
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 19948487,
+     "instructions": 306597544,
+     "cycles": 70234118,
+     "checksum": 9666685
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20257530,
+     "instructions": 304931198,
+     "cycles": 71137158,
+     "checksum": 9666685
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 19973375,
+     "instructions": 306597958,
+     "cycles": 70353988,
+     "checksum": 9666685
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20168466,
+     "instructions": 304931065,
+     "cycles": 70640129,
+     "checksum": 9666685
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20259072,
+     "instructions": 304931513,
+     "cycles": 71160493,
+     "checksum": 9666685
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20083050,
+     "instructions": 306597401,
+     "cycles": 70383336,
+     "checksum": 9666685
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20006695,
+     "instructions": 306597748,
+     "cycles": 70522246,
+     "checksum": 9666685
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20295037,
+     "instructions": 304930975,
+     "cycles": 71420872,
+     "checksum": 9666685
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20244051,
+     "instructions": 304931311,
+     "cycles": 70968463,
+     "checksum": 9666685
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20053074,
+     "instructions": 306597570,
+     "cycles": 70431089,
+     "checksum": 9666685
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 20231481,
+     "instructions": 304931071,
+     "cycles": 70999736,
+     "checksum": 9666685
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 19981868,
+     "instructions": 306597570,
+     "cycles": 70119709,
+     "checksum": 9666685
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 20074546,
+     "instructions": 306598208,
+     "cycles": 70649885,
+     "checksum": 9666685
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 22294101,
+     "instructions": 304930953,
+     "cycles": 78278573,
+     "checksum": 9666685
+    }
+   }
+  ],
+  "req": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 49367657,
+     "instructions": 556997353,
+     "cycles": 177221490,
+     "checksum": 400000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 49395280,
+     "instructions": 551597088,
+     "cycles": 177665287,
+     "checksum": 400000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 49129862,
+     "instructions": 551597014,
+     "cycles": 176675639,
+     "checksum": 400000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 48963682,
+     "instructions": 556997163,
+     "cycles": 176069245,
+     "checksum": 400000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 49012577,
+     "instructions": 556996887,
+     "cycles": 175868058,
+     "checksum": 400000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 49945365,
+     "instructions": 551596829,
+     "cycles": 179743806,
+     "checksum": 400000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 48513879,
+     "instructions": 551597321,
+     "cycles": 174338913,
+     "checksum": 400000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 49443191,
+     "instructions": 556997278,
+     "cycles": 177550196,
+     "checksum": 400000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 50011783,
+     "instructions": 556997381,
+     "cycles": 179876468,
+     "checksum": 400000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 49649541,
+     "instructions": 551596548,
+     "cycles": 178524540,
+     "checksum": 400000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 52781965,
+     "instructions": 551597240,
+     "cycles": 190455686,
+     "checksum": 400000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 48819367,
+     "instructions": 556997360,
+     "cycles": 175701835,
+     "checksum": 400000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 49149000,
+     "instructions": 551597051,
+     "cycles": 176944952,
+     "checksum": 400000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 48875431,
+     "instructions": 556997386,
+     "cycles": 175717426,
+     "checksum": 400000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 49690183,
+     "instructions": 556997428,
+     "cycles": 178836580,
+     "checksum": 400000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 48561340,
+     "instructions": 551597316,
+     "cycles": 174408866,
+     "checksum": 400000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 49050442,
+     "instructions": 551597034,
+     "cycles": 176543038,
+     "checksum": 400000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 50146375,
+     "instructions": 556996997,
+     "cycles": 180211994,
+     "checksum": 400000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 48690364,
+     "instructions": 556996916,
+     "cycles": 175322075,
+     "checksum": 400000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 53867121,
+     "instructions": 551597023,
+     "cycles": 193495040,
+     "checksum": 400000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 48820117,
+     "instructions": 556997138,
+     "cycles": 175349456,
+     "checksum": 400000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 49442571,
+     "instructions": 551596564,
+     "cycles": 177871000,
+     "checksum": 400000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 48379627,
+     "instructions": 551597230,
+     "cycles": 173915368,
+     "checksum": 400000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 50409750,
+     "instructions": 556997003,
+     "cycles": 180963133,
+     "checksum": 400000
+    }
+   }
+  ],
+  "identifier": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45951869,
+     "instructions": 686754431,
+     "cycles": 165148730,
+     "checksum": 30750000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37518539,
+     "instructions": 686874642,
+     "cycles": 134290171,
+     "checksum": 30750000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37562215,
+     "instructions": 686874413,
+     "cycles": 134344128,
+     "checksum": 30750000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45880411,
+     "instructions": 686754938,
+     "cycles": 164862588,
+     "checksum": 30750000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45960472,
+     "instructions": 686754693,
+     "cycles": 165106270,
+     "checksum": 30750000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37485851,
+     "instructions": 686874492,
+     "cycles": 134416373,
+     "checksum": 30750000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37442837,
+     "instructions": 686873921,
+     "cycles": 134068946,
+     "checksum": 30750000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45883727,
+     "instructions": 686754498,
+     "cycles": 164945869,
+     "checksum": 30750000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45819300,
+     "instructions": 686754434,
+     "cycles": 164716094,
+     "checksum": 30750000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37542506,
+     "instructions": 686874290,
+     "cycles": 134365898,
+     "checksum": 30750000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37494623,
+     "instructions": 686871500,
+     "cycles": 134442847,
+     "checksum": 30750000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45907892,
+     "instructions": 686754922,
+     "cycles": 164744807,
+     "checksum": 30750000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37388064,
+     "instructions": 686874031,
+     "cycles": 133996739,
+     "checksum": 30750000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45882375,
+     "instructions": 686754492,
+     "cycles": 164884741,
+     "checksum": 30750000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45796006,
+     "instructions": 686754131,
+     "cycles": 164690238,
+     "checksum": 30750000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37453722,
+     "instructions": 686874473,
+     "cycles": 134019659,
+     "checksum": 30750000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37770227,
+     "instructions": 686874121,
+     "cycles": 134875502,
+     "checksum": 30750000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 46001273,
+     "instructions": 686754741,
+     "cycles": 165384241,
+     "checksum": 30750000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 46497827,
+     "instructions": 686754581,
+     "cycles": 167089418,
+     "checksum": 30750000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 37393562,
+     "instructions": 686874313,
+     "cycles": 133977315,
+     "checksum": 30750000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45856406,
+     "instructions": 686754557,
+     "cycles": 164627316,
+     "checksum": 30750000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 39514190,
+     "instructions": 686873962,
+     "cycles": 141161164,
+     "checksum": 30750000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 38418679,
+     "instructions": 686874435,
+     "cycles": 137717562,
+     "checksum": 30750000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 45946140,
+     "instructions": 686754719,
+     "cycles": 164854297,
+     "checksum": 30750000
+    }
+   }
+  ]
+ },
+ "base64": {
+  "encode": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18392165,
+     "instructions": 301887397,
+     "cycles": 64541408,
+     "checksum": 55493921
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18531884,
+     "instructions": 301886897,
+     "cycles": 64644158,
+     "checksum": 55493921
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18498153,
+     "instructions": 301886734,
+     "cycles": 64484006,
+     "checksum": 55493921
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18346116,
+     "instructions": 301887432,
+     "cycles": 64430760,
+     "checksum": 55493921
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18442570,
+     "instructions": 301887318,
+     "cycles": 64467009,
+     "checksum": 55493921
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18490283,
+     "instructions": 301886445,
+     "cycles": 64636012,
+     "checksum": 55493921
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18446848,
+     "instructions": 301887160,
+     "cycles": 64615679,
+     "checksum": 55493921
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18459426,
+     "instructions": 301886815,
+     "cycles": 64519103,
+     "checksum": 55493921
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18361419,
+     "instructions": 301887232,
+     "cycles": 64503923,
+     "checksum": 55493921
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18474599,
+     "instructions": 301887195,
+     "cycles": 64502394,
+     "checksum": 55493921
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18395190,
+     "instructions": 301886575,
+     "cycles": 64590310,
+     "checksum": 55493921
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18528089,
+     "instructions": 301887305,
+     "cycles": 64598374,
+     "checksum": 55493921
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18465264,
+     "instructions": 301887097,
+     "cycles": 64659026,
+     "checksum": 55493921
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18439395,
+     "instructions": 301887049,
+     "cycles": 64644377,
+     "checksum": 55493921
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18442932,
+     "instructions": 301887407,
+     "cycles": 64539423,
+     "checksum": 55493921
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18427318,
+     "instructions": 301887546,
+     "cycles": 64604343,
+     "checksum": 55493921
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18470342,
+     "instructions": 301887479,
+     "cycles": 64513392,
+     "checksum": 55493921
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18426827,
+     "instructions": 301887152,
+     "cycles": 64471527,
+     "checksum": 55493921
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18417854,
+     "instructions": 301886999,
+     "cycles": 64584895,
+     "checksum": 55493921
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18444333,
+     "instructions": 301886830,
+     "cycles": 64563747,
+     "checksum": 55493921
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18433346,
+     "instructions": 301886939,
+     "cycles": 64453991,
+     "checksum": 55493921
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18409600,
+     "instructions": 301886717,
+     "cycles": 64601856,
+     "checksum": 55493921
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18487988,
+     "instructions": 301887473,
+     "cycles": 64589164,
+     "checksum": 55493921
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18404743,
+     "instructions": 301887197,
+     "cycles": 64446096,
+     "checksum": 55493921
+    }
+   }
+  ],
+  "decode": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28193644,
+     "instructions": 585890388,
+     "cycles": 99900034,
+     "checksum": 42229339
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28325993,
+     "instructions": 585880039,
+     "cycles": 100756777,
+     "checksum": 42229339
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28106464,
+     "instructions": 585880500,
+     "cycles": 99989710,
+     "checksum": 42229339
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28130610,
+     "instructions": 585890857,
+     "cycles": 99854377,
+     "checksum": 42229339
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28112673,
+     "instructions": 585890352,
+     "cycles": 99939677,
+     "checksum": 42229339
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28268557,
+     "instructions": 585879985,
+     "cycles": 100257065,
+     "checksum": 42229339
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28187425,
+     "instructions": 585880373,
+     "cycles": 100156537,
+     "checksum": 42229339
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28081568,
+     "instructions": 585889986,
+     "cycles": 99965022,
+     "checksum": 42229339
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28332672,
+     "instructions": 585890529,
+     "cycles": 100350322,
+     "checksum": 42229339
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28260304,
+     "instructions": 585880016,
+     "cycles": 100396711,
+     "checksum": 42229339
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28467596,
+     "instructions": 585879936,
+     "cycles": 101060786,
+     "checksum": 42229339
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30032100,
+     "instructions": 585890552,
+     "cycles": 106332209,
+     "checksum": 42229339
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28294045,
+     "instructions": 585880331,
+     "cycles": 100481307,
+     "checksum": 42229339
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28346274,
+     "instructions": 585890567,
+     "cycles": 100748396,
+     "checksum": 42229339
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28168737,
+     "instructions": 585890444,
+     "cycles": 99835303,
+     "checksum": 42229339
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28178651,
+     "instructions": 585880194,
+     "cycles": 100159940,
+     "checksum": 42229339
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28101436,
+     "instructions": 585880154,
+     "cycles": 99872076,
+     "checksum": 42229339
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28282969,
+     "instructions": 585890223,
+     "cycles": 100137143,
+     "checksum": 42229339
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28125943,
+     "instructions": 585890643,
+     "cycles": 99932315,
+     "checksum": 42229339
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28340735,
+     "instructions": 585880115,
+     "cycles": 100633008,
+     "checksum": 42229339
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28386504,
+     "instructions": 585890224,
+     "cycles": 100607352,
+     "checksum": 42229339
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28255186,
+     "instructions": 585880037,
+     "cycles": 100416735,
+     "checksum": 42229339
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28209468,
+     "instructions": 585879985,
+     "cycles": 100356240,
+     "checksum": 42229339
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28140915,
+     "instructions": 585890172,
+     "cycles": 99958382,
+     "checksum": 42229339
+    }
+   }
+  ],
+  "short": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28751450,
+     "instructions": 482186709,
+     "cycles": 102197018,
+     "checksum": 55990625
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28714605,
+     "instructions": 481986534,
+     "cycles": 102038843,
+     "checksum": 55990625
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28852452,
+     "instructions": 481986522,
+     "cycles": 102503125,
+     "checksum": 55990625
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28584721,
+     "instructions": 482186870,
+     "cycles": 101624580,
+     "checksum": 55990625
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28624420,
+     "instructions": 482186393,
+     "cycles": 101751191,
+     "checksum": 55990625
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28704319,
+     "instructions": 481986549,
+     "cycles": 101969941,
+     "checksum": 55990625
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28708627,
+     "instructions": 481986332,
+     "cycles": 102084820,
+     "checksum": 55990625
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28567896,
+     "instructions": 482186637,
+     "cycles": 101708956,
+     "checksum": 55990625
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28863488,
+     "instructions": 482186482,
+     "cycles": 102394962,
+     "checksum": 55990625
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28741595,
+     "instructions": 481986511,
+     "cycles": 102109516,
+     "checksum": 55990625
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28617150,
+     "instructions": 481986153,
+     "cycles": 101808767,
+     "checksum": 55990625
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28841826,
+     "instructions": 482186152,
+     "cycles": 102332702,
+     "checksum": 55990625
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29318269,
+     "instructions": 481986518,
+     "cycles": 104301900,
+     "checksum": 55990625
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28805702,
+     "instructions": 482186541,
+     "cycles": 102439416,
+     "checksum": 55990625
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28565671,
+     "instructions": 482186398,
+     "cycles": 101273265,
+     "checksum": 55990625
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28773294,
+     "instructions": 481986363,
+     "cycles": 102147804,
+     "checksum": 55990625
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28640454,
+     "instructions": 481986129,
+     "cycles": 101814586,
+     "checksum": 55990625
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28508006,
+     "instructions": 482185851,
+     "cycles": 101374243,
+     "checksum": 55990625
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28577029,
+     "instructions": 482186179,
+     "cycles": 101549406,
+     "checksum": 55990625
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28615997,
+     "instructions": 481986468,
+     "cycles": 101821630,
+     "checksum": 55990625
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28741025,
+     "instructions": 482186345,
+     "cycles": 101609672,
+     "checksum": 55990625
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28658101,
+     "instructions": 481986256,
+     "cycles": 101799784,
+     "checksum": 55990625
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 28725291,
+     "instructions": 481986601,
+     "cycles": 101735607,
+     "checksum": 55990625
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28598752,
+     "instructions": 482186109,
+     "cycles": 101599992,
+     "checksum": 55990625
+    }
+   }
+  ]
+ },
+ "unicode-segmentation": {
+  "graphemes-mixed": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18577122,
+     "instructions": 280469450,
+     "cycles": 65088665,
+     "checksum": 4502913975839704316
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18685485,
+     "instructions": 283023311,
+     "cycles": 65575184,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18624023,
+     "instructions": 283023240,
+     "cycles": 65021351,
+     "checksum": 4502913975839704316
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18621409,
+     "instructions": 280469461,
+     "cycles": 65332302,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18850591,
+     "instructions": 280469447,
+     "cycles": 65183745,
+     "checksum": 4502913975839704316
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18723211,
+     "instructions": 283023422,
+     "cycles": 65350123,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18537723,
+     "instructions": 283023681,
+     "cycles": 65025512,
+     "checksum": 4502913975839704316
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 19262729,
+     "instructions": 280469609,
+     "cycles": 67435139,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18472875,
+     "instructions": 280469197,
+     "cycles": 64822618,
+     "checksum": 4502913975839704316
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 19009309,
+     "instructions": 283023665,
+     "cycles": 66342703,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18552074,
+     "instructions": 283023978,
+     "cycles": 65000263,
+     "checksum": 4502913975839704316
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18642330,
+     "instructions": 280469083,
+     "cycles": 65163206,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18652705,
+     "instructions": 283023752,
+     "cycles": 65252495,
+     "checksum": 4502913975839704316
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18485635,
+     "instructions": 280469617,
+     "cycles": 64860745,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18693406,
+     "instructions": 280469713,
+     "cycles": 65223765,
+     "checksum": 4502913975839704316
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18650362,
+     "instructions": 283023490,
+     "cycles": 65292025,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18502721,
+     "instructions": 283023113,
+     "cycles": 64991293,
+     "checksum": 4502913975839704316
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18714437,
+     "instructions": 280469503,
+     "cycles": 65218073,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18502459,
+     "instructions": 280470110,
+     "cycles": 64887022,
+     "checksum": 4502913975839704316
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18759815,
+     "instructions": 283023463,
+     "cycles": 65471206,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18704313,
+     "instructions": 280469765,
+     "cycles": 65280101,
+     "checksum": 4502913975839704316
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18681838,
+     "instructions": 283023156,
+     "cycles": 65434392,
+     "checksum": 4502913975839704316
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 18737873,
+     "instructions": 283023552,
+     "cycles": 65517530,
+     "checksum": 4502913975839704316
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 18540487,
+     "instructions": 280469177,
+     "cycles": 64893669,
+     "checksum": 4502913975839704316
+    }
+   }
+  ],
+  "graphemes-ascii": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28904298,
+     "instructions": 479402673,
+     "cycles": 102734564,
+     "checksum": 18227791836399012924
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29308005,
+     "instructions": 490809764,
+     "cycles": 104320988,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29425020,
+     "instructions": 490809892,
+     "cycles": 104441636,
+     "checksum": 18227791836399012924
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28936558,
+     "instructions": 479403004,
+     "cycles": 102610678,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28775436,
+     "instructions": 479403072,
+     "cycles": 102357965,
+     "checksum": 18227791836399012924
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29497839,
+     "instructions": 490809783,
+     "cycles": 104595099,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29322947,
+     "instructions": 490810048,
+     "cycles": 104326624,
+     "checksum": 18227791836399012924
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28869177,
+     "instructions": 479402738,
+     "cycles": 102535589,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28799212,
+     "instructions": 479402674,
+     "cycles": 102328587,
+     "checksum": 18227791836399012924
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29399302,
+     "instructions": 490809806,
+     "cycles": 104305994,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29348165,
+     "instructions": 490809604,
+     "cycles": 104221877,
+     "checksum": 18227791836399012924
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28985502,
+     "instructions": 479403274,
+     "cycles": 102961451,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29400213,
+     "instructions": 490809660,
+     "cycles": 104409397,
+     "checksum": 18227791836399012924
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28917910,
+     "instructions": 479403232,
+     "cycles": 102744122,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30737677,
+     "instructions": 479402567,
+     "cycles": 109459763,
+     "checksum": 18227791836399012924
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29446412,
+     "instructions": 490809542,
+     "cycles": 104556784,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29321905,
+     "instructions": 490809710,
+     "cycles": 104192087,
+     "checksum": 18227791836399012924
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 29307254,
+     "instructions": 479402621,
+     "cycles": 104163582,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28845062,
+     "instructions": 479402716,
+     "cycles": 102505784,
+     "checksum": 18227791836399012924
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29463468,
+     "instructions": 490809861,
+     "cycles": 104533236,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28782197,
+     "instructions": 479403023,
+     "cycles": 102382543,
+     "checksum": 18227791836399012924
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29327804,
+     "instructions": 490810202,
+     "cycles": 104288985,
+     "checksum": 18227791836399012924
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 29468365,
+     "instructions": 490810165,
+     "cycles": 104570471,
+     "checksum": 18227791836399012924
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 28761155,
+     "instructions": 479402367,
+     "cycles": 102427207,
+     "checksum": 18227791836399012924
+    }
+   }
+  ],
+  "graphemes-rev": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36441265,
+     "instructions": 614492840,
+     "cycles": 130229324,
+     "checksum": 12754887892209847992
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36640824,
+     "instructions": 637980662,
+     "cycles": 131037766,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36637540,
+     "instructions": 637979821,
+     "cycles": 130961833,
+     "checksum": 12754887892209847992
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36392243,
+     "instructions": 614492819,
+     "cycles": 130031894,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36379392,
+     "instructions": 614492413,
+     "cycles": 129854020,
+     "checksum": 12754887892209847992
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36692452,
+     "instructions": 637980269,
+     "cycles": 131139019,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36649359,
+     "instructions": 637980424,
+     "cycles": 131217300,
+     "checksum": 12754887892209847992
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36484540,
+     "instructions": 614492614,
+     "cycles": 130148826,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36419963,
+     "instructions": 614492245,
+     "cycles": 129939634,
+     "checksum": 12754887892209847992
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36779552,
+     "instructions": 637979735,
+     "cycles": 131588384,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36753503,
+     "instructions": 637980277,
+     "cycles": 131253118,
+     "checksum": 12754887892209847992
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36400373,
+     "instructions": 614492155,
+     "cycles": 130158070,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36666332,
+     "instructions": 637980209,
+     "cycles": 131095015,
+     "checksum": 12754887892209847992
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36449979,
+     "instructions": 614492210,
+     "cycles": 130066613,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36409767,
+     "instructions": 614492266,
+     "cycles": 129925307,
+     "checksum": 12754887892209847992
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36651381,
+     "instructions": 637979990,
+     "cycles": 131004026,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36651301,
+     "instructions": 637980250,
+     "cycles": 130914238,
+     "checksum": 12754887892209847992
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36571801,
+     "instructions": 614492204,
+     "cycles": 130571343,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36503318,
+     "instructions": 614492426,
+     "cycles": 130277186,
+     "checksum": 12754887892209847992
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36625021,
+     "instructions": 637980326,
+     "cycles": 130980468,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36494705,
+     "instructions": 614492851,
+     "cycles": 130430460,
+     "checksum": 12754887892209847992
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36625822,
+     "instructions": 637979923,
+     "cycles": 130766994,
+     "checksum": 12754887892209847992
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 36534485,
+     "instructions": 637980132,
+     "cycles": 130734337,
+     "checksum": 12754887892209847992
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 36242097,
+     "instructions": 614491957,
+     "cycles": 129346755,
+     "checksum": 12754887892209847992
+    }
+   }
+  ]
+ },
+ "humantime": {
+  "dur-parse": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 189002342,
+     "instructions": 1182814993,
+     "cycles": 688914066,
+     "checksum": 9931678550000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 191873245,
+     "instructions": 1258564523,
+     "cycles": 699178784,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 191368047,
+     "instructions": 1258565032,
+     "cycles": 697737218,
+     "checksum": 9931678550000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 188299137,
+     "instructions": 1182814898,
+     "cycles": 686991631,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 198649951,
+     "instructions": 1182815001,
+     "cycles": 724704073,
+     "checksum": 9931678550000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 192924891,
+     "instructions": 1258565334,
+     "cycles": 703549725,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 192430169,
+     "instructions": 1258564843,
+     "cycles": 701418769,
+     "checksum": 9931678550000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 188366428,
+     "instructions": 1182815299,
+     "cycles": 686383973,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 187338149,
+     "instructions": 1182815102,
+     "cycles": 683115335,
+     "checksum": 9931678550000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 192240565,
+     "instructions": 1258564780,
+     "cycles": 701285219,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 191961356,
+     "instructions": 1258565635,
+     "cycles": 699850533,
+     "checksum": 9931678550000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 188367380,
+     "instructions": 1182815421,
+     "cycles": 686690417,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 191602689,
+     "instructions": 1258564878,
+     "cycles": 698644773,
+     "checksum": 9931678550000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 187980791,
+     "instructions": 1182814877,
+     "cycles": 685451191,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 188920149,
+     "instructions": 1182815169,
+     "cycles": 689064130,
+     "checksum": 9931678550000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 191113576,
+     "instructions": 1258564516,
+     "cycles": 696937618,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 192083450,
+     "instructions": 1258564556,
+     "cycles": 699767398,
+     "checksum": 9931678550000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 188410625,
+     "instructions": 1182815488,
+     "cycles": 686083192,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 198655109,
+     "instructions": 1182814617,
+     "cycles": 724479103,
+     "checksum": 9931678550000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 191850891,
+     "instructions": 1258565036,
+     "cycles": 699874371,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 188211607,
+     "instructions": 1182815347,
+     "cycles": 686233852,
+     "checksum": 9931678550000
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 191885493,
+     "instructions": 1258564579,
+     "cycles": 699671699,
+     "checksum": 9931678550000
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 192415258,
+     "instructions": 1258565430,
+     "cycles": 701558028,
+     "checksum": 9931678550000
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 188236875,
+     "instructions": 1182815174,
+     "cycles": 686562090,
+     "checksum": 9931678550000
+    }
+   }
+  ],
+  "dur-format": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25858685,
+     "instructions": 427942964,
+     "cycles": 91786473,
+     "checksum": 9619162
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25183412,
+     "instructions": 424069057,
+     "cycles": 88946952,
+     "checksum": 9619162
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25076222,
+     "instructions": 424069197,
+     "cycles": 88786788,
+     "checksum": 9619162
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25928520,
+     "instructions": 427942635,
+     "cycles": 91545550,
+     "checksum": 9619162
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 26031554,
+     "instructions": 427942944,
+     "cycles": 92328290,
+     "checksum": 9619162
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25190904,
+     "instructions": 424069521,
+     "cycles": 89121843,
+     "checksum": 9619162
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25058615,
+     "instructions": 424069251,
+     "cycles": 88882849,
+     "checksum": 9619162
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25863752,
+     "instructions": 427943445,
+     "cycles": 91678896,
+     "checksum": 9619162
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25976712,
+     "instructions": 427942759,
+     "cycles": 91789494,
+     "checksum": 9619162
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25091255,
+     "instructions": 424069221,
+     "cycles": 88914817,
+     "checksum": 9619162
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25274519,
+     "instructions": 424069355,
+     "cycles": 89388912,
+     "checksum": 9619162
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25788660,
+     "instructions": 427942825,
+     "cycles": 91599177,
+     "checksum": 9619162
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25330994,
+     "instructions": 424068988,
+     "cycles": 89088299,
+     "checksum": 9619162
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25824112,
+     "instructions": 427943257,
+     "cycles": 91656687,
+     "checksum": 9619162
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 26033076,
+     "instructions": 427942957,
+     "cycles": 92388636,
+     "checksum": 9619162
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25275291,
+     "instructions": 424069030,
+     "cycles": 89073513,
+     "checksum": 9619162
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25119898,
+     "instructions": 424069276,
+     "cycles": 88953423,
+     "checksum": 9619162
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25718004,
+     "instructions": 427943009,
+     "cycles": 91130421,
+     "checksum": 9619162
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25527458,
+     "instructions": 427943132,
+     "cycles": 90514951,
+     "checksum": 9619162
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25078225,
+     "instructions": 424069504,
+     "cycles": 89090475,
+     "checksum": 9619162
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 26174068,
+     "instructions": 427942741,
+     "cycles": 92411557,
+     "checksum": 9619162
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25290002,
+     "instructions": 424069089,
+     "cycles": 89443441,
+     "checksum": 9619162
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 25224344,
+     "instructions": 424068988,
+     "cycles": 89256623,
+     "checksum": 9619162
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 25949331,
+     "instructions": 427943169,
+     "cycles": 91831048,
+     "checksum": 9619162
+    }
+   }
+  ],
+  "ts-parse": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67330289,
+     "instructions": 770389614,
+     "cycles": 242950361,
+     "checksum": 10339638455182523344
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95204044,
+     "instructions": 721139599,
+     "cycles": 345336309,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95109342,
+     "instructions": 721139643,
+     "cycles": 344878303,
+     "checksum": 10339638455182523344
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67229988,
+     "instructions": 770389674,
+     "cycles": 243062524,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67386764,
+     "instructions": 770389842,
+     "cycles": 243347194,
+     "checksum": 10339638455182523344
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95178447,
+     "instructions": 721139775,
+     "cycles": 345439469,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95344695,
+     "instructions": 721139907,
+     "cycles": 345481125,
+     "checksum": 10339638455182523344
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67360685,
+     "instructions": 770389810,
+     "cycles": 243137078,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67446594,
+     "instructions": 770390003,
+     "cycles": 243656177,
+     "checksum": 10339638455182523344
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95720488,
+     "instructions": 721139629,
+     "cycles": 346606689,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95306149,
+     "instructions": 721139595,
+     "cycles": 345873949,
+     "checksum": 10339638455182523344
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67522477,
+     "instructions": 770389708,
+     "cycles": 243860858,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95246518,
+     "instructions": 721139792,
+     "cycles": 345203376,
+     "checksum": 10339638455182523344
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67547093,
+     "instructions": 770390181,
+     "cycles": 243883668,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67346042,
+     "instructions": 770389743,
+     "cycles": 243396197,
+     "checksum": 10339638455182523344
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95090123,
+     "instructions": 721139526,
+     "cycles": 344806448,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95339187,
+     "instructions": 721139727,
+     "cycles": 345561502,
+     "checksum": 10339638455182523344
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67528256,
+     "instructions": 770389747,
+     "cycles": 243695000,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67516690,
+     "instructions": 770389875,
+     "cycles": 243665441,
+     "checksum": 10339638455182523344
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95456743,
+     "instructions": 721139406,
+     "cycles": 346240404,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67348406,
+     "instructions": 770389847,
+     "cycles": 243426866,
+     "checksum": 10339638455182523344
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95635220,
+     "instructions": 721139503,
+     "cycles": 346807065,
+     "checksum": 10339638455182523344
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 95242752,
+     "instructions": 721139823,
+     "cycles": 345407126,
+     "checksum": 10339638455182523344
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 67527205,
+     "instructions": 770389630,
+     "cycles": 243863710,
+     "checksum": 10339638455182523344
+    }
+   }
+  ],
+  "ts-format": [
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30202476,
+     "instructions": 333324938,
+     "cycles": 107462389,
+     "checksum": 32966122
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30241353,
+     "instructions": 332524507,
+     "cycles": 107845813,
+     "checksum": 32966122
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30204308,
+     "instructions": 332524525,
+     "cycles": 107341853,
+     "checksum": 32966122
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30367834,
+     "instructions": 333325012,
+     "cycles": 108032975,
+     "checksum": 32966122
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30325950,
+     "instructions": 333324553,
+     "cycles": 107615154,
+     "checksum": 32966122
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30094334,
+     "instructions": 332524283,
+     "cycles": 107261803,
+     "checksum": 32966122
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30274413,
+     "instructions": 332524261,
+     "cycles": 107431383,
+     "checksum": 32966122
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30295805,
+     "instructions": 333324410,
+     "cycles": 107669493,
+     "checksum": 32966122
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30248685,
+     "instructions": 333324449,
+     "cycles": 107507431,
+     "checksum": 32966122
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30151669,
+     "instructions": 332525000,
+     "cycles": 107415718,
+     "checksum": 32966122
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30281534,
+     "instructions": 332525136,
+     "cycles": 107718252,
+     "checksum": 32966122
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30319901,
+     "instructions": 333324713,
+     "cycles": 107970042,
+     "checksum": 32966122
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30225059,
+     "instructions": 332524909,
+     "cycles": 107468657,
+     "checksum": 32966122
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30220413,
+     "instructions": 333324691,
+     "cycles": 107565938,
+     "checksum": 32966122
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30240612,
+     "instructions": 333324890,
+     "cycles": 107907861,
+     "checksum": 32966122
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30155144,
+     "instructions": 332524572,
+     "cycles": 107267653,
+     "checksum": 32966122
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30253261,
+     "instructions": 332524186,
+     "cycles": 107231337,
+     "checksum": 32966122
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30176055,
+     "instructions": 333324446,
+     "cycles": 107622625,
+     "checksum": 32966122
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30295914,
+     "instructions": 333324526,
+     "cycles": 107860074,
+     "checksum": 32966122
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30488854,
+     "instructions": 332524661,
+     "cycles": 108235121,
+     "checksum": 32966122
+    }
+   },
+   {
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 30237947,
+     "instructions": 333324436,
+     "cycles": 107573383,
+     "checksum": 32966122
+    },
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30253672,
+     "instructions": 332524324,
+     "cycles": 107448096,
+     "checksum": 32966122
+    }
+   },
+   {
+    "base": {
+     "exit_code": 0,
+     "wall_ns": 30253252,
+     "instructions": 332524332,
+     "cycles": 107461231,
+     "checksum": 32966122
+    },
+    "semantic": {
+     "exit_code": 0,
+     "wall_ns": 31258638,
+     "instructions": 333324678,
+     "cycles": 111231784,
+     "checksum": 32966122
+    }
+   }
+  ]
+ }
+}

@@ -940,7 +940,7 @@ fn test_stage7_b1_read_only_escaped_and_inline_unique_and_post_inline_mut_write_
         always_inline: None,
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let (opt_f, stats) = optimize_function(caller, &provider, OptConfig::default());
     assert_eq!(stats.forward.calls_inlined, 1, "read_ref must inline");
@@ -1169,4 +1169,161 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
             .any(|c| c.symbol == "__rust_alloc_zeroed"),
         "B2/L46: retained __rust_alloc_zeroed must lower back to __rust_alloc_zeroed"
     );
+}
+
+#[test]
+fn assume_refines_later_uses_without_constraining_the_bypass() {
+    let (types, unit, boolean, _, word, _) = base_types();
+    let mut f = Function::new("scoped_assume", FunctionAbi {
+        args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false,
+    }, word, types);
+    let x = f.add_param(word, ValueFact::Unknown, 0);
+    let flag = f.add_param(boolean, ValueFact::Unknown, 0);
+    let [entry, checked, bypass] = std::array::from_fn(|_| f.new_block());
+    let target = |block| JumpTarget { block, args: RangeU32::EMPTY };
+    f.set_term(entry, Terminator::Branch {
+        cond: flag, then_target: target(checked), else_target: target(bypass),
+    });
+    let literal = |f: &mut Function, n: u64| {
+        let c = f.add_const(ConstData::Scalar(n.into()));
+        f.append_inst(entry, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            word, ValueFact::Const(n))
+    };
+    let one = literal(&mut f, 1);
+    let limit = literal(&mut f, 200);
+    let test = f.append_inst(checked, InstRec::binop(BinaryOp::Lt, false, x.0, limit.0),
+        boolean, ValueFact::Unknown);
+    let add = |f: &mut Function, bb| f.append_inst(bb, InstRec::binop(BinaryOp::Add, false, x.0, one.0), word, ValueFact::Unknown);
+    let before = add(&mut f, checked);
+    f.append_inst(checked, InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, test.0, 0), unit, ValueFact::Unknown);
+    let after = add(&mut f, checked);
+    let other = add(&mut f, bypass);
+    f.set_term(checked, Terminator::Return(Some(after)));
+    f.set_term(bypass, Terminator::Return(Some(other)));
+    solve_combined_lattice(&mut f);
+    let bounded = ValueFact::UnsignedRange { min: 1, max: 200 };
+    assert_eq!(f.fact(after), bounded);
+    for v in [x, before, other] { assert_ne!(f.fact(v), bounded); }
+    assert!(!matches!(f.fact(x), ValueFact::UnsignedRange { max: 199, .. }));
+}
+
+#[test]
+fn round_down_slice_bound_uses_the_same_dividend() {
+    let (types, _, _, _, word, _) = base_types();
+    let mut f = Function::new("round_down_bound", FunctionAbi {
+        args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false
+    }, word, types);
+    let bb = f.new_block();
+    let max = isize::MAX as u64;
+    let x = f.add_param(word, ValueFact::UnsignedRange { min: 0, max }, 0);
+    let y = f.add_param(word, ValueFact::Unknown, 0);
+    let c = f.add_const(ConstData::Scalar(3));
+    let three = f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), word, ValueFact::Const(3));
+    let bin = |f: &mut Function, op, a: ValueId, b: ValueId| f.append_inst(bb, InstRec::binop(op, false, a.0, b.0), word, ValueFact::Unknown);
+    let rem = bin(&mut f, BinaryOp::Rem, x, three);
+    let rounded = bin(&mut f, BinaryOp::Sub, x, rem);
+    let unrelated = bin(&mut f, BinaryOp::Sub, y, rem);
+    f.set_term(bb, Terminator::Return(Some(rounded)));
+    solve_combined_lattice(&mut f);
+    assert_eq!(f.fact(rounded), ValueFact::UnsignedRange { min: 0, max: max - max % 3 });
+    assert_eq!(f.fact(unrelated), ValueFact::Unknown);
+}
+
+#[test]
+fn returning_cold_calls_discount_work_without_changing_control_flow() {
+    for (explicit_path, cold_target) in [(false, false), (true, false), (false, true)] {
+        let (types, unit, ..) = base_types();
+        let abi = FunctionAbi {
+            args: vec![],
+            ret: PassMode::Ignore,
+            c_variadic: false,
+        };
+        let mut body = BodyBuilder::new("caller", abi.clone(), types);
+        let dst = body.add_local(LocalDecl {
+            ty: unit,
+            mutability: Mutability::Mut,
+            name: None,
+        });
+        let target = body.add_constant(kfrc_body::Constant {
+            ty: unit,
+            kind: ConstantKind::Function(Callee::Function {
+                symbol: "effect".into(),
+                abi,
+            }),
+        });
+        if explicit_path {
+            body.mark_cold_path();
+        }
+        body.record_callee_hints(
+            "effect".into(),
+            kfrc_body::CalleeHints {
+                noreturn: false,
+                cold: cold_target,
+            },
+        );
+        body.finish_block(
+            BodyTerm::Call {
+                callee: Operand::Constant(target),
+                args: vec![],
+                destination: Place::local(dst),
+                target: Some(BodyBlockId(1)),
+                unwind: UnwindAction::Unreachable,
+            },
+            false,
+        );
+        body.finish_block(BodyTerm::Return, false);
+        let body = body.finish();
+        assert!(!body.blocks[1].cold_path_hint);
+        let f = build_function(&body).unwrap();
+        let (f, _) = optimize_function(f, &NoCallees, OptConfig::pre_opt_fast());
+        assert!(
+            f.blocks
+                .iter()
+                .any(|b| matches!(b.term, Terminator::Return(_)))
+        );
+        assert!(
+            f.blocks
+                .iter()
+                .filter(|b| b
+                    .insts
+                    .iter()
+                    .any(|&v| f.inst(v).op == Opcode::Call && !f.inst(v).is_dead()))
+                .all(|b| !b.is_cold)
+        );
+        let sum = FunctionSummary::compute(&f);
+        assert!(sum.calls_external);
+        assert_eq!(sum.residual_cold_cost > 0, explicit_path || cold_target);
+    }
+}
+
+
+#[test]
+fn branch_expectation_marks_only_the_low_probability_returning_edge() {
+    for expected in [false, true] {
+        let (types, unit, boolean, ..) = base_types();
+        let mut body = BodyBuilder::new("hint", FunctionAbi {
+            args: vec![PassMode::Direct], ret: PassMode::Ignore, c_variadic: false,
+        }, types);
+        let local = |ty| LocalDecl { ty, mutability: Mutability::Mut, name: None };
+        body.add_local(local(unit));
+        let arg = body.add_local(local(boolean));
+        let result = body.add_local(local(boolean));
+        body.set_arg_count(1);
+        body.push_statement(StatementKind::Assign(Place::local(result),
+            kfrc_body::Rvalue::Expect(Operand::Copy(Place::local(arg)), expected)));
+        body.finish_block(BodyTerm::SwitchInt {
+            discriminant: Operand::Copy(Place::local(result)),
+            targets: kfrc_body::SwitchTargets { cases: vec![(0, BodyBlockId(1))], otherwise: BodyBlockId(2) },
+        }, false);
+        body.finish_block(BodyTerm::Return, false);
+        body.finish_block(BodyTerm::Return, false);
+        let f = build_function(&body.finish()).unwrap();
+        let Terminator::Branch { then_target, else_target, .. } = f.blocks[0].term else { panic!("branch lost") };
+        for (value, edge) in [(true, then_target), (false, else_target)] {
+            let b = &f.blocks[edge.block.index()];
+            assert_eq!(b.cold_path_hint, value != expected);
+            assert!(!b.is_cold);
+            assert!(matches!(b.term, Terminator::Return(_)));
+        }
+    }
 }
