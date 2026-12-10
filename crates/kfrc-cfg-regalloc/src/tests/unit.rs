@@ -1436,6 +1436,36 @@ fn spill_store_moves_to_the_way_that_reloads() {
 }
 
 #[test]
+fn spill_pairs_stay_together_only_on_pair_load_store_targets() {
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let (f, allocs) = edit_func(&[
+        (&[(Some(3), &[]), (Some(4), &[]), (None, &[])], &[1, 2]),
+        (&[(None, &[3, 4]), (None, &[])], &[3]),
+        (j, &[3]),
+        (j, &[]),
+    ]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let edits = vec![
+        mv(2, Loc::Reg(PReg(3)), Loc::Stack(0)),
+        mv(2, Loc::Reg(PReg(4)), Loc::Stack(1)),
+        mv(4, Loc::Stack(0), Loc::Reg(PReg(3))),
+        mv(4, Loc::Stack(1), Loc::Reg(PReg(4))),
+    ];
+    for pairs in [true, false] {
+        let mut target = env(5);
+        target.has_pair_ldst = pairs;
+        let mut o = RaOutput { allocs: allocs.clone(), edits: edits.clone(), num_spill_slots: 2, ..Default::default() };
+        sink_spill_stores(&f, &target, &mut o);
+        let mut expected = edits.clone();
+        if !pairs {
+            expected[0].gap = 3;
+            expected[1].gap = 3;
+        }
+        assert_eq!(o.edits, expected);
+    }
+}
+
+#[test]
 fn moves_after_a_call_that_ends_a_block_are_not_made_on_its_unwind_edge() {
     // B0: v0 = .. (p3); [store p3 -> s0]; v1 = .. (p4); call (clobbers p0-p2); [store p4 -> s0]; invoke B1, B2
     // B1: [reload s0 -> p1]; ..; jump B3        the call returned: v1
