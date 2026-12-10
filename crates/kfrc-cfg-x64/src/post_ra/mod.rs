@@ -1,3 +1,4 @@
+pub(crate) mod edge_hoist;
 mod layout;
 pub(crate) mod peephole;
 pub(crate) mod post_cfg;

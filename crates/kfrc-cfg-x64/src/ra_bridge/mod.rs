@@ -843,6 +843,9 @@ pub fn allocate_registers_wimmer_with_ipra(
         spill_offsets.sort_unstable();
         eliminate_dead_spill_stores(mfunc, frame_reg, &spill_offsets);
     }
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("edge_hoist") {
+        crate::post_ra::edge_hoist::run(&mut mfunc.blocks, frame_opt, spill_range);
+    }
     post_alloc_cfg_cleanup(mfunc);
     if kfrc_cfg_ir::PassEnv::get().dump_wimmer {
         eprintln!("=== POST-WIMMER {} ===", mfunc.symbol);

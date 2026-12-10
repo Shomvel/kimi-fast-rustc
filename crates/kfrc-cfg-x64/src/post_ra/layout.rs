@@ -2,7 +2,7 @@
 
 use kfrc_body::fx_hash::HashMap;
 
-use crate::mir::{MBlock, MInst};
+use crate::mir::{CondCode, MBlock, MInst};
 
 fn falls_through(b: &MBlock) -> bool {
     !b.is_diverging
@@ -50,11 +50,50 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
         }
         options
     };
+    // Sink only a loop diamond's equality arm when it calls and rejoins the
+    // other successor: the usual len == capacity path of grow_one. Other
+    // calls (including a hot loop body which happens to call) stay put.
+    let mut slow: Vec<_> = blocks.iter().map(|b| b.is_cold || b.is_diverging).collect();
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("call_sink") {
+        for (x, b) in blocks.iter().enumerate().filter(|(_, b)| b.loop_depth != 0) {
+            let cc = match &b.insts[..] {
+                [.., MInst::Jcc { cc, .. }, MInst::Jmp { .. }] | [.., MInst::Jcc { cc, .. }] => *cc,
+                _ => continue,
+            };
+            let [Some(ft), Some(taken)] = next(x) else {
+                continue;
+            };
+            let (c, j) = match cc {
+                CondCode::E => (taken, ft),
+                CondCode::Ne => (ft, taken),
+                _ => continue,
+            };
+            if c != 0
+                && c != j
+                && c != x
+                && next(c) == [Some(j), None]
+                && !slow[x]
+                && !slow[j]
+                && blocks[c].loop_depth == b.loop_depth
+                && blocks[j].loop_depth == b.loop_depth
+                && blocks[c]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, MInst::CallDirect { .. } | MInst::CallIndirect { .. }))
+                && !blocks[c]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, MInst::Jcc { .. } | MInst::JumpTable { .. }))
+            {
+                slow[c] = true;
+            }
+        }
+    }
     let mut order = Vec::with_capacity(n);
     let mut placed = vec![false; n];
     for seed in std::iter::once(0)
-        .chain((1..n).filter(|&i| !blocks[i].is_cold))
-        .chain((1..n).filter(|&i| blocks[i].is_cold))
+        .chain((1..n).filter(|&i| !slow[i]))
+        .chain((1..n).filter(|&i| slow[i]))
     {
         if placed[seed] {
             continue;
@@ -67,7 +106,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
             let best = [other, ft]
                 .into_iter()
                 .flatten()
-                .filter(|&j| j > i && !placed[j] && blocks[j].is_cold == blocks[i].is_cold)
+                .filter(|&j| j > i && !placed[j] && slow[j] == slow[i])
                 .max_by_key(|&j| blocks[j].loop_depth);
             match best {
                 Some(j) => i = j,
