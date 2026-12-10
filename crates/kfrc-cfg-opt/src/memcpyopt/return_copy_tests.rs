@@ -234,3 +234,166 @@ fn return_copy_preserves_the_snapshot_across_observations_and_mutations() {
         }
     }
 }
+
+fn jump(f: &mut Function, from: BlockId, to: BlockId) {
+    f.set_term(
+        from,
+        Terminator::Goto(JumpTarget {
+            block: to,
+            args: RangeU32::EMPTY,
+        }),
+    );
+}
+
+// success: memcpy(ret,tmp,N); goto exit
+// fallback: write ret fields; goto observe
+// observe: read the old caller destination into an external counter; goto exit
+// exit: memcpy(dst,ret,N); return dst
+#[test]
+fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
+    let Chain {
+        mut f,
+        ret: exit,
+        first,
+        staging,
+        count,
+        dst,
+        ..
+    } = chain();
+    let entry = BlockId(0);
+    let [success, fallback, observe] = std::array::from_fn(|_| f.new_block());
+    f.blocks[exit.index()]
+        .insts
+        .retain(|&v| v != staging && v != first);
+    f.blocks[entry.index()].insts.push(staging);
+    f.blocks[success.index()].insts.push(first);
+    jump(&mut f, success, exit);
+    jump(&mut f, fallback, observe);
+    jump(&mut f, observe, exit);
+    let seed = f.blocks[entry.index()]
+        .insts
+        .iter()
+        .copied()
+        .find(|&v| f.inst(v).op == Opcode::Load)
+        .unwrap();
+    let bit = f
+        .types
+        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let cond = f.append_inst(
+        entry,
+        InstRec::binop(kfrc_body::BinaryOp::Eq, false, seed.0, count.0),
+        bit,
+        ValueFact::Unknown,
+    );
+    let jt = |block| JumpTarget {
+        block,
+        args: RangeU32::EMPTY,
+    };
+    f.set_term(
+        entry,
+        Terminator::Branch {
+            cond,
+            then_target: jt(success),
+            else_target: jt(fallback),
+        },
+    );
+    // The fallback puts 16 first even for seed != 16. Publishing to dst early
+    // would cause observe to record 16 rather than seed.
+    for off in [0, 8] {
+        f.append_inst(
+            fallback,
+            InstRec::new(
+                Opcode::Store,
+                AliasDomain::local(1),
+                off,
+                staging.0,
+                count.0,
+            ),
+            f.ty(count),
+            ValueFact::Unknown,
+        );
+    }
+    let before = f.append_inst(
+        observe,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
+        f.ty(count),
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        observe,
+        InstRec::new(
+            Opcode::Store,
+            AliasDomain::SHARED_UNKNOWN,
+            16,
+            dst.0,
+            before.0,
+        ),
+        f.ty(count),
+        ValueFact::Unknown,
+    );
+    let original = f.clone();
+    assert!(forward_return_stores(&mut f));
+    assert!(matches!(f.blocks[success.index()].term,Terminator::Return(Some(p)) if p==dst));
+    assert!(matches!(f.blocks[observe.index()].term,Terminator::Goto(t) if t.block==exit));
+    assert_eq!(copies(&f, exit), 1);
+    assert!(!f.is_slot_retired(SlotId(1)));
+    for seed in [16, 0, 23, u64::MAX] {
+        let expected = [16, 16, if seed == 16 { 101 } else { seed }];
+        for version in [&original, &f] {
+            assert_eq!(output(version, seed), expected);
+        }
+    }
+}
+
+#[test]
+fn a_single_full_copy_predecessor_still_retires_its_result_slot() {
+    let Chain {
+        mut f,
+        ret,
+        staging,
+        first,
+        ..
+    } = chain();
+    // In the old pass all writes of this slot are observable only via the
+    // epilogue: the whole-slot proof can retire it, rather than keep a frame
+    // allocation and an unreachable epilogue.
+    f.blocks[ret.index()]
+        .insts
+        .retain(|&v| v != staging && v != first);
+    f.blocks[0].insts.extend([staging, first]);
+    assert!(forward_return_stores(&mut f));
+    assert!(f.is_slot_retired(SlotId(1)));
+    assert_eq!(output(&f, 23), [16, 23, 101]);
+}
+
+#[test]
+fn a_published_staging_pointer_is_not_treated_as_private() {
+    let Chain {
+        mut f,
+        ret,
+        dst,
+        staging,
+        first,
+        ..
+    } = chain();
+    // Publish the address before taking the snapshot, so it is still an
+    // adjacent pair. The escape itself must prevent the local-only rewrite.
+    let publish = f.append_inst(
+        ret,
+        InstRec::new(
+            Opcode::Store,
+            AliasDomain::SHARED_UNKNOWN,
+            16,
+            dst.0,
+            staging.0,
+        ),
+        f.ty(staging),
+        ValueFact::Unknown,
+    );
+    let ops = &mut f.blocks[ret.index()].insts;
+    ops.pop();
+    let where_first = ops.iter().position(|&v| v == first).unwrap();
+    ops.insert(where_first, publish);
+    assert!(!forward_return_stores(&mut f));
+    assert_eq!(copies(&f, ret), 2);
+}
