@@ -112,11 +112,10 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
                 // callee-local source cannot overlap the caller's return place.
                 if !matches!(b.term, Terminator::Goto(t) if t.block == exit)
                     || const_copy_bytes(f, r) != Some(u64::from(f.slots[si].size))
-                    || !matches!(trace_slot_offset(f, ValueId(*src)), Some((s, _)) if s != slot)
+                    || offset(ValueId(*out)) != Some(0)
+                    || !matches!(trace_slot_offset(f, ValueId(*src)), Some((s, src_off))
+                        if s != slot && src_off + u64::from(f.slots[si].size) <= u64::from(f.slots[s.index()].size))
                 {
-                    return false;
-                }
-                if offset(ValueId(*out)) != Some(0) {
                     return false;
                 }
                 copying = true;
@@ -452,6 +451,10 @@ mod tests {
         external.inst_mut(copy).a = a;
         external.inst_mut(copy).b = b;
         assert!(!forward_return_stores(&mut external));
+
+        let mut undersized = staged.clone();
+        undersized.slots[src_slot.index()].size = 8;
+        assert!(!forward_return_stores(&mut undersized));
 
         let mut modified = staged.clone();
         modified.append_inst(

@@ -16,6 +16,7 @@ pub mod fsched;
 pub mod idioms;
 pub mod lattice;
 pub mod legalize;
+mod wide_int;
 pub mod loop_ext;
 pub mod loops;
 pub mod lowering;

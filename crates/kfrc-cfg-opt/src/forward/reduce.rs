@@ -459,6 +459,12 @@ pub(super) fn reduce_single_inst(
                 .scalar_int_info(out.ty(l))
                 .filter(|&(bits, _)| bits > 0 && bits <= 64);
             let is_int_64 = int_info.is_some();
+            if int_info.is_none()
+                && let Some(answer) = crate::wide_int::compare(out, op, rec.is_signed(), l, r)
+            {
+                stats.constants_folded += 1;
+                return emit_const_scalar(out, bb, u64::from(answer), ty, gvn);
+            }
 
             if let Some((int_bits, int_ty_signed)) = int_info
                 && let (Some(lc), Some(rc)) = (const_scalar_of(out, l), const_scalar_of(out, r))
