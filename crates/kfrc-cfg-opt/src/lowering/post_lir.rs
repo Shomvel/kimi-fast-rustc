@@ -421,6 +421,22 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         .find(|&&(k, _)| k == dv)
                         .map_or(*otherwise, |&(_, t)| t);
                     Some(Terminator::Goto(chosen))
+                } else if let [(key @ (0 | 1), target)] = cases.as_slice()
+                    && matches!(func.types.shape(func.ty(d)), TypeShape::Bool | TypeShape::Int { .. })
+                    && func.scalar_int_info(func.ty(d)).is_some_and(|(bits, _)| bits <= 64)
+                    && func.inst(d).op == Opcode::BinOp
+                    && matches!(decode_binop(func.inst(d).aux),
+                        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                        | BinaryOp::Gt | BinaryOp::Ge)
+                {
+                    // Layout lowering can represent a comparison as a pointer-sized
+                    // discriminant. Its value is still exactly 0 or 1.
+                    let (then_target, else_target) = if *key == 1 {
+                        (*target, *otherwise)
+                    } else {
+                        (*otherwise, *target)
+                    };
+                    Some(Terminator::Branch { cond: d, then_target, else_target })
                 } else {
                     let other_blk = &func.blocks[otherwise.block.index()];
                     let other_is_unreach = other_blk.insts.iter().all(|&v| func.inst(v).is_dead())
@@ -607,7 +623,11 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Step 1: RPO copy/pack/i128 constant & identity cleanup + shared dead-slot DSE + linear DCE.
     if optimize {
         super::guarded_args::fold(func);
+        super::range_pair::fold(func);
         if !PassEnv::get().is_disabled("memcpyopt") {
+            if !PassEnv::get().is_disabled("word_prefix") {
+                crate::memcpyopt::forward_word_prefixes(func);
+            }
             crate::memcpyopt::sink_discarded_copies(func);
         }
     }

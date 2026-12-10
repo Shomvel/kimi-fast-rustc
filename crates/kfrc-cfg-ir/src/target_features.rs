@@ -8,7 +8,7 @@
 
 /// Fixed-size copies expanded to loads and stores by the x86-64 selector.
 pub fn inline_fixed_copy(bytes: u64, cold: bool) -> bool {
-    bytes <= if cold { 16 } else { 64 }
+    bytes <= if cold { 16 } else { 80 }
 }
 
 /// Exact target feature set for a function or compilation unit.

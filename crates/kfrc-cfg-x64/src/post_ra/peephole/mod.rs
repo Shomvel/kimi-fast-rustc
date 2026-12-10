@@ -6,6 +6,7 @@
 mod combine;
 mod mem_cache;
 mod zext32;
+mod shared_flags;
 
 use super::*;
 
@@ -19,6 +20,9 @@ pub(crate) fn peephole_phys_block(
     combine::run_combine_pass(insts, r10_is_scratch, frame_reg);
     mem_cache::run_mem_cache_pass(insts, frame_reg, spill_range);
     zext32::run_zext32_pass(insts);
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("shared_flags") {
+        shared_flags::run(insts);
+    }
 }
 
 #[cfg(test)]

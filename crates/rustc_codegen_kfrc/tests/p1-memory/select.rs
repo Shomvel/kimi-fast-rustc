@@ -188,3 +188,14 @@ pub fn owned_zero_sized(condition: bool) -> (u32, u32) {
     drop(selected);
     (before, unsafe { ZST_DROPS })
 }
+
+// The comparison observes the old memory value. A selector may delay the
+// comparison to either consumer, but must not repeat the load after the store.
+#[inline(never)]
+pub fn shared_compare(slot: &mut i64, limit: i64, replacement: i64) -> (i64, i64) {
+    let less = *slot < limit;
+    let first = std::intrinsics::select_unpredictable(less, limit, replacement);
+    *slot = replacement;
+    let second = std::intrinsics::select_unpredictable(less, replacement, limit);
+    (first, second)
+}

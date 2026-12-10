@@ -470,11 +470,35 @@ impl<'a> IselCtx<'a> {
             }
         }
 
+        // A boolean used solely as a local select/branch condition need not
+        // occupy a register. Each consumer initially compares the original
+        // SSA operands; the physical peephole shares identical live flags.
+        let mut shared: HashMap<ValueId, usize> = HashMap::default();
+        if !kfrc_cfg_ir::PassEnv::get().is_disabled("shared_flags") {
+            for &v in &block.insts {
+                let r = self.func.inst(v);
+                if r.is_dead() || r.op != Opcode::Select || self.is_bank1_val(v)
+                    || self.func.types.size_align(self.func.ty(v)).is_some_and(|sa| sa.size > 8) { continue }
+                let c = ValueId(r.aux);
+                let cmp = self.func.inst(c);
+                if cmp.op == Opcode::BinOp && (2..u8::MAX).contains(&cmp.uses)
+                    && binop_to_cc(decode_binop(cmp.aux), cmp.is_signed()).is_some()
+                    && matches!(self.func.types.shape(self.func.ty(ValueId(cmp.a))), TypeShape::Int { .. })
+                    && self.is_128_int(self.func.ty(ValueId(cmp.a))).is_none() {
+                    *shared.entry(c).or_default() += 1;
+                }
+            }
+            shared.retain(|&c, n| {
+                let branch = matches!(block.term, Terminator::Branch { cond, .. } if cond == c);
+                *n + usize::from(branch) == usize::from(self.func.inst(c).uses) && block.insts.contains(&c)
+            });
+        }
+
         // Detect fused compare-and-branch AND `(x & mask) == 0 / != 0` (`TestRI + Jcc`)!
         let fused_cmp_val = if let Terminator::Branch { cond, .. } = block.term {
             let crec = self.func.inst(cond);
             if crec.op == Opcode::BinOp
-                && crec.uses <= 1
+                && (crec.uses <= 1 || shared.contains_key(&cond))
                 && binop_to_cc(decode_binop(crec.aux), crec.is_signed()).is_some()
                 && self.float_bits_of_ty(self.func.ty(ValueId(crec.a))).is_none()
                 && self.is_128_int(self.func.ty(ValueId(crec.a))).is_none()
@@ -490,7 +514,7 @@ impl<'a> IselCtx<'a> {
         // If `fused_cmp_val` is `(and_v == 0)` or `(and_v != 0)` where `and_v = BitAnd(x, Const(imm))`
         // has `uses <= 1`, fuse BOTH into a single `TestRI(x, imm) + Jcc`!
         let mut fused_test_and: Option<(ValueId, ValueId, i32, bool, CondCode)> = None;
-        if let Some(cv) = fused_cmp_val {
+        if let Some(cv) = fused_cmp_val.filter(|c| !shared.contains_key(c)) {
             let crec = self.func.inst(cv);
             let cop = decode_binop(crec.aux);
             if matches!(cop, BinaryOp::Eq | BinaryOp::Ne)
@@ -550,11 +574,11 @@ impl<'a> IselCtx<'a> {
                 let c = ValueId(rec.aux);
                 let crec = self.func.inst(c);
                 if crec.op == Opcode::BinOp
-                    && crec.uses <= 1
+                    && (crec.uses <= 1 || shared.contains_key(&c))
                     && binop_to_cc(decode_binop(crec.aux), crec.is_signed()).is_some()
                     && self.float_bits_of_ty(self.func.ty(ValueId(crec.a))).is_none()
                     && self.is_128_int(self.func.ty(ValueId(crec.a))).is_none()
-                    && Some(c) != fused_cmp_val
+                    && (Some(c) != fused_cmp_val || shared.contains_key(&c))
                     && block.insts.contains(&c)
                 {
                     fused_select_cmps.insert(v, c);
@@ -683,6 +707,7 @@ impl<'a> IselCtx<'a> {
         // not just up to the BitAnd which originally consumed it.
         let mem_test = (|| {
             let Terminator::Branch { cond, .. } = block.term else { return None };
+            if shared.contains_key(&cond) { return None; }
             let (and, cc) = if let Some(cmp) = fused_cmp_val {
                 let cr = self.func.inst(cmp);
                 if self.const_i32(ValueId(cr.b)) != Some(0) { return None; }
@@ -719,6 +744,8 @@ impl<'a> IselCtx<'a> {
             {
                 continue;
             }
+            // A shared comparison can execute at several positions. Load once into a vreg.
+            if shared.contains_key(&v) { continue; }
             // Determine the actual execution position of this `Cmp` in `block.insts`.
             let exec_pos = if Some(v) == fused_cmp_val {
                 block.insts.len()

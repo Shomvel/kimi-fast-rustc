@@ -23,6 +23,8 @@ mod return_relay;
 pub(crate) use self::return_place::forward_final_return;
 mod uninit_splat;
 mod store_merge;
+mod word_prefix;
+pub(crate) use word_prefix::forward_word_prefixes;
 
 pub use self::copy_fwd::run_dead_slot_dse;
 pub use self::inplace_nrvo::run_straight_line_overwrite_dse;

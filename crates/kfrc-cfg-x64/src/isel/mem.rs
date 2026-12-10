@@ -384,7 +384,7 @@ impl<'a> IselCtx<'a> {
                     });
                     return;
                 }
-                // Inline constant copies up to 64B in hot/normal blocks (covers `Vec`, `String`,
+                // Expand small fixed-size copies locally (covers `Vec`, `String`,
                 // `&[T]`, `Result`, `__m256i`, `__m512i` without `call memcpy@plt` overhead and
                 // caller-saved register clobbering!). Use 16B XMM `movdqu` for `>= 48B` or
                 // non-slot `>= 32B` copies, and 8B GPR for `<= 32B` slot copies (zero STLF).

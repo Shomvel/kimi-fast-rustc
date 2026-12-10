@@ -6,6 +6,14 @@ mod pointer_comparison_driver;
 mod simd_driver;
 
 fn selection_probes() {
+    for (initial, limit, replacement) in [
+        (i64::MIN, 0, i64::MAX), (i64::MAX, 0, i64::MIN), (1, 1, -1),
+    ] {
+        let mut slot = initial;
+        let actual = memory::select::shared_compare(&mut slot, limit, replacement);
+        let expected = if initial < limit { (limit, replacement) } else { (replacement, limit) };
+        assert_eq!((actual, slot), (expected, replacement));
+    }
     for (left, right) in [(0_i64, 7_i64), (-1, 23), (i64::MIN, i64::MAX)] {
         for condition in [false, true] {
             let expected = if condition { left } else { right };

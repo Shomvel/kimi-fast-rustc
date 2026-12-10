@@ -23,7 +23,7 @@ pub fn run_slice_cmp(func: &mut Function) -> u32 {
             kfrc_body::RecordedTypes::new(),
         ),
     );
-    let mut red = SliceCmpReducer::new(true);
+    let mut red = SliceCmpReducer::from_input(&taken, true);
     let (out, _) = run_copying_phase(taken, &mut red);
     *func = out;
     red.slice_cmps_inlined

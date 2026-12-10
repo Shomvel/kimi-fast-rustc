@@ -262,8 +262,9 @@ fn shared_epilogue_only_bypasses_an_out_of_line_copy() {
         (17, true, true),
         (16, false, false),
         (64, false, false),
-        (65, false, true),
-        (80, false, true),
+        (65, false, false),
+        (80, false, false),
+        (81, false, true),
     ] {
         check_shared_exit(size, cold_exit, split);
     }
@@ -413,7 +414,7 @@ fn check_shared_exit(size: u32, cold_exit: bool, split: bool) {
     // rewrite must leave the success copy writing directly to the caller.
     // The CFG analysis may recompute synthetic cold bits. For a block large
     // enough to call memcpy at either temperature the pipeline must bypass.
-    if size > 64 {
+    if !kfrc_cfg_ir::target_features::inline_fixed_copy(u64::from(size), false) {
         let final_copy = late.inst(first);
         assert_eq!(final_copy.op, Opcode::CopyBytes);
         assert!(!final_copy.is_dead());

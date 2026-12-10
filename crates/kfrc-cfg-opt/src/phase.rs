@@ -18,6 +18,8 @@ use kfrc_cfg_ir::ir::{
 
 use crate::reducers::switch_lut;
 
+mod short_equality;
+
 /// Action returned by [`Reducer::reduce_inst`] during a single-pass [`CopyingPhase`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReduceAction {
@@ -557,14 +559,16 @@ fn intern_bool(func: &mut Function) -> kfrc_body::TyId {
 /// Phase 3 `SliceCmpReducer`: inline first-byte fast path before `memcmp`/`bcmp` calls on
 /// unknown lengths directly inside [`CopyingPhase`] with **zero `rewrite_val_everywhere`**!
 pub struct SliceCmpReducer {
+    short_sites: kfrc_body::fx_hash::HashMap<ValueId, u8>,
     pub enabled: bool,
     pub slice_cmps_inlined: u32,
     max_sites: u32,
 }
 
 impl SliceCmpReducer {
-    pub const fn new(enabled: bool) -> Self {
+    pub fn from_input(input: &Function, enabled: bool) -> Self {
         Self {
+            short_sites: if enabled { short_equality::sites(input) } else { Default::default() },
             enabled,
             slice_cmps_inlined: 0,
             max_sites: 16,
@@ -594,6 +598,10 @@ impl Reducer for SliceCmpReducer {
         let a = ctx.map_val(ValueId(raw_args[0]));
         let b = ctx.map_val(ValueId(raw_args[1]));
         let len = ctx.map_val(ValueId(raw_args[2]));
+        if let Some(&bytes) = self.short_sites.get(&in_v) {
+            self.slice_cmps_inlined += 1;
+            return ReduceAction::Replace(short_equality::emit(ctx, a, b, bytes, ret_ty));
+        }
         if ctx.out_scalar_const_u64(len).is_some() {
             return ReduceAction::Keep;
         }
@@ -1337,7 +1345,7 @@ pub fn run_phase3_late_lower(
         Stack::new(
             smallcopy,
             Stack::new(
-                SliceCmpReducer::new(want_scmp),
+                SliceCmpReducer::from_input(&func, want_scmp),
                 Stack::new(SwitchLutReducer::new(want_lut), IdentityReducer),
             ),
         ),
