@@ -79,25 +79,32 @@ fn scan(bounded: bool, implicit_exit: bool) -> Function {
         boolean,
         ValueFact::Unknown,
     );
+    let next = f.append_inst(
+        body,
+        InstRec::binop(BinaryOp::Add, false, iv.0, one.0),
+        word,
+        ValueFact::Unknown,
+    );
     let yes = if implicit_exit {
         edge(&mut f, early, &[])
     } else {
         edge(&mut f, early, &[iv])
     };
-    let no = edge(&mut f, latch, &[]);
+    // Exercise both an intermediate early exit and an early exit on the latch.
+    let no = if bounded {
+        edge(&mut f, latch, &[])
+    } else {
+        edge(&mut f, head, &[next])
+    };
     f.blocks[body.index()].term = Terminator::Branch {
         cond: hit,
         then_target: yes,
         else_target: no,
     };
-    let next = f.append_inst(
-        latch,
-        InstRec::binop(BinaryOp::Add, false, iv.0, one.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let back = edge(&mut f, head, &[next]);
-    f.blocks[latch.index()].term = Terminator::Goto(back);
+    if bounded {
+        let back = edge(&mut f, head, &[next]);
+        f.blocks[latch.index()].term = Terminator::Goto(back);
+    }
     let out = f.add_block_param(exit, word);
     f.blocks[exit.index()].term = Terminator::Return(Some(out));
     let val = if implicit_exit {

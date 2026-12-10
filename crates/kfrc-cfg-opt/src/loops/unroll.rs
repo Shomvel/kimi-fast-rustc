@@ -507,9 +507,17 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
             // (A) Bottom-tested `do-while` spine starting at `header` -> ... -> `latch(Branch -> header | exit)`
             // (B) Top-tested `while` spine: `header(Branch -> body0 | exit)` -> ... -> `latch(Goto -> header)`
             let mut top_tested = false;
+            let mut latch_exit = None;
+            let tests_param = |b: BlockId| {
+                let Terminator::Branch { cond, .. } = func.blocks[b.index()].term else { return false };
+                let r = func.inst(cond);
+                r.op == Opcode::BinOp && [ValueId(r.a), ValueId(r.b)].iter()
+                    .any(|v| params.contains(&peel_ptr_copy(func, *v)))
+            };
             let (cond, back_t, exit_t, back_is_then, cs, header_live) =
                 if let Some(cs) = super::cloner::LoopSpineCloner::collect_spine(func, &dom, &preds, header, header, 8, Some(back_preds[0]))
                     && let Some(&latch) = cs.spine.last()
+                    && !(latch != header && tests_param(header))
                     && let Terminator::Branch {
                         cond,
                         then_target,
@@ -559,18 +567,22 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                         }
                         let cs = super::cloner::LoopSpineCloner::collect_spine(func, &dom, &preds, body_t.block, header, 8, Some(back_preds[0]))?;
                         let &latch = cs.spine.last()?;
-                        let Terminator::Goto(bt) = func.blocks[latch.index()].term else {
-                            return None;
+                        let (bt, side) = match func.blocks[latch.index()].term {
+                            Terminator::Goto(bt) => (bt, None),
+                            Terminator::Branch { cond, then_target, else_target } if then_target.block == header && else_target.block != header =>
+                                (then_target, Some((cond, else_target, true))),
+                            Terminator::Branch { cond, then_target, else_target } if else_target.block == header && then_target.block != header =>
+                                (else_target, Some((cond, then_target, false))),
+                            _ => return None,
                         };
-                        if bt.block != header {
-                            return None;
-                        }
-                        Some((cond, bt, exit_t, bit, cs, h_live.clone()))
+                        if bt.block != header { return None; }
+                        Some(((cond, bt, exit_t, bit, cs, h_live.clone()), side))
                     };
-                    if let Some(res) = try_arm(then_target, else_target, true)
+                    if let Some((res, side)) = try_arm(then_target, else_target, true)
                         .or_else(|| try_arm(else_target, then_target, false))
                     {
                         top_tested = true;
+                        latch_exit = side;
                         res
                     } else {
                         continue;
@@ -760,7 +772,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                 continue;
             }
 
-            if cs.shared_exits() || guarded {
+            if cs.shared_exits() || guarded || latch_exit.is_some() {
                 // An implicit SSA live-out cannot be replaced by the last clone:
                 // an early edge might leave a different iteration. Count local uses,
                 // including edge arguments, and reject any unaccounted external use.
@@ -816,6 +828,20 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                 }
                 let (latch_bb, iter_map) =
                     clone_spine_iteration(func, &cs, cur_entry_bb, skip_latch_cond, map);
+                let latch_bb = if let Some((side_cond, side, next_is_then)) = latch_exit {
+                    let next = func.new_block();
+                    func.blocks[next.index()].loop_depth = func.blocks[header.index()].loop_depth.saturating_sub(1);
+                    let args: Vec<_> = func.edge_arg_slice(side.args).iter()
+                        .map(|v| *iter_map.get(v).unwrap_or(v)).collect();
+                    let side = JumpTarget { block: side.block, args: func.push_edge_args(&args) };
+                    let next_t = JumpTarget { block: next, args: RangeU32::EMPTY };
+                    let (then_target, else_target) = if next_is_then { (next_t, side) } else { (side, next_t) };
+                    func.blocks[latch_bb.index()].term = Terminator::Branch {
+                        cond: *iter_map.get(&side_cond).unwrap_or(&side_cond),
+                        then_target, else_target,
+                    };
+                    next
+                } else { latch_bb };
                 cur_in = back_args
                     .iter()
                     .map(|&a| *iter_map.get(&a).unwrap_or(&a))

@@ -220,6 +220,41 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     }
 }
 
+/// Return the stored operands in memory order only when they cover both words
+/// exactly. Source field order can differ from rustc's physical layout.
+fn aggregate_store_words(func: &Function, value: ValueId) -> Option<[ValueId; 2]> {
+    let make = func.inst(value);
+    if make.op != Opcode::MakeAggregate || make.b != 2 {
+        return None;
+    }
+    let ty = func.ty(value);
+    if func.types.size_align(ty)?.size != 16 {
+        return None;
+    }
+    let fields = &func.types.aggregate(ty)?.fields;
+    let [first, second] = fields.as_slice() else { return None };
+    // Split reference-bearing pairs read through their scalar fields. Plain
+    // integer pairs can already stay packed in registers.
+    if !fields.iter().any(|f| matches!(func.types.shape(f.ty), TypeShape::Reference { .. })) {
+        return None;
+    }
+    let args = func.extra_slice(make.a, make.b);
+    let (a, b) = (ValueId(args[0]), ValueId(args[1]));
+    for (field, arg) in [(first, a), (second, b)] {
+        if func.types.size_align(field.ty)?.size != 8
+            || func.types.size_align(func.ty(arg))?.size != 8
+            || single_reg_layout(func, func.ty(arg))?.2 != 0
+        {
+            return None;
+        }
+    }
+    match (first.offset, second.offset) {
+        (0, 8) => Some([a, b]),
+        (8, 0) => Some([b, a]),
+        _ => None,
+    }
+}
+
 /// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
 /// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
 ///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
@@ -490,6 +525,23 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     let val_id = ValueId(rec.b);
                     let val_ty = func.ty(val_id);
                     let val_op = func.inst(val_id).op;
+                    if val_op == Opcode::MakeAggregate
+                        && !slot_non_promotable[si]
+                        && rec.alias.is_local()
+                        && off.checked_add(16).is_some_and(|end| end <= func.slots[si].size)
+                        && slot_acc[si].iter().any(|&(o, s, _)| s <= 8 && o >= off && o < off + 16)
+                        && let Some(words) = aggregate_store_words(func, val_id)
+                    {
+                        let store_ty = func.ty(v);
+                        for (delta, word) in [0, 8].into_iter().zip(words) {
+                            let store = InstRec::new(Opcode::Store, rec.alias, rec.aux + delta, rec.a, word.0);
+                            new_insts.push(func.alloc_inst(store, store_ty, ValueFact::Unknown));
+                        }
+                        func.inst_table.get_mut(v).mark_dead();
+                        block_modified = true;
+                        iter_changed = true;
+                        continue;
+                    }
                     if single_reg_layout(func, val_ty) == Some((16, false, 0))
                         && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
                         && slot_acc[si]
