@@ -654,6 +654,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && !env.is_disabled("memcpyopt") && crate::memcpyopt::forward_final_return(func) {
         func.recompute_uses();
     }
+    if optimize && !env.is_disabled("scaled_iv") && crate::loops::scaled_iv::reduce(func) {
+        lir_cleanup(func);
+    }
     // Widen related loop-carried lanes exposed by ABI lowering and CFG cleanup.
     if optimize && !env.is_disabled("slp") && crate::slp::recurrence::run(func) {
         lir_cleanup(func);
