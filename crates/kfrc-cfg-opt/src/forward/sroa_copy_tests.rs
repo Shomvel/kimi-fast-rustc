@@ -349,3 +349,112 @@ fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
         assert!(!f.inst(site).is_dead(),"raw observers retain every copied byte at {off}");
     }
 }
+
+#[test]
+fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
+    for signed in [false, true] {
+        let mut types = RecordedTypes::new();
+        let ty = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W128,
+                signed,
+            },
+            Some(SizeAlign {
+                size: 16,
+                align: 16,
+            }),
+        );
+        let flag = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let ptr = types.intern(
+            TypeShape::PlaceAddress { pointee: ty },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let mut f = Function::new(
+            "wide_payload",
+            FunctionAbi {
+                args: vec![PassMode::Direct; 2],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            ty,
+            types,
+        );
+        let cond = f.add_param(flag, ValueFact::Unknown, 0);
+        let payload = f.add_param(ty, ValueFact::Unknown, 0);
+        let [entry, initialize, join, read, empty] = std::array::from_fn(|_| f.new_block());
+        let alias = AliasDomain::local(0);
+        let slot = f.add_slot(StackSlotDecl {
+            ty,
+            size: 16,
+            align: 16,
+            alias,
+            is_indirect_ret: false,
+        });
+        let addr = f.append_inst(
+            entry,
+            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+            ptr,
+            ValueFact::Unknown,
+        );
+        let edge = |block| JumpTarget {
+            block,
+            args: RangeU32::EMPTY,
+        };
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond,
+                then_target: edge(initialize),
+                else_target: edge(join),
+            },
+        );
+        f.append_inst(
+            initialize,
+            InstRec::new(Opcode::Store, alias, 0, addr.0, payload.0),
+            unit,
+            ValueFact::Unknown,
+        );
+        f.set_term(initialize, Terminator::Goto(edge(join)));
+        f.set_term(
+            join,
+            Terminator::Branch {
+                cond,
+                then_target: edge(read),
+                else_target: edge(empty),
+            },
+        );
+        let loaded = f.append_inst(
+            read,
+            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
+            ty,
+            ValueFact::Unknown,
+        );
+        f.set_term(read, Terminator::Return(Some(loaded)));
+        let zero = f.add_const(ConstData::Scalar(0));
+        let zero = f.append_inst(
+            empty,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0),
+            ty,
+            ValueFact::Unknown,
+        );
+        f.set_term(empty, Terminator::Return(Some(zero)));
+        f.analyze_cfg_and_escapes();
+        verify_function(&f).unwrap();
+        let old = f.clone();
+        promote_local_slots(&mut f, &mut ForwardStats::default());
+        verify_function(&f).unwrap();
+        for present in [0, 1] {
+            let args = [
+                EvalValue::Scalar(present),
+                EvalValue::Scalar128((1u128 << 127) | 19),
+            ];
+            let run = |f: &Function| {
+                eval_function_with_memory(f, &args, &HashMap::default(), &mut Memory::new())
+                    .unwrap()
+                    .value
+            };
+            assert_eq!(run(&f), run(&old));
+        }
+    }
+}
