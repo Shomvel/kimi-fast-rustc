@@ -311,3 +311,6 @@ fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
     cnt.checked_mul(u64::from(rec.aux))
 }
 
+
+#[cfg(test)]
+mod contiguous_tests;
