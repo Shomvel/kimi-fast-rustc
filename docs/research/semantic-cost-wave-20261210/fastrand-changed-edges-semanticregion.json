@@ -1,0 +1,71 @@
+{
+ "fastrand": {
+  "base_edges": 246,
+  "next_edges": 242,
+  "matched": 241,
+  "accepted": [
+   {
+    "caller": "_RNvMs_Cs9XRx9CAWMXU_8fastrandNtB4_3Rng12gen_mod_u128",
+    "callee": "_RNvMs_Cs9XRx9CAWMXU_8fastrandNtB4_3Rng8gen_u128",
+    "site": "in_loop=false in_cold=false",
+    "semantic": {
+     "decision": "Reject(CostExceedsBenefit)",
+     "score": "inherited_hot=false sites=3 distinct=2 loop=None live=29 hot=25 cold=0 slots=0+0 merged=42 cost=25.0 benefit=8.0",
+     "projected": "14"
+    },
+    "region": {
+     "decision": "Inline { is_free: false, is_sole: false, is_tf_always_inline: false, net_growth: 21, effective_cost: 39, effective_benefit: 41 }",
+     "score": "inherited_hot=false sites=3 distinct=2 loop=None live=29 hot=25 cold=0 slots=0+0 merged=42 emitted=25.0 boundary_ins=2 saved_cycles_est=4 duplication=0.67 cost=39.0 benefit=41.3",
+     "projected": "14"
+    }
+   },
+   {
+    "caller": "_RNvXs3_NtNtCs8nPosuWgJFh_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher6finishCs9XRx9CAWMXU_8fastrand",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8c_rounds17h0991369e21b0929cE",
+    "site": "in_loop=false in_cold=false",
+    "semantic": {
+     "decision": "Reject(CostExceedsBenefit)",
+     "score": "inherited_hot=false sites=3 distinct=2 loop=None live=40 hot=35 cold=0 slots=1+0 merged=73 cost=35.0 benefit=32.0",
+     "projected": "34"
+    },
+    "region": {
+     "decision": "Inline { is_free: false, is_sole: false, is_tf_always_inline: false, net_growth: 7, effective_cost: 40, effective_benefit: 75 }",
+     "score": "inherited_hot=false sites=3 distinct=2 loop=None live=40 hot=35 cold=0 slots=1+0 merged=73 emitted=35.0 boundary_ins=2 saved_cycles_est=16 duplication=0.67 cost=39.7 benefit=74.7",
+     "projected": "34"
+    }
+   }
+  ],
+  "rejected": [
+   {
+    "caller": "_RNvCsaGQ5pdgqW8e_12drv_fastrand4main",
+    "callee": "_RNvMs_Cs9XRx9CAWMXU_8fastrandNtB4_3Rng12gen_mod_u128",
+    "site": "in_loop=true in_cold=false",
+    "semantic": {
+     "decision": "Inline { is_free: false, is_sole: true, is_tf_always_inline: false, net_growth: 78, effective_cost: 89, effective_benefit: 91 }",
+     "score": "inherited_hot=false sites=1 distinct=1 loop=MultiOrLargeLoop live=90 hot=88 cold=5 slots=14+0 merged=382 cost=89.2 benefit=91.0",
+     "projected": "293"
+    },
+    "region": {
+     "decision": "Reject(CostExceedsBenefit)",
+     "score": "inherited_hot=false sites=1 distinct=1 loop=MultiOrLargeLoop live=114 hot=108 cold=5 slots=14+0 merged=406 emitted=109.2 boundary_ins=3 saved_cycles_est=11 duplication=0.00 cost=109.2 benefit=108.0",
+     "projected": "293"
+    }
+   },
+   {
+    "caller": "_ZN71_$LT$std..hash..random..DefaultHasher$u20$as$u20$core..hash..Hasher$GT$6finish17ha431c20f239bbb06E",
+    "callee": "_RNvXs3_NtNtCs8nPosuWgJFh_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher6finishCs9XRx9CAWMXU_8fastrand",
+    "site": "in_loop=false in_cold=false",
+    "semantic": {
+     "decision": "Inline { is_free: false, is_sole: true, is_tf_always_inline: false, net_growth: 37, effective_cost: 41, effective_benefit: 184 }",
+     "score": "inherited_hot=false sites=1 distinct=1 loop=None live=36 hot=41 cold=0 slots=0+1 merged=36 cost=41.0 benefit=184.0",
+     "projected": "1"
+    },
+    "region": {
+     "decision": "Reject(CostExceedsBenefit)",
+     "score": "inherited_hot=false sites=1 distinct=1 loop=None live=81 hot=74 cold=0 slots=0+0 merged=81 emitted=74.0 boundary_ins=2 saved_cycles_est=4 duplication=0.00 cost=74.0 benefit=73.0",
+     "projected": "1"
+    }
+   }
+  ]
+ }
+}

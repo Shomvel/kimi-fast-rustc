@@ -1,0 +1,2192 @@
+{
+  "adler2": [
+    {
+      "semantic": {
+        "wall_ns": 20777620
+      },
+      "base": {
+        "wall_ns": 20671992
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20703428
+      },
+      "semantic": {
+        "wall_ns": 20678822
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20630288
+      },
+      "base": {
+        "wall_ns": 20668256
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20688997
+      },
+      "semantic": {
+        "wall_ns": 20696869
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20693594
+      },
+      "base": {
+        "wall_ns": 20654124
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20719313
+      },
+      "semantic": {
+        "wall_ns": 20703659
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20639323
+      },
+      "base": {
+        "wall_ns": 20690199
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20686803
+      },
+      "semantic": {
+        "wall_ns": 20640064
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20782316
+      },
+      "semantic": {
+        "wall_ns": 20662657
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20688156
+      },
+      "semantic": {
+        "wall_ns": 20652593
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20644951
+      },
+      "semantic": {
+        "wall_ns": 20711301
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20688195
+      },
+      "base": {
+        "wall_ns": 20909858
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20681726
+      },
+      "base": {
+        "wall_ns": 20649338
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20751050
+      },
+      "semantic": {
+        "wall_ns": 20730149
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20689277
+      },
+      "base": {
+        "wall_ns": 20656369
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20633544
+      },
+      "base": {
+        "wall_ns": 20688286
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20697961
+      },
+      "semantic": {
+        "wall_ns": 20662247
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 20635797
+      },
+      "base": {
+        "wall_ns": 23183515
+      }
+    }
+  ],
+  "base64": [
+    {
+      "semantic": {
+        "wall_ns": 10904453
+      },
+      "base": {
+        "wall_ns": 10829831
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10884623
+      },
+      "semantic": {
+        "wall_ns": 10903141
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10896041
+      },
+      "base": {
+        "wall_ns": 10788148
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10815329
+      },
+      "semantic": {
+        "wall_ns": 10844992
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10880167
+      },
+      "base": {
+        "wall_ns": 10921579
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10815740
+      },
+      "semantic": {
+        "wall_ns": 10871934
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10803602
+      },
+      "base": {
+        "wall_ns": 10848158
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10827658
+      },
+      "semantic": {
+        "wall_ns": 10809140
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10863622
+      },
+      "semantic": {
+        "wall_ns": 10888219
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10879666
+      },
+      "semantic": {
+        "wall_ns": 10979013
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10860728
+      },
+      "semantic": {
+        "wall_ns": 10846245
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10844353
+      },
+      "base": {
+        "wall_ns": 10817722
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10906126
+      },
+      "base": {
+        "wall_ns": 10849060
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10797913
+      },
+      "semantic": {
+        "wall_ns": 10893967
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10925244
+      },
+      "base": {
+        "wall_ns": 10850271
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10902661
+      },
+      "base": {
+        "wall_ns": 10814017
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10820457
+      },
+      "semantic": {
+        "wall_ns": 10856742
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 10856311
+      },
+      "base": {
+        "wall_ns": 10881489
+      }
+    }
+  ],
+  "crc32fast": [
+    {
+      "semantic": {
+        "wall_ns": 2898103
+      },
+      "base": {
+        "wall_ns": 2924904
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2863641
+      },
+      "semantic": {
+        "wall_ns": 2910402
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2931574
+      },
+      "base": {
+        "wall_ns": 2871995
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2856301
+      },
+      "semantic": {
+        "wall_ns": 2923501
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2857933
+      },
+      "base": {
+        "wall_ns": 2908419
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2859236
+      },
+      "semantic": {
+        "wall_ns": 2886756
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2960957
+      },
+      "base": {
+        "wall_ns": 2866436
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2873216
+      },
+      "semantic": {
+        "wall_ns": 2924773
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2882570
+      },
+      "semantic": {
+        "wall_ns": 2862791
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2933256
+      },
+      "semantic": {
+        "wall_ns": 2877662
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2944623
+      },
+      "semantic": {
+        "wall_ns": 2866696
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2873828
+      },
+      "base": {
+        "wall_ns": 2938223
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2854287
+      },
+      "base": {
+        "wall_ns": 2850983
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2923552
+      },
+      "semantic": {
+        "wall_ns": 2865304
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2855290
+      },
+      "base": {
+        "wall_ns": 2880938
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2880908
+      },
+      "base": {
+        "wall_ns": 2869991
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2929079
+      },
+      "semantic": {
+        "wall_ns": 2879296
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 2929029
+      },
+      "base": {
+        "wall_ns": 2858694
+      }
+    }
+  ],
+  "fastrand": [
+    {
+      "semantic": {
+        "wall_ns": 3975438
+      },
+      "base": {
+        "wall_ns": 4054868
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4191882
+      },
+      "semantic": {
+        "wall_ns": 3968578
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4031141
+      },
+      "base": {
+        "wall_ns": 3882650
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3857321
+      },
+      "semantic": {
+        "wall_ns": 3990291
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3982949
+      },
+      "base": {
+        "wall_ns": 3912634
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3896299
+      },
+      "semantic": {
+        "wall_ns": 3997090
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3942639
+      },
+      "base": {
+        "wall_ns": 3928467
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4219514
+      },
+      "semantic": {
+        "wall_ns": 3966155
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3908217
+      },
+      "semantic": {
+        "wall_ns": 4076289
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3925854
+      },
+      "semantic": {
+        "wall_ns": 3950720
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3934377
+      },
+      "semantic": {
+        "wall_ns": 3949940
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3939043
+      },
+      "base": {
+        "wall_ns": 4608107
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4006384
+      },
+      "base": {
+        "wall_ns": 3883580
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3918263
+      },
+      "semantic": {
+        "wall_ns": 3954777
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4059735
+      },
+      "base": {
+        "wall_ns": 3866576
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4000836
+      },
+      "base": {
+        "wall_ns": 3877971
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3898574
+      },
+      "semantic": {
+        "wall_ns": 3970800
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3991533
+      },
+      "base": {
+        "wall_ns": 3872914
+      }
+    }
+  ],
+  "flate2": [
+    {
+      "semantic": {
+        "wall_ns": 13621725
+      },
+      "base": {
+        "wall_ns": 13592971
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13503408
+      },
+      "semantic": {
+        "wall_ns": 13591950
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13523479
+      },
+      "base": {
+        "wall_ns": 13622105
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13486353
+      },
+      "semantic": {
+        "wall_ns": 13616798
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13605962
+      },
+      "base": {
+        "wall_ns": 13525822
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13569196
+      },
+      "semantic": {
+        "wall_ns": 13505170
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13520605
+      },
+      "base": {
+        "wall_ns": 13604410
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13582746
+      },
+      "semantic": {
+        "wall_ns": 13585009
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13578661
+      },
+      "semantic": {
+        "wall_ns": 13582677
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13515025
+      },
+      "semantic": {
+        "wall_ns": 13515827
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13588885
+      },
+      "semantic": {
+        "wall_ns": 13511070
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13492091
+      },
+      "base": {
+        "wall_ns": 13551190
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13503137
+      },
+      "base": {
+        "wall_ns": 13538561
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13506392
+      },
+      "semantic": {
+        "wall_ns": 13525021
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13601565
+      },
+      "base": {
+        "wall_ns": 13542606
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13552952
+      },
+      "base": {
+        "wall_ns": 13544209
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13559272
+      },
+      "semantic": {
+        "wall_ns": 13557288
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13535687
+      },
+      "base": {
+        "wall_ns": 13457548
+      }
+    }
+  ],
+  "hashbrown": [
+    {
+      "semantic": {
+        "wall_ns": 4300074
+      },
+      "base": {
+        "wall_ns": 3470431
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3501538
+      },
+      "semantic": {
+        "wall_ns": 3147718
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4185874
+      },
+      "base": {
+        "wall_ns": 3240226
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3626294
+      },
+      "semantic": {
+        "wall_ns": 3208379
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3256330
+      },
+      "base": {
+        "wall_ns": 3243261
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3529039
+      },
+      "semantic": {
+        "wall_ns": 3177903
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3456560
+      },
+      "base": {
+        "wall_ns": 3414818
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3490753
+      },
+      "semantic": {
+        "wall_ns": 3999543
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3424452
+      },
+      "semantic": {
+        "wall_ns": 3151854
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3473266
+      },
+      "semantic": {
+        "wall_ns": 4401436
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3498764
+      },
+      "semantic": {
+        "wall_ns": 3323212
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3248378
+      },
+      "base": {
+        "wall_ns": 3275399
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3221138
+      },
+      "base": {
+        "wall_ns": 3328928
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4072854
+      },
+      "semantic": {
+        "wall_ns": 3304834
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3431683
+      },
+      "base": {
+        "wall_ns": 3502099
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3268159
+      },
+      "base": {
+        "wall_ns": 3582209
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3358914
+      },
+      "semantic": {
+        "wall_ns": 3401167
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 3288389
+      },
+      "base": {
+        "wall_ns": 3307276
+      }
+    }
+  ],
+  "httparse": [
+    {
+      "semantic": {
+        "wall_ns": 16013149
+      },
+      "base": {
+        "wall_ns": 15882453
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15888784
+      },
+      "semantic": {
+        "wall_ns": 15646188
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15809444
+      },
+      "base": {
+        "wall_ns": 15968472
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15854953
+      },
+      "semantic": {
+        "wall_ns": 15805008
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15759989
+      },
+      "base": {
+        "wall_ns": 16005047
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15941101
+      },
+      "semantic": {
+        "wall_ns": 15774342
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15835403
+      },
+      "base": {
+        "wall_ns": 16321932
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15969645
+      },
+      "semantic": {
+        "wall_ns": 15860810
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15851768
+      },
+      "semantic": {
+        "wall_ns": 15846620
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15765359
+      },
+      "semantic": {
+        "wall_ns": 16044967
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15846329
+      },
+      "semantic": {
+        "wall_ns": 15707291
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15830797
+      },
+      "base": {
+        "wall_ns": 16445647
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15745789
+      },
+      "base": {
+        "wall_ns": 15999629
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 16045437
+      },
+      "semantic": {
+        "wall_ns": 16003034
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15845609
+      },
+      "base": {
+        "wall_ns": 16068232
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15684897
+      },
+      "base": {
+        "wall_ns": 15948131
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15916515
+      },
+      "semantic": {
+        "wall_ns": 15674152
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 15970074
+      },
+      "base": {
+        "wall_ns": 15845198
+      }
+    }
+  ],
+  "itoa": [
+    {
+      "semantic": {
+        "wall_ns": 4529578
+      },
+      "base": {
+        "wall_ns": 4595979
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4526644
+      },
+      "semantic": {
+        "wall_ns": 4519214
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4515517
+      },
+      "base": {
+        "wall_ns": 4573053
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4526624
+      },
+      "semantic": {
+        "wall_ns": 4540554
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4533325
+      },
+      "base": {
+        "wall_ns": 4602448
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4569228
+      },
+      "semantic": {
+        "wall_ns": 4548818
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4553194
+      },
+      "base": {
+        "wall_ns": 4518091
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4546984
+      },
+      "semantic": {
+        "wall_ns": 4512744
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4599553
+      },
+      "semantic": {
+        "wall_ns": 4532523
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4503810
+      },
+      "semantic": {
+        "wall_ns": 4584902
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4519283
+      },
+      "semantic": {
+        "wall_ns": 4566624
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4512473
+      },
+      "base": {
+        "wall_ns": 4570600
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4562218
+      },
+      "base": {
+        "wall_ns": 4528957
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4578411
+      },
+      "semantic": {
+        "wall_ns": 4544502
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4522337
+      },
+      "base": {
+        "wall_ns": 4538112
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4561927
+      },
+      "base": {
+        "wall_ns": 4583329
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4513825
+      },
+      "semantic": {
+        "wall_ns": 4521767
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4513345
+      },
+      "base": {
+        "wall_ns": 4541496
+      }
+    }
+  ],
+  "memchr": [
+    {
+      "semantic": {
+        "wall_ns": 5240083
+      },
+      "base": {
+        "wall_ns": 5189228
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5215777
+      },
+      "semantic": {
+        "wall_ns": 5203039
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5204289
+      },
+      "base": {
+        "wall_ns": 5193243
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5248416
+      },
+      "semantic": {
+        "wall_ns": 5239703
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5174375
+      },
+      "base": {
+        "wall_ns": 5280774
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5182729
+      },
+      "semantic": {
+        "wall_ns": 5201325
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5182386
+      },
+      "base": {
+        "wall_ns": 5179643
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5232962
+      },
+      "semantic": {
+        "wall_ns": 5194295
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5226202
+      },
+      "semantic": {
+        "wall_ns": 5226905
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5213603
+      },
+      "semantic": {
+        "wall_ns": 5164900
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5239984
+      },
+      "semantic": {
+        "wall_ns": 5244951
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5191860
+      },
+      "base": {
+        "wall_ns": 5267935
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5203359
+      },
+      "base": {
+        "wall_ns": 5185060
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5287305
+      },
+      "semantic": {
+        "wall_ns": 5240775
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5177909
+      },
+      "base": {
+        "wall_ns": 5240254
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5215226
+      },
+      "base": {
+        "wall_ns": 5182476
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5229107
+      },
+      "semantic": {
+        "wall_ns": 5197128
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 5171821
+      },
+      "base": {
+        "wall_ns": 5230179
+      }
+    }
+  ],
+  "percent-encoding": [
+    {
+      "semantic": {
+        "wall_ns": 24281622
+      },
+      "base": {
+        "wall_ns": 24697675
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24910113
+      },
+      "semantic": {
+        "wall_ns": 24484726
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24395693
+      },
+      "base": {
+        "wall_ns": 24765076
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24591385
+      },
+      "semantic": {
+        "wall_ns": 24111466
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24214029
+      },
+      "base": {
+        "wall_ns": 24823695
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24696464
+      },
+      "semantic": {
+        "wall_ns": 24363623
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24010705
+      },
+      "base": {
+        "wall_ns": 24789492
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24672597
+      },
+      "semantic": {
+        "wall_ns": 24405137
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24806298
+      },
+      "semantic": {
+        "wall_ns": 24105077
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24527079
+      },
+      "semantic": {
+        "wall_ns": 23967681
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24616393
+      },
+      "semantic": {
+        "wall_ns": 24119448
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24077555
+      },
+      "base": {
+        "wall_ns": 24560329
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24085938
+      },
+      "base": {
+        "wall_ns": 24501901
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24675652
+      },
+      "semantic": {
+        "wall_ns": 24475652
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24749192
+      },
+      "base": {
+        "wall_ns": 24613969
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24631776
+      },
+      "base": {
+        "wall_ns": 24679698
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24576874
+      },
+      "semantic": {
+        "wall_ns": 24243604
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24031176
+      },
+      "base": {
+        "wall_ns": 24823413
+      }
+    }
+  ],
+  "ryu": [
+    {
+      "semantic": {
+        "wall_ns": 4273165
+      },
+      "base": {
+        "wall_ns": 4283169
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4320064
+      },
+      "semantic": {
+        "wall_ns": 4291361
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4374256
+      },
+      "base": {
+        "wall_ns": 4248297
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4309549
+      },
+      "semantic": {
+        "wall_ns": 4272342
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4304000
+      },
+      "base": {
+        "wall_ns": 4259304
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4299534
+      },
+      "semantic": {
+        "wall_ns": 4266745
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4394927
+      },
+      "base": {
+        "wall_ns": 4293263
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4280966
+      },
+      "semantic": {
+        "wall_ns": 4287857
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4328337
+      },
+      "semantic": {
+        "wall_ns": 4336390
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4282187
+      },
+      "semantic": {
+        "wall_ns": 4297331
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4292854
+      },
+      "semantic": {
+        "wall_ns": 4263821
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4282208
+      },
+      "base": {
+        "wall_ns": 4533443
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4251983
+      },
+      "base": {
+        "wall_ns": 4311091
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4240836
+      },
+      "semantic": {
+        "wall_ns": 4405062
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4263560
+      },
+      "base": {
+        "wall_ns": 4313415
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4336458
+      },
+      "base": {
+        "wall_ns": 4257070
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4278001
+      },
+      "semantic": {
+        "wall_ns": 4256639
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 4311922
+      },
+      "base": {
+        "wall_ns": 4287436
+      }
+    }
+  ],
+  "semver": [
+    {
+      "semantic": {
+        "wall_ns": 13068286
+      },
+      "base": {
+        "wall_ns": 13160284
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13336257
+      },
+      "semantic": {
+        "wall_ns": 13128326
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13067174
+      },
+      "base": {
+        "wall_ns": 13484631
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13519081
+      },
+      "semantic": {
+        "wall_ns": 14343186
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12962297
+      },
+      "base": {
+        "wall_ns": 13420283
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13495085
+      },
+      "semantic": {
+        "wall_ns": 13016348
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13619001
+      },
+      "base": {
+        "wall_ns": 13681976
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13466452
+      },
+      "semantic": {
+        "wall_ns": 12895076
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13227244
+      },
+      "semantic": {
+        "wall_ns": 13133453
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13274304
+      },
+      "semantic": {
+        "wall_ns": 13266913
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13174985
+      },
+      "semantic": {
+        "wall_ns": 12959813
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12932192
+      },
+      "base": {
+        "wall_ns": 13477859
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12882948
+      },
+      "base": {
+        "wall_ns": 13303629
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13022728
+      },
+      "semantic": {
+        "wall_ns": 13689306
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12965912
+      },
+      "base": {
+        "wall_ns": 13511561
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12896338
+      },
+      "base": {
+        "wall_ns": 13393694
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13223618
+      },
+      "semantic": {
+        "wall_ns": 13022618
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 13117950
+      },
+      "base": {
+        "wall_ns": 13399171
+      }
+    }
+  ],
+  "serde_json": [
+    {
+      "semantic": {
+        "wall_ns": 12582538
+      },
+      "base": {
+        "wall_ns": 12834195
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13000034
+      },
+      "semantic": {
+        "wall_ns": 12673915
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12591221
+      },
+      "base": {
+        "wall_ns": 12854805
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12863249
+      },
+      "semantic": {
+        "wall_ns": 12653464
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12415617
+      },
+      "base": {
+        "wall_ns": 12730299
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12822076
+      },
+      "semantic": {
+        "wall_ns": 12544402
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12563660
+      },
+      "base": {
+        "wall_ns": 12856469
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12835827
+      },
+      "semantic": {
+        "wall_ns": 12505332
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12843780
+      },
+      "semantic": {
+        "wall_ns": 12564500
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13044269
+      },
+      "semantic": {
+        "wall_ns": 12594756
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12918131
+      },
+      "semantic": {
+        "wall_ns": 12731481
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12457701
+      },
+      "base": {
+        "wall_ns": 12876638
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12558322
+      },
+      "base": {
+        "wall_ns": 12761246
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12845402
+      },
+      "semantic": {
+        "wall_ns": 12562738
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12550941
+      },
+      "base": {
+        "wall_ns": 12787284
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12709798
+      },
+      "base": {
+        "wall_ns": 12842918
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12906083
+      },
+      "semantic": {
+        "wall_ns": 12511401
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 12494475
+      },
+      "base": {
+        "wall_ns": 12947705
+      }
+    }
+  ],
+  "shlex": [
+    {
+      "semantic": {
+        "wall_ns": 23485518
+      },
+      "base": {
+        "wall_ns": 24526728
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24389873
+      },
+      "semantic": {
+        "wall_ns": 23292660
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 23156405
+      },
+      "base": {
+        "wall_ns": 24492477
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24383625
+      },
+      "semantic": {
+        "wall_ns": 23441513
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 23219910
+      },
+      "base": {
+        "wall_ns": 24549453
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24593910
+      },
+      "semantic": {
+        "wall_ns": 23314542
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 23331437
+      },
+      "base": {
+        "wall_ns": 24381973
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24420920
+      },
+      "semantic": {
+        "wall_ns": 23445528
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24497094
+      },
+      "semantic": {
+        "wall_ns": 23294132
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24516083
+      },
+      "semantic": {
+        "wall_ns": 23288373
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24412697
+      },
+      "semantic": {
+        "wall_ns": 23089094
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 23244437
+      },
+      "base": {
+        "wall_ns": 24192558
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 23277346
+      },
+      "base": {
+        "wall_ns": 24459388
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24250355
+      },
+      "semantic": {
+        "wall_ns": 26430753
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 24910323
+      },
+      "base": {
+        "wall_ns": 24439970
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 23645418
+      },
+      "base": {
+        "wall_ns": 24572287
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24568423
+      },
+      "semantic": {
+        "wall_ns": 23438076
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 23346661
+      },
+      "base": {
+        "wall_ns": 24225627
+      }
+    }
+  ],
+  "unicode-segmentation": [
+    {
+      "semantic": {
+        "wall_ns": 70838257
+      },
+      "base": {
+        "wall_ns": 71647450
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71678085
+      },
+      "semantic": {
+        "wall_ns": 70909554
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 70744436
+      },
+      "base": {
+        "wall_ns": 71596694
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71580009
+      },
+      "semantic": {
+        "wall_ns": 70858387
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 70999669
+      },
+      "base": {
+        "wall_ns": 71588891
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 72552587
+      },
+      "semantic": {
+        "wall_ns": 74009749
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 72823202
+      },
+      "base": {
+        "wall_ns": 71632277
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71458516
+      },
+      "semantic": {
+        "wall_ns": 70999689
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71835792
+      },
+      "semantic": {
+        "wall_ns": 70900180
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71701030
+      },
+      "semantic": {
+        "wall_ns": 72709812
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 73487919
+      },
+      "semantic": {
+        "wall_ns": 72643793
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 70880761
+      },
+      "base": {
+        "wall_ns": 71522102
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 70919108
+      },
+      "base": {
+        "wall_ns": 71526508
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 72818954
+      },
+      "semantic": {
+        "wall_ns": 70867262
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 70781461
+      },
+      "base": {
+        "wall_ns": 71568111
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 70901651
+      },
+      "base": {
+        "wall_ns": 71917364
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71582613
+      },
+      "semantic": {
+        "wall_ns": 70842352
+      }
+    },
+    {
+      "semantic": {
+        "wall_ns": 70790527
+      },
+      "base": {
+        "wall_ns": 71524945
+      }
+    }
+  ]
+}
