@@ -55,6 +55,10 @@ impl<'a> BlockLowerCtx<'a> {
     pub(super) fn lower_rvalue(&mut self, rv: &Rvalue, dst_ty: TyId) -> Result<ValueId, BuildError> {
         match rv {
             Rvalue::Use(op) => self.lower_operand(op),
+            Rvalue::Expect(op, expected) => {
+                let input = self.lower_operand(op)?;
+                Ok(self.expect_bool(input, *expected))
+            }
             Rvalue::Opaque(op) => {
                 let v = self.lower_operand(op)?;
                 Ok(self.func.append_inst(

@@ -727,6 +727,34 @@ pub(super) fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off:
     (addr, off)
 }
 
+/// A dynamic index changes the offset, not the allocation. Stop at loads:
+/// a pointer fetched from a constant table can point at writable storage.
+pub(super) fn reads_literal_storage(f: &Function, mut base: ValueId) -> bool {
+    if f.data_objects.is_empty() { return false; }
+    for _ in 0..8 {
+        let r = f.inst(base);
+        let sym = match r.op {
+            Opcode::SymbolAddr => f.symbols.get(r.aux as usize),
+            Opcode::Const => match f.consts.get(r.aux as usize) {
+                Some(ConstData::SymbolAddress { symbol, .. }) => f.symbols.get(symbol.index()),
+                _ => return false,
+            },
+            Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => { base = ValueId(r.a); continue; }
+            Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
+                && f.types.size_align(f.ty(base)).is_some_and(|l| l.size == 8)
+                && f.types.size_align(f.ty(ValueId(r.a))).is_some_and(|l| l.size == 8) =>
+            {
+                base = ValueId(r.a);
+                continue;
+            }
+            _ => return false,
+        };
+        return sym.is_some_and(|name| f.data_objects.iter().any(|obj| obj.symbol == *name
+            && obj.binding == kfrc_body::DataBinding::Local && !obj.writable && !obj.thread_local));
+    }
+    false
+}
+
 pub(super) fn try_fold_rodata_load(
     out: &mut Function,
     bb: BlockId,

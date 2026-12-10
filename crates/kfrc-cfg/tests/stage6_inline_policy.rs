@@ -131,7 +131,7 @@ fn test_stage6_target_feature_strictly_before_always_inline() {
         always_inline: Some(&always_inline),
         hint_inline: None,
         target_features: Some(&tfs),
-        caller_counts: None,
+        incoming: None,
     };
 
     let ctx = InlineSiteContext {
@@ -146,12 +146,13 @@ fn test_stage6_target_feature_strictly_before_always_inline() {
         in_loop: true,
         in_cold: false,
         in_rare_arm: false,
+        caller_has_wide_switch: false,
         inline_depth: 0,
         repeat_count: 0,
         projected_insts: 10,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert_eq!(
@@ -191,7 +192,7 @@ fn test_stage6_exported_named_asm_label_forbidden_even_once_but_numeric_allowed(
         always_inline: Some(&always),
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let (opt_f, stats) = optimize_function(caller.clone(), &provider_exported, OptConfig::default());
     assert_eq!(
@@ -217,7 +218,7 @@ fn test_stage6_exported_named_asm_label_forbidden_even_once_but_numeric_allowed(
         always_inline: Some(&always),
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let mut ctx_sole = InlineSiteContext {
         caller: &caller,
@@ -231,12 +232,13 @@ fn test_stage6_exported_named_asm_label_forbidden_even_once_but_numeric_allowed(
         in_loop: false,
         in_cold: false,
         in_rare_arm: false,
+        caller_has_wide_switch: false,
         inline_depth: 0,
         repeat_count: 0,
         projected_insts: 10,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert!(
@@ -309,7 +311,7 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
         always_inline: None,
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let ctx = InlineSiteContext {
         caller: &caller,
@@ -323,12 +325,13 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
         in_loop: false,
         in_cold: false,
         in_rare_arm: false,
+        caller_has_wide_switch: false,
         inline_depth: 0,
         repeat_count: 0,
         projected_insts: 20,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert_eq!(
@@ -348,7 +351,7 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
         always_inline: Some(&always),
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     assert!(
         InlinePolicy::evaluate(&ctx, &provider_always, PassEnv::get()).should_inline(),
@@ -362,7 +365,7 @@ fn test_stage6_local_named_data_object_rejected_before_mutating_caller() {
     let mut callee = make_chain_fn("callee_named_static", 2);
     callee.data_objects.push(DataObject {
         symbol: "named_static_obj".into(),
-        bytes: vec![1, 2, 3, 4],
+        bytes: vec![1, 2, 3, 4].into(),
         align: 4,
         writable: false,
         unnamed_address: false,
@@ -383,7 +386,7 @@ fn test_stage6_local_named_data_object_rejected_before_mutating_caller() {
         always_inline: None,
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
     let ctx = InlineSiteContext {
         caller: &caller,
@@ -397,12 +400,13 @@ fn test_stage6_local_named_data_object_rejected_before_mutating_caller() {
         in_loop: false,
         in_cold: false,
         in_rare_arm: false,
+        caller_has_wide_switch: false,
         inline_depth: 0,
         repeat_count: 0,
         projected_insts: 10,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     assert_eq!(
@@ -440,7 +444,7 @@ fn test_stage6_continuous_l1i_penalty_and_projected_insts_prefix_blindness() {
         always_inline: None,
         hint_inline: None,
         target_features: None,
-        caller_counts: None,
+        incoming: None,
     };
 
     let ctx_small = InlineSiteContext {
@@ -455,12 +459,13 @@ fn test_stage6_continuous_l1i_penalty_and_projected_insts_prefix_blindness() {
         in_loop: false,
         in_cold: false,
         in_rare_arm: false,
+        caller_has_wide_switch: false,
         inline_depth: 0,
         repeat_count: 0,
         projected_insts: 80,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     let ctx_large_at_block0 = InlineSiteContext {
@@ -505,7 +510,14 @@ fn wrapper_exposes_leaf_only_in_a_compatible_feature_context() {
         .map(|(name, body): (&String, &Function)| (name.clone(), FunctionSummary::compute(body)))
         .collect();
     let hints = HashSet::from_iter(["wrapper".to_string()]);
-    let counts = HashMap::from_iter([("wrapper".to_string(), 5usize)]);
+    let counts = HashMap::from_iter([(
+        "wrapper".to_string(),
+        kfrc_cfg::opt::forward::IncomingCalls {
+            sites: 5,
+            distinct_callers: 5,
+            ..Default::default()
+        },
+    )]);
     let ctx = InlineSiteContext {
         caller: &caller,
         callee_sym: "wrapper",
@@ -518,12 +530,13 @@ fn wrapper_exposes_leaf_only_in_a_compatible_feature_context() {
         in_loop: false,
         in_cold: false,
         in_rare_arm: false,
+        caller_has_wide_switch: false,
         inline_depth: 0,
         repeat_count: 0,
         projected_insts: 700,
         hot_growth_used: 0,
         ord_growth_used: 0,
-        priority_approved: None,
+        reserved_growth: 0,
         pruned_residual_preview: None,
     };
     for (feature, expected) in [("pclmulqdq", true), ("avx2", false)] {
@@ -543,11 +556,205 @@ fn wrapper_exposes_leaf_only_in_a_compatible_feature_context() {
             always_inline: None,
             hint_inline: Some(&hints),
             target_features: Some(&features),
-            caller_counts: Some(&counts),
+            incoming: Some(&counts),
         };
         assert_eq!(
             InlinePolicy::evaluate(&ctx, &provider, PassEnv::get()).should_inline(),
             expected
         );
     }
+}
+
+fn ordinary_site<'a>(
+    caller: &'a Function,
+    callee: &'a Function,
+    summary: &'a FunctionSummary,
+    projected_insts: usize,
+) -> InlineSiteContext<'a> {
+    InlineSiteContext {
+        caller,
+        callee_sym: &callee.symbol,
+        callee_fn: callee,
+        summary,
+        args: &caller.param_values,
+        arg_const_mask: 0,
+        arg_slot_mask: 0,
+        arg_fn_mask: 0,
+        in_loop: false,
+        in_cold: false,
+        in_rare_arm: false,
+        caller_has_wide_switch: false,
+        inline_depth: 0,
+        repeat_count: 0,
+        projected_insts,
+        hot_growth_used: 0,
+        ord_growth_used: 0,
+        reserved_growth: 0,
+        pruned_residual_preview: None,
+    }
+}
+
+#[test]
+fn price_a_shared_loop_in_a_warm_caller_but_bound_the_merged_body() {
+    use kfrc_cfg::opt::forward::IncomingCalls;
+    let caller = make_caller_calling("warm", "scan");
+    let mut scan = make_chain_fn("scan", 19);
+    let exit = scan.new_block();
+    let ret = scan.blocks[0].term.clone();
+    let edge = |block| kfrc_cfg::ir::JumpTarget { block, args: kfrc_cfg::ir::RangeU32::EMPTY };
+    scan.blocks[0].term = Terminator::Branch {
+        cond: scan.param_values[0], then_target: edge(kfrc_cfg::ir::BlockId(0)), else_target: edge(exit),
+    };
+    scan.set_term(exit, ret);
+    scan.analyze_cfg_and_escapes();
+    let sum = FunctionSummary::compute(&scan);
+    let incoming = HashMap::from_iter([
+        (
+            "warm".into(),
+            IncomingCalls {
+                sites: 1,
+                distinct_callers: 1,
+                in_hot_loop: true,
+                private: false,
+            },
+        ),
+        (
+            "scan".into(),
+            IncomingCalls {
+                sites: 3,
+                distinct_callers: 2,
+                in_hot_loop: false,
+                private: true,
+            },
+        ),
+        (
+            "drop_in_place::<[Item]>".into(),
+            IncomingCalls {
+                sites: 2,
+                distinct_callers: 2,
+                in_hot_loop: false,
+                private: true,
+            },
+        ),
+    ]);
+    let provider = MapCalleeProvider {
+        bodies: &HashMap::default(),
+        summaries: &HashMap::default(),
+        incoming: Some(&incoming),
+        sole_call_sites: None,
+        no_inline: None,
+        always_inline: None,
+        hint_inline: None,
+        target_features: None,
+    };
+    let mut site = ordinary_site(&caller, &scan, &sum, 80);
+    let evaluate = |s: &InlineSiteContext| InlinePolicy::evaluate(s, &provider, PassEnv::get());
+    assert!(matches!(
+        evaluate(&site),
+        InlineDecision::Inline { is_free: false, .. }
+    ));
+    // Low net growth can hide a loop traversing an arbitrarily large input.
+    // Even when body cost almost cancels the call savings, a newly admitted
+    // loop cannot bypass the ordinary budget as a free inline.
+    let mut cheap_sum = sum.clone();
+    cheap_sum.residual_hot_cost = 7;
+    let cheap = InlineSiteContext {
+        summary: &cheap_sum,
+        ..site
+    };
+    assert!(matches!(
+        evaluate(&cheap),
+        InlineDecision::Inline { is_free: false, .. }
+    ));
+    let destructor = InlineSiteContext {
+        callee_sym: "drop_in_place::<[Item]>",
+        ..cheap
+    };
+    assert_eq!(
+        evaluate(&destructor),
+        InlineDecision::Reject(InlineRejectReason::LoopProfileDisallowed)
+    );
+    site.ord_growth_used = PassEnv::get().inline_ord_total;
+    assert_eq!(
+        evaluate(&site),
+        InlineDecision::Reject(InlineRejectReason::CallerBudgetExhausted)
+    );
+    site.ord_growth_used = 0;
+    site.projected_insts = 401 - (sum.live_insts - 1) as usize;
+    assert_eq!(
+        evaluate(&site),
+        InlineDecision::Reject(InlineRejectReason::LoopProfileDisallowed)
+    );
+    site.projected_insts = 80;
+    site.in_cold = true;
+    assert_eq!(
+        evaluate(&site),
+        InlineDecision::Reject(InlineRejectReason::LoopProfileDisallowed)
+    );
+}
+
+#[test]
+fn sole_helper_charges_only_live_frame_growth() {
+    let mut caller = make_caller_calling("outer", "parse");
+    let mut callee = make_chain_fn("parse", 58);
+    let slot = StackSlotDecl {
+        ty: caller.return_ty,
+        size: 8,
+        align: 8,
+        alias: AliasDomain::NONE,
+        is_indirect_ret: false,
+    };
+    for _ in 0..12 {
+        caller.add_slot(slot.clone());
+    }
+    for _ in 0..12 {
+        callee.add_slot(slot.clone());
+    }
+    let sole = HashSet::from_iter(["parse".to_string()]);
+    let provider = MapCalleeProvider {
+        bodies: &HashMap::default(),
+        summaries: &HashMap::default(),
+        incoming: None,
+        sole_call_sites: Some(&sole),
+        no_inline: None,
+        always_inline: None,
+        hint_inline: None,
+        target_features: None,
+    };
+    let evaluate = |callee: &Function| {
+        InlinePolicy::evaluate(
+            &ordinary_site(&caller, callee, &FunctionSummary::compute(callee), 240),
+            &provider,
+            PassEnv::get(),
+        )
+    };
+    assert_eq!(
+        evaluate(&callee),
+        InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit)
+    );
+    for i in 0..12 {
+        callee.retire_slot(kfrc_cfg::ir::SlotId(i));
+    }
+    assert!(evaluate(&callee).should_inline());
+}
+
+#[test]
+fn a_hot_aggregate_return_can_pay_for_the_call_boundary() {
+    let caller = make_caller_calling("consume", "read");
+    let callee = make_chain_fn("read", 98);
+    let provider = MapCalleeProvider {
+        bodies: &HashMap::default(), summaries: &HashMap::default(), incoming: None,
+        sole_call_sites: None, no_inline: None, always_inline: None,
+        hint_inline: None, target_features: None,
+    };
+    let evaluate = |sum: &FunctionSummary| {
+        let mut site = ordinary_site(&caller, &callee, sum, 120);
+        site.in_loop = true;
+        InlinePolicy::evaluate(&site, &provider, PassEnv::get())
+    };
+    // Hold residual work and caller fixed; vary only the ABI boundary.
+    let mut sum = FunctionSummary::compute(&callee);
+    assert!(!evaluate(&sum).should_inline());
+    sum.sret_bytes = 64;
+    assert!(evaluate(&sum).should_inline());
 }

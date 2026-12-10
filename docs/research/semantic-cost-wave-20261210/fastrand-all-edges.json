@@ -1,0 +1,232 @@
+[
+  {
+    "caller": "_RNvCsaGQ5pdgqW8e_12drv_fastrand4main",
+    "callee": "_RNvMs_Cs9XRx9CAWMXU_8fastrandNtB4_3Rng12gen_mod_u128",
+    "loop": "true",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    },
+    "region": {
+      "observed": 3,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 3
+      }
+    }
+  },
+  {
+    "caller": "_RNvCsaGQ5pdgqW8e_12drv_fastrand4main",
+    "callee": "_RNvMs_Cs9XRx9CAWMXU_8fastrandNtB4_3Rng8gen_u128",
+    "loop": "true",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    },
+    "region": {
+      "observed": 0,
+      "inline": 0,
+      "decisions": {}
+    }
+  },
+  {
+    "caller": "_RNvMs_Cs9XRx9CAWMXU_8fastrandNtB4_3Rng12gen_mod_u128",
+    "callee": "_RNvMs_Cs9XRx9CAWMXU_8fastrandNtB4_3Rng8gen_u128",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 2,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 2
+      }
+    },
+    "region": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    }
+  },
+  {
+    "caller": "_RNvNtCs9XRx9CAWMXU_8fastrand10global_rng11random_seed",
+    "callee": "_RNvXs3_NtNtCs8nPosuWgJFh_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher6finishCs9XRx9CAWMXU_8fastrand",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 0,
+      "inline": 0,
+      "decisions": {}
+    },
+    "region": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    }
+  },
+  {
+    "caller": "_RNvNtCs9XRx9CAWMXU_8fastrand10global_rng11random_seed",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8c_rounds17h0991369e21b0929cE",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    },
+    "region": {
+      "observed": 0,
+      "inline": 0,
+      "decisions": {}
+    }
+  },
+  {
+    "caller": "_RNvNtCs9XRx9CAWMXU_8fastrand10global_rng11random_seed",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8d_rounds17hcce7d425c574b653E",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    },
+    "region": {
+      "observed": 0,
+      "inline": 0,
+      "decisions": {}
+    }
+  },
+  {
+    "caller": "_RNvXs3_NtNtCs8nPosuWgJFh_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher5writeCs9XRx9CAWMXU_8fastrand",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8c_rounds17h0991369e21b0929cE",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 4,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 4
+      }
+    },
+    "region": {
+      "observed": 4,
+      "inline": 1,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 3,
+        "Inline": 1
+      }
+    }
+  },
+  {
+    "caller": "_RNvXs3_NtNtCs8nPosuWgJFh_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher6finishCs9XRx9CAWMXU_8fastrand",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8c_rounds17h0991369e21b0929cE",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 1
+      }
+    },
+    "region": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    }
+  },
+  {
+    "caller": "_RNvXs3_NtNtCs8nPosuWgJFh_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher6finishCs9XRx9CAWMXU_8fastrand",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8d_rounds17hcce7d425c574b653E",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 1
+      }
+    },
+    "region": {
+      "observed": 2,
+      "inline": 1,
+      "decisions": {
+        "Reject(CallerBudgetExhausted)": 1,
+        "Inline": 1
+      }
+    }
+  },
+  {
+    "caller": "_ZN71_$LT$std..hash..random..DefaultHasher$u20$as$u20$core..hash..Hasher$GT$6finish17ha431c20f239bbb06E",
+    "callee": "_RNvXs3_NtNtCs8nPosuWgJFh_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher6finishCs9XRx9CAWMXU_8fastrand",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 1,
+      "decisions": {
+        "Inline": 1
+      }
+    },
+    "region": {
+      "observed": 1,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 1
+      }
+    }
+  },
+  {
+    "caller": "_ZN71_$LT$std..hash..random..DefaultHasher$u20$as$u20$core..hash..Hasher$GT$6finish17ha431c20f239bbb06E",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8c_rounds17h0991369e21b0929cE",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 1
+      }
+    },
+    "region": {
+      "observed": 0,
+      "inline": 0,
+      "decisions": {}
+    }
+  },
+  {
+    "caller": "_ZN71_$LT$std..hash..random..DefaultHasher$u20$as$u20$core..hash..Hasher$GT$6finish17ha431c20f239bbb06E",
+    "callee": "_ZN69_$LT$core..hash..sip..Sip13Rounds$u20$as$u20$core..hash..sip..Sip$GT$8d_rounds17hcce7d425c574b653E",
+    "loop": "false",
+    "cold": "false",
+    "semantic": {
+      "observed": 1,
+      "inline": 0,
+      "decisions": {
+        "Reject(CostExceedsBenefit)": 1
+      }
+    },
+    "region": {
+      "observed": 0,
+      "inline": 0,
+      "decisions": {}
+    }
+  }
+]

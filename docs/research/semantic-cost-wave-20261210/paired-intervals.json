@@ -1,0 +1,66 @@
+{
+  "semantic": {
+    "primary_cycles": [
+      -1.039,
+      -1.371,
+      -0.725
+    ],
+    "primary_wall_ns": [
+      -0.85,
+      -1.37,
+      -0.581
+    ],
+    "primary_instructions": [
+      -0.23,
+      -0.231,
+      -0.23
+    ],
+    "holdout_cycles": [
+      -0.592,
+      -0.745,
+      -0.387
+    ],
+    "holdout_instructions": [
+      -0.448,
+      -0.448,
+      -0.448
+    ],
+    "holdout_elapsed_ns": [
+      -0.445,
+      -0.568,
+      -0.306
+    ]
+  },
+  "budget": {
+    "primary_cycles": [
+      -0.777,
+      -1.382,
+      -0.214
+    ],
+    "primary_wall_ns": [
+      -0.819,
+      -0.978,
+      -0.524
+    ],
+    "primary_instructions": [
+      0.781,
+      0.78,
+      0.781
+    ],
+    "holdout_cycles": [
+      -2.665,
+      -2.875,
+      -2.374
+    ],
+    "holdout_instructions": [
+      -0.677,
+      -0.677,
+      -0.677
+    ],
+    "holdout_elapsed_ns": [
+      -2.625,
+      -2.854,
+      -2.44
+    ]
+  }
+}

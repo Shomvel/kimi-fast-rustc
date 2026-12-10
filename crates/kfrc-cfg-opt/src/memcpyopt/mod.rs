@@ -18,6 +18,7 @@ mod copy_fwd;
 mod inplace_nrvo;
 mod return_place;
 pub(crate) use self::return_place::forward_return_stores;
+mod uninit_splat;
 mod store_merge;
 
 pub use self::copy_fwd::run_dead_slot_dse;
@@ -60,6 +61,9 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
     stats.narrow_or_inplace_copies += run_store_merge(func);
 
     if flags.has(FuncFlags::HAS_COPY_BYTES) {
+        if !kfrc_cfg_ir::PassEnv::get().is_disabled("uninit_splat") {
+            stats.dead_slot_writes_removed += uninit_splat::elide_uninit_splats(func);
+        }
         if return_place::forward_return_stores(func) {
             stats.narrow_or_inplace_copies += 1;
         }
@@ -219,13 +223,8 @@ fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
         return false;
     };
     if rec.alias == AliasDomain::READONLY_CONST
-        && matches!(
-            func.types.shape(func.ty(root)),
-            TypeShape::Reference {
-                mutability: kfrc_body::Mutability::Not,
-                ..
-            }
-        )
+        && let TypeShape::Reference { mutability: kfrc_body::Mutability::Not, pointee } = func.types.shape(func.ty(root))
+        && func.types.is_freeze(*pointee)
     {
         return true;
     }

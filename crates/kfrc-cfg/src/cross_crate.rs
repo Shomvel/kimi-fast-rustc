@@ -114,11 +114,9 @@ const THIN_IMPORT_MAX_INSTS: u32 = 80;
 const THIN_IMPORT_HINT_MAX_INSTS: u32 = 128;
 /// Maximum size for parameter-switching upstream dispatchers in Thin-Import.
 const THIN_IMPORT_SWITCH_MAX_INSTS: u32 = 144;
-/// Maximum size of a single immutable `.rodata` object copied with a Thin-Import body
-/// (covers `core::panic::Location`, panic path strings, and compact lookup tables).
-const THIN_IMPORT_INLINE_RODATA_MAX: usize = 1024;
-/// Total immutable `.rodata` byte budget per Thin-Import body (including transitive relocations).
-const THIN_IMPORT_RODATA_BUDGET: usize = 4096;
+/// Payloads are Arc-backed. Bound graph traversal and relocation metadata,
+/// not the length of immutable data shared by the imported functions.
+const THIN_IMPORT_RODATA_NODES: usize = 128;
 /// Maximum size of a non-address-taken crate-private `Local` helper cloned alongside a Thin-Import body.
 const THIN_IMPORT_LOCAL_HELPER_MAX_INSTS: u32 = 80;
 /// Maximum number of transitive `Local` helpers imported per Thin-Import body.
@@ -133,7 +131,7 @@ fn collect_thin_rodata_dag(
     sym: &str,
     out_rodata: &mut Vec<DataObject>,
     seen: &mut HashSet<String>,
-    total_bytes: &mut usize,
+    node_count: &mut usize,
 ) -> bool {
     if seen.contains(sym) {
         return true;
@@ -152,18 +150,17 @@ fn collect_thin_rodata_dag(
     if !obj.unnamed_address
         || obj.writable
         || obj.thread_local
-        || obj.bytes.len() > THIN_IMPORT_INLINE_RODATA_MAX
-        || total_bytes.saturating_add(obj.bytes.len()) > THIN_IMPORT_RODATA_BUDGET
+        || *node_count >= THIN_IMPORT_RODATA_NODES
     {
         return false;
     }
     seen.insert(sym.to_owned());
-    *total_bytes = total_bytes.saturating_add(obj.bytes.len());
+    *node_count += 1;
     for r in &obj.relocations {
         if unit.internal_symbols.contains(&r.target) {
             return false;
         }
-        if !collect_thin_rodata_dag(unit, &r.target, out_rodata, seen, total_bytes) {
+        if !collect_thin_rodata_dag(unit, &r.target, out_rodata, seen, node_count) {
             return false;
         }
     }
@@ -186,14 +183,14 @@ fn prepare_thin_import_body(
     unit: &InMemCrateUnit,
     func: &Function,
 ) -> Option<PreparedThinImport> {
-    let mut rodata_bytes = 0usize;
+    let mut rodata_nodes = 0usize;
     let mut helper_seen: HashSet<String> = HashSet::default();
     let mut helpers: Vec<(String, Function)> = Vec::new();
 
     fn validate_and_collect(
         unit: &InMemCrateUnit,
         func: &Function,
-        rodata_bytes: &mut usize,
+        rodata_nodes: &mut usize,
         helper_seen: &mut HashSet<String>,
         helpers: &mut Vec<(String, Function)>,
     ) -> Option<Function> {
@@ -229,7 +226,7 @@ fn prepare_thin_import_body(
                 }
                 helper_seen.insert(target.to_owned());
                 if let Some(prepared_h) =
-                    validate_and_collect(unit, h_fn, rodata_bytes, helper_seen, helpers)
+                    validate_and_collect(unit, h_fn, rodata_nodes, helper_seen, helpers)
                 {
                     helpers.push((target.to_owned(), prepared_h));
                 } else {
@@ -244,7 +241,7 @@ fn prepare_thin_import_body(
                     target,
                     &mut extra_rodata,
                     &mut local_rodata_seen,
-                    rodata_bytes,
+                    rodata_nodes,
                 )
             {
                 sound = false;
@@ -263,7 +260,7 @@ fn prepare_thin_import_body(
         Some(cloned)
     }
 
-    let body = validate_and_collect(unit, func, &mut rodata_bytes, &mut helper_seen, &mut helpers)?;
+    let body = validate_and_collect(unit, func, &mut rodata_nodes, &mut helper_seen, &mut helpers)?;
     Some(PreparedThinImport {
         body,
         local_helpers: helpers,
@@ -1012,7 +1009,7 @@ pub fn freeze_unwritten_statics(
     }
 
     // Downgrade `AtomicCallKind::Load` on frozen statics into plain `Opcode::Load` with
-    // `AliasDomain::READONLY_CONST`, tag plain `Load`s as `READONLY_CONST`, and attach small
+    // `AliasDomain::READONLY_CONST`, tag plain `Load`s as `READONLY_CONST`, and attach
     // frozen `DataObject`s to `func.data_objects` so `path_mem.rs` folds reads to constants!
     let mut downgraded = 0usize;
     for func in s_irs.values_mut() {
@@ -1074,7 +1071,6 @@ pub fn freeze_unwritten_statics(
 
         for sym in &touched_syms {
             if let Some(obj) = all_data.get(sym)
-                && obj.bytes.len() <= 256
                 && !func.data_objects.iter().any(|o| o.symbol == obj.symbol)
             {
                 func.data_objects.push(obj.clone());
@@ -1616,7 +1612,7 @@ mod tests {
                 thread_local: false,
                 unnamed_address: false,
                 align: 8,
-                bytes: 123u64.to_le_bytes().to_vec(),
+                bytes: 123u64.to_le_bytes().to_vec().into(),
                 relocations: Vec::new(),
             },
         );
@@ -1629,7 +1625,7 @@ mod tests {
                 thread_local: false,
                 unnamed_address: false,
                 align: 8,
-                bytes: 0u64.to_le_bytes().to_vec(),
+                bytes: 0u64.to_le_bytes().to_vec().into(),
                 relocations: Vec::new(),
             },
         );

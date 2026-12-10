@@ -1,0 +1,62 @@
+[
+  {
+    "driver": "adler2",
+    "binary_identical": true
+  },
+  {
+    "driver": "base64",
+    "binary_identical": false
+  },
+  {
+    "driver": "crc32fast",
+    "binary_identical": true
+  },
+  {
+    "driver": "fastrand",
+    "binary_identical": true
+  },
+  {
+    "driver": "flate2",
+    "binary_identical": true
+  },
+  {
+    "driver": "hashbrown",
+    "binary_identical": true
+  },
+  {
+    "driver": "httparse",
+    "binary_identical": true
+  },
+  {
+    "driver": "itoa",
+    "binary_identical": true
+  },
+  {
+    "driver": "memchr",
+    "binary_identical": true
+  },
+  {
+    "driver": "percent-encoding",
+    "binary_identical": true
+  },
+  {
+    "driver": "ryu",
+    "binary_identical": true
+  },
+  {
+    "driver": "semver",
+    "binary_identical": true
+  },
+  {
+    "driver": "serde_json",
+    "binary_identical": true
+  },
+  {
+    "driver": "shlex",
+    "binary_identical": true
+  },
+  {
+    "driver": "unicode-segmentation",
+    "binary_identical": true
+  }
+]

@@ -145,7 +145,7 @@ pub(super) fn preview_const_pruned_residual_cost(
                 Opcode::CopyBytes => 4,
                 _ => 1,
             };
-            if blk.is_cold {
+            if blk.infrequent() {
                 cold_cost = cold_cost.saturating_add(c);
             } else {
                 hot_cost = hot_cost.saturating_add(c);
@@ -232,8 +232,7 @@ pub(super) fn inline_callee_partial_eval(
         if obj.binding == kfrc_body::DataBinding::Local
             && (!obj.unnamed_address
                 || obj.writable
-                || obj.thread_local
-                || obj.bytes.len() > 1024)
+                || obj.thread_local)
         {
             return None;
         }
@@ -246,7 +245,7 @@ pub(super) fn inline_callee_partial_eval(
         if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
             continue;
         }
-        if !obj.writable && !obj.thread_local && obj.bytes.len() <= 1024 {
+        if !obj.writable && !obj.thread_local {
             out.data_objects.push(obj.clone());
         }
     }
@@ -392,6 +391,8 @@ pub(super) fn inline_callee_partial_eval(
     // Reachability is discovered dynamically in RPO while substituting callsite facts,
     // using dominator-scoped GVN so sibling callee branches never share non-dominating values!
     let cont_bb = out.new_block();
+    let site_cold = out.blocks[call_bb.index()].cold_path_hint;
+    out.blocks[cont_bb.index()].cold_path_hint = site_cold;
     let cont_ret_param = out.add_block_param(cont_bb, ret_ty);
 
     let mut cblock_map: Vec<Option<BlockId>> = vec![None; callee.blocks.len()];
@@ -490,25 +491,26 @@ pub(super) fn inline_callee_partial_eval(
                 continue;
             }
 
-            let mut ensure_block =
-                |out: &mut Function,
-                 cmap: &mut [ValueId],
-                 ty_cache: &mut HashMap<TyId, TyId>,
-                 target_cbb: BlockId|
-                 -> BlockId {
-                    if let Some(existing) = cblock_map[target_cbb.index()] {
-                        return existing;
-                    }
-                    let nb = out.new_block();
-                    out.blocks[nb.index()].is_cold = callee.blocks[target_cbb.index()].is_cold;
-                    for &bp in &callee.blocks[target_cbb.index()].params {
-                        let mapped_ty = remap_ty(callee, out, ty_cache, callee.ty(bp));
-                        let nbp = out.add_block_param(nb, mapped_ty);
-                        cmap[bp.index()] = nbp;
-                    }
-                    cblock_map[target_cbb.index()] = Some(nb);
-                    nb
-                };
+            let mut ensure_block = |out: &mut Function,
+                                    cmap: &mut [ValueId],
+                                    ty_cache: &mut HashMap<TyId, TyId>,
+                                    target_cbb: BlockId|
+             -> BlockId {
+                if let Some(existing) = cblock_map[target_cbb.index()] {
+                    return existing;
+                }
+                let nb = out.new_block();
+                out.blocks[nb.index()].is_cold = callee.blocks[target_cbb.index()].is_cold;
+                out.blocks[nb.index()].cold_path_hint =
+                    site_cold || callee.blocks[target_cbb.index()].cold_path_hint;
+                for &bp in &callee.blocks[target_cbb.index()].params {
+                    let mapped_ty = remap_ty(callee, out, ty_cache, callee.ty(bp));
+                    let nbp = out.add_block_param(nb, mapped_ty);
+                    cmap[bp.index()] = nbp;
+                }
+                cblock_map[target_cbb.index()] = Some(nb);
+                nb
+            };
 
             let make_edge = |out: &mut Function,
                              cmap: &[ValueId],

@@ -337,6 +337,17 @@ fn read_rodata_reloc(
     found
 }
 
+// Preserve the storage proof when IPO substitutes a symbol for a parameter.
+// The symbol address alone says nothing about mutability or thread-local storage.
+fn record_literal_table(f: &mut Function, sym: &str, data: Option<&FxHashMap<String, DataObject>>) {
+    if let Some(obj) = data.and_then(|objects| objects.get(sym))
+        && obj.shareable_table()
+        && !f.data_objects.iter().any(|o| o.symbol == sym)
+    {
+        f.data_objects.push(obj.clone());
+    }
+}
+
 /// Trace whether `callee_ptr` is `Load(ExtractWord(pv, 1) + slot_off)` and return `slot_off`.
 fn match_vtable_slot_from_pair_param(f: &Function, mut callee_ptr: ValueId, pv: ValueId) -> Option<u32> {
     for _ in 0..4 {
@@ -700,6 +711,7 @@ pub fn run_module_ipsccp(
                             }
                         }
                         IpLattice::Sym { sym: target_sym, off } => {
+                            record_literal_table(f, &target_sym, module_data);
                             let sid = f.intern_symbol(&target_sym);
                             let sv = if off == 0 {
                                 f.alloc_inst(
@@ -863,6 +875,7 @@ pub fn run_module_ipsccp(
                             }
                             for (bb, u) in sites {
                                 let ty = f.ty(u);
+                                record_literal_table(f, &target_sym, module_data);
                                 let sid = f.intern_symbol(&target_sym);
                                 let sv = if off == 0 {
                                     f.alloc_inst(
@@ -1072,6 +1085,7 @@ pub fn run_module_ipsccp(
                         if sz != 8 {
                             continue;
                         }
+                        record_literal_table(f, &rsym, module_data);
                         let sid = f.intern_symbol(&rsym);
                         let sv = if off == 0 {
                             f.alloc_inst(

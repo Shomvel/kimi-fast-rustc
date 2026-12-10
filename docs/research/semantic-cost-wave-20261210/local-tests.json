@@ -1,0 +1,53 @@
+{
+  "head": "8bba656fa3023657bcd383a3ab4e3b378cf4464d",
+  "patch_sha256": "61b1961036919bbfdc78d4ad8e704a77d8c551262964c263cfd03fb780f175d8",
+  "rustc": "rustc 1.94.1 (e408947bf 2026-03-25) (Homebrew)\nbinary: rustc\ncommit-hash: e408947bfd200af42db322daf0fadfe7e26d3bd1\ncommit-date: 2026-03-25\nhost: aarch64-apple-darwin\nrelease: 1.94.1\nLLVM version: 21.1.8\n",
+  "checks": [
+    {
+      "name": "focused",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "kfrc-cfg",
+        "--test",
+        "stage6_inline_policy",
+        "--",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "targets": 1,
+      "counts": [
+        9,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "full",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "-p",
+        "kfrc-body",
+        "-p",
+        "kfrc-cfg-ir",
+        "-p",
+        "kfrc-cfg-opt",
+        "-p",
+        "kfrc-cfg"
+      ],
+      "exit": 0,
+      "targets": 29,
+      "counts": [
+        199,
+        0,
+        0
+      ]
+    }
+  ]
+}

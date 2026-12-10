@@ -1,0 +1,307 @@
+[
+ {
+  "crate": "base64",
+  "caller": "decode_complete_quads",
+  "callee": "decode_chunk_8",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Reject(CostExceedsBenefit)": 4,
+     "Inline": 4,
+     "Reject(CallerBudgetExhausted)": 2
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=4 distinct=1 loop=None live=230 hot=150 cold=64 slots=49+9 merged=724 cost=297.1 benefit=184.0",
+     "inherited_hot=false sites=4 distinct=1 loop=None live=230 hot=150 cold=64 slots=49+9 merged=747 cost=320.8 benefit=184.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Reject(CostExceedsBenefit)": 6,
+     "Inline": 4
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=4 distinct=1 loop=None live=230 hot=150 cold=64 slots=49+9 merged=724 emitted=171.8 boundary_ins=5 saved_cycles_est=19 duplication=0.00 cost=371.0 benefit=198.0",
+     "inherited_hot=false sites=4 distinct=1 loop=None live=230 hot=150 cold=64 slots=49+9 merged=747 emitted=171.8 boundary_ins=5 saved_cycles_est=19 duplication=0.00 cost=402.2 benefit=198.0"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "hashbrown",
+  "caller": "insert",
+  "callee": "hash_one",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Inline": 1
+    },
+    "first_two_scores": [
+     "inherited_hot=true sites=1 distinct=1 loop=None live=9 hot=18 cold=0 slots=2+2 merged=226 cost=18.0 benefit=33.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 1
+    },
+    "first_two_scores": [
+     "inherited_hot=true sites=1 distinct=1 loop=None live=9 hot=18 cold=0 slots=3+2 merged=91 emitted=6.0 boundary_ins=3 saved_cycles_est=5 duplication=0.00 cost=18.0 benefit=34.5"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "hashbrown",
+  "caller": "remove",
+  "callee": "4find",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Reject(CostExceedsBenefit)": 4
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=86 hot=47 cold=4 slots=5+1 merged=120 cost=64.8 benefit=33.0",
+     "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=86 hot=47 cold=4 slots=3+1 merged=110 cost=64.8 benefit=33.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Reject(LoopProfileDisallowed)": 4
+    },
+    "first_two_scores": []
+   }
+  }
+ },
+ {
+  "crate": "hashbrown",
+  "caller": "get",
+  "callee": "4find",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Reject(CostExceedsBenefit)": 4
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=86 hot=47 cold=4 slots=1+1 merged=93 cost=64.8 benefit=33.0",
+     "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 46, is_simd: true } live=86 hot=47 cold=4 slots=0+1 merged=93 cost=64.8 benefit=33.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Reject(LoopProfileDisallowed)": 4
+    },
+    "first_two_scores": []
+   }
+  }
+ },
+ {
+  "crate": "semver",
+  "caller": "matches_req",
+  "callee": "matches_impl",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Inline": 1
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=2 distinct=2 loop=None live=14 hot=57 cold=0 slots=4+0 merged=105 cost=57.0 benefit=76.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 1
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=2 distinct=2 loop=None live=14 hot=57 cold=0 slots=4+0 merged=105 emitted=27.0 boundary_ins=3 saved_cycles_est=5 duplication=0.00 cost=57.0 benefit=78.0"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "semver",
+  "caller": "matches_req",
+  "callee": "is_empty",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Inline": 8
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=12 distinct=8 loop=None live=13 hot=25 cold=0 slots=2+1 merged=287 cost=25.0 benefit=26.0",
+     "inherited_hot=false sites=12 distinct=8 loop=None live=13 hot=25 cold=0 slots=4+1 merged=474 cost=35.9 benefit=75.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 7,
+     "Reject(CostExceedsBenefit)": 4
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=8 distinct=6 loop=None live=13 hot=25 cold=0 slots=2+1 merged=287 emitted=11.0 boundary_ins=2 saved_cycles_est=4 duplication=0.88 cost=31.1 benefit=21.0",
+     "inherited_hot=false sites=8 distinct=6 loop=None live=13 hot=25 cold=0 slots=4+1 merged=372 emitted=11.0 boundary_ins=2 saved_cycles_est=4 duplication=0.88 cost=32.8 benefit=21.0"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "semver",
+  "caller": "comparator",
+  "callee": "numeric_identifier",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Reject(LoopProfileDisallowed)": 12
+    },
+    "first_two_scores": []
+   },
+   "budget": {
+    "evaluations": {
+     "Reject(LoopProfileDisallowed)": 12
+    },
+    "first_two_scores": []
+   }
+  }
+ },
+ {
+  "crate": "serde_json",
+  "caller": "visit_map",
+  "callee": "next_entry",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Inline": 6
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=1 distinct=1 loop=None live=64 hot=56 cold=0 slots=9+4 merged=136 cost=56.1 benefit=303.0",
+     "inherited_hot=false sites=1 distinct=1 loop=None live=64 hot=56 cold=0 slots=30+4 merged=308 cost=69.3 benefit=123.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 6
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=1 distinct=1 loop=None live=64 hot=56 cold=0 slots=12+4 merged=173 emitted=45.0 boundary_ins=3 saved_cycles_est=5 duplication=0.00 cost=57.3 benefit=125.0",
+     "inherited_hot=false sites=1 distinct=1 loop=None live=64 hot=56 cold=0 slots=28+4 merged=305 emitted=45.0 boundary_ins=3 saved_cycles_est=5 duplication=0.00 cost=68.0 benefit=125.0"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "serde_json",
+  "caller": "visit_map",
+  "callee": "next_value",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Inline": 5
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=2 distinct=2 loop=None live=15 hot=21 cold=0 slots=22+1 merged=202 cost=22.8 benefit=98.0",
+     "inherited_hot=false sites=1 distinct=1 loop=None live=75 hot=48 cold=24 slots=23+9 merged=251 cost=77.2 benefit=79.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 5
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=2 distinct=2 loop=None live=15 hot=21 cold=0 slots=30+1 merged=401 emitted=13.0 boundary_ins=3 saved_cycles_est=6 duplication=0.00 cost=26.7 benefit=113.0",
+     "inherited_hot=false sites=1 distinct=1 loop=None live=75 hot=48 cold=24 slots=19+9 merged=209 emitted=47.0 boundary_ins=3 saved_cycles_est=6 duplication=0.00 cost=71.2 benefit=200.5"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "itoa",
+  "caller": "fmt",
+  "callee": "enc_16lsd",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Reject(LoopProfileDisallowed)": 4
+    },
+    "first_two_scores": []
+   },
+   "budget": {
+    "evaluations": {
+     "Reject(CostExceedsBenefit)": 4
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=1 distinct=1 loop=SingleSmallLoop { body_insts: 47, is_simd: false } live=142 hot=75 cold=28 slots=2+0 merged=285 emitted=81.6 boundary_ins=3 saved_cycles_est=5 duplication=0.00 cost=82.0 benefit=66.0",
+     "inherited_hot=false sites=1 distinct=1 loop=SingleSmallLoop { body_insts: 47, is_simd: false } live=142 hot=75 cold=28 slots=2+0 merged=278 emitted=81.6 boundary_ins=3 saved_cycles_est=5 duplication=0.00 cost=82.0 benefit=66.0"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "percent-encoding",
+  "caller": "fmt",
+  "callee": "4next",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Reject(CostExceedsBenefit)": 2
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=7+6 merged=113 cost=108.1 benefit=99.0",
+     "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=3+6 merged=114 cost=108.0 benefit=99.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 2
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=3 distinct=2 loop=SingleSmallLoop { body_insts: 8, is_simd: false } live=74 hot=108 cold=0 slots=7+6 merged=113 emitted=62.0 boundary_ins=2 saved_cycles_est=16 duplication=0.00 cost=108.1 benefit=125.0"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "percent-encoding",
+  "caller": "SpecExtendStr",
+  "callee": "4next",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Reject(CostExceedsBenefit)": 3
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=2+6 merged=86 cost=108.0 benefit=99.0",
+     "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 7, is_simd: false } live=74 hot=108 cold=0 slots=1+6 merged=112 cost=108.0 benefit=99.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 2
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=4 distinct=3 loop=SingleSmallLoop { body_insts: 8, is_simd: false } live=74 hot=108 cold=0 slots=2+6 merged=86 emitted=62.0 boundary_ins=2 saved_cycles_est=16 duplication=0.00 cost=108.0 benefit=113.0"
+    ]
+   }
+  }
+ },
+ {
+  "crate": "unicode-segmentation",
+  "caller": "",
+  "callee": "InCB_Extend",
+  "arms": {
+   "semantic": {
+    "evaluations": {
+     "Inline": 4
+    },
+    "first_two_scores": [
+     "inherited_hot=false sites=2 distinct=2 loop=SingleSmallLoop { body_insts: 15, is_simd: false } live=40 hot=28 cold=0 slots=2+0 merged=95 cost=28.0 benefit=107.0",
+     "inherited_hot=false sites=1 distinct=1 loop=SingleSmallLoop { body_insts: 15, is_simd: false } live=40 hot=28 cold=0 slots=6+0 merged=228 cost=28.0 benefit=267.0"
+    ]
+   },
+   "budget": {
+    "evaluations": {
+     "Inline": 4
+    },
+    "first_two_scores": []
+   }
+  }
+ }
+]

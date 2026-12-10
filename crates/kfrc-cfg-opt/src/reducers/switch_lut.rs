@@ -316,7 +316,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                     let lut_sym = format!(".Lkfrc_lut_{}_{bi}_{salt}_{lowered}", func.symbol);
                                     func.data_objects.push(DataObject {
                                         symbol: lut_sym.clone(),
-                                        bytes,
+                                        bytes: bytes.into(),
                                         align: elem_bytes as u64,
                                         writable: false,
                                         thread_local: false,
@@ -409,7 +409,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                 let len_sym = format!(".Lkfrc_lut_len_{}_{bi}_{salt}_{lowered}", func.symbol);
                                 func.data_objects.push(DataObject {
                                     symbol: ptr_sym.clone(),
-                                    bytes: std::mem::take(&mut ptr_bytes),
+                                    bytes: std::mem::take(&mut ptr_bytes).into(),
                                     align: 8,
                                     writable: false,
                                     thread_local: false,
@@ -419,7 +419,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                 });
                                 func.data_objects.push(DataObject {
                                     symbol: len_sym.clone(),
-                                    bytes: len_raw,
+                                    bytes: len_raw.into(),
                                     align: len_bytes as u64,
                                     writable: false,
                                     thread_local: false,

@@ -1,0 +1,2192 @@
+{
+  "adler2": [
+    {
+      "budget": {
+        "wall_ns": 20727536
+      },
+      "base": {
+        "wall_ns": 20656080
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20604321
+      },
+      "budget": {
+        "wall_ns": 20624824
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20602438
+      },
+      "base": {
+        "wall_ns": 20587075
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20586646
+      },
+      "budget": {
+        "wall_ns": 20589019
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20640747
+      },
+      "base": {
+        "wall_ns": 20609510
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20568318
+      },
+      "budget": {
+        "wall_ns": 20685904
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20609379
+      },
+      "base": {
+        "wall_ns": 20770711
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 21015378
+      },
+      "budget": {
+        "wall_ns": 20616549
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 21421697
+      },
+      "budget": {
+        "wall_ns": 20716090
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20669169
+      },
+      "budget": {
+        "wall_ns": 20587217
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20638713
+      },
+      "budget": {
+        "wall_ns": 20639335
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20596469
+      },
+      "base": {
+        "wall_ns": 20643991
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20801157
+      },
+      "base": {
+        "wall_ns": 20600346
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20585112
+      },
+      "budget": {
+        "wall_ns": 20589969
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20595770
+      },
+      "base": {
+        "wall_ns": 20592795
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20716450
+      },
+      "base": {
+        "wall_ns": 20980475
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 20673907
+      },
+      "budget": {
+        "wall_ns": 20665824
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 20750170
+      },
+      "base": {
+        "wall_ns": 20630490
+      }
+    }
+  ],
+  "base64": [
+    {
+      "budget": {
+        "wall_ns": 10848724
+      },
+      "base": {
+        "wall_ns": 10820453
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10794544
+      },
+      "budget": {
+        "wall_ns": 10847973
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10810778
+      },
+      "base": {
+        "wall_ns": 10810357
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10834303
+      },
+      "budget": {
+        "wall_ns": 10857607
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10815255
+      },
+      "base": {
+        "wall_ns": 10791650
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10785380
+      },
+      "budget": {
+        "wall_ns": 10808584
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10816067
+      },
+      "base": {
+        "wall_ns": 10807003
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10898999
+      },
+      "budget": {
+        "wall_ns": 10835986
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10825780
+      },
+      "budget": {
+        "wall_ns": 10839642
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10748165
+      },
+      "budget": {
+        "wall_ns": 10828624
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10867974
+      },
+      "budget": {
+        "wall_ns": 10870347
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10846692
+      },
+      "base": {
+        "wall_ns": 10874063
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10873972
+      },
+      "base": {
+        "wall_ns": 10796437
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10828134
+      },
+      "budget": {
+        "wall_ns": 10822295
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10815365
+      },
+      "base": {
+        "wall_ns": 10772181
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10845991
+      },
+      "base": {
+        "wall_ns": 10798129
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 10749667
+      },
+      "budget": {
+        "wall_ns": 10824228
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 10842155
+      },
+      "base": {
+        "wall_ns": 10774763
+      }
+    }
+  ],
+  "crc32fast": [
+    {
+      "budget": {
+        "wall_ns": 2895649
+      },
+      "base": {
+        "wall_ns": 2861537
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2866856
+      },
+      "budget": {
+        "wall_ns": 2909849
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2864492
+      },
+      "base": {
+        "wall_ns": 2850522
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2943540
+      },
+      "budget": {
+        "wall_ns": 2891162
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2901256
+      },
+      "base": {
+        "wall_ns": 2847677
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2877822
+      },
+      "budget": {
+        "wall_ns": 2881357
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2852213
+      },
+      "base": {
+        "wall_ns": 2868868
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2934306
+      },
+      "budget": {
+        "wall_ns": 2864011
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2846445
+      },
+      "budget": {
+        "wall_ns": 2923370
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2852975
+      },
+      "budget": {
+        "wall_ns": 2850371
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2961348
+      },
+      "budget": {
+        "wall_ns": 2872183
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2905683
+      },
+      "base": {
+        "wall_ns": 2846935
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2847276
+      },
+      "base": {
+        "wall_ns": 2911393
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2850521
+      },
+      "budget": {
+        "wall_ns": 2885905
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2892714
+      },
+      "base": {
+        "wall_ns": 2845073
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2846997
+      },
+      "base": {
+        "wall_ns": 2907567
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 2856600
+      },
+      "budget": {
+        "wall_ns": 2910221
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 2855398
+      },
+      "base": {
+        "wall_ns": 2859254
+      }
+    }
+  ],
+  "fastrand": [
+    {
+      "budget": {
+        "wall_ns": 3999032
+      },
+      "base": {
+        "wall_ns": 3858070
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4275736
+      },
+      "budget": {
+        "wall_ns": 4031952
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4021496
+      },
+      "base": {
+        "wall_ns": 3858030
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3870809
+      },
+      "budget": {
+        "wall_ns": 4014594
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3980454
+      },
+      "base": {
+        "wall_ns": 3854896
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3885141
+      },
+      "budget": {
+        "wall_ns": 3928026
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3962317
+      },
+      "base": {
+        "wall_ns": 3862888
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3884230
+      },
+      "budget": {
+        "wall_ns": 3931771
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3883108
+      },
+      "budget": {
+        "wall_ns": 3940033
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3905433
+      },
+      "budget": {
+        "wall_ns": 3931040
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4450068
+      },
+      "budget": {
+        "wall_ns": 3939062
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4111280
+      },
+      "base": {
+        "wall_ns": 3869097
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4065202
+      },
+      "base": {
+        "wall_ns": 4010970
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3900204
+      },
+      "budget": {
+        "wall_ns": 3957410
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3994364
+      },
+      "base": {
+        "wall_ns": 3859002
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3966744
+      },
+      "base": {
+        "wall_ns": 3846383
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3889157
+      },
+      "budget": {
+        "wall_ns": 3933303
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3966393
+      },
+      "base": {
+        "wall_ns": 3833734
+      }
+    }
+  ],
+  "flate2": [
+    {
+      "budget": {
+        "wall_ns": 13581260
+      },
+      "base": {
+        "wall_ns": 13588841
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13540598
+      },
+      "budget": {
+        "wall_ns": 13524333
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13578896
+      },
+      "base": {
+        "wall_ns": 13579978
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13913016
+      },
+      "budget": {
+        "wall_ns": 13585045
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13556783
+      },
+      "base": {
+        "wall_ns": 13625736
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13606607
+      },
+      "budget": {
+        "wall_ns": 13610042
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13602571
+      },
+      "base": {
+        "wall_ns": 13588660
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13612727
+      },
+      "budget": {
+        "wall_ns": 13592756
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13592997
+      },
+      "budget": {
+        "wall_ns": 13607839
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13746867
+      },
+      "budget": {
+        "wall_ns": 13617072
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13528992
+      },
+      "budget": {
+        "wall_ns": 13660847
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13616773
+      },
+      "base": {
+        "wall_ns": 13564974
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13686637
+      },
+      "base": {
+        "wall_ns": 13657353
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13608108
+      },
+      "budget": {
+        "wall_ns": 13551314
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13559026
+      },
+      "base": {
+        "wall_ns": 13590904
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13576271
+      },
+      "base": {
+        "wall_ns": 13595561
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13564434
+      },
+      "budget": {
+        "wall_ns": 13525856
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13538635
+      },
+      "base": {
+        "wall_ns": 13572285
+      }
+    }
+  ],
+  "hashbrown": [
+    {
+      "budget": {
+        "wall_ns": 4383058
+      },
+      "base": {
+        "wall_ns": 3266244
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3384141
+      },
+      "budget": {
+        "wall_ns": 3334516
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3319423
+      },
+      "base": {
+        "wall_ns": 3580415
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3551891
+      },
+      "budget": {
+        "wall_ns": 3331162
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3400825
+      },
+      "base": {
+        "wall_ns": 3454325
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3950309
+      },
+      "budget": {
+        "wall_ns": 3347195
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3385472
+      },
+      "base": {
+        "wall_ns": 3508768
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3544201
+      },
+      "budget": {
+        "wall_ns": 3317941
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3598932
+      },
+      "budget": {
+        "wall_ns": 3389879
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3700866
+      },
+      "budget": {
+        "wall_ns": 3447917
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3378262
+      },
+      "budget": {
+        "wall_ns": 3318161
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3383509
+      },
+      "base": {
+        "wall_ns": 3519624
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3401846
+      },
+      "base": {
+        "wall_ns": 3579494
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 3582268
+      },
+      "budget": {
+        "wall_ns": 3379824
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3361266
+      },
+      "base": {
+        "wall_ns": 3464331
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3391381
+      },
+      "base": {
+        "wall_ns": 3614856
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4049788
+      },
+      "budget": {
+        "wall_ns": 3441837
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 3392523
+      },
+      "base": {
+        "wall_ns": 3623649
+      }
+    }
+  ],
+  "httparse": [
+    {
+      "budget": {
+        "wall_ns": 15550280
+      },
+      "base": {
+        "wall_ns": 15588507
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15644580
+      },
+      "budget": {
+        "wall_ns": 15569679
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15730600
+      },
+      "base": {
+        "wall_ns": 15595446
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15628497
+      },
+      "budget": {
+        "wall_ns": 15564511
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15519464
+      },
+      "base": {
+        "wall_ns": 15623189
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15720063
+      },
+      "budget": {
+        "wall_ns": 15579313
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15551070
+      },
+      "base": {
+        "wall_ns": 15475006
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15539974
+      },
+      "budget": {
+        "wall_ns": 15854465
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15514626
+      },
+      "budget": {
+        "wall_ns": 15568036
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15623038
+      },
+      "budget": {
+        "wall_ns": 15554747
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15420986
+      },
+      "budget": {
+        "wall_ns": 15507486
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15579562
+      },
+      "base": {
+        "wall_ns": 15505602
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15612072
+      },
+      "base": {
+        "wall_ns": 15708967
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15509077
+      },
+      "budget": {
+        "wall_ns": 15587175
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15492933
+      },
+      "base": {
+        "wall_ns": 15651531
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15494336
+      },
+      "base": {
+        "wall_ns": 15455047
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 15503849
+      },
+      "budget": {
+        "wall_ns": 15583518
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 15548647
+      },
+      "base": {
+        "wall_ns": 15579844
+      }
+    }
+  ],
+  "itoa": [
+    {
+      "budget": {
+        "wall_ns": 4611280
+      },
+      "base": {
+        "wall_ns": 4512761
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4547243
+      },
+      "budget": {
+        "wall_ns": 4611369
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4593593
+      },
+      "base": {
+        "wall_ns": 4497099
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4530618
+      },
+      "budget": {
+        "wall_ns": 4661565
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4596877
+      },
+      "base": {
+        "wall_ns": 4574505
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4493723
+      },
+      "budget": {
+        "wall_ns": 4635566
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4577189
+      },
+      "base": {
+        "wall_ns": 4543618
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4544790
+      },
+      "budget": {
+        "wall_ns": 4582456
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4537769
+      },
+      "budget": {
+        "wall_ns": 4585110
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4522537
+      },
+      "budget": {
+        "wall_ns": 4572851
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4495997
+      },
+      "budget": {
+        "wall_ns": 4637298
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4602556
+      },
+      "base": {
+        "wall_ns": 4630549
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4618179
+      },
+      "base": {
+        "wall_ns": 4559472
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4506592
+      },
+      "budget": {
+        "wall_ns": 4618590
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4633873
+      },
+      "base": {
+        "wall_ns": 4500794
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4579010
+      },
+      "base": {
+        "wall_ns": 4485762
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4539802
+      },
+      "budget": {
+        "wall_ns": 4570718
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4594024
+      },
+      "base": {
+        "wall_ns": 4582866
+      }
+    }
+  ],
+  "memchr": [
+    {
+      "budget": {
+        "wall_ns": 5223387
+      },
+      "base": {
+        "wall_ns": 5178238
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5217087
+      },
+      "budget": {
+        "wall_ns": 5259671
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5250538
+      },
+      "base": {
+        "wall_ns": 5176426
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5245199
+      },
+      "budget": {
+        "wall_ns": 5249776
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5258308
+      },
+      "base": {
+        "wall_ns": 5155595
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5211088
+      },
+      "budget": {
+        "wall_ns": 5226671
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5210617
+      },
+      "base": {
+        "wall_ns": 5199280
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5198530
+      },
+      "budget": {
+        "wall_ns": 5210096
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5176676
+      },
+      "budget": {
+        "wall_ns": 5236476
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5169256
+      },
+      "budget": {
+        "wall_ns": 5300321
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5203537
+      },
+      "budget": {
+        "wall_ns": 5266110
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5240582
+      },
+      "base": {
+        "wall_ns": 5230037
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5206220
+      },
+      "base": {
+        "wall_ns": 5205209
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5215164
+      },
+      "budget": {
+        "wall_ns": 5192590
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5230758
+      },
+      "base": {
+        "wall_ns": 5188364
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5201644
+      },
+      "base": {
+        "wall_ns": 5208774
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 5189316
+      },
+      "budget": {
+        "wall_ns": 5257137
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5237207
+      },
+      "base": {
+        "wall_ns": 5165159
+      }
+    }
+  ],
+  "percent-encoding": [
+    {
+      "budget": {
+        "wall_ns": 25082343
+      },
+      "base": {
+        "wall_ns": 24662132
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24836001
+      },
+      "budget": {
+        "wall_ns": 25134749
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 25260288
+      },
+      "base": {
+        "wall_ns": 25343864
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24594079
+      },
+      "budget": {
+        "wall_ns": 25121801
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 25379146
+      },
+      "base": {
+        "wall_ns": 24511787
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 27256429
+      },
+      "budget": {
+        "wall_ns": 25343693
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 25056672
+      },
+      "base": {
+        "wall_ns": 24715823
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24505748
+      },
+      "budget": {
+        "wall_ns": 25040348
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24523915
+      },
+      "budget": {
+        "wall_ns": 24978927
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24698346
+      },
+      "budget": {
+        "wall_ns": 25047749
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24375632
+      },
+      "budget": {
+        "wall_ns": 25136322
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 25093529
+      },
+      "base": {
+        "wall_ns": 24673478
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 25050123
+      },
+      "base": {
+        "wall_ns": 24615191
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24745747
+      },
+      "budget": {
+        "wall_ns": 25096683
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 25108700
+      },
+      "base": {
+        "wall_ns": 24616733
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 24985036
+      },
+      "base": {
+        "wall_ns": 24586878
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24648982
+      },
+      "budget": {
+        "wall_ns": 24954429
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 25156042
+      },
+      "base": {
+        "wall_ns": 24671506
+      }
+    }
+  ],
+  "ryu": [
+    {
+      "budget": {
+        "wall_ns": 4276527
+      },
+      "base": {
+        "wall_ns": 4268235
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4292732
+      },
+      "budget": {
+        "wall_ns": 4253013
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4271240
+      },
+      "base": {
+        "wall_ns": 4234584
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4245250
+      },
+      "budget": {
+        "wall_ns": 4265422
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4250268
+      },
+      "base": {
+        "wall_ns": 4935335
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 6058987
+      },
+      "budget": {
+        "wall_ns": 5660220
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 5965840
+      },
+      "base": {
+        "wall_ns": 5752920
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4330399
+      },
+      "budget": {
+        "wall_ns": 4255386
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4296899
+      },
+      "budget": {
+        "wall_ns": 4275094
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4311061
+      },
+      "budget": {
+        "wall_ns": 4266622
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4298130
+      },
+      "budget": {
+        "wall_ns": 4298260
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4265211
+      },
+      "base": {
+        "wall_ns": 4291270
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4229107
+      },
+      "base": {
+        "wall_ns": 4212161
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4255276
+      },
+      "budget": {
+        "wall_ns": 4308596
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4245962
+      },
+      "base": {
+        "wall_ns": 4267405
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4241705
+      },
+      "base": {
+        "wall_ns": 4301875
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 4233783
+      },
+      "budget": {
+        "wall_ns": 4293022
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 4235506
+      },
+      "base": {
+        "wall_ns": 4351511
+      }
+    }
+  ],
+  "semver": [
+    {
+      "budget": {
+        "wall_ns": 12547139
+      },
+      "base": {
+        "wall_ns": 13196913
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13142060
+      },
+      "budget": {
+        "wall_ns": 12687660
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12680650
+      },
+      "base": {
+        "wall_ns": 13367158
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13321731
+      },
+      "budget": {
+        "wall_ns": 12678176
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12665187
+      },
+      "base": {
+        "wall_ns": 13431155
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13107199
+      },
+      "budget": {
+        "wall_ns": 12612918
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12674610
+      },
+      "base": {
+        "wall_ns": 13144785
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13336523
+      },
+      "budget": {
+        "wall_ns": 12805256
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13610473
+      },
+      "budget": {
+        "wall_ns": 12661100
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13315651
+      },
+      "budget": {
+        "wall_ns": 12792147
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13587919
+      },
+      "budget": {
+        "wall_ns": 12676543
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12603244
+      },
+      "base": {
+        "wall_ns": 13403382
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12721892
+      },
+      "base": {
+        "wall_ns": 13493637
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13223161
+      },
+      "budget": {
+        "wall_ns": 12701961
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12638657
+      },
+      "base": {
+        "wall_ns": 13159617
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12614540
+      },
+      "base": {
+        "wall_ns": 13141339
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13133279
+      },
+      "budget": {
+        "wall_ns": 12684436
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12776174
+      },
+      "base": {
+        "wall_ns": 13423943
+      }
+    }
+  ],
+  "serde_json": [
+    {
+      "budget": {
+        "wall_ns": 14043612
+      },
+      "base": {
+        "wall_ns": 13171475
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13008851
+      },
+      "budget": {
+        "wall_ns": 12903795
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12949933
+      },
+      "base": {
+        "wall_ns": 12761962
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12804285
+      },
+      "budget": {
+        "wall_ns": 12938726
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12890245
+      },
+      "base": {
+        "wall_ns": 12927689
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12764335
+      },
+      "budget": {
+        "wall_ns": 12978886
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12919126
+      },
+      "base": {
+        "wall_ns": 13089532
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12843524
+      },
+      "budget": {
+        "wall_ns": 12687530
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12888232
+      },
+      "budget": {
+        "wall_ns": 12940599
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12898426
+      },
+      "budget": {
+        "wall_ns": 12931436
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12989632
+      },
+      "budget": {
+        "wall_ns": 12956313
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12834250
+      },
+      "base": {
+        "wall_ns": 12853529
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12737734
+      },
+      "base": {
+        "wall_ns": 12969123
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 13013819
+      },
+      "budget": {
+        "wall_ns": 12811185
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 13643773
+      },
+      "base": {
+        "wall_ns": 13152126
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12855992
+      },
+      "base": {
+        "wall_ns": 12921230
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 12842031
+      },
+      "budget": {
+        "wall_ns": 12835082
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 12963213
+      },
+      "base": {
+        "wall_ns": 12893598
+      }
+    }
+  ],
+  "shlex": [
+    {
+      "budget": {
+        "wall_ns": 23540242
+      },
+      "base": {
+        "wall_ns": 24539568
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24876873
+      },
+      "budget": {
+        "wall_ns": 23326441
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23509805
+      },
+      "base": {
+        "wall_ns": 24475432
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24846288
+      },
+      "budget": {
+        "wall_ns": 23299341
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23480120
+      },
+      "base": {
+        "wall_ns": 24876313
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24438026
+      },
+      "budget": {
+        "wall_ns": 23248584
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23547953
+      },
+      "base": {
+        "wall_ns": 24855382
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 25008160
+      },
+      "budget": {
+        "wall_ns": 23178368
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24951987
+      },
+      "budget": {
+        "wall_ns": 23244108
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 25932815
+      },
+      "budget": {
+        "wall_ns": 23459540
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24393289
+      },
+      "budget": {
+        "wall_ns": 23220652
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23462124
+      },
+      "base": {
+        "wall_ns": 24555813
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23340012
+      },
+      "base": {
+        "wall_ns": 24957514
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24906729
+      },
+      "budget": {
+        "wall_ns": 23845168
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23410967
+      },
+      "base": {
+        "wall_ns": 24307411
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23666760
+      },
+      "base": {
+        "wall_ns": 24798667
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 24955140
+      },
+      "budget": {
+        "wall_ns": 23497718
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 23405648
+      },
+      "base": {
+        "wall_ns": 24792357
+      }
+    }
+  ],
+  "unicode-segmentation": [
+    {
+      "budget": {
+        "wall_ns": 70172391
+      },
+      "base": {
+        "wall_ns": 71823715
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71576585
+      },
+      "budget": {
+        "wall_ns": 70265901
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 70112141
+      },
+      "base": {
+        "wall_ns": 73052126
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71714251
+      },
+      "budget": {
+        "wall_ns": 70175075
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 70796656
+      },
+      "base": {
+        "wall_ns": 71672960
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71571117
+      },
+      "budget": {
+        "wall_ns": 70162065
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 70130498
+      },
+      "base": {
+        "wall_ns": 71696364
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 73151274
+      },
+      "budget": {
+        "wall_ns": 70167644
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71548683
+      },
+      "budget": {
+        "wall_ns": 70112001
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71634682
+      },
+      "budget": {
+        "wall_ns": 70138760
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 72996041
+      },
+      "budget": {
+        "wall_ns": 70862455
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 70539571
+      },
+      "base": {
+        "wall_ns": 71580831
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 70128555
+      },
+      "base": {
+        "wall_ns": 71407562
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71628313
+      },
+      "budget": {
+        "wall_ns": 70242587
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 71601803
+      },
+      "base": {
+        "wall_ns": 71635443
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 71475623
+      },
+      "base": {
+        "wall_ns": 72555561
+      }
+    },
+    {
+      "base": {
+        "wall_ns": 71849474
+      },
+      "budget": {
+        "wall_ns": 70128825
+      }
+    },
+    {
+      "budget": {
+        "wall_ns": 70467583
+      },
+      "base": {
+        "wall_ns": 71660981
+      }
+    }
+  ]
+}

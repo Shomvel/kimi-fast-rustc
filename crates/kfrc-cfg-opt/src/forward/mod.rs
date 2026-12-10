@@ -17,6 +17,7 @@
 //!    `write_may_clobber_read(writer, reader, escape_state)`.
 //! 6. **Branch/Switch Folding, Jump Threading of Trivial Blocks, Cold TailMerge, and Linear DCE**.
 
+mod byte_demand;
 mod block_param_opt;
 mod cfg_simplify;
 mod inline;
@@ -50,6 +51,15 @@ use crate::policy::inline::{
 use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::summary::FunctionSummary;
 
+/// Direct call edges into a function in the reachable module graph.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IncomingCalls {
+    pub sites: usize,
+    pub distinct_callers: usize,
+    pub in_hot_loop: bool,
+    pub private: bool,
+}
+
 /// Program-level callee provider for on-the-fly partial-evaluation inlining.
 pub trait CalleeProvider {
     fn get_body(&self, symbol: &str) -> Option<&Function>;
@@ -81,9 +91,9 @@ pub trait CalleeProvider {
     fn caller_has_target_features(&self, _caller: &str) -> bool {
         false
     }
-    /// Number of reachable call sites targeting `symbol` in the crate (1 if unknown).
-    fn caller_count(&self, _symbol: &str) -> usize {
-        1
+    /// Reachable direct uses from the current module graph, if available.
+    fn incoming_calls(&self, _symbol: &str) -> Option<IncomingCalls> {
+        None
     }
     /// True if `symbol` has internal (crate-local, non-exported, non-address-taken) linkage.
     fn is_internal_callee(&self, _symbol: &str) -> bool {
@@ -123,7 +133,7 @@ pub struct MapCalleeProvider<'a> {
     pub always_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub hint_inline: Option<&'a kfrc_body::fx_hash::HashSet<String>>,
     pub target_features: Option<&'a HashMap<String, kfrc_cfg_ir::TargetFeatureSet>>,
-    pub caller_counts: Option<&'a HashMap<String, usize>>,
+    pub incoming: Option<&'a HashMap<String, IncomingCalls>>,
 }
 
 impl CalleeProvider for MapCalleeProvider<'_> {
@@ -163,10 +173,8 @@ impl CalleeProvider for MapCalleeProvider<'_> {
         self.target_features
             .is_some_and(|map| map.get(caller).is_some_and(|tf| tf.has_non_baseline()))
     }
-    fn caller_count(&self, symbol: &str) -> usize {
-        self.caller_counts
-            .and_then(|m| m.get(symbol).copied())
-            .unwrap_or(1)
+    fn incoming_calls(&self, symbol: &str) -> Option<IncomingCalls> {
+        self.incoming?.get(symbol).copied()
     }
     fn is_internal_callee(&self, symbol: &str) -> bool {
         self.is_sole_call_site(symbol)
@@ -239,6 +247,14 @@ pub fn fused_forward_reduce(
     let mut stats = ForwardStats::default();
     let dom = DomTree::build(&input);
     let input_preds = input.predecessors();
+    let inline_cfg = PassEnv::get();
+    // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
+    let mut reservations = if enable_inline {
+        InlinePolicy::prescan_call_priorities(&input, &dom, callees, inline_cfg)
+    } else {
+        None
+    };
+
     let abi_empty = kfrc_body::FunctionAbi {
         args: Vec::new(),
         ret: kfrc_body::PassMode::Ignore,
@@ -295,6 +311,7 @@ pub fn fused_forward_reduce(
         out.blocks[new_bb.index()].loop_depth = input.blocks[old_bb.index()].loop_depth;
         out.blocks[new_bb.index()].is_cold = input.blocks[old_bb.index()].is_cold;
         out.blocks[new_bb.index()].returns_err = input.blocks[old_bb.index()].returns_err;
+        out.blocks[new_bb.index()].cold_path_hint = input.blocks[old_bb.index()].cold_path_hint;
         out.blocks[new_bb.index()].required_features =
             input.blocks[old_bb.index()].required_features;
         out.blocks[new_bb.index()].is_feature_guard = input.blocks[old_bb.index()].is_feature_guard;
@@ -326,11 +343,11 @@ pub fn fused_forward_reduce(
     // Tracks old blocks aborted by statically-false `Assume(0)` so dominated successors
     // never read unmapped `ValueId`s from an aborted block!
     let mut aborted_old_block = vec![false; input.blocks.len()];
-    let inline_cfg = PassEnv::get();
-    // Wave 1A: Identify low-frequency multi-way Switch dispatch arms (`>= 4` cases, outside loops)
+    // Identify single-predecessor arms of wide dispatches (at least four cases)
     // so parsers / state machines (`ParserI::parse_with_comments`, `sparse::find_fwd_imp`) do not
     // explode `.text` by absorbing shared helpers into every rare arm.
     let mut rare_blocks = vec![false; input.blocks.len()];
+    let mut caller_has_wide_switch = false;
     {
         let mut pred_cnt = vec![0u32; input.blocks.len()];
         let mut switch_arm = vec![false; input.blocks.len()];
@@ -342,25 +359,20 @@ pub fn fused_forward_reduce(
             if let Terminator::Switch { cases, otherwise, .. } = term
                 && cases.len() >= 4
             {
+                caller_has_wide_switch = true;
                 for &(_, t) in cases {
                     switch_arm[t.block.index()] = true;
                 }
                 switch_arm[otherwise.block.index()] = true;
             }
         }
-        for (bi, blk) in input.blocks.iter().enumerate() {
-            if blk.loop_depth == 0 && pred_cnt[bi] == 1 && switch_arm[bi] {
+        for bi in 0..input.blocks.len() {
+            if pred_cnt[bi] == 1 && switch_arm[bi] {
                 rare_blocks[bi] = true;
             }
         }
     }
     let mut inlined_per_callee: HashMap<String, u32> = HashMap::default();
-    // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
-    let priority_budget_allowed: Option<kfrc_body::fx_hash::HashSet<u32>> = if enable_inline {
-        InlinePolicy::prescan_call_priorities(input, &dom, callees, inline_cfg)
-    } else {
-        None
-    };
     let mut hot_growth_used = 0u32;
     let mut ord_growth_used = 0u32;
     // Stage C exact projected-size accounting (`middle-end-reducers.md` §4.3):
@@ -611,7 +623,7 @@ pub fn fused_forward_reduce(
                     }
                 }
                 let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
-                let in_cold = input.blocks[old_bb.index()].is_cold;
+                let in_cold = input.blocks[old_bb.index()].infrequent();
                 let in_rare_arm = rare_blocks[old_bb.index()];
                 let owned_summary;
                 let summary = if let Some(s) = callees.get_summary(&callee_sym) {
@@ -622,9 +634,7 @@ pub fn fused_forward_reduce(
                 };
                 let cur_projected = projected_insts(input_live_insts, net_added_so_far);
                 let repeat_count = inlined_per_callee.get(&callee_sym).copied().unwrap_or(0);
-                let priority_approved = priority_budget_allowed
-                    .as_ref()
-                    .map(|set| set.contains(&old_v.0));
+                let reserved_growth = reservations.as_mut().map_or(0, |r| r.visit(old_v, in_loop));
 
                 // First evaluate without dry-run preview; if rejected purely by CostExceedsBenefit
                 // and arguments have constants/variants, run the lightweight dry-run preview!
@@ -640,12 +650,13 @@ pub fn fused_forward_reduce(
                     in_loop,
                     in_cold,
                     in_rare_arm,
+                    caller_has_wide_switch,
                     inline_depth: 0,
                     repeat_count,
                     projected_insts: cur_projected,
                     hot_growth_used,
                     ord_growth_used,
-                    priority_approved,
+                    reserved_growth,
                     pruned_residual_preview: None,
                 };
                 let mut decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);

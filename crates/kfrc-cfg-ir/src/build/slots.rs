@@ -1,5 +1,5 @@
 use kfrc_body::{
-    BlockId as BodyBlockId, Body, Callee, ConstantKind, LocalId, Operand, PassMode, Place,
+    AggregateKind, BlockId as BodyBlockId, Body, Callee, ConstantKind, LocalId, Operand, PassMode, Place,
     ProjectionElem, RecordedTypes, Rvalue, StatementKind, TagEncoding, Terminator as BodyTerm,
     TyId, TypeOracle, TypeShape,
 };
@@ -117,10 +117,74 @@ pub(super) fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
     }
 }
 
-pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
+/// Admit a direct tag and scalar payload in separate words, or a one-word
+/// enum whose entire representation is the tag or the scalar payload. Compact scalar-pair ABI values are different:
+/// their logical register lanes need not correspond to memory words.
+fn register_enum_local(types: &RecordedTypes, ty: TyId) -> bool {
+    let Some(layout) = types.enum_layout(ty) else { return false };
+    let Some(tag) = layout.tag else { return false };
+    let Some(size) = types.size_align(ty).map(|l| l.size) else { return false };
+    let Some(agg) = types.aggregate(ty) else { return false };
+    if size == 16 && matches!(layout.encoding, TagEncoding::Direct { .. }) && tag.offset == 0 {
+        return types.size_align(tag.ty).is_some_and(|l| matches!(l.size, 1 | 2 | 4 | 8))
+            && types.abi_pair(ty).is_none_or(|[a, b]| a.offset == 0 && b.offset == 8)
+            && !agg.variants.is_empty() && agg.variants.iter().all(|fields| match fields.as_slice() {
+                [] => true,
+                [f] => f.offset == 8 && is_primitive_scalar(types, f.ty)
+                    && types.size_align(f.ty).is_some_and(|l| matches!(l.size, 1 | 2 | 4 | 8))
+                    && !matches!(types.shape(f.ty), TypeShape::Float { .. } | TypeShape::Simd { .. }),
+                _ => false,
+            });
+    }
+    if !matches!(size, 1 | 2 | 4 | 8) || tag.offset != 0
+        || types.size_align(tag.ty).is_none_or(|l| l.size != size)
+        || types.abi_pair(ty).is_some()
+    {
+        return false;
+    }
+    match &layout.encoding {
+        TagEncoding::Direct { discriminants } => !discriminants.is_empty() &&
+            agg.variants.len() == discriminants.len() && agg.variants.iter().all(Vec::is_empty),
+        TagEncoding::Niche { untagged_variant, .. } => {
+            let Some([payload]) = agg.variants.get(*untagged_variant as usize).map(Vec::as_slice) else { return false };
+            payload.offset == 0 && types.size_align(payload.ty).is_some_and(|l| l.size == size)
+                && is_primitive_scalar(types, payload.ty)
+                && !matches!(types.shape(payload.ty), TypeShape::Float { .. } | TypeShape::Simd { .. })
+                && agg.variants.iter().enumerate().all(|(i, v)| i == *untagged_variant as usize || v.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Recover MIR's split single-field enum initializer before liveness and slot
+/// classification. Adjacent statements cannot observe the intermediate partial
+/// value. Never invent an operand for an untouched field or cross a block edge.
+pub(super) fn enum_constructors(body: &Body) -> std::borrow::Cow<'_, [StatementKind]> {
+    let mut stmts = std::borrow::Cow::Borrowed(body.statements.as_slice());
+    for block in &body.blocks {
+        let range = block.statements.start as usize..block.statements.end as usize;
+        for (within, pair) in body.statements[range.clone()].windows(2).enumerate() {
+            let [StatementKind::Assign(dst, Rvalue::Use(payload)), StatementKind::SetDiscriminant(place, tag)] = pair else { continue };
+            if !place.is_local() || place.local != dst.local { continue; }
+            let [ProjectionElem::Downcast(variant), ProjectionElem::Field(index, field_ty)] = body.projection(dst.projection) else { continue };
+            let ty = body.local(place.local).ty;
+            if variant != tag || index.0 != 0 || body.types.size_align(ty).is_none_or(|l| l.size > 16) { continue; }
+            let Some([field]) = body.types.aggregate(ty).and_then(|agg| agg.variants.get(tag.0 as usize)).map(Vec::as_slice) else { continue };
+            if field.ty != *field_ty { continue; }
+            let i = range.start + within;
+            let stmts = stmts.to_mut();
+            stmts[i] = StatementKind::Assign(*place, Rvalue::Aggregate(
+                AggregateKind::Adt { ty, variant: *tag }, vec![*payload]));
+            stmts[i+1] = StatementKind::Nop;
+        }
+    }
+    stmts
+}
+
+pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) -> Vec<bool> {
     let mut needs = vec![false; body.locals.len()];
     for (li, decl) in body.locals.iter().enumerate() {
-        if !can_be_pure_ssa(&body.types, decl.ty) {
+        if !can_be_pure_ssa(&body.types, decl.ty) && !register_enum_local(&body.types, decl.ty) {
             needs[li] = true;
         }
     }
@@ -181,7 +245,7 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
         }
     };
 
-    for stmt in &body.statements {
+    for stmt in statements {
         match stmt {
             StatementKind::Assign(dst, rv) => {
                 check_place_write(body, *dst, &mut needs);
@@ -192,7 +256,7 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
                             needs[p.local.index()] = true;
                         }
                     }
-                    Rvalue::Use(o) | Rvalue::Opaque(o) | Rvalue::UnaryOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => {
+                    Rvalue::Use(o) | Rvalue::Expect(o, _) | Rvalue::Opaque(o) | Rvalue::UnaryOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => {
                         check_operand(body, o, &mut needs);
                     }
                     Rvalue::BinaryOp(_, l, r) => {
@@ -222,7 +286,14 @@ pub(super) fn classify_slot_locals(body: &Body) -> Vec<bool> {
                 check_operand(body, dst, &mut needs);
                 check_operand(body, count, &mut needs);
             }
-            StatementKind::SetDiscriminant(p, _) => check_place_write(body, *p, &mut needs),
+            StatementKind::SetDiscriminant(p, variant) => {
+                check_place_write(body, *p, &mut needs);
+                if p.is_local() && body.types.semantic().field_count(body.local(p.local).ty, Some(variant.0)) != Some(0) {
+                    // A bare tag update may retain an existing payload. The SSA
+                    // tag-only constructor is valid for a fieldless variant only.
+                    needs[p.local.index()] = true;
+                }
+            }
             StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
         }
     }
@@ -488,6 +559,7 @@ pub(super) fn compute_body_idom(
 
 pub(super) fn compute_ssa_live_in(
     body: &Body,
+    statements: &[StatementKind],
     needs_slot: &[bool],
     rpo: &[BodyBlockId],
 ) -> (Vec<u64>, usize) {
@@ -533,12 +605,13 @@ pub(super) fn compute_ssa_live_in(
         let base = bb.index() * words;
         let def = &mut def_set[base..base + words];
         let ubd = &mut use_before_def[base..base + words];
-        for stmt in body.block_statements(bb) {
+        let range = &body.block(bb).statements;
+        for stmt in &statements[range.start as usize..range.end as usize] {
             match stmt {
                 StatementKind::Assign(dst, rv) => {
                     match rv {
                         Rvalue::Use(o)
-                        | Rvalue::Opaque(o)
+                        | Rvalue::Expect(o, _) | Rvalue::Opaque(o)
                         | Rvalue::UnaryOp(_, o)
                         | Rvalue::Cast(_, o, _)
                         | Rvalue::Repeat(o, _) => record_op(body, o, def, ubd),
