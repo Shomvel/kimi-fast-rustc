@@ -6,6 +6,11 @@
 //! `vpclmulqdq` erroneously implied `avx512f`, and all unknown features collided
 //! on bit `1 << 31`).
 
+/// Fixed-size copies expanded to loads and stores by the x86-64 selector.
+pub fn inline_fixed_copy(bytes: u64, cold: bool) -> bool {
+    bytes <= if cold { 16 } else { 64 }
+}
+
 /// Exact target feature set for a function or compilation unit.
 ///
 /// Baseline x86-64 (`fxsr`, `sse`, `sse2`, `x87`) is always implicitly present

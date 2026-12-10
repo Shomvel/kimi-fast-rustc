@@ -1,0 +1,129 @@
+{
+ "unicode-segmentation": {
+  "base": "78403dbdd8f25f04c1fddb5611125932460890385f715356c6e86da7ff8c7270",
+  "shared": "78403dbdd8f25f04c1fddb5611125932460890385f715356c6e86da7ff8c7270",
+  "elf_match": true,
+  "checksums": {
+   "graphemes-mixed": 4502913975839704316,
+   "graphemes-ascii": 18227791836399012924,
+   "graphemes-rev": 12754887892209847992
+  },
+  "corpus_lines": 153,
+  "steps": [
+   [
+    "rustc",
+    "+1.94.1",
+    "--sysroot=/opt/rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu",
+    "--crate-name",
+    "unicode_segmentation",
+    "--crate-type",
+    "rlib",
+    "--edition=2018",
+    "/workspace/holdout/src/unicode-segmentation-1.13.3/src/lib.rs",
+    "-Cpanic=abort",
+    "-Copt-level=3",
+    "-Ccodegen-units=16",
+    "-Cembed-bitcode=no",
+    "-Cdebuginfo=0",
+    "-Coverflow-checks=off",
+    "-Cdebug-assertions=off",
+    "-Zmir-opt-level=0",
+    "--cap-lints=allow",
+    "-o",
+    "/workspace/holdout/shared/unicode-segmentation/libunicode_segmentation.rlib",
+    "-Zcodegen-backend=/workspace/shared/librustc_codegen_kfrc.so"
+   ],
+   [
+    "rustc",
+    "+1.94.1",
+    "--sysroot=/opt/rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu",
+    "--edition=2021",
+    "/workspace/llvm-parity-suite/drivers/unicode_segmentation.rs",
+    "--crate-name",
+    "driver",
+    "-Cpanic=abort",
+    "-Copt-level=3",
+    "-Cdebuginfo=0",
+    "-Zmir-opt-level=0",
+    "--extern",
+    "unicode_segmentation=/workspace/holdout/shared/unicode-segmentation/libunicode_segmentation.rlib",
+    "-o",
+    "/workspace/holdout/shared/unicode-segmentation/driver"
+   ]
+  ]
+ },
+ "base64": {
+  "base": "360d1e059c4a94c2f4598b36e5fc168cd18c291d333d908be1350d17e9ca3020",
+  "shared": "360d1e059c4a94c2f4598b36e5fc168cd18c291d333d908be1350d17e9ca3020",
+  "elf_match": true,
+  "checksums": {
+   "encode": 55493921,
+   "decode": 42229339,
+   "short": 55990625
+  },
+  "corpus_lines": 491,
+  "steps": [
+   [
+    "rustc",
+    "+1.94.1",
+    "--sysroot=/opt/rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu",
+    "--crate-name",
+    "base64",
+    "--crate-type",
+    "rlib",
+    "--edition=2021",
+    "/workspace/holdout/src/base64-0.22.1/src/lib.rs",
+    "--cfg",
+    "feature=\"alloc\"",
+    "--cfg",
+    "feature=\"std\"",
+    "-Cpanic=abort",
+    "-Copt-level=3",
+    "-Ccodegen-units=16",
+    "-Cembed-bitcode=no",
+    "-Cdebuginfo=0",
+    "-Coverflow-checks=off",
+    "-Cdebug-assertions=off",
+    "-Zmir-opt-level=0",
+    "--cap-lints=allow",
+    "-o",
+    "/workspace/holdout/shared/base64/libbase64.rlib",
+    "-Zcodegen-backend=/workspace/shared/librustc_codegen_kfrc.so"
+   ],
+   [
+    "rustc",
+    "+1.94.1",
+    "--sysroot=/opt/rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu",
+    "--edition=2021",
+    "/workspace/llvm-parity-suite/drivers/base64.rs",
+    "--crate-name",
+    "driver",
+    "-Cpanic=abort",
+    "-Copt-level=3",
+    "-Cdebuginfo=0",
+    "-Zmir-opt-level=0",
+    "--extern",
+    "base64=/workspace/holdout/shared/base64/libbase64.rlib",
+    "-o",
+    "/workspace/holdout/shared/base64/driver"
+   ]
+  ]
+ },
+ "primary": {
+  "unicode-segmentation": {
+   "base": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d",
+   "direct": "7b383d0821c52439fcad6bfdc5aa4b6357fc3a8cd5e76a44663009298e05e7ad",
+   "shared": "f999b0781f0fb1ea127ce43be556b0cdb642d75eb255b6740f18bcb599ca091d"
+  },
+  "semver": {
+   "base": "7e66477981fd29daa1609a351a2a9f8196bc3fe8713581847f1098ea031ac407",
+   "direct": "09ad70847de7be90ea9691f933470e31666b4a3c1441ed16ebcded0c3c097354",
+   "shared": "09ad70847de7be90ea9691f933470e31666b4a3c1441ed16ebcded0c3c097354"
+  },
+  "serde_json": {
+   "base": "2b8872af260e9d2230ce46be7043018c1884de023215f73450420e03002c204a",
+   "direct": "9c031899250229b0d9e50d2544343f627d2ce4328565baf2f060dda2c357f657",
+   "shared": "9c031899250229b0d9e50d2544343f627d2ce4328565baf2f060dda2c357f657"
+  }
+ }
+}

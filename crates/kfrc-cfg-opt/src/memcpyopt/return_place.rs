@@ -3,26 +3,32 @@
 
 use super::*;
 
-pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
-    let Some(si) = f.slots.iter().position(|slot| slot.is_indirect_ret) else {
-        return false;
-    };
+fn return_place(f: &Function) -> Option<(SlotId, ValueId)> {
+    let si = f.slots.iter().position(|slot| slot.is_indirect_ret)?;
     let slot = SlotId(si as u32);
-    if f.is_slot_retired(slot) {
-        return false;
-    }
-    let Some(&dst) = f.param_values.first() else {
-        return false;
-    };
-    let TypeShape::PlaceAddress { pointee } = f.types.shape(f.return_ty) else {
-        return false;
-    };
-    if f.ty(dst) != f.return_ty
-        || *pointee != f.slots[si].ty
-        || f.abi.ret != kfrc_body::PassMode::Direct
-    {
-        return false;
-    }
+    let dst = *f.param_values.first()?;
+    let TypeShape::PlaceAddress { pointee } = f.types.shape(f.return_ty) else { return None };
+    (!f.is_slot_retired(slot)
+        && f.ty(dst) == f.return_ty
+        && *pointee == f.slots[si].ty
+        && f.abi.ret == kfrc_body::PassMode::Direct)
+        .then_some((slot, dst))
+}
+
+pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
+    return_place(f).is_some_and(|(slot, dst)| forward_whole_return(f, slot, dst))
+}
+
+/// Keep a shared epilogue for inlining and aggregate simplification in S-IR.
+/// Once layout is fixed, a full-copy predecessor can return independently.
+pub(crate) fn forward_final_return(f: &mut Function) -> bool {
+    return_place(f).is_some_and(|(slot, dst)| {
+        forward_whole_return(f, slot, dst) || super::return_relay::fold(f, slot, dst)
+    })
+}
+
+fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {
+    let si = slot.index();
 
     // Projected stores frequently survive ABI lowering as a FieldAddr followed
     // by Store(+0). Keep the validated displacement when retargeting the store.
@@ -206,6 +212,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        sized_fixture(16)
+    }
+
+    fn sized_fixture(size: u32) -> Fixture {
         let mut types = RecordedTypes::new();
         let word = types.intern(
             TypeShape::Int {
@@ -216,9 +226,12 @@ mod tests {
         );
         let record = types.intern(
             TypeShape::Adt {
-                name: "TwoWords".into(),
+                name: "Record".into(),
             },
-            Some(SizeAlign { size: 16, align: 8 }),
+            Some(SizeAlign {
+                size: u64::from(size),
+                align: if size.is_multiple_of(8) { 8 } else { 1 },
+            }),
         );
         let ptr = types.intern(
             TypeShape::PlaceAddress { pointee: record },
@@ -230,13 +243,13 @@ mod tests {
             c_variadic: false,
         };
         let mut f = Function::new("construct", abi, ptr, types);
-        let dst = f.add_param(ptr, ValueFact::NonNull, 16);
+        let dst = f.add_param(ptr, ValueFact::NonNull, size);
         let build = f.new_block();
         let ret = f.new_block();
         let local = AliasDomain::local(0);
         let slot = f.add_slot(StackSlotDecl {
             ty: record,
-            size: 16,
+            size,
             align: 8,
             alias: local,
             is_indirect_ret: true,
@@ -247,12 +260,12 @@ mod tests {
             ptr,
             ValueFact::NonNull,
         );
-        let cid = f.add_const(ConstData::Scalar(16));
+        let cid = f.add_const(ConstData::Scalar(size.into()));
         let n = f.append_inst(
             build,
             InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
             word,
-            ValueFact::Const(16),
+            ValueFact::Const(size.into()),
         );
         f.append_inst(
             build,
@@ -473,5 +486,9 @@ mod tests {
         assert_eq!(expected_staged, (0x1122334455667788, 16));
         assert!(forward_return_stores(&mut staged));
         assert_eq!(run(&staged), expected_staged);
+    }
+
+    mod return_copy_tests {
+        include!("return_copy_tests.rs");
     }
 }

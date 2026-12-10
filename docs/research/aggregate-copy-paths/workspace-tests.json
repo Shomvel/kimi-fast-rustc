@@ -1,0 +1,23 @@
+{
+  "head": "e72d816fb39bd8d52ba59e5a654fba225c38891a",
+  "files": 1529,
+  "untracked": [],
+  "tree_sha256": "c8aed06b564cbe73aeb7fa2b0b1d77c4f8682108a36586cb2b0722a40e094d96",
+  "tracked_patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "status": "",
+  "compiler": "rustc 1.94.1 (e408947bf 2026-03-25) (Homebrew)\nbinary: rustc\ncommit-hash: e408947bfd200af42db322daf0fadfe7e26d3bd1\ncommit-date: 2026-03-25\nhost: aarch64-apple-darwin\nrelease: 1.94.1\nLLVM version: 21.1.8\n",
+  "command": [
+    "cargo",
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "--workspace"
+  ],
+  "exit": 0,
+  "targets": 42,
+  "counts": [
+    477,
+    0,
+    0
+  ]
+}

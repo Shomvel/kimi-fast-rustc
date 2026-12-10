@@ -15,9 +15,12 @@
 //!    - Merges nested wrapper slots (`dst = FieldAddr(outer_slot, base_off)`).
 
 mod copy_fwd;
+mod discarded;
+pub(crate) use discarded::sink_discarded_copies;
 mod inplace_nrvo;
 mod return_place;
-pub(crate) use self::return_place::forward_return_stores;
+mod return_relay;
+pub(crate) use self::return_place::forward_final_return;
 mod uninit_splat;
 mod store_merge;
 
@@ -311,3 +314,6 @@ fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
     cnt.checked_mul(u64::from(rec.aux))
 }
 
+
+#[cfg(test)]
+mod contiguous_tests;

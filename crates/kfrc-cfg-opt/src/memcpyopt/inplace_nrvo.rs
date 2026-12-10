@@ -189,7 +189,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
         if ss.ineligible || ss.stores.is_empty() {
             continue;
         }
-        let Some((bb, _pos, copy_v, dst_v, total_bytes)) = ss.copy_read else {
+        let Some((bb, pos, copy_v, dst_v, total_bytes)) = ss.copy_read else {
             continue;
         };
         // Reject any store that partially straddles the copy boundary `total_bytes`.
@@ -210,7 +210,28 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
         // Profitability: always rewrite if <= 8 scalar stores (eliminates tmp slot + memcpy!),
         // or if narrow copy saves substantial bytes (`written_bytes < total_bytes` and <= 16 stores).
         let profitable = in_range.len() <= 8
-            || (written_bytes < total_bytes && in_range.len() <= 16 && total_bytes >= 32);
+            || (written_bytes < total_bytes && in_range.len() <= 16 && total_bytes >= 32)
+            || (in_range.len() == ss.stores.len()
+                && written_bytes == total_bytes
+                && val_slot[dst_v.index()].is_some_and(|(slot, offset)| {
+                    offset.checked_add(total_bytes).is_some_and(|end| {
+                        end <= u64::from(func.slots[slot.index()].size)
+                    })
+                })
+                // A contiguous sequence of stores that initializes every byte
+                // immediately before a stack copy already pays for exactly the
+                // same stores. Retargeting them costs no extra instructions or
+                // live ranges across other user computations.
+                && in_range.iter().try_fold(0u64, |end, st| {
+                    (end == st.offset).then_some(end + st.size)
+                }) == Some(total_bytes)
+                && func.blocks[bb.index()].insts[..pos].iter().rev().copied()
+                    .filter(|&v| {
+                        let r = func.inst(v);
+                        !r.is_dead() && !matches!(r.op, Opcode::Const | Opcode::SlotAddr)
+                    })
+                    .take(in_range.len())
+                    .eq(in_range.iter().rev().map(|st| st.inst)));
         if !profitable {
             continue;
         }
