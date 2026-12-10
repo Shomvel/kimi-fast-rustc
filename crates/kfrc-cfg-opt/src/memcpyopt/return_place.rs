@@ -79,6 +79,7 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
         }
         let mut block_writes = Vec::new();
         let mut copying = false;
+        let mut coverage = Vec::new();
         for &v in &b.insts {
             let r = f.inst(v);
             if r.is_dead() || v == copy {
@@ -103,6 +104,7 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
                 {
                     return false;
                 }
+                coverage.push((off, off + sa.size));
                 block_writes.push(v);
             } else if r.op == Opcode::CopyBytes
                 && let [out, src, _] = f.extra_slice(r.a, r.b)
@@ -119,6 +121,7 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
                 if offset(ValueId(*out)) != Some(0) {
                     return false;
                 }
+                coverage.push((0, u64::from(f.slots[si].size)));
                 copying = true;
                 block_writes.push(v);
             } else {
@@ -136,6 +139,20 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
         }
         // A lifetime restart between stores can discard their contents.
         if !block_writes.is_empty() {
+            // A sparse construction can replace one contiguous return transfer
+            // with different narrow stores on every incoming edge. Preserve the
+            // shared copy when any field or padding between fields is untouched.
+            coverage.sort_unstable();
+            let mut end = 0;
+            for (lo, hi) in coverage {
+                if lo > end {
+                    return false;
+                }
+                end = end.max(hi);
+            }
+            if end != u64::from(f.slots[si].size) {
+                return false;
+            }
             if b.insts.iter().any(|&v| {
                 let r = f.inst(v);
                 !r.is_dead()
