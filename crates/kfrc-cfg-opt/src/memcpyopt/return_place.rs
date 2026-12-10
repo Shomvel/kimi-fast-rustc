@@ -257,9 +257,15 @@ mod tests {
             word,
             ValueFact::Unknown,
         );
+        let field = f.append_inst(
+            build,
+            InstRec::new(Opcode::FieldAddr, local, 8, addr.0, 0),
+            ptr,
+            ValueFact::NonNull,
+        );
         f.append_inst(
             build,
-            InstRec::new(Opcode::Store, local, 8, addr.0, old.0),
+            InstRec::new(Opcode::Store, local, 0, field.0, old.0),
             word,
             ValueFact::Unknown,
         );
@@ -290,6 +296,35 @@ mod tests {
                 .unwrap();
             (mem.read_u64(p).unwrap(), mem.read_u64(p + 8).unwrap())
         };
+        let mut out_of_bounds = f.clone();
+        out_of_bounds.inst_mut(field).aux = 12;
+        assert!(!forward_return_stores(&mut out_of_bounds));
+
+        let mut wide = f.clone();
+        let vec = wide.types.intern(
+            TypeShape::Simd {
+                element: word,
+                lanes: 2,
+                nominal: None,
+            },
+            Some(SizeAlign { size: 16, align: 8 }),
+        );
+        let val = wide.append_inst(
+            build,
+            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
+            vec,
+            ValueFact::Unknown,
+        );
+        wide.append_inst(
+            build,
+            InstRec::new(Opcode::Store, local, 0, addr.0, val.0),
+            vec,
+            ValueFact::Unknown,
+        );
+        let expected_wide = run(&wide);
+        assert!(forward_return_stores(&mut wide));
+        assert_eq!(run(&wide), expected_wide);
+
         let expected = run(&f);
         assert_eq!(expected, (16, 0x1122334455667788));
         assert!(forward_return_stores(&mut f));
