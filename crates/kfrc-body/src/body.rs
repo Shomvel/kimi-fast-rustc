@@ -482,10 +482,12 @@ pub enum Simd128Op {
     /// Interleave low bytes or words in each 128-bit lane.
     UnpackLo8,
     UnpackLo16,
+    UnpackHi8,
+    UnpackHi16,
 }
 
 impl Simd128Op {
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 73] = [
         Self::BitAnd,
         Self::BitOr,
         Self::BitXor,
@@ -557,6 +559,8 @@ impl Simd128Op {
         Self::ZeroExt128To256,
         Self::UnpackLo8,
         Self::UnpackLo16,
+        Self::UnpackHi8,
+        Self::UnpackHi16,
     ];
 
     pub fn to_payload(self) -> u32 {
@@ -632,6 +636,8 @@ impl Simd128Op {
             Self::ZeroExt128To256 => 68,
             Self::UnpackLo8 => 69,
             Self::UnpackLo16 => 70,
+            Self::UnpackHi8 => 71,
+            Self::UnpackHi16 => 72,
             Self::Palignr(imm) => 0x0100 | u32::from(imm),
             Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
             Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),

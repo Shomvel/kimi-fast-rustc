@@ -8,6 +8,8 @@ use kfrc_cfg_ir::ir::{
     decode_binop, decode_cast, encode_simd_op,
 };
 
+mod wide;
+
 const LANES: usize = 4;
 const MAX_PARAMS: usize = 64;
 const MAX_INSTS: usize = 256;
@@ -250,7 +252,8 @@ fn pack_initial(f: &mut Function, b: BlockId, ty: TyId, vs: [ValueId; LANES]) ->
     packed
 }
 
-fn rewrite(f: &mut Function, m: Pack) {
+fn rewrite(f: &mut Function, m: Pack) -> bool {
+    let wide = wide::Countdown::recognize(f, &m);
     let Pack {
         head,
         pre,
@@ -349,6 +352,12 @@ fn rewrite(f: &mut Function, m: Pack) {
         then_target,
         else_target,
     };
+    if let Some(wide) = wide {
+        wide.add_prefix(f, head, pre, &entry_args, zero);
+        true
+    } else {
+        false
+    }
 }
 
 pub(crate) fn run(f: &mut Function) -> bool {
@@ -363,12 +372,16 @@ pub(crate) fn run(f: &mut Function) -> bool {
     f.recompute_uses();
     let preds = f.predecessors();
     let mut changed = false;
+    let mut cfg_changed = false;
     for head in 0..f.blocks.len() {
         if let Some(m) = match_pack(f, BlockId(head as u32), &preds) {
-            rewrite(f, m);
+            cfg_changed |= rewrite(f, m);
             f.recompute_uses();
             changed = true;
         }
+    }
+    if cfg_changed {
+        f.analyze_cfg_and_escapes();
     }
     changed
 }
