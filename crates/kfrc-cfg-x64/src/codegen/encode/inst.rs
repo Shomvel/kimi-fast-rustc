@@ -840,24 +840,7 @@ pub(super) fn emit_minst(
                     let d = phys(*dst);
                     let l = phys(*lhs);
                     let r = phys(*rhs);
-                    if r == PReg::Rax && l == PReg::R11 {
-                        // `xchg rax, r11` (`49 93`) — swaps without clobbering `r10`!
-                        bytes.extend_from_slice(&[0x49, 0x93]);
-                    } else if r == PReg::Rax {
-                        emit_mov_rr(bytes, PReg::R11, PReg::Rax);
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                    } else {
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                        if r != PReg::R11 {
-                            emit_mov_rr(bytes, PReg::R11, r);
-                        }
-                    }
-                    // mul r11 (`49 F7 E3`) / imul r11 (`49 F7 EB`)
-                    bytes.extend_from_slice(&[0x49, 0xF7, if *signed { 0xEB } else { 0xE3 }]);
+                    emit_wide_mul(bytes, l, r, *signed);
                     if d != PReg::Rdx {
                         emit_mov_rr(bytes, d, PReg::Rdx);
                     }
@@ -873,23 +856,7 @@ pub(super) fn emit_minst(
                     let dhi = phys(*dst_hi);
                     let l = phys(*lhs);
                     let r = phys(*rhs);
-                    if r == PReg::Rax && l == PReg::R11 {
-                        bytes.extend_from_slice(&[0x49, 0x93]);
-                    } else if r == PReg::Rax {
-                        emit_mov_rr(bytes, PReg::R11, PReg::Rax);
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                    } else {
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                        if r != PReg::R11 {
-                            emit_mov_rr(bytes, PReg::R11, r);
-                        }
-                    }
-                    // Single hardware `mul r11` / `imul r11`: produces low 64 in `rax`, high 64 in `rdx`!
-                    bytes.extend_from_slice(&[0x49, 0xF7, if *signed { 0xEB } else { 0xE3 }]);
+                    emit_wide_mul(bytes, l, r, *signed);
                     if dlo == PReg::Rdx && dhi == PReg::Rax {
                         // `xchg rax, rdx` (`48 92`)
                         bytes.extend_from_slice(&[0x48, 0x92]);

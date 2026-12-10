@@ -283,6 +283,10 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         let p = u128::from(l) * u128::from(r);
                         (p as u64, (p >> 64) as u64)
                     };
+                    if !signed {
+                        last_cf = hi != 0;
+                        last_cmp = (0, u64::from(last_cf));
+                    }
                     regs[phys(*dst_lo) as usize] = lo;
                     regs[phys(*dst_hi) as usize] = hi;
                 }
@@ -385,6 +389,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     let r = regs[phys(*rhs) as usize];
                     let (sum, cf) = l.overflowing_add(r);
                     last_cf = cf;
+                    last_cmp = (0, u64::from(cf)); // CF consumed by B/Ae after checked add.
                     regs[phys(*dst_lo) as usize] = sum;
                     if let Some(c) = carry {
                         regs[phys(*c) as usize] = u64::from(cf);

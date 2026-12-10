@@ -622,6 +622,43 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
             u64_ty,
             ValueFact::Unknown,
         );
+        // Exercise both plain boolean and switch terminators, with and without
+        // a second user of the overflow bit on the taken edge.
+        for op in [BinaryOp::MulWithOverflow, BinaryOp::AddWithOverflow] {
+            for (switch, shared) in [(false, false), (true, false), (false, true)] {
+                let mut branch = f.clone();
+                branch.inst_mut(ovf_pair).aux = encode_binop(op);
+                let on_carry = branch.new_block();
+                let on_clear = branch.new_block();
+                let target = |block| JumpTarget { block, args: RangeU32::EMPTY };
+                branch.blocks[bb0.index()].term = if switch {
+                    Terminator::Switch {
+                        discriminant: ovf,
+                        cases: vec![(0, target(on_clear))],
+                        otherwise: target(on_carry),
+                    }
+                } else {
+                    Terminator::Branch {
+                        cond: ovf,
+                        then_target: target(on_carry),
+                        else_target: target(on_clear),
+                    }
+                };
+                branch.blocks[on_carry.index()].term = Terminator::Return(Some(if shared { ovf } else { pb }));
+                branch.blocks[on_clear.index()].term = Terminator::Return(Some(prod));
+                let lir = lower_sir_to_lir(SirFunction::new(branch)).unwrap();
+                let lowered = lower_to_x86_64(&lir);
+                let entry = &lowered.mfunc.blocks[0].insts;
+                use kfrc_cfg_x64::mir::CondCode;
+                assert!(entry.iter().any(|i| matches!(i, MInst::Jcc { cc: CondCode::B | CondCode::Ae, .. })), "{entry:?}");
+                assert_eq!(entry.iter().any(|i| matches!(i, MInst::SetCc { .. })), shared);
+                for (a, b) in [(0, 0), (1, u64::MAX), (2, u64::MAX), (1 << 32, 1 << 32), (u64::MAX, u64::MAX), (4, 3)] {
+                    let (x, carry) = if op == BinaryOp::MulWithOverflow { u64::overflowing_mul(a, b) } else { u64::overflowing_add(a, b) };
+                    let want = if carry { if shared { 1 } else { b } } else { x };
+                    assert_eq!(eval_machine(&lowered.mfunc, &[a, b]).unwrap().0, want);
+                }
+            }
+        }
         let mix = f.append_inst(
             bb0,
             InstRec::new(

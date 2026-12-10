@@ -76,6 +76,8 @@ impl<'a> IselCtx<'a> {
                     binop_to_cc(decode_binop(crec.aux), crec.is_signed()).unwrap()
                 } else {
                     let cv = self.vreg_of(*cond);
+                    let carry = self.val_to_vreg_hi[cond.index()].is_none()
+                        && checked_carry_is_live(&out, Reg::Virt(cv));
                     if let Some(hi) = self.val_to_vreg_hi[cond.index()] {
                         let tmp = self.alloc_vreg();
                         out.push(MInst::AluRR {
@@ -90,7 +92,7 @@ impl<'a> IselCtx<'a> {
                             imm: 0,
                             is_32: false,
                         });
-                    } else {
+                    } else if !carry {
                         let is_32 = self.is_32_cmp(self.func.ty(*cond), false);
                         out.push(MInst::CmpRI {
                             lhs: Reg::Virt(cv),
@@ -98,7 +100,7 @@ impl<'a> IselCtx<'a> {
                             is_32,
                         });
                     }
-                    CondCode::Ne
+                    if carry { CondCode::B } else { CondCode::Ne }
                 };
 
                 let then_has_args = !then_target.args.is_empty();
@@ -407,4 +409,22 @@ impl<'a> IselCtx<'a> {
         }
     }
 
+}
+
+/// Only cross copies: they preserve flags, and may rename the boolean when the
+/// checked pair is unpacked. ISel dead-def elimination keeps any shared value.
+pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
+    let mut iter = insts.iter().rev();
+    while let Some(inst) = iter.next() {
+        match *inst {
+            MInst::Mov { dst, src } | MInst::Mov32 { dst, src } => {
+                if dst == value { value = src; }
+            }
+            MInst::SetCc { dst, cc: CondCode::B } if dst == value => {
+                return matches!(iter.next(), Some(MInst::AddCarry { .. } | MInst::MulWide { signed: false, .. }));
+            }
+            _ => break,
+        }
+    }
+    false
 }

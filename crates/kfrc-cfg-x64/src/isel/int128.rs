@@ -810,7 +810,15 @@ impl<'a> IselCtx<'a> {
         match op {
             BinaryOp::AddWithOverflow | BinaryOp::Add => {
                 // Idiom #12: Hardware `CF`/`OF` flag fusion (`add + setc/seto`) for 32/64-bit!
-                if !signed && matches!(bits, 32 | 64) {
+                if !signed && bits == 64 {
+                    out.push(MInst::AddCarry {
+                        dst_lo: Reg::Virt(dst),
+                        carry: None,
+                        lhs: Reg::Virt(a),
+                        rhs: Reg::Virt(b),
+                    });
+                    out.push(MInst::SetCc { dst: Reg::Virt(ovf), cc: CondCode::B });
+                } else if !signed && bits == 32 {
                     out.push(MInst::AluOverflow {
                         is_sub: false,
                         signed: false,
@@ -1026,15 +1034,8 @@ impl<'a> IselCtx<'a> {
                             cc: CondCode::Ne,
                         });
                     } else {
-                        out.push(MInst::CmpRI {
-                            lhs: Reg::Virt(hi),
-                            imm: 0,
-                            is_32: false,
-                        });
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(ovf),
-                            cc: CondCode::Ne,
-                        });
+                        // Unsigned MUL sets CF iff its high word is nonzero.
+                        out.push(MInst::SetCc { dst: Reg::Virt(ovf), cc: CondCode::B });
                     }
                 }
             }

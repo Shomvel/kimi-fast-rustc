@@ -183,11 +183,13 @@ impl IselCtx<'_> {
 
     fn switch_range(&mut self, dv: Reg, is_32: bool, r: Range, out: &mut Vec<MInst>) {
         if r.lo == r.hi {
-            self.switch_cmp(dv, is_32, r.lo, out);
-            out.push(MInst::Jcc {
-                cc: CondCode::E,
-                target: r.dest,
-            });
+            let cc = if r.lo <= 1 && super::terminator::checked_carry_is_live(out, dv) {
+                if r.lo == 0 { CondCode::Ae } else { CondCode::B }
+            } else {
+                self.switch_cmp(dv, is_32, r.lo, out);
+                CondCode::E
+            };
+            out.push(MInst::Jcc { cc, target: r.dest });
         } else {
             let idx = if let Ok(lo) = i32::try_from(r.lo as i64) {
                 self.switch_offset(dv, lo, is_32, false, out)

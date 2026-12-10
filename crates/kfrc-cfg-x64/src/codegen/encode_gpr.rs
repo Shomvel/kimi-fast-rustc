@@ -114,6 +114,21 @@ pub(super) fn emit_mov_r64_imm64(bytes: &mut Vec<u8>, dst: PReg, val: u64) {
     bytes.extend_from_slice(&val.to_le_bytes());
 }
 
+pub(super) fn emit_wide_mul(bytes: &mut Vec<u8>, lhs: PReg, rhs: PReg, signed: bool) {
+    // The implicit accumulator can hold either factor. Keep the other in its
+    // allocated register, including RDX (read before MUL writes the high word).
+    let operand = if rhs == PReg::Rax {
+        lhs
+    } else {
+        if lhs != PReg::Rax {
+            emit_mov_rr(bytes, PReg::Rax, lhs);
+        }
+        rhs
+    };
+    emit_rex(bytes, true, 0, 0, operand as u8);
+    bytes.extend_from_slice(&[0xF7, modrm(3, if signed { 5 } else { 4 }, operand as u8)]);
+}
+
 pub(super) fn emit_setcc_zext(bytes: &mut Vec<u8>, dst: PReg, cc: CondCode) {
     let opc = match cc {
         CondCode::E => 0x94,
