@@ -17,6 +17,7 @@
 mod copy_fwd;
 mod inplace_nrvo;
 mod return_place;
+mod return_relay;
 pub(crate) use self::return_place::forward_return_stores;
 mod uninit_splat;
 mod store_merge;

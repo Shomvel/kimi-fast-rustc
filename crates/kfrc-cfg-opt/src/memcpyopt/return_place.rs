@@ -24,6 +24,10 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
         return false;
     }
 
+    if super::return_relay::fold(f, slot, dst) {
+        return true;
+    }
+
     // Projected stores frequently survive ABI lowering as a FieldAddr followed
     // by Store(+0). Keep the validated displacement when retargeting the store.
     let offset = |v| trace_slot_offset(f, v).and_then(|(s, off)| (s == slot).then_some(off));
@@ -473,5 +477,9 @@ mod tests {
         assert_eq!(expected_staged, (0x1122334455667788, 16));
         assert!(forward_return_stores(&mut staged));
         assert_eq!(run(&staged), expected_staged);
+    }
+
+    mod return_copy_tests {
+        include!("return_copy_tests.rs");
     }
 }
