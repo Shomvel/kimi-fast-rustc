@@ -15,7 +15,7 @@
 //!    - Complex SIB address folding (`resolve_mem_addr`) with dead single-use producer absorption.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, CastKind, TypeOracle};
+use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{BlockData, ConstData, Function, Opcode, ValueId, decode_binop, decode_cast};
 
@@ -371,6 +371,8 @@ impl BlockEffectMap {
 /// Fused DAG pattern selected for a root instruction in a basic block.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DagMatch {
+    /// A narrow store already discards all high bits of its source register.
+    StoreLow { src: ValueId, bytes: u8 },
     XmmLoad { load: ValueId, kind: crate::mir::XmmIntLoad },
     /// `Store(addr, BinOp(Load(addr), imm32))` -> `MInst::AluMI`
     RmwImm {
@@ -507,6 +509,19 @@ pub(super) fn match_block_dag(
                     && bpos < pi
                 {
                     let brec = func.inst(val_id);
+                    if brec.op == Opcode::Cast && !brec.is_dead() && !brec.is_pinned()
+                        && brec.uses == 1 && !pre_skipped.contains(&val_id)
+                        && !plan.covered.contains(&val_id) && decode_cast(brec.aux) == CastKind::IntToInt
+                        && matches!(bits, 8 | 16 | 32)
+                        && matches!(func.types.shape(func.ty(val_id)), TypeShape::Int { .. })
+                        && let src = ValueId(brec.a)
+                        && let TypeShape::Int { width, .. } = func.types.shape(func.ty(src))
+                        && width.bits(64) > bits && width.bits(64) <= 64
+                        && func.inst(src).op != Opcode::Const
+                    {
+                        plan.covered.insert(val_id);
+                        plan.matches.insert(v, DagMatch::StoreLow { src, bytes: bits / 8 });
+                    }
                     if !brec.is_dead()
                         && brec.op == Opcode::BinOp
                         && brec.uses == 1
@@ -882,6 +897,12 @@ impl<'a> IselCtx<'a> {
     /// Emit machine instruction(s) for a matched `DagMatch` root.
     pub(super) fn lower_dag_match(&mut self, v: ValueId, m: DagMatch, out: &mut Vec<MInst>) {
         match m {
+            DagMatch::StoreLow { src, bytes } => {
+                let store = self.func.inst(v);
+                let mem = self.select_mem_op(ValueId(store.a), store.aux as i32);
+                let src = Reg::Virt(self.ensure_gpr_vreg(src, out));
+                out.push(MInst::Store { mem, src, bytes });
+            }
             DagMatch::RmwImm {
                 op,
                 mem_ptr,
