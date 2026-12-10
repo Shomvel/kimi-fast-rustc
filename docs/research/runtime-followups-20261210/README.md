@@ -38,3 +38,5 @@ mainly improved semver. Disabling layout globally improved memchr but regressed
 httparse; the earlier memchr regression is still open.
 
 Independent repeat of holdout:humantime:dur-format (48 pairs): cycles +1.07% [+0.29, +1.73], wall +0.03% [-1.40, +1.08].
+
+[Follow-up experiments against this six-change baseline](post-six.md) cover the memchr regression, timestamp parsing, narrow stores and rejected candidates.
