@@ -245,7 +245,7 @@ fn jump(f: &mut Function, from: BlockId, to: BlockId) {
     );
 }
 
-// success: memcpy(ret,tmp,N); goto exit
+// success: memcpy(ret,tmp,N); StorageDead(tmp); goto exit
 // fallback: write ret fields; goto observe
 // observe: read the old caller destination into an external counter; goto exit
 // exit: memcpy(dst,ret,N); return dst
@@ -255,6 +255,7 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
         mut f,
         ret: exit,
         first,
+        tmp,
         staging,
         count,
         dst,
@@ -267,6 +268,12 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
         .retain(|&v| v != staging && v != first);
     f.blocks[entry.index()].insts.push(staging);
     f.blocks[success.index()].insts.push(first);
+    let end_tmp = f.append_inst(
+        success,
+        InstRec::new(Opcode::StorageDead, AliasDomain::local(0), 0, 0, 0),
+        f.ty(count),
+        ValueFact::Unknown,
+    );
     jump(&mut f, success, exit);
     jump(&mut f, fallback, observe);
     jump(&mut f, observe, exit);
@@ -331,8 +338,37 @@ fn shared_epilogue_only_bypasses_the_direct_copy_predecessor() {
         f.ty(count),
         ValueFact::Unknown,
     );
+    // If the marker ends the staging slot instead, the epilogue may not
+    // reuse its pre-marker bytes. Check the decision, not an interpreter
+    // value: reading bytes after their lifetime ended has no value oracle.
+    let mut ended_staging = f.clone();
+    let marker = ended_staging.inst_mut(end_tmp);
+    marker.aux = 1;
+    marker.alias = AliasDomain::local(1);
+    assert!(!forward_return_stores(&mut ended_staging));
+    assert!(
+        matches!(ended_staging.blocks[success.index()].term, Terminator::Goto(t) if t.block == exit)
+    );
+
     let original = f.clone();
     assert!(forward_return_stores(&mut f));
+    // StorageDead is a no-op in the IR evaluator. Check the emitted order
+    // and both copy operands as well as running the semantic oracle below.
+    let live: Vec<_> = f.blocks[success.index()]
+        .insts
+        .iter()
+        .map(|&v| f.inst(v))
+        .filter(|r| !r.is_dead())
+        .collect();
+    assert_eq!(
+        live.iter().map(|r| r.op).collect::<Vec<_>>(),
+        [Opcode::CopyBytes, Opcode::StorageDead]
+    );
+    assert_eq!(
+        f.extra_slice(live[0].a, live[0].b),
+        &[dst.0, tmp.0, count.0]
+    );
+    assert_eq!(live[1].aux, f.inst(tmp).aux);
     assert!(matches!(f.blocks[success.index()].term,Terminator::Return(Some(p)) if p==dst));
     assert!(matches!(f.blocks[observe.index()].term,Terminator::Goto(t) if t.block==exit));
     assert_eq!(copies(&f, exit), 1);
