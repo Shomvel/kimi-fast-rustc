@@ -346,8 +346,7 @@ impl<'a> IselCtx<'a> {
             if total == 0 {
                 return;
             }
-            let inline_limit = if self.cur_block_is_cold { 16 } else { 64 };
-            if total <= inline_limit {
+            if kfrc_cfg_ir::target_features::inline_fixed_copy(total, self.cur_block_is_cold) {
                 let has_simd = self.has_simd;
                 let allows_avx2 = self
                     .func
