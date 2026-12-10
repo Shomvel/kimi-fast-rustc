@@ -192,14 +192,22 @@ pub(super) fn reduce_single_inst(
 
         Opcode::Discriminant => {
             let base = resolve_val(val_map, ValueId(rec.a));
-            // `BinaryOp::Cmp` already directly produces the `core::cmp::Ordering` discriminant
-            // (`0xff` Less, `0x00` Equal, `0x01` Greater) — stripping `Discriminant` exposes it
-            // directly to `Eq/Ne(Cmp(a, b), c)` and `Switch(Cmp(a, b))` folding!
+            // The machine representation of Ordering::Less is the byte 0xff.
+            // A signed discriminant compares as -1, including on Switch edges.
+            // Keep the conversion explicit; substituting the enum itself loses
+            // the integer type and compares zero-extended 255 against -1.
             if out.inst(base).op == Opcode::BinOp
                 && decode_binop(out.inst(base).aux) == BinaryOp::Cmp
+                && let Some(tag) = out.types.enum_layout(out.ty(base)).and_then(|e| e.tag)
+                && out.scalar_int_info(tag.ty) == Some((8, true))
             {
+                let cast = |src: ValueId| InstRec::new(Opcode::Cast, AliasDomain::NONE,
+                    kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt), src.0, 0);
+                let signed = emit_gvn_inst(out, bb, cast(base), tag.ty, ValueFact::Unknown, gvn, stats);
                 stats.variants_folded += 1;
-                return base;
+                return if tag.ty == ty { signed } else {
+                    emit_gvn_inst(out, bb, cast(signed), ty, ValueFact::Unknown, gvn, stats)
+                };
             }
             if out.inst(base).op == Opcode::PackWords
                 && let Some(tag_c) = const_scalar_of(out, ValueId(out.inst(base).a))
@@ -464,6 +472,29 @@ pub(super) fn reduce_single_inst(
             {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, res, ty, gvn);
+            }
+
+            // Test the selected arm's zero-ness without materializing its payload.
+            if is_int_64 && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                for (value, zero) in [(l, r), (r, l)] {
+                    let sel = out.inst(value);
+                    if sel.op != Opcode::Select || const_scalar_of(out, zero) != Some(0) { continue; }
+                    let cond = ValueId(sel.aux);
+                    if out.ty(cond) != ty || !matches!(out.types.shape(ty), TypeShape::Bool) { continue; }
+                    let truth = |v: ValueId| match out.fact(v) {
+                        ValueFact::UnsignedRange { min: 1.., .. } => Some(true),
+                        _ => const_scalar_of(out, v).map(|n| n != 0),
+                    };
+                    if let (Some(t), Some(e)) = (truth(ValueId(sel.a)), truth(ValueId(sel.b)))
+                        && t != e
+                    {
+                        stats.constants_folded += 1;
+                        if t == (op == BinaryOp::Ne) { return cond; }
+                        let inv = InstRec::new(Opcode::UnaryOp, AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_unop(UnaryOp::Not), cond.0, 0);
+                        return emit_gvn_inst(out, bb, inv, ty, ValueFact::Unknown, gvn, stats);
+                    }
+                }
             }
 
             // Semantic three-way `Ordering` (`BinaryOp::Cmp`) folding:

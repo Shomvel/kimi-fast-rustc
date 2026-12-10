@@ -17,6 +17,7 @@
 //!    `write_may_clobber_read(writer, reader, escape_state)`.
 //! 6. **Branch/Switch Folding, Jump Threading of Trivial Blocks, Cold TailMerge, and Linear DCE**.
 
+mod byte_demand;
 mod block_param_opt;
 mod cfg_simplify;
 mod inline;

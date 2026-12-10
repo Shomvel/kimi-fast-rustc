@@ -206,6 +206,9 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
                     CastKind::PtrToPtr | CastKind::Transmute
                 ))
         {
+            if func.ty(cur) != func.ty(ValueId(rec.a)) {
+                break;
+            }
             cur = ValueId(rec.a);
         } else {
             break;

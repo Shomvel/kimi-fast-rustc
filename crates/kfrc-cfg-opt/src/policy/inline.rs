@@ -424,8 +424,7 @@ impl InlinePolicy {
             if obj.binding == DataBinding::Local
                 && (!obj.unnamed_address
                     || obj.writable
-                    || obj.thread_local
-                    || (obj.bytes.len() > 1024 && !obj.shareable_table()))
+                    || obj.thread_local)
             {
                 return Err(InlineRejectReason::AddressSensitiveLocalData);
             }

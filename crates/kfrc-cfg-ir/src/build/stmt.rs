@@ -125,7 +125,7 @@ impl<'a> BlockLowerCtx<'a> {
                 if !can_be_pure_ssa(&self.func.types, dst_ty) && self.can_place_address(*place) {
                     match rv {
                         Rvalue::Use(op)
-                        | Rvalue::Opaque(op)
+                        | Rvalue::Expect(op, _) | Rvalue::Opaque(op)
                         | Rvalue::Cast(kfrc_body::CastKind::Transmute, op, _) => {
                             let (dst_addr, dst_alias) = self.place_address(*place)?;
                             self.store_operand_to_addr(op, dst_addr, dst_ty, dst_alias)?;
@@ -1061,7 +1061,7 @@ impl<'a> BlockLowerCtx<'a> {
                 };
                 Ok(Some(self.emit_binop(op, args[0], args[1], dst_ty)))
             }
-            "likely" | "unlikely" if args.len() == 1 => Ok(Some(args[0])),
+            "likely" | "unlikely" if args.len() == 1 => Ok(Some(self.expect_bool(args[0], short == "likely"))),
             "assume" if args.len() == 1 => {
                 self.func.append_inst(
                     self.bb,

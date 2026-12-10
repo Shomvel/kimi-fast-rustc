@@ -11,6 +11,10 @@ pub mod inst_flags {
     pub const PINNED: u8 = 1 << 1;
     /// Integer operation is signed (for Div/Rem/Shr/Cmp/SExt).
     pub const SIGNED: u8 = 1 << 2;
+    /// Same-type MIR assignment. Never set on a raw memory intrinsic.
+    pub const TYPED_COPY: u8 = 1 << 3;
+    /// The typed assignment consumed its source place (not a physical lifetime end).
+    pub const MOVED_SOURCE: u8 = 1 << 4;
 }
 
 /// All semantic (S-IR) and layout-ready (L-IR) opcodes. Fits in 1 byte.

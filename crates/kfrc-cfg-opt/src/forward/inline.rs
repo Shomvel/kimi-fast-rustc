@@ -232,8 +232,7 @@ pub(super) fn inline_callee_partial_eval(
         if obj.binding == kfrc_body::DataBinding::Local
             && (!obj.unnamed_address
                 || obj.writable
-                || obj.thread_local
-                || (obj.bytes.len() > 1024 && !obj.shareable_table()))
+                || obj.thread_local)
         {
             return None;
         }
@@ -246,7 +245,7 @@ pub(super) fn inline_callee_partial_eval(
         if out.data_objects.iter().any(|o| o.symbol == obj.symbol) {
             continue;
         }
-        if !obj.writable && !obj.thread_local && (obj.bytes.len() <= 1024 || obj.shareable_table()) {
+        if !obj.writable && !obj.thread_local {
             out.data_objects.push(obj.clone());
         }
     }

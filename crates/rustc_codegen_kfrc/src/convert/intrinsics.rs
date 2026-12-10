@@ -116,7 +116,7 @@ impl<'tcx> Converter<'tcx> {
             }
             "likely" | "unlikely" => {
                 intrinsic_arity(name, &args, 1)?;
-                assign(self, Rvalue::Use(args[0]));
+                assign(self, Rvalue::Expect(args[0], name == "likely"));
             }
             "select_unpredictable" => {
                 intrinsic_arity(name, &args, 3)?;

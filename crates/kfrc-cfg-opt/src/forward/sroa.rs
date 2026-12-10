@@ -208,6 +208,7 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
+    super::byte_demand::narrow_private_copies(func);
     normalize_tag_reads(func);
     for _pass in 0..5 {
         let split = sroa_split_slot_copies_and_pairs(func, stats);
@@ -251,6 +252,43 @@ fn aggregate_store_words(func: &Function, value: ValueId) -> Option<[ValueId; 2]
         (8, 0) => Some([b, a]),
         _ => None,
     }
+}
+
+/// Split a packed initializer only when the recorded layout and scalar accesses
+/// agree on both words. This excludes padding, unions and vector storage.
+fn packed_i32_initializer(
+    func: &mut Function, slot: usize, value: ValueId,
+    accesses: &[(u32, u32, TyId)], insts: &mut Vec<ValueId>,
+) -> Option<[ValueId; 2]> {
+    let decl = &func.slots[slot];
+    if decl.size != 8 || func.types.is_union(decl.ty)
+        || func.types.semantic().maybe_uninit_inner(decl.ty).is_some()
+        || !matches!(func.types.shape(decl.ty), TypeShape::Adt { .. } | TypeShape::Tuple(_))
+        || !matches!(func.types.shape(func.ty(value)), TypeShape::Int { .. })
+        || func.types.size_align(func.ty(value))?.size != 8
+    {
+        return None;
+    }
+    let fields = &func.types.aggregate(decl.ty)?.fields;
+    if fields.len() != 2 { return None; }
+    let mut halves = [decl.ty; 2];
+    for (i, ty) in halves.iter_mut().enumerate() {
+        let off = i as u32 * 4;
+        let field = fields.iter().find(|f| f.offset == u64::from(off))?;
+        if !matches!(func.types.shape(field.ty), TypeShape::Int { .. })
+            || func.types.size_align(field.ty)?.size != 4 { return None; }
+        *ty = accesses.iter().find_map(|&(o, size, ty)|
+            (o == off && size == 4 && matches!(func.types.shape(ty), TypeShape::Int { .. })).then_some(ty))?;
+    }
+    let bits = const_scalar_of(func, value)?;
+    Some(std::array::from_fn(|i| {
+        let word = (bits >> (32 * i)) & 0xffff_ffff;
+        let id = func.add_const(ConstData::Scalar(word.into()));
+        let v = func.alloc_inst(InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+                                halves[i], ValueFact::Const(word));
+        insts.push(v);
+        v
+    }))
 }
 
 /// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
@@ -523,15 +561,20 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     let val_id = ValueId(rec.b);
                     let val_ty = func.ty(val_id);
                     let val_op = func.inst(val_id).op;
-                    if val_op == Opcode::MakeAggregate
-                        && !slot_non_promotable[si]
-                        && rec.alias.is_local()
+                    let split = if slot_non_promotable[si] || !rec.alias.is_local() {
+                        None
+                    } else if val_op == Opcode::MakeAggregate
                         && off.checked_add(16).is_some_and(|end| end <= func.slots[si].size)
                         && slot_acc[si].iter().any(|&(o, s, _)| s <= 8 && o >= off && o < off + 16)
-                        && let Some(words) = aggregate_store_words(func, val_id)
                     {
+                        aggregate_store_words(func, val_id).map(|words| (8, words))
+                    } else if off == 0 && val_op == Opcode::Const {
+                        packed_i32_initializer(func, si, val_id, &slot_acc[si], &mut new_insts)
+                            .map(|words| (4, words))
+                    } else { None };
+                    if let Some((stride, words)) = split {
                         let store_ty = func.ty(v);
-                        for (delta, word) in [0, 8].into_iter().zip(words) {
+                        for (delta, word) in [0, stride].into_iter().zip(words) {
                             let store = InstRec::new(Opcode::Store, rec.alias, rec.aux + delta, rec.a, word.0);
                             new_insts.push(func.alloc_inst(store, store_ty, ValueFact::Unknown));
                         }
@@ -1380,6 +1423,17 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 .map(|&(b, inst, pos, _, _)| (b, inst, pos))
                 .collect();
 
+            // A dominating store may supply the same bits viewed through a
+            // different enum type. Keep that bitcast explicit; a Copy would
+            // reuse the source enum's discriminant when the value is reduced.
+            let mixed_enum = floads.iter().map(|&(_, l, _)| func.ty(l)).find(|&ty| func.types.semantic().is_enum(ty))
+                .is_some_and(|ty| fstores.iter().any(|&(_, _, v, _)| func.ty(v) != ty)
+                    || floads.iter().any(|&(_, l, _)| func.ty(l) != ty));
+            if mixed_enum && (cold_pea_entries.is_some() || fstores.len() != 1) {
+                all_fields_promoted = false;
+                continue;
+            }
+
             if let Some(ref c_entries) = cold_pea_entries {
                 // Lightweight Cold-Branch PEA: sink single dominating hot store into each
                 // direct cold-entry block and forward all hot loads directly to `stored_val`!
@@ -1509,16 +1563,27 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 });
                 if all_dominated {
                     for &(_, l_inst, _) in &floads {
-                        let alias = func.value_ptr_alias(stored_val);
-                        func.insts_mut()[l_inst.index()] =
-                            InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
-                        func.facts_mut()[l_inst.index()] = func.fact(stored_val);
+                        if mixed_enum && func.ty(l_inst) != func.ty(stored_val) {
+                            func.insts_mut()[l_inst.index()] = InstRec::new(Opcode::Cast, AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute), stored_val.0, 0);
+                            func.facts_mut()[l_inst.index()] = ValueFact::Unknown;
+                        } else {
+                            let alias = func.value_ptr_alias(stored_val);
+                            func.insts_mut()[l_inst.index()] =
+                                InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
+                            func.facts_mut()[l_inst.index()] = func.fact(stored_val);
+                        }
                         stats.loads_forwarded += 1;
                     }
                     func.insts_mut()[s_inst.index()].mark_dead();
                     promoted_any = true;
                     continue;
                 }
+            }
+
+            if mixed_enum {
+                all_fields_promoted = false;
+                continue;
             }
 
             // General path: multi-store single-register scalar/pointer field -> SSA BlockParams!

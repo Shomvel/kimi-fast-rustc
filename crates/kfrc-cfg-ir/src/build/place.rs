@@ -78,6 +78,10 @@ impl<'a> BlockLowerCtx<'a> {
     }
 
     pub(super) fn emit_copy_bytes(&mut self, dst: ValueId, src: ValueId, byte_len: u64, dst_alias: AliasDomain) {
+        self.emit_copy_bytes_with_flags(dst, src, byte_len, dst_alias, 0);
+    }
+
+    fn emit_copy_bytes_with_flags(&mut self, dst: ValueId, src: ValueId, byte_len: u64, dst_alias: AliasDomain, flags: u8) {
         if byte_len == 0 {
             return;
         }
@@ -94,9 +98,11 @@ impl<'a> BlockLowerCtx<'a> {
         } else {
             dst_alias
         };
+        let mut copy = InstRec::new(Opcode::CopyBytes, dom, 1, start, len);
+        copy.flags |= flags;
         self.func.append_inst(
             self.bb,
-            InstRec::new(Opcode::CopyBytes, dom, 1, start, len),
+            copy,
             self.unit_ty,
             ValueFact::Unknown,
         );
@@ -118,7 +124,11 @@ impl<'a> BlockLowerCtx<'a> {
             && self.can_place_address(*p)
         {
             let (src_addr, _) = self.place_address(*p)?;
-            self.emit_copy_bytes(dst_addr, src_addr, sz, dst_alias);
+            use crate::ir::inst_flags::{MOVED_SOURCE, TYPED_COPY};
+            let flags = if self.place_ty(*p) != dst_ty { 0 }
+                else if matches!(op, Operand::Move(_)) { TYPED_COPY | MOVED_SOURCE }
+                else { TYPED_COPY };
+            self.emit_copy_bytes_with_flags(dst_addr, src_addr, sz, dst_alias, flags);
             return Ok(());
         }
         let val = self.lower_operand(op)?;

@@ -808,6 +808,8 @@ pub enum Rvalue {
     Use(Operand),
     /// Optimization barrier used by black_box; preserves value and effects.
     Opaque(Operand),
+    /// Boolean identity with an expected result; carries frequency, never a value fact.
+    Expect(Operand, bool),
     /// Resolve the current thread's instance of a TLS symbol at this point.
     ThreadLocalRef {
         symbol: String,
@@ -1377,6 +1379,7 @@ impl Body {
             StatementKind::Assign(place, rvalue) => {
                 let rvalue = match rvalue {
                     Rvalue::Use(operand) => self.operand_text(operand),
+                    Rvalue::Expect(op, value) => format!("Expect({}, {value})", self.operand_text(op)),
                     Rvalue::Opaque(operand) => format!("Opaque({})", self.operand_text(operand)),
                     Rvalue::Ref(kind, place) => format!("&{kind:?} {}", self.place_text(*place)),
                     Rvalue::RawPointer(mutability, place) => {
