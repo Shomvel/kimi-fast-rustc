@@ -45,17 +45,17 @@
 ## 3. Enabling & Benchmarking in `rustc_codegen_kfrc`
 
 ```sh
-# Compile any crate with kfrc-cfg instead of kfrc-son:
-KFRC_BACKEND=cfg ./target/release/kfrc native examples/native_main.rs -o native-main
-
-# Run the 20-crate real-world benchmark harness (LLVM -O3 vs kfrc-son vs kfrc-cfg):
+# On Linux x86-64, with the pinned crate sources in the Cargo registry:
 python3 tools/cfg-10crate-bench/run.py \
-  --backend "$PWD/crates/rustc_codegen_kfrc/target/release/librustc_codegen_kfrc.dylib" \
-  --arms llvm,son,cfg \
-  --runs 3
+  --backend "$PWD/crates/rustc_codegen_kfrc/target/release/librustc_codegen_kfrc.so" \
+  --arms llvm,cfg --runs 3
 ```
 
-## 4. Measured Results Across 20 Real Production Crates
+This harness measures compilation and ELF text size. See the [v3 runtime gap study](../../research/runtime-gap-20261209/README.md)
+for linked executable timings, retired instructions and cycles against LLVM.
+The SoN arm in the following historical table predates its removal.
+
+## 4. Historical Results Across 20 Real Production Crates
 
 All 20 real production crates compiled with Rust 1.94.1 targeting `x86_64-unknown-linux-gnu` (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=16 -Zmir-opt-level=0`, median of 3 runs, 12 threads, verified with `KFRC_VERIFY_PASSES=1 KFRC_VERIFY=1`):
 
