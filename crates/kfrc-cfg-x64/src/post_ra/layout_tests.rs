@@ -41,6 +41,36 @@ fn mov(dst: PReg, imm: i64) -> MInst {
         imm,
     }
 }
+
+#[test]
+fn allocator_does_not_invent_a_successor_after_a_diverging_call() {
+    for diverges in [true, false] {
+        let mut call = bb(
+            0,
+            0,
+            vec![MInst::CallDirect {
+                symbol: "effect".into(),
+                args: vec![],
+                stack_args: vec![],
+                ret: None,
+                ret2: None,
+                xmm_args: vec![],
+                xmm_rets: vec![],
+                has_wide_vec_arg: false,
+                varargs_al: None,
+                preserve_most: false,
+                extra_rets: vec![],
+            }],
+        );
+        call.is_diverging = diverges;
+        let mut m = machine(vec![call, bb(1, 0, vec![MInst::Trap])]);
+        m.has_calls = true;
+        crate::ra_bridge::allocate_registers_wimmer(&mut m).unwrap();
+        let mut code = m.blocks.iter().flat_map(|b| &b.insts);
+        assert!(code.clone().any(|i| matches!(i, MInst::CallDirect { .. })));
+        assert_eq!(code.any(|i| matches!(i, MInst::Trap)), !diverges);
+    }
+}
 fn ret() -> MInst {
     MInst::Ret {
         ret_regs: vec![PReg::Rax],
@@ -61,6 +91,25 @@ fn cmp() -> MInst {
         lhs: Reg::Phys(PReg::Rdi),
         imm: 0,
         is_32: false,
+    }
+}
+
+#[test]
+fn split_fallthrough_skips_the_trampoline_after_allocation() {
+    let mut m = machine(vec![
+        bb(0, 0, vec![cmp(), je(1)]),
+        bb(10, 0, vec![j(2)]),
+        bb(1, 0, vec![mov(PReg::Rax, 22), ret()]),
+        bb(2, 0, vec![mov(PReg::Rax, 33), ret()]),
+    ]);
+    super::post_alloc_cfg_cleanup(&mut m);
+    assert!(m.blocks.iter().all(|b| b.label != 10));
+    assert!(matches!(
+        m.blocks[0].insts.as_slice(),
+        [MInst::CmpRI { .. }, MInst::Jcc { cc: CondCode::Ne, target: 2 }, ..]
+    ));
+    for (input, expected) in [(0, 22), (1, 33)] {
+        assert_eq!(crate::eval::eval_machine(&m, &[input]).unwrap().0, expected);
     }
 }
 

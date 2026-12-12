@@ -26,7 +26,7 @@ pub(crate) fn eliminate_dead_spill_stores(
     // Build exact physical CFG successors for each block.
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
     for (bi, b) in mfunc.blocks.iter().enumerate() {
-        let mut falls_through = true;
+        let mut falls_through = !b.is_diverging;
         for inst in &b.insts {
             match *inst {
                 MInst::Jmp { target } => {
@@ -459,6 +459,39 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    // Explicit edges now bypass trampolines, but a split critical edge
+    // can also be reached by fallthrough. For Jcc cont; [Jmp exit]; cont:
+    // make the continuation the preferred edge before pruning and placement.
+    // Leave the trampoline itself intact for any other incoming edges.
+    if !tramp.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("split_fallthrough") {
+        for i in 0..mfunc.blocks.len().saturating_sub(2) {
+            let [MInst::Jmp { target: exit }] = mfunc.blocks[i + 1].insts[..] else {
+                continue;
+            };
+            let cont = mfunc.blocks[i + 2].label;
+            // A loop branching on the low word of a wide product can
+            // have a rare retry path (e.g. rejection sampling). Preserve
+            // its existing placement instead of favoring the retry.
+            if mfunc.blocks[i].loop_depth != 0
+                && let [.., MInst::MulWide { dst_lo, .. },
+                    MInst::CmpRI { lhs, .. } | MInst::CmpRR { lhs, .. },
+                    MInst::Jcc { .. }] = mfunc.blocks[i].insts.as_slice()
+                && lhs == dst_lo
+            {
+                continue;
+            }
+            let b = &mut mfunc.blocks[i];
+            if !b.is_diverging
+                && let Some(MInst::Jcc { cc, target }) = b.insts.last_mut()
+                && *target == cont && exit != cont
+            {
+                *cc = cc.invert();
+                *target = exit;
+                b.insts.push(MInst::Jmp { target: cont });
             }
         }
     }

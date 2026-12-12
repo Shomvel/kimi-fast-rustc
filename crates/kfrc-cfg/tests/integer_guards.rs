@@ -1,7 +1,62 @@
 mod common;
 use common::*;
-use kfrc_cfg::ir::decode_binop;
+use kfrc_cfg::ir::{ValueId, decode_binop};
 use kfrc_cfg::opt::forward::fused_forward_reduce;
+
+#[test]
+fn adjacent_scaled_indices_preserve_wrapping_distance() {
+    use BinaryOp::*;
+    for (scale, stride, delta) in [(24, 24, 1), (3, 3, u64::MAX), (24, 12, 1)] {
+        let (types, word, _, _) = make_u64_types();
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("distance", abi, word, types);
+        let x = f.add_param(word, ValueFact::Unknown, 0);
+        let bb = f.new_block();
+        let [k, step, d] = [scale, stride, delta].map(|n| {
+            let id = f.add_const(ConstData::Scalar(n.into()));
+            f.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+                word,
+                ValueFact::Unknown,
+            )
+        });
+        let mut bin = |op, a: ValueId, b: ValueId| {
+            f.append_inst(
+                bb,
+                InstRec::binop(op, false, a.0, b.0),
+                word,
+                ValueFact::Unknown,
+            )
+        };
+        let start = bin(Mul, x, k);
+        let next = bin(Add, x, d);
+        let end = bin(Mul, next, step);
+        let len = bin(Sub, end, start);
+        f.set_term(bb, Terminator::Return(Some(len)));
+        f.analyze_cfg_and_escapes();
+        let (opt, _) = fused_forward_reduce(f.clone(), None, &NoCallees, false);
+        verify_function(&opt).unwrap();
+        assert_eq!(
+            opt.insts()
+                .iter()
+                .any(|r| !r.is_dead() && r.op == Opcode::BinOp),
+            scale != stride
+        );
+        for i in [0, 1, u64::MAX / scale, u64::MAX - 1, u64::MAX] {
+            let args = [EvalValue::Scalar(i)];
+            let callees = HashMap::default();
+            assert_eq!(
+                eval_function(&opt, &args, &callees).unwrap().value,
+                eval_function(&f, &args, &callees).unwrap().value
+            );
+        }
+    }
+}
 
 fn guarded_difference(
     guard: BinaryOp,

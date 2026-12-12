@@ -480,6 +480,22 @@ pub(super) fn reduce_single_inst(
                 return emit_const_scalar(out, bb, res, ty, gvn);
             }
 
+            // Inlined option tests can compare a constructed niche word
+            // directly with integer zero, without a Discriminant instruction.
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                for (value, zero) in [(l, r), (r, l)] {
+                    let ctor = out.inst(value);
+                    if ctor.op == Opcode::MakeVariant
+                        && const_scalar_of(out, zero) == Some(0)
+                        && matches!(out.scalar_int_info(out.ty(zero)), Some((64, _)))
+                        && excludes_zero_word(out, out.ty(value), ctor.aux)
+                    {
+                        stats.constants_folded += 1;
+                        return emit_const_scalar(out, bb, u64::from(op == BinaryOp::Ne), ty, gvn);
+                    }
+                }
+            }
+
             // Test the selected arm's zero-ness without materializing its payload.
             if let Some((bits, _)) = int_info && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                 let mask = u64::MAX >> (64 - bits);
@@ -1452,6 +1468,29 @@ pub(super) fn reduce_single_inst(
                     }
                 }
                 let rrec = out.inst(r);
+                // Adjacent scaled indices: (i + delta) * k - i * k.
+                // The distance is constant even if either product wrapped.
+                // Keep the original indices for all ordering / bounds tests.
+                if lrec.op == Opcode::BinOp && rrec.op == Opcode::BinOp
+                    && matches!(decode_binop(lrec.aux), BinaryOp::Mul | BinaryOp::MulUnchecked)
+                    && matches!(decode_binop(rrec.aux), BinaryOp::Mul | BinaryOp::MulUnchecked)
+                    && lrec.b == rrec.b
+                    && let Some((bits, false)) = int_info
+                    && [ty, out.ty(l), out.ty(r), out.ty(ValueId(lrec.a)),
+                        out.ty(ValueId(rrec.a)), out.ty(ValueId(lrec.b))].iter().all(|&t| {
+                        matches!(out.types.shape(t), TypeShape::Int { .. })
+                            && out.scalar_int_info(t) == int_info
+                    })
+                    && let Some(scale) = const_scalar_of(out, ValueId(lrec.b))
+                    && let InstRec { op: Opcode::BinOp, a, b, aux, .. } = out.inst(ValueId(lrec.a))
+                    && a == rrec.a
+                    && matches!(decode_binop(aux), BinaryOp::Add | BinaryOp::AddUnchecked)
+                    && let Some(delta) = const_scalar_of(out, ValueId(b))
+                {
+                    let distance = scale.wrapping_mul(delta) & (u64::MAX >> (64 - bits));
+                    stats.constants_folded += 1;
+                    return emit_const_scalar(out, bb, distance, ty, gvn);
+                }
                 if rrec.op == Opcode::BinOp
                     && matches!(decode_binop(rrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
                     && ValueId(rrec.a) == l
@@ -1512,6 +1551,15 @@ pub(super) fn reduce_single_inst(
                 cb.0,
             );
             nrec.flags = rec.flags;
+            let fact = if final_op == BinaryOp::Sub && !rec.is_signed()
+                && fact == ValueFact::Unknown
+                && matches!(out.types.shape(ty), TypeShape::Int { signed: false, .. })
+                && is_int_64
+            {
+                path_facts.sub_range(out, ca, cb).unwrap_or(fact)
+            } else {
+                fact
+            };
             if nrec.is_pinned() {
                 out.append_inst(bb, nrec, ty, fact)
             } else {
@@ -1825,6 +1873,17 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                         let c_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, TyId(ckey.ty));
+                        // A niche may be written as u64 and inspected as usize
+                        // by drop glue. Forward the exact bits across integer
+                        // types, never through a pointer or a wider aggregate.
+                        if ckey.offset == norm_off && bits == 64 && c_bytes == 8 && !rec.is_pinned()
+                            && matches!(out.types.shape(ty), TypeShape::Int { .. })
+                            && matches!(out.types.shape(out.ty(cached.val)), TypeShape::Int { width, .. } if width.bits(64) == 64)
+                            && let Some(cval) = const_scalar_of(out, cached.val)
+                        {
+                            found_const = Some(cval);
+                            break;
+                        }
                         if ckey.offset == norm_off
                             && c_bytes == load_bytes
                             && c_bytes <= 4

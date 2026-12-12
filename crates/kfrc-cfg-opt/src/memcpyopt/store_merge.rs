@@ -662,6 +662,10 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                     continue;
                 }
                 match rec.op {
+                    Opcode::Load if rec.is_pinned() => {
+                        flush_copy(&mut active_key, &mut run, &mut plans);
+                        pending_loads.clear();
+                    }
                     Opcode::Load => {
                         // L28: If this Load may read any pending Copy-Pair destination store
                         // (e.g. `dst[0]=src[0]; x=dst[0]; dst[1]=src[1]`), flush the Copy-Pair

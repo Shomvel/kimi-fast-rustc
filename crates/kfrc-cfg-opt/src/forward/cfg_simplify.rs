@@ -377,26 +377,58 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
         }
 
         let mut threaded_any = false;
+        // The new output CFG may not have had its loop metadata rebuilt yet.
+        let allow_snapshot = !PassEnv::get().is_disabled("join_snapshot")
+            && dom.rpo.iter().all(|&bb| preds[bb.index()].iter().all(|p| {
+                !in_rpo[p.index()] || dom.rpo_pos[p.index()] < dom.rpo_pos[bb.index()]
+            }));
         for &join in &dom.rpo {
             if join == BlockId(0) {
                 continue;
             }
-            let blk = &func.blocks[join.index()];
-            if blk.params.is_empty() {
+            if let Terminator::Branch { then_target, else_target, .. } = func.blocks[join.index()].term
+                && then_target.block == else_target.block
+                && !then_target.args.is_empty()
+                && let Some(count) = tag_path::bypass(func, join, &dom, &preds, &use_blocks)
+            {
+                stats.branches_folded += count as u32;
+                threaded_any = true;
+                break;
+            }
+            if tag_path::sink_pack(func, join, &use_blocks).is_some() {
+                threaded_any = true;
+                break;
+            }
+            if func.blocks[join.index()].params.is_empty() {
                 continue;
             }
-            let live_insts: Vec<ValueId> = blk
+            if tag_path::split_retest(func, join, &preds).is_some() {
+                stats.branches_folded += 1;
+                threaded_any = true;
+                break;
+            }
+            let blk = &func.blocks[join.index()];
+            let mut live_insts: Vec<ValueId> = blk
                 .insts
                 .iter()
                 .copied()
                 .filter(|&v| !func.inst(v).is_dead())
                 .collect();
+            let snapshot = if allow_snapshot {
+                join_snapshot::Snapshot::plan(func, join, &live_insts, &preds, &use_blocks)
+            } else {
+                None
+            };
+            if let Some(plan) = &snapshot {
+                live_insts.retain(|&v| plan.retains(v));
+            }
             if live_insts.len() > 4 {
                 continue;
             }
             // Bypassing the join must preserve dominance for values used beyond it.
-            // Operand-free scalar literals can move to its immediate dominator once
+            // Scalar literals and fieldless variants can move to its immediate dominator once
             // we know an edge will thread. Other escaping instructions block threading.
+            let fieldless = |rec: InstRec| rec.op == Opcode::MakeVariant && rec.b == 0;
             let mut hoist_literals = Vec::new();
             let blocked = live_insts.iter().any(|&v| {
                 let external = use_blocks.get(&v).is_some_and(|uses| uses.iter().any(|&b| b != join));
@@ -406,7 +438,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     return false;
                 }
                 let rec = func.inst(v);
-                if rec.op == Opcode::Const && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_)) {
+                if fieldless(rec)
+                    || rec.op == Opcode::Const && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_))
+                {
                     hoist_literals.push(v);
                     false
                 } else {
@@ -433,10 +467,11 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 Terminator::Switch { discriminant, .. } => *discriminant,
                 _ => continue,
             };
-            // Ensure every non-Const instruction in `join` is pure and part of the test chain.
+            // Pinned instructions cannot move, even if they have no operands.
             if live_insts.iter().any(|&v| {
-                func.inst(v).is_pinned() || !matches!(
-                    func.inst(v).op,
+                let rec = func.inst(v);
+                rec.is_pinned() || !fieldless(rec) && !matches!(
+                    rec.op,
                     Opcode::Const | Opcode::Copy | Opcode::Cast | Opcode::Discriminant | Opcode::BinOp
                 )
             }) {
@@ -657,6 +692,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 continue;
             }
 
+            if let Some(plan) = snapshot {
+                plan.commit(func, join, dom.idom[join.index()]);
+            }
             if !hoist_literals.is_empty() {
                 func.blocks[join.index()].insts.retain(|v| !hoist_literals.contains(v));
                 func.blocks[dom.idom[join.index()].index()].insts.extend(hoist_literals);
@@ -1160,6 +1198,51 @@ pub fn merge_linear_blocks(func: &mut Function) {
 }
 
 
+/// An untagged constructor cannot have an all-zero representation when
+/// that exact word encodes another variant. This is a layout property,
+/// independent of the enum's *source* discriminant or the payload's IR type.
+pub(super) fn excludes_zero_word(f: &Function, ty: TyId, variant: u32) -> bool {
+    let Some(layout) = f.types.enum_layout(ty) else { return false };
+    let kfrc_body::TagEncoding::Niche {
+        untagged_variant, niche_variants, niche_start: 0
+    } = &layout.encoding else { return false };
+    let word = |ty| f.types.size_align(ty).is_some_and(|sa| sa.size == 8);
+    variant == *untagged_variant && !niche_variants.contains(untagged_variant)
+        && !niche_variants.is_empty() && word(ty)
+        && layout.tag.is_some_and(|t| t.offset == 0 && word(t.ty))
+}
+
+// A zero niche cannot supply a reference for an unconditional non-ZST
+// read. Inspect only the first two instructions: even a branch, a trap,
+// or a call before the read would invalidate this proof.
+fn reads_absent_reference(f: &Function, target: JumpTarget) -> bool {
+    let b = &f.blocks[target.block.index()];
+    let &[field, read, ..] = b.insts.as_slice() else { return false };
+    let r = f.inst(field);
+    let load = f.inst(read);
+    if r.op != Opcode::VariantPayload || r.b != 0 || r.is_dead() || r.is_pinned()
+        || load.op != Opcode::Load || load.a != field.0 || load.aux != 0
+        || load.is_dead() || load.is_pinned()
+    {
+        return false;
+    }
+    let param = ValueId(r.a);
+    let Some(i) = b.params.iter().position(|&v| v == param) else { return false };
+    let Some(&arg) = f.edge_arg_slice(target.args).get(i) else { return false };
+    if f.inst(arg).op != Opcode::Const || const_scalar_of(f, arg) != Some(0)
+        || f.ty(arg) != f.ty(param)
+    {
+        return false;
+    }
+    let TypeShape::Reference { pointee, .. } = *f.types.shape(f.ty(field)) else {
+        return false;
+    };
+    excludes_zero_word(f, f.ty(param), r.aux)
+        && f.types.size_align(f.ty(field)).is_some_and(|sa| sa.size == 8)
+        && pointee == f.ty(read)
+        && f.types.size_align(pointee).is_some_and(|sa| sa.size > 0)
+}
+
 /// Prune `Branch` / `Switch` arms that target pure `Terminator::Unreachable` blocks
 /// (such as `Assume(0)` UB-check blocks truncated during forward pass!).
 pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut ForwardStats) {
@@ -1173,7 +1256,10 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
         if bi == 0 {
             continue;
         }
-        if matches!(blk.term, Terminator::Unreachable)
+        if (matches!(blk.term, Terminator::Unreachable)
+            || matches!(blk.term, Terminator::Goto(t) if !t.args.is_empty()
+                && blk.insts.iter().all(|&v| func.inst(v).op == Opcode::Const)
+                && reads_absent_reference(func, t)))
             && blk.insts.iter().all(|&v| {
                 let rec = func.inst(v);
                 rec.is_dead() || !rec.is_pinned()
@@ -1688,10 +1774,59 @@ mod thread_tests {
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 
     #[test]
+    fn absent_reference_requires_an_immediate_nonzero_read() {
+        use kfrc_body::{EnumLayout, FieldLayout, Mutability, TagEncoding};
+        let mut types = RecordedTypes::new();
+        let layout = Some(SizeAlign { size: 8, align: 8 });
+        let word = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false }, layout);
+        let reference = types.intern(TypeShape::Reference {
+            mutability: Mutability::Not, pointee: word,
+        }, layout);
+        let option = types.intern(TypeShape::Adt { name: "maybe".into() }, layout);
+        types.enums.insert(option, EnumLayout {
+            tag: Some(FieldLayout { offset: 0, ty: word }),
+            encoding: TagEncoding::Niche {
+                untagged_variant: 1, niche_variants: 0..=0, niche_start: 0,
+            },
+        });
+        let mut f = Function::new("read", FunctionAbi {
+            args: vec![], ret: PassMode::Direct, c_variadic: false,
+        }, word, types);
+        let src = f.new_block();
+        let join = f.new_block();
+        let c = f.add_const(ConstData::Scalar(0));
+        let zero = f.append_inst(src, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            option, ValueFact::Const(0));
+        let p = f.add_block_param(join, option);
+        let addr = f.append_inst(join, InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 1, p.0, 0),
+            reference, ValueFact::NonNull);
+        let read = f.append_inst(join, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
+            word, ValueFact::Unknown);
+        let target = JumpTarget { block: join, args: f.push_edge_args(&[zero]) };
+        assert!(reads_absent_reference(&f, target));
+        assert!(excludes_zero_word(&f, option, 1));
+        assert!(!excludes_zero_word(&f, option, 0));
+        let mut pinned = f.clone();
+        pinned.inst_mut(read).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        assert!(!reads_absent_reference(&pinned, target));
+        let mut delayed = f.clone();
+        delayed.blocks[join.index()].insts.insert(0, zero);
+        assert!(!reads_absent_reference(&delayed, target));
+        f.types.enums.get_mut(&option).unwrap().encoding = TagEncoding::Niche {
+            untagged_variant: 1, niche_variants: 0..=0, niche_start: 1,
+        };
+        assert!(!reads_absent_reference(&f, target));
+        assert!(!excludes_zero_word(&f, option, 1));
+    }
+
+    #[test]
     fn threading_preserves_literals_on_parallel_edges_and_in_successors() {
         let mut types = RecordedTypes::new();
         let word = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false },
             Some(SizeAlign { size: 8, align: 8 }));
+        let err = types.intern(TypeShape::Adt { name: "Error".into() },
+            Some(SizeAlign { size: 8, align: 8 }));
+        types.record_semantic_enum(err, vec![0, 17]);
         let mut f = Function::new("two_edges", FunctionAbi {
             args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
         }, word, types);
@@ -1717,18 +1852,24 @@ mod thread_tests {
         }
         let a = literal(&mut f, join, 1097);
         let b = literal(&mut f, join, 1100);
+        let error = f.append_inst(join, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0),
+            err, ValueFact::Unknown);
         let first = edge(&mut f, end, &[a]);
         let second = edge(&mut f, end, &[b]);
         f.set_term(join, Terminator::Branch { cond: flag, then_target: first, else_target: second });
         let total = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, phi.0, a.0),
             word, ValueFact::Unknown);
-        f.set_term(end, Terminator::Return(Some(total)));
+        let tag = f.append_inst(end, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, error.0, 0),
+            word, ValueFact::Unknown);
+        let result = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, total.0, tag.0),
+            word, ValueFact::Unknown);
+        f.set_term(end, Terminator::Return(Some(result)));
 
         thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());
         f.recompute_uses();
         kfrc_cfg_ir::verify::verify_function(&f).unwrap();
         assert!(!f.compute_rpo().contains(&join));
-        for (input, expected) in [(1, 2194), (0, 2197)] {
+        for (input, expected) in [(1, 2211), (0, 2214)] {
             assert_eq!(eval_function(&f, &[EvalValue::Scalar(input)], &Default::default())
                 .unwrap().value, EvalValue::Scalar(expected));
         }

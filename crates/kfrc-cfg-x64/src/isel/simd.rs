@@ -1,5 +1,37 @@
 use super::*;
 
+/// Choose a reciprocal whose product fits one register. For 0 <= x <= max,
+/// x * ceil(2^s / d) / 2^s overestimates x/d by at most x*(d-1)/(d*2^s).
+/// Choose 2^s > max*(d-1), so the error is strictly below 1/d.
+fn bounded_reciprocal(fact: ValueFact, d: u64) -> Option<(i32, i32)> {
+    let ValueFact::UnsignedRange { max, .. } = fact else {
+        return None;
+    };
+    if max < d || d < 3 {
+        return None;
+    }
+    let scale = max.checked_mul(d - 1)?.checked_add(1)?
+        .checked_next_power_of_two()?;
+    let m = scale.div_ceil(d);
+    max.checked_mul(m)?;
+    Some((i32::try_from(m).ok()?, scale.ilog2() as i32))
+}
+
+#[test]
+fn bounded_division_is_exact_at_and_between_multiples() {
+    let range = |max| ValueFact::UnsignedRange { min: 0, max };
+    for d in [3, 7, 10, 37, 100, 400, 65521] {
+        let max = 65535;
+        let (m, shift) = bounded_reciprocal(range(max), d).unwrap();
+        for x in 0..=max {
+            assert_eq!((x * m as u64) >> shift, x / d, "{x} / {d}");
+        }
+    }
+    assert_eq!(bounded_reciprocal(range(u64::MAX), 7), None);
+    assert_eq!(bounded_reciprocal(range(1 << 35), 100), None);
+    assert_eq!(bounded_reciprocal(ValueFact::Unknown, 100), None);
+}
+
 impl<'a> IselCtx<'a> {
     /// Emit a comparison (`CmpMI`, `CmpRM`, `CmpRI`, or `CmpRR`), folding a single-use
     /// same-block 4B/8B `Load` directly into the memory operand whenever eligible!
@@ -637,6 +669,38 @@ impl<'a> IselCtx<'a> {
         None
     }
 
+    // For a difficult even divisor d = 2^k * odd, the same rounded-up
+    // reciprocal works on y = x >> k with k fewer post-shift bits.
+    // With N-bit x and l = floor(log2 d), the reciprocal is
+    // ceil(2^(N+l-k) / odd). Its rounding error times y, in units of
+    // 1/odd, is < 2^(N-k) * odd / 2^(N+l-k) <= 1, so the quotient
+    // cannot round up. Odd divisors still need the add correction.
+    fn reciprocal_input(
+        &mut self,
+        x: VReg,
+        d: u64,
+        is_32: bool,
+        direct: bool,
+        out: &mut Vec<MInst>,
+    ) -> Option<(VReg, u32)> {
+        if direct {
+            return Some((x, 0));
+        }
+        let shift = d.trailing_zeros();
+        if shift == 0 || kfrc_cfg_ir::PassEnv::get().is_disabled("div_preshift") {
+            return None;
+        }
+        let y = self.alloc_vreg();
+        out.push(MInst::AluRI {
+            op: AluOp::Shr,
+            dst: Reg::Virt(y),
+            lhs: Reg::Virt(x),
+            imm: shift as i32,
+            is_32,
+        });
+        Some((y, shift))
+    }
+
     /// Granlund-Montgomery exact constant unsigned division & remainder strength reduction
     /// for `u8`/`u16`/`u32`/`u64` (eliminates slow 30–90 cycle hardware `div` instructions,
     /// e.g., `adler2` `% 65521`, `itoa`/`ryu` `/ 10`, `fastrand`, `hashbrown`).
@@ -648,7 +712,7 @@ impl<'a> IselCtx<'a> {
         d: u64,
         bits: u8,
         is_rem: bool,
-        _ty: kfrc_body::TyId,
+        dividend: ValueFact,
         out: &mut Vec<MInst>,
     ) -> bool {
         if d == 0 || bits > 64 {
@@ -813,7 +877,9 @@ impl<'a> IselCtx<'a> {
             let m1 = ((1u128 << shift1) + u128::from(d32 - 1)) / u128::from(d32);
             let e1 = m1 * u128::from(d32) - (1u128 << shift1);
             let q_reg = if is_rem { self.alloc_vreg() } else { dst };
-            if (q_max + 1) * e1 < m1 && m1 <= (1u128 << 32) {
+            if let Some((input, pre)) =
+                self.reciprocal_input(x, d, true, (q_max + 1) * e1 < m1, out)
+            {
                 let mv = self.alloc_vreg();
                 out.push(MInst::MovImm {
                     dst: Reg::Virt(mv),
@@ -823,7 +889,7 @@ impl<'a> IselCtx<'a> {
                 out.push(MInst::AluRR {
                     op: AluOp::Imul,
                     dst: Reg::Virt(prod),
-                    lhs: Reg::Virt(x),
+                    lhs: Reg::Virt(input),
                     rhs: Reg::Virt(mv),
                     is_32: false,
                 });
@@ -831,7 +897,7 @@ impl<'a> IselCtx<'a> {
                     op: AluOp::Shr,
                     dst: Reg::Virt(q_reg),
                     lhs: Reg::Virt(prod),
-                    imm: shift1 as i32,
+                    imm: (shift1 - pre) as i32,
                     is_32: false,
                 });
             } else {
@@ -883,6 +949,31 @@ impl<'a> IselCtx<'a> {
         }
 
         // 64-bit unsigned constant division/remainder:
+        if let Some((imm, shift)) = bounded_reciprocal(dividend, d)
+            && !kfrc_cfg_ir::PassEnv::get().is_disabled("bounded_div")
+        {
+            let prod = self.alloc_vreg();
+            let q = if is_rem { self.alloc_vreg() } else { dst };
+            out.push(MInst::AluRI {
+                op: AluOp::Imul,
+                dst: Reg::Virt(prod),
+                lhs: Reg::Virt(x),
+                imm,
+                is_32: false,
+            });
+            out.push(MInst::AluRI {
+                op: AluOp::Shr,
+                dst: Reg::Virt(q),
+                lhs: Reg::Virt(prod),
+                imm: shift,
+                is_32: false,
+            });
+            self.const_div_cache.insert((lhs, d, bits), q);
+            if is_rem {
+                emit_rem_from_q(self, q, x, d, false, out);
+            }
+            return true;
+        }
         let l = d.ilog2();
         if l >= 63 {
             let dv = self.alloc_vreg();
@@ -930,28 +1021,29 @@ impl<'a> IselCtx<'a> {
         let m1 = ((1u128 << shift1) + u128::from(d - 1)) / u128::from(d);
         let e1 = m1 * u128::from(d) - (1u128 << shift1);
         let q_reg = if is_rem { self.alloc_vreg() } else { dst };
-        if (q_max + 1) * e1 < m1 && m1 <= u128::from(u64::MAX) {
+        if let Some((input, pre)) =
+            self.reciprocal_input(x, d, false, (q_max + 1) * e1 < m1, out)
+        {
             let mv = self.alloc_vreg();
             out.push(MInst::MovImm {
                 dst: Reg::Virt(mv),
                 imm: m1 as u64 as i64,
             });
-            let hi = if l == 0 { q_reg } else { self.alloc_vreg() };
+            // Powers of two were handled above, so l > pre.
+            let hi = self.alloc_vreg();
             out.push(MInst::MulHi {
                 dst: Reg::Virt(hi),
-                lhs: Reg::Virt(x),
+                lhs: Reg::Virt(input),
                 rhs: Reg::Virt(mv),
                 signed: false,
             });
-            if l > 0 {
-                out.push(MInst::AluRI {
-                    op: AluOp::Shr,
-                    dst: Reg::Virt(q_reg),
-                    lhs: Reg::Virt(hi),
-                    imm: l as i32,
-                    is_32: false,
-                });
-            }
+            out.push(MInst::AluRI {
+                op: AluOp::Shr,
+                dst: Reg::Virt(q_reg),
+                lhs: Reg::Virt(hi),
+                imm: (l - pre) as i32,
+                is_32: false,
+            });
         } else {
             let shift2 = 65 + l;
             let m2 = ((1u128 << shift2) + u128::from(d - 1)) / u128::from(d);

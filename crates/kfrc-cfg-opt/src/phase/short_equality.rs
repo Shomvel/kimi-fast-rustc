@@ -143,6 +143,72 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
     sites
 }
 
+pub(super) fn byte_slice(f: &Function, v: ValueId) -> bool {
+    let TypeShape::Reference { pointee, .. } = f.types.shape(f.ty(v)) else {
+        return false;
+    };
+    match f.types.shape(*pointee) {
+        TypeShape::Str => true,
+        TypeShape::Slice { element } => f.scalar_int_info(*element) == Some((8, false)),
+        _ => false,
+    }
+}
+
+// The literal side often arrives as (&str as &[u8]).data as *const u8.
+// Only follow the data word of an actual slice, never an arbitrary aggregate.
+fn literal_word(f: &Function, ptr: ValueId, offset: u8, bytes: u8) -> Option<u64> {
+    use kfrc_cfg_ir::ir::decode_cast;
+    let mut v = ptr;
+    let mut slice = false;
+    for _ in 0..6 {
+        let r = f.inst(v);
+        match r.op {
+            Opcode::Cast
+                if decode_cast(r.aux) == CastKind::PtrToPtr
+                    && !slice
+                    && f.types.size_align(f.ty(ValueId(r.a)))?.size == 8 =>
+            {
+                v = ValueId(r.a)
+            }
+            Opcode::Cast
+                if decode_cast(r.aux) == CastKind::Transmute
+                    && slice
+                    && byte_slice(f, v)
+                    && byte_slice(f, ValueId(r.a)) =>
+            {
+                v = ValueId(r.a)
+            }
+            Opcode::Field | Opcode::SlicePtr
+                if !slice && r.aux == 0 && byte_slice(f, ValueId(r.a)) =>
+            {
+                slice = true;
+                v = ValueId(r.a);
+            }
+            Opcode::MakeSlice if slice => {
+                slice = false;
+                v = ValueId(r.a);
+            }
+            Opcode::Const if !slice => {
+                let ConstData::SymbolAddress { symbol, addend } = f.consts[r.aux as usize] else {
+                    return None;
+                };
+                let name = &f.symbols[symbol.index()];
+                let obj = f
+                    .data_objects
+                    .iter()
+                    .find(|o| o.symbol == *name && o.shareable_table())?;
+                let start = usize::try_from(addend.checked_add(i64::from(offset))?).ok()?;
+                let mut word = [0; 8];
+                let n = usize::from(bytes);
+                word[..n].copy_from_slice(obj.bytes.get(start..start.checked_add(n)?)?);
+                return Some(u64::from_le_bytes(word));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(super) fn emit(
     ctx: &mut CopyCtx<'_>,
     a: ValueId,
@@ -173,6 +239,9 @@ pub(super) fn emit(
     );
     let mut mismatch = |off: u8| {
         let [x, y] = [a, b].map(|ptr| {
+            if let Some(k) = literal_word(&ctx.output, ptr, off, bytes) {
+                return ctx.emit_scalar_const(bb, k, ty);
+            }
             ctx.output.append_inst(
                 bb,
                 InstRec::new(

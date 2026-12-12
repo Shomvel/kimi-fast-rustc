@@ -703,6 +703,13 @@ impl<'a> IselCtx<'a> {
         });
         let mut fused_cmp_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
         let mut skipped_loads: HashMap<ValueId, ()> = HashMap::default();
+        if !self.wide_edges.loads.is_empty() {
+            for &v in &block.insts {
+                if self.wide_edges.loads.contains(&v) {
+                    skipped_loads.insert(v, ());
+                }
+            }
+        }
         // Require the load to survive all intervening effects up to the branch,
         // not just up to the BitAnd which originally consumed it.
         let mem_test = (|| {
