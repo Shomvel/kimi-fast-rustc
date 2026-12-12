@@ -25,6 +25,7 @@ pub mod module_opt;
 pub mod phase;
 pub mod policy;
 pub mod reducers;
+mod result_forward;
 pub mod scalar_ext;
 pub mod slp;
 pub(crate) mod util;
@@ -476,6 +477,18 @@ pub fn optimize_function_with_cha(
         }
         env.post_pass(&func, "tier0_cold_cleanup");
         return (func, stats);
+    }
+
+    if cfg.inline && cfg.run_loops && stats.flags.has(FuncFlags::HAS_COPY_BYTES)
+        && stats.flags.has(FuncFlags::HAS_CALLS) && !env.is_disabled("forward")
+        && !env.is_disabled("result_forward")
+    {
+        let forwarded = result_forward::run(&mut func, callees);
+        if forwarded != 0 {
+            stats.forward.calls_inlined += forwarded;
+            stats.flags = func.compute_flags();
+            env.post_pass(&func, "result_forward");
+        }
     }
 
     let is_tf_caller = callees.caller_has_target_features(&func.symbol);
