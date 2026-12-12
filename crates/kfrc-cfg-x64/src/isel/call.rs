@@ -129,7 +129,8 @@ impl<'a> IselCtx<'a> {
             && matches!(callee.abi.ret, PassMode::Indirect | PassMode::Direct)
             && !raw_args.is_empty()
         {
-            let dst_ptr = self.ensure_gpr_vreg(ValueId(raw_args[0]), out);
+            let dst_ptr = (!self.wide_edges.calls.contains_key(&v))
+                .then(|| self.ensure_gpr_vreg(ValueId(raw_args[0]), out));
             let sub_abi = FunctionAbi {
                 args: callee.abi.args.iter().skip(1).copied().collect(),
                 ret: PassMode::Ignore,
@@ -145,7 +146,10 @@ impl<'a> IselCtx<'a> {
             let mut ret_vregs: Vec<VReg> = Vec::with_capacity(usize::from(gprs));
             for k in 0..usize::from(gprs) {
                 let pr = PReg::from_u8(WIDE_RET_REGS[k]);
-                let vr = self.alloc_vreg();
+                let vr = match self.wide_edges.calls.get(&v) {
+                    Some(regs) => regs[k],
+                    None => self.alloc_vreg(),
+                };
                 self.reg_hints.insert(vr, pr);
                 extra_rets.push((pr, Reg::Virt(vr)));
                 ret_vregs.push(vr);
@@ -163,6 +167,7 @@ impl<'a> IselCtx<'a> {
                 preserve_most: false,
                 extra_rets,
             });
+            let Some(dst_ptr) = dst_ptr else { return };
             for (k, rv) in ret_vregs.into_iter().enumerate() {
                 out.push(MInst::Store {
                     mem: MemOp::base_disp(Reg::Virt(dst_ptr), (k as i32) * 8),

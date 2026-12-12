@@ -1825,6 +1825,17 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                         let c_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, TyId(ckey.ty));
+                        // A niche may be written as u64 and inspected as usize
+                        // by drop glue. Forward the exact bits across integer
+                        // types, never through a pointer or a wider aggregate.
+                        if ckey.offset == norm_off && bits == 64 && c_bytes == 8 && !rec.is_pinned()
+                            && matches!(out.types.shape(ty), TypeShape::Int { .. })
+                            && matches!(out.types.shape(out.ty(cached.val)), TypeShape::Int { width, .. } if width.bits(64) == 64)
+                            && let Some(cval) = const_scalar_of(out, cached.val)
+                        {
+                            found_const = Some(cval);
+                            break;
+                        }
                         if ckey.offset == norm_off
                             && c_bytes == load_bytes
                             && c_bytes <= 4

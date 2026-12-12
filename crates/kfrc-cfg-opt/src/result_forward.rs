@@ -8,10 +8,14 @@
 
 use crate::forward::{CalleeProvider, compact_live_slots};
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
+use kfrc_cfg_ir::ir::BlockId;
 use kfrc_cfg_ir::ir::{
     BlockData, Function, Opcode, SlotId, Terminator, ValueId, decode_binop, inst_flags,
 };
 use kfrc_cfg_ir::pointer::scalar_const_u64;
+
+#[path = "checked_result.rs"]
+mod checked;
 
 struct Adapter {
     bytes: u32,
@@ -180,6 +184,8 @@ fn summarize(f: &Function) -> Option<Adapter> {
 }
 
 struct Site {
+    bb: BlockId,
+    producer: ValueId,
     src: ValueId,
     arg: ValueId,
     out: ValueId,
@@ -193,6 +199,7 @@ struct Site {
 
 fn site(
     f: &Function,
+    bb: BlockId,
     b: &BlockData,
     callees: &dyn CalleeProvider,
     addresses: &[u8],
@@ -323,6 +330,8 @@ fn site(
         return None;
     }
     Some(Site {
+        bb,
+        producer,
         src,
         arg,
         out,
@@ -336,7 +345,7 @@ fn site(
 }
 
 impl Site {
-    fn apply(self, f: &mut Function) {
+    fn apply(&self, f: &mut Function) {
         let alias = f.ptr_access_alias(self.src);
         let tag = f.inst_mut(self.tag);
         tag.a = self.src.0;
@@ -402,13 +411,15 @@ pub(super) fn run(f: &mut Function, callees: &dyn CalleeProvider) -> u32 {
     let sites: Vec<_> = f
         .blocks
         .iter()
-        .filter_map(|b| site(f, b, callees, &addresses, &incoming))
+        .enumerate()
+        .filter_map(|(i, b)| site(f, BlockId(i as u32), b, callees, &addresses, &incoming))
         .collect();
     let count = sites.len() as u32;
     if count != 0 {
-        for plan in sites {
+        for plan in &sites {
             plan.apply(f);
         }
+        checked::specialize(f, &sites, callees);
         f.slot_single_block_lifetime.clear();
         compact_live_slots(f);
         f.bump_mem_epoch();

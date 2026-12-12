@@ -20,6 +20,7 @@
 mod byte_demand;
 mod block_param_opt;
 mod cfg_simplify;
+mod join_snapshot;
 mod inline;
 mod path_mem;
 mod reduce;

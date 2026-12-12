@@ -377,6 +377,11 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
         }
 
         let mut threaded_any = false;
+        // The new output CFG may not have had its loop metadata rebuilt yet.
+        let allow_snapshot = !PassEnv::get().is_disabled("join_snapshot")
+            && dom.rpo.iter().all(|&bb| preds[bb.index()].iter().all(|p| {
+                !in_rpo[p.index()] || dom.rpo_pos[p.index()] < dom.rpo_pos[bb.index()]
+            }));
         for &join in &dom.rpo {
             if join == BlockId(0) {
                 continue;
@@ -385,12 +390,20 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             if blk.params.is_empty() {
                 continue;
             }
-            let live_insts: Vec<ValueId> = blk
+            let mut live_insts: Vec<ValueId> = blk
                 .insts
                 .iter()
                 .copied()
                 .filter(|&v| !func.inst(v).is_dead())
                 .collect();
+            let snapshot = if allow_snapshot {
+                join_snapshot::Snapshot::plan(func, join, &live_insts, &preds, &use_blocks)
+            } else {
+                None
+            };
+            if let Some(plan) = &snapshot {
+                live_insts.retain(|&v| plan.retains(v));
+            }
             if live_insts.len() > 4 {
                 continue;
             }
@@ -657,6 +670,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 continue;
             }
 
+            if let Some(plan) = snapshot {
+                plan.commit(func, join, dom.idom[join.index()]);
+            }
             if !hoist_literals.is_empty() {
                 func.blocks[join.index()].insts.retain(|v| !hoist_literals.contains(v));
                 func.blocks[dom.idom[join.index()].index()].insts.extend(hoist_literals);

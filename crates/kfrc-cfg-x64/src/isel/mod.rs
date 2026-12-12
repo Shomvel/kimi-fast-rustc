@@ -57,6 +57,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         cur_block_is_cold: false,
         const_div_cache: HashMap::default(),
         wide_sret_slot: None,
+        wide_edges: Default::default(),
     };
 
     if isel.has_simd {
@@ -285,6 +286,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         }
     }
 
+    isel.prepare_wide_edges(&rpo);
     let mut ordered_blocks: Vec<BlockId> = Vec::with_capacity(rpo.len());
     // ABI parameter binding belongs to entry, even for a cold function.
     if let Some((&entry, rest)) = rpo.split_first() {
@@ -391,6 +393,7 @@ mod slots;
 mod terminator;
 mod switch;
 mod value_switch;
+mod wide_edges;
 
 use self::slots::*;
 
@@ -419,6 +422,7 @@ struct IselCtx<'a> {
     const_div_cache: HashMap<(VReg, u64, u8), VReg>,
     /// Pillar 2 `WideMultiRegReturn`: callee-local `(rbp_neg_offset, gprs)` replacing `sret` param 0.
     wide_sret_slot: Option<(i32, u8)>,
+    wide_edges: wide_edges::WideEdges,
 }
 
 fn binop_to_cc(op: BinaryOp, signed: bool) -> Option<CondCode> {
