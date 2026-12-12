@@ -1,5 +1,5 @@
 //! Run the same stock-rustc caller against the two humantime 2.4.0 builds.
-//! Include errors and fractional/overflow paths absent from the timing loop.
+//! Include timestamp errors and fractional/overflow paths absent from the timing loop.
 use std::ffi::c_void;
 use std::io::{self, Write};
 
@@ -17,15 +17,49 @@ fn main() {
     assert_ne!(page as isize, -1);
     assert_eq!(unsafe { mprotect(page.add(PAGE), PAGE, 0) }, 0);
     let mut out = io::BufWriter::new(io::stdout().lock());
-    let mut check = |input: &str| {
+    let mut check = |input: &str, timestamp: bool| {
         assert!(input.len() <= PAGE);
         let s = unsafe {
             let start = page.add(PAGE - input.len());
             std::ptr::copy_nonoverlapping(input.as_ptr(), start, input.len());
             std::str::from_utf8_unchecked(std::slice::from_raw_parts(start, input.len()))
         };
-        writeln!(out, "{s:?} {:?}", humantime::parse_duration(s)).unwrap();
+        if timestamp {
+            let strict = humantime::parse_rfc3339(s);
+            let weak = humantime::parse_rfc3339_weak(s);
+            writeln!(out, "{s:?} {strict:?} {weak:?}").unwrap();
+        } else {
+            writeln!(out, "{s:?} {:?}", humantime::parse_duration(s)).unwrap();
+        }
     };
+    for stamp in [
+        "2000-02-29T23:59:59.123456789Z",
+        "1970-01-01 00:00:00",
+        "9999-12-31T23:59:59Z",
+    ] {
+        for i in 0..stamp.len() {
+            check(&stamp[..i], true);
+            for c in (0u8..=127).map(char::from).chain(['é', '１', '🕛']) {
+                let mut s = stamp.to_owned();
+                s.replace_range(i..=i, &c.to_string());
+                check(&s, true);
+            }
+        }
+        check(stamp, true);
+    }
+    for start in [0, 2, 5, 8, 11, 14, 17] {
+        for n in 0..100 {
+            let mut s = "2000-02-29T23:59:59Z".to_owned();
+            s.replace_range(start..start + 2, &format!("{n:02}"));
+            check(&s, true);
+        }
+    }
+    for date in ["1969-12-31", "1900-02-29", "2100-02-29", "2400-02-29"] {
+        for time in ["23:59:60Z", "12:00:00.0000000001Z", "00:00:00+00:00"] {
+            check(&format!("{date}T{time}"), true);
+        }
+    }
+    let mut check = |s: &str| check(s, false);
     for unit in [
         "nanos",
         "nsec",

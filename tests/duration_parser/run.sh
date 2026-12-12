@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux x86-64. Pass the rlibs built for the parity suite's duration driver.
+# Linux x86-64. Pass the rlibs built for the parity suite's humantime driver.
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)

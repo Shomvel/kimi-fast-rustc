@@ -408,8 +408,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 continue;
             }
             // Bypassing the join must preserve dominance for values used beyond it.
-            // Operand-free scalar literals can move to its immediate dominator once
+            // Scalar literals and fieldless variants can move to its immediate dominator once
             // we know an edge will thread. Other escaping instructions block threading.
+            let fieldless = |rec: InstRec| rec.op == Opcode::MakeVariant && rec.b == 0;
             let mut hoist_literals = Vec::new();
             let blocked = live_insts.iter().any(|&v| {
                 let external = use_blocks.get(&v).is_some_and(|uses| uses.iter().any(|&b| b != join));
@@ -419,7 +420,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     return false;
                 }
                 let rec = func.inst(v);
-                if rec.op == Opcode::Const && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_)) {
+                if fieldless(rec)
+                    || rec.op == Opcode::Const && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_))
+                {
                     hoist_literals.push(v);
                     false
                 } else {
@@ -446,10 +449,11 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 Terminator::Switch { discriminant, .. } => *discriminant,
                 _ => continue,
             };
-            // Ensure every non-Const instruction in `join` is pure and part of the test chain.
+            // Pinned instructions cannot move, even if they have no operands.
             if live_insts.iter().any(|&v| {
-                func.inst(v).is_pinned() || !matches!(
-                    func.inst(v).op,
+                let rec = func.inst(v);
+                rec.is_pinned() || !fieldless(rec) && !matches!(
+                    rec.op,
                     Opcode::Const | Opcode::Copy | Opcode::Cast | Opcode::Discriminant | Opcode::BinOp
                 )
             }) {
@@ -1708,6 +1712,9 @@ mod thread_tests {
         let mut types = RecordedTypes::new();
         let word = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false },
             Some(SizeAlign { size: 8, align: 8 }));
+        let err = types.intern(TypeShape::Adt { name: "Error".into() },
+            Some(SizeAlign { size: 8, align: 8 }));
+        types.record_semantic_enum(err, vec![0, 17]);
         let mut f = Function::new("two_edges", FunctionAbi {
             args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
         }, word, types);
@@ -1733,18 +1740,24 @@ mod thread_tests {
         }
         let a = literal(&mut f, join, 1097);
         let b = literal(&mut f, join, 1100);
+        let error = f.append_inst(join, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0),
+            err, ValueFact::Unknown);
         let first = edge(&mut f, end, &[a]);
         let second = edge(&mut f, end, &[b]);
         f.set_term(join, Terminator::Branch { cond: flag, then_target: first, else_target: second });
         let total = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, phi.0, a.0),
             word, ValueFact::Unknown);
-        f.set_term(end, Terminator::Return(Some(total)));
+        let tag = f.append_inst(end, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, error.0, 0),
+            word, ValueFact::Unknown);
+        let result = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, total.0, tag.0),
+            word, ValueFact::Unknown);
+        f.set_term(end, Terminator::Return(Some(result)));
 
         thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());
         f.recompute_uses();
         kfrc_cfg_ir::verify::verify_function(&f).unwrap();
         assert!(!f.compute_rpo().contains(&join));
-        for (input, expected) in [(1, 2194), (0, 2197)] {
+        for (input, expected) in [(1, 2211), (0, 2214)] {
             assert_eq!(eval_function(&f, &[EvalValue::Scalar(input)], &Default::default())
                 .unwrap().value, EvalValue::Scalar(expected));
         }

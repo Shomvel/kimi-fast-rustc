@@ -175,6 +175,29 @@ impl PathFacts {
         false
     }
 
+    /// Bound a new unsigned subtraction under a dominating guard. Check the
+    /// total offset against the original base, including a shared earlier
+    /// subtraction, without changing facts on either of those definitions.
+    pub(super) fn sub_range(&self, f: &Function, lhs: ValueId, rhs: ValueId) -> Option<ValueFact> {
+        let mut offset = const_scalar_of(f, rhs)?;
+        let mut base = lhs;
+        let r = f.inst(lhs);
+        if r.op == Opcode::BinOp && !r.is_signed()
+            && matches!(decode_binop(r.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+        {
+            offset = offset.checked_add(const_scalar_of(f, ValueId(r.b))?)?;
+            base = ValueId(r.a);
+        }
+        let ValueFact::UnsignedRange { min, max } = f.fact(base) else { return None };
+        if max == u64::MAX || !self.proves_u_ge_const(f, base, offset) {
+            return None;
+        }
+        Some(ValueFact::UnsignedRange {
+            min: min.saturating_sub(offset),
+            max: max.checked_sub(offset)?,
+        })
+    }
+
     pub(super) fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
         if matches!(out.types.shape(out.ty(v)), TypeShape::Float { .. }) {
             return None;

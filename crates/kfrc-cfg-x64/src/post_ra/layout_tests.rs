@@ -65,6 +65,25 @@ fn cmp() -> MInst {
 }
 
 #[test]
+fn split_fallthrough_skips_the_trampoline_after_allocation() {
+    let mut m = machine(vec![
+        bb(0, 0, vec![cmp(), je(1)]),
+        bb(10, 0, vec![j(2)]),
+        bb(1, 0, vec![mov(PReg::Rax, 22), ret()]),
+        bb(2, 0, vec![mov(PReg::Rax, 33), ret()]),
+    ]);
+    super::post_alloc_cfg_cleanup(&mut m);
+    assert!(m.blocks.iter().all(|b| b.label != 10));
+    assert!(matches!(
+        m.blocks[0].insts.as_slice(),
+        [MInst::CmpRI { .. }, MInst::Jcc { cc: CondCode::Ne, target: 2 }, ..]
+    ));
+    for (input, expected) in [(0, 22), (1, 33)] {
+        assert_eq!(crate::eval::eval_machine(&m, &[input]).unwrap().0, expected);
+    }
+}
+
+#[test]
 fn placed_diamond_preserves_both_edges_and_live_flags() {
     let mut m = machine(vec![
         bb(9, 0, vec![cmp(), je(8)]),

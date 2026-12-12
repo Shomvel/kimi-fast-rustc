@@ -1512,6 +1512,15 @@ pub(super) fn reduce_single_inst(
                 cb.0,
             );
             nrec.flags = rec.flags;
+            let fact = if final_op == BinaryOp::Sub && !rec.is_signed()
+                && fact == ValueFact::Unknown
+                && matches!(out.types.shape(ty), TypeShape::Int { signed: false, .. })
+                && is_int_64
+            {
+                path_facts.sub_range(out, ca, cb).unwrap_or(fact)
+            } else {
+                fact
+            };
             if nrec.is_pinned() {
                 out.append_inst(bb, nrec, ty, fact)
             } else {

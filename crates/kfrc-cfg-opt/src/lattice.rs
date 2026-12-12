@@ -1105,6 +1105,13 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 vals[rec.b as usize]
             } else if c.as_const().is_some() {
                 vals[rec.a as usize]
+            } else if matches!(func.types.shape(func.ty(v)), TypeShape::Int { signed: false, .. })
+                && let Some((x, bounded)) = assumed_integer_range(func, ValueId(rec.aux), vals)
+                && x.0 == rec.a
+            {
+                // select(x < limit, x, fallback): only this use of x is
+                // constrained by the comparison. The fallback still joins.
+                bounded.join(vals[rec.b as usize])
             } else {
                 vals[rec.a as usize].join(vals[rec.b as usize])
             }

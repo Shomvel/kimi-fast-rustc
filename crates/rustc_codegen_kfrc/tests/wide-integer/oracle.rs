@@ -24,12 +24,62 @@ fn guard<const LO: u128, const HI: u128>(x: u128) -> u8 {
         ) << 1)
 }
 
+// Check the reciprocal quotient and the remainder reconstructed from it
+// against division by an opaque runtime value. Hit both sides of exact
+// multiples, including the last multiple representable at each width.
+macro_rules! check_division {
+    ($name:ident, $ty:ty) => {
+        #[inline(never)]
+        fn $name<const D: $ty>(x: $ty) {
+            let d = black_box(D);
+            let multiple = <$ty>::MAX / D * D;
+            for n in [0, D - 1, D, D + 1, multiple - 1, multiple, multiple + 1, <$ty>::MAX, x] {
+                let n = black_box(n);
+                assert!(n / D == n / d && n % D == n % d);
+            }
+        }
+    };
+}
+check_division!(check_u32, u32);
+check_division!(check_u64, u64);
+
+#[inline(never)]
+fn guarded(x: u64, fallback: u64) -> (u64, u64, u64) {
+    let bounded = if x < 10000 { x } else { 37 };
+    let mixed = if x < 10000 { x } else { fallback };
+    let prior = bounded.wrapping_sub(1);
+    let q = if bounded >= 1970 {
+        prior.wrapping_sub(1900) / 100
+    } else {
+        prior / 100
+    };
+    (q, bounded % 400, mixed / 100)
+}
+
 fn main() {
     let edges = [0, 1, u64::MAX, 1 << 63, (1 << 63) - 1, 1 << 32];
     let mut state = 1u64;
     let mut digest = 0u64;
     for j in 0..100_000 {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        if j < 10002 {
+            let x = j as u64;
+            let n = if x < 10000 { x } else { 37 };
+            let base = if n >= 1970 { 1901 } else { 1 };
+            let mixed = if x < 10000 { x } else { state };
+            let (q, r, other) = guarded(black_box(x), black_box(state));
+            assert!(q == n.wrapping_sub(base) / black_box(100));
+            assert!(r == n % black_box(400) && other == mixed / black_box(100));
+        }
+        if j < 4096 {
+            check_u32::<14>(state as u32);
+            check_u32::<38>(state as u32);
+            check_u32::<{ 7 << 28 }>(state as u32);
+            check_u64::<42>(state);
+            check_u64::<100>(state);
+            check_u64::<400>(state);
+            check_u64::<{ 7 << 59 }>(state);
+        }
         let a = if j < 216 { edges[j % 6] } else { state };
         let b = if j < 216 {
             edges[(j / 6) % 6]
