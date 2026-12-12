@@ -161,6 +161,36 @@ pub struct InlineSiteContext<'a> {
     pub pruned_residual_preview: Option<(u32, u32)>,
 }
 
+/// A fixed-size mutable slice of caller scratch can expose both the
+/// producer's stores and the returned slice metadata. This only prices the
+/// opportunity; ordinary forwarding and DSE must still prove each removal.
+fn scratch_slice_credit(ctx: &InlineSiteContext<'_>) -> u32 {
+    use kfrc_body::{Mutability, TypeShape};
+    use kfrc_cfg_ir::pointer::{scalar_const_u64, trace_slot_offset};
+
+    let f = ctx.caller;
+    let callee = ctx.callee_fn;
+    let mutable_slice = |f: &Function, ty| {
+        matches!(f.types.shape(ty), TypeShape::Reference { mutability: Mutability::Mut, pointee }
+            if matches!(f.types.shape(*pointee), TypeShape::Slice { .. }))
+    };
+    if !mutable_slice(callee, callee.return_ty) || !ctx.args.iter().any(|&v| {
+        let r = f.inst(v);
+        r.op == Opcode::MakeSlice && mutable_slice(f, f.ty(v))
+            && scalar_const_u64(f, ValueId(r.b)).is_some_and(|len| len > 0)
+            && trace_slot_offset(f, ValueId(r.a)).is_some_and(|(s, _)| {
+                let slot = &f.slots[s.index()];
+                !slot.is_indirect_ret && slot.size <= 16
+            })
+    }) {
+        return 0;
+    }
+    callee.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| {
+        let r = callee.inst(v);
+        !r.is_dead() && r.op == Opcode::Store
+    }).take(12).count() as u32
+}
+
 /// Shape accepted by the nested inliner, before checking the actual call's ABI
 /// and other hard guardrails.
 pub(crate) fn tiny_nested_leaf(s: &FunctionSummary, always_inline: bool) -> bool {
@@ -988,6 +1018,11 @@ impl InlinePolicy {
         let heat = if in_rare_arm { 0.25 } else if in_loop { 1.0 }
             else if inherited_hot { 0.75 } else { 0.5 };
         benefit += heat * f64::from(cycles_saved.saturating_sub(boundary_instructions)) + sret_bonus;
+        if inherited_hot && !summary.has_loops && summary.slot_count == 0
+            && !summary.no_write && ctx.arg_const_mask != 0 && ctx.repeat_count == 0
+        {
+            benefit += f64::from(scratch_slice_credit(ctx));
+        }
         if loop_fusion {
             benefit += f64::from(savings.min(24)) * 0.5;
         }

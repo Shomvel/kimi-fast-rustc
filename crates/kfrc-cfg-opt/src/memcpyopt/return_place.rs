@@ -27,6 +27,21 @@ pub(crate) fn forward_final_return(f: &mut Function) -> bool {
     })
 }
 
+// A by-value ABI pair is already captured at function entry. In particular
+// the unchanged input slice on a fallback path needs no staging copy.
+fn pair_snapshot(f: &Function, value: ValueId) -> bool {
+    use kfrc_body::PassMode;
+    let r = f.inst(value);
+    match r.op {
+        Opcode::PackWords | Opcode::Const => true,
+        Opcode::Param => matches!(
+            f.abi.args.get(r.aux as usize),
+            Some(PassMode::Pair | PassMode::ScalarPair(_))
+        ),
+        _ => false,
+    }
+}
+
 fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: bool) -> bool {
     let si = slot.index();
 
@@ -104,8 +119,7 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
                 let off = offset(ValueId(r.a)).unwrap() + u64::from(r.aux);
                 // After ABI lowering a scalar pair is an SSA snapshot, just
                 // like a vector. Neither word is read from the slot at commit.
-                let pair = lowered && sa.size == 16
-                    && matches!(f.inst(ValueId(r.b)).op, Opcode::PackWords | Opcode::Const);
+                let pair = lowered && sa.size == 16 && pair_snapshot(f, ValueId(r.b));
                 if !(matches!(sa.size, 1 | 2 | 4 | 8) || pair
                     || f.vec_width_bits(f.ty(ValueId(r.b))).is_some()
                         && matches!(sa.size, 16 | 32 | 64))
@@ -377,6 +391,39 @@ mod tests {
             !forward_return_stores(&mut escaped),
             "a projected scratch address escapes"
         );
+    }
+
+    #[test]
+    fn incoming_pair_can_fill_a_projected_return_field() {
+        let Fixture { mut f, build, field, .. } = sized_fixture(24);
+        let pair = f.types.intern(
+            TypeShape::Adt { name: "Pair".into() },
+            Some(SizeAlign { size: 16, align: 8 }),
+        );
+        f.abi.args.push(PassMode::Pair);
+        let input = f.add_param(pair, ValueFact::Unknown, 0);
+        f.append_inst(
+            build,
+            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, field.0, input.0),
+            pair,
+            ValueFact::Unknown,
+        );
+        let mut indirect = f.clone();
+        indirect.abi.args[1] = PassMode::Indirect;
+        assert!(!forward_final_return(&mut indirect));
+        assert!(!forward_return_stores(&mut f));
+
+        let eval = |f: &Function| {
+            let mut mem = Memory::new();
+            let p = mem.alloc(24, 8);
+            mem.write_u64(p, 0).unwrap();
+            let args = [EvalValue::Scalar(p), EvalValue::Scalar128((17 << 64) | 9)];
+            eval_function_with_memory(f, &args, &HashMap::default(), &mut mem).unwrap();
+            [0, 8, 16].map(|off| mem.read_u64(p + off).unwrap())
+        };
+        assert_eq!(eval(&f), [24, 9, 17]);
+        assert!(forward_final_return(&mut f));
+        assert_eq!(eval(&f), [24, 9, 17]);
     }
 
     #[test]

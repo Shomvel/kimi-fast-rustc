@@ -480,6 +480,22 @@ pub(super) fn reduce_single_inst(
                 return emit_const_scalar(out, bb, res, ty, gvn);
             }
 
+            // Inlined option tests can compare a constructed niche word
+            // directly with integer zero, without a Discriminant instruction.
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                for (value, zero) in [(l, r), (r, l)] {
+                    let ctor = out.inst(value);
+                    if ctor.op == Opcode::MakeVariant
+                        && const_scalar_of(out, zero) == Some(0)
+                        && matches!(out.scalar_int_info(out.ty(zero)), Some((64, _)))
+                        && excludes_zero_word(out, out.ty(value), ctor.aux)
+                    {
+                        stats.constants_folded += 1;
+                        return emit_const_scalar(out, bb, u64::from(op == BinaryOp::Ne), ty, gvn);
+                    }
+                }
+            }
+
             // Test the selected arm's zero-ness without materializing its payload.
             if let Some((bits, _)) = int_info && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                 let mask = u64::MAX >> (64 - bits);

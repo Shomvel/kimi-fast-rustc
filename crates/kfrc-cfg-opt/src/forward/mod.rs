@@ -24,6 +24,7 @@ mod join_snapshot;
 mod inline;
 mod path_mem;
 mod reduce;
+mod repeated_guard;
 mod sroa;
 
 pub use self::cfg_simplify::{cleanup_layout_cfg, merge_linear_blocks};
@@ -1313,6 +1314,8 @@ pub fn fused_forward_reduce(
     chk(&out, "thread_empty_branch");
     thread_variant_branch_blocks(&mut out, &mut stats);
     chk(&out, "thread_variant_branch");
+    repeated_guard::thread(&mut out, &mut stats);
+    chk(&out, "thread_repeated_guard");
 
     // 5.5. Narrow discriminant-only enum BlockParams (drops dead `Result::Err`/`Option::Some`
     //      payloads in `.is_ok()`/`.is_some()`) and fold constant-arg join comparisons (`Ordering`).

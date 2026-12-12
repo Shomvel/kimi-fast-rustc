@@ -1180,6 +1180,20 @@ pub fn merge_linear_blocks(func: &mut Function) {
 }
 
 
+/// An untagged constructor cannot have an all-zero representation when
+/// that exact word encodes another variant. This is a layout property,
+/// independent of the enum's *source* discriminant or the payload's IR type.
+pub(super) fn excludes_zero_word(f: &Function, ty: TyId, variant: u32) -> bool {
+    let Some(layout) = f.types.enum_layout(ty) else { return false };
+    let kfrc_body::TagEncoding::Niche {
+        untagged_variant, niche_variants, niche_start: 0
+    } = &layout.encoding else { return false };
+    let word = |ty| f.types.size_align(ty).is_some_and(|sa| sa.size == 8);
+    variant == *untagged_variant && !niche_variants.contains(untagged_variant)
+        && !niche_variants.is_empty() && word(ty)
+        && layout.tag.is_some_and(|t| t.offset == 0 && word(t.ty))
+}
+
 // A zero niche cannot supply a reference for an unconditional non-ZST
 // read. Inspect only the first two instructions: even a branch, a trap,
 // or a call before the read would invalidate this proof.
@@ -1202,18 +1216,11 @@ fn reads_absent_reference(f: &Function, target: JumpTarget) -> bool {
     {
         return false;
     }
-    let ty = f.ty(param);
-    let Some(layout) = f.types.enum_layout(ty) else { return false };
-    let kfrc_body::TagEncoding::Niche {
-        untagged_variant, niche_variants, niche_start: 0
-    } = &layout.encoding else { return false };
     let TypeShape::Reference { pointee, .. } = *f.types.shape(f.ty(field)) else {
         return false;
     };
-    let word = |ty| f.types.size_align(ty).is_some_and(|sa| sa.size == 8);
-    r.aux == *untagged_variant && !niche_variants.contains(untagged_variant)
-        && !niche_variants.is_empty() && word(ty) && word(f.ty(field))
-        && layout.tag.is_some_and(|t| t.offset == 0 && word(t.ty))
+    excludes_zero_word(f, f.ty(param), r.aux)
+        && f.types.size_align(f.ty(field)).is_some_and(|sa| sa.size == 8)
         && pointee == f.ty(read)
         && f.types.size_align(pointee).is_some_and(|sa| sa.size > 0)
 }
@@ -1779,6 +1786,8 @@ mod thread_tests {
             word, ValueFact::Unknown);
         let target = JumpTarget { block: join, args: f.push_edge_args(&[zero]) };
         assert!(reads_absent_reference(&f, target));
+        assert!(excludes_zero_word(&f, option, 1));
+        assert!(!excludes_zero_word(&f, option, 0));
         let mut pinned = f.clone();
         pinned.inst_mut(read).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
         assert!(!reads_absent_reference(&pinned, target));
@@ -1789,6 +1798,7 @@ mod thread_tests {
             untagged_variant: 1, niche_variants: 0..=0, niche_start: 1,
         };
         assert!(!reads_absent_reference(&f, target));
+        assert!(!excludes_zero_word(&f, option, 1));
     }
 
     #[test]
