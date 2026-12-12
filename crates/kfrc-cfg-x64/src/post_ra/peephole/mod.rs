@@ -31,6 +31,30 @@ mod tests {
     use crate::mir::{MBlock, MFunc, MemOp};
 
     #[test]
+    fn overwrites_preserve_address_inputs_and_zero_extension() {
+        let dst = Reg::Phys(PReg::Rbx);
+        let base = Reg::Phys(PReg::Rdi);
+        let imm = MInst::MovImm { dst, imm: 4 };
+        let addr = |base, index| MInst::Lea {
+            dst,
+            mem: MemOp { base, index, disp: 8 },
+        };
+        let last = addr(base, None);
+        let mut chain = vec![imm.clone(), MInst::MovImm { dst, imm: 2 }, last.clone()];
+        combine::run_combine_pass(&mut chain, false, None);
+        assert_eq!(chain, [last]);
+        for read in [
+            addr(dst, None),
+            addr(base, Some((dst, 4))),
+            MInst::Mov32 { dst, src: dst },
+        ] {
+            let mut pair = vec![imm.clone(), read.clone()];
+            combine::run_combine_pass(&mut pair, false, None);
+            assert_eq!(pair, [imm.clone(), read]);
+        }
+    }
+
+    #[test]
     fn peephole_store4_load4_preserves_zero_extension() {
         // Store low 32 bits of `rdi` (whose upper 32 bits are non-zero!) to `[rbp - 8]`,
         // then load 4 bytes into `rax` (or back into `rdi`) — MUST zero-extend via `Mov32`!

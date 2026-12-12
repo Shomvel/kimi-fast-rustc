@@ -20,8 +20,14 @@ mod checked;
 struct Adapter {
     bytes: u32,
     tag: u64,
+    payload: Option<Payload>,
+}
+
+enum Payload {
     // Load in the adapter. Its type must agree with the caller's read.
-    payload: Option<ValueId>,
+    Field(ValueId),
+    // A scalarized aggregate copied as consecutive unsigned words.
+    Words(u8),
 }
 
 fn word(f: &Function, v: ValueId) -> bool {
@@ -166,6 +172,16 @@ fn staged_payload(
     Some(load)
 }
 
+fn word_field(f: &Function, base: ValueId, field: ValueId, count: u8) -> bool {
+    let r = f.inst(field);
+    r.op == Opcode::FieldAddr
+        && !r.is_pinned()
+        && r.a == base.0
+        && r.aux == 8
+        && matches!(*f.types.shape(f.ty(field)), TypeShape::PlaceAddress { pointee }
+            if f.types.size_align(pointee).is_some_and(|l| l.size == u64::from(count) * 8 && l.align <= 8))
+}
+
 fn summarize(f: &Function) -> Option<Adapter> {
     let &[out, input] = f.param_values.as_slice() else {
         return None;
@@ -189,7 +205,7 @@ fn summarize(f: &Function) -> Option<Adapter> {
     }
     let layout = f.types.size_align(result)?;
     let bytes = u32::try_from(layout.size).ok()?;
-    if f.types.size_align(flow)? != layout || !(24..=64).contains(&bytes) || bytes % 8 != 0 {
+    if f.types.size_align(flow)? != layout || bytes < 24 || bytes % 8 != 0 {
         return None;
     }
 
@@ -221,7 +237,7 @@ fn summarize(f: &Function) -> Option<Adapter> {
         return Some(Adapter {
             bytes,
             tag: key,
-            payload: Some(load),
+            payload: Some(Payload::Field(load)),
         });
     }
     let (payload, constant, store) = match *short.insts.as_slice() {
@@ -231,12 +247,41 @@ fn summarize(f: &Function) -> Option<Adapter> {
                 && payload_load(f, tmp, field, load)
                 && stores(f, write, out, 8, load) =>
         {
-            (Some(load), c, s)
+            (Some(Payload::Field(load)), c, s)
+        }
+        [field, ref middle @ .., s] if middle.len() >= 5 && middle.len() % 2 == 1 => {
+            let n = middle.len() / 2;
+            let count = u8::try_from(n).ok()?;
+            if count == u8::MAX || n >= bytes as usize / 8 || !word_field(f, tmp, field, count) {
+                return None;
+            }
+            for (i, &load) in middle[..n].iter().enumerate() {
+                let offset = i as u32 * 8;
+                if !loads(f, load, field, offset)
+                    || !stores(f, middle[n + 1 + i], out, offset + 8, load)
+                {
+                    return None;
+                }
+            }
+            (Some(Payload::Words(count)), middle[n], s)
         }
         _ => return None,
     };
     if literal(f, constant)? != key || !stores(f, store, out, 0, constant) {
         return None;
+    }
+    // Above the scalar expansion threshold, the residual is normally a
+    // single transfer. Its exact extent is the proof, independent of how
+    // many machine words the eventual copy will use.
+    if let &[send] = full.insts.as_slice() {
+        if copy(f, send, bytes)? != (out, tmp) {
+            return None;
+        }
+        return Some(Adapter {
+            bytes,
+            tag: key,
+            payload,
+        });
     }
     let words = bytes as usize / 8;
     if full.insts.len() != 2 * words {
@@ -256,6 +301,11 @@ fn summarize(f: &Function) -> Option<Adapter> {
     })
 }
 
+enum Reads {
+    Field(ValueId, ValueId),
+    Words(ValueId, Vec<ValueId>),
+}
+
 struct Site {
     bb: BlockId,
     producer: ValueId,
@@ -266,7 +316,7 @@ struct Site {
     call: ValueId,
     end: ValueId,
     tag: ValueId,
-    payload: Option<(ValueId, ValueId)>,
+    payload: Option<Reads>,
     residual: ValueId,
 }
 
@@ -394,22 +444,43 @@ fn site(
         if incoming[else_target.block.index()] != 1 {
             return None;
         }
-        let &[field, load, ..] = short.insts.as_slice() else {
-            return None;
-        };
-        if f.inst(field).uses != 1 || !payload_load(f, out, field, load) {
-            return None;
-        }
-        if word(body, read) {
-            if !word(f, load) {
-                return None;
+        let (&field, rest) = short.insts.split_first()?;
+        let mut reads = rest
+            .iter()
+            .copied()
+            .filter(|&v| f.inst(v).op != Opcode::Const);
+        match read {
+            Payload::Field(read) => {
+                let load = reads.next()?;
+                if f.inst(field).uses != 1 || !payload_load(f, out, field, load) {
+                    return None;
+                }
+                if word(body, read) {
+                    if !word(f, load) {
+                        return None;
+                    }
+                } else if f.types.shape(f.ty(load)) != body.types.shape(body.ty(read))
+                    || f.types.size_align(f.ty(load)) != body.types.size_align(body.ty(read))
+                {
+                    return None;
+                }
+                Some(Reads::Field(field, load))
             }
-        } else if f.types.shape(f.ty(load)) != body.types.shape(body.ty(read))
-            || f.types.size_align(f.ty(load)) != body.types.size_align(body.ty(read))
-        {
-            return None;
+            Payload::Words(count) => {
+                if f.inst(field).uses != count || !word_field(f, out, field, count) {
+                    return None;
+                }
+                let mut words = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let v = reads.next()?;
+                    if !loads(f, v, field, u32::from(i) * 8) {
+                        return None;
+                    }
+                    words.push(v);
+                }
+                Some(Reads::Words(field, words))
+            }
         }
-        Some((field, load))
     } else {
         None
     };
@@ -444,7 +515,15 @@ impl Site {
         let tag = f.inst_mut(self.tag);
         tag.a = self.src.0;
         tag.alias = alias;
-        if let Some((field, load)) = self.payload {
+        if let Some(Reads::Words(field, words)) = &self.payload {
+            f.inst_mut(*field).mark_dead();
+            for &v in words {
+                let r = f.inst_mut(v);
+                r.a = self.src.0;
+                r.aux += 8;
+                r.alias = alias;
+            }
+        } else if let Some(Reads::Field(field, load)) = self.payload {
             if word(f, load) {
                 f.inst_mut(field).mark_dead();
                 let r = f.inst_mut(load);
@@ -486,7 +565,7 @@ pub(super) fn run(f: &mut Function, callees: &dyn CalleeProvider) -> u32 {
     if !f
         .slots
         .iter()
-        .any(|s| (24..=64).contains(&s.size) && f.types.semantic().result_err(s.ty).is_some())
+        .any(|s| s.size >= 24 && f.types.semantic().result_err(s.ty).is_some())
     {
         return 0;
     }

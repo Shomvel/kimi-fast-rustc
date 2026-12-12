@@ -37,12 +37,17 @@ fn fixture(payload: bool) -> (Function, Provider) {
 }
 
 fn build(payload: bool, staged: bool) -> (Function, Provider) {
+    build_sized(payload, staged, 32)
+}
+
+fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) {
     let mut types = RecordedTypes::new();
     let word = types.intern_shape(TypeShape::Int {
         width: IntegerWidth::W64,
         signed: false,
     });
-    let data_ty = if staged {
+    let split_words = payload && !staged && bytes > 64;
+    let data_ty = if staged || split_words {
         types.intern(
             TypeShape::Adt {
                 name: "nested".into(),
@@ -54,7 +59,10 @@ fn build(payload: bool, staged: bool) -> (Function, Provider) {
     };
     let field_ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: data_ty });
     let unit = types.intern_shape(TypeShape::Unit);
-    let layout = Some(SizeAlign { size: 32, align: 8 });
+    let layout = Some(SizeAlign {
+        size: u64::from(bytes),
+        align: 8,
+    });
     let result = types.intern(
         TypeShape::Adt {
             name: "input".into(),
@@ -94,7 +102,7 @@ fn build(payload: bool, staged: bool) -> (Function, Provider) {
     let addr = |f: &mut Function, block, ty, ptr| {
         let id = f.add_slot(StackSlotDecl {
             ty,
-            size: 32,
+            size: bytes,
             align: 8,
             alias: AliasDomain::local(f.slots.len() as u32),
             is_indirect_ret: false,
@@ -112,7 +120,7 @@ fn build(payload: bool, staged: bool) -> (Function, Provider) {
     };
     let branch = |f: &mut Function, entry, base: ValueId| {
         let tag = emit(f, entry, word, Opcode::Load, 0, base.0, 0);
-        let k = constant(f, entry, 91);
+        let k = constant(f, entry, 95);
         let cond = f.append_inst(
             entry,
             InstRec::binop(BinaryOp::Ne, false, tag.0, k.0),
@@ -128,18 +136,26 @@ fn build(payload: bool, staged: bool) -> (Function, Provider) {
             },
         );
     };
-    let read = |f: &mut Function, base: ValueId| {
+    let read = |f: &mut Function, base: ValueId, caller: bool| {
         let field = emit(f, ok, field_ptr, Opcode::FieldAddr, 8, base.0, 0);
-        emit(f, ok, data_ty, Opcode::Load, 0, field.0, 0)
+        if split_words {
+            if caller {
+                constant(f, ok, 16);
+            }
+            emit(f, ok, word, Opcode::Load, 0, field.0, 0);
+            emit(f, ok, word, Opcode::Load, 8, field.0, 0)
+        } else {
+            emit(f, ok, data_ty, Opcode::Load, 0, field.0, 0)
+        }
     };
 
-    let out = helper.add_param(output, ValueFact::Unknown, 32);
-    let arg = helper.add_param(input, ValueFact::Unknown, 32);
+    let out = helper.add_param(output, ValueFact::Unknown, bytes);
+    let arg = helper.add_param(input, ValueFact::Unknown, bytes);
     let tmp = addr(&mut helper, entry, result, input);
-    let size = constant(&mut helper, entry, 32);
+    let size = constant(&mut helper, entry, u128::from(bytes));
     transfer(&mut helper, entry, tmp, arg, size);
     branch(&mut helper, entry, arg);
-    let data = payload.then(|| read(&mut helper, tmp));
+    let data = payload.then(|| read(&mut helper, tmp, false));
     if staged {
         let stage = addr(&mut helper, ok, flow, output);
         let slot = helper.inst(stage).aux;
@@ -154,14 +170,23 @@ fn build(payload: bool, staged: bool) -> (Function, Provider) {
             field.0,
             data.unwrap().0,
         );
-        let tag = constant(&mut helper, ok, 91);
+        let tag = constant(&mut helper, ok, 95);
         emit(&mut helper, ok, unit, Opcode::Store, 0, stage.0, tag.0);
         let save = emit(&mut helper, err, output, Opcode::SlotAddr, slot, 0, 0);
         transfer(&mut helper, err, save, tmp, size);
         let send = emit(&mut helper, join, output, Opcode::SlotAddr, slot, 0, 0);
         transfer(&mut helper, join, out, send, size);
+    } else if bytes > 64 {
+        let tag = constant(&mut helper, ok, 95);
+        if let Some(high) = data {
+            let low = helper.blocks[ok.index()].insts[1];
+            emit(&mut helper, ok, unit, Opcode::Store, 8, out.0, low.0);
+            emit(&mut helper, ok, unit, Opcode::Store, 16, out.0, high.0);
+        }
+        emit(&mut helper, ok, unit, Opcode::Store, 0, out.0, tag.0);
+        transfer(&mut helper, err, out, tmp, size);
     } else {
-        let tag = constant(&mut helper, ok, 91);
+        let tag = constant(&mut helper, ok, 95);
         if let Some(v) = data {
             emit(&mut helper, ok, unit, Opcode::Store, 8, out.0, v.0);
         }
@@ -216,14 +241,14 @@ fn build(payload: bool, staged: bool) -> (Function, Provider) {
     emit(&mut caller, entry, input, Opcode::Call, 0, a, n);
     let flow_addr = addr(&mut caller, entry, flow, output);
     let param = addr(&mut caller, entry, result, input);
-    let len = constant(&mut caller, entry, 32);
+    let len = constant(&mut caller, entry, u128::from(bytes));
     transfer(&mut caller, entry, param, src, len);
     let (a, n) = caller.push_extra(&[flow_addr.0, param.0]);
     emit(&mut caller, entry, output, Opcode::Call, 1, a, n);
     emit(&mut caller, entry, unit, Opcode::StorageDead, 0, 0, 0);
     branch(&mut caller, entry, flow_addr);
     let v = if payload {
-        read(&mut caller, flow_addr)
+        read(&mut caller, flow_addr, true)
     } else {
         len
     };
@@ -237,6 +262,53 @@ fn build(payload: bool, staged: bool) -> (Function, Provider) {
     transfer(&mut caller, err, dst, flow_addr, len);
     caller.set_term(err, Terminator::Return(Some(len)));
     (caller, Provider(helper))
+}
+
+#[test]
+fn scalarized_success_requires_each_word_at_its_original_offset() {
+    let (mut f, provider) = build_sized(true, false, 96);
+    let src = f.blocks[0].insts[0];
+    let lo = f.blocks[1].insts[2];
+    let hi = f.blocks[1].insts[3];
+    let mut swapped = provider.0.clone();
+    let write = swapped.blocks[1].insts[5];
+    swapped.inst_mut(write).aux = 8;
+    assert_eq!(run(&mut f.clone(), &Provider(swapped)), 0);
+    let mut overread = f.clone();
+    overread.inst_mut(hi).aux = 16;
+    assert_eq!(run(&mut overread, &provider), 0);
+    assert_eq!(run(&mut f, &provider), 1);
+    kfrc_cfg_ir::verify::verify_function(&f).unwrap();
+    for (v, offset) in [(lo, 8), (hi, 16)] {
+        assert!(loads(&f, v, src, offset));
+        assert_eq!(f.inst(v).alias, f.ptr_access_alias(src));
+    }
+}
+
+#[test]
+fn a_bulk_residual_must_copy_the_entire_input() {
+    let (mut f, provider) = build_sized(false, false, 96);
+    let mut short = provider.0.clone();
+    let send = short.blocks[2].insts[0];
+    let r = short.inst(send);
+    // Reuse the dominating tag literal to change only the transfer length.
+    let len = short.blocks[0].insts[4];
+    assert_eq!(literal(&short, len), Some(95));
+    short.set_extra_arg(r.a as usize + 2, len.0);
+    assert_eq!(run(&mut f.clone(), &Provider(short)), 0);
+    let src = f.blocks[0].insts[0];
+    assert_eq!(run(&mut f, &provider), 1);
+    kfrc_cfg_ir::verify::verify_function(&f).unwrap();
+    let &[dst, send] = f.blocks[2].insts.as_slice() else {
+        panic!()
+    };
+    assert_eq!(copy(&f, send, 96), Some((dst, src)));
+    assert!(
+        f.blocks[..2]
+            .iter()
+            .flat_map(|b| &b.insts)
+            .all(|&v| f.inst(v).is_dead() || f.inst(v).op != Opcode::CopyBytes)
+    );
 }
 
 #[test]

@@ -479,7 +479,7 @@ pub fn optimize_function_with_cha(
         return (func, stats);
     }
 
-    if cfg.inline && cfg.run_loops && stats.flags.has(FuncFlags::HAS_COPY_BYTES)
+    if cfg.inline && stats.flags.has(FuncFlags::HAS_COPY_BYTES)
         && stats.flags.has(FuncFlags::HAS_CALLS) && !env.is_disabled("forward")
         && !env.is_disabled("result_forward")
     {

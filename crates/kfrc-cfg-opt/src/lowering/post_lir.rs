@@ -667,6 +667,10 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && func.has_loops && distribute_loop_selects(func) {
         lir_cleanup(func);
     }
+    if optimize && super::checked_tuple::reuse_checked_word(func) {
+        func.bump_def_epoch();
+        func.recompute_uses();
+    }
     if optimize && crate::wide_int::reuse_low_products(func) {
         func.recompute_uses();
     }

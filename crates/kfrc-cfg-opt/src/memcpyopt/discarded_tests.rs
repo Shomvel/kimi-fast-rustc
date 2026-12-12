@@ -18,6 +18,8 @@ enum Case {
     InterveningStore,
     SharedConsumer,
     ReadBeforeDead,
+    Forward,
+    Clobbered,
 }
 
 fn check(case: Case, eq: bool) {
@@ -75,6 +77,8 @@ fn check(case: Case, eq: bool) {
     };
     let (a, _, src) = slot(0);
     let (b, id, dst) = slot(1);
+    let forward = matches!(case, Case::Forward | Case::Clobbered);
+    let (c, _, output) = slot(2);
     let tag = f.add_param(word, ValueFact::Unknown, 0);
     let payload = f.add_param(word, ValueFact::Unknown, 0);
     let use_alt = f.add_param(bit, ValueFact::Unknown, 0);
@@ -96,6 +100,9 @@ fn check(case: Case, eq: bool) {
         (b, dst, 0, sentinel),
         (b, dst, 8, sentinel),
     ] {
+        if forward && addr == dst {
+            continue;
+        }
         f.append_inst(
             entry,
             InstRec::new(Opcode::Store, alias, off, addr.0, val.0),
@@ -134,9 +141,10 @@ fn check(case: Case, eq: bool) {
             ValueFact::Unknown,
         );
     }
+    let (base, domain) = if forward { (src, a) } else { (dst, b) };
     let tag_read = f.append_inst(
         dispatch,
-        InstRec::new(Opcode::Load, b, 8, dst.0, 0),
+        InstRec::new(Opcode::Load, domain, 8, base.0, 0),
         word,
         ValueFact::Unknown,
     );
@@ -160,7 +168,21 @@ fn check(case: Case, eq: bool) {
             else_target: edge(e),
         },
     );
-    let result = if case == Case::ReadBeforeDead {
+    let result = if forward {
+        let (args, n) = f.push_extra(&[output.0, dst.0, count.0]);
+        f.append_inst(
+            discarded,
+            InstRec::new(Opcode::CopyBytes, c, 1, args, n),
+            unit,
+            ValueFact::Unknown,
+        );
+        f.append_inst(
+            discarded,
+            InstRec::new(Opcode::Load, c, 0, output.0, 0),
+            word,
+            ValueFact::Unknown,
+        )
+    } else if case == Case::ReadBeforeDead {
         f.append_inst(
             discarded,
             InstRec::new(Opcode::Load, b, 0, dst.0, 0),
@@ -177,6 +199,14 @@ fn check(case: Case, eq: bool) {
         ValueFact::Unknown,
     );
     f.set_term(discarded, Terminator::Return(Some(result)));
+    if case == Case::Clobbered {
+        f.append_inst(
+            consumer,
+            InstRec::new(Opcode::Store, a, 0, src.0, sentinel.0),
+            unit,
+            ValueFact::Unknown,
+        );
+    }
     let out = f.append_inst(
         consumer,
         InstRec::new(Opcode::Load, b, 0, dst.0, 0),
@@ -201,7 +231,7 @@ fn check(case: Case, eq: bool) {
                     };
                 let expected = if bypass {
                     67
-                } else if dead && case != Case::ReadBeforeDead {
+                } else if dead && case != Case::ReadBeforeDead && !forward {
                     0
                 } else {
                     payload
@@ -214,8 +244,7 @@ fn check(case: Case, eq: bool) {
                     after.value, before.value,
                     "{case:?} tag={tag} alternate={alternate}"
                 );
-                // Only the discarded edge should execute one less instruction.
-                let saved = u64::from(dead && case == Case::Eligible);
+                let saved = u64::from(case == Case::Forward || dead && case == Case::Eligible);
                 assert_eq!(
                     after.stats.instructions_executed + saved,
                     before.stats.instructions_executed
@@ -229,6 +258,8 @@ fn check(case: Case, eq: bool) {
 fn copy_runs_only_when_the_snapshot_survives() {
     for eq in [true, false] {
         check(Case::Eligible, eq);
+        check(Case::Forward, eq);
+        check(Case::Clobbered, eq);
     }
 }
 

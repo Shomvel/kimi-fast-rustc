@@ -183,7 +183,7 @@ pub(super) fn specialize(f: &mut Function, sites: &[Site], callees: &dyn CalleeP
     }
     let mut summaries = HashMap::default();
     for site in sites {
-        let Some((_, load)) = site.payload else {
+        let Some(super::Reads::Field(_, load)) = site.payload else {
             continue;
         };
         if !word(f, load) {

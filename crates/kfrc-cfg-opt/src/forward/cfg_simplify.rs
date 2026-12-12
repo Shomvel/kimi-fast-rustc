@@ -430,6 +430,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             // we know an edge will thread. Other escaping instructions block threading.
             let fieldless = |rec: InstRec| rec.op == Opcode::MakeVariant && rec.b == 0;
             let mut hoist_literals = Vec::new();
+            let mut sink_addresses = Vec::new();
             let blocked = live_insts.iter().any(|&v| {
                 let external = use_blocks.get(&v).is_some_and(|uses| uses.iter().any(|&b| b != join));
                 let mut on_edge = false;
@@ -438,6 +439,18 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     return false;
                 }
                 let rec = func.inst(v);
+                // A panic location used only by one successor need not
+                // keep an Option/Result join or execute on the hot path.
+                if !on_edge && rec.op == Opcode::Const && !rec.is_pinned()
+                    && matches!(func.consts[rec.aux as usize], ConstData::SymbolAddress { .. })
+                    && let Some(&[target]) = use_blocks.get(&v).map(Vec::as_slice)
+                    && target != join && target != BlockId(0)
+                    && preds[target.index()] == [join]
+                    && func.blocks[target.index()].required_features == blk.required_features
+                {
+                    sink_addresses.push((v, target));
+                    return false;
+                }
                 if fieldless(rec)
                     || rec.op == Opcode::Const && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_))
                 {
@@ -694,6 +707,10 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
 
             if let Some(plan) = snapshot {
                 plan.commit(func, join, dom.idom[join.index()]);
+            }
+            for (addr, target) in sink_addresses {
+                func.blocks[join.index()].insts.retain(|&v| v != addr);
+                func.blocks[target.index()].insts.insert(0, addr);
             }
             if !hoist_literals.is_empty() {
                 func.blocks[join.index()].insts.retain(|v| !hoist_literals.contains(v));
@@ -1817,6 +1834,74 @@ mod thread_tests {
         };
         assert!(!reads_absent_reference(&f, target));
         assert!(!excludes_zero_word(&f, option, 1));
+    }
+
+    #[test]
+    fn a_location_used_only_on_failure_follows_the_failure_edge() {
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            "location",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            word,
+            types,
+        );
+        let input = f.add_param(word, ValueFact::Unknown, 0);
+        let [entry, left, right, join, pass, fail] = std::array::from_fn(|_| f.new_block());
+        let flag = f.add_block_param(join, word);
+        let edge = |block| JumpTarget {
+            block,
+            args: RangeU32::EMPTY,
+        };
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: input,
+                then_target: edge(left),
+                else_target: edge(right),
+            },
+        );
+        let emit = |f: &mut Function, bb, data| {
+            let c = f.add_const(data);
+            f.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                word,
+                ValueFact::Unknown,
+            )
+        };
+        for (bb, n) in [(left, 1), (right, 0)] {
+            let value = emit(&mut f, bb, ConstData::Scalar(n));
+            let args = f.push_edge_args(&[value]);
+            f.set_term(bb, Terminator::Goto(JumpTarget { block: join, args }));
+        }
+        let symbol = f.intern_symbol("location_data");
+        let addr = emit(&mut f, join, ConstData::SymbolAddress { symbol, addend: 8 });
+        f.set_term(
+            join,
+            Terminator::Branch {
+                cond: flag,
+                then_target: edge(pass),
+                else_target: edge(fail),
+            },
+        );
+        f.set_term(pass, Terminator::Return(Some(input)));
+        f.set_term(fail, Terminator::Return(Some(addr)));
+        thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());
+        f.recompute_uses();
+        kfrc_cfg_ir::verify::verify_function(&f).unwrap();
+        assert!(!f.compute_rpo().contains(&join));
+        assert_eq!(f.blocks[fail.index()].insts, [addr]);
     }
 
     #[test]

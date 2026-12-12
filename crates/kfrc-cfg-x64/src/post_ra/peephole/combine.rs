@@ -3,6 +3,21 @@
 
 use super::super::*;
 
+// Rematerializations assigned the same physical register can overwrite
+// one another. Restrict both sides to full, flag-preserving definitions.
+fn pure_dst(inst: &MInst) -> Option<Reg> {
+    match *inst {
+        MInst::Mov { dst, .. }
+        | MInst::Mov32 { dst, .. }
+        | MInst::MovImm { dst, .. }
+        | MInst::Lea { dst, .. }
+        | MInst::LeaSymbol {
+            dst, is_tls: false, ..
+        } => Some(dst),
+        _ => None,
+    }
+}
+
 pub(super) fn run_combine_pass(
     insts: &mut Vec<MInst>,
     r10_is_scratch: bool,
@@ -13,6 +28,16 @@ pub(super) fn run_combine_pass(
     };
     let mut out = Vec::with_capacity(insts.len());
     for inst in insts.drain(..) {
+        if let Some(dst) = pure_dst(&inst)
+            && dst != Reg::Phys(PReg::Rsp)
+            && out.last().and_then(pure_dst) == Some(dst)
+        {
+            let mut reads_old = false;
+            inst.for_each_use_reg(|r| reads_old |= r == dst);
+            if !reads_old {
+                out.pop();
+            }
+        }
         match inst {
             MInst::Mov { dst, src } => {
                 if dst == src {
@@ -51,18 +76,6 @@ pub(super) fn run_combine_pass(
                         }
                         _ => {}
                     }
-                }
-                // Dead pure overwrite: `Mov/MovImm/Lea/LeaSymbol d, _; Mov d, s` (with `s != d`)
-                if matches!(
-                    out.last(),
-                    Some(
-                        MInst::Mov { dst: pd, .. }
-                            | MInst::MovImm { dst: pd, .. }
-                            | MInst::Lea { dst: pd, .. }
-                            | MInst::LeaSymbol { dst: pd, .. }
-                    ) if *pd == dst
-                ) {
-                    out.pop();
                 }
                 out.push(MInst::Mov { dst, src });
             }
