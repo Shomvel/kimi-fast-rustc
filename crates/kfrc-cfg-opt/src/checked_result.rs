@@ -186,6 +186,9 @@ pub(super) fn specialize(f: &mut Function, sites: &[Site], callees: &dyn CalleeP
         let Some((_, load)) = site.payload else {
             continue;
         };
+        if !word(f, load) {
+            continue;
+        }
         let producer = f.inst(site.producer);
         let idx = producer.aux as usize;
         let decl = &f.callees[idx];

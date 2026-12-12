@@ -136,6 +136,16 @@ fn main() {
         }
         check(&format!("3{unit}x"));
     }
+    // Reuse the same success slot many times, then hit None, Some or
+    // a residual (including multi-byte whitespace and invalid units).
+    for count in [0, 1, 2, 7, 31, 127, 511] {
+        let prefix = "1s ".repeat(count);
+        for sep in ["", " ", "\t\n", "\u{2003}", "\u{3000}"] {
+            for tail in ["", "4ms", "!", "x", "µ", "💧", "6wrong", "2.3s 8ns", "4s 5ms !"] {
+                check(&format!("{prefix}{sep}{tail}"));
+            }
+        }
+    }
     out.flush().unwrap();
     assert_eq!(unsafe { munmap(page, PAGE * 2) }, 0);
 }

@@ -19,6 +19,7 @@
 //!      same path -> reuses `ptr` in place with zero allocator calls!
 
 mod autovec;
+mod carried_load;
 pub mod bump;
 pub mod cloner;
 pub mod heap_opt;

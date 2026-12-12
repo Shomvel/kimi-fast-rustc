@@ -56,6 +56,20 @@ fn guarded(x: u64, fallback: u64) -> (u64, u64, u64) {
     (q, bounded % 400, mixed / 100)
 }
 
+#[inline(never)]
+fn walk(x: &mut u64, mask: u64) -> u64 {
+    let mut count = 0u64;
+    while *x != 0 {
+        if *x & mask != 0 {
+            *x >>= 1;
+        } else {
+            *x -= 1;
+        }
+        count += 1;
+    }
+    count
+}
+
 fn main() {
     let edges = [0, 1, u64::MAX, 1 << 63, (1 << 63) - 1, 1 << 32];
     let mut state = 1u64;
@@ -72,6 +86,18 @@ fn main() {
             assert!(r == n % black_box(400) && other == mixed / black_box(100));
         }
         if j < 4096 {
+            let mut cursor = black_box(state);
+            let steps = walk(&mut cursor, 0x8000_0000_0000_00ff);
+            let mut expected = state;
+            for _ in 0..steps {
+                assert!(expected != 0);
+                expected = if expected >> 63 != 0 || expected as u8 != 0 {
+                    expected / 2
+                } else {
+                    expected - 1
+                };
+            }
+            assert!(cursor == 0 && expected == 0);
             check_u32::<14>(state as u32);
             check_u32::<38>(state as u32);
             check_u32::<{ 7 << 28 }>(state as u32);

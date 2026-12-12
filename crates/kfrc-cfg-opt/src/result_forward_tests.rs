@@ -33,12 +33,26 @@ fn emit(f: &mut Function, b: BlockId, ty: TyId, op: Opcode, aux: u32, a: u32, c:
 
 // Use a different width and tag from humantime, and unrelated symbol names.
 fn fixture(payload: bool) -> (Function, Provider) {
+    build(payload, false)
+}
+
+fn build(payload: bool, staged: bool) -> (Function, Provider) {
     let mut types = RecordedTypes::new();
     let word = types.intern_shape(TypeShape::Int {
         width: IntegerWidth::W64,
         signed: false,
     });
-    let field_ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: word });
+    let data_ty = if staged {
+        types.intern(
+            TypeShape::Adt {
+                name: "nested".into(),
+            },
+            Some(SizeAlign { size: 16, align: 8 }),
+        )
+    } else {
+        word
+    };
+    let field_ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: data_ty });
     let unit = types.intern_shape(TypeShape::Unit);
     let layout = Some(SizeAlign { size: 32, align: 8 });
     let result = types.intern(
@@ -96,7 +110,7 @@ fn fixture(payload: bool) -> (Function, Provider) {
         let v = emit(f, b, unit, Opcode::CopyBytes, 1, a, n);
         f.inst_mut(v).flags |= inst_flags::TYPED_COPY | inst_flags::MOVED_SOURCE;
     };
-    let branch = |f: &mut Function, base: ValueId| {
+    let branch = |f: &mut Function, entry, base: ValueId| {
         let tag = emit(f, entry, word, Opcode::Load, 0, base.0, 0);
         let k = constant(f, entry, 91);
         let cond = f.append_inst(
@@ -116,7 +130,7 @@ fn fixture(payload: bool) -> (Function, Provider) {
     };
     let read = |f: &mut Function, base: ValueId| {
         let field = emit(f, ok, field_ptr, Opcode::FieldAddr, 8, base.0, 0);
-        emit(f, ok, word, Opcode::Load, 0, field.0, 0)
+        emit(f, ok, data_ty, Opcode::Load, 0, field.0, 0)
     };
 
     let out = helper.add_param(output, ValueFact::Unknown, 32);
@@ -124,25 +138,47 @@ fn fixture(payload: bool) -> (Function, Provider) {
     let tmp = addr(&mut helper, entry, result, input);
     let size = constant(&mut helper, entry, 32);
     transfer(&mut helper, entry, tmp, arg, size);
-    branch(&mut helper, arg);
+    branch(&mut helper, entry, arg);
     let data = payload.then(|| read(&mut helper, tmp));
-    let tag = constant(&mut helper, ok, 91);
-    if let Some(v) = data {
-        emit(&mut helper, ok, unit, Opcode::Store, 8, out.0, v.0);
-    }
-    emit(&mut helper, ok, unit, Opcode::Store, 0, out.0, tag.0);
-    let words =
-        [0, 8, 16, 24].map(|offset| emit(&mut helper, err, word, Opcode::Load, offset, tmp.0, 0));
-    for (i, v) in words.into_iter().enumerate() {
+    if staged {
+        let stage = addr(&mut helper, ok, flow, output);
+        let slot = helper.inst(stage).aux;
+        helper.slots[slot as usize].is_indirect_ret = true;
+        let field = emit(&mut helper, ok, field_ptr, Opcode::FieldAddr, 8, stage.0, 0);
         emit(
             &mut helper,
-            err,
+            ok,
             unit,
             Opcode::Store,
-            8 * i as u32,
-            out.0,
-            v.0,
+            0,
+            field.0,
+            data.unwrap().0,
         );
+        let tag = constant(&mut helper, ok, 91);
+        emit(&mut helper, ok, unit, Opcode::Store, 0, stage.0, tag.0);
+        let save = emit(&mut helper, err, output, Opcode::SlotAddr, slot, 0, 0);
+        transfer(&mut helper, err, save, tmp, size);
+        let send = emit(&mut helper, join, output, Opcode::SlotAddr, slot, 0, 0);
+        transfer(&mut helper, join, out, send, size);
+    } else {
+        let tag = constant(&mut helper, ok, 91);
+        if let Some(v) = data {
+            emit(&mut helper, ok, unit, Opcode::Store, 8, out.0, v.0);
+        }
+        emit(&mut helper, ok, unit, Opcode::Store, 0, out.0, tag.0);
+        let words = [0, 8, 16, 24]
+            .map(|offset| emit(&mut helper, err, word, Opcode::Load, offset, tmp.0, 0));
+        for (i, v) in words.into_iter().enumerate() {
+            emit(
+                &mut helper,
+                err,
+                unit,
+                Opcode::Store,
+                8 * i as u32,
+                out.0,
+                v.0,
+            );
+        }
     }
     for b in [ok, err] {
         helper.set_term(b, Terminator::Goto(to(join)));
@@ -167,6 +203,14 @@ fn fixture(payload: bool) -> (Function, Provider) {
             atomic_kind: None,
         });
     }
+    let entry = if staged {
+        let header = caller.new_block();
+        caller.set_term(entry, Terminator::Goto(to(header)));
+        emit(&mut caller, header, unit, Opcode::StorageLive, 0, 0, 0);
+        header
+    } else {
+        entry
+    };
     let src = addr(&mut caller, entry, result, input);
     let (a, n) = caller.push_extra(&[src.0]);
     emit(&mut caller, entry, input, Opcode::Call, 0, a, n);
@@ -177,17 +221,69 @@ fn fixture(payload: bool) -> (Function, Provider) {
     let (a, n) = caller.push_extra(&[flow_addr.0, param.0]);
     emit(&mut caller, entry, output, Opcode::Call, 1, a, n);
     emit(&mut caller, entry, unit, Opcode::StorageDead, 0, 0, 0);
-    branch(&mut caller, flow_addr);
+    branch(&mut caller, entry, flow_addr);
     let v = if payload {
         read(&mut caller, flow_addr)
     } else {
         len
     };
-    caller.set_term(ok, Terminator::Return(Some(v)));
+    if staged {
+        caller.set_term(ok, Terminator::Goto(to(entry)));
+        caller.has_loops = true;
+    } else {
+        caller.set_term(ok, Terminator::Return(Some(v)));
+    }
     let dst = addr(&mut caller, err, flow, output);
     transfer(&mut caller, err, dst, flow_addr, len);
     caller.set_term(err, Terminator::Return(Some(len)));
     (caller, Provider(helper))
+}
+
+#[test]
+fn forwards_the_typed_field_before_the_backedge() {
+    let (mut f, provider) = build(true, true);
+    let src = f.blocks[3].insts[1];
+    let field = f.blocks[1].insts[0];
+    let load = f.blocks[1].insts[1];
+    let ty = f.ty(load);
+    assert_eq!(run(&mut f, &provider), 1);
+    kfrc_cfg_ir::verify::verify_function(&f).unwrap();
+    assert!(f.has_loops);
+    assert!(payload_load(&f, src, field, load));
+    assert_eq!(f.ty(load), ty);
+    for v in [field, load] {
+        assert_eq!(f.inst(v).alias, f.ptr_access_alias(src));
+    }
+    let &[dst, transfer] = f.blocks[2].insts.as_slice() else {
+        panic!()
+    };
+    assert_eq!(copy(&f, transfer, 32), Some((dst, src)));
+}
+
+#[test]
+fn staged_result_requires_identical_storage_and_fresh_production() {
+    let (caller, provider) = build(true, true);
+    let helper = &provider.0;
+    let ok = &helper.blocks[1].insts;
+    for (v, aux) in [
+        (ok[3], 16),
+        (helper.blocks[2].insts[0], 0),
+        (helper.blocks[3].insts[0], 0),
+        (ok[6], 8),
+    ] {
+        let mut h = helper.clone();
+        h.inst_mut(v).aux = aux;
+        assert!(summarize(&h).is_none());
+    }
+    let mut f = caller.clone();
+    f.slots[0].is_indirect_ret = true;
+    assert_eq!(run(&mut f, &provider), 0);
+    let mut f = caller.clone();
+    f.inst_mut(caller.blocks[3].insts[0]).aux = 1;
+    assert_eq!(run(&mut f, &provider), 0);
+    let mut f = caller.clone();
+    f.inst_mut(caller.blocks[1].insts[1]).flags |= inst_flags::PINNED;
+    assert_eq!(run(&mut f, &provider), 0);
 }
 
 #[test]

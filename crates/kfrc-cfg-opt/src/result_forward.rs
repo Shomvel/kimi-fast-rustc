@@ -2,7 +2,7 @@
 //!
 //! A by-address `?` can copy Result into an argument, call Try::branch, then
 //! immediately inspect ControlFlow. Prove the adapter's effects from its S-IR:
-//! on one edge it preserves just the tag and possibly one word; on the other
+//! on one edge it preserves the tag and at most one field; on the other
 //! it preserves all bytes. Only redirect reads proved defined on their edge.
 //! This needs neither a Rust enum layout assumption nor an inlining budget.
 
@@ -20,7 +20,8 @@ mod checked;
 struct Adapter {
     bytes: u32,
     tag: u64,
-    payload: bool,
+    // Load in the adapter. Its type must agree with the caller's read.
+    payload: Option<ValueId>,
 }
 
 fn word(f: &Function, v: ValueId) -> bool {
@@ -42,9 +43,22 @@ fn stores(f: &Function, v: ValueId, base: ValueId, offset: u32, data: ValueId) -
     r.op == Opcode::Store && r.a == base.0 && r.aux == offset && r.b == data.0
 }
 
-fn payload_load(f: &Function, base: ValueId, field: ValueId, load: ValueId) -> bool {
+fn field_at_eight(f: &Function, base: ValueId, field: ValueId, data: ValueId) -> bool {
     let r = f.inst(field);
-    r.op == Opcode::FieldAddr && r.a == base.0 && r.aux == 8 && loads(f, load, field, 0)
+    r.op == Opcode::FieldAddr
+        && !r.is_pinned()
+        && r.a == base.0
+        && r.aux == 8
+        && matches!(*f.types.shape(f.ty(field)), TypeShape::PlaceAddress { pointee } if pointee == f.ty(data))
+}
+
+fn payload_load(f: &Function, base: ValueId, field: ValueId, load: ValueId) -> bool {
+    let r = f.inst(load);
+    field_at_eight(f, base, field, load)
+        && r.op == Opcode::Load
+        && !r.is_pinned()
+        && r.a == field.0
+        && r.aux == 0
 }
 
 fn copy(f: &Function, v: ValueId, bytes: u32) -> Option<(ValueId, ValueId)> {
@@ -91,13 +105,65 @@ fn split<'a>(
     ))
 }
 
-fn local(f: &Function, addr: ValueId, bytes: u32) -> Option<SlotId> {
+fn slot_addr(f: &Function, addr: ValueId, bytes: u32) -> Option<SlotId> {
     let r = f.inst(addr);
     if r.op != Opcode::SlotAddr {
         return None;
     }
     let slot = &f.slots[r.aux as usize];
-    (!slot.is_indirect_ret && slot.size == bytes && slot.align >= 8).then_some(SlotId(r.aux))
+    (slot.size == bytes && slot.align >= 8).then_some(SlotId(r.aux))
+}
+
+fn local(f: &Function, addr: ValueId, bytes: u32) -> Option<SlotId> {
+    let slot = slot_addr(f, addr, bytes)?;
+    (!f.slots[slot.index()].is_indirect_ret).then_some(slot)
+}
+
+// An aggregate success value can be assembled in a second local, then
+// copied out at the join. Both arms must define that very same local.
+fn staged_payload(
+    f: &Function,
+    bytes: u32,
+    tmp: ValueId,
+    out: ValueId,
+    key: u64,
+    [short, full, join]: [&BlockData; 3],
+) -> Option<ValueId> {
+    let &[src, load, stage, dst, write, k, tag] = short.insts.as_slice() else {
+        return None;
+    };
+    let &[err, save] = full.insts.as_slice() else {
+        return None;
+    };
+    let &[result, send] = join.insts.as_slice() else {
+        return None;
+    };
+    // MIR's return local can be the staging slot. Unlike the caller's
+    // temporaries it is never retired: we only prove the final copy out.
+    let slot = slot_addr(f, stage, bytes)?;
+    let TypeShape::PlaceAddress { pointee } = *f.types.shape(f.ty(out)) else {
+        return None;
+    };
+    let layout = f.types.size_align(f.ty(load))?;
+    if slot == local(f, tmp, bytes)?
+        || f.slots[slot.index()].ty != pointee
+        || slot_addr(f, err, bytes)? != slot
+        || slot_addr(f, result, bytes)? != slot
+        || !matches!(f.types.shape(f.ty(load)), TypeShape::Adt { .. })
+        || layout.size == 0
+        || layout.size > u64::from(bytes - 8)
+        || layout.align > 8
+        || !payload_load(f, tmp, src, load)
+        || !field_at_eight(f, stage, dst, load)
+        || !stores(f, write, dst, 0, load)
+        || literal(f, k)? != key
+        || !stores(f, tag, stage, 0, k)
+        || copy(f, save, bytes)? != (err, tmp)
+        || copy(f, send, bytes)? != (out, result)
+    {
+        return None;
+    }
+    Some(load)
 }
 
 fn summarize(f: &Function) -> Option<Adapter> {
@@ -145,20 +211,27 @@ fn summarize(f: &Function) -> Option<Adapter> {
         return None;
     };
     let join = &f.blocks[a.block.index()];
-    if a != b
-        || !a.args.is_empty()
-        || !join.insts.is_empty()
-        || !matches!(join.term, Terminator::Return(Some(v)) if v == out)
+    if a != b || !a.args.is_empty() || !matches!(join.term, Terminator::Return(Some(v)) if v == out)
     {
         return None;
     }
 
+    if !join.insts.is_empty() {
+        let load = staged_payload(f, bytes, tmp, out, key, [short, full, join])?;
+        return Some(Adapter {
+            bytes,
+            tag: key,
+            payload: Some(load),
+        });
+    }
     let (payload, constant, store) = match *short.insts.as_slice() {
-        [c, s] => (false, c, s),
+        [c, s] => (None, c, s),
         [field, load, c, write, s]
-            if payload_load(f, tmp, field, load) && stores(f, write, out, 8, load) =>
+            if word(f, load)
+                && payload_load(f, tmp, field, load)
+                && stores(f, write, out, 8, load) =>
         {
-            (true, c, s)
+            (Some(load), c, s)
         }
         _ => return None,
     };
@@ -296,7 +369,7 @@ fn site(
         || arg == out
         || f.inst(src).uses != 2
         || f.inst(arg).uses != 2
-        || f.inst(out).uses != 3 + u8::from(adapter.payload)
+        || f.inst(out).uses != 3 + u8::from(adapter.payload.is_some())
     {
         return None;
     }
@@ -304,7 +377,19 @@ fn site(
     if key != adapter.tag {
         return None;
     }
-    let payload = if adapter.payload {
+    // In a cyclic caller require a fresh local immediately before the
+    // producer on every visit. The success load and residual copy are
+    // first on single-entry edges, before any possible backedge.
+    if f.has_loops {
+        if tail.next()? != src {
+            return None;
+        }
+        let live = f.inst(tail.next()?);
+        if live.op != Opcode::StorageLive || live.aux != source.0 {
+            return None;
+        }
+    }
+    let payload = if let Some(read) = adapter.payload {
         // Unit success can join unrelated paths: we don't touch that block.
         if incoming[else_target.block.index()] != 1 {
             return None;
@@ -313,6 +398,15 @@ fn site(
             return None;
         };
         if f.inst(field).uses != 1 || !payload_load(f, out, field, load) {
+            return None;
+        }
+        if word(body, read) {
+            if !word(f, load) {
+                return None;
+            }
+        } else if f.types.shape(f.ty(load)) != body.types.shape(body.ty(read))
+            || f.types.size_align(f.ty(load)) != body.types.size_align(body.ty(read))
+        {
             return None;
         }
         Some((field, load))
@@ -351,11 +445,19 @@ impl Site {
         tag.a = self.src.0;
         tag.alias = alias;
         if let Some((field, load)) = self.payload {
-            f.inst_mut(field).mark_dead();
-            let r = f.inst_mut(load);
-            r.a = self.src.0;
-            r.aux = 8;
-            r.alias = alias;
+            if word(f, load) {
+                f.inst_mut(field).mark_dead();
+                let r = f.inst_mut(load);
+                r.a = self.src.0;
+                r.aux = 8;
+            } else {
+                // Keep the aggregate's typed projection for downstream
+                // discriminant and variant-payload reads.
+                let r = f.inst_mut(field);
+                r.a = self.src.0;
+                r.alias = alias;
+            }
+            f.inst_mut(load).alias = alias;
         }
         // Preserve the residual transfer and its destination alias, but the
         // source is now a different type. It is no longer a typed move.
@@ -378,7 +480,7 @@ impl Site {
 }
 
 pub(super) fn run(f: &mut Function, callees: &dyn CalleeProvider) -> u32 {
-    if f.has_loops || f.blocks.len() < 3 || f.slots.len() < 4 {
+    if f.blocks.len() < 3 || f.slots.len() < 4 {
         return 0;
     }
     if !f
@@ -419,7 +521,9 @@ pub(super) fn run(f: &mut Function, callees: &dyn CalleeProvider) -> u32 {
         for plan in &sites {
             plan.apply(f);
         }
-        checked::specialize(f, &sites, callees);
+        if !f.has_loops {
+            checked::specialize(f, &sites, callees);
+        }
         f.slot_single_block_lifetime.clear();
         compact_live_slots(f);
         f.bump_mem_epoch();
