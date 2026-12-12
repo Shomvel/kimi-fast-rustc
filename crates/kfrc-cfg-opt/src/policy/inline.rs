@@ -967,7 +967,19 @@ impl InlinePolicy {
         let mut cycles_saved = boundary_instructions + 2;
         for i in 0..8 {
             if ctx.arg_slot_mask & (1 << i) != 0 {
-                cycles_saved += u32::from(summary.param_sroa_discount[i]) / 2;
+                let words = u32::from(summary.param_sroa_discount[i]) / 2;
+                cycles_saved += words;
+                // A leaf that updates a nonescaping caller local can
+                // expose store-to-load dependencies to scalar replacement.
+                // Credit at most one extra cycle per affected word, only
+                // for hot sites with no new slots or loop bodies to clone.
+                if (inherited_hot || in_loop) && !in_rare_arm && !in_cold
+                    && summary.nocapture_mask & (1 << i) != 0
+                    && !summary.no_write && !summary.has_loops
+                    && summary.atomic_or_leaf_dispatcher && summary.slot_count == 0
+                {
+                    cycles_saved += words;
+                }
             }
             if ctx.arg_const_mask & (1 << i) != 0 {
                 cycles_saved += u32::from(summary.param_const_discount[i]) / 2;

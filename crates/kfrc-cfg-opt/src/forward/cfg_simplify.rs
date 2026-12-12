@@ -1180,6 +1180,44 @@ pub fn merge_linear_blocks(func: &mut Function) {
 }
 
 
+// A zero niche cannot supply a reference for an unconditional non-ZST
+// read. Inspect only the first two instructions: even a branch, a trap,
+// or a call before the read would invalidate this proof.
+fn reads_absent_reference(f: &Function, target: JumpTarget) -> bool {
+    let b = &f.blocks[target.block.index()];
+    let &[field, read, ..] = b.insts.as_slice() else { return false };
+    let r = f.inst(field);
+    let load = f.inst(read);
+    if r.op != Opcode::VariantPayload || r.b != 0 || r.is_dead() || r.is_pinned()
+        || load.op != Opcode::Load || load.a != field.0 || load.aux != 0
+        || load.is_dead() || load.is_pinned()
+    {
+        return false;
+    }
+    let param = ValueId(r.a);
+    let Some(i) = b.params.iter().position(|&v| v == param) else { return false };
+    let Some(&arg) = f.edge_arg_slice(target.args).get(i) else { return false };
+    if f.inst(arg).op != Opcode::Const || const_scalar_of(f, arg) != Some(0)
+        || f.ty(arg) != f.ty(param)
+    {
+        return false;
+    }
+    let ty = f.ty(param);
+    let Some(layout) = f.types.enum_layout(ty) else { return false };
+    let kfrc_body::TagEncoding::Niche {
+        untagged_variant, niche_variants, niche_start: 0
+    } = &layout.encoding else { return false };
+    let TypeShape::Reference { pointee, .. } = *f.types.shape(f.ty(field)) else {
+        return false;
+    };
+    let word = |ty| f.types.size_align(ty).is_some_and(|sa| sa.size == 8);
+    r.aux == *untagged_variant && !niche_variants.contains(untagged_variant)
+        && !niche_variants.is_empty() && word(ty) && word(f.ty(field))
+        && layout.tag.is_some_and(|t| t.offset == 0 && word(t.ty))
+        && pointee == f.ty(read)
+        && f.types.size_align(pointee).is_some_and(|sa| sa.size > 0)
+}
+
 /// Prune `Branch` / `Switch` arms that target pure `Terminator::Unreachable` blocks
 /// (such as `Assume(0)` UB-check blocks truncated during forward pass!).
 pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut ForwardStats) {
@@ -1193,7 +1231,10 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
         if bi == 0 {
             continue;
         }
-        if matches!(blk.term, Terminator::Unreachable)
+        if (matches!(blk.term, Terminator::Unreachable)
+            || matches!(blk.term, Terminator::Goto(t) if !t.args.is_empty()
+                && blk.insts.iter().all(|&v| func.inst(v).op == Opcode::Const)
+                && reads_absent_reference(func, t)))
             && blk.insts.iter().all(|&v| {
                 let rec = func.inst(v);
                 rec.is_dead() || !rec.is_pinned()
@@ -1706,6 +1747,49 @@ mod thread_tests {
     use super::*;
     use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    #[test]
+    fn absent_reference_requires_an_immediate_nonzero_read() {
+        use kfrc_body::{EnumLayout, FieldLayout, Mutability, TagEncoding};
+        let mut types = RecordedTypes::new();
+        let layout = Some(SizeAlign { size: 8, align: 8 });
+        let word = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false }, layout);
+        let reference = types.intern(TypeShape::Reference {
+            mutability: Mutability::Not, pointee: word,
+        }, layout);
+        let option = types.intern(TypeShape::Adt { name: "maybe".into() }, layout);
+        types.enums.insert(option, EnumLayout {
+            tag: Some(FieldLayout { offset: 0, ty: word }),
+            encoding: TagEncoding::Niche {
+                untagged_variant: 1, niche_variants: 0..=0, niche_start: 0,
+            },
+        });
+        let mut f = Function::new("read", FunctionAbi {
+            args: vec![], ret: PassMode::Direct, c_variadic: false,
+        }, word, types);
+        let src = f.new_block();
+        let join = f.new_block();
+        let c = f.add_const(ConstData::Scalar(0));
+        let zero = f.append_inst(src, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            option, ValueFact::Const(0));
+        let p = f.add_block_param(join, option);
+        let addr = f.append_inst(join, InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 1, p.0, 0),
+            reference, ValueFact::NonNull);
+        let read = f.append_inst(join, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
+            word, ValueFact::Unknown);
+        let target = JumpTarget { block: join, args: f.push_edge_args(&[zero]) };
+        assert!(reads_absent_reference(&f, target));
+        let mut pinned = f.clone();
+        pinned.inst_mut(read).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        assert!(!reads_absent_reference(&pinned, target));
+        let mut delayed = f.clone();
+        delayed.blocks[join.index()].insts.insert(0, zero);
+        assert!(!reads_absent_reference(&delayed, target));
+        f.types.enums.get_mut(&option).unwrap().encoding = TagEncoding::Niche {
+            untagged_variant: 1, niche_variants: 0..=0, niche_start: 1,
+        };
+        assert!(!reads_absent_reference(&f, target));
+    }
 
     #[test]
     fn threading_preserves_literals_on_parallel_edges_and_in_successors() {
