@@ -47,6 +47,13 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
         signed: false,
     });
     let split_words = payload && !staged && bytes > 64;
+    let bulk = staged && bytes > 64 && payload;
+    let whole = staged && !payload;
+    let narrow = types.intern_shape(TypeShape::Int {
+        width: IntegerWidth::W32,
+        signed: false,
+    });
+    let narrow_ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: narrow });
     let data_ty = if staged || split_words {
         types.intern(
             TypeShape::Adt {
@@ -118,12 +125,44 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
         let v = emit(f, b, unit, Opcode::CopyBytes, 1, a, n);
         f.inst_mut(v).flags |= inst_flags::TYPED_COPY | inst_flags::MOVED_SOURCE;
     };
-    let branch = |f: &mut Function, entry, base: ValueId| {
-        let tag = emit(f, entry, word, Opcode::Load, 0, base.0, 0);
+    let branch = |f: &mut Function, entry, base: ValueId, caller: bool| {
+        let (base, offset) = if whole && caller {
+            (
+                emit(
+                    f,
+                    entry,
+                    narrow_ptr,
+                    Opcode::FieldAddr,
+                    bytes - 8,
+                    base.0,
+                    0,
+                ),
+                0,
+            )
+        } else {
+            (base, if whole { bytes - 8 } else { 0 })
+        };
+        let tag = emit(
+            f,
+            entry,
+            if whole { narrow } else { word },
+            Opcode::Load,
+            offset,
+            base.0,
+            0,
+        );
         let k = constant(f, entry, 95);
+        if whole {
+            f.set_ty(k, narrow);
+        }
         let cond = f.append_inst(
             entry,
-            InstRec::binop(BinaryOp::Ne, false, tag.0, k.0),
+            InstRec::binop(
+                if whole { BinaryOp::Eq } else { BinaryOp::Ne },
+                false,
+                tag.0,
+                k.0,
+            ),
             word,
             ValueFact::Unknown,
         );
@@ -135,6 +174,7 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
                 else_target: to(ok),
             },
         );
+        k
     };
     let read = |f: &mut Function, base: ValueId, caller: bool| {
         let field = emit(f, ok, field_ptr, Opcode::FieldAddr, 8, base.0, 0);
@@ -154,9 +194,45 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
     let tmp = addr(&mut helper, entry, result, input);
     let size = constant(&mut helper, entry, u128::from(bytes));
     transfer(&mut helper, entry, tmp, arg, size);
-    branch(&mut helper, entry, arg);
-    let data = payload.then(|| read(&mut helper, tmp, false));
-    if staged {
+    let key = branch(&mut helper, entry, arg, false);
+    let data = (payload && !bulk).then(|| read(&mut helper, tmp, false));
+    if whole || bulk {
+        let field = bulk.then(|| {
+            let src = emit(&mut helper, ok, field_ptr, Opcode::FieldAddr, 8, tmp.0, 0);
+            (src, constant(&mut helper, ok, 16))
+        });
+        let stage = addr(&mut helper, ok, flow, output);
+        let slot = helper.inst(stage).aux;
+        if let Some((src, n)) = field {
+            let dst = emit(&mut helper, ok, field_ptr, Opcode::FieldAddr, 8, stage.0, 0);
+            transfer(&mut helper, ok, dst, src, n);
+            let tag = constant(&mut helper, ok, 95);
+            emit(&mut helper, ok, unit, Opcode::Store, 0, stage.0, tag.0);
+        } else {
+            transfer(&mut helper, ok, stage, tmp, size);
+        }
+        let n = if whole {
+            constant(&mut helper, err, 32)
+        } else {
+            size
+        };
+        let save = emit(&mut helper, err, output, Opcode::SlotAddr, slot, 0, 0);
+        transfer(&mut helper, err, save, tmp, n);
+        if whole {
+            let p = emit(
+                &mut helper,
+                err,
+                narrow_ptr,
+                Opcode::FieldAddr,
+                bytes - 8,
+                save.0,
+                0,
+            );
+            emit(&mut helper, err, unit, Opcode::Store, 0, p.0, key.0);
+        }
+        let send = emit(&mut helper, join, output, Opcode::SlotAddr, slot, 0, 0);
+        transfer(&mut helper, join, out, send, size);
+    } else if staged {
         let stage = addr(&mut helper, ok, flow, output);
         let slot = helper.inst(stage).aux;
         helper.slots[slot as usize].is_indirect_ret = true;
@@ -237,6 +313,15 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
         entry
     };
     let src = addr(&mut caller, entry, result, input);
+    let target = if whole || bulk {
+        let dst = addr(&mut caller, entry, flow, output);
+        let staging = addr(&mut caller, entry, flow, output);
+        let n = constant(&mut caller, entry, u128::from(bytes));
+        transfer(&mut caller, entry, staging, dst, n);
+        Some(addr(&mut caller, entry, flow, output))
+    } else {
+        None
+    };
     let (a, n) = caller.push_extra(&[src.0]);
     emit(&mut caller, entry, input, Opcode::Call, 0, a, n);
     let flow_addr = addr(&mut caller, entry, flow, output);
@@ -246,8 +331,29 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
     let (a, n) = caller.push_extra(&[flow_addr.0, param.0]);
     emit(&mut caller, entry, output, Opcode::Call, 1, a, n);
     emit(&mut caller, entry, unit, Opcode::StorageDead, 0, 0, 0);
-    branch(&mut caller, entry, flow_addr);
-    let v = if payload {
+    branch(&mut caller, entry, flow_addr, true);
+    let v = if let Some(target) = target {
+        if bulk {
+            let field = emit(
+                &mut caller,
+                ok,
+                field_ptr,
+                Opcode::FieldAddr,
+                8,
+                flow_addr.0,
+                0,
+            );
+            let n = constant(&mut caller, ok, 16);
+            let slot = caller.inst(target).aux;
+            caller.slots[slot as usize].size = 16;
+            caller.slots[slot as usize].ty = data_ty;
+            caller.set_ty(target, field_ptr);
+            transfer(&mut caller, ok, target, field, n);
+        } else {
+            transfer(&mut caller, ok, target, flow_addr, len);
+        }
+        len
+    } else if payload {
         read(&mut caller, flow_addr, true)
     } else {
         len
@@ -259,9 +365,48 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
         caller.set_term(ok, Terminator::Return(Some(v)));
     }
     let dst = addr(&mut caller, err, flow, output);
+    let len = if whole {
+        let slot = caller.inst(dst).aux;
+        caller.slots[slot as usize].size = 32;
+        constant(&mut caller, err, 32)
+    } else {
+        len
+    };
     transfer(&mut caller, err, dst, flow_addr, len);
     caller.set_term(err, Terminator::Return(Some(len)));
     (caller, Provider(helper))
+}
+
+#[test]
+fn aggregate_reads_require_the_exact_proven_extent() {
+    for bulk in [true, false] {
+        let (mut f, p) = build_sized(bulk, true, 96);
+        let src = f.blocks[3].insts[1];
+        let first = f.blocks[1].insts[0];
+        let mut bad = f.clone();
+        let projection = if bulk {
+            first
+        } else {
+            *f.blocks[3]
+                .insts
+                .iter()
+                .find(|&&v| f.inst(v).op == Opcode::FieldAddr)
+                .unwrap()
+        };
+        bad.inst_mut(projection).aux += 4;
+        assert_eq!(run(&mut bad, &p), 0);
+        let mut exposed = f.clone();
+        let prep = f.blocks[3].insts[5];
+        exposed.set_extra_arg(f.inst(prep).a as usize + 1, src.0);
+        assert_eq!(run(&mut exposed, &p), 0);
+        assert_eq!(run(&mut f, &p), 1);
+        kfrc_cfg_ir::verify::verify_function(&f).unwrap();
+        if bulk {
+            assert_eq!(f.inst(first).a, src.0);
+        } else {
+            assert_eq!(copy(&f, first, 96).unwrap().1, src);
+        }
+    }
 }
 
 #[test]

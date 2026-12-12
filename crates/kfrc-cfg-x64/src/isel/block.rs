@@ -774,19 +774,29 @@ impl<'a> IselCtx<'a> {
                 let (bits, signed) = self.func.scalar_int_info(self.func.ty(load))?;
                 if !matches!(bits, 8 | 16 | 32 | 64) { return None; }
                 let eq = matches!(decode_binop(rec.aux), BinaryOp::Eq | BinaryOp::Ne);
-                if bits < 32 && !eq && signed != rec.is_signed() { return None; }
                 if is_cast {
-                    // Narrow only when the original comparison constant can be
-                    // represented by exactly the extension that we are removing.
                     let (dest_bits, dest_signed) = self.func.scalar_int_info(self.func.ty(cand))?;
-                    if !lhs || bits >= dest_bits || bits > 16 || (signed && !dest_signed)
+                    if !lhs || bits > dest_bits || bits > 16 || cand_rec.is_pinned()
                         || decode_cast(cand_rec.aux) != CastKind::IntToInt || cand_rec.uses != 1
                         || !inst_pos.contains_key(&cand) { return None; }
+                    // Reinterpreting a byte or word keeps all its bits. The
+                    // branch uses the signedness after the cast. Widening
+                    // still requires the original extension to match.
+                    let cmp_signed = if bits == dest_bits {
+                        if self.func.ty(other) != self.func.ty(cand) { return None; }
+                        dest_signed
+                    } else {
+                        if signed && !dest_signed { return None; }
+                        signed
+                    };
+                    if !eq && cmp_signed != rec.is_signed() { return None; }
                     let k = i64::from(self.const_i32(other)?);
-                    let min = if signed { -(1i64 << (bits - 1)) } else { 0 };
-                    let max = (1i64 << (bits - u8::from(signed))) - 1;
+                    let min = if cmp_signed { -(1i64 << (bits - 1)) } else { 0 };
+                    let max = (1i64 << (bits - u8::from(cmp_signed))) - 1;
                     if k < min || k > max { return None; }
-                } else if self.func.ty(other) != self.func.ty(cand) {
+                } else if self.func.ty(other) != self.func.ty(cand)
+                    || (bits < 32 && !eq && signed != rec.is_signed())
+                {
                     return None;
                 }
                 let pos = *inst_pos.get(&load)?;

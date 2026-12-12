@@ -1,4 +1,3 @@
-
 use super::*;
 use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::ir::{ConstData, JumpTarget, RangeU32, StackSlotDecl, encode_binop};
@@ -81,7 +80,31 @@ fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
     }
     f.set_term(join, Terminator::Return(Some(out)));
     let mut caller = f.clone();
-    assert_eq!(prove(&mut caller, &f).unwrap().ok, 7);
+    let checked = prove(&mut caller, &f).unwrap();
+    assert_eq!(checked.ok, 7);
+    assert_eq!(checked.tag_only, Some(11));
+    // A real error payload must still be produced on the slow edge.
+    let mut payload = f.clone();
+    let store = emit(&mut payload, err, unit, Opcode::Store, 8, tmp.0, x.0);
+    payload.blocks[err.index()].insts.swap(1, 2);
+    assert!(prove(&mut caller, &payload).unwrap().tag_only.is_none());
+    // The same store is redundant only when it copies an unwritten word
+    // from a different, private slot.
+    let fresh = payload.add_slot(StackSlotDecl {
+        ty: result,
+        size: 32,
+        align: 8,
+        alias: AliasDomain::local(1),
+        is_indirect_ret: false,
+    });
+    let src = emit(&mut payload, entry, addr, Opcode::SlotAddr, fresh.0, 0, 0);
+    let load = emit(&mut payload, err, word, Opcode::Load, 8, src.0, 0);
+    payload.blocks[err.index()].insts[1..].rotate_right(1);
+    payload.inst_mut(store).b = load.0;
+    assert_eq!(prove(&mut caller, &payload).unwrap().tag_only, Some(11));
+    payload.inst_mut(load).a = tmp.0;
+    payload.inst_mut(load).aux = 0;
+    assert!(prove(&mut caller, &payload).unwrap().tag_only.is_none());
     let mut collision = f.clone();
     collision.inst_mut(tag).b = yes.0;
     assert!(prove(&mut caller, &collision).is_none());

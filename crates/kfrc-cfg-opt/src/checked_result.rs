@@ -1,5 +1,6 @@
 //! Partially inline a checked arithmetic producer when both outcomes
-//! are known. Keep the real call on overflow to build the full residual.
+//! are known. Keep the call on overflow unless only the tag is defined
+//! and the residual conversion is a byte-for-byte identity.
 //! The fast edge needs neither an initialized return place nor a tag load.
 use super::*;
 use kfrc_body::TyId;
@@ -13,6 +14,7 @@ struct Checked {
     pair: TyId,
     flag: TyId,
     ok: u64,
+    tag_only: Option<u64>,
 }
 
 fn summary(caller: &mut Function, raw: &Function, callees: &dyn CalleeProvider) -> Option<Checked> {
@@ -36,7 +38,7 @@ fn summary(caller: &mut Function, raw: &Function, callees: &dyn CalleeProvider) 
     raw.types.semantic().result_err(pointee)?;
     // The shared body may still call checked arithmetic and an option
     // adapter. Reuse normal simplification to prove that drop glue is dead.
-    // pre_inline_fast does not itself run result forwarding.
+    // The single-block input cannot itself contain a forwarding site.
     let (f, _) =
         crate::optimize_function(raw.clone(), callees, crate::OptConfig::pre_inline_fast());
     prove(caller, &f)
@@ -170,10 +172,97 @@ fn prove(caller: &mut Function, f: &Function) -> Option<Checked> {
         pair: caller.types.import_ty(&f.types, f.ty(pair), &mut cache),
         flag: caller.types.import_ty(&f.types, f.ty(cond), &mut cache),
         ok,
+        tag_only: tag_only_error(f, tmp, init, bytes).then_some(err),
     })
 }
 
-pub(super) fn specialize(f: &mut Function, sites: &[Site], callees: &dyn CalleeProvider) {
+// The entry proof excludes all writes. On overflow, accept only a
+// single tag plus word copies from fresh, otherwise untouched locals.
+fn tag_only_error(f: &Function, tmp: ValueId, init: &[ValueId], bytes: u32) -> bool {
+    let mut tag = false;
+    for &v in init {
+        let r = f.inst(v);
+        match r.op {
+            Opcode::Const | Opcode::SlotAddr => {}
+            Opcode::Load => {
+                let base = ValueId(r.a);
+                if !word(f, v)
+                    || r.aux > bytes - 8
+                    || local(f, base, bytes).is_none_or(|s| s.0 == f.inst(tmp).aux)
+                {
+                    return false;
+                }
+            }
+            Opcode::Store if r.a == tmp.0 && r.aux == 0 && !tag => tag = true,
+            Opcode::Store if r.a == tmp.0 && r.aux >= 8 && r.aux <= bytes - 8 => {
+                let load = ValueId(r.b);
+                if f.inst(load).op != Opcode::Load || !init.contains(&load) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    tag
+}
+
+// Look through a by-value residual conversion only when the temporary
+// cannot escape and the callee merely relays its input to the result.
+fn residual_destination(
+    f: &Function,
+    site: &Site,
+    error: BlockId,
+    addresses: &[u8],
+    callees: &dyn CalleeProvider,
+) -> Option<(ValueId, ValueId)> {
+    let &[out, arg, transfer, location, call] = f.blocks[error.index()].insts.as_slice() else {
+        return None;
+    };
+    let bytes = f.slots[f.inst(site.src).aux as usize].size;
+    let r = f.inst(call);
+    let temp = local(f, arg, bytes)?;
+    if transfer != site.residual
+        || r.op != Opcode::Call
+        || r.uses != 0
+        || f.inst(location).op != Opcode::Const
+        || f.inst(arg).uses != 2
+        || addresses[temp.index()] != 1
+        || slot_addr(f, out, bytes)? == temp
+        || f.ty(call) != f.ty(out)
+        || f.extra_slice(r.a, r.b) != [out.0, arg.0, location.0]
+        || copy(f, transfer, bytes)? != (arg, site.src)
+    {
+        return None;
+    }
+    let g = adapter_body(f, call, callees)?;
+    let &[dst, src, _] = g.param_values.as_slice() else {
+        return None;
+    };
+    let [block] = g.blocks.as_slice() else {
+        return None;
+    };
+    let &[n, tmp, a, b] = block.insts.as_slice() else {
+        return None;
+    };
+    if g.abi.c_variadic
+        || g.inst(n).op != Opcode::Const
+        || !matches!(block.term, Terminator::Return(Some(v)) if v == dst)
+        || block.insts.iter().any(|&v| g.inst(v).is_dead())
+        || copy(g, a, bytes)? != (tmp, src)
+        || copy(g, b, bytes)? != (dst, tmp)
+    {
+        return None;
+    }
+    slot_addr(g, tmp, bytes)?;
+    Some((out, call))
+}
+
+pub(super) fn specialize(
+    f: &mut Function,
+    sites: &[Site],
+    addresses: &[u8],
+    callees: &dyn CalleeProvider,
+) {
     if sites.len() < 2 || kfrc_cfg_ir::PassEnv::get().is_disabled("checked_result") {
         return;
     }
@@ -242,6 +331,22 @@ pub(super) fn specialize(f: &mut Function, sites: &[Site], callees: &dyn CalleeP
         f.set_fact(cond, ValueFact::Unknown);
         *f.inst_mut(load) = InstRec::new(Opcode::Field, AliasDomain::NONE, 0, site.tag.0, 0);
         f.set_fact(load, ValueFact::Unknown);
+        if let Some(tag) = check.tag_only
+            && let Some((out, call)) =
+                residual_destination(f, site, then_target.block, addresses, callees)
+        {
+            let c = f.add_const(kfrc_cfg_ir::ir::ConstData::Scalar(u128::from(tag)));
+            let value = site.residual;
+            *f.inst_mut(value) = InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0);
+            f.set_ty(value, f.ty(load));
+            f.set_fact(value, ValueFact::Const(tag));
+            let alias = f.ptr_access_alias(out);
+            *f.inst_mut(call) = InstRec::new(Opcode::Store, alias, 0, out.0, value.0);
+            f.set_ty(call, f.ty(load));
+            f.set_fact(call, ValueFact::Unknown);
+            f.inst_mut(site.producer).mark_dead();
+            continue;
+        }
         f.blocks[site.bb.index()]
             .insts
             .retain(|&v| v != site.producer);

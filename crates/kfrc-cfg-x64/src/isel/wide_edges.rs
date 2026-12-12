@@ -115,12 +115,21 @@ fn projection(
         let &[dst, src, n] = f.extra_slice(r.a, r.b) else {
             continue;
         };
-        let dst = f.inst(ValueId(dst));
+        // Return-place forwarding may already have replaced the final
+        // local by the caller's output parameter. It cannot alias the
+        // callee-private slot whose only uses we counted above.
+        let out = ValueId(dst);
+        let dest = f.inst(out);
+        let local = dest.op == Opcode::SlotAddr
+            && dest.aux != addr.aux
+            && f.slots[dest.aux as usize].size >= bytes;
+        let indirect = f.param_values.first() == Some(&out)
+            && f.ty(out) == f.return_ty
+            && matches!(f.types.shape(f.ty(out)), TypeShape::PlaceAddress { pointee }
+                if f.types.size_align(*pointee).is_some_and(|l| l.size == u64::from(bytes)));
         if src == lr.a
             && scalar_const_u64(f, ValueId(n)) == Some(u64::from(bytes))
-            && dst.op == Opcode::SlotAddr
-            && dst.aux != addr.aux
-            && f.slots[dst.aux as usize].size >= bytes
+            && (local || indirect)
         {
             return Some(Projection {
                 call,
@@ -138,7 +147,7 @@ impl IselCtx<'_> {
     pub(super) fn prepare_wide_edges(&mut self, rpo: &[BlockId]) {
         let f = self.func;
         if f.has_loops
-            || f.slots.len() < 2
+            || f.slots.is_empty()
             || !f
                 .callees
                 .iter()

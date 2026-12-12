@@ -91,49 +91,67 @@ fn wide_return_writes_only_on_the_observing_edge() {
             else_target: edge(no),
         },
     );
-    let dest = slot(&mut f, yes, 1);
-    let (a, b) = f.push_extra(&[dest.0, src.0, k.0]);
-    f.append_inst(
-        yes,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, a, b),
-        unit,
-        ValueFact::Unknown,
-    );
-    let observed = f.append_inst(
-        yes,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 24, dest.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
-    f.set_term(yes, Terminator::Return(Some(observed)));
-    f.set_term(no, Terminator::Return(Some(k)));
-    for extra in [false, true] {
+    for output in [false, true] {
         let mut f = f.clone();
-        if extra {
-            let x = f.append_inst(
-                no,
-                InstRec::new(Opcode::Load, AliasDomain::local(0), 0, src.0, 0),
+        let dest = if output {
+            f.abi.args.push(PassMode::Direct);
+            f.return_ty = ptr;
+            f.add_param(ptr, ValueFact::NonNull, 32)
+        } else {
+            slot(&mut f, yes, 1)
+        };
+        let alias = f.ptr_access_alias(dest);
+        let (a, b) = f.push_extra(&[dest.0, src.0, k.0]);
+        f.append_inst(
+            yes,
+            InstRec::new(Opcode::CopyBytes, alias, 1, a, b),
+            unit,
+            ValueFact::Unknown,
+        );
+        if output {
+            for b in [yes, no] {
+                f.set_term(b, Terminator::Return(Some(dest)));
+            }
+        } else {
+            let observed = f.append_inst(
+                yes,
+                InstRec::new(Opcode::Load, AliasDomain::local(1), 24, dest.0, 0),
                 word,
                 ValueFact::Unknown,
             );
-            f.set_term(no, Terminator::Return(Some(x)));
+            f.set_term(yes, Terminator::Return(Some(observed)));
+            f.set_term(no, Terminator::Return(Some(k)));
         }
-        f.analyze_cfg_and_escapes();
-        f.recompute_uses();
-        let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
-        let stores = |b: usize| {
-            mf.blocks
-                .iter()
-                .find(|block| block.label as usize == b)
-                .unwrap()
-                .insts
-                .iter()
-                .filter(|i| matches!(i, MInst::Store { .. }))
-                .count()
-        };
-        assert_eq!(stores(0), if extra { 4 } else { 0 });
-        if !extra {
-            assert_eq!(stores(1), 4);
+        for extra in [false, true] {
+            let mut f = f.clone();
+            if extra {
+                let x = f.append_inst(
+                    no,
+                    InstRec::new(Opcode::Load, AliasDomain::local(0), 0, src.0, 0),
+                    word,
+                    ValueFact::Unknown,
+                );
+                if !output {
+                    f.set_term(no, Terminator::Return(Some(x)));
+                }
+            }
+            f.analyze_cfg_and_escapes();
+            f.recompute_uses();
+            let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
+            let stores = |b: usize| {
+                mf.blocks
+                    .iter()
+                    .find(|block| block.label as usize == b)
+                    .unwrap()
+                    .insts
+                    .iter()
+                    .filter(|i| matches!(i, MInst::Store { .. }))
+                    .count()
+            };
+            assert_eq!(stores(0), if extra { 4 } else { 0 });
+            if !extra {
+                assert_eq!(stores(1), 4);
+            }
         }
     }
 }

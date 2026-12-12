@@ -41,6 +41,11 @@ fn candidate(f: &Function, bb: BlockId) -> Option<Plan> {
     }
     let tag = tail.next()?;
     let load = f.inst(tag);
+    // The condition may already be available from an earlier block.
+    // Only the comparison intervenes between the snapshot and the fork.
+    if load.op == Opcode::CopyBytes && !cmp.is_pinned() {
+        return Some(Plan::Forward { bb, copy: tag });
+    }
     if load.op != Opcode::Load
         || load.is_pinned()
         || ![cmp.a, cmp.b].contains(&tag.0)
@@ -131,13 +136,19 @@ fn forward_snapshot(
     let src = ValueId(src);
     let to = f.inst(ValueId(dst));
     let from = f.inst(src);
-    if addresses[to.aux as usize] != 1 || f.ty(src) != f.ty(ValueId(dst)) {
+    if to.op != Opcode::SlotAddr
+        || from.op != Opcode::SlotAddr
+        || to.aux == from.aux
+        || addresses[to.aux as usize] != 1
+        || then_target.block == else_target.block
+    {
         return None;
     }
     let a = &f.slots[from.aux as usize];
     let d = &f.slots[to.aux as usize];
     let size = const_copy_bytes(f, r)?;
     if d.is_indirect_ret
+        || a.align < d.align
         || d.size != a.size
         || size != u64::from(d.size)
         || to.uses == u8::MAX
@@ -151,7 +162,7 @@ fn forward_snapshot(
         }
     }
     let mut reads = Vec::new();
-    let mut send = None;
+    let mut sends = Vec::new();
     for target in [then_target, else_target] {
         let mut first = true;
         for &v in &f.blocks[target.block.index()].insts {
@@ -159,7 +170,7 @@ fn forward_snapshot(
             if inst.is_dead() || matches!(inst.op, Opcode::SlotAddr | Opcode::Const) {
                 continue;
             }
-            if inst.op == Opcode::CopyBytes && first && send.is_none() && inst.aux == 1 {
+            if inst.op == Opcode::CopyBytes && first && inst.aux == 1 {
                 // This transfer cannot itself be a planned tag-test snapshot.
                 if matches!(
                     f.blocks[target.block.index()].term,
@@ -171,15 +182,15 @@ fn forward_snapshot(
                     return None;
                 };
                 let addr = f.inst(ValueId(out));
-                if src2 != dst
-                    || addr.op != Opcode::SlotAddr
-                    || addr.aux == from.aux
-                    || addr.aux == to.aux
-                    || const_copy_bytes(f, inst)? != size
-                {
+                let disjoint = if addr.op == Opcode::SlotAddr {
+                    addr.aux != from.aux && addr.aux != to.aux
+                } else {
+                    !a.is_indirect_ret && f.param_values.contains(&ValueId(out))
+                };
+                if src2 != dst || !disjoint || const_copy_bytes(f, inst)? > size {
                     return None;
                 }
-                send = Some((v, out, len));
+                sends.push((v, out, len));
                 break;
             }
             if inst.op != Opcode::Load || inst.a != dst || inst.is_pinned() {
@@ -192,8 +203,10 @@ fn forward_snapshot(
             first = false;
         }
     }
-    let (send, out, len) = send?;
-    if reads.len() + 2 != usize::from(to.uses) {
+    if sends.is_empty()
+        || reads.len() + sends.len() + 1 != usize::from(to.uses)
+        || (!reads.is_empty() && f.ty(src) != f.ty(ValueId(dst)))
+    {
         return None;
     }
     let alias = f.ptr_access_alias(src);
@@ -202,10 +215,13 @@ fn forward_snapshot(
         r.a = src.0;
         r.alias = alias;
     }
-    let (start, _) = f.push_extra(&[out, src.0, len]);
-    let r = f.inst_mut(send);
-    r.a = start;
-    r.flags &= !kfrc_cfg_ir::ir::inst_flags::MOVED_SOURCE;
+    for (send, out, len) in sends {
+        let (start, _) = f.push_extra(&[out, src.0, len]);
+        let r = f.inst_mut(send);
+        r.a = start;
+        r.flags &=
+            !(kfrc_cfg_ir::ir::inst_flags::MOVED_SOURCE | kfrc_cfg_ir::ir::inst_flags::TYPED_COPY);
+    }
     f.mark_dead(copy);
     f.recompute_uses();
     Some(())

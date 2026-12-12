@@ -20,6 +20,8 @@ enum Case {
     ReadBeforeDead,
     Forward,
     Clobbered,
+    Fork,
+    ForkClobbered,
 }
 
 fn check(case: Case, eq: bool) {
@@ -77,7 +79,8 @@ fn check(case: Case, eq: bool) {
     };
     let (a, _, src) = slot(0);
     let (b, id, dst) = slot(1);
-    let forward = matches!(case, Case::Forward | Case::Clobbered);
+    let fork = matches!(case, Case::Fork | Case::ForkClobbered);
+    let forward = fork || matches!(case, Case::Forward | Case::Clobbered);
     let (c, _, output) = slot(2);
     let tag = f.add_param(word, ValueFact::Unknown, 0);
     let payload = f.add_param(word, ValueFact::Unknown, 0);
@@ -94,6 +97,7 @@ fn check(case: Case, eq: bool) {
     let zero = lit(0);
     let sentinel = lit(67);
     let count = lit(if case == Case::Short { 8 } else { 16 });
+    let prefix = lit(8);
     for (alias, addr, off, val) in [
         (a, src, 0, payload),
         (a, src, 8, tag),
@@ -143,7 +147,7 @@ fn check(case: Case, eq: bool) {
     }
     let (base, domain) = if forward { (src, a) } else { (dst, b) };
     let tag_read = f.append_inst(
-        dispatch,
+        if fork { entry } else { dispatch },
         InstRec::new(Opcode::Load, domain, 8, base.0, 0),
         word,
         ValueFact::Unknown,
@@ -199,7 +203,7 @@ fn check(case: Case, eq: bool) {
         ValueFact::Unknown,
     );
     f.set_term(discarded, Terminator::Return(Some(result)));
-    if case == Case::Clobbered {
+    if matches!(case, Case::Clobbered | Case::ForkClobbered) {
         f.append_inst(
             consumer,
             InstRec::new(Opcode::Store, a, 0, src.0, sentinel.0),
@@ -207,9 +211,21 @@ fn check(case: Case, eq: bool) {
             ValueFact::Unknown,
         );
     }
+    let (alias, from) = if fork {
+        let (args, n) = f.push_extra(&[output.0, dst.0, prefix.0]);
+        f.append_inst(
+            consumer,
+            InstRec::new(Opcode::CopyBytes, c, 1, args, n),
+            unit,
+            ValueFact::Unknown,
+        );
+        (c, output)
+    } else {
+        (b, dst)
+    };
     let out = f.append_inst(
         consumer,
-        InstRec::new(Opcode::Load, b, 0, dst.0, 0),
+        InstRec::new(Opcode::Load, alias, 0, from.0, 0),
         word,
         ValueFact::Unknown,
     );
@@ -244,7 +260,9 @@ fn check(case: Case, eq: bool) {
                     after.value, before.value,
                     "{case:?} tag={tag} alternate={alternate}"
                 );
-                let saved = u64::from(case == Case::Forward || dead && case == Case::Eligible);
+                let saved = u64::from(
+                    matches!(case, Case::Forward | Case::Fork) || dead && case == Case::Eligible,
+                );
                 assert_eq!(
                     after.stats.instructions_executed + saved,
                     before.stats.instructions_executed
@@ -260,6 +278,8 @@ fn copy_runs_only_when_the_snapshot_survives() {
         check(Case::Eligible, eq);
         check(Case::Forward, eq);
         check(Case::Clobbered, eq);
+        check(Case::Fork, eq);
+        check(Case::ForkClobbered, eq);
     }
 }
 

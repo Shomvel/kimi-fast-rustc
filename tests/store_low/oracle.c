@@ -6,7 +6,19 @@
 DECL(s8,m8); DECL(s16,m16); DECL(s32,m32); DECL(u8s,u8m); DECL(u16s,u16m); DECL(u32s,u32m);
 typedef void (*write_fn)(void*,int64_t);
 typedef int64_t (*both_fn)(void*,int64_t,int64_t);
+extern _Bool signed_byte(const void *);
+extern _Bool unsigned_word(const void *);
+extern _Bool signed_word(const void *);
 int main(void){
+ for(unsigned v=0;v<=0xffff;v++){
+  const uint8_t p[]={0x55,v&255,v>>8,0xaa};
+  if(signed_byte(p)!=((int8_t)v>=-64) ||
+     unsigned_word(p)!=(v<0xc001) ||
+     signed_word(p)!=((int16_t)v<=-129)){
+   fprintf(stderr,"bad packed comparison %u\n",v);
+   return 1;
+  }
+ }
  const unsigned sizes[]={1,2,4,1,2,4};
  const write_fn writes[]={s8,s16,s32,u8s,u16s,u32s};
  const both_fn both[]={m8,m16,m32,u8m,u16m,u32m};
