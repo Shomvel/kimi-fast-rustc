@@ -246,6 +246,119 @@ pub(super) fn bypass(
     Some(direct.len())
 }
 
+// A guard and a subsequent payload check can both reach a second test of
+// the same tag. Resolve that test separately on the two incoming paths.
+// Once separated, ordinary variant threading can sink the payload.
+pub(super) fn split_retest(f: &mut Function, join: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
+    let b = &f.blocks[join.index()];
+    let Terminator::Switch {
+        discriminant,
+        ref cases,
+        otherwise,
+    } = b.term
+    else {
+        return None;
+    };
+    let &[(key, taken)] = cases.as_slice() else {
+        return None;
+    };
+    let check = taken.block;
+    let exit = otherwise.block;
+    if [join, BlockId(0)].contains(&check)
+        || [join, check, BlockId(0)].contains(&exit)
+        || preds[check.index()] != [join]
+        || !preds[exit.index()].contains(&check)
+        || preds[exit.index()].iter().any(|&p| p != join && p != check)
+    {
+        return None;
+    }
+    let end = &f.blocks[exit.index()];
+    let Terminator::Branch {
+        cond,
+        then_target,
+        else_target,
+    } = end.term
+    else {
+        return None;
+    };
+    let idx = b.params.iter().position(|&v| v == cond)?;
+    let (bits, signed) = f.scalar_int_info(f.ty(cond))?;
+    if !(1..=64).contains(&bits) || key > u64::MAX >> (64 - bits) {
+        return None;
+    }
+    if discriminant != cond {
+        let d = f.inst(discriminant);
+        let (width, _) = f.scalar_int_info(f.ty(discriminant))?;
+        if d.op != Opcode::Cast
+            || decode_cast(d.aux) != CastKind::IntToInt
+            || d.a != cond.0
+            || signed
+            || bits > width
+            || width > 64
+        {
+            return None;
+        }
+    }
+
+    // Matching zero decides truth on either edge. For any other key,
+    // also prove the default can only carry zero.
+    if key != 0 {
+        if preds[join.index()].len() > 8 {
+            return None;
+        }
+        for &p in &preds[join.index()] {
+            let mut ok = true;
+            f.blocks[p.index()].term.for_each_target(|t| {
+                if t.block == join {
+                    let v = f.edge_arg_slice(t.args)[idx];
+                    ok &= f.ty(v) == f.ty(cond)
+                        && const_scalar_of(f, v).is_some_and(|n| n == 0 || n == key);
+                }
+            });
+            if !ok {
+                return None;
+            }
+        }
+    }
+    if !end.params.is_empty()
+        || !then_target.args.is_empty()
+        || !else_target.args.is_empty()
+        || [join, check, exit, then_target.block, else_target.block]
+            .iter()
+            .any(|bb| {
+                let block = &f.blocks[bb.index()];
+                block.is_feature_guard || block.required_features != b.required_features
+            })
+        || end.insts.iter().any(|&v| {
+            let r = f.inst(v);
+            !r.is_dead()
+                && (r.is_pinned()
+                    || r.op != Opcode::Const
+                    || !matches!(f.consts[r.aux as usize], ConstData::Scalar(_)))
+        })
+    {
+        return None;
+    }
+
+    // Both incoming edges are dominated by join, so any shared literals
+    // defined before the retest remain available on both paths.
+    let literals = std::mem::take(&mut f.blocks[exit.index()].insts);
+    f.blocks[join.index()].insts.extend(literals);
+    let (hit, miss) = if key == 0 {
+        (else_target, then_target)
+    } else {
+        (then_target, else_target)
+    };
+    f.blocks[check.index()].term.for_each_target_mut(|t| {
+        if t.block == exit {
+            *t = hit;
+        }
+    });
+    f.set_term(exit, Terminator::Goto(miss));
+    f.bump_def_epoch();
+    Some(())
+}
+
 // When only one edge carries a repacked residual, put the complete pack
 // on that edge. The test must be independent of the pack. No load moves
 // across another memory access, and no definition escapes the edge.

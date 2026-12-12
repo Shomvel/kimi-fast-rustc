@@ -26,7 +26,7 @@ pub(crate) fn eliminate_dead_spill_stores(
     // Build exact physical CFG successors for each block.
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
     for (bi, b) in mfunc.blocks.iter().enumerate() {
-        let mut falls_through = true;
+        let mut falls_through = !b.is_diverging;
         for inst in &b.insts {
             match *inst {
                 MInst::Jmp { target } => {

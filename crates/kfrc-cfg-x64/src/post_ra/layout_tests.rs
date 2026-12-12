@@ -41,6 +41,36 @@ fn mov(dst: PReg, imm: i64) -> MInst {
         imm,
     }
 }
+
+#[test]
+fn allocator_does_not_invent_a_successor_after_a_diverging_call() {
+    for diverges in [true, false] {
+        let mut call = bb(
+            0,
+            0,
+            vec![MInst::CallDirect {
+                symbol: "effect".into(),
+                args: vec![],
+                stack_args: vec![],
+                ret: None,
+                ret2: None,
+                xmm_args: vec![],
+                xmm_rets: vec![],
+                has_wide_vec_arg: false,
+                varargs_al: None,
+                preserve_most: false,
+                extra_rets: vec![],
+            }],
+        );
+        call.is_diverging = diverges;
+        let mut m = machine(vec![call, bb(1, 0, vec![MInst::Trap])]);
+        m.has_calls = true;
+        crate::ra_bridge::allocate_registers_wimmer(&mut m).unwrap();
+        let mut code = m.blocks.iter().flat_map(|b| &b.insts);
+        assert!(code.clone().any(|i| matches!(i, MInst::CallDirect { .. })));
+        assert_eq!(code.any(|i| matches!(i, MInst::Trap)), !diverges);
+    }
+}
 fn ret() -> MInst {
     MInst::Ret {
         ret_regs: vec![PReg::Rax],

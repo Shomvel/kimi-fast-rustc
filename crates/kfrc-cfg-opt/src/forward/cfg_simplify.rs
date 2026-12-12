@@ -399,10 +399,15 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 threaded_any = true;
                 break;
             }
-            let blk = &func.blocks[join.index()];
-            if blk.params.is_empty() {
+            if func.blocks[join.index()].params.is_empty() {
                 continue;
             }
+            if tag_path::split_retest(func, join, &preds).is_some() {
+                stats.branches_folded += 1;
+                threaded_any = true;
+                break;
+            }
+            let blk = &func.blocks[join.index()];
             let mut live_insts: Vec<ValueId> = blk
                 .insts
                 .iter()

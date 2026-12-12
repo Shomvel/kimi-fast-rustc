@@ -625,6 +625,19 @@ impl InlinePolicy {
             && merged_insts <= 400
             && !in_rare_arm
             && matches!(summary.loop_profile, LoopProfile::SingleSmallLoop { body_insts, .. } if body_insts <= 40);
+        // A small Result producer writing caller scratch can expose the
+        // discriminant after nested readers inline. Require the same net
+        // growth as a free site, even if the loop has many callers.
+        let local_result_loop = !in_cold && !in_rare_arm && !in_loop
+            && net_growth <= 4 && summary.residual_cold_cost <= 12
+            && ctx.arg_slot_mask & 1 != 0
+            && (1..=16).contains(&summary.sret_bytes)
+            && summary.live_insts <= 24 && summary.block_count <= 10
+            && summary.slot_bytes <= 48 && merged_insts <= 600
+            && matches!(summary.loop_profile, LoopProfile::SingleSmallLoop { .. })
+            && matches!(ctx.callee_fn.types.shape(ctx.callee_fn.return_ty),
+                kfrc_body::TypeShape::PlaceAddress { pointee }
+                    if ctx.callee_fn.types.semantic().result_err(*pointee).is_some());
         let loop_allowed = match summary.loop_profile {
             LoopProfile::None => true,
             LoopProfile::SingleSmallLoop {
@@ -650,7 +663,7 @@ impl InlinePolicy {
                             && body_insts <= 64
                             && summary.live_insts <= 120)
                 } else {
-                    net_growth == 0 || (merged_insts <= 400 && (small_loop_candidate
+                    net_growth == 0 || local_result_loop || (merged_insts <= 400 && (small_loop_candidate
                         || (is_always_inline && (is_simd || body_insts <= 40))))
                 }
             }
