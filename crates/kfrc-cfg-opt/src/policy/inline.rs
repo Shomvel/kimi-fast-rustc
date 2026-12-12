@@ -686,6 +686,34 @@ impl InlinePolicy {
                 || (is_micro_reader && ctx.repeat_count < if in_loop { 16 } else { 8 })
                 || exposes_feature_leaves(ctx, callees));
 
+        // Repeated short literal comparisons can share a length dispatch.
+        // Give a small boolean helper the free-site budget after the
+        // ordinary repeat cap. The short equality reducer proves each
+        // individual replacement separately, including its zero-only uses.
+        let short_compare = !in_cold
+            && !in_loop
+            && !summary.has_loops
+            && (4..64).contains(&ctx.repeat_count)
+            && !inline_cfg.is_disabled("length_dispatch")
+            && !inline_cfg.is_disabled("slice_cmp")
+            && ctx.projected_insts <= 1200
+            && summary.live_insts <= 32
+            && matches!(ctx.callee_fn.types.shape(ctx.callee_fn.return_ty), kfrc_body::TypeShape::Bool)
+            && ctx.args.len() == 2
+            && ctx.args.iter().any(|&v| {
+                let r = ctx.caller.inst(v);
+                r.op == Opcode::MakeSlice && matches!(
+                    kfrc_cfg_ir::pointer::scalar_const_u64(ctx.caller, ValueId(r.b)), Some(1..=8)
+                )
+            })
+            && ctx.callee_fn.blocks.iter().flat_map(|b| &b.insts).any(|&v| {
+                let r = ctx.callee_fn.inst(v);
+                !r.is_dead()
+                    && r.op == Opcode::Call
+                    && r.alias == kfrc_cfg_ir::alias::AliasDomain::READONLY_CONST
+                    && matches!(ctx.callee_fn.callees[r.aux as usize].symbol.as_str(), "memcmp" | "bcmp")
+            });
+        let is_free_site = is_free_site || short_compare;
         // Per-caller repeat cap
         let repeat_max = if is_micro_reader {
             if in_loop { 16 } else { 8 }
@@ -695,6 +723,7 @@ impl InlinePolicy {
             4
         };
         if !is_tiny_leaf
+            && !short_compare
             && ctx.repeat_count >= repeat_max
             && summary.live_insts > 10
             && net_growth > 2

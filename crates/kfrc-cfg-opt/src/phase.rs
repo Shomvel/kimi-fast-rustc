@@ -19,6 +19,7 @@ use kfrc_cfg_ir::ir::{
 use crate::reducers::switch_lut;
 
 mod short_equality;
+mod length_dispatch;
 
 /// Action returned by [`Reducer::reduce_inst`] during a single-pass [`CopyingPhase`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,7 +563,7 @@ pub struct SliceCmpReducer {
     short_sites: kfrc_body::fx_hash::HashMap<ValueId, u8>,
     pub enabled: bool,
     pub slice_cmps_inlined: u32,
-    max_sites: u32,
+    max_short_sites: u32,
 }
 
 impl SliceCmpReducer {
@@ -571,7 +572,7 @@ impl SliceCmpReducer {
             short_sites: if enabled { short_equality::sites(input) } else { Default::default() },
             enabled,
             slice_cmps_inlined: 0,
-            max_sites: 16,
+            max_short_sites: 16,
         }
     }
 }
@@ -579,7 +580,7 @@ impl SliceCmpReducer {
 impl Reducer for SliceCmpReducer {
     fn reduce_inst(&mut self, ctx: &mut CopyCtx<'_>, rec: InstRec, in_v: ValueId) -> ReduceAction {
         if !self.enabled
-            || self.slice_cmps_inlined >= self.max_sites
+            || self.slice_cmps_inlined >= self.max_short_sites
             || rec.op != Opcode::Call
             || rec.b != 3
             || ctx.output.blocks[ctx.cur_out_blk.index()].is_cold
@@ -602,7 +603,7 @@ impl Reducer for SliceCmpReducer {
             self.slice_cmps_inlined += 1;
             return ReduceAction::Replace(short_equality::emit(ctx, a, b, bytes, ret_ty));
         }
-        if ctx.out_scalar_const_u64(len).is_some() {
+        if self.slice_cmps_inlined >= 16 || ctx.out_scalar_const_u64(len).is_some() {
             return ReduceAction::Keep;
         }
 
@@ -1317,7 +1318,7 @@ pub struct LateLowerStats {
 ///
 /// Zero-cost O(1) bypass when none of the enabled late reducers have candidate ops in `func`.
 pub fn run_phase3_late_lower(
-    func: Function,
+    mut func: Function,
     flags: FuncFlags,
     enable_switch_lut: bool,
     enable_slice_cmp: bool,
@@ -1340,12 +1341,21 @@ pub fn run_phase3_late_lower(
         return (func, LateLowerStats::default());
     }
 
+    let mut slice_cmp = SliceCmpReducer::from_input(&func, want_scmp);
+    if slice_cmp.short_sites.len() >= 6
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("length_dispatch")
+        && length_dispatch::group(&mut func)
+    {
+        // Grouped comparisons are bounded straight-line loads, not the
+        // multi-block fallback used for dynamic lengths.
+        slice_cmp.max_short_sites = 64;
+    }
     let mut stack = Stack::new(
         CopyChainReducer::new(),
         Stack::new(
             smallcopy,
             Stack::new(
-                SliceCmpReducer::from_input(&func, want_scmp),
+                slice_cmp,
                 Stack::new(SwitchLutReducer::new(want_lut), IdentityReducer),
             ),
         ),
