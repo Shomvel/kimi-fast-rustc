@@ -24,6 +24,7 @@ pub mod bump;
 pub mod cloner;
 pub mod heap_opt;
 mod idiom;
+mod pointer_fill;
 mod licm_bce;
 pub mod peel;
 mod promote;
@@ -170,6 +171,7 @@ pub fn optimize_loops_and_heap_with_callees(
     let mut runrolled_headers: HashSet<BlockId> = HashSet::default();
     if !env.is_disabled("loop_idiom") {
         let prev_id = stats.loops_idiom_lowered;
+        pointer_fill::run(func, &mut stats);
         run_loop_idiom_recognize(func, &mut stats);
         if stats.loops_idiom_lowered > prev_id {
             func.analyze_cfg_and_escapes();

@@ -386,6 +386,19 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             if join == BlockId(0) {
                 continue;
             }
+            if let Terminator::Branch { then_target, else_target, .. } = func.blocks[join.index()].term
+                && then_target.block == else_target.block
+                && !then_target.args.is_empty()
+                && let Some(count) = tag_path::bypass(func, join, &dom, &preds, &use_blocks)
+            {
+                stats.branches_folded += count as u32;
+                threaded_any = true;
+                break;
+            }
+            if tag_path::sink_pack(func, join, &use_blocks).is_some() {
+                threaded_any = true;
+                break;
+            }
             let blk = &func.blocks[join.index()];
             if blk.params.is_empty() {
                 continue;

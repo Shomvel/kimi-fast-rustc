@@ -26,6 +26,7 @@ mod path_mem;
 mod reduce;
 mod repeated_guard;
 mod sroa;
+mod tag_path;
 
 pub use self::cfg_simplify::{cleanup_layout_cfg, merge_linear_blocks};
 pub use self::sroa::promote_local_slots;

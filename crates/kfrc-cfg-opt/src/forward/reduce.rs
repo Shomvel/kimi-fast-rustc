@@ -1468,6 +1468,29 @@ pub(super) fn reduce_single_inst(
                     }
                 }
                 let rrec = out.inst(r);
+                // Adjacent scaled indices: (i + delta) * k - i * k.
+                // The distance is constant even if either product wrapped.
+                // Keep the original indices for all ordering / bounds tests.
+                if lrec.op == Opcode::BinOp && rrec.op == Opcode::BinOp
+                    && matches!(decode_binop(lrec.aux), BinaryOp::Mul | BinaryOp::MulUnchecked)
+                    && matches!(decode_binop(rrec.aux), BinaryOp::Mul | BinaryOp::MulUnchecked)
+                    && lrec.b == rrec.b
+                    && let Some((bits, false)) = int_info
+                    && [ty, out.ty(l), out.ty(r), out.ty(ValueId(lrec.a)),
+                        out.ty(ValueId(rrec.a)), out.ty(ValueId(lrec.b))].iter().all(|&t| {
+                        matches!(out.types.shape(t), TypeShape::Int { .. })
+                            && out.scalar_int_info(t) == int_info
+                    })
+                    && let Some(scale) = const_scalar_of(out, ValueId(lrec.b))
+                    && let InstRec { op: Opcode::BinOp, a, b, aux, .. } = out.inst(ValueId(lrec.a))
+                    && a == rrec.a
+                    && matches!(decode_binop(aux), BinaryOp::Add | BinaryOp::AddUnchecked)
+                    && let Some(delta) = const_scalar_of(out, ValueId(b))
+                {
+                    let distance = scale.wrapping_mul(delta) & (u64::MAX >> (64 - bits));
+                    stats.constants_folded += 1;
+                    return emit_const_scalar(out, bb, distance, ty, gvn);
+                }
                 if rrec.op == Opcode::BinOp
                     && matches!(decode_binop(rrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
                     && ValueId(rrec.a) == l
