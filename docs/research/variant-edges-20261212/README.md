@@ -152,3 +152,22 @@ humantime drivers. Top500 was not replayed.
 
 SHA-256 of `git diff --binary 2b46015 217d382 -- crates tests`:
 `d407402020db24232f03fd80f1e44883d136cd257eab9301333e5262faf42e2f`.
+
+## Follow-up: nested unsigned bounds
+
+After copy cleanup, `x < a && x < b` needs only the second comparison
+when `b <= a` and both failures take the same edge with the same values.
+In the fastrand driver the first bound was 1,000,000 and the second
+551,616. Removing the first comparison shrank main from 841 to 825
+bytes. This was the only changed executable among the 20 compared to
+D12. All primary and library outputs matched. A 12-pair run measured
+−5.39% wall [−6.58, −4.61]. A 48-pair repeat of the identical fastrand
+binary in a second experiment measured −5.81% [−7.59, −4.97].
+The repeat's cycles estimate was −1.04% [−1.54, −0.51]; the instruction
+count changed by only −0.05%. The tables above are the D12 measurements;
+the full suites were not retimed after this change.
+
+Driver SHA-256 (both follow-up runs):
+`c62dbe8034d6277535dece8c8079b73bc486bcd5a607ece06f86c8ed8e2c218c`.
+Other experiments on interval folding, reconverging Option branches,
+loop scalar promotion and narrow code generation are excluded.

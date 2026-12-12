@@ -634,7 +634,11 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
             crate::memcpyopt::sink_discarded_copies(func);
         }
     }
-    let term_folded = lir_cleanup(func);
+    let mut term_folded = lir_cleanup(func);
+    if optimize && super::range_pair::fold_nested_bounds(func) {
+        lir_cleanup(func);
+        term_folded = true;
+    }
 
     // Step 1.5 (C3): Erase non-single-block `StorageLive`/`StorageDead` markers before CFG layout
     // cleanup so cross-block markers never block empty-block threading.
