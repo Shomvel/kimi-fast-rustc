@@ -981,11 +981,21 @@ pub fn fused_forward_reduce(
                     } else {
                         c
                     };
-                    // 2) `Branch(Cmp(a, b) != 0)` == `Branch(Ne(a, b))`!
-                    let final_cond = if out.inst(c_unwrapped).op == Opcode::BinOp
+                    // 2) `Branch(unwrap_three_way_cmp(a, b) != 0)` == `Branch(Ne(a, b))`!
+                    let three_way_branch = if !kfrc_cfg_ir::PassEnv::get()
+                        .is_disabled("three_way_cmp_switch")
+                    {
+                        reduce::unwrap_three_way_cmp(&out, c_unwrapped)
+                            .map(|(ca, cb, csigned, _)| (ca, cb, csigned))
+                    } else if out.inst(c_unwrapped).op == Opcode::BinOp
                         && decode_binop(out.inst(c_unwrapped).aux) == BinaryOp::Cmp
                     {
                         let crec = out.inst(c_unwrapped);
+                        Some((ValueId(crec.a), ValueId(crec.b), crec.is_signed()))
+                    } else {
+                        None
+                    };
+                    let final_cond = if let Some((ca, cb, csigned)) = three_way_branch {
                         let bool_ty = out.types.intern(
                             kfrc_body::TypeShape::Bool,
                             Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
@@ -994,10 +1004,10 @@ pub fn fused_forward_reduce(
                             Opcode::BinOp,
                             AliasDomain::NONE,
                             encode_binop(BinaryOp::Ne),
-                            crec.a,
-                            crec.b,
+                            ca.0,
+                            cb.0,
                         );
-                        if crec.is_signed() {
+                        if csigned {
                             nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
                         }
                         stats.constants_folded += 1;
@@ -1042,7 +1052,15 @@ pub fn fused_forward_reduce(
                     }
                 } else {
                     let start_pf = path_by_block.get(start_bb.index());
-                    let d_is_three_way_cmp = {
+                    let allow_3way =
+                        !kfrc_cfg_ir::PassEnv::get().is_disabled("three_way_cmp_switch");
+                    let d_cmp = if allow_3way {
+                        reduce::unwrap_three_way_cmp(&out, d)
+                    } else {
+                        None
+                    };
+                    let d_bits = out.scalar_int_info(out.ty(d)).map_or(8u8, |(b, _)| b);
+                    let d_is_three_way_cmp = d_cmp.is_some() || {
                         let mut cur = d;
                         let mut found = false;
                         for _ in 0..4 {
@@ -1078,10 +1096,15 @@ pub fn fused_forward_reduce(
                     let mut mapped_cases: Vec<(u64, JumpTarget)> = cases
                         .iter()
                         .filter(|&&(k, t)| {
+                            let valid_3way = if let Some((_, _, _, rep)) = d_cmp {
+                                k == 0 || k == 1 || reduce::three_way_is_neg1(k, rep, d_bits)
+                            } else {
+                                !d_is_three_way_cmp
+                                    || matches!(k, 0 | 1 | 0xff | 0xffff | 0xffff_ffff | u64::MAX)
+                            };
                             block_map[t.block.index()].is_some()
                                 && start_pf.is_none_or(|pf| !pf.is_not_eq_const(d, k))
-                                && (!d_is_three_way_cmp
-                                    || matches!(k, 0 | 1 | 0xff | 0xffff | 0xffff_ffff | u64::MAX))
+                                && valid_3way
                         })
                         .map(|&(k, t)| {
                             (
@@ -1104,7 +1127,16 @@ pub fn fused_forward_reduce(
                         matches!(ob.term, Terminator::Unreachable)
                             && ob.insts.iter().all(|&v| input.inst(v).is_dead())
                     };
-                    let range_covered = if is_zero_or_one_val(&out, d) {
+                    let range_covered = if let Some((_, _, _, rep)) = d_cmp {
+                        let has_eq = mapped_cases.iter().any(|&(k, _)| k == 0)
+                            || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, 0));
+                        let has_gt = mapped_cases.iter().any(|&(k, _)| k == 1)
+                            || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, 1));
+                        let has_lt = mapped_cases
+                            .iter()
+                            .any(|&(k, _)| reduce::three_way_is_neg1(k, rep, d_bits));
+                        has_eq && has_gt && has_lt
+                    } else if is_zero_or_one_val(&out, d) {
                         (0..=1u64).all(|val| {
                             mapped_cases.iter().any(|&(k, _)| k == val)
                                 || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, val))
@@ -1159,20 +1191,67 @@ pub fn fused_forward_reduce(
                         !(t.block == mo.block && out.edge_arg_slice(t.args) == mo_args.as_slice())
                     });
 
+                    let direct_3way_branch = if mapped_cases.len() == 1 {
+                        if let Some((ca, cb, csigned, rep)) = d_cmp {
+                            let k = mapped_cases[0].0;
+                            let cmp_op = if k == 0 {
+                                Some(BinaryOp::Eq)
+                            } else if k == 1 {
+                                Some(BinaryOp::Gt)
+                            } else if reduce::three_way_is_neg1(k, rep, d_bits) {
+                                Some(BinaryOp::Lt)
+                            } else {
+                                None
+                            };
+                            cmp_op.map(|op| (op, ca, cb, csigned, mapped_cases[0].1))
+                        } else if out.inst(d).op == Opcode::BinOp
+                            && decode_binop(out.inst(d).aux) == BinaryOp::Cmp
+                        {
+                            let crec = out.inst(d);
+                            let cmp_op = match mapped_cases[0].0 {
+                                0 => Some(BinaryOp::Eq),
+                                1 => Some(BinaryOp::Gt),
+                                0xff | u64::MAX => Some(BinaryOp::Lt),
+                                _ => None,
+                            };
+                            cmp_op.map(|op| {
+                                (
+                                    op,
+                                    ValueId(crec.a),
+                                    ValueId(crec.b),
+                                    crec.is_signed(),
+                                    mapped_cases[0].1,
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    } else if mapped_cases.len() == 2
+                        && let Some((ca, cb, csigned, rep)) = d_cmp
+                        && mapped_cases[0].1.block == mapped_cases[1].1.block
+                        && out.edge_arg_slice(mapped_cases[0].1.args)
+                            == out.edge_arg_slice(mapped_cases[1].1.args)
+                    {
+                        let (k0, k1) = (mapped_cases[0].0, mapped_cases[1].0);
+                        let has_eq = k0 == 0 || k1 == 0;
+                        let has_gt = k0 == 1 || k1 == 1;
+                        let has_lt = reduce::three_way_is_neg1(k0, rep, d_bits)
+                            || reduce::three_way_is_neg1(k1, rep, d_bits);
+                        let cmp_op = match (has_lt, has_eq, has_gt) {
+                            (false, true, true) => Some(BinaryOp::Ge),
+                            (true, true, false) => Some(BinaryOp::Le),
+                            (true, false, true) => Some(BinaryOp::Ne),
+                            _ => None,
+                        };
+                        cmp_op.map(|op| (op, ca, cb, csigned, mapped_cases[0].1))
+                    } else {
+                        None
+                    };
+
                     if mapped_cases.is_empty() {
                         stats.branches_folded += 1;
                         Terminator::Goto(mo)
-                    } else if mapped_cases.len() == 1
-                        && out.inst(d).op == Opcode::BinOp
-                        && decode_binop(out.inst(d).aux) == BinaryOp::Cmp
-                        && let Some(cmp_op) = match mapped_cases[0].0 {
-                            0 => Some(BinaryOp::Eq),
-                            1 => Some(BinaryOp::Gt),
-                            0xff | u64::MAX => Some(BinaryOp::Lt),
-                            _ => None,
-                        }
-                    {
-                        let crec = out.inst(d);
+                    } else if let Some((cmp_op, ca, cb, csigned, then_t)) = direct_3way_branch {
                         let bool_ty = out.types.intern(
                             kfrc_body::TypeShape::Bool,
                             Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
@@ -1181,17 +1260,17 @@ pub fn fused_forward_reduce(
                             Opcode::BinOp,
                             AliasDomain::NONE,
                             encode_binop(cmp_op),
-                            crec.a,
-                            crec.b,
+                            ca.0,
+                            cb.0,
                         );
-                        if crec.is_signed() {
+                        if csigned {
                             nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
                         }
                         let cond_v = out.append_inst(cur_bb, nrec, bool_ty, ValueFact::Unknown);
                         stats.branches_folded += 1;
                         Terminator::Branch {
                             cond: cond_v,
-                            then_target: mapped_cases[0].1,
+                            then_target: then_t,
                             else_target: mo,
                         }
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {

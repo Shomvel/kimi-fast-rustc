@@ -525,12 +525,18 @@ impl InlinePolicy {
         let is_sole = callees.is_sole_call_site(ctx.callee_sym);
         let incoming = callees.incoming_calls(ctx.callee_sym);
         let call_sites_total = incoming.map_or(1, |i| i.sites);
-        let inherited_hot = !in_loop
+        let caller_in_hot_loop = callees
+            .incoming_calls(&ctx.caller.symbol)
+            .is_some_and(|i| i.in_hot_loop);
+        let inherited_hot = !in_loop && !in_cold && !in_rare_arm && caller_in_hot_loop;
+        let hot_loop_small_arm = !inline_cfg.is_disabled("inherited_hot_budget")
+            && !in_loop
             && !in_cold
-            && !in_rare_arm
-            && callees
-                .incoming_calls(&ctx.caller.symbol)
-                .is_some_and(|i| i.in_hot_loop);
+            && in_rare_arm
+            && caller_in_hot_loop
+            && !summary.has_loops
+            && !summary.calls_external
+            && summary.live_insts <= 36;
         let is_drop_glue = ctx.callee_sym.contains("drop_in_place");
 
         let (mut net_growth, savings) = summary.call_site_net_growth(
@@ -1012,7 +1018,13 @@ impl InlinePolicy {
         } else {
             f64::from(inline_cfg.inline_ordinary)
                 + f64::from(savings)
-                + if inherited_hot { 12.0 } else { 0.0 }
+                + if inherited_hot {
+                    12.0
+                } else if hot_loop_small_arm {
+                    32.0
+                } else {
+                    0.0
+                }
                 + devirt_bonus
                 + if is_always_inline { 20.0 } else if is_hint_inline { 12.0 } else { 0.0 }
         };
@@ -1059,7 +1071,12 @@ impl InlinePolicy {
 
         if !in_loop {
             if in_rare_arm {
-                benefit = benefit.min(6.0 + (savings as f64));
+                let rare_cap = if hot_loop_small_arm {
+                    52.0 + (savings as f64)
+                } else {
+                    6.0 + (savings as f64)
+                };
+                benefit = benefit.min(rare_cap);
             }
             if is_drop_glue && summary.live_insts > 14 {
                 benefit = benefit.min(6.0 + (savings as f64));
@@ -1119,7 +1136,17 @@ impl InlinePolicy {
         if !is_sole {
             let (used, limit) = if in_loop {
                 (ctx.hot_growth_used, inline_cfg.inline_hot_total)
-            } else { (ctx.ord_growth_used, inline_cfg.inline_ord_total) };
+            } else if (inherited_hot || hot_loop_small_arm)
+                && !summary.has_loops
+                && !inline_cfg.is_disabled("inherited_hot_budget")
+            {
+                (
+                    ctx.ord_growth_used,
+                    inline_cfg.inline_ord_total.saturating_mul(3).min(192),
+                )
+            } else {
+                (ctx.ord_growth_used, inline_cfg.inline_ord_total)
+            };
             if net_growth > limit.saturating_sub(used).saturating_sub(ctx.reserved_growth) {
                 return InlineDecision::Reject(InlineRejectReason::CallerBudgetExhausted);
             }
