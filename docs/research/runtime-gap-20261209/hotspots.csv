@@ -1,0 +1,60 @@
+executable,sha256,total_samples,function,samples
+exe_adler2_llvm,5e2cc88405259a051752e4989ba6814619bb5f77495d61dc9ce35d12858b28de,2987,<adler2::Adler32>::write_slice,2941
+exe_adler2_llvm,5e2cc88405259a051752e4989ba6814619bb5f77495d61dc9ce35d12858b28de,2987,(shared library),40
+exe_adler2_llvm,5e2cc88405259a051752e4989ba6814619bb5f77495d61dc9ce35d12858b28de,2987,core::fmt::Formatter::pad_integral,1
+exe_adler2_llvm,5e2cc88405259a051752e4989ba6814619bb5f77495d61dc9ce35d12858b28de,2987,std::sync::once::Once::call_once::{{closure}},1
+exe_adler2_llvm,5e2cc88405259a051752e4989ba6814619bb5f77495d61dc9ce35d12858b28de,2987,core::fmt::write,1
+exe_adler2_v3,50f11300f4fbef0cb3bc6c2e8c5ff9b6cce3de61f84bcc10d371ce74d5fcb1ea,5150,<adler2::Adler32>::compute,5081
+exe_adler2_v3,50f11300f4fbef0cb3bc6c2e8c5ff9b6cce3de61f84bcc10d371ce74d5fcb1ea,5150,(shared library),46
+exe_adler2_v3,50f11300f4fbef0cb3bc6c2e8c5ff9b6cce3de61f84bcc10d371ce74d5fcb1ea,5150,drv_adler2::main,18
+exe_adler2_v3,50f11300f4fbef0cb3bc6c2e8c5ff9b6cce3de61f84bcc10d371ce74d5fcb1ea,5150,adler2::adler32_slice,2
+exe_adler2_v3,50f11300f4fbef0cb3bc6c2e8c5ff9b6cce3de61f84bcc10d371ce74d5fcb1ea,5150,std::sys::args::unix::imp::ARGV_INIT_ARRAY::init_wrapper,1
+exe_base64_llvm,728ec9a0bbd55d5e6d2fefdff58f5abd079fdfaeeb9eefa560668102ba30e110,1648,<base64::engine::general_purpose::GeneralPurpose as base64::engine::Engine>::internal_decode,810
+exe_base64_llvm,728ec9a0bbd55d5e6d2fefdff58f5abd079fdfaeeb9eefa560668102ba30e110,1648,base64::engine::general_purpose::encode_scalar_tail,661
+exe_base64_llvm,728ec9a0bbd55d5e6d2fefdff58f5abd079fdfaeeb9eefa560668102ba30e110,1648,(shared library),87
+exe_base64_llvm,728ec9a0bbd55d5e6d2fefdff58f5abd079fdfaeeb9eefa560668102ba30e110,1648,core::str::converts::from_utf8,60
+exe_base64_llvm,728ec9a0bbd55d5e6d2fefdff58f5abd079fdfaeeb9eefa560668102ba30e110,1648,base64::engine::general_purpose::decode_suffix::decode_suffix,7
+exe_base64_v3,bc5483be2b5d9fff0411f184e9d51b52b2d16857854d841d6e69f66e99cf46dd,3956,base64::engine::general_purpose::decode::decode_chunk_8,1727
+exe_base64_v3,bc5483be2b5d9fff0411f184e9d51b52b2d16857854d841d6e69f66e99cf46dd,3956,base64::engine::general_purpose::decode::decode_complete_quads,1145
+exe_base64_v3,bc5483be2b5d9fff0411f184e9d51b52b2d16857854d841d6e69f66e99cf46dd,3956,base64::engine::general_purpose::encode_scalar_tail,619
+exe_base64_v3,bc5483be2b5d9fff0411f184e9d51b52b2d16857854d841d6e69f66e99cf46dd,3956,<alloc::vec::Vec<u8>>::resize,284
+exe_base64_v3,bc5483be2b5d9fff0411f184e9d51b52b2d16857854d841d6e69f66e99cf46dd,3956,(shared library),69
+exe_fastrand_llvm,07e96df3e4ed586d0d24c6d51442ec8bb3f5a8db1d6749caa1da28aafc9cc3c7,393,drv_fastrand::main,385
+exe_fastrand_llvm,07e96df3e4ed586d0d24c6d51442ec8bb3f5a8db1d6749caa1da28aafc9cc3c7,393,(shared library),5
+exe_fastrand_llvm,07e96df3e4ed586d0d24c6d51442ec8bb3f5a8db1d6749caa1da28aafc9cc3c7,393,_start,2
+exe_fastrand_llvm,07e96df3e4ed586d0d24c6d51442ec8bb3f5a8db1d6749caa1da28aafc9cc3c7,393,std::sync::once_lock::OnceLock<T>::initialize,1
+exe_fastrand_v3,9dea4d2e70a0d6b63516fc8dcdc8a5bd955e1b9cbcb5a7e36162ee99323ba25c,788,drv_fastrand::main,754
+exe_fastrand_v3,9dea4d2e70a0d6b63516fc8dcdc8a5bd955e1b9cbcb5a7e36162ee99323ba25c,788,(shared library),29
+exe_fastrand_v3,9dea4d2e70a0d6b63516fc8dcdc8a5bd955e1b9cbcb5a7e36162ee99323ba25c,788,std::io::buffered::bufwriter::BufWriter<W>::flush_buf,1
+exe_fastrand_v3,9dea4d2e70a0d6b63516fc8dcdc8a5bd955e1b9cbcb5a7e36162ee99323ba25c,788,core::fmt::write,1
+exe_fastrand_v3,9dea4d2e70a0d6b63516fc8dcdc8a5bd955e1b9cbcb5a7e36162ee99323ba25c,788,<&std::io::stdio::Stdout as std::io::Write>::write_fmt,1
+exe_semver_llvm,645db82804a0f1484904f3d42bca3fb1b0ba14ec438a26247487df2c0a4b6d6d,1220,drv_semver::main,150
+exe_semver_llvm,645db82804a0f1484904f3d42bca3fb1b0ba14ec438a26247487df2c0a4b6d6d,1220,(shared library),135
+exe_semver_llvm,645db82804a0f1484904f3d42bca3fb1b0ba14ec438a26247487df2c0a4b6d6d,1220,semver::eval::matches_impl,107
+exe_semver_llvm,645db82804a0f1484904f3d42bca3fb1b0ba14ec438a26247487df2c0a4b6d6d,1220,<semver::VersionReq>::matches,104
+exe_semver_llvm,645db82804a0f1484904f3d42bca3fb1b0ba14ec438a26247487df2c0a4b6d6d,1220,semver::parse::version_req,90
+exe_semver_v3,135ce4da3fc8db7679955d94cedca7f6d3f7986e6e1bf28f2a91ac84a3b88c4e,3679,semver::eval::matches_req,441
+exe_semver_v3,135ce4da3fc8db7679955d94cedca7f6d3f7986e6e1bf28f2a91ac84a3b88c4e,3679,<str>::strip_prefix::<char>,394
+exe_semver_v3,135ce4da3fc8db7679955d94cedca7f6d3f7986e6e1bf28f2a91ac84a3b88c4e,3679,(shared library),392
+exe_semver_v3,135ce4da3fc8db7679955d94cedca7f6d3f7986e6e1bf28f2a91ac84a3b88c4e,3679,semver::parse::numeric_identifier,301
+exe_semver_v3,135ce4da3fc8db7679955d94cedca7f6d3f7986e6e1bf28f2a91ac84a3b88c4e,3679,semver::parse::identifier,260
+exe_serde_json_llvm,f6766203ec69c9c01366d0d7d1345c48fe15b7e64dd948f8810dbd04c44913bd,1296,(shared library),287
+exe_serde_json_llvm,f6766203ec69c9c01366d0d7d1345c48fe15b7e64dd948f8810dbd04c44913bd,1296,<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::<&mut serde_json::de::Deserializer<serde_json::read::StrRead>>,182
+exe_serde_json_llvm,f6766203ec69c9c01366d0d7d1345c48fe15b7e64dd948f8810dbd04c44913bd,1296,"<alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, serde_json::value::Value>>::insert_entry",91
+exe_serde_json_llvm,f6766203ec69c9c01366d0d7d1345c48fe15b7e64dd948f8810dbd04c44913bd,1296,<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_map::<serde_json::de::MapAccess<serde_json::read::StrRead>>,73
+exe_serde_json_llvm,f6766203ec69c9c01366d0d7d1345c48fe15b7e64dd948f8810dbd04c44913bd,1296,"serde_json::ser::format_escaped_str::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter>",70
+exe_serde_json_v3,25f1244d497af7b0e4e993b33e60d88f7c3ef43f76ad93f3db67b3886801cf14,4071,<&mut serde_json::de::Deserializer<serde_json::read::StrRead> as serde_core::de::Deserializer>::deserialize_any::<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor>,575
+exe_serde_json_v3,25f1244d497af7b0e4e993b33e60d88f7c3ef43f76ad93f3db67b3886801cf14,4071,(shared library),453
+exe_serde_json_v3,25f1244d497af7b0e4e993b33e60d88f7c3ef43f76ad93f3db67b3886801cf14,4071,<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_map::<serde_json::de::MapAccess<serde_json::read::StrRead>>,425
+exe_serde_json_v3,25f1244d497af7b0e4e993b33e60d88f7c3ef43f76ad93f3db67b3886801cf14,4071,<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_seq::<serde_json::de::SeqAccess<serde_json::read::StrRead>>,364
+exe_serde_json_v3,25f1244d497af7b0e4e993b33e60d88f7c3ef43f76ad93f3db67b3886801cf14,4071,<&mut alloc::vec::Vec<u8> as std::io::Write>::write_all,202
+exe_unicode-segmentation_llvm,aa8c47cecb214b6b9aa8f87e413612879ecb51db4b6c6d8431b0570a79564b12,8201,drv_unicode_segmentation::main,4480
+exe_unicode-segmentation_llvm,aa8c47cecb214b6b9aa8f87e413612879ecb51db4b6c6d8431b0570a79564b12,8201,unicode_segmentation::tables::word::word_category,2139
+exe_unicode-segmentation_llvm,aa8c47cecb214b6b9aa8f87e413612879ecb51db4b6c6d8431b0570a79564b12,8201,<unicode_segmentation::grapheme::GraphemeCursor>::grapheme_category,446
+exe_unicode-segmentation_llvm,aa8c47cecb214b6b9aa8f87e413612879ecb51db4b6c6d8431b0570a79564b12,8201,core::unicode::unicode_data::alphabetic::lookup_slow,436
+exe_unicode-segmentation_llvm,aa8c47cecb214b6b9aa8f87e413612879ecb51db4b6c6d8431b0570a79564b12,8201,core::unicode::unicode_data::n::lookup_slow,260
+exe_unicode-segmentation_v3,6462e4d5673bb411ff9028541b25d927002a9a5abcb7af9e94c1243cc24cf877,15052,unicode_segmentation::tables::derived_property::InCB_Extend,3593
+exe_unicode-segmentation_v3,6462e4d5673bb411ff9028541b25d927002a9a5abcb7af9e94c1243cc24cf877,15052,"<[(char, char, unicode_segmentation::tables::word::WordCat)]>::binary_search_by::<unicode_segmentation::tables::word::bsearch_range_value_table::{closure#0}>",2961
+exe_unicode-segmentation_v3,6462e4d5673bb411ff9028541b25d927002a9a5abcb7af9e94c1243cc24cf877,15052,<unicode_segmentation::grapheme::GraphemeCursor>::is_boundary,2531
+exe_unicode-segmentation_v3,6462e4d5673bb411ff9028541b25d927002a9a5abcb7af9e94c1243cc24cf877,15052,drv_unicode_segmentation::main,1676
+exe_unicode-segmentation_v3,6462e4d5673bb411ff9028541b25d927002a9a5abcb7af9e94c1243cc24cf877,15052,<unicode_segmentation::word::UWordBounds as core::iter::traits::iterator::Iterator>::next,1457

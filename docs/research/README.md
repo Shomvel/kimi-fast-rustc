@@ -4,6 +4,7 @@
 
 | 目录 / 文件 | 内容 |
 | --- | --- |
+| [v3 与 LLVM 的运行差距](runtime-gap-20261209/README.md) | 15 个真实库 driver 的 PMU 基线、6 组二进制热点、下一轮实验与验收口径 |
 | [evidence.md](evidence.md) | 前期 rustc/LLVM 剖析数据（cargo、ripgrep） |
 | [llvm-mir/](llvm-mir/README.md) | rustc 实际使用的 LLVM pass 流水线与 MIR 优化时间轴整理 |
 | [prior-art/](prior-art/README.md) | 编译器研究与工业实践：e-graph、OSSA、MLIR、Tree Borrows、泛型共享、快速后端、增量缓存、测试 |
