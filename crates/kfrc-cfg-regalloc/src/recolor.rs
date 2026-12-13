@@ -21,8 +21,8 @@ pub(crate) struct CopyLink {
 
 #[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CopyScore {
-    pub(crate) count: i32,
     pub(crate) weight: i64,
+    pub(crate) count: i32,
 }
 
 impl CopyScore {
@@ -45,7 +45,7 @@ impl CopyScore {
     }
 
     pub(crate) fn improves(self) -> bool {
-        self.count >= 0 && self.weight >= 0 && (self.count != 0 || self.weight != 0)
+        self.weight > 0 || (self.weight == 0 && self.count > 0)
     }
 }
 
@@ -407,9 +407,13 @@ impl RegAllocator {
     /// group together, preserving its internal copies.
     pub(crate) fn recolor_groups(&mut self, occ: &mut Vec<Vec<(Range, u32)>>, scores: &mut CopyScores, mut built: bool) {
         const MAX_PIECES: usize = 6;
-        // Occupancy-list updates shift ranges. Keep the extra search
-        // bounded and leave large functions on the existing path.
-        let mut swaps_left = if self.inst_block.len() <= 4096 { 96 } else { 0 };
+        // Occupancy-list updates shift ranges. Keep the extra search bounded
+        // while still allowing large state-machine functions a modest budget.
+        let mut swaps_left = if self.inst_block.len() <= 16_384 {
+            128
+        } else {
+            32
+        };
         let mut members: Vec<u32> = Vec::new();
         self.use_fill.clear();
         self.use_fill.resize(self.intervals.len(), 0);
@@ -648,5 +652,37 @@ impl RegAllocator {
             occ[p.index()].sort_unstable_by_key(|x| x.0.from);
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::CopyScore;
+
+    #[test]
+    fn copy_score_prioritizes_hot_weight_over_cold_count() {
+        let hot = CopyScore {
+            weight: 1000,
+            count: 1,
+        };
+        let two_cold = CopyScore {
+            weight: 2,
+            count: 2,
+        };
+        assert!(hot > two_cold, "one hot copy must outrank two cold copies");
+        let trade = hot.difference(two_cold);
+        assert!(
+            trade.improves(),
+            "trading two cold copies for one hot copy must count as an improvement"
+        );
+        let reverse = two_cold.difference(hot);
+        assert!(
+            !reverse.improves(),
+            "trading one hot copy for two cold copies must not improve"
+        );
+        let tie_break = CopyScore {
+            weight: 0,
+            count: 1,
+        };
+        assert!(tie_break.improves(), "equal weight breaks ties by count");
+    }
 }
