@@ -588,7 +588,7 @@ pub(crate) fn erase_non_single_block_storage_markers(func: &mut Function) {
 /// 4. Every memory/call access (`Load`, `Store`, `CopyBytes`, `Call`, `CallIndirect`) to a
 ///    candidate slot MUST observe the slot as live in the forward may-be-live state; any
 ///    access outside `[StorageLive, StorageDead]` immediately disqualifies the slot.
-fn extract_cross_block_slot_conflicts(func: &mut Function) {
+pub(crate) fn extract_cross_block_slot_conflicts(func: &mut Function) {
     func.slot_liveness_verified.clear();
     func.slot_conflict_bits.clear();
     let n_slots = func.slots.len();
@@ -967,15 +967,14 @@ fn extract_cross_block_slot_conflicts(func: &mut Function) {
 }
 
 /// A5 (`rust-semantics.md`) + C3 soundness fix + Wave 1.1 cross-block `StackColoring`:
-/// Extract verified single-block AND cross-block call-aware slot lifetimes AFTER all L-IR
-/// lowering, `legalize_i128`, `cleanup_layout_cfg`, and `fsched` reordering, then erase every
+/// Extract verified single-block slot lifetimes AFTER all L-IR lowering, `legalize_i128`,
+/// `cleanup_layout_cfg`, and `fsched` reordering, then erase every remaining
 /// `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
-/// Returns `true` if any markers were erased.
+/// Preserves cross-block `slot_liveness_verified`/`slot_conflict_bits` extracted earlier in
+/// `post_lir` before non-single-block marker erasure.
 pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) -> bool {
     let n_slots = func.slots.len();
     func.slot_single_block_lifetime = vec![None; n_slots];
-    func.slot_liveness_verified.clear();
-    func.slot_conflict_bits.clear();
     if n_slots == 0 {
         return false;
     }
@@ -995,8 +994,6 @@ pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) -> bool {
     if !has_any_marker {
         return false;
     }
-
-    extract_cross_block_slot_conflicts(func);
 
     // Track `SlotAddr`-derived values (including `Cast(PtrToPtr | Transmute)`) so we verify
     // every use stays inside `[live_pos, dead_pos]` and no address escapes in final L-IR.
