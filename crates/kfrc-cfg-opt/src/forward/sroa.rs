@@ -522,14 +522,34 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             true
         };
 
-        let fill_gaps = |mut slices: Vec<(u32, u32, TyId)>, total: u32| -> Vec<(u32, u32, TyId)> {
+        let allow_aligned_gaps = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_aligned_gaps");
+        let fill_gaps = |mut slices: Vec<(u32, u32, TyId)>,
+                         total: u32,
+                         align_leading_pad: bool|
+         -> Vec<(u32, u32, TyId)> {
             slices.sort_by_key(|&(o, _, _)| o);
             let mut full = Vec::with_capacity(slices.len() + 4);
             let mut cursor = 0u32;
             let push_gap = |full: &mut Vec<(u32, u32, TyId)>, mut from: u32, to: u32| {
+                // Only step up through 2/4/8B alignment after a leading enum discriminant
+                // (`from in 1..8, to >= 8`) on an 8B-aligned compound struct/enum slot so
+                // payload words at +8/+16/+24 are never straddled, while leaving byte-array
+                // `[u8; N]` copies and offset-0 gaps on full 8B chunks (zero STLF splits).
+                let align_this_gap =
+                    allow_aligned_gaps && align_leading_pad && from > 0 && from < 8 && to >= 8;
                 while from < to {
                     let rem = to - from;
-                    let (sz, ty) = if rem >= 8 {
+                    let (sz, ty) = if align_this_gap {
+                        if rem >= 8 && (from & 7) == 0 {
+                            (8, u64_ty)
+                        } else if rem >= 4 && (from & 3) == 0 {
+                            (4, u32_ty)
+                        } else if rem >= 2 && (from & 1) == 0 {
+                            (2, u16_ty)
+                        } else {
+                            (1, u8_ty)
+                        }
+                    } else if rem >= 8 {
                         (8, u64_ty)
                     } else if rem >= 4 {
                         (4, u32_ty)
@@ -1038,11 +1058,31 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                 // moving the whole aggregate in two or more 16-byte chunks.
                                 // Keep small returns and densely used field layouts eligible.
                                 let field_bytes: u32 = seeds.iter().map(|&(_, width, _)| width).sum();
-                                let plan = fill_gaps(seeds, total);
-                                if total >= 2 * 16 && field_bytes <= total / 2
-                                    && plan.iter().any(|&(off, width, _)| {
-                                        width >= 4 && !off.is_multiple_of(width)
-                                    })
+                                let is_aligned_compound_slot = |slot_opt: Option<(usize, u32)>,
+                                                                promotable: bool|
+                                 -> bool {
+                                    promotable
+                                        && slot_opt.is_some_and(|(si, base)| {
+                                            base == 0
+                                                && func.slots[si].align >= 8
+                                                && !matches!(
+                                                    func.types.shape(func.slots[si].ty),
+                                                    TypeShape::Array { .. }
+                                                        | TypeShape::Int { .. }
+                                                        | TypeShape::Simd { .. }
+                                                )
+                                        })
+                                };
+                                let align_leading_pad =
+                                    is_aligned_compound_slot(dst_slot, dst_promotable)
+                                        || is_aligned_compound_slot(src_slot, src_promotable);
+                                let plan = fill_gaps(seeds, total, align_leading_pad);
+                                if total >= 2 * 16
+                                    && field_bytes <= total / 2
+                                    && (plan.len() > (total / 8) as usize + 1
+                                        || plan.iter().any(|&(off, width, _)| {
+                                            width >= 4 && !off.is_multiple_of(width)
+                                        }))
                                 {
                                     new_insts.push(v);
                                     continue;

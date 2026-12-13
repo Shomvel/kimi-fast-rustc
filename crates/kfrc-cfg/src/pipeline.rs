@@ -787,19 +787,34 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                         && shared_initial_incoming.get(sym).is_some_and(|u| {
                             u.in_hot_loop && u.distinct_callers <= 2 && (2..=4).contains(&u.sites)
                         });
+                    let mut shrink_only = false;
                     let eligible = if prep_hot_helper {
                         !no_inline_symbols.contains(sym)
                     } else if is_internal {
                         sum.live_insts <= 160 || prep_pair_args
+                    } else if always_inline_symbols.contains(sym)
+                        && !no_inline_symbols.contains(sym)
+                        && !sum.has_loops
+                        && sum.live_insts <= 80
+                    {
+                        true
+                    } else if !crate::PassEnv::get().is_disabled("prep_non_internal_small")
+                        && !no_inline_symbols.contains(sym)
+                        && !sum.has_loops
+                        && ((hint_inline_symbols.contains(sym) && sum.live_insts <= 64)
+                            || sum.live_insts <= 48)
+                    {
+                        // Non-internal library helpers only publish Phase 1.5 pre-opt when they
+                        // strictly shrink (e.g. `Identifier::is_empty` 12 -> 3 insts), never
+                        // expanding dispatchers like `semver::eval::matches_impl`.
+                        shrink_only = true;
+                        true
                     } else {
-                        always_inline_symbols.contains(sym)
-                            && !no_inline_symbols.contains(sym)
-                            && !sum.has_loops
-                            && sum.live_insts <= 80
+                        false
                     };
                     if eligible {
                         prep_work_used += sum.live_insts as usize;
-                        wave.push((sym.clone(), prep_pair_args));
+                        wave.push((sym.clone(), prep_pair_args, shrink_only));
                     }
                 }
             }
@@ -825,7 +840,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     let snap_hint_inline = snap_hint_inline.clone();
                     let snap_target_features = snap_target_features.clone();
                     let snap_incoming = shared_initial_incoming.clone();
-                    move |(sym, prep_pair_args)| {
+                    move |(sym, prep_pair_args, shrink_only)| {
                         let func = snap_irs[&sym].clone();
                         let has_call = func.callees.iter().any(|c| {
                             c.symbol != func.symbol
@@ -855,6 +870,13 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                         // publish an expanded call chain with a much larger frame
                         // before its caller's arguments and budget are available.
                         let original = &snap_sums[&sym];
+                        if shrink_only
+                            && (new_sum.live_insts > original.live_insts
+                                || new_sum.residual_hot_cost >= original.residual_hot_cost
+                                || new_sum.slot_count > original.slot_count)
+                        {
+                            return (sym, None);
+                        }
                         if !prep_pair_args
                             && new_sum.live_insts > 100
                             && new_sum.live_insts > original.live_insts.saturating_mul(2)

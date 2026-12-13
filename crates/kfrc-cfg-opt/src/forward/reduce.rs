@@ -1,5 +1,163 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThreeWayCmpRep {
+    Signed8,
+    Unsigned8,
+    SignedWide(u8),
+}
+
+pub(super) fn three_way_is_neg1(c: u64, rep: ThreeWayCmpRep, cmp_bits: u8) -> bool {
+    match rep {
+        ThreeWayCmpRep::Unsigned8 => c == 0xff,
+        ThreeWayCmpRep::Signed8 => {
+            c == 0xff
+                || (cmp_bits == 8 && c == u64::MAX)
+                || (cmp_bits < 64 && c == ((1u64 << cmp_bits) - 1))
+        }
+        ThreeWayCmpRep::SignedWide(w) => {
+            let eff = w.min(cmp_bits);
+            if eff < 64 {
+                c == ((1u64 << eff) - 1)
+            } else {
+                c == u64::MAX
+            }
+        }
+    }
+}
+
+/// Unwrap transparent `Copy`, `Cast(IntToInt)`, 1-byte `Cast(Transmute)`, `BitAnd(_, 0xff)`,
+/// and 1-byte niche `VariantPayload` wrappers around `BinaryOp::Cmp(a, b)` (which yields `Ordering`
+/// bytes `{0xff (-1), 0x00 (0), 0x01 (+1)}`).
+pub(super) fn unwrap_three_way_cmp(
+    out: &Function,
+    mut v: ValueId,
+) -> Option<(ValueId, ValueId, bool, ThreeWayCmpRep)> {
+    enum Step {
+        MaskU8,
+        Cast(u8, bool),
+    }
+    let mut steps: [Option<Step>; 6] = [None, None, None, None, None, None];
+    let mut n_steps = 0usize;
+    let mut root: Option<(ValueId, ValueId, bool)> = None;
+    let byte_signedness = |ty: TyId| -> Option<bool> {
+        if let Some((8, signed)) = out.scalar_int_info(ty) {
+            return Some(signed);
+        }
+        if kfrc_cfg_ir::summary::mem_access_bytes(out, ty) == 1
+            && let Some(tag) = out.types.enum_layout(ty).and_then(|e| e.tag)
+            && let Some((8, signed)) = out.scalar_int_info(tag.ty)
+        {
+            return Some(signed);
+        }
+        None
+    };
+    for _ in 0..6 {
+        let r = out.inst(v);
+        match r.op {
+            Opcode::BinOp if decode_binop(r.aux) == BinaryOp::Cmp => {
+                root = Some((ValueId(r.a), ValueId(r.b), r.is_signed()));
+                break;
+            }
+            Opcode::Copy => v = ValueId(r.a),
+            Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
+                let (dst_bits, dst_signed) = out.scalar_int_info(out.ty(v))?;
+                if dst_bits < 8 || n_steps >= steps.len() {
+                    return None;
+                }
+                steps[n_steps] = Some(Step::Cast(dst_bits, dst_signed));
+                n_steps += 1;
+                v = ValueId(r.a);
+            }
+            Opcode::Cast if decode_cast(r.aux) == CastKind::Transmute => {
+                let src = ValueId(r.a);
+                if n_steps >= steps.len()
+                    || kfrc_cfg_ir::summary::mem_access_bytes(out, out.ty(v)) != 1
+                    || kfrc_cfg_ir::summary::mem_access_bytes(out, out.ty(src)) != 1
+                {
+                    return None;
+                }
+                let dst_signed = byte_signedness(out.ty(v))?;
+                steps[n_steps] = Some(Step::Cast(8, dst_signed));
+                n_steps += 1;
+                v = src;
+            }
+            Opcode::VariantPayload => {
+                let src = ValueId(r.a);
+                let src_ty = out.ty(src);
+                if n_steps >= steps.len()
+                    || kfrc_cfg_ir::summary::mem_access_bytes(out, out.ty(v)) != 1
+                    || kfrc_cfg_ir::summary::mem_access_bytes(out, src_ty) != 1
+                {
+                    return None;
+                }
+                let el = out.types.enum_layout(src_ty)?;
+                let kfrc_body::TagEncoding::Niche {
+                    untagged_variant, ..
+                } = el.encoding
+                else {
+                    return None;
+                };
+                if r.aux != untagged_variant {
+                    return None;
+                }
+                let dst_signed = byte_signedness(out.ty(v))?;
+                steps[n_steps] = Some(Step::Cast(8, dst_signed));
+                n_steps += 1;
+                v = src;
+            }
+            Opcode::BinOp if decode_binop(r.aux) == BinaryOp::BitAnd => {
+                if n_steps >= steps.len() {
+                    return None;
+                }
+                if const_scalar_of(out, ValueId(r.b)) == Some(0xff) {
+                    steps[n_steps] = Some(Step::MaskU8);
+                    n_steps += 1;
+                    v = ValueId(r.a);
+                } else if const_scalar_of(out, ValueId(r.a)) == Some(0xff) {
+                    steps[n_steps] = Some(Step::MaskU8);
+                    n_steps += 1;
+                    v = ValueId(r.b);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (ca, cb, csigned) = root?;
+    let mut rep = ThreeWayCmpRep::Signed8;
+    for step in steps[..n_steps].iter().rev() {
+        match step.as_ref().unwrap() {
+            Step::MaskU8 => rep = ThreeWayCmpRep::Unsigned8,
+            Step::Cast(dst_bits, dst_signed) => {
+                if *dst_bits == 8 {
+                    rep = if *dst_signed {
+                        ThreeWayCmpRep::Signed8
+                    } else {
+                        ThreeWayCmpRep::Unsigned8
+                    };
+                } else {
+                    rep = match rep {
+                        ThreeWayCmpRep::Signed8 => ThreeWayCmpRep::SignedWide(*dst_bits),
+                        ThreeWayCmpRep::Unsigned8 => ThreeWayCmpRep::Unsigned8,
+                        ThreeWayCmpRep::SignedWide(old_bits) => {
+                            if *dst_bits <= old_bits {
+                                ThreeWayCmpRep::SignedWide(*dst_bits)
+                            } else if *dst_signed {
+                                ThreeWayCmpRep::SignedWide(*dst_bits)
+                            } else {
+                                return None;
+                            }
+                        }
+                    };
+                }
+            }
+        }
+    }
+    Some((ca, cb, csigned, rep))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reduce_single_inst(
     input: &Function,
@@ -196,18 +354,49 @@ pub(super) fn reduce_single_inst(
             // A signed discriminant compares as -1, including on Switch edges.
             // Keep the conversion explicit; substituting the enum itself loses
             // the integer type and compares zero-extended 255 against -1.
-            if out.inst(base).op == Opcode::BinOp
-                && decode_binop(out.inst(base).aux) == BinaryOp::Cmp
-                && let Some(tag) = out.types.enum_layout(out.ty(base)).and_then(|e| e.tag)
-                && out.scalar_int_info(tag.ty) == Some((8, true))
-            {
-                let cast = |src: ValueId| InstRec::new(Opcode::Cast, AliasDomain::NONE,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt), src.0, 0);
-                let signed = emit_gvn_inst(out, bb, cast(base), tag.ty, ValueFact::Unknown, gvn, stats);
-                stats.variants_folded += 1;
-                return if tag.ty == ty { signed } else {
-                    emit_gvn_inst(out, bb, cast(signed), ty, ValueFact::Unknown, gvn, stats)
-                };
+            let allow_3way = !kfrc_cfg_ir::PassEnv::get().is_disabled("three_way_cmp_switch");
+            let base_is_direct_cmp = out.inst(base).op == Opcode::BinOp
+                && decode_binop(out.inst(base).aux) == BinaryOp::Cmp;
+            let base_unwraps_cmp =
+                base_is_direct_cmp || (allow_3way && unwrap_three_way_cmp(out, base).is_some());
+            if base_unwraps_cmp && let Some(el) = out.types.enum_layout(out.ty(base)) {
+                if allow_3way
+                    && matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. })
+                    && kfrc_cfg_ir::summary::mem_access_bytes(out, out.ty(base)) == 1
+                    && let (Some((_, d_lt)), Some((_, d_eq)), Some((_, d_gt))) = (
+                        kfrc_cfg_ir::abi::decode_niche_variant(&out.types, out.ty(base), 0xff),
+                        kfrc_cfg_ir::abi::decode_niche_variant(&out.types, out.ty(base), 0x00),
+                        kfrc_cfg_ir::abi::decode_niche_variant(&out.types, out.ty(base), 0x01),
+                    )
+                    && d_lt == d_eq
+                    && d_eq == d_gt
+                {
+                    let dval = kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, u128::from(d_eq));
+                    stats.variants_folded += 1;
+                    return emit_const_scalar(out, bb, dval, ty, gvn);
+                }
+                if let Some(tag) = el.tag
+                    && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
+                    && out.scalar_int_info(tag.ty) == Some((8, true))
+                {
+                    let cast = |src: ValueId| {
+                        InstRec::new(
+                            Opcode::Cast,
+                            AliasDomain::NONE,
+                            kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
+                            src.0,
+                            0,
+                        )
+                    };
+                    let signed =
+                        emit_gvn_inst(out, bb, cast(base), tag.ty, ValueFact::Unknown, gvn, stats);
+                    stats.variants_folded += 1;
+                    return if tag.ty == ty {
+                        signed
+                    } else {
+                        emit_gvn_inst(out, bb, cast(signed), ty, ValueFact::Unknown, gvn, stats)
+                    };
+                }
             }
             if out.inst(base).op == Opcode::PackWords
                 && let Some(tag_c) = const_scalar_of(out, ValueId(out.inst(base).a))
@@ -538,89 +727,6 @@ pub(super) fn reduce_single_inst(
                     | BinaryOp::Lt
                     | BinaryOp::Le
             ) {
-                #[derive(Clone, Copy, PartialEq, Eq)]
-                enum CmpRep {
-                    Signed8,
-                    Unsigned8,
-                    SignedWide(u8),
-                }
-                let unwrap_three_way_cmp =
-                    |mut v: ValueId| -> Option<(ValueId, ValueId, bool, CmpRep)> {
-                        enum Step {
-                            MaskU8,
-                            Cast(u8, bool),
-                        }
-                        let mut steps: [Option<Step>; 5] = [None, None, None, None, None];
-                        let mut n_steps = 0usize;
-                        let mut root: Option<(ValueId, ValueId, bool)> = None;
-                        for _ in 0..5 {
-                            let r = out.inst(v);
-                            match r.op {
-                                Opcode::BinOp if decode_binop(r.aux) == BinaryOp::Cmp => {
-                                    root = Some((ValueId(r.a), ValueId(r.b), r.is_signed()));
-                                    break;
-                                }
-                                Opcode::Copy => v = ValueId(r.a),
-                                Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
-                                    let (dst_bits, dst_signed) = out.scalar_int_info(out.ty(v))?;
-                                    if dst_bits < 8 || n_steps >= steps.len() {
-                                        return None;
-                                    }
-                                    steps[n_steps] = Some(Step::Cast(dst_bits, dst_signed));
-                                    n_steps += 1;
-                                    v = ValueId(r.a);
-                                }
-                                Opcode::BinOp if decode_binop(r.aux) == BinaryOp::BitAnd => {
-                                    if n_steps >= steps.len() {
-                                        return None;
-                                    }
-                                    if const_scalar_of(out, ValueId(r.b)) == Some(0xff) {
-                                        steps[n_steps] = Some(Step::MaskU8);
-                                        n_steps += 1;
-                                        v = ValueId(r.a);
-                                    } else if const_scalar_of(out, ValueId(r.a)) == Some(0xff) {
-                                        steps[n_steps] = Some(Step::MaskU8);
-                                        n_steps += 1;
-                                        v = ValueId(r.b);
-                                    } else {
-                                        return None;
-                                    }
-                                }
-                                _ => return None,
-                            }
-                        }
-                        let (ca, cb, csigned) = root?;
-                        let mut rep = CmpRep::Signed8;
-                        for step in steps[..n_steps].iter().rev() {
-                            match step.as_ref().unwrap() {
-                                Step::MaskU8 => rep = CmpRep::Unsigned8,
-                                Step::Cast(dst_bits, dst_signed) => {
-                                    if *dst_bits == 8 {
-                                        rep = if *dst_signed {
-                                            CmpRep::Signed8
-                                        } else {
-                                            CmpRep::Unsigned8
-                                        };
-                                    } else {
-                                        rep = match rep {
-                                            CmpRep::Signed8 => CmpRep::SignedWide(*dst_bits),
-                                            CmpRep::Unsigned8 => CmpRep::Unsigned8,
-                                            CmpRep::SignedWide(old_bits) => {
-                                                if *dst_bits <= old_bits {
-                                                    CmpRep::SignedWide(*dst_bits)
-                                                } else if *dst_signed {
-                                                    CmpRep::SignedWide(*dst_bits)
-                                                } else {
-                                                    return None;
-                                                }
-                                            }
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                        Some((ca, cb, csigned, rep))
-                    };
                 let cmp_and_const = if let Some(rc) = const_scalar_of(out, r) {
                     Some((l, rc, false))
                 } else if let Some(lc) = const_scalar_of(out, l) {
@@ -629,7 +735,7 @@ pub(super) fn reduce_single_inst(
                     None
                 };
                 if let Some((cmp_v, c, swapped)) = cmp_and_const
-                    && let Some((ca, cb, csigned, rep)) = unwrap_three_way_cmp(cmp_v)
+                    && let Some((ca, cb, csigned, rep)) = unwrap_three_way_cmp(out, cmp_v)
                 {
                     let norm_op = if swapped {
                         match op {
@@ -647,22 +753,7 @@ pub(super) fn reduce_single_inst(
                     let cmp_bits = int_info.map_or(8u8, |(b, _)| b);
                     if matches!(norm_op, BinaryOp::Eq | BinaryOp::Ne) {
                         let is_eq = norm_op == BinaryOp::Eq;
-                        let is_neg1 = match rep {
-                            CmpRep::Unsigned8 => c == 0xff,
-                            CmpRep::Signed8 => {
-                                c == 0xff
-                                    || (cmp_bits == 8 && c == u64::MAX)
-                                    || (cmp_bits < 64 && c == ((1u64 << cmp_bits) - 1))
-                            }
-                            CmpRep::SignedWide(w) => {
-                                let eff = w.min(cmp_bits);
-                                if eff < 64 {
-                                    c == ((1u64 << eff) - 1)
-                                } else {
-                                    c == u64::MAX
-                                }
-                            }
-                        };
+                        let is_neg1 = three_way_is_neg1(c, rep, cmp_bits);
                         let folded = if c == 0 {
                             Some(Ok(if is_eq { BinaryOp::Eq } else { BinaryOp::Ne }))
                         } else if c == 1 {
@@ -700,7 +791,12 @@ pub(super) fn reduce_single_inst(
                             }
                             None => {}
                         }
-                    } else if cmp_is_signed && matches!(rep, CmpRep::Signed8 | CmpRep::SignedWide(_)) {
+                    } else if cmp_is_signed
+                        && matches!(
+                            rep,
+                            ThreeWayCmpRep::Signed8 | ThreeWayCmpRep::SignedWide(_)
+                        )
+                    {
                         // Signed ordering comparison (`ord > 0`, `ord >= 0`, `ord < 0`, `ord <= 0`, etc.)
                         // where `ord ∈ {-1, 0, 1}` (only valid when not zero-extended to >8 bits!).
                         let sc = if cmp_bits < 64 {
