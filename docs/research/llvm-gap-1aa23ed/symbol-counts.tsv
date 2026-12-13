@@ -1,0 +1,28 @@
+crate	arm	symbol	static_insts	jcc	rsp_rbp_refs	frame_sub_rsp	push_bytes	calls
+semver	previous	semver::eval::matches_req	660	121	21	72	48	16
+semver	previous	<semver::VersionReq>::matches	1	0	0	0	0	0
+semver	previous	semver::parse::comparator	500	55	141	568	48	22
+semver	previous	semver::parse::numeric_identifier	175	22	18	40	32	2
+semver	previous	<semver::identifier::Identifier>::is_empty	4	0	0	0	0	0
+semver	main	semver::eval::matches_req	671	121	16	72	48	16
+semver	main	<semver::VersionReq>::matches	1	0	0	0	0	0
+semver	main	semver::parse::comparator	492	41	130	568	48	20
+semver	main	semver::parse::numeric_identifier	156	22	10	24	32	2
+semver	main	<semver::identifier::Identifier>::is_empty	4	0	0	0	0	0
+semver	llvm	<semver::VersionReq>::matches	58	11	0	0	56	1
+semver	llvm	semver::eval::matches_impl (.llvm.8682118404994180088)	373	72	4	0	56	12
+semver	llvm	semver::parse::comparator	445	60	56	72	48	13
+semver	llvm	semver::parse::numeric_identifier	103	13	0	0	8	1
+serde_json	previous	<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_map::<serde_json::de::MapAccess<serde_json::read::StrRead>>	552	55	253	1000	48	23
+serde_json	main	<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_map::<serde_json::de::MapAccess<serde_json::read::StrRead>>	528	51	238	888	48	24
+serde_json	llvm	<<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_map::<serde_json::de::MapAccess<serde_json::read::StrRead>>	231	18	100	200	48	17
+serde_json	llvm	<serde_json::de::MapAccess<serde_json::read::StrRead> as serde_core::de::MapAccess>::next_value_seed::<core::marker::PhantomData<serde_json::value::Value>>	48	5	3	32	8	3
+unicode-segmentation	previous	<unicode_segmentation::grapheme::GraphemeCursor>::is_boundary	509	83	40	104	48	19
+unicode-segmentation	previous	<unicode_segmentation::grapheme::GraphemeCursor>::next_boundary	381	49	44	104	48	6
+unicode-segmentation	previous	<unicode_segmentation::grapheme::GraphemeCursor>::handle_incb_consonant	190	37	2	0	56	1
+unicode-segmentation	previous	unicode_segmentation::tables::word::word_category	125	11	4	40	48	2
+unicode-segmentation	main	<unicode_segmentation::grapheme::GraphemeCursor>::is_boundary	487	82	40	104	48	19
+unicode-segmentation	main	<unicode_segmentation::grapheme::GraphemeCursor>::next_boundary	407	56	38	104	48	6
+unicode-segmentation	main	<unicode_segmentation::grapheme::GraphemeCursor>::handle_incb_consonant	214	44	2	0	56	1
+unicode-segmentation	main	unicode_segmentation::tables::word::word_category	118	11	2	24	48	2
+unicode-segmentation	llvm	unicode_segmentation::tables::word::word_category	94	11	0	0	24	1
