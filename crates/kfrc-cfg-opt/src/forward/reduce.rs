@@ -968,6 +968,69 @@ pub(super) fn reduce_single_inst(
                     BinaryOp::Shr | BinaryOp::ShrUnchecked if !rec.is_signed() => {
                         let bits = out.scalar_int_info(ty).map_or(64, |(b, _)| b) as u64;
                         let lrec = out.inst(l);
+                        // Unsigned `(lo | (hi << rc)) >> rc -> hi` when `lo < (1 << rc)` and
+                        // `hi` fits in `bits - rc` unsigned bits (zero-cost SROA bit-unpack).
+                        if lrec.op == Opcode::BinOp
+                            && matches!(
+                                decode_binop(lrec.aux),
+                                BinaryOp::BitOr | BinaryOp::BitOrDisjoint
+                            )
+                            && rc > 0
+                            && rc < bits
+                        {
+                            let fits_below = |val: ValueId, shift: u64| -> bool {
+                                let r = out.inst(val);
+                                if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt
+                                {
+                                    let st = out.ty(ValueId(r.a));
+                                    if out
+                                        .scalar_int_info(st)
+                                        .is_some_and(|(sb, sgn)| !sgn && u64::from(sb) <= shift)
+                                    {
+                                        return true;
+                                    }
+                                }
+                                let lim = if shift >= 64 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << shift) - 1
+                                };
+                                match out.fact(val) {
+                                    ValueFact::Const(c) => c <= lim,
+                                    ValueFact::UnsignedRange { max, .. } => max <= lim,
+                                    _ => false,
+                                }
+                            };
+                            let extract_shifted = |val: ValueId| -> Option<ValueId> {
+                                let r = out.inst(val);
+                                if r.op == Opcode::BinOp
+                                    && matches!(
+                                        decode_binop(r.aux),
+                                        BinaryOp::Shl | BinaryOp::ShlUnchecked
+                                    )
+                                    && const_scalar_of(out, ValueId(r.b)) == Some(rc)
+                                {
+                                    let base = ValueId(r.a);
+                                    if fits_below(base, bits - rc) {
+                                        return Some(base);
+                                    }
+                                }
+                                None
+                            };
+                            let (oa, ob) = (ValueId(lrec.a), ValueId(lrec.b));
+                            if let Some(hi) = extract_shifted(ob)
+                                && fits_below(oa, rc)
+                            {
+                                stats.constants_folded += 1;
+                                return hi;
+                            }
+                            if let Some(hi) = extract_shifted(oa)
+                                && fits_below(ob, rc)
+                            {
+                                stats.constants_folded += 1;
+                                return hi;
+                            }
+                        }
                         if lrec.op == Opcode::BinOp
                             && let Some(prev_c) = const_scalar_of(out, ValueId(lrec.b))
                         {
@@ -2981,6 +3044,88 @@ pub(super) fn reduce_single_inst(
                             if ckind == CastKind::IntToInt && src_ty == ty {
                                 stats.constants_folded += 1;
                                 return src;
+                            }
+                            // Eliminate `Transmute(Transmute(x)) -> x` when restoring the exact type.
+                            if ckind == CastKind::Transmute
+                                && out.inst(src).op == Opcode::Cast
+                                && decode_cast(out.inst(src).aux) == CastKind::Transmute
+                            {
+                                let inner = ValueId(out.inst(src).a);
+                                if out.ty(inner) == ty {
+                                    stats.constants_folded += 1;
+                                    return inner;
+                                }
+                            }
+                            // Eliminate lossless widen-then-narrow `IntToInt(IntToInt(x)) -> x`,
+                            // and `trunc_K(a | (b << shift)) -> trunc_K(a)` when `shift >= K`.
+                            if ckind == CastKind::IntToInt
+                                && let Some((dst_bits, _)) = out.scalar_int_info(ty)
+                                && dst_bits > 0
+                                && dst_bits < 64
+                            {
+                                let srec = out.inst(src);
+                                if srec.op == Opcode::Cast
+                                    && decode_cast(srec.aux) == CastKind::IntToInt
+                                    && let Some((mid_bits, _)) = out.scalar_int_info(src_ty)
+                                    && mid_bits >= dst_bits
+                                {
+                                    let inner = ValueId(srec.a);
+                                    if out.ty(inner) == ty {
+                                        stats.constants_folded += 1;
+                                        return inner;
+                                    }
+                                }
+                                if srec.op == Opcode::BinOp
+                                    && matches!(
+                                        decode_binop(srec.aux),
+                                        BinaryOp::BitOr | BinaryOp::BitOrDisjoint
+                                    )
+                                {
+                                    let is_high_shift = |v: ValueId| -> bool {
+                                        let r = out.inst(v);
+                                        r.op == Opcode::BinOp
+                                            && matches!(
+                                                decode_binop(r.aux),
+                                                BinaryOp::Shl | BinaryOp::ShlUnchecked
+                                            )
+                                            && const_scalar_of(out, ValueId(r.b))
+                                                .is_some_and(|sh| sh >= u64::from(dst_bits))
+                                    };
+                                    let (oa, ob) = (ValueId(srec.a), ValueId(srec.b));
+                                    let kept_low = if is_high_shift(ob) {
+                                        Some(oa)
+                                    } else if is_high_shift(oa) {
+                                        Some(ob)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(lo) = kept_low {
+                                        let lorec = out.inst(lo);
+                                        if lorec.op == Opcode::Cast
+                                            && decode_cast(lorec.aux) == CastKind::IntToInt
+                                            && out.ty(ValueId(lorec.a)) == ty
+                                        {
+                                            stats.constants_folded += 1;
+                                            return ValueId(lorec.a);
+                                        }
+                                        // Peel multi-piece SROA bit-pack chains `(a | (b << s1)) | (c << s2)`
+                                        // and constant low halves, while leaving arbitrary `BitAnd` chains
+                                        // for the dedicated DemandedBits pass.
+                                        if matches!(lorec.op, Opcode::Const)
+                                            || (lorec.op == Opcode::BinOp
+                                                && matches!(
+                                                    decode_binop(lorec.aux),
+                                                    BinaryOp::BitOr | BinaryOp::BitOrDisjoint
+                                                ))
+                                        {
+                                            stats.constants_folded += 1;
+                                            nrec.a = lo.0;
+                                            return emit_gvn_inst(
+                                                out, bb, nrec, ty, fact, gvn, stats,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             if let Some(c) = const_scalar_of(out, src)
                                 && let Some((dst_bits, dst_signed)) = out.scalar_int_info(ty)
