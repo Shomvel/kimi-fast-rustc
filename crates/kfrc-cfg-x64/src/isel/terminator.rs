@@ -349,7 +349,11 @@ impl<'a> IselCtx<'a> {
         MBlock {
             label: bb.0,
             loop_depth: block.loop_depth,
-            is_cold: block.is_cold,
+            is_cold: if bb.0 == 0 {
+                block.is_cold
+            } else {
+                block.infrequent()
+            },
             is_diverging: matches!(
                 block.term,
                 Terminator::Trap { .. } | Terminator::Unreachable

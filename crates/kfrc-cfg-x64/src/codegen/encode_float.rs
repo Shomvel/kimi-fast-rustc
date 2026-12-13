@@ -166,7 +166,8 @@ pub(super) fn emit_float_to_float_xmm(
         emit_movdqa_rr(bytes, use_vex_128, dst, src);
     } else if use_vex_128 {
         let pp = if src_is_f32 { 2 } else { 3 }; // F3 = cvtss2sd, F2 = cvtsd2ss
-        emit_vex_rr(bytes, 1, pp, 0, 0, 0x5A, dst, dst, src);
+        // Merge upper lanes from `src` (already ready) rather than stale `dst` to avoid false dep.
+        emit_vex_rr(bytes, 1, pp, 0, 0, 0x5A, dst, src, src);
     } else {
         let pfx = if src_is_f32 { 0xF3 } else { 0xF2 };
         emit_sse_rr(bytes, pfx, &[0x0F, 0x5A], dst, src);
@@ -174,6 +175,8 @@ pub(super) fn emit_float_to_float_xmm(
 }
 
 fn emit_cvtsi2sf(bytes: &mut Vec<u8>, use_vex_128: bool, dst_is_f32: bool, dst: u8, src_gpr: PReg) {
+    // Break XMM upper-lane false output dependency on stale `dst` (0-cycle rename idiom).
+    emit_zero_xmm(bytes, use_vex_128, dst);
     if use_vex_128 {
         let pp = if dst_is_f32 { 2 } else { 3 };
         emit_vex_rr(bytes, 1, pp, 1, 0, 0x2A, dst, dst, src_gpr as u8);
@@ -312,7 +315,8 @@ pub(super) fn emit_float_unary_xmm(
     match op {
         FloatIntrinsic::Sqrt => {
             if use_vex_128 {
-                emit_vex_rr(bytes, 1, pp, 0, 0, 0x51, dst, dst, lhs);
+                // Merge upper lanes from `lhs` (already ready) instead of stale `dst`.
+                emit_vex_rr(bytes, 1, pp, 0, 0, 0x51, dst, lhs, lhs);
             } else {
                 emit_sse_rr(bytes, pfx, &[0x0F, 0x51], dst, lhs);
             }

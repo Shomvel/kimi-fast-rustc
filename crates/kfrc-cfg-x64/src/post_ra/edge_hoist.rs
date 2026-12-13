@@ -135,10 +135,39 @@ pub(crate) fn run(blocks: &mut [MBlock], frame: Option<PReg>, spill: (i32, i32))
             if !allowed || !overwritten(dests, &blocks[other]) {
                 continue;
             }
+            let pos = blocks[i].insts.len() - 1;
+            // Preserve x86-64 `cmp/test + jcc` macro-fusion: never splice hoisted
+            // copies between a flag-setting comparison and its conditional branch.
+            // Place them immediately before the comparison when none of its inputs
+            // are written by `moves`; otherwise skip hoisting this edge.
+            let insert_pos = if pos >= 1
+                && matches!(
+                    blocks[i].insts[pos - 1],
+                    MInst::CmpRR { .. }
+                        | MInst::CmpRI { .. }
+                        | MInst::CmpRM { .. }
+                        | MInst::CmpMI { .. }
+                        | MInst::TestRI { .. }
+                        | MInst::TestRM { .. }
+                        | MInst::TestMI { .. }
+                        | MInst::FloatCmpXmm { .. }
+                ) {
+                let mut cmp_reads_dest = false;
+                blocks[i].insts[pos - 1].for_each_use_reg(|r| {
+                    if let Reg::Phys(p) = r {
+                        cmp_reads_dest |= dests & bit(p) != 0;
+                    }
+                });
+                if cmp_reads_dest {
+                    continue;
+                }
+                pos - 1
+            } else {
+                pos
+            };
             let n = moves.len();
             let moves = blocks[edge].insts.drain(..n).collect::<Vec<_>>();
-            let pos = blocks[i].insts.len() - 1;
-            blocks[i].insts.splice(pos..pos, moves);
+            blocks[i].insts.splice(insert_pos..insert_pos, moves);
             break;
         }
     }

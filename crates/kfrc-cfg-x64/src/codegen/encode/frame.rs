@@ -12,6 +12,17 @@ use super::super::encode_gpr::*;
 /// Synthetic internal label for shared multi-byte epilogue deduplication.
 pub(super) const SHARED_EPILOGUE_LABEL: u32 = u32::MAX - 1;
 
+/// Epilogue sharing policy selected per function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EpilogueShareMode {
+    /// Every return emits its own inline epilogue + `ret` (zero branch overhead).
+    None,
+    /// Only cold-block returns jump to a shared epilogue; hot returns stay inline.
+    ColdOnly,
+    /// All epilogue-bearing returns share one epilogue (used for very large epilogues).
+    All,
+}
+
 pub(super) struct FrameLayout {
     pub uses_wide_vec: bool,
     pub use_vex_128: bool,
@@ -25,9 +36,9 @@ pub(super) struct FrameLayout {
     pub shrink_wrap: Option<ShrinkWrapPlan>,
     pub fast_no_epilogue_bi: Option<usize>,
     pub prologue_at_bi: Option<usize>,
-    pub ret_count: usize,
+    pub shared_ret_total: usize,
     pub branch_count: usize,
-    pub share_epilogue: bool,
+    pub epilogue_share: EpilogueShareMode,
     pub max_loop_depth: u16,
     pub sw_bb0_insts: Option<Vec<MInst>>,
 }
@@ -127,10 +138,11 @@ impl FrameLayout {
     let fast_no_epilogue_bi = shrink_wrap.as_ref().map(|p| p.fast_bi);
     let prologue_at_bi = shrink_wrap.as_ref().map(|p| p.prologue_bi);
 
-    // Shared Single Epilogue: when the epilogue is multi-byte (`>= 4B`) and the function
-    // has >= 2 epilogue-bearing `Ret` instructions, emit the full epilogue ONCE at the last
-    // epilogue-bearing `Ret` and emit a compact 2-byte `jmp rel8` at every earlier `Ret`!
+    // Epilogue sharing: avoid injecting a taken `jmp SHARED_EPILOGUE` on hot early
+    // returns for tiny epilogues; keep hot returns inline unless the epilogue is very
+    // large (>= 12B with >= 3 returns), and share epilogues among cold returns.
     let mut ret_count = 0usize;
+    let mut cold_ret_count = 0usize;
     let mut branch_count = 0usize;
     for (bi, block) in mfunc.blocks.iter().enumerate() {
         for inst in &block.insts {
@@ -138,6 +150,9 @@ impl FrameLayout {
                 branch_count += 1;
             } else if matches!(inst, MInst::Ret { .. }) && Some(bi) != fast_no_epilogue_bi {
                 ret_count += 1;
+                if block.is_cold {
+                    cold_ret_count += 1;
+                }
             }
         }
     }
@@ -148,9 +163,22 @@ impl FrameLayout {
         + usize::from(need_no_rbp_align)
         + usize::from(emit_vzeroupper && !mfunc.ret_is_wide_vec) * 3
         + 1;
-    let share_epilogue = epilogue_bytes_est >= 3 && ret_count >= 2;
-    if share_epilogue {
-        branch_count += ret_count - 1;
+    let (epilogue_share, shared_ret_total) =
+        if kfrc_cfg_ir::PassEnv::get().is_disabled("hot_inline_epilogue") {
+            if epilogue_bytes_est >= 3 && ret_count >= 2 {
+                (EpilogueShareMode::All, ret_count)
+            } else {
+                (EpilogueShareMode::None, 0)
+            }
+        } else if epilogue_bytes_est >= 12 && ret_count >= 3 {
+            (EpilogueShareMode::All, ret_count)
+        } else if epilogue_bytes_est >= 4 && cold_ret_count >= 2 {
+            (EpilogueShareMode::ColdOnly, cold_ret_count)
+        } else {
+            (EpilogueShareMode::None, 0)
+        };
+    if shared_ret_total >= 2 {
+        branch_count += shared_ret_total - 1;
     }
 
     let aligned_frame_sub_bytes = {
@@ -192,9 +220,9 @@ impl FrameLayout {
             shrink_wrap,
             fast_no_epilogue_bi,
             prologue_at_bi,
-            ret_count,
+            shared_ret_total,
             branch_count,
-            share_epilogue,
+            epilogue_share,
             max_loop_depth,
             sw_bb0_insts,
         }

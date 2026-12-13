@@ -410,7 +410,9 @@ impl<'a> IselCtx<'a> {
                     self.func.inst(dst_id).op,
                     Opcode::SlotAddr | Opcode::FieldAddr
                 );
-                if (total >= 32 && !is_slot_copy) || total >= 48 {
+                let src_narrow_written = !kfrc_cfg_ir::PassEnv::get().is_disabled("stlf_copy_guard")
+                    && self.ptr_is_narrow_written_slot(src_id);
+                if !src_narrow_written && ((total >= 32 && !is_slot_copy) || total >= 48) {
                     while rem >= 16 {
                         let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
                         out.push(MInst::LoadXmm128 {

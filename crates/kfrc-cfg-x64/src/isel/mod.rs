@@ -60,7 +60,12 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         wide_edges: Default::default(),
     };
 
-    if isel.has_simd {
+    if !func.slots.is_empty()
+        && (isel.has_simd
+            || func
+                .compute_flags()
+                .has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
+    {
         isel.narrow_written_slots = compute_narrow_written_slots(func);
     }
 

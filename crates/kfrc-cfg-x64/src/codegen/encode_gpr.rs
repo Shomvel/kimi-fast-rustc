@@ -2,6 +2,7 @@ use kfrc_body::BitCountKind;
 
 use crate::mir::{CondCode, MemOp, PReg, Reg};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_bit_op(
     bytes: &mut Vec<u8>,
     kind: BitCountKind,
@@ -9,9 +10,13 @@ pub(super) fn emit_bit_op(
     dst: PReg,
     src: PReg,
     nonzero: bool,
+    is_cold_block: bool,
+    has_bmi1: bool,
+    has_lzcnt: bool,
 ) {
     // Fast direct 32/64-bit path without staging through `R11`!
-    // x86-64 32-bit `popcnt`/`bsf`/`bsr` read only low 32 bits of `src` and zero-extend `dst`.
+    // x86-64 32-bit `popcnt`/`bsf`/`bsr`/`tzcnt`/`lzcnt` read only low 32 bits of `src`
+    // and zero-extend `dst`.
     let (in_reg, rex_w) = if bits == 64 {
         (src, true)
     } else if bits == 32 {
@@ -24,12 +29,27 @@ pub(super) fn emit_bit_op(
         emit_alu_ri_w(bytes, false, 4, PReg::R11, mask);
         (PReg::R11, false)
     };
+    // Break false output dependency on stale `dst` for `popcnt`/`bsf`/`bsr`/`tzcnt`/`lzcnt`
+    // in non-cold blocks when `dst != in_reg` (0-cycle rename zero-idiom, 2B).
+    if !is_cold_block && dst != in_reg {
+        emit_xor_r32_zero(bytes, dst);
+    }
     match kind {
         BitCountKind::Ones => {
             // popcnt dst{64|32}, in_reg
             bytes.push(0xF3);
             emit_rex(bytes, rex_w, dst as u8, 0, in_reg as u8);
             bytes.extend_from_slice(&[0x0F, 0xB8, modrm(3, dst as u8, in_reg as u8)]);
+        }
+        BitCountKind::TrailingZeros if has_bmi1 => {
+            if !nonzero && bits < 32 {
+                // Guarantee bit `bits` is set in `R11` so `tzcnt` returns `bits` for zero input.
+                emit_alu_ri_w(bytes, false, 1, PReg::R11, 1i32 << bits);
+            }
+            // tzcnt dst{64|32}, in_reg (branchless for all inputs including 0)
+            bytes.push(0xF3);
+            emit_rex(bytes, rex_w, dst as u8, 0, in_reg as u8);
+            bytes.extend_from_slice(&[0x0F, 0xBC, modrm(3, dst as u8, in_reg as u8)]);
         }
         BitCountKind::TrailingZeros => {
             // bsf dst{64|32}, in_reg
@@ -41,6 +61,17 @@ pub(super) fn emit_bit_op(
                 emit_mov_r32_imm32(bytes, dst, u32::from(bits));
                 let end = bytes.len();
                 bytes[jnz_off] = (end - (jnz_off + 1)) as u8;
+            }
+        }
+        BitCountKind::LeadingZeros if has_lzcnt => {
+            // lzcnt dst{64|32}, in_reg (branchless for all inputs including 0)
+            bytes.push(0xF3);
+            emit_rex(bytes, rex_w, dst as u8, 0, in_reg as u8);
+            bytes.extend_from_slice(&[0x0F, 0xBD, modrm(3, dst as u8, in_reg as u8)]);
+            if bits < 32 {
+                // `in_reg` is zero-extended from `bits` to 32 bits: `lzcnt32(x) - (32 - bits)`
+                // equals `bits` when `x == 0` and exact `clz_bits(x)` otherwise.
+                emit_alu_ri_w(bytes, false, 5, dst, i32::from(32 - bits));
             }
         }
         BitCountKind::LeadingZeros => {
