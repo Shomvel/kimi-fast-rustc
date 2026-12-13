@@ -555,6 +555,80 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             full
         };
 
+        let allow_subword_4_8 = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_4_8");
+        let subword_split_params =
+            |func: &Function, si: usize, off: u32, acc_ty: TyId, aux: u32| -> Option<(u32, TyId, TyId, u128)> {
+                let is_ptr_ty = |ty: TyId| -> bool {
+                    matches!(
+                        func.types.shape(ty),
+                        TypeShape::Reference { .. }
+                            | TypeShape::RawPointer { .. }
+                            | TypeShape::PlaceAddress { .. }
+                    )
+                };
+                if slot_non_promotable[si] || is_ptr_ty(acc_ty) {
+                    return None;
+                }
+                let Some((width, _, 0)) = single_reg_layout(func, acc_ty) else {
+                    return None;
+                };
+                if !matches!(width, 2 | 4 | 8) {
+                    return None;
+                }
+                if width > 2 {
+                    if !allow_subword_4_8 {
+                        return None;
+                    }
+                    // Split compound 4B/8B aggregate/enum slots (`Adt`/`Tuple`), leaving
+                    // arrays/SIMD (`[u32; 4]`) intact and pure `Int` slots to `subword.rs`.
+                    if matches!(
+                        func.types.shape(func.slots[si].ty),
+                        TypeShape::Int { .. } | TypeShape::Array { .. } | TypeShape::Simd { .. }
+                    ) || matches!(
+                        func.types.shape(acc_ty),
+                        TypeShape::Array { .. } | TypeShape::Simd { .. }
+                    ) || off
+                        .checked_add(width)
+                        .is_none_or(|end| end > func.slots[si].size)
+                    {
+                        return None;
+                    }
+                    if slot_acc[si].iter().any(|&(o, s, t)| {
+                        o < off + width
+                            && o + s > off
+                            && ((s == 8 && is_ptr_ty(t))
+                                || (s < width
+                                    && func.scalar_int_info(t).is_some_and(|(_, signed)| signed)))
+                    }) {
+                        return None;
+                    }
+                }
+                let half_sz = width / 2;
+                aux.checked_add(half_sz)?;
+                let has_narrower = slot_acc[si]
+                    .iter()
+                    .any(|&(o, s, _)| s < width && o < off + width && o + s > off);
+                if !has_narrower {
+                    return None;
+                }
+                // Refuse to split if any narrower access is misaligned or straddles `off + half_sz`.
+                let mid = off + half_sz;
+                if slot_acc[si].iter().any(|&(o, s, _)| {
+                    s < width
+                        && o < off + width
+                        && o + s > off
+                        && ((o < mid && o + s > mid) || o < off || (o - off) % s != 0)
+                }) {
+                    return None;
+                }
+                match width {
+                    2 => Some((1, u16_ty, u8_ty, 8)),
+                    4 => Some((2, u32_ty, u16_ty, 16)),
+                    8 => Some((4, u64_ty, u32_ty, 32)),
+                    _ => None,
+                }
+            };
+
         let mut iter_changed = false;
         for &bb in &rpo {
             let old_insts = func.blocks[bb.index()].insts.clone();
@@ -633,28 +707,29 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         iter_changed = true;
                         continue;
                     }
-                    // 1b) Sub-word (`2`-byte) Pair-Splitting SROA when a promotable local
-                    //     slot has overlapping 1-byte field accesses (e.g. `Option<u8>` 2B
-                    //     return/pass paired with 1B tag/payload writes in `httparse`).
-                    //     Keep 4B/8B untouched so `[u32; 4]` (e.g. `adler2::U32X4`) stays intact!
-                    if !slot_non_promotable[si]
-                        && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
-                        && single_reg_layout(func, val_ty) == Some((2, false, 0))
-                        && rec.aux.checked_add(1).is_some()
-                        && slot_acc[si]
-                            .iter()
-                            .any(|&(o, s, _)| s == 1 && o < off + 2 && o + s > off)
+                    // 1b) Sub-word (`2`/`4`/`8`-byte) Pair-Splitting SROA when a promotable local
+                    //     slot has overlapping narrower field accesses (e.g. `Option<u8>` 2B,
+                    //     `Option<u16>` 4B, `Result<u32, Error>` / `ControlFlow<Error, u32>` 8B).
+                    if !matches!(
+                        val_op,
+                        Opcode::MakeVariant | Opcode::MakeAggregate | Opcode::CheckedBinOp
+                    )
+                        && let Some((half_sz, full_int_ty, half_int_ty, shift_bits)) =
+                            subword_split_params(func, si, off, val_ty, rec.aux)
                     {
-                        let (half_sz, full_int_ty, half_int_ty, shift_bits) =
-                            (1u32, u16_ty, u8_ty, 8u128);
                         let full_v = if val_ty == full_int_ty {
                             val_id
                         } else {
+                            let ckind = if func.scalar_int_info(val_ty).is_some() {
+                                CastKind::IntToInt
+                            } else {
+                                CastKind::Transmute
+                            };
                             let fv = func.alloc_inst(
                                 InstRec::new(
                                     Opcode::Cast,
                                     AliasDomain::NONE,
-                                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                                    kfrc_cfg_ir::ir::encode_cast(ckind),
                                     val_id.0,
                                     0,
                                 ),
@@ -749,15 +824,10 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         iter_changed = true;
                         continue;
                     }
-                    if !slot_non_promotable[si]
-                        && single_reg_layout(func, load_ty) == Some((2, false, 0))
-                        && rec.aux.checked_add(1).is_some()
-                        && slot_acc[si]
-                            .iter()
-                            .any(|&(o, s, _)| s == 1 && o < off + 2 && o + s > off)
+                    if !rec.is_pinned()
+                        && let Some((half_sz, full_int_ty, half_int_ty, shift_bits)) =
+                            subword_split_params(func, si, off, load_ty, rec.aux)
                     {
-                        let (half_sz, full_int_ty, half_int_ty, shift_bits) =
-                            (1u32, u16_ty, u8_ty, 8u128);
                         let b0 = func.alloc_inst(
                             InstRec::new(Opcode::Load, rec.alias, rec.aux, rec.a, 0),
                             half_int_ty,
@@ -828,11 +898,16 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                 full_int_ty,
                                 ValueFact::Unknown,
                             );
+                            let ckind = if func.scalar_int_info(load_ty).is_some() {
+                                CastKind::IntToInt
+                            } else {
+                                CastKind::Transmute
+                            };
                             new_insts.push(packed);
                             func.insts_mut()[v.index()] = InstRec::new(
                                 Opcode::Cast,
                                 AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                                kfrc_cfg_ir::ir::encode_cast(ckind),
                                 packed.0,
                                 0,
                             );
@@ -1538,7 +1613,27 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 continue;
             }
             if fstores.is_empty() {
-                all_fields_promoted = false;
+                // Unescaped local slot field with zero writes anywhere in the function
+                // (e.g. enum padding bytes exposed by 4B/8B sub-word SROA): raw integer
+                // reads observe uninitialized stack bytes and legally fold to `0`.
+                let can_zero_undef_int = !has_field_escapes
+                    && !has_cold_escapes
+                    && floads.iter().all(|&(_, l_inst, _)| {
+                        !func.inst(l_inst).is_pinned()
+                            && matches!(func.types.shape(func.ty(l_inst)), TypeShape::Int { .. })
+                    });
+                if can_zero_undef_int {
+                    let c0 = func.add_const(ConstData::Scalar(0));
+                    for &(_, l_inst, _) in &floads {
+                        func.insts_mut()[l_inst.index()] =
+                            InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0);
+                        func.facts_mut()[l_inst.index()] = ValueFact::Const(0);
+                        stats.loads_forwarded += 1;
+                    }
+                    promoted_any = true;
+                } else {
+                    all_fields_promoted = false;
+                }
                 continue;
             }
 
