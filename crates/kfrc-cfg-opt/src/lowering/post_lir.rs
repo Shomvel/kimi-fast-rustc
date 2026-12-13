@@ -640,9 +640,11 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         term_folded = true;
     }
 
-    // Step 1.5 (C3): Erase non-single-block `StorageLive`/`StorageDead` markers before CFG layout
-    // cleanup so cross-block markers never block empty-block threading.
-    super::abi_lower::erase_non_single_block_storage_markers(func);
+    // Step 1.5 (C3): Only erase non-single-block markers early if cross-block StackColoring
+    // is disabled; otherwise keep them as exact `fsched` scheduling barriers until Step 4.
+    if PassEnv::get().is_disabled("cross_block_slot_color") {
+        super::abi_lower::erase_non_single_block_storage_markers(func);
+    }
 
     // Step 2: Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
     let before_blocks = func.blocks.len();
@@ -683,7 +685,18 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         crate::fsched::run_fsched_post_sink(func);
     }
 
-    // Step 4 (C3): Extract exact post-lowering/post-`fsched` single-block slot lifetimes and
-    // erase every remaining `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
-    super::abi_lower::extract_and_erase_storage_lifetimes(func);
+    // Step 4 (C3 + Wave 1.1): Extract exact post-`fsched` single-block and cross-block
+    // call-aware slot lifetimes, then erase every remaining `StorageLive`/`StorageDead`
+    // marker before `LirFunction::try_seal`.
+    let erased_markers = super::abi_lower::extract_and_erase_storage_lifetimes(func);
+    // Step 4.5: Thread any empty `StorageDead`-only blocks exposed by marker erasure.
+    // `slot_conflict_bits` is keyed purely by `SlotId` and stays invariant to CFG threading;
+    // clear block-indexed `slot_single_block_lifetime` only if blocks actually changed.
+    if erased_markers && !env.is_disabled("cross_block_slot_color") {
+        let blocks_before = func.blocks.len();
+        crate::forward::cleanup_layout_cfg(func);
+        if func.blocks.len() != blocks_before {
+            func.slot_single_block_lifetime.clear();
+        }
+    }
 }

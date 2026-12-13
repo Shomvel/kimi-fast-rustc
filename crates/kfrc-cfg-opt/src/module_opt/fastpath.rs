@@ -611,7 +611,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     let backup_fast = func.clone();
     func.slots.clear();
     func.retired_slots.clear();
-    func.slot_single_block_lifetime.clear();
+    func.clear_slot_lifetimes();
     for blk in &func.blocks {
         for &v in &blk.insts {
             let rec = func.inst_table.get_mut(v);

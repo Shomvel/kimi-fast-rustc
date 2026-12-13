@@ -409,6 +409,13 @@ pub struct Function {
     /// from paired `StorageLive`/`StorageDead` markers on unescaped slots before L-IR lowering
     /// (`rust-semantics.md` §A5). `None` conservatively falls back to full dataflow liveness.
     pub slot_single_block_lifetime: Vec<Option<(u32, u32, u32)>>,
+    /// Verified cross-block (and call-aware) slot liveness flags extracted from MIR
+    /// `StorageLive`/`StorageDead` dataflow before L-IR sealing (Wave 1.1 `StackColoring`).
+    pub slot_liveness_verified: Vec<bool>,
+    /// Symmetric per-slot interference bitset (`slot_conflict_bits[a]` bit `b` set iff slots
+    /// `a` and `b` can be simultaneously live). Valid whenever both `slot_liveness_verified[a]`
+    /// and `slot_liveness_verified[b]` are true; invariant to post-extraction CFG threading.
+    pub slot_conflict_bits: Vec<Vec<u64>>,
 }
 
 /// 16-bit function feature flags computed in one O(N) linear scan (inspired by `forge-opt`
@@ -495,6 +502,8 @@ impl Function {
             retired_slots: Vec::new(),
             weak_extern_symbols: kfrc_body::fx_hash::HashSet::default(),
             slot_single_block_lifetime: Vec::new(),
+            slot_liveness_verified: Vec::new(),
+            slot_conflict_bits: Vec::new(),
         }
     }
 
@@ -831,6 +840,35 @@ impl Function {
             if let Some(lt) = self.slot_single_block_lifetime.get_mut(idx) {
                 *lt = None;
             }
+            if let Some(v) = self.slot_liveness_verified.get_mut(idx) {
+                *v = false;
+            }
+        }
+    }
+
+    /// Clear all cached slot lifetime and interference metadata.
+    #[inline]
+    pub fn clear_slot_lifetimes(&mut self) {
+        self.slot_single_block_lifetime.clear();
+        self.slot_liveness_verified.clear();
+        self.slot_conflict_bits.clear();
+    }
+
+    /// Query verified cross-block slot interference between `a` and `b`.
+    /// Returns `Some(true)` if they conflict, `Some(false)` if provably disjoint across all
+    /// CFG paths, or `None` if either slot lacks verified lifetime coverage.
+    #[inline]
+    pub fn slots_have_verified_conflict(&self, a: usize, b: usize) -> Option<bool> {
+        if *self.slot_liveness_verified.get(a)? && *self.slot_liveness_verified.get(b)? {
+            let word = self
+                .slot_conflict_bits
+                .get(a)?
+                .get(b / 64)
+                .copied()
+                .unwrap_or(0);
+            Some((word & (1u64 << (b % 64))) != 0)
+        } else {
+            None
         }
     }
 
@@ -850,6 +888,9 @@ impl Function {
         }
         if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
             *lt = None;
+        }
+        if let Some(v) = self.slot_liveness_verified.get_mut(slot.index()) {
+            *v = false;
         }
         if erased {
             self.bump_mem_epoch();
@@ -874,6 +915,9 @@ impl Function {
         }
         if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
             *lt = None;
+        }
+        if let Some(v) = self.slot_liveness_verified.get_mut(slot.index()) {
+            *v = false;
         }
         if erased {
             self.bump_mem_epoch();

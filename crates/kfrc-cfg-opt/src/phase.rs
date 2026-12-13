@@ -314,6 +314,8 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     output.slots = std::mem::take(&mut input.slots);
     output.retired_slots = std::mem::take(&mut input.retired_slots);
     output.slot_single_block_lifetime = std::mem::take(&mut input.slot_single_block_lifetime);
+    output.slot_liveness_verified = std::mem::take(&mut input.slot_liveness_verified);
+    output.slot_conflict_bits = std::mem::take(&mut input.slot_conflict_bits);
     output.symbols = std::mem::take(&mut input.symbols);
     output.consts = std::mem::take(&mut input.consts);
     output.callees = std::mem::take(&mut input.callees);

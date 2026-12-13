@@ -572,19 +572,412 @@ pub(crate) fn erase_non_single_block_storage_markers(func: &mut Function) {
     }
 }
 
-/// A5 (`rust-semantics.md`) + C3 soundness fix:
-/// Extract verified single-block `(block_idx, live_rank, dead_rank)` lifetimes for unescaped
-/// slots with well-formed paired `StorageLive`/`StorageDead` markers AFTER all L-IR lowering,
-/// `legalize_i128`, `cleanup_layout_cfg`, and `fsched` reordering, and then erase every
-/// `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
+/// Extract verified cross-block, call-aware slot conflict bit-matrix from MIR
+/// `StorageLive`/`StorageDead` markers via forward may-be-live CFG dataflow (Wave 1.1).
 ///
-/// Running on the final post-`fsched` instruction order guarantees coordinates can never go
-/// stale across CFG splits, block merging, or instruction rescheduling.
-pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) {
+/// Soundness invariants (fail-closed to conservatively unbounded on any violation):
+/// 1. Candidate slots must be live, non-`is_indirect_ret`, and have >= 1 reachable
+///    `StorageLive` and >= 1 reachable `StorageDead`.
+/// 2. Pointer provenance is traced through `SlotAddr`, `Copy`, `FieldAddr`, `IndexAddr`,
+///    `Cast(PtrToPtr | Transmute)`, and `BlockParam` joins; merging distinct slots or
+///    non-slot pointers disqualifies the slot.
+/// 3. Storing a slot pointer as a value, returning it, passing it to `InlineAsm`, `PtrToInt`,
+///    pointer comparisons, or unknown opcodes disqualifies the slot. Direct `Call` /
+///    `CallIndirect` arguments (`sret`, `&T`, `&mut T`) ARE permitted because `StorageDead`
+///    terminates allocation lifetime in Rust operational semantics.
+/// 4. Every memory/call access (`Load`, `Store`, `CopyBytes`, `Call`, `CallIndirect`) to a
+///    candidate slot MUST observe the slot as live in the forward may-be-live state; any
+///    access outside `[StorageLive, StorageDead]` immediately disqualifies the slot.
+fn extract_cross_block_slot_conflicts(func: &mut Function) {
+    func.slot_liveness_verified.clear();
+    func.slot_conflict_bits.clear();
+    let n_slots = func.slots.len();
+    if n_slots == 0
+        || n_slots > 512
+        || func.blocks.len() > 2048
+        || kfrc_cfg_ir::PassEnv::get().is_disabled("cross_block_slot_color")
+    {
+        return;
+    }
+
+    let rpo = func.compute_rpo();
+    let n_blocks = func.blocks.len();
+    let mut reachable = vec![false; n_blocks];
+    for &bb in &rpo {
+        reachable[bb.index()] = true;
+    }
+
+    let mut has_live = vec![false; n_slots];
+    let mut has_dead = vec![false; n_slots];
+    let mut cand: Vec<bool> = (0..n_slots)
+        .map(|si| {
+            !func.slots[si].is_indirect_ret
+                && !func.is_slot_retired(kfrc_cfg_ir::ir::SlotId(si as u32))
+        })
+        .collect();
+
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::StorageLive => {
+                    let si = rec.aux as usize;
+                    if si < n_slots {
+                        has_live[si] = true;
+                    }
+                }
+                Opcode::StorageDead => {
+                    let si = rec.aux as usize;
+                    if si < n_slots {
+                        has_dead[si] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut any_cand = false;
+    for si in 0..n_slots {
+        if cand[si] && !(has_live[si] && has_dead[si]) {
+            cand[si] = false;
+        }
+        any_cand |= cand[si];
+    }
+    if !any_cand {
+        return;
+    }
+
+    // Trace slot provenance through address ops and BlockParam joins (bounded fixpoint).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Prov {
+        None,
+        Slot(usize),
+        Mixed,
+    }
+    let mut prov = vec![Prov::None; func.num_insts()];
+    for _round in 0..8 {
+        let mut changed = false;
+        for &bb in &rpo {
+            let blk = &func.blocks[bb.index()];
+            for &v in &blk.insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                let next = match rec.op {
+                    Opcode::SlotAddr => {
+                        let si = rec.aux as usize;
+                        if si < n_slots {
+                            Prov::Slot(si)
+                        } else {
+                            Prov::None
+                        }
+                    }
+                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => prov[rec.a as usize],
+                    Opcode::Cast
+                        if matches!(
+                            kfrc_cfg_ir::ir::decode_cast(rec.aux),
+                            CastKind::PtrToPtr | CastKind::Transmute
+                        ) =>
+                    {
+                        prov[rec.a as usize]
+                    }
+                    _ => continue,
+                };
+                if next != prov[v.index()] {
+                    prov[v.index()] = next;
+                    changed = true;
+                }
+            }
+            blk.term.for_each_target(|t| {
+                let dst_params = &func.blocks[t.block.index()].params;
+                let args = func.edge_arg_slice(t.args);
+                for (&arg, &param) in args.iter().zip(dst_params.iter()) {
+                    if !arg.is_valid()
+                        || arg.index() >= prov.len()
+                        || !param.is_valid()
+                        || param.index() >= prov.len()
+                    {
+                        continue;
+                    }
+                    let ap = prov[arg.index()];
+                    let pp = prov[param.index()];
+                    let merged = match (pp, ap) {
+                        (Prov::Mixed, _) | (_, Prov::Mixed) => Prov::Mixed,
+                        (Prov::None, x) => x,
+                        (x, Prov::None) => x,
+                        (Prov::Slot(a), Prov::Slot(b)) if a == b => Prov::Slot(a),
+                        (Prov::Slot(a), Prov::Slot(b)) => {
+                            cand[a] = false;
+                            cand[b] = false;
+                            Prov::Mixed
+                        }
+                    };
+                    if merged != pp {
+                        prov[param.index()] = merged;
+                        changed = true;
+                    }
+                }
+            });
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // If a BlockParam receives a slot pointer from one predecessor and a non-slot pointer from
+    // another, conservatively disqualify that slot.
+    for &bb in &rpo {
+        func.blocks[bb.index()].term.for_each_target(|t| {
+            let dst_params = &func.blocks[t.block.index()].params;
+            let args = func.edge_arg_slice(t.args);
+            for (&arg, &param) in args.iter().zip(dst_params.iter()) {
+                if arg.is_valid()
+                    && arg.index() < prov.len()
+                    && param.is_valid()
+                    && param.index() < prov.len()
+                    && let Prov::Slot(si) = prov[param.index()]
+                    && prov[arg.index()] != Prov::Slot(si)
+                {
+                    cand[si] = false;
+                }
+            }
+        });
+    }
+
+    // Escape disqualification: any use other than address derivation, Load, Store-address,
+    // CopyBytes dst/src, or Call/CallIndirect argument disqualifies the slot.
+    for &bb in &rpo {
+        let blk = &func.blocks[bb.index()];
+        for &v in &blk.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() || matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr
+                | Opcode::Copy
+                | Opcode::FieldAddr
+                | Opcode::IndexAddr
+                | Opcode::Load
+                | Opcode::Call => {}
+                Opcode::Cast
+                    if matches!(
+                        kfrc_cfg_ir::ir::decode_cast(rec.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) => {}
+                Opcode::CallIndirect => {
+                    // Callee pointer (args[0]) must not be a stack slot; remaining args are fine.
+                    let args = func.extra_slice(rec.a, rec.b);
+                    if let Some(&callee_raw) = args.first()
+                        && (callee_raw as usize) < prov.len()
+                        && let Prov::Slot(si) = prov[callee_raw as usize]
+                    {
+                        cand[si] = false;
+                    }
+                }
+                Opcode::Store => {
+                    if let Prov::Slot(si) = prov[rec.b as usize] {
+                        cand[si] = false;
+                    }
+                }
+                Opcode::CopyBytes => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    for &raw in args.iter().skip(2) {
+                        if (raw as usize) < prov.len()
+                            && let Prov::Slot(si) = prov[raw as usize]
+                        {
+                            cand[si] = false;
+                        }
+                    }
+                }
+                _ => {
+                    func.for_each_operand(v, |op| {
+                        if op.is_valid()
+                            && op.index() < prov.len()
+                            && let Prov::Slot(si) = prov[op.index()]
+                        {
+                            cand[si] = false;
+                        }
+                    });
+                }
+            }
+        }
+        if let Terminator::Return(Some(rv)) = blk.term
+            && rv.is_valid()
+            && rv.index() < prov.len()
+            && let Prov::Slot(si) = prov[rv.index()]
+        {
+            cand[si] = false;
+        }
+    }
+
+    if !cand.iter().any(|&c| c) {
+        return;
+    }
+
+    // Forward may-be-live dataflow over reachable blocks.
+    let words = n_slots.div_ceil(64);
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for &bb in &rpo {
+        let bi = bb.index();
+        func.blocks[bi].term.for_each_target(|t| {
+            let ti = t.block.index();
+            if reachable[ti] {
+                preds[ti].push(bi);
+            }
+        });
+    }
+    let mut live_in: Vec<Vec<u64>> = vec![vec![0u64; words]; n_blocks];
+    let mut live_out: Vec<Vec<u64>> = vec![vec![0u64; words]; n_blocks];
+    let mut cur = vec![0u64; words];
+
+    let mut converged = false;
+    for _iter in 0..32 {
+        let mut changed = false;
+        for &bb in &rpo {
+            let bi = bb.index();
+            cur.fill(0);
+            if bi != 0 {
+                for &p in &preds[bi] {
+                    for w in 0..words {
+                        cur[w] |= live_out[p][w];
+                    }
+                }
+            }
+            if cur != live_in[bi] {
+                live_in[bi].copy_from_slice(&cur);
+            }
+            for &v in &func.blocks[bi].insts {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::StorageLive => {
+                        let si = rec.aux as usize;
+                        if si < n_slots && cand[si] {
+                            cur[si / 64] |= 1u64 << (si % 64);
+                        }
+                    }
+                    Opcode::StorageDead => {
+                        let si = rec.aux as usize;
+                        if si < n_slots && cand[si] {
+                            cur[si / 64] &= !(1u64 << (si % 64));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if cur != live_out[bi] {
+                live_out[bi].copy_from_slice(&cur);
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return;
+    }
+
+    // Final validation & symmetric conflict bit-matrix construction.
+    let mut conflicts: Vec<Vec<u64>> = vec![vec![0u64; words]; n_slots];
+    for si in 0..n_slots {
+        conflicts[si][si / 64] |= 1u64 << (si % 64);
+    }
+    let record_live_set = |conflicts: &mut [Vec<u64>], set: &[u64]| {
+        for (w, &bits) in set.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                let si = w * 64 + b;
+                for cw in 0..words {
+                    conflicts[si][cw] |= set[cw];
+                }
+                m &= m - 1;
+            }
+        }
+    };
+
+    for &bb in &rpo {
+        let bi = bb.index();
+        cur.copy_from_slice(&live_in[bi]);
+        record_live_set(&mut conflicts, &cur);
+        for &v in &func.blocks[bi].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::StorageLive => {
+                    let si = rec.aux as usize;
+                    if si < n_slots && cand[si] {
+                        cur[si / 64] |= 1u64 << (si % 64);
+                        for cw in 0..words {
+                            conflicts[si][cw] |= cur[cw];
+                        }
+                        for (w, &bits) in cur.iter().enumerate() {
+                            let mut m = bits;
+                            while m != 0 {
+                                let sj = w * 64 + m.trailing_zeros() as usize;
+                                conflicts[sj][si / 64] |= 1u64 << (si % 64);
+                                m &= m - 1;
+                            }
+                        }
+                    }
+                }
+                Opcode::StorageDead => {
+                    let si = rec.aux as usize;
+                    if si < n_slots && cand[si] {
+                        cur[si / 64] &= !(1u64 << (si % 64));
+                    }
+                }
+                Opcode::Load
+                | Opcode::Store
+                | Opcode::CopyBytes
+                | Opcode::Call
+                | Opcode::CallIndirect => {
+                    func.for_each_operand(v, |op| {
+                        if op.is_valid()
+                            && op.index() < prov.len()
+                            && let Prov::Slot(si) = prov[op.index()]
+                            && cand[si]
+                            && (cur[si / 64] & (1u64 << (si % 64))) == 0
+                        {
+                            // Memory or call access occurred while slot was NOT live -> fail closed!
+                            cand[si] = false;
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if cand.iter().any(|&c| c) {
+        func.slot_liveness_verified = cand;
+        func.slot_conflict_bits = conflicts;
+    }
+}
+
+/// A5 (`rust-semantics.md`) + C3 soundness fix + Wave 1.1 cross-block `StackColoring`:
+/// Extract verified single-block AND cross-block call-aware slot lifetimes AFTER all L-IR
+/// lowering, `legalize_i128`, `cleanup_layout_cfg`, and `fsched` reordering, then erase every
+/// `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
+/// Returns `true` if any markers were erased.
+pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) -> bool {
     let n_slots = func.slots.len();
     func.slot_single_block_lifetime = vec![None; n_slots];
+    func.slot_liveness_verified.clear();
+    func.slot_conflict_bits.clear();
     if n_slots == 0 {
-        return;
+        return false;
     }
     let mut has_any_marker = false;
     for blk in &func.blocks {
@@ -600,8 +993,10 @@ pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) {
         }
     }
     if !has_any_marker {
-        return;
+        return false;
     }
+
+    extract_cross_block_slot_conflicts(func);
 
     // Track `SlotAddr`-derived values (including `Cast(PtrToPtr | Transmute)`) so we verify
     // every use stays inside `[live_pos, dead_pos]` and no address escapes in final L-IR.
@@ -773,13 +1168,14 @@ pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) {
             }
         }
     }
+    true
 }
 
 pub fn lower_abi_and_semantics(func: &mut Function) {
     super::checked_tuple::materialize_compact_results(func);
     // Clear any stale lifetime snapshot; exact post-lowering/post-fsched coordinates are
     // extracted at the end of `post_lir::run_post_lir` right before `LirFunction::try_seal`.
-    func.slot_single_block_lifetime.clear();
+    func.clear_slot_lifetimes();
     let u64_ty = func.types.intern_shape(TypeShape::Int {
         width: IntegerWidth::W64,
         signed: false,
