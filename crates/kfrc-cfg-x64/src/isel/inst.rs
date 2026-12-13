@@ -707,13 +707,75 @@ impl<'a> IselCtx<'a> {
                         } else {
                             imm
                         };
-                        out.push(MInst::AluRI {
-                            op: alu,
-                            dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(lhs),
-                            imm: eff_imm,
-                            is_32,
-                        });
+                        let lowered_lea_mul = alu == AluOp::Imul
+                            && narrow_info.is_none()
+                            && !kfrc_cfg_ir::PassEnv::get().is_disabled("lea_mul")
+                            && match (eff_imm, is_32) {
+                                (3, false) => {
+                                    out.push(MInst::Lea {
+                                        dst: Reg::Virt(dst),
+                                        mem: MemOp {
+                                            base: Reg::Virt(lhs),
+                                            index: Some((Reg::Virt(lhs), 2)),
+                                            disp: 0,
+                                        },
+                                    });
+                                    true
+                                }
+                                (5, false) => {
+                                    out.push(MInst::Lea {
+                                        dst: Reg::Virt(dst),
+                                        mem: MemOp {
+                                            base: Reg::Virt(lhs),
+                                            index: Some((Reg::Virt(lhs), 4)),
+                                            disp: 0,
+                                        },
+                                    });
+                                    true
+                                }
+                                (9, false) => {
+                                    out.push(MInst::Lea {
+                                        dst: Reg::Virt(dst),
+                                        mem: MemOp {
+                                            base: Reg::Virt(lhs),
+                                            index: Some((Reg::Virt(lhs), 8)),
+                                            disp: 0,
+                                        },
+                                    });
+                                    true
+                                }
+                                // `x * 10 = (x + x * 4) * 2`: 2-cycle fast-LEA + add on ALU/AGU
+                                // ports instead of 3-cycle serial `imul` (exact for both 32b and 64b).
+                                (10, _) => {
+                                    let tmp = self.alloc_vreg();
+                                    out.push(MInst::Lea {
+                                        dst: Reg::Virt(tmp),
+                                        mem: MemOp {
+                                            base: Reg::Virt(lhs),
+                                            index: Some((Reg::Virt(lhs), 4)),
+                                            disp: 0,
+                                        },
+                                    });
+                                    out.push(MInst::AluRR {
+                                        op: AluOp::Add,
+                                        dst: Reg::Virt(dst),
+                                        lhs: Reg::Virt(tmp),
+                                        rhs: Reg::Virt(tmp),
+                                        is_32,
+                                    });
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if !lowered_lea_mul {
+                            out.push(MInst::AluRI {
+                                op: alu,
+                                dst: Reg::Virt(dst),
+                                lhs: Reg::Virt(lhs),
+                                imm: eff_imm,
+                                is_32,
+                            });
+                        }
                     } else {
                         let rhs_raw = self.vreg_of(rhs_id);
                         let rhs = if is_shift

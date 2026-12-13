@@ -1,9 +1,15 @@
-//! Plan header padding after short branches have relaxed. A header may spend
-//! only its share of the slack left in each short jump it intersects.
+//! Plan hot loop header alignment padding. When `respect_rel8_slack` is false,
+//! headers receive full target alignment and any crossing `rel8` branch that overflows
+//! is automatically relaxed to `rel32` by the encoder driver; `respect_rel8_slack = true`
+//! provides a bounded convergence fallback.
 use super::{EncodeCtx, MInst};
 use kfrc_body::fx_hash::HashMap;
 
-pub(super) fn plan(ctx: &EncodeCtx<'_>, max_align: usize) -> Option<Vec<u8>> {
+pub(super) fn plan(
+    ctx: &EncodeCtx<'_>,
+    max_align: usize,
+    respect_rel8_slack: bool,
+) -> Option<Vec<u8>> {
     let blocks = &ctx.mfunc.blocks;
     // Explicit assembly alignment is position dependent. Re-encoding with
     // inserted padding could change its own padding and thus the slack.
@@ -49,22 +55,24 @@ pub(super) fn plan(ctx: &EncodeCtx<'_>, max_align: usize) -> Option<Vec<u8>> {
     if headers.is_empty() {
         return None;
     }
-    for &(at, label, _, long) in &ctx.fixups {
-        if long {
-            continue;
-        }
-        let to = ctx.label_offsets[&label];
-        let lo = headers.partition_point(|h| h.1 <= at.min(to));
-        let hi = headers.partition_point(|h| h.1 <= at.max(to));
-        if hi == lo {
-            continue;
-        }
-        let disp = to as isize - (at as isize + 1);
-        let slack = if to > at { 127 - disp } else { 128 + disp };
-        let share = slack as usize / (hi - lo);
-        // Each rel8 spans at most 128 distinct header addresses.
-        for h in &mut headers[lo..hi] {
-            h.3 = h.3.min(share as u8);
+    if respect_rel8_slack {
+        for &(at, label, _, long) in &ctx.fixups {
+            if long {
+                continue;
+            }
+            let to = ctx.label_offsets[&label];
+            let lo = headers.partition_point(|h| h.1 <= at.min(to));
+            let hi = headers.partition_point(|h| h.1 <= at.max(to));
+            if hi == lo {
+                continue;
+            }
+            let disp = to as isize - (at as isize + 1);
+            let slack = if to > at { 127 - disp } else { 128 + disp };
+            let share = slack as usize / (hi - lo);
+            // Each rel8 spans at most 128 distinct header addresses.
+            for h in &mut headers[lo..hi] {
+                h.3 = h.3.min(share as u8);
+            }
         }
     }
     let mut pads = vec![0; blocks.len()];

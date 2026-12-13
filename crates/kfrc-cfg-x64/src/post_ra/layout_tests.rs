@@ -156,9 +156,11 @@ fn edge_copy_cannot_clobber_the_other_path() {
 }
 
 #[test]
-fn loop_padding_obeys_short_branch_slack_in_large_functions() {
+fn loop_padding_relaxes_tight_short_branch_to_align_hot_loop() {
     // 2-byte entry jump, 5-byte mov, 2-byte loop back edge. 120 bytes
-    // before the return leave the entry branch exactly at +127.
+    // before the return leave the initial entry branch exactly at +127.
+    // Reliable loop alignment relaxes `je 3` to `0F 84 rel32` so the hot
+    // loop header still lands on a 32-byte boundary with an exact target.
     let make = |fill: usize| {
         let mut b = vec![
             bb(0, 0, vec![je(3)]),
@@ -178,8 +180,82 @@ fn loop_padding_obeys_short_branch_slack_in_large_functions() {
     let roomy = make(0);
     assert_eq!(find_mov(&roomy), 32);
     let tight = make(60); // ud2 is two bytes.
-    assert_eq!(&tight[..2], &[0x74, 127]);
-    assert_eq!(find_mov(&tight), 2);
+    assert_eq!(&tight[..2], &[0x0F, 0x84]);
+    assert_eq!(find_mov(&tight), 32);
+    let rel32 = i32::from_le_bytes(tight[2..6].try_into().unwrap());
+    let target = (6isize + rel32 as isize) as usize;
+    assert_eq!(tight[target], 0xC3, "relaxed je must land exactly on ret");
+}
+
+#[test]
+fn edge_hoist_preserves_cmp_jcc_macro_fusion() {
+    // When `cmp` does not read hoisted `dest`, hoisted copy lands BEFORE `cmp`,
+    // keeping `cmp + jcc` adjacent for macro-fusion.
+    let mut b = vec![
+        bb(0, 0, vec![cmp(), je(2)]),
+        bb(1, 0, vec![mov(PReg::Rax, 7), ret()]),
+        bb(2, 0, vec![mov(PReg::Rax, 0), j(3)]),
+        bb(3, 0, vec![ret()]),
+    ];
+    super::edge_hoist::run(&mut b, None, (0, 0));
+    assert!(matches!(
+        b[0].insts.as_slice(),
+        [MInst::MovImm { .. }, MInst::CmpRI { .. }, MInst::Jcc { .. }]
+    ));
+
+    // When `cmp` DOES read hoisted `dest` (`rdi`), skip hoisting rather than
+    // splicing between `cmp` and `jcc` and breaking macro-fusion.
+    let mut conflict = vec![
+        bb(0, 0, vec![cmp(), je(2)]),
+        bb(1, 0, vec![mov(PReg::Rdi, 7), ret()]),
+        bb(2, 0, vec![mov(PReg::Rdi, 0), j(3)]),
+        bb(3, 0, vec![ret()]),
+    ];
+    super::edge_hoist::run(&mut conflict, None, (0, 0));
+    assert!(matches!(
+        conflict[0].insts.as_slice(),
+        [MInst::CmpRI { .. }, MInst::Jcc { .. }]
+    ));
+    assert_eq!(conflict[2].insts.len(), 2);
+}
+
+#[test]
+fn hot_returns_keep_inline_epilogue_while_cold_returns_share() {
+    let mut m = machine(vec![
+        bb(0, 0, vec![mov(PReg::Rbx, 3), cmp(), je(1)]),
+        bb(1, 0, vec![mov(PReg::Rax, 1), ret()]),
+        bb(2, 0, vec![mov(PReg::Rax, 2), ret()]),
+    ]);
+    m.rbp_as_gpr = false;
+    m.total_frame_bytes = 16;
+    m.used_callee_saved = vec![PReg::Rbx, PReg::R12, PReg::R13];
+    let bytes = crate::encode::encode_x86_64(&m).bytes;
+    let ret_count = bytes.iter().filter(|&&b| b == 0xC3).count();
+    assert_eq!(ret_count, 2, "two hot returns must emit inline epilogues");
+
+    // Mark both returns cold: cold returns share one epilogue via jmp.
+    m.blocks[1].is_cold = true;
+    m.blocks[2].is_cold = true;
+    let cold_bytes = crate::encode::encode_x86_64(&m).bytes;
+    let cold_rets = cold_bytes.iter().filter(|&&b| b == 0xC3).count();
+    assert_eq!(cold_rets, 1, "two cold returns should share one epilogue");
+}
+
+#[test]
+fn ext_tsp_layout_prefers_non_call_loop_continuation_over_ret_arm() {
+    // Same loop depth on both arms: block 2 continues the loop (no call/ret),
+    // while block 1 returns early. Ext-TSP should fall through 0 -> 2 rather than 0 -> 1.
+    let mut m = machine(vec![
+        bb(0, 1, vec![cmp(), je(2)]),
+        bb(1, 1, vec![mov(PReg::Rax, 99), ret()]),
+        bb(2, 1, vec![mov(PReg::Rax, 1), j(0)]),
+    ]);
+    super::layout::place(&mut m.blocks);
+    assert_eq!(
+        m.blocks.iter().map(|b| b.label).collect::<Vec<_>>(),
+        [0, 2, 1]
+    );
+    assert_eq!(crate::eval::eval_machine(&m, &[1]).unwrap().0, 99);
 }
 
 #[test]

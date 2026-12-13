@@ -8,7 +8,7 @@ use super::super::encode_float::*;
 use super::super::encode_gpr::*;
 use super::super::encode_simd::*;
 use super::EncodeCtx;
-use super::frame::SHARED_EPILOGUE_LABEL;
+use super::frame::{EpilogueShareMode, SHARED_EPILOGUE_LABEL};
 
 pub(super) fn emit_minst(
     ctx: &mut EncodeCtx<'_>,
@@ -22,8 +22,8 @@ pub(super) fn emit_minst(
     let use_vex_128 = frame.use_vex_128;
     let emit_vzeroupper = frame.emit_vzeroupper;
     let fast_no_epilogue_bi = frame.fast_no_epilogue_bi;
-    let share_epilogue = frame.share_epilogue;
-    let ret_count = frame.ret_count;
+    let epilogue_share = frame.epilogue_share;
+    let shared_ret_total = frame.shared_ret_total;
     let bytes = &mut ctx.bytes;
     let relocations = &mut ctx.relocations;
     let label_offsets = &mut ctx.label_offsets;
@@ -37,8 +37,9 @@ pub(super) fn emit_minst(
                                         if *imm == 0 && !preserve_flags {
                         // `xor r32, r32` (2-3 bytes, zero-extends to 64 bits & breaks dependency!)
                         emit_xor_r32_zero(bytes, d);
-                    } else if *imm == -1 && !preserve_flags {
-                        // `or r64, -1` (4 bytes vs 7 bytes `mov r64, -1`)!
+                    } else if *imm == -1 && is_cold_block && !preserve_flags {
+                        // `or r64, -1` (4B vs 7B `mov r64, -1`): cold blocks only to avoid
+                        // false output dependency on the previous value of `d` in hot code.
                         emit_alu_ri_w(bytes, true, 1, d, -1);
                     } else if is_cold_block
                         && let Ok(i8v) = i8::try_from(*imm)
@@ -807,29 +808,44 @@ pub(super) fn emit_minst(
                         bytes.push(0xC3); // bare shrink-wrapped fast-path `ret`!
                         return;
                     }
-                    ctx.rets_seen += 1;
-                    if share_epilogue && ctx.rets_seen < ret_count {
-                        let is_long = use_long_branch[ctx.branch_idx];
-                        if is_long {
-                            bytes.push(0xE9);
-                            fixups.push((bytes.len(), SHARED_EPILOGUE_LABEL, ctx.branch_idx, true));
-                            bytes.extend_from_slice(&0i32.to_le_bytes());
-                        } else {
-                            bytes.push(0xEB);
-                            fixups.push((bytes.len(), SHARED_EPILOGUE_LABEL, ctx.branch_idx, false));
-                            bytes.push(0);
+                    let participates = match epilogue_share {
+                        EpilogueShareMode::None => false,
+                        EpilogueShareMode::ColdOnly => is_cold_block,
+                        EpilogueShareMode::All => true,
+                    };
+                    if participates {
+                        ctx.rets_seen += 1;
+                        if ctx.rets_seen < shared_ret_total {
+                            let is_long = use_long_branch[ctx.branch_idx];
+                            if is_long {
+                                bytes.push(0xE9);
+                                fixups.push((
+                                    bytes.len(),
+                                    SHARED_EPILOGUE_LABEL,
+                                    ctx.branch_idx,
+                                    true,
+                                ));
+                                bytes.extend_from_slice(&0i32.to_le_bytes());
+                            } else {
+                                bytes.push(0xEB);
+                                fixups.push((
+                                    bytes.len(),
+                                    SHARED_EPILOGUE_LABEL,
+                                    ctx.branch_idx,
+                                    false,
+                                ));
+                                bytes.push(0);
+                            }
+                            ctx.branch_idx += 1;
+                            return;
                         }
-                        ctx.branch_idx += 1;
-                    } else {
-                        if share_epilogue {
-                            label_offsets.insert(SHARED_EPILOGUE_LABEL, bytes.len());
-                        }
-                        if emit_vzeroupper && !mfunc.ret_is_wide_vec {
-                            bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
-                        }
-                        frame.emit_epilogue_body(mfunc, bytes, false);
-                        bytes.push(0xC3); // ret
+                        label_offsets.insert(SHARED_EPILOGUE_LABEL, bytes.len());
                     }
+                    if emit_vzeroupper && !mfunc.ret_is_wide_vec {
+                        bytes.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
+                    }
+                    frame.emit_epilogue_body(mfunc, bytes, false);
+                    bytes.push(0xC3); // ret
                 }
                 MInst::MulHi {
                     dst,
@@ -886,7 +902,23 @@ pub(super) fn emit_minst(
                     src,
                     nonzero,
                 } => {
-                    emit_bit_op(bytes, *kind, *bits, phys(*dst), phys(*src), *nonzero);
+                    let has_bmi1 = mfunc
+                        .target_features
+                        .has(kfrc_cfg_ir::TargetFeatureSet::BMI1);
+                    let has_lzcnt = mfunc
+                        .target_features
+                        .has(kfrc_cfg_ir::TargetFeatureSet::LZCNT);
+                    emit_bit_op(
+                        bytes,
+                        *kind,
+                        *bits,
+                        phys(*dst),
+                        phys(*src),
+                        *nonzero,
+                        is_cold_block,
+                        has_bmi1,
+                        has_lzcnt,
+                    );
                 }
                 MInst::RotateImm {
                     dst,

@@ -58,6 +58,8 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     };
 
     let mut padding: Option<Vec<u8>> = None;
+    let mut align_rounds: u8 = 0;
+    const MAX_ALIGN_ROUNDS: u8 = 6;
     loop {
         ctx.bytes.clear();
         ctx.relocations.clear();
@@ -121,15 +123,27 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 }
             }
         }
+        if widened {
+            // Alignment padding caused one or more tight `rel8` branches to widen to `rel32`.
+            // Clear stale padding so the next settled pass computes exact alignment for the
+            // newly widened branch lengths (monotone in `use_long_branch`, bounded by `MAX_ALIGN_ROUNDS`).
+            padding = None;
+            continue;
+        }
         if !widened {
-            // Final instruction lengths are known. Choose padding subject to the
-            // displacement budget of every short jump that crosses a loop header.
-            if padding.is_none() && frame.max_loop_depth > 0
+            // Final instruction lengths are known. Align hot loop headers reliably, allowing
+            // tight crossing `rel8` branches to relax to `rel32` instead of silently dropping
+            // alignment to 0 bytes when unrelated upstream sizes shift.
+            if padding.is_none()
+                && frame.max_loop_depth > 0
                 && !kfrc_cfg_ir::PassEnv::get().is_disabled("align_loops")
-                && let Some(pads) = align::plan(&ctx, fn_align() as usize)
             {
-                padding = Some(pads);
-                continue;
+                let respect_slack = align_rounds >= MAX_ALIGN_ROUNDS;
+                align_rounds = align_rounds.saturating_add(1);
+                if let Some(pads) = align::plan(&ctx, fn_align() as usize, respect_slack) {
+                    padding = Some(pads);
+                    continue;
+                }
             }
             for (patch, align, data) in &ctx.value_tables {
                 ctx.bytes.resize(ctx.bytes.len().next_multiple_of(usize::from(*align)), 0);

@@ -456,6 +456,8 @@ pub struct RecordedTypes {
     scalar_validity: HashMap<TyId, ScalarValidity>,
     /// Producer-certified `T: Freeze` (contains no `UnsafeCell` / interior mutability).
     freeze_types: HashSet<TyId>,
+    /// Producer-certified `T: Unpin` (safe for `noalias` / `AliasDomain::Unique` on `&mut T` / `Box<T>`).
+    unpin_types: HashSet<TyId>,
     /// Producer-certified struct field borrow permissions (`FieldPerm::Frozen` / `Unique`).
     field_permissions: HashMap<TyId, Vec<FieldPerm>>,
 }
@@ -653,6 +655,20 @@ impl RecordedTypes {
             return true;
         }
         self.freeze_types.contains(&ty)
+    }
+
+    pub fn record_unpin(&mut self, ty: TyId) {
+        self.unpin_types.insert(ty);
+    }
+
+    #[inline]
+    pub fn is_unpin(&self, ty: TyId) -> bool {
+        if let Some(base) = self.base_for(ty)
+            && base.unpin_types.contains(&ty)
+        {
+            return true;
+        }
+        self.unpin_types.contains(&ty)
     }
 
     pub fn record_field_permissions(&mut self, ty: TyId, perms: Vec<FieldPerm>) {
@@ -876,6 +892,7 @@ impl RecordedTypes {
             && !src.semantic_inhabited_variants.contains_key(&ty)
             && !src.scalar_validity.contains_key(&ty)
             && !src.freeze_types.contains(&ty)
+            && !src.unpin_types.contains(&ty)
             && !src.field_permissions.contains_key(&ty)
         {
             return dst_ty;
@@ -910,6 +927,9 @@ impl RecordedTypes {
         }
         if src.is_freeze(ty) && !self.is_freeze(dst_ty) {
             self.record_freeze(dst_ty);
+        }
+        if src.is_unpin(ty) && !self.is_unpin(dst_ty) {
+            self.record_unpin(dst_ty);
         }
         if let Some(perms) = src.field_permissions(ty)
             && self.field_permissions(dst_ty).is_none()

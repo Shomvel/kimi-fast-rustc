@@ -175,8 +175,12 @@ fn populate_mir_borrow_facts<'tcx>(
             ty::Ref(_, inner, mir::Mutability::Mut) => {
                 hints.param_non_null_mask |= bit;
                 if fill_local_domains {
-                    hints.local_alias_domains[arg_i + 1] = AliasDomain::unique(next_unique).0;
-                    next_unique = next_unique.saturating_add(1);
+                    if inner.is_unpin(tcx, typing_env) {
+                        hints.local_alias_domains[arg_i + 1] = AliasDomain::unique(next_unique).0;
+                        next_unique = next_unique.saturating_add(1);
+                    } else {
+                        hints.local_alias_domains[arg_i + 1] = AliasDomain::SHARED_UNKNOWN.0;
+                    }
                 }
                 if inner.is_sized(tcx, typing_env)
                     && let Ok(layout) = tcx.layout_of(typing_env.as_query_input(inner))
@@ -198,15 +202,28 @@ fn populate_mir_borrow_facts<'tcx>(
                     && let Ok(layout) = tcx.layout_of(typing_env.as_query_input(inner))
                     && layout.size.bytes() > 0
                 {
-                    hints.owned_move_param_mask |= bit;
                     hints.param_non_null_mask |= bit;
                     let bytes = layout.size.bytes().min(u64::from(u32::MAX)) as u32;
                     if bytes > hints.deref_arg_bytes[arg_i] {
                         hints.deref_arg_bytes[arg_i] = bytes;
                     }
-                    if fill_local_domains {
-                        hints.local_alias_domains[arg_i + 1] = AliasDomain::unique(next_unique).0;
-                        next_unique = next_unique.saturating_add(1);
+                    let is_global_alloc = match ty.kind() {
+                        ty::Adt(_, fargs) => {
+                            fargs.len() < 2
+                                || crate::type_identity::name(tcx, fargs.type_at(1))
+                                    == "alloc::alloc::Global"
+                        }
+                        _ => true,
+                    };
+                    if is_global_alloc && inner.is_unpin(tcx, typing_env) {
+                        hints.owned_move_param_mask |= bit;
+                        if fill_local_domains {
+                            hints.local_alias_domains[arg_i + 1] =
+                                AliasDomain::unique(next_unique).0;
+                            next_unique = next_unique.saturating_add(1);
+                        }
+                    } else if fill_local_domains {
+                        hints.local_alias_domains[arg_i + 1] = AliasDomain::SHARED_UNKNOWN.0;
                     }
                 }
             }

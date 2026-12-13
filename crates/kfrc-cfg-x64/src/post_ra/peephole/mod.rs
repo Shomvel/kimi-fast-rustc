@@ -23,6 +23,85 @@ pub(crate) fn peephole_phys_block(
     if !kfrc_cfg_ir::PassEnv::get().is_disabled("shared_flags") {
         shared_flags::run(insts);
     }
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("macro_fusion") {
+        repair_macro_fusion(insts, frame_reg, spill_range);
+    }
+}
+
+/// Restore x86-64 `cmp/test + jcc` macro-fusion when regalloc edge edits or reloads
+/// landed between a pure flag-setting compare/test and its terminating `Jcc`.
+fn repair_macro_fusion(insts: &mut Vec<MInst>, frame_reg: Option<PReg>, spill_range: (i32, i32)) {
+    let jcc_idx = match insts.as_slice() {
+        [.., MInst::Jcc { .. }] => insts.len() - 1,
+        [.., MInst::Jcc { .. }, MInst::Jmp { .. }] => insts.len() - 2,
+        _ => return,
+    };
+    if jcc_idx < 2 {
+        return;
+    }
+    // Already macro-fused if immediately preceded by a comparison or ALU flag setter.
+    let is_pure_cmp = |inst: &MInst| {
+        matches!(
+            inst,
+            MInst::CmpRR { .. }
+                | MInst::CmpRI { .. }
+                | MInst::CmpRM { .. }
+                | MInst::CmpMI { .. }
+                | MInst::TestRI { .. }
+                | MInst::TestRM { .. }
+                | MInst::TestMI { .. }
+        )
+    };
+    if is_pure_cmp(&insts[jcc_idx - 1]) {
+        return;
+    }
+    // Scan back up to 4 intervening flag-preserving moves/loads (e.g. RA gap edits).
+    let scan_lo = jcc_idx.saturating_sub(5);
+    let mut defs_mask = 0u16;
+    let mut cmp_idx = None;
+    for idx in (scan_lo..jcc_idx).rev() {
+        let mi = &insts[idx];
+        if is_pure_cmp(mi) {
+            cmp_idx = Some(idx);
+            break;
+        }
+        let is_safe_mid = match *mi {
+            MInst::Mov { .. } | MInst::Mov32 { .. } | MInst::MovImm { .. } | MInst::Lea { .. } => {
+                true
+            }
+            MInst::Load { mem, bytes: 8, .. } => {
+                matches!(mem.base, Reg::Phys(p) if Some(p) == frame_reg)
+                    && mem.index.is_none()
+                    && mem.disp >= spill_range.0
+                    && i64::from(mem.disp) + 8 <= i64::from(spill_range.1)
+            }
+            _ => false,
+        };
+        if !is_safe_mid {
+            return;
+        }
+        mi.for_each_def_reg(|r| {
+            if let Reg::Phys(p) = r {
+                defs_mask |= 1u16 << (p as u8);
+            }
+        });
+    }
+    let Some(ci) = cmp_idx else {
+        return;
+    };
+    let mut cmp_uses_mid_def = false;
+    insts[ci].for_each_use_reg(|r| {
+        if let Reg::Phys(p) = r {
+            cmp_uses_mid_def |= (defs_mask & (1u16 << (p as u8))) != 0;
+        }
+    });
+    if cmp_uses_mid_def {
+        return;
+    }
+    // Slide `cmp/test` down to immediately before `Jcc`. Intervening moves/reloads
+    // do not read EFLAGS, and spill-slot loads cannot alias or trap.
+    let cmp_inst = insts.remove(ci);
+    insts.insert(jcc_idx - 1, cmp_inst);
 }
 
 #[cfg(test)]
@@ -107,6 +186,54 @@ mod tests {
         };
         let (ret, _) = crate::eval::eval_machine(&mfunc, &[0xFFFF_FFFF_0000_002Au64]).unwrap();
         assert_eq!(ret, 0x2A, "4B Store->Load forwarding must zero-extend upper 32 bits");
+    }
+
+    #[test]
+    fn repair_macro_fusion_slides_cmp_past_independent_moves_only() {
+        use crate::mir::CondCode;
+        // Independent move between CmpRI(rdi, 0) and Jcc -> slides CmpRI down before Jcc.
+        let mut insts = vec![
+            MInst::CmpRI {
+                lhs: Reg::Phys(PReg::Rdi),
+                imm: 0,
+                is_32: false,
+            },
+            MInst::MovImm {
+                dst: Reg::Phys(PReg::Rax),
+                imm: 42,
+            },
+            MInst::Jcc {
+                cc: CondCode::E,
+                target: 1,
+            },
+        ];
+        repair_macro_fusion(&mut insts, None, (0, 0));
+        assert!(matches!(
+            insts.as_slice(),
+            [MInst::MovImm { .. }, MInst::CmpRI { .. }, MInst::Jcc { .. }]
+        ));
+
+        // Intervening write to `rdi` (read by CmpRI) MUST NOT slide CmpRI past it.
+        let mut clobbered = vec![
+            MInst::CmpRI {
+                lhs: Reg::Phys(PReg::Rdi),
+                imm: 0,
+                is_32: false,
+            },
+            MInst::MovImm {
+                dst: Reg::Phys(PReg::Rdi),
+                imm: 1,
+            },
+            MInst::Jcc {
+                cc: CondCode::E,
+                target: 1,
+            },
+        ];
+        repair_macro_fusion(&mut clobbered, None, (0, 0));
+        assert!(matches!(
+            clobbered.as_slice(),
+            [MInst::CmpRI { .. }, MInst::MovImm { .. }, MInst::Jcc { .. }]
+        ));
     }
 }
 
