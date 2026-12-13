@@ -333,12 +333,10 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                     changed = true;
                 }
             }
-            // The assumption constrains later instructions in this block, never
-            // the defining SSA value at other uses (or on another predecessor).
-            for (x, original) in scoped_inputs.drain(..).rev() {
-                vals[x.index()] = original;
-            }
             if assumed_false {
+                for (x, original) in scoped_inputs.drain(..).rev() {
+                    vals[x.index()] = original.join(vals[x.index()]);
+                }
                 continue;
             }
 
@@ -467,10 +465,37 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                                 None
                             }
                         };
-                        for &(k, t) in cases {
+                        let disc_is_signed_int = matches!(
+                            func.types.shape(func.ty(*discriminant)),
+                            TypeShape::Int { signed: true, .. }
+                        );
+                        let key_feasible = |k: u64| -> bool {
                             if let Some(ref inh) = inhabited_discs
                                 && !inh.contains(&k)
                             {
+                                return false;
+                            }
+                            if disc_is_signed_int {
+                                return true;
+                            }
+                            match dv {
+                                LatticeVal::Known {
+                                    known_zero,
+                                    known_one,
+                                    umin,
+                                    umax,
+                                    ..
+                                } => {
+                                    k >= umin
+                                        && k <= umax
+                                        && (k & known_zero) == 0
+                                        && (k & known_one) == known_one
+                                }
+                                _ => true,
+                            }
+                        };
+                        for &(k, t) in cases {
+                            if !key_feasible(k) {
                                 continue;
                             }
                             propagate_edge(
@@ -482,9 +507,23 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                             );
                         }
                         let otherwise_reachable = match inhabited_discs {
-                            Some(ref inh) => {
-                                inh.iter().any(|d| !cases.iter().any(|&(k, _)| k == *d))
-                            }
+                            Some(ref inh) => inh
+                                .iter()
+                                .any(|&d| key_feasible(d) && !cases.iter().any(|&(k, _)| k == d)),
+                            None if !disc_is_signed_int => match dv {
+                                LatticeVal::Known {
+                                    known_zero,
+                                    known_one,
+                                    umin,
+                                    umax,
+                                    ..
+                                } if umax >= umin && umax - umin <= 64 => (umin..=umax).any(|v| {
+                                    (v & known_zero) == 0
+                                        && (v & known_one) == known_one
+                                        && !cases.iter().any(|&(k, _)| k == v)
+                                }),
+                                _ => true,
+                            },
                             None => true,
                         };
                         if otherwise_reachable {
@@ -499,6 +538,11 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                     }
                 }
                 Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+            }
+            // Restore block-local `Assume` narrowings after evaluating this block's
+            // terminator and outgoing edge arguments, preserving any self-loop joins.
+            for (x, original) in scoped_inputs.drain(..).rev() {
+                vals[x.index()] = original.join(vals[x.index()]);
             }
         }
     }

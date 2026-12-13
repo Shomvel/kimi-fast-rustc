@@ -9,10 +9,12 @@
 //!    `Load`/`Store` extraction + 1B `AliasDomain` zero-runtime-alias proof).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, CastKind, TyId, TypeOracle};
+use kfrc_body::{BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp};
+use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
     BlockId, DomTree, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop, decode_cast,
+    decode_unop,
 };
 
 use super::LoopOptStats;
@@ -81,6 +83,10 @@ pub struct LoopScev {
     pub ptr_ivs: Vec<(ValueId, ValueId, i64, ValueId)>,
     /// Primary counted induction variable `(iv_param, init_val, step, bound_val)` when found.
     pub primary_iv: Option<(ValueId, ValueId, i64, ValueId)>,
+    /// Block containing the branch that guards `primary_iv` (`header` or `latch`).
+    pub primary_iv_guard_bb: BlockId,
+    /// True iff `primary_iv`'s loop-stay condition was `Ne` rather than an ordered `<` / `>`.
+    pub primary_iv_guard_is_ne: bool,
     pub trip_count: TripCount,
     pub mem_accesses: Vec<ScevMemAccess>,
     pub loop_escape: EscapeState,
@@ -272,6 +278,8 @@ impl LoopScev {
             int_ivs: Vec::new(),
             ptr_ivs: Vec::new(),
             primary_iv: None,
+            primary_iv_guard_bb: header,
+            primary_iv_guard_is_ne: false,
             trip_count: TripCount::Unknown,
             mem_accesses: Vec::new(),
             loop_escape: func.blocks[header.index()].escape_in,
@@ -620,6 +628,8 @@ impl LoopScev {
                 let bound_c = const_i64(func, bound_v);
                 if step == 1 && matches!(stay_op, BinaryOp::Lt | BinaryOp::Ne) {
                     self.primary_iv = Some((bp, init_v, step, bound_v));
+                    self.primary_iv_guard_bb = ctrl_bb;
+                    self.primary_iv_guard_is_ne = stay_op == BinaryOp::Ne;
                     self.trip_count = match (init_c, bound_c) {
                         (Some(s), Some(e)) if e >= s => TripCount::KnownConst((e - s) as u64),
                         (Some(0), None) => TripCount::Symbolic(bound_v),
@@ -632,6 +642,8 @@ impl LoopScev {
                 }
                 if step > 0 && stay_op == BinaryOp::Lt {
                     self.primary_iv = Some((bp, init_v, step, bound_v));
+                    self.primary_iv_guard_bb = ctrl_bb;
+                    self.primary_iv_guard_is_ne = false;
                     if let (Some(s), Some(e)) = (init_c, bound_c)
                         && e >= s
                     {
@@ -644,6 +656,8 @@ impl LoopScev {
                 if step == -1 && matches!(stay_op, BinaryOp::Gt | BinaryOp::Ne) && bound_c == Some(0)
                 {
                     self.primary_iv = Some((bp, init_v, step, bound_v));
+                    self.primary_iv_guard_bb = ctrl_bb;
+                    self.primary_iv_guard_is_ne = stay_op == BinaryOp::Ne;
                     self.trip_count = match init_c {
                         Some(s) if s >= 0 => TripCount::KnownConst(s as u64),
                         _ => TripCount::Symbolic(init_v),
@@ -685,11 +699,16 @@ impl LoopScev {
 }
 
 /// SCEV-powered Bounds-Check Elimination (`backend-core-upgrades.md` §2.1):
-/// Eliminates `BoundsCheck(idx, len)` in affine counted loops when SCEV proves
-/// `0 <= idx < len` across every iteration (including `iv + k < len` and countdown
-/// `iv - 1 < len` patterns missed by simple dominator guard matching).
-pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
+/// Eliminates both `Opcode::BoundsCheck(idx, len)` and real rustc MIR `Terminator::Branch`
+/// unsigned bounds checks (`idx < len`, `len > idx`, `idx >= len`, `len <= idx`) in affine
+/// counted loops when SCEV proves `0 <= idx < len` across every iteration (including `iv + k < len`
+/// with wrap-safe `len - m` and countdown `iv - 1 < len` patterns).
+///
+/// Returns `true` if any `Terminator::Branch` was folded (so callers rebuild `DomTree`/CFG info).
+pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) -> bool {
+    let allow_branch_bce = !PassEnv::get().is_disabled("scev_branch_bce");
     let preds = func.predecessors();
+    let mut cfg_changed = false;
     for &header in &dom.rpo {
         let Some(scev) = LoopScev::analyze(func, dom, &preds, header) else {
             continue;
@@ -698,6 +717,13 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
             continue;
         };
         let init_c = const_i64(func, iv_init);
+        let iv_init_p = peel_copies(func, iv_init);
+        let bound_p = peel_copies(func, bound_v);
+        let iv_ty = func.ty(iv_bp);
+        let iv_is_unsigned = matches!(
+            func.types.shape(iv_ty),
+            TypeShape::Int { signed: false, .. }
+        );
 
         // Safe either when:
         // (a) Unrotated `while` loop (`header != latch`) where `header` branches on the loop
@@ -706,6 +732,7 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
         //     already guards entry (`Terminator::Branch` with one target `header`) so every
         //     iteration enters with `iv` strictly satisfying the loop bound!
         let header_guards_body = scev.header != scev.latch
+            && scev.primary_iv_guard_bb == header
             && matches!(
                 func.blocks[header.index()].term,
                 Terminator::Branch { then_target, else_target, .. }
@@ -732,6 +759,56 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
             continue;
         }
 
+        // For MIR `Terminator::Branch` folding on rotated loops, also verify the preheader
+        // branch actually checks the induction bound (rather than an unrelated boolean).
+        let branch_guard_verified = header_guards_body
+            || (rotated_do_while
+                && preheader_checks_iv_bound(
+                    func,
+                    &preds,
+                    scev.preheader,
+                    header,
+                    iv_init_p,
+                    bound_p,
+                    iv_step,
+                    scev.primary_iv_guard_is_ne,
+                ));
+
+        let proves_in_bounds = |func: &Function, idx: ValueId, len: ValueId, require_nuw: bool| -> bool {
+            let asc_ok = iv_step > 0
+                && (!scev.primary_iv_guard_is_ne || (iv_step == 1 && init_c == Some(0)))
+                && (scev.primary_iv_guard_is_ne
+                    || iv_is_unsigned
+                    || init_c.is_some_and(|s| s >= 0));
+            // Case 1: Ascending loop guarded by `iv < bound_v` (or `iv != bound_v` from 0) with `bound_v == len`.
+            if asc_ok && len == bound_p && idx == iv_bp {
+                return true;
+            }
+            // Case 2: Ascending loop where `idx = iv + k` (`k >= 0`) and `bound_v = len - m` (`m >= k`).
+            if asc_ok
+                && let Some(k) = match_val_plus_const(func, idx, iv_bp)
+                && k >= 0
+            {
+                let m_opt = if require_nuw {
+                    match_val_minus_const_no_underflow(func, bound_p, len)
+                } else {
+                    match_val_minus_const(func, bound_p, len)
+                };
+                if m_opt.is_some_and(|m| m >= k) {
+                    return true;
+                }
+            }
+            // Case 3: Countdown loop `{len, +, -1}` guarded by `iv > 0` / `iv != 0` checking `idx = iv - 1 < len`.
+            if iv_step == -1
+                && iv_init_p == len
+                && const_i64(func, bound_p) == Some(0)
+                && match_val_minus_const(func, idx, iv_bp) == Some(1)
+            {
+                return true;
+            }
+            false
+        };
+
         for &bb in &dom.rpo {
             if !scev.loop_blocks.contains(&bb) || (header_guards_body && bb == header) {
                 continue;
@@ -745,40 +822,181 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
                 }
                 let idx = peel_copies(func, ValueId(rec.a));
                 let len = peel_copies(func, ValueId(rec.b));
-                let iv_init_p = peel_copies(func, iv_init);
-                let bound_p = peel_copies(func, bound_v);
-                let mut proven = false;
-
-                // Case 1: Ascending loop `{0, +, 1}` guarded by `iv < bound_v` with `bound_v == len`.
-                if iv_step > 0 && init_c.is_some_and(|s| s >= 0) && len == bound_p && idx == iv_bp {
-                    proven = true;
-                }
-                // Case 2: Ascending loop `{s >= 0, +, 1}` where `idx = iv + k` and `bound_v` is `len - k`!
-                if !proven
-                    && iv_step > 0
-                    && init_c.is_some_and(|s| s >= 0)
-                    && let Some(k) = match_val_plus_const(func, idx, iv_bp)
-                    && k >= 0
-                    && match_val_minus_const(func, bound_p, len).is_some_and(|m| m >= k)
-                {
-                    proven = true;
-                }
-                // Case 3: Countdown loop `{len, +, -1}` guarded by `iv > 0` checking `idx = iv - 1 < len`.
-                if !proven
-                    && iv_step == -1
-                    && iv_init_p == len
-                    && const_i64(func, bound_p) == Some(0)
-                    && match_val_minus_const(func, idx, iv_bp) == Some(1)
-                {
-                    proven = true;
-                }
-
-                if proven {
+                if proves_in_bounds(func, idx, len, false) {
                     func.mark_dead(v);
                     stats.bounds_checks_eliminated += 1;
                 }
             }
+
+            // Real rustc MIR lowers `mir::AssertKind::BoundsCheck` to an unsigned `Terminator::Branch`
+            // (never `Opcode::BoundsCheck`). Fold proven-in-bounds branches inside the loop body
+            // while never touching the loop's own header/latch backedge branch.
+            if allow_branch_bce && branch_guard_verified && iv_is_unsigned {
+                let Terminator::Branch {
+                    cond,
+                    then_target,
+                    else_target,
+                } = func.blocks[bb.index()].term
+                else {
+                    continue;
+                };
+                if then_target.block == header || else_target.block == header {
+                    continue;
+                }
+                if let Some((idx, len, live_is_then)) =
+                    match_unsigned_bounds_branch(func, cond, iv_ty)
+                    && proves_in_bounds(func, idx, len, true)
+                {
+                    let live_target = if live_is_then {
+                        then_target
+                    } else {
+                        else_target
+                    };
+                    func.blocks[bb.index()].term = Terminator::Goto(live_target);
+                    stats.bounds_checks_eliminated += 1;
+                    cfg_changed = true;
+                }
+            }
         }
+    }
+    cfg_changed
+}
+
+/// Match an unsigned bounds comparison `cond` (optionally wrapped in `UnaryOp::Not`)
+/// returning `(idx, len, live_is_then)` such that `idx < len` guarantees taking
+/// `then_target` when `live_is_then` is `true`, or `else_target` when `false`.
+fn match_unsigned_bounds_branch(
+    func: &Function,
+    mut cond: ValueId,
+    expected_ty: TyId,
+) -> Option<(ValueId, ValueId, bool)> {
+    let mut inverted = false;
+    for _ in 0..4 {
+        cond = peel_copies(func, cond);
+        if !cond.is_valid() || cond.index() >= func.num_insts() {
+            return None;
+        }
+        let rec = func.inst(cond);
+        if rec.is_dead() {
+            return None;
+        }
+        if rec.op == Opcode::UnaryOp && decode_unop(rec.aux) == UnaryOp::Not {
+            inverted = !inverted;
+            cond = ValueId(rec.a);
+            continue;
+        }
+        if rec.op != Opcode::BinOp || rec.is_signed() {
+            return None;
+        }
+        let a = peel_copies(func, ValueId(rec.a));
+        let b = peel_copies(func, ValueId(rec.b));
+        if func.ty(a) != expected_ty || func.ty(b) != expected_ty {
+            return None;
+        }
+        let (idx, len, true_means_in_bounds) = match decode_binop(rec.aux) {
+            BinaryOp::Lt => (a, b, true),
+            BinaryOp::Gt => (b, a, true),
+            BinaryOp::Ge => (a, b, false),
+            BinaryOp::Le => (b, a, false),
+            _ => return None,
+        };
+        return Some((idx, len, true_means_in_bounds ^ inverted));
+    }
+    None
+}
+
+fn match_val_minus_const_no_underflow(func: &Function, v: ValueId, base: ValueId) -> Option<i64> {
+    let pv = peel_copies(func, v);
+    let rec = func.inst(pv);
+    if rec.is_dead() || rec.op != Opcode::BinOp {
+        return None;
+    }
+    let op = decode_binop(rec.aux);
+    let a = peel_copies(func, ValueId(rec.a));
+    let b = peel_copies(func, ValueId(rec.b));
+    if matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) && a == base {
+        let m = const_i64(func, b)?;
+        if m < 0 {
+            return None;
+        }
+        if op == BinaryOp::SubUnchecked || min_unsigned_val(func, base) >= m as u64 {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn min_unsigned_val(func: &Function, v: ValueId) -> u64 {
+    match func.fact(v) {
+        ValueFact::Const(c) => c,
+        ValueFact::UnsignedRange { min, .. } => min,
+        _ => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preheader_checks_iv_bound(
+    func: &Function,
+    preds: &[Vec<BlockId>],
+    preheader: BlockId,
+    header: BlockId,
+    iv_init: ValueId,
+    bound: ValueId,
+    iv_step: i64,
+    guard_is_ne: bool,
+) -> bool {
+    let (guard_bb, enter_bb) = match func.blocks[preheader.index()].term {
+        Terminator::Branch {
+            then_target,
+            else_target,
+            ..
+        } if (then_target.block == header) != (else_target.block == header) => (preheader, header),
+        Terminator::Goto(t) if t.block == header && preds[preheader.index()].len() == 1 => {
+            (preds[preheader.index()][0], preheader)
+        }
+        _ => return false,
+    };
+    let Terminator::Branch {
+        cond,
+        then_target,
+        else_target,
+    } = func.blocks[guard_bb.index()].term
+    else {
+        return false;
+    };
+    let enter_on_true = if then_target.block == enter_bb && else_target.block != enter_bb {
+        true
+    } else if else_target.block == enter_bb && then_target.block != enter_bb {
+        false
+    } else {
+        return false;
+    };
+    let cond = peel_copies(func, cond);
+    let crec = func.inst(cond);
+    if crec.is_dead() || crec.op != Opcode::BinOp || crec.is_signed() {
+        return false;
+    }
+    let lhs = peel_copies(func, ValueId(crec.a));
+    let rhs = peel_copies(func, ValueId(crec.b));
+    let op = decode_binop(crec.aux);
+    let eff_op = if lhs == iv_init && rhs == bound {
+        op
+    } else if rhs == iv_init && lhs == bound {
+        flip_cmp(op)
+    } else {
+        return false;
+    };
+    let enter_op = if enter_on_true {
+        eff_op
+    } else {
+        invert_cmp(eff_op)
+    };
+    if iv_step > 0 {
+        enter_op == BinaryOp::Lt || (guard_is_ne && enter_op == BinaryOp::Ne)
+    } else if iv_step == -1 {
+        matches!(enter_op, BinaryOp::Gt | BinaryOp::Ne)
+    } else {
+        false
     }
 }
 

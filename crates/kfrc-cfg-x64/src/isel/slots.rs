@@ -373,8 +373,9 @@ pub(super) fn assign_colored_slot_offsets(
         }
     }
 
-    // Each placed entry: (rpo_min, rpo_max, optional verified single-block (blk, start_rank, end_rank), lo, hi).
-    let mut placed: Vec<(usize, usize, Option<(u32, u32, u32)>, u32, u32)> = Vec::new();
+    // Each placed entry: (slot_idx, rpo_min, rpo_max, optional verified single-block (blk, start_rank, end_rank), lo, hi).
+    let mut placed: Vec<(usize, usize, usize, Option<(u32, u32, u32)>, u32, u32)> = Vec::new();
+    let compact_pack = !kfrc_cfg_ir::PassEnv::get().is_disabled("compact_slot_pack");
     // Only SlotAddr can reference this storage. In particular, forwarding an
     // indirect return leaves the declaration for ABI metadata, but all writes
     // now use the caller's pointer. Addressable ZSTs still need full alignment.
@@ -382,7 +383,16 @@ pub(super) fn assign_colored_slot_offsets(
         .filter(|&si| slot_has_addr[si])
         .collect();
     order.sort_by_key(|&si| {
-        let span = if slot_escaped[si]
+        let has_verified_liveness = func
+            .slot_liveness_verified
+            .get(si)
+            .copied()
+            .unwrap_or(false);
+        let span = if has_verified_liveness {
+            // Prioritize larger verified slots so non-conflicting `?`/`sret` temporaries
+            // pack tightly into shared frame regions before small slots fill gaps.
+            n_rpo.saturating_sub(1)
+        } else if slot_escaped[si]
             || func.slots[si].is_indirect_ret
             || slot_min[si] == usize::MAX
         {
@@ -396,9 +406,14 @@ pub(super) fn assign_colored_slot_offsets(
     let mut max_local_slot_align = 8u32;
     for si in order {
         let slot = &func.slots[si];
-        let align = slot.align.max(8);
+        let (align, size) = if compact_pack {
+            let a = slot.align.max(1);
+            (a, align_up(slot.size.max(1), a))
+        } else {
+            let a = slot.align.max(8);
+            (a, align_up(slot.size.max(8), a))
+        };
         max_local_slot_align = max_local_slot_align.max(align);
-        let size = align_up(slot.size.max(8), align);
         let is_unbounded =
             slot_escaped[si] || slot.is_indirect_ret || slot_min[si] == usize::MAX;
         let (s_min, s_max) = if is_unbounded {
@@ -424,18 +439,23 @@ pub(super) fn assign_colored_slot_offsets(
             cand = align_up(cand, align);
             let cand_end = cand + size;
             let mut conflict_end = None;
-            for &(p_min, p_max, p_intra, p_lo, p_hi) in &placed {
-                let block_overlap = s_min <= p_max && p_min <= s_max;
-                let time_overlap = if !block_overlap {
-                    false
-                } else if let (Some((sb, sl, sd)), Some((pb, pl, pd))) = (s_intra, p_intra)
-                    && sb == pb
-                {
-                    // Disjoint verified `[StorageLive, StorageDead]` intervals in the same block!
-                    sl <= pd && pl <= sd
-                } else {
-                    true
-                };
+            for &(p_si, p_min, p_max, p_intra, p_lo, p_hi) in &placed {
+                let time_overlap =
+                    if let Some(conflicts) = func.slots_have_verified_conflict(si, p_si) {
+                        conflicts
+                    } else {
+                        let block_overlap = s_min <= p_max && p_min <= s_max;
+                        if !block_overlap {
+                            false
+                        } else if let (Some((sb, sl, sd)), Some((pb, pl, pd))) = (s_intra, p_intra)
+                            && sb == pb
+                        {
+                            // Disjoint verified `[StorageLive, StorageDead]` intervals in the same block!
+                            sl <= pd && pl <= sd
+                        } else {
+                            true
+                        }
+                    };
                 let space_overlap = cand < p_hi && p_lo < cand_end;
                 if time_overlap && space_overlap {
                     conflict_end = Some(conflict_end.map_or(p_hi, |prev: u32| prev.max(p_hi)));
@@ -444,7 +464,7 @@ pub(super) fn assign_colored_slot_offsets(
             if let Some(next) = conflict_end {
                 cand = next;
             } else {
-                placed.push((s_min, s_max, s_intra, cand, cand_end));
+                placed.push((si, s_min, s_max, s_intra, cand, cand_end));
                 *local_frame_bytes = (*local_frame_bytes).max(cand_end);
                 slot_offsets[si] = -(cand_end as i32);
                 break;
@@ -453,7 +473,14 @@ pub(super) fn assign_colored_slot_offsets(
     }
 
     if *local_frame_bytes > 128 && placed.len() > 1 {
-        prioritize_locals(func, slot_offsets, &access_count, *local_frame_bytes, max_local_slot_align);
+        prioritize_locals(
+            func,
+            slot_offsets,
+            &access_count,
+            *local_frame_bytes,
+            max_local_slot_align,
+            compact_pack,
+        );
     }
 
     max_local_slot_align
@@ -463,7 +490,14 @@ pub(super) fn assign_colored_slot_offsets(
 /// alignment and relative address of every member. RA chooses the frame
 /// register later: unless RSP is mandatory, require a non-regression in
 /// both short-displacement windows. Never grow the frame for locality.
-fn prioritize_locals(func: &Function, offsets: &mut [i32], counts: &[u64], frame: u32, max_align: u32) {
+fn prioritize_locals(
+    func: &Function,
+    offsets: &mut [i32],
+    counts: &[u64],
+    frame: u32,
+    max_align: u32,
+    compact_pack: bool,
+) {
     struct Group {
         lo: u32,
         hi: u32,
@@ -474,8 +508,14 @@ fn prioritize_locals(func: &Function, offsets: &mut [i32], counts: &[u64], frame
     for (i, (&disp, slot)) in offsets.iter().zip(&func.slots).enumerate() {
         if disp >= 0 { continue; }
         let hi = disp.unsigned_abs();
-        let align = slot.align.max(8);
-        let lo = hi - align_up(slot.size.max(8), align);
+        let (align, size) = if compact_pack {
+            let a = slot.align.max(1);
+            (a, align_up(slot.size.max(1), a))
+        } else {
+            let a = slot.align.max(8);
+            (a, align_up(slot.size.max(8), a))
+        };
+        let lo = hi - size;
         items.push((lo, hi, align, i));
     }
     items.sort_unstable();
@@ -843,7 +883,7 @@ mod tests {
         add(8, 8); // alias of an interior subrange of the second slot
         add(320, 16);
         let mut offsets = [-256, -288, -272, -608];
-        prioritize_locals(&f, &mut offsets, &[0, 40, 80, 0], 608, 16);
+        prioritize_locals(&f, &mut offsets, &[0, 40, 80, 0], 608, 16, true);
 
         assert!(offsets[1].unsigned_abs() <= 128 || 608 + offsets[1] < 128);
         assert_eq!(offsets[2] - offsets[1], 16);

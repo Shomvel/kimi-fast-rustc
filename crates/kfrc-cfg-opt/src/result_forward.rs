@@ -553,7 +553,7 @@ pub(super) fn run(f: &mut Function, callees: &dyn CalleeProvider) -> u32 {
         if !f.has_loops {
             checked::specialize(f, &sites, &addresses, callees);
         }
-        f.slot_single_block_lifetime.clear();
+        f.clear_slot_lifetimes();
         compact_live_slots(f);
         f.bump_mem_epoch();
         f.bump_def_epoch();

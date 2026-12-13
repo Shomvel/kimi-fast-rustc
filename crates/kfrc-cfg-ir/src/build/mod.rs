@@ -777,6 +777,33 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             });
         }
     }
+    if body.callee_hints.values().any(|hint| hint.noreturn)
+        && !crate::PassEnv::get().is_disabled("callee_noreturn")
+    {
+        let noreturn: Vec<_> = func
+            .callees
+            .iter()
+            .map(|c| {
+                body.callee_hints
+                    .get(&c.symbol)
+                    .is_some_and(|hint| hint.noreturn)
+            })
+            .collect();
+        for bi in 0..func.blocks.len() {
+            let cut_pos = func.blocks[bi].insts.iter().position(|&v| {
+                let inst = func.inst_table.get(v);
+                !inst.is_dead() && inst.op == Opcode::Call && noreturn[inst.aux as usize]
+            });
+            if let Some(pos) = cut_pos {
+                let tail = func.blocks[bi].insts.split_off(pos + 1);
+                for dead_v in tail {
+                    func.mark_dead(dead_v);
+                }
+                func.blocks[bi].cold_path_hint = true;
+                func.blocks[bi].term = Terminator::Unreachable;
+            }
+        }
+    }
     func.analyze_cfg_and_escapes();
     func.recompute_uses();
 

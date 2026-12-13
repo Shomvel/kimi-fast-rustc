@@ -79,15 +79,39 @@ impl IselCtx<'_> {
                 && let Ok(lo) = i32::try_from(first.lo as i64)
             {
                 let idx = self.switch_offset(dv, lo, is_32, table, out);
-                out.push(MInst::CmpRI {
-                    lhs: idx,
-                    imm: span as i32,
-                    is_32,
-                });
-                out.push(MInst::Jcc {
-                    cc: CondCode::A,
-                    target: otherwise,
-                });
+                // Omit the `cmp + ja` bounds guard when `ValueFact` proves `discr` is
+                // already within `[first.lo, first.lo + 63]` (for 64-bit `bt` bitset) or
+                // `[first.lo, last.hi]` (for `JumpTable`), avoiding a redundant branch on
+                // enum tags and bounded ASCII/byte switches.
+                let discr_range = match self.func.fact(discr) {
+                    ValueFact::UnsignedRange { min, max } => Some((min, max)),
+                    ValueFact::Const(c) => Some((c, c)),
+                    _ if matches!(self.func.types.shape(self.func.ty(discr)), TypeShape::Bool) => {
+                        Some((0, 1))
+                    }
+                    _ => None,
+                };
+                let guard_redundant = !kfrc_cfg_ir::PassEnv::get().is_disabled("typed_switch_guard")
+                    && first.lo <= i32::MAX as u64
+                    && discr_range.is_some_and(|(min, max)| {
+                        min >= first.lo
+                            && if bitset {
+                                max <= first.lo.saturating_add(63)
+                            } else {
+                                max <= last.hi
+                            }
+                    });
+                if !guard_redundant {
+                    out.push(MInst::CmpRI {
+                        lhs: idx,
+                        imm: span as i32,
+                        is_32,
+                    });
+                    out.push(MInst::Jcc {
+                        cc: CondCode::A,
+                        target: otherwise,
+                    });
+                }
                 if bitset {
                     let bits = keys.iter().fold(0u64, |m, (k, _)| m | 1 << (k - first.lo));
                     let mask = Reg::Virt(self.alloc_vreg());

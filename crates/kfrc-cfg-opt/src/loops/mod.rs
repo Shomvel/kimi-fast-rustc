@@ -115,11 +115,20 @@ pub fn optimize_loops_and_heap_with_callees(
     let mut dom_dirty = false;
 
     // Run SCEV-powered BCE BEFORE loop rotation so affine `i < n` / `i + k < n` / countdown
-    // `i - 1 < n` checks vanish while the header guard is still intact, unlocking cleaner
-    // rotation and VPlan vectorization!
-    if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
-        scev::run_scev_bce(func, &dom, &mut stats);
+    // `i - 1 < n` checks (both `Opcode::BoundsCheck` and real rustc MIR `Branch` checks)
+    // vanish while the header guard is still intact, unlocking cleaner rotation and VPlan!
+    if !env.is_disabled("bce") {
+        if scev::run_scev_bce(func, &dom, &mut stats) {
+            func.analyze_cfg_and_escapes();
+            func.recompute_uses();
+            dom_dirty = true;
+        }
         env.post_pass(func, "scev_bce");
+    }
+
+    if dom_dirty {
+        dom = DomTree::build(func);
+        dom_dirty = false;
     }
 
     if !env.is_disabled("rotate") {
@@ -135,10 +144,20 @@ pub fn optimize_loops_and_heap_with_callees(
         dom = DomTree::build(func);
         dom_dirty = false;
     }
-    if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
-        run_semantic_bce(func, &dom, &mut stats);
-        scev::run_scev_bce(func, &dom, &mut stats);
+    if !env.is_disabled("bce") {
+        if flags.has(FuncFlags::HAS_BOUNDS_CHECK) {
+            run_semantic_bce(func, &dom, &mut stats);
+        }
+        if scev::run_scev_bce(func, &dom, &mut stats) {
+            func.analyze_cfg_and_escapes();
+            func.recompute_uses();
+            dom_dirty = true;
+        }
         env.post_pass(func, "bce");
+    }
+    if dom_dirty {
+        dom = DomTree::build(func);
+        dom_dirty = false;
     }
     if !env.is_disabled("licm") {
         run_alias_licm(func, &dom, callees, &mut stats);

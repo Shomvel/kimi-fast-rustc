@@ -272,8 +272,9 @@ fn test_stage6_exported_named_asm_label_forbidden_even_once_but_numeric_allowed(
 fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
     let (_, u64_ty) = make_u64_types();
     let mut caller = make_caller_calling("big_slot_caller", "tiny_helper");
-    // Give caller 55 live slots (8B each = 440B).
-    for i in 0..55u32 {
+    // Give caller `MAX_INLINED_LIVE_SLOTS - 1` live slots (8B each).
+    let base_slots = kfrc_cfg_opt::policy::inline::MAX_INLINED_LIVE_SLOTS - 1;
+    for i in 0..base_slots as u32 {
         caller.add_slot(StackSlotDecl {
             ty: u64_ty,
             size: 8,
@@ -283,7 +284,7 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
         });
     }
 
-    // Callee has 2 live slots (16B total) -> combined 57 > 56!
+    // Callee has 2 live slots (16B total) -> combined exceeds `MAX_INLINED_LIVE_SLOTS`!
     let mut callee = make_chain_fn("tiny_helper", 3);
     for i in 0..2u32 {
         callee.add_slot(StackSlotDecl {
@@ -337,7 +338,7 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
     assert_eq!(
         InlinePolicy::evaluate(&ctx, &provider_normal, PassEnv::get()),
         InlineDecision::Reject(InlineRejectReason::FrameOrSlotBudgetExceeded),
-        "Stage A #5: 55 + 2 = 57 > 56 live slots must reject normal callee"
+        "Stage A #5: combined live slots exceeding MAX_INLINED_LIVE_SLOTS must reject normal callee"
     );
 
     // With `#[inline(always)]` and <= 2 slots / <= 64B, tiny exemption allows it!

@@ -29,9 +29,10 @@ use crate::forward::CalleeProvider;
 /// Maximum recursive inlining depth (direct + nested tiny-leaf inlining).
 pub const MAX_INLINE_DEPTH: u8 = 2;
 /// Maximum combined live stack-slot bytes allowed after inlining.
-pub const MAX_INLINED_FRAME_BYTES: u32 = 4096;
-/// Maximum combined live stack slots allowed after inlining (leaves headroom below `MAX_TRACKED_LOCALS = 63`).
-pub const MAX_INLINED_LIVE_SLOTS: usize = 56;
+/// Cross-block call-aware stack coloring + compact slot packing reuse disjoint frames cleanly.
+pub const MAX_INLINED_FRAME_BYTES: u32 = 8192;
+/// Maximum combined live stack slots allowed after inlining (`AliasDomain::local` overflows safely past 63).
+pub const MAX_INLINED_LIVE_SLOTS: usize = 96;
 /// Exemption thresholds for tiny `#[inline(always)]` helpers (e.g. `_mm_*` / `_mm256_*` / `_mm512_*` wrappers).
 pub const TINY_ALWAYS_INLINE_MAX_SLOTS: u16 = 4;
 pub const TINY_ALWAYS_INLINE_MAX_SLOT_BYTES: u32 = 256;
@@ -428,19 +429,32 @@ impl InlinePolicy {
                 || (callees.is_hint_inline(callee_sym)
                     && (callees.is_sole_call_site(callee_sym) || !summary.has_loops)))
             && summary.slot_bytes <= 2048;
+        let lift_budget = !PassEnv::get().is_disabled("lift_inline_slot_budget");
+        let max_frame_bytes = if lift_budget {
+            MAX_INLINED_FRAME_BYTES
+        } else {
+            4096
+        };
+        let max_live_slots = if lift_budget {
+            MAX_INLINED_LIVE_SLOTS
+        } else {
+            56
+        };
         let combined_bytes = caller_slot_bytes.saturating_add(summary.slot_bytes);
         if summary.slot_bytes > 0
-            && combined_bytes > MAX_INLINED_FRAME_BYTES
+            && combined_bytes > max_frame_bytes
             && !tiny_always_exemption
-            && !(tf_simd_exemption && combined_bytes <= 8192)
+            && !(tf_simd_exemption && combined_bytes <= max_frame_bytes.saturating_mul(2))
         {
             return Err(InlineRejectReason::FrameOrSlotBudgetExceeded);
         }
         let combined_slots = caller_live_slots.saturating_add(usize::from(summary.slot_count));
-        let always_leaf_slot_exemption =
-            is_always_inline && !summary.has_loops && summary.slot_bytes <= 256 && combined_slots <= 96;
+        let always_leaf_slot_exemption = is_always_inline
+            && !summary.has_loops
+            && summary.slot_bytes <= 256
+            && combined_slots <= max_live_slots.saturating_add(32);
         if summary.slot_count > 0
-            && combined_slots > MAX_INLINED_LIVE_SLOTS
+            && combined_slots > max_live_slots
             && !tiny_always_exemption
             && !tf_simd_exemption
             && !always_leaf_slot_exemption
