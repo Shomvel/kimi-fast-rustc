@@ -593,6 +593,65 @@ fn test_stage4_l26_licm_never_hoists_load_above_header_bounds_check() {
 }
 
 #[test]
+fn indexed_copy_merges_only_address_width_adds_and_independent_accesses() {
+    for (narrow, overlap, pinned) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (types, unit, _, byte, word, ptr) = make_types();
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct; 3], ret: PassMode::Ignore, c_variadic: false,
+        };
+        let mut f = Function::new("indexed_copy", abi, unit, types);
+        let dst = f.add_param(ptr, ValueFact::NonNull, 0);
+        let src = f.add_param(ptr, ValueFact::NonNull, 0);
+        let ty = if narrow { byte } else { word };
+        let index = f.add_param(ty, ValueFact::Unknown, 0);
+        let b = f.new_block();
+        let shared = AliasDomain::SHARED_UNKNOWN;
+        let reader = if overlap { shared } else { AliasDomain::frozen(0) };
+        let c = f.add_const(ConstData::Scalar(1));
+        let one = f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            ty, ValueFact::Const(1));
+        let next = f.append_inst(b, InstRec::binop(BinaryOp::Add, false, index.0, one.0),
+            ty, ValueFact::Unknown);
+        for (off, i) in [(0, index), (1, next)] {
+            let at = f.append_inst(b, InstRec::new(Opcode::IndexAddr, shared, 1, dst.0, i.0),
+                ptr, ValueFact::Unknown);
+            let mut read = InstRec::new(Opcode::Load, reader, off, src.0, 0);
+            if pinned && off == 1 {
+                read.flags |= inst_flags::PINNED;
+            }
+            let value = f.append_inst(b, read, byte, ValueFact::Unknown);
+            f.append_inst(b, InstRec::new(Opcode::Store, shared, 0, at.0, value.0),
+                unit, ValueFact::Unknown);
+        }
+        f.blocks[b.index()].term = Terminator::Return(None);
+        f.recompute_uses();
+        let original = f.clone();
+        let merged = kfrc_cfg::opt::memcpyopt::run_store_merge(&mut f);
+        assert_eq!(merged, u32::from(!narrow && !overlap && !pinned));
+        // At MAX the two full-width addresses are dst-1 and dst; u8 wraps
+        // to dst after writing dst+255 instead. Compare the entire allocation.
+        for i in [0, 1, if narrow { 255 } else { u64::MAX }] {
+            let run = |func: &Function| {
+                let mut mem = Memory::new();
+                let start = mem.alloc(288, 8);
+                let dst = start + 9;
+                let src = if overlap { dst.wrapping_add(i) - 1 } else { start + 276 };
+                mem.write_bytes(src, &[0xa1, 0xb2]).unwrap();
+                let args = [dst, src, i].map(EvalValue::Scalar);
+                eval_function_with_memory(func, &args, &HashMap::default(), &mut mem).unwrap();
+                mem.read_bytes(start, 288).unwrap().to_vec()
+            };
+            assert_eq!(run(&f), run(&original));
+        }
+    }
+}
+
+#[test]
 fn test_stage4_l28_copy_pair_flushes_on_aliasing_load() {
     let (types, unit_ty, _bool, u8_ty, u64_ty, ptr_u8) = make_types();
     let abi = FunctionAbi {

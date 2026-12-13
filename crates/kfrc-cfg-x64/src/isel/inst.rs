@@ -633,7 +633,7 @@ impl<'a> IselCtx<'a> {
                             d_const,
                             int_info.map_or(64, |(b, _)| b),
                             op == BinaryOp::Rem,
-                            self.func.ty(v),
+                            self.func.fact(lhs_id),
                             out,
                         )
                     {

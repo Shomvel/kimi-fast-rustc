@@ -76,7 +76,10 @@ pub(super) fn normalize_cfg(mfunc: &mut MFunc) {
             ) => false,
             _ => true,
         };
-        if needs_jmp {
+        // ISel omits the trap after a proven non-returning call. Adding
+        // a jump here invents a predecessor and can make unrelated values
+        // live across the call, all the way back to the function entry.
+        if needs_jmp && !split_blocks[bi].is_diverging {
             if bi + 1 < n_split {
                 let target = split_blocks[bi + 1].label;
                 split_blocks[bi].insts.push(MInst::Jmp { target });
@@ -356,6 +359,7 @@ pub(super) fn block_succ_indices(
             }
         }
         Some(MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. }) => {}
+        _ if blocks[bi].is_diverging => {}
         _ => {
             if bi + 1 < blocks.len() {
                 out.push(bi + 1);

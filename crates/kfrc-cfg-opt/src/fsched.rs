@@ -329,11 +329,61 @@ fn sink_constants(func: &mut Function) -> u32 {
     moved
 }
 
+// In a multi-block loop the next cursor can be live alongside the current
+// one through a long chain of early exits. If its sole use is the backedge,
+// compute it at the latch. The original definition dominates that use.
+fn sink_cursor_updates(f: &mut Function) -> u32 {
+    if !f.has_loops {
+        return 0;
+    }
+    let mut moves = Vec::new();
+    for (i, latch) in f.blocks.iter().enumerate() {
+        if latch.loop_depth == 0 || latch.is_feature_guard {
+            continue;
+        }
+        latch.term.for_each_target(|edge| {
+            let header = &f.blocks[edge.block.index()];
+            if i == edge.block.index() || header.loop_depth != latch.loop_depth
+                || header.required_features != latch.required_features || header.is_feature_guard
+            {
+                return;
+            }
+            for &v in f.edge_arg_slice(edge.args) {
+                let r = f.inst(v);
+                if r.op == Opcode::FieldAddr && !r.is_pinned() && !r.is_dead()
+                    && r.aux != 0 && header.insts.contains(&v)
+                {
+                    moves.push((edge.block, BlockId(i as u32), v));
+                }
+            }
+        });
+    }
+    if moves.is_empty() {
+        return 0;
+    }
+    f.recompute_uses();
+    let dom = DomTree::build(f);
+    let mut n = 0;
+    for (head, latch, v) in moves {
+        if f.inst(v).uses != 1 || !dom.dominates(head, latch) {
+            continue;
+        }
+        f.blocks[head.index()].insts.retain(|&u| u != v);
+        f.blocks[latch.index()].insts.push(v);
+        n += 1;
+    }
+    if n > 0 {
+        f.bump_def_epoch();
+    }
+    n
+}
+
 fn sink_increments(func: &mut Function) -> u32 {
     let nv = func.num_insts();
     if nv == 0 {
         return 0;
     }
+    let mut moved = sink_cursor_updates(func);
     // Count uses per block and check whether any value is used in a terminator or across multiple blocks.
     let mut home_bb = vec![BlockId::NONE; nv];
     let mut multi_or_term = vec![false; nv];
@@ -355,7 +405,6 @@ fn sink_increments(func: &mut Function) -> u32 {
         });
     }
 
-    let mut moved = 0u32;
     for bi in 0..func.blocks.len() {
         let bb = BlockId(bi as u32);
         let len = func.blocks[bi].insts.len();

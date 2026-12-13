@@ -242,6 +242,7 @@ pub(super) fn resolve_mem_addr(
                 let irec = func.inst(idx_id);
                 let mut final_idx = idx_id;
                 if irec.op == Opcode::BinOp
+                    && matches!(func.scalar_int_info(func.ty(idx_id)), Some((64, _)))
                     && let Some(k) = const_i32_of(func, ValueId(irec.b))
                 {
                     let op = decode_binop(irec.aux);
@@ -260,9 +261,20 @@ pub(super) fn resolve_mem_addr(
                         absorbed.push(idx_id);
                     }
                 }
+                // The displacement above is in bytes already. Combine only
+                // the remaining variable scale with the element stride.
+                let mut scale = arec.aux as u8;
+                if func.inst(final_idx).uses == 1
+                    && let Some((index, factor)) = match_scaled_index(func, final_idx)
+                    && scale * factor <= 8
+                {
+                    absorbed.push(final_idx);
+                    final_idx = index;
+                    scale *= factor;
+                }
                 return ResolvedMemAddr {
                     base: ResolvedMemBase::VReg(ValueId(arec.a)),
-                    index: Some((final_idx, arec.aux as u8)),
+                    index: Some((final_idx, scale)),
                     disp: extra_disp,
                     absorbed,
                 };

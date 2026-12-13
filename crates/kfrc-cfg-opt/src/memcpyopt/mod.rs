@@ -108,8 +108,8 @@ impl PtrBase {
 }
 
 /// Trace a pointer value back to `(PtrBase, constant_byte_offset)` through `Copy`,
-/// `PtrToPtr`/`Transmute`, `FieldAddr`, and `IndexAddr` (including proven non-wrapping
-/// `idx + Const(k)` and `(x << s) | k` with `k < (1 << s)`).
+/// `PtrToPtr`/`Transmute`, `FieldAddr`, and `IndexAddr`. Offsets are comparison keys;
+/// the merged access still uses the original lowest-address pointer.
 fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64)> {
     let mut off = 0i64;
     for _ in 0..8 {
@@ -149,9 +149,13 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                     v = ValueId(rec.a);
                     continue;
                 }
-                // Peel `idx_base + Const(k)` or `(x << s) | Const(k)` when proven non-wrapping!
+                // IndexAddr computes base + index * stride modulo 2^64. Thus
+                // (i + k) * stride and i * stride + k * stride agree even when
+                // i + k wraps, but only for address-width integer arithmetic.
                 let mut dyn_idx = idx_v;
-                if irec.op == Opcode::BinOp {
+                if irec.op == Opcode::BinOp
+                    && matches!(func.scalar_int_info(func.ty(idx_v)), Some((64, _)))
+                {
                     let bop = decode_binop(irec.aux);
                     let lhs = ValueId(irec.a);
                     let rhs = ValueId(irec.b);
@@ -171,12 +175,8 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                     if let Some(k) = rhs_c
                         && k <= 64
                     {
-                        let non_wrapping = match bop {
-                            BinaryOp::AddUnchecked => true,
-                            BinaryOp::Add => {
-                                matches!(func.fact(idx_v), ValueFact::UnsignedRange { min, .. } if min >= k)
-                                    || matches!(func.fact(lhs), ValueFact::UnsignedRange { max, .. } if max.checked_add(k).is_some())
-                            }
+                        let is_offset = match bop {
+                            BinaryOp::Add | BinaryOp::AddUnchecked => true,
                             BinaryOp::BitOr => {
                                 let lrec = func.inst(lhs);
                                 lrec.op == Opcode::BinOp
@@ -191,7 +191,7 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                             }
                             _ => false,
                         };
-                        if non_wrapping {
+                        if is_offset {
                             let delta = (k as i64).checked_mul(stride)?;
                             off = off.checked_add(delta)?;
                             dyn_idx = lhs;

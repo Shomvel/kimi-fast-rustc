@@ -327,53 +327,13 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             && !defined_in_loop.contains(&st_val)
             && const_u64(func, limit).is_none_or(|c| c > 32)
         {
-            let u32_ty = func.types.intern(
-                TypeShape::Int {
-                    width: kfrc_body::IntegerWidth::W32,
-                    signed: false,
-                },
-                Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-            );
-            let dst_ty = func.ty(dst_base);
             for &v in &func.blocks[bi].insts {
                 func.inst_table.get_mut(v).mark_dead();
             }
             func.inst_table.get_mut(iv).mark_dead();
             func.blocks[bi].params.clear();
             func.blocks[bi].insts.clear();
-            let val_u32 = func.append_inst(
-                bb,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::IntToInt),
-                    st_val.0,
-                    0,
-                ),
-                u32_ty,
-                ValueFact::UnsignedRange { min: 0, max: 255 },
-            );
-            let callee_id = func.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
-                symbol: "memset".to_owned(),
-                abi: kfrc_body::FunctionAbi {
-                    args: vec![
-                        kfrc_body::PassMode::Direct,
-                        kfrc_body::PassMode::Direct,
-                        kfrc_body::PassMode::Direct,
-                    ],
-                    ret: kfrc_body::PassMode::Direct,
-                    c_variadic: false,
-                },
-                calling_conv: kfrc_cfg_ir::ir::CallingConv::SysV,
-                atomic_kind: None,
-            });
-            let (es, el) = func.push_extra(&[dst_base.0, val_u32.0, limit.0]);
-            func.append_inst(
-                bb,
-                InstRec::new(Opcode::Call, st_rec.alias, callee_id.0, es, el),
-                dst_ty,
-                ValueFact::Unknown,
-            );
+            emit_fill(func, bb, dst_base, st_val, limit, st_rec.alias);
             func.blocks[bi].term = Terminator::Goto(exit_target);
             func.blocks[pre_bb.index()].term.for_each_target_mut(|t| {
                 if t.block == bb {
@@ -383,4 +343,55 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             stats.loops_idiom_lowered += 1;
         }
     }
+}
+
+pub(super) fn emit_fill(
+    func: &mut Function,
+    bb: BlockId,
+    dst_base: ValueId,
+    st_val: ValueId,
+    limit: ValueId,
+    alias: AliasDomain,
+) {
+    let u32_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W32,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
+    );
+    let dst_ty = func.ty(dst_base);
+    let val_u32 = func.append_inst(
+        bb,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::IntToInt),
+            st_val.0,
+            0,
+        ),
+        u32_ty,
+        ValueFact::UnsignedRange { min: 0, max: 255 },
+    );
+    let callee_id = func.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
+        symbol: "memset".to_owned(),
+        abi: kfrc_body::FunctionAbi {
+            args: vec![
+                kfrc_body::PassMode::Direct,
+                kfrc_body::PassMode::Direct,
+                kfrc_body::PassMode::Direct,
+            ],
+            ret: kfrc_body::PassMode::Direct,
+            c_variadic: false,
+        },
+        calling_conv: kfrc_cfg_ir::ir::CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let (es, el) = func.push_extra(&[dst_base.0, val_u32.0, limit.0]);
+    func.append_inst(
+        bb,
+        InstRec::new(Opcode::Call, alias, callee_id.0, es, el),
+        dst_ty,
+        ValueFact::Unknown,
+    );
 }

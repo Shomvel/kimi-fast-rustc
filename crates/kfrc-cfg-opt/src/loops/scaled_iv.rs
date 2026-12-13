@@ -1,5 +1,6 @@
 //! Carry a scaled integer alongside a zero-based unit-step IV when a loop
-//! computes both i*k and (i+1)*k. Keep its existing bounds/overflow guards.
+//! computes both i*k and (i+1)*k, or base+i*k and its successor.
+//! Keep the existing bounds/overflow guards.
 use kfrc_body::{BinaryOp, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, InstRec, Opcode, ValueId, decode_binop};
@@ -64,6 +65,22 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
             continue;
         }
         for (i, &bumped) in b.insts.iter().enumerate() {
+            // Another common form already has the increment but starts at
+            // a runtime base: start = base + i*k; end = start + k.
+            if let Some((iv, next, current, k, base)) = offset_pair(f, &b.insts[..i], bumped) {
+                let p = f.inst(iv);
+                pairs.push((
+                    BlockId(bi as u32),
+                    BlockId(p.a),
+                    p.aux as usize,
+                    next,
+                    current,
+                    bumped,
+                    k,
+                    Some(base),
+                ));
+                continue;
+            }
             let Some((next, k)) = mul(f, bumped) else {
                 continue;
             };
@@ -97,6 +114,7 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
                     current,
                     bumped,
                     k,
+                    None,
                 ));
             }
         }
@@ -107,7 +125,7 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
     let dom = DomTree::build(f);
     let preds = f.predecessors();
     let mut used = Vec::new();
-    for (body, h, idx, next, current, bumped, k) in pairs {
+    for (body, h, idx, next, current, bumped, k, base) in pairs {
         if used.contains(&h) || !dom.dominates(h, body) {
             continue;
         }
@@ -140,17 +158,53 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
         }
         let ty = f.ty(current);
         let scaled = f.add_block_param(h, ty);
-        let zero = super::bump::alloc_scalar_const_in(f, 0, ty);
-        f.blocks[pre.index()].insts.push(zero);
+        let seed = base.unwrap_or_else(|| {
+            let zero = super::bump::alloc_scalar_const_in(f, 0, ty);
+            f.blocks[pre.index()].insts.push(zero);
+            zero
+        });
         *f.inst_mut(current) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, scaled.0, 0);
         *f.inst_mut(bumped) = InstRec::binop(BinaryOp::Add, false, scaled.0, k.0);
-        pass_arg(f, pre, h, zero);
+        pass_arg(f, pre, h, seed);
         for latch in latches {
             pass_arg(f, latch, h, bumped);
         }
         used.push(h);
     }
     !used.is_empty()
+}
+
+fn offset_pair(
+    f: &Function,
+    prior: &[ValueId],
+    end: ValueId,
+) -> Option<(ValueId, ValueId, ValueId, ValueId, ValueId)> {
+    let add = |v| {
+        let r = f.inst(v);
+        (!r.is_dead()
+            && !r.is_pinned()
+            && r.op == Opcode::BinOp
+            && decode_binop(r.aux) == BinaryOp::Add)
+            .then_some((ValueId(r.a), ValueId(r.b)))
+    };
+    let (start, k) = add(end)?;
+    let (base, product) = add(start)?;
+    let (iv, scale) = mul(f, product)?;
+    if k != scale
+        || f.inst(iv).op != Opcode::BlockParam
+        || f.inst(base).op != Opcode::Param
+        || !int64(f, f.ty(start))
+        || f.ty(end) != f.ty(start)
+        || f.ty(base) != f.ty(start)
+        || !prior.iter().rev().take(12).any(|&v| v == start)
+    {
+        return None;
+    }
+    let next = *prior.iter().rev().take(12).find(|&&v| {
+        add(v)
+            .is_some_and(|(x, c)| x == iv && int64(f, f.ty(v)) && scalar_const_u64(f, c) == Some(1))
+    })?;
+    Some((iv, next, start, k, base))
 }
 
 #[cfg(test)]

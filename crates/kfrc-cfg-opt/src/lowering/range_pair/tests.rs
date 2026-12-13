@@ -52,6 +52,46 @@ fn compare_all_bytes(before: &Function, after: &Function) {
 }
 
 #[test]
+fn bypass_only_the_weaker_bound_with_identical_rejections() {
+    for (outer, inner, same, expected) in [
+        (200, 90, true, true),
+        (255, 255, true, true),
+        (200, 0, true, true),
+        (90, 200, true, false),
+        (200, 90, false, false),
+    ] {
+        let (mut f, x, ty) = fixture();
+        let [entry, mid, hit, miss] = std::array::from_fn(|_| f.new_block());
+        let a = constant(&mut f, entry, ty, outer);
+        let b = constant(&mut f, entry, ty, inner);
+        let result = f.add_block_param(miss, ty);
+        for (bb, bound, next, arg) in [(entry, a, mid, x), (mid, b, hit, if same { x } else { b })]
+        {
+            let cond = f.append_inst(
+                bb,
+                InstRec::binop(BinaryOp::Lt, false, x.0, bound.0),
+                ty,
+                ValueFact::Unknown,
+            );
+            let args = f.push_edge_args(&[arg]);
+            f.set_term(
+                bb,
+                Terminator::Branch {
+                    cond,
+                    then_target: edge(next),
+                    else_target: JumpTarget { block: miss, args },
+                },
+            );
+        }
+        f.set_term(hit, Terminator::Return(Some(a)));
+        f.set_term(miss, Terminator::Return(Some(result)));
+        let original = f.clone();
+        assert_eq!(fold_nested_bounds(&mut f), expected);
+        compare_all_bytes(&original, &f);
+    }
+}
+
+#[test]
 fn comparison_switch_preserves_polarity_and_edge_arguments() {
     for key in [0, 1, 2] {
         for is_comparison in [false, true] {

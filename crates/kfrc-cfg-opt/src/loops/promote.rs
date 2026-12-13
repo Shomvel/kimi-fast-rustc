@@ -85,6 +85,14 @@ pub(super) fn run_loop_scalar_promote(
             continue;
         };
         let h_depth = func.blocks[header.index()].loop_depth;
+        if !PassEnv::get().is_disabled("carried_load")
+            && carried_load::run(func, preheader, &loop_blocks, &preds, &dom, &def_block)
+        {
+            promoted_loops.extend(loop_blocks);
+            stats.scalars_promoted += 1;
+            promoted_any = true;
+            break;
+        }
         if loop_blocks.len() > 16
             || loop_blocks
                 .iter()

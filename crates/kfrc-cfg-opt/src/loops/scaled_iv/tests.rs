@@ -4,7 +4,7 @@ use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{ConstData, JumpTarget, Terminator, ValueFact};
 use kfrc_cfg_ir::verify::verify_function;
 
-fn loop_sum(initial: u64, different_latch: bool) -> Function {
+fn loop_sum(initial: u64, different_latch: bool, offset: bool) -> Function {
     let mut types = RecordedTypes::new();
     let word = types.intern(
         TypeShape::Int {
@@ -72,7 +72,13 @@ fn loop_sum(initial: u64, different_latch: bool) -> Function {
     );
     let next = op(&mut f, body, BinaryOp::Add, i, one, word);
     let first = op(&mut f, body, BinaryOp::Mul, i, k, word);
-    let second = op(&mut f, body, BinaryOp::Mul, next, k, word);
+    let (first, second) = if offset {
+        let start = op(&mut f, body, BinaryOp::Add, n, first, word);
+        let end = op(&mut f, body, BinaryOp::Add, start, k, word);
+        (start, end)
+    } else {
+        (first, op(&mut f, body, BinaryOp::Mul, next, k, word))
+    };
     let total = op(&mut f, body, BinaryOp::Add, acc, first, word);
     let total = op(&mut f, body, BinaryOp::Add, total, second, word);
     let parity = op(&mut f, body, BinaryOp::BitAnd, i, one, word);
@@ -100,21 +106,24 @@ fn loop_sum(initial: u64, different_latch: bool) -> Function {
 #[test]
 fn carry_product_only_if_every_latch_advances_together() {
     for (start, skip) in [(0, false), (1, false), (0, true)] {
-        let before = loop_sum(start, skip);
-        let mut after = before.clone();
-        assert_eq!(reduce(&mut after), start == 0 && !skip);
-        after.recompute_uses();
-        for f in [&before, &after] {
-            verify_function(f).unwrap();
-            for n in [0, 1, 2, 3, 9, 31] {
-                let mut i = start;
-                let mut expected = 0;
-                while i < n {
-                    expected += (2 * i + 1) * 24;
-                    i += if skip && i % 2 == 0 { 2 } else { 1 };
+        for offset in [false, true] {
+            let before = loop_sum(start, skip, offset);
+            let mut after = before.clone();
+            assert_eq!(reduce(&mut after), start == 0 && !skip);
+            after.recompute_uses();
+            for f in [&before, &after] {
+                verify_function(f).unwrap();
+                for n in [0, 1, 2, 3, 9, 31] {
+                    let mut i = start;
+                    let mut expected = 0;
+                    while i < n {
+                        expected += (2 * i + 1) * 24 + if offset { 2 * n } else { 0 };
+                        i += if skip && i % 2 == 0 { 2 } else { 1 };
+                    }
+                    let run =
+                        eval_function(f, &[EvalValue::Scalar(n)], &Default::default()).unwrap();
+                    assert_eq!(run.value, EvalValue::Scalar(expected));
                 }
-                let run = eval_function(f, &[EvalValue::Scalar(n)], &Default::default()).unwrap();
-                assert_eq!(run.value, EvalValue::Scalar(expected));
             }
         }
     }

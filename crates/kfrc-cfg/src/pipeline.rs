@@ -1085,6 +1085,22 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         frontier.push((sym, owned));
     }
 
+    // Named local tables have one definition in the crate. Share their
+    // bytes for analysis only on the private copy being lowered, so the
+    // inliner never treats an identity-bearing static as a literal to import.
+    let mut tables = HashMap::default();
+    if optimize && !pass_env.is_disabled("static_table")
+        && let Some(data) = all_data_ref
+    {
+        for obj in data.values() {
+            if obj.binding == kfrc_body::DataBinding::Local && !obj.unnamed_address
+                && !obj.writable && !obj.thread_local && obj.relocations.is_empty()
+            {
+                tables.insert(obj.symbol.clone(), obj.clone());
+            }
+        }
+    }
+    let tables = Arc::new(tables);
     let shared_irs = Arc::new(s_irs);
     let shared_sums = Arc::new(summaries);
     let shared_internal = Arc::new(internal_symbols.clone());
@@ -1118,6 +1134,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             });
         }
         let lowered_results = exec.par_map(batch, {
+            let tables = tables.clone();
             let shared_irs = shared_irs.clone();
             let shared_sums = shared_sums.clone();
             let shared_internal = shared_internal.clone();
@@ -1140,7 +1157,16 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     target_features: Some(&shared_target_features),
                     incoming: Some(&shared_incoming),
                 };
-                let func = owned_func.unwrap_or_else(|| shared_irs[&sym].clone());
+                let mut func = owned_func.unwrap_or_else(|| shared_irs[&sym].clone());
+                if !tables.is_empty() {
+                    for name in &func.symbols {
+                        if let Some(obj) = tables.get(name)
+                            && !func.data_objects.iter().any(|o| o.symbol == *name)
+                        {
+                            func.data_objects.push(obj.clone());
+                        }
+                    }
+                }
                 let is_internal = shared_internal.contains(&sym);
                 let is_addr_taken = shared_addr.contains(&sym);
                 let cha_opt = (!shared_cha.is_empty()).then_some(shared_cha.as_ref());

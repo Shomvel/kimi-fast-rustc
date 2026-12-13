@@ -1,0 +1,952 @@
+{
+  "arms": {
+    "base": "990cb21a0936e83a2011dca6f6f3dae3315a7a7e",
+    "w6": "bd73d0711e9db14f35395fe133df31da88bad7c6",
+    "llvm": "rustc 1.94.1 / LLVM 21.1.8"
+  },
+  "units": "Suite and workload ratios from 18 triples. Arrays: median estimate, 95% lower and upper bounds. Separate 48-pair repeat and Top20 compile changes are percentages.",
+  "suite": {
+    "w6/base": {
+      "primary": {
+        "wall_ns": [1, 0.997407, 1.001936],
+        "cycles": [0.999434, 0.998544, 1.000644],
+        "instructions": [0.999572, 0.999569, 0.999574]
+      },
+      "holdout": {
+        "wall_ns": [0.991868, 0.98986, 0.993512],
+        "cycles": [0.992321, 0.990891, 0.994876],
+        "instructions": [0.991334, 0.991334, 0.991334]
+      }
+    },
+    "w6/llvm": {
+      "primary": {
+        "wall_ns": [1.203171, 1.199664, 1.207095],
+        "cycles": [1.227788, 1.225499, 1.232769],
+        "instructions": [1.337495, 1.337491, 1.337498]
+      },
+      "holdout": {
+        "wall_ns": [1.52667, 1.523328, 1.530411],
+        "cycles": [1.526237, 1.52412, 1.530734],
+        "instructions": [1.356194, 1.356194, 1.356195]
+      }
+    },
+    "base/llvm": {
+      "primary": {
+        "wall_ns": [1.205738, 1.200575, 1.209073],
+        "cycles": [1.227878, 1.224306, 1.233341],
+        "instructions": [1.338069, 1.338063, 1.338072]
+      },
+      "holdout": {
+        "wall_ns": [1.540532, 1.537472, 1.543734],
+        "cycles": [1.536406, 1.534183, 1.539424],
+        "instructions": [1.36805, 1.36805, 1.368051]
+      }
+    }
+  },
+  "workloads": {
+    "holdout:base64:decode": {
+      "w6/base": {
+        "wall_ns": [0.999962, 0.997768, 1.000858],
+        "cycles": [1.000784, 0.999113, 1.002447],
+        "instructions": [1, 1, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.110465, 1.109993, 1.112945],
+        "cycles": [1.111158, 1.109934, 1.112401],
+        "instructions": [1.10982, 1.109819, 1.10982]
+      },
+      "base/llvm": {
+        "wall_ns": [1.111949, 1.10939, 1.11283],
+        "cycles": [1.110188, 1.109532, 1.11128],
+        "instructions": [1.10982, 1.109819, 1.10982]
+      }
+    },
+    "holdout:base64:encode": {
+      "w6/base": {
+        "wall_ns": [1.001435, 0.998192, 1.009974],
+        "cycles": [0.999987, 0.999256, 1.000376],
+        "instructions": [1.000001, 1, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.00477, 0.997802, 1.030416],
+        "cycles": [1.001415, 1.000171, 1.002658],
+        "instructions": [1.030778, 1.030778, 1.030779]
+      },
+      "base/llvm": {
+        "wall_ns": [1.001554, 0.995295, 1.029329],
+        "cycles": [1.002177, 1.000573, 1.002896],
+        "instructions": [1.030778, 1.030777, 1.030778]
+      }
+    },
+    "holdout:base64:short": {
+      "w6/base": {
+        "wall_ns": [0.997909, 0.994333, 1.00258],
+        "cycles": [0.998018, 0.993312, 1.001646],
+        "instructions": [1, 1, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.495449, 1.487799, 1.50208],
+        "cycles": [1.492226, 1.490353, 1.500481],
+        "instructions": [1.318103, 1.318103, 1.318105]
+      },
+      "base/llvm": {
+        "wall_ns": [1.498005, 1.490236, 1.503541],
+        "cycles": [1.492592, 1.481391, 1.504362],
+        "instructions": [1.318104, 1.318103, 1.318104]
+      }
+    },
+    "holdout:humantime:dur-format": {
+      "w6/base": {
+        "wall_ns": [0.999179, 0.997539, 1.00356],
+        "cycles": [0.999324, 0.997724, 1.020593],
+        "instructions": [1, 1, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.004264, 1.003167, 1.017037],
+        "cycles": [1.011091, 1.004041, 1.044252],
+        "instructions": [1.097461, 1.09746, 1.097461]
+      },
+      "base/llvm": {
+        "wall_ns": [1.00574, 1.0026, 1.017134],
+        "cycles": [1.00566, 1.003026, 1.012341],
+        "instructions": [1.097461, 1.09746, 1.097461]
+      }
+    },
+    "holdout:humantime:dur-parse": {
+      "w6/base": {
+        "wall_ns": [0.887058, 0.876595, 0.892442],
+        "cycles": [0.894524, 0.888731, 0.900947],
+        "instructions": [0.854329, 0.854329, 0.854329]
+      },
+      "w6/llvm": {
+        "wall_ns": [2.850758, 2.836978, 2.875773],
+        "cycles": [2.863576, 2.842594, 2.895295],
+        "instructions": [1.694896, 1.694895, 1.694897]
+      },
+      "base/llvm": {
+        "wall_ns": [3.21631, 3.200061, 3.239084],
+        "cycles": [3.19754, 3.187098, 3.209697],
+        "instructions": [1.983891, 1.98389, 1.983891]
+      }
+    },
+    "holdout:humantime:ts-format": {
+      "w6/base": {
+        "wall_ns": [0.999068, 0.997186, 1.00082],
+        "cycles": [1.000447, 0.997684, 1.003282],
+        "instructions": [1, 0.999999, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.229403, 1.227661, 1.230847],
+        "cycles": [1.229081, 1.227582, 1.23306],
+        "instructions": [1.21154, 1.211539, 1.211541]
+      },
+      "base/llvm": {
+        "wall_ns": [1.228848, 1.227898, 1.231988],
+        "cycles": [1.228879, 1.227225, 1.231332],
+        "instructions": [1.21154, 1.211538, 1.211541]
+      }
+    },
+    "holdout:humantime:ts-parse": {
+      "w6/base": {
+        "wall_ns": [0.999358, 0.998621, 1.000603],
+        "cycles": [1.000565, 0.998994, 1.001352],
+        "instructions": [1, 0.999999, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [2.247836, 2.241862, 2.254333],
+        "cycles": [2.242952, 2.233377, 2.247845],
+        "instructions": [1.626123, 1.62612, 1.626123]
+      },
+      "base/llvm": {
+        "wall_ns": [2.250668, 2.247561, 2.256584],
+        "cycles": [2.242713, 2.234476, 2.24612],
+        "instructions": [1.626122, 1.626122, 1.626123]
+      }
+    },
+    "holdout:regex-syntax:ast": {
+      "w6/base": {
+        "wall_ns": [0.982521, 0.961217, 0.994696],
+        "cycles": [0.986392, 0.973491, 1.017491],
+        "instructions": [0.995147, 0.995146, 0.995147]
+      },
+      "w6/llvm": {
+        "wall_ns": [2.23895, 2.205675, 2.284474],
+        "cycles": [2.248871, 2.225397, 2.287825],
+        "instructions": [1.579157, 1.579157, 1.579158]
+      },
+      "base/llvm": {
+        "wall_ns": [2.308245, 2.255515, 2.332001],
+        "cycles": [2.281339, 2.259039, 2.303378],
+        "instructions": [1.586859, 1.586858, 1.58686]
+      }
+    },
+    "holdout:regex-syntax:hir": {
+      "w6/base": {
+        "wall_ns": [0.988517, 0.976143, 1.003658],
+        "cycles": [0.98744, 0.978591, 0.996776],
+        "instructions": [0.993443, 0.993443, 0.993443]
+      },
+      "w6/llvm": {
+        "wall_ns": [2.322855, 2.270902, 2.352733],
+        "cycles": [2.325461, 2.295763, 2.362238],
+        "instructions": [1.596178, 1.596177, 1.596178]
+      },
+      "base/llvm": {
+        "wall_ns": [2.344173, 2.318295, 2.367578],
+        "cycles": [2.34524, 2.32436, 2.381944],
+        "instructions": [1.606712, 1.606712, 1.606713]
+      }
+    },
+    "holdout:regex-syntax:unicode": {
+      "w6/base": {
+        "wall_ns": [1.00015, 0.99528, 1.00318],
+        "cycles": [0.99646, 0.994176, 1.00215],
+        "instructions": [0.998961, 0.998961, 0.998962]
+      },
+      "w6/llvm": {
+        "wall_ns": [2.164741, 2.144945, 2.17085],
+        "cycles": [2.156039, 2.150711, 2.161445],
+        "instructions": [1.760419, 1.760417, 1.760434]
+      },
+      "base/llvm": {
+        "wall_ns": [2.168486, 2.155253, 2.181302],
+        "cycles": [2.157393, 2.143788, 2.174179],
+        "instructions": [1.76225, 1.762248, 1.762263]
+      }
+    },
+    "holdout:semver:identifier": {
+      "w6/base": {
+        "wall_ns": [0.998823, 0.993168, 1.000606],
+        "cycles": [0.999619, 0.995967, 1.001411],
+        "instructions": [1, 0.999999, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.299801, 1.297855, 1.304972],
+        "cycles": [1.300136, 1.296702, 1.302645],
+        "instructions": [1.070574, 1.070573, 1.070574]
+      },
+      "base/llvm": {
+        "wall_ns": [1.302291, 1.296631, 1.308177],
+        "cycles": [1.30202, 1.299614, 1.304891],
+        "instructions": [1.070574, 1.070573, 1.070574]
+      }
+    },
+    "holdout:semver:parse": {
+      "w6/base": {
+        "wall_ns": [1.001515, 0.99738, 1.006535],
+        "cycles": [0.997731, 0.992658, 1.00609],
+        "instructions": [1, 0.999998, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.546091, 1.539433, 1.562402],
+        "cycles": [1.541067, 1.530147, 1.554001],
+        "instructions": [1.53443, 1.534428, 1.534432]
+      },
+      "base/llvm": {
+        "wall_ns": [1.545666, 1.535916, 1.552838],
+        "cycles": [1.53733, 1.532036, 1.55686],
+        "instructions": [1.534431, 1.53443, 1.534433]
+      }
+    },
+    "holdout:semver:req": {
+      "w6/base": {
+        "wall_ns": [1.000976, 0.9905, 1.012301],
+        "cycles": [1.002283, 0.998088, 1.014415],
+        "instructions": [1, 1, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [2.050001, 2.026106, 2.059619],
+        "cycles": [2.043317, 2.032583, 2.07188],
+        "instructions": [1.844869, 1.844868, 1.844869]
+      },
+      "base/llvm": {
+        "wall_ns": [2.047068, 2.032727, 2.065226],
+        "cycles": [2.040517, 2.024783, 2.047126],
+        "instructions": [1.844869, 1.844868, 1.84487]
+      }
+    },
+    "holdout:unicode-segmentation:graphemes-ascii": {
+      "w6/base": {
+        "wall_ns": [1.000487, 0.998286, 1.00122],
+        "cycles": [0.999587, 0.998584, 1.001326],
+        "instructions": [1, 1, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.008904, 1.005865, 1.010538],
+        "cycles": [1.009314, 1.00805, 1.010858],
+        "instructions": [1.020815, 1.020815, 1.020816]
+      },
+      "base/llvm": {
+        "wall_ns": [1.008292, 1.001023, 1.009707],
+        "cycles": [1.009432, 1.008036, 1.010268],
+        "instructions": [1.020815, 1.020815, 1.020816]
+      }
+    },
+    "holdout:unicode-segmentation:graphemes-mixed": {
+      "w6/base": {
+        "wall_ns": [0.997225, 0.99572, 1.002558],
+        "cycles": [0.999612, 0.987215, 1.005116],
+        "instructions": [1.000001, 0.999999, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.013334, 1.012269, 1.016299],
+        "cycles": [1.012041, 1.007854, 1.014726],
+        "instructions": [1.033424, 1.033424, 1.033425]
+      },
+      "base/llvm": {
+        "wall_ns": [1.013481, 1.011664, 1.018081],
+        "cycles": [1.013532, 1.008003, 1.020239],
+        "instructions": [1.033424, 1.033423, 1.033424]
+      }
+    },
+    "holdout:unicode-segmentation:graphemes-rev": {
+      "w6/base": {
+        "wall_ns": [0.999911, 0.998385, 1.000658],
+        "cycles": [0.999997, 0.996476, 1.001164],
+        "instructions": [1, 1, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.528239, 1.522809, 1.533261],
+        "cycles": [1.527676, 1.522032, 1.536681],
+        "instructions": [1.704384, 1.704383, 1.704385]
+      },
+      "base/llvm": {
+        "wall_ns": [1.532013, 1.525152, 1.54009],
+        "cycles": [1.525095, 1.521586, 1.540832],
+        "instructions": [1.704384, 1.704383, 1.704385]
+      }
+    },
+    "primary:adler2": {
+      "w6/base": {
+        "wall_ns": [1.001465, 1.00014, 1.002559],
+        "cycles": [1.000102, 0.999147, 1.000759],
+        "instructions": [0.999999, 0.999998, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [0.673083, 0.670231, 0.674345],
+        "cycles": [0.659954, 0.659476, 0.660142],
+        "instructions": [0.649709, 0.649708, 0.649709]
+      },
+      "base/llvm": {
+        "wall_ns": [0.671932, 0.670816, 0.673472],
+        "cycles": [0.659692, 0.659487, 0.660304],
+        "instructions": [0.649709, 0.649709, 0.649709]
+      }
+    },
+    "primary:base64": {
+      "w6/base": {
+        "wall_ns": [1.001594, 0.999542, 1.00409],
+        "cycles": [1.001016, 0.997413, 1.003461],
+        "instructions": [1.000033, 0.999999, 1.000065]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.438442, 1.436495, 1.446398],
+        "cycles": [1.489844, 1.484849, 1.493459],
+        "instructions": [1.337391, 1.337352, 1.337424]
+      },
+      "base/llvm": {
+        "wall_ns": [1.440218, 1.433802, 1.442116],
+        "cycles": [1.489937, 1.484005, 1.493147],
+        "instructions": [1.337365, 1.337299, 1.337392]
+      }
+    },
+    "primary:crc32fast": {
+      "w6/base": {
+        "wall_ns": [1.004158, 0.988398, 1.022678],
+        "cycles": [0.997642, 0.995446, 1.000093],
+        "instructions": [0.99417, 0.994158, 0.994176]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.084047, 1.075153, 1.096612],
+        "cycles": [1.106621, 1.103222, 1.108203],
+        "instructions": [2.311595, 2.311525, 2.311633]
+      },
+      "base/llvm": {
+        "wall_ns": [1.085801, 1.076992, 1.096972],
+        "cycles": [1.108584, 1.107709, 1.109922],
+        "instructions": [2.325143, 2.325082, 2.325199]
+      }
+    },
+    "primary:fastrand": {
+      "w6/base": {
+        "wall_ns": [1.009809, 0.995031, 1.01476],
+        "cycles": [0.999983, 0.999005, 1.00024],
+        "instructions": [1.000001, 0.999998, 1.000004]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.254909, 1.250618, 1.263572],
+        "cycles": [1.327048, 1.325945, 1.328005],
+        "instructions": [1.426024, 1.426018, 1.426029]
+      },
+      "base/llvm": {
+        "wall_ns": [1.247448, 1.240402, 1.263119],
+        "cycles": [1.327143, 1.326139, 1.329144],
+        "instructions": [1.42602, 1.426012, 1.42603]
+      }
+    },
+    "primary:flate2": {
+      "w6/base": {
+        "wall_ns": [0.99673, 0.994161, 0.999724],
+        "cycles": [1.000818, 0.997694, 1.002364],
+        "instructions": [0.999994, 0.999994, 0.999997]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.008851, 1.005372, 1.012618],
+        "cycles": [1.008603, 1.00738, 1.010994],
+        "instructions": [1.000568, 1.000566, 1.000572]
+      },
+      "base/llvm": {
+        "wall_ns": [1.012574, 1.00829, 1.015503],
+        "cycles": [1.009003, 1.005607, 1.012118],
+        "instructions": [1.000574, 1.000571, 1.000575]
+      }
+    },
+    "primary:hashbrown": {
+      "w6/base": {
+        "wall_ns": [1.002381, 0.985253, 1.026145],
+        "cycles": [1.000789, 0.99842, 1.001518],
+        "instructions": [0.999998, 0.999993, 1.00001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.276993, 1.219827, 1.31584],
+        "cycles": [1.30349, 1.282422, 1.379739],
+        "instructions": [1.444476, 1.444467, 1.444489]
+      },
+      "base/llvm": {
+        "wall_ns": [1.2696, 1.192281, 1.298138],
+        "cycles": [1.302135, 1.237314, 1.381011],
+        "instructions": [1.444479, 1.44447, 1.444488]
+      }
+    },
+    "primary:httparse": {
+      "w6/base": {
+        "wall_ns": [0.999519, 0.990237, 1.001343],
+        "cycles": [1.000317, 0.993461, 1.004301],
+        "instructions": [0.999999, 0.999998, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.449304, 1.429411, 1.468491],
+        "cycles": [1.492604, 1.485711, 1.500594],
+        "instructions": [1.408896, 1.408893, 1.408897]
+      },
+      "base/llvm": {
+        "wall_ns": [1.451915, 1.444261, 1.476092],
+        "cycles": [1.495391, 1.480133, 1.507689],
+        "instructions": [1.408897, 1.408896, 1.408898]
+      }
+    },
+    "primary:itoa": {
+      "w6/base": {
+        "wall_ns": [0.996121, 0.989981, 1.000217],
+        "cycles": [0.999734, 0.999028, 1.000492],
+        "instructions": [1.000001, 0.999999, 1.000005]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.132573, 1.123507, 1.142451],
+        "cycles": [1.165981, 1.164932, 1.166515],
+        "instructions": [1.189126, 1.18912, 1.189132]
+      },
+      "base/llvm": {
+        "wall_ns": [1.140989, 1.128825, 1.147668],
+        "cycles": [1.166022, 1.165115, 1.167179],
+        "instructions": [1.189124, 1.189117, 1.189132]
+      }
+    },
+    "primary:memchr": {
+      "w6/base": {
+        "wall_ns": [0.995964, 0.991578, 1.002671],
+        "cycles": [1.000284, 0.998731, 1.002269],
+        "instructions": [1, 0.999998, 1.000003]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.070091, 1.065555, 1.077922],
+        "cycles": [1.080248, 1.077339, 1.083541],
+        "instructions": [1.261656, 1.26165, 1.261658]
+      },
+      "base/llvm": {
+        "wall_ns": [1.074687, 1.068902, 1.079004],
+        "cycles": [1.080676, 1.077293, 1.082872],
+        "instructions": [1.261655, 1.261649, 1.261659]
+      }
+    },
+    "primary:percent-encoding": {
+      "w6/base": {
+        "wall_ns": [1.001364, 0.998318, 1.004162],
+        "cycles": [0.998441, 0.99422, 1.00165],
+        "instructions": [1, 1, 1.000001]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.076289, 1.072385, 1.080529],
+        "cycles": [1.080288, 1.073302, 1.084836],
+        "instructions": [1.219659, 1.219659, 1.21966]
+      },
+      "base/llvm": {
+        "wall_ns": [1.077398, 1.072729, 1.080278],
+        "cycles": [1.084003, 1.082354, 1.089531],
+        "instructions": [1.219659, 1.219658, 1.21966]
+      }
+    },
+    "primary:ryu": {
+      "w6/base": {
+        "wall_ns": [0.998678, 0.991611, 1.002863],
+        "cycles": [0.998193, 0.996572, 0.999857],
+        "instructions": [0.99967, 0.999661, 0.999673]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.084081, 1.081482, 1.091294],
+        "cycles": [1.109882, 1.107662, 1.112147],
+        "instructions": [1.313313, 1.313304, 1.31332]
+      },
+      "base/llvm": {
+        "wall_ns": [1.092163, 1.086135, 1.095739],
+        "cycles": [1.111345, 1.108794, 1.114314],
+        "instructions": [1.313745, 1.313738, 1.31376]
+      }
+    },
+    "primary:semver": {
+      "w6/base": {
+        "wall_ns": [0.998562, 0.991281, 1.002289],
+        "cycles": [1.002002, 0.998413, 1.004242],
+        "instructions": [0.999999, 0.999998, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.526024, 1.518513, 1.535646],
+        "cycles": [1.587603, 1.579516, 1.593461],
+        "instructions": [1.539593, 1.539589, 1.539596]
+      },
+      "base/llvm": {
+        "wall_ns": [1.533345, 1.526153, 1.552412],
+        "cycles": [1.585119, 1.581079, 1.592101],
+        "instructions": [1.539595, 1.539591, 1.539597]
+      }
+    },
+    "primary:serde_json": {
+      "w6/base": {
+        "wall_ns": [1.003198, 0.998376, 1.014964],
+        "cycles": [1.003761, 1.000962, 1.008018],
+        "instructions": [0.999893, 0.999892, 0.999895]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.56639, 1.553121, 1.585036],
+        "cycles": [1.624242, 1.602831, 1.631398],
+        "instructions": [1.535281, 1.535278, 1.535286]
+      },
+      "base/llvm": {
+        "wall_ns": [1.561765, 1.547706, 1.570797],
+        "cycles": [1.612696, 1.601444, 1.626537],
+        "instructions": [1.535444, 1.53544, 1.535448]
+      }
+    },
+    "primary:shlex": {
+      "w6/base": {
+        "wall_ns": [0.989692, 0.981486, 0.99541],
+        "cycles": [0.989379, 0.98456, 1.004226],
+        "instructions": [0.999834, 0.999834, 0.999835]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.216344, 1.212992, 1.231268],
+        "cycles": [1.228022, 1.213491, 1.241884],
+        "instructions": [1.350493, 1.350492, 1.350494]
+      },
+      "base/llvm": {
+        "wall_ns": [1.232505, 1.224976, 1.241296],
+        "cycles": [1.229615, 1.222877, 1.245922],
+        "instructions": [1.350716, 1.350716, 1.350718]
+      }
+    },
+    "primary:unicode-segmentation": {
+      "w6/base": {
+        "wall_ns": [1.000912, 0.995999, 1.002374],
+        "cycles": [0.999124, 0.99758, 1.003546],
+        "instructions": [1, 1, 1]
+      },
+      "w6/llvm": {
+        "wall_ns": [1.585318, 1.58096, 1.59361],
+        "cycles": [1.602906, 1.598385, 1.60673],
+        "instructions": [1.75255, 1.75255, 1.752551]
+      },
+      "base/llvm": {
+        "wall_ns": [1.588406, 1.582903, 1.591408],
+        "cycles": [1.603857, 1.599545, 1.605577],
+        "instructions": [1.75255, 1.75255, 1.752551]
+      }
+    }
+  },
+  "repeat_w6_over_base_pct": {
+    "holdout:humantime:dur-parse": {
+      "instructions": [-14.567, -14.567, -14.567],
+      "cycles": [-11.237, -11.575, -10.932],
+      "wall_ns": [-11.133, -11.55, -10.639]
+    },
+    "holdout:regex-syntax:hir": {
+      "instructions": [-0.656, -0.656, -0.656],
+      "cycles": [-1, -1.743, -0.321],
+      "wall_ns": [-0.387, -0.993, 0.163]
+    },
+    "primary:serde_json": {
+      "instructions": [-0.011, -0.011, -0.011],
+      "cycles": [0.747, 0.101, 1.078],
+      "wall_ns": [0.408, 0.012, 1.15]
+    },
+    "primary:crc32fast": {
+      "instructions": [-0.583, -0.583, -0.582],
+      "cycles": [-0.642, -0.791, -0.499],
+      "wall_ns": [-0.947, -1.934, 0.408]
+    }
+  },
+  "top20": {
+    "text": {
+      "base": 1095197,
+      "w6": 1085642
+    },
+    "aggregate_text_pct": -0.872446,
+    "top20_compile": [0.910915, -1.287377, 2.574753],
+    "top20_pairs": 5,
+    "per_crate": {
+      "hashbrown": {
+        "text": {
+          "base": 1617,
+          "w6": 1617
+        },
+        "compile_pct": [0.425217, -0.878392, 7.791261]
+      },
+      "syn": {
+        "text": {
+          "base": 527143,
+          "w6": 526870
+        },
+        "compile_pct": [0.037171, -0.952667, 9.011493]
+      },
+      "getrandom": {
+        "text": {
+          "base": 3585,
+          "w6": 3585
+        },
+        "compile_pct": [-0.259983, -20.427459, 6.441011]
+      },
+      "bitflags": {
+        "text": {
+          "base": 8426,
+          "w6": 8426
+        },
+        "compile_pct": [5.967044, -2.311069, 16.362834]
+      },
+      "rand_core": {
+        "text": {
+          "base": 56,
+          "w6": 56
+        },
+        "compile_pct": [-3.068637, -13.845317, 0.38708]
+      },
+      "rand": {
+        "text": {
+          "base": 16407,
+          "w6": 15887
+        },
+        "compile_pct": [-1.065135, -6.624055, 11.015911]
+      },
+      "base64": {
+        "text": {
+          "base": 36683,
+          "w6": 36683
+        },
+        "compile_pct": [-1.321906, -10.444249, 7.124498]
+      },
+      "libc": {
+        "text": {
+          "base": 2828,
+          "w6": 2722
+        },
+        "compile_pct": [4.335802, -0.63803, 19.240781]
+      },
+      "quote": {
+        "text": {
+          "base": 25407,
+          "w6": 25399
+        },
+        "compile_pct": [-5.657571, -8.046901, 7.188533]
+      },
+      "proc-macro2": {
+        "text": {
+          "base": 141,
+          "w6": 141
+        },
+        "compile_pct": [5.258852, -0.408142, 8.406666]
+      },
+      "indexmap": {
+        "text": {
+          "base": 194,
+          "w6": 194
+        },
+        "compile_pct": [2.391351, -3.887973, 12.234619]
+      },
+      "thiserror": {
+        "text": {
+          "base": 205,
+          "w6": 205
+        },
+        "compile_pct": [-0.721339, -17.221445, 6.420783]
+      },
+      "itertools": {
+        "text": {
+          "base": 3893,
+          "w6": 3893
+        },
+        "compile_pct": [10.408445, -9.253613, 17.711977]
+      },
+      "cfg-if": {
+        "text": {
+          "base": 0,
+          "w6": 0
+        },
+        "compile_pct": [0.766198, -9.442528, 1.723442]
+      },
+      "memchr": {
+        "text": {
+          "base": 25252,
+          "w6": 25252
+        },
+        "compile_pct": [1.810253, -1.395469, 8.106624]
+      },
+      "unicode-ident": {
+        "text": {
+          "base": 369,
+          "w6": 369
+        },
+        "compile_pct": [4.193423, -2.903745, 11.443057]
+      },
+      "serde": {
+        "text": {
+          "base": 10089,
+          "w6": 10089
+        },
+        "compile_pct": [0.969451, 0.001966, 6.774633]
+      },
+      "regex-syntax": {
+        "text": {
+          "base": 397964,
+          "w6": 394959
+        },
+        "compile_pct": [-0.872385, -1.39851, 8.745442]
+      },
+      "rand_chacha": {
+        "text": {
+          "base": 33068,
+          "w6": 27425
+        },
+        "compile_pct": [-1.880076, -10.95022, -0.093184]
+      },
+      "itoa": {
+        "text": {
+          "base": 1870,
+          "w6": 1870
+        },
+        "compile_pct": [-2.259413, -6.876492, 3.309007]
+      }
+    }
+  },
+  "parse_unit": {
+    "base": {
+      "start": "0x19900",
+      "size": 4412,
+      "total": 33,
+      "branches": 0,
+      "calls": {
+        "<str as core::ops::index::Index<core::ops::range::Range<usize>>>::index": 1,
+        "<humantime::duration::Unit as core::str::traits::FromStr>::from_str": 1,
+        "<u64 as humantime::duration::OverflowOp>::mul": 17,
+        "humantime::duration::add_current": 2,
+        "<core::result::Result<(), humantime::duration::Error> as core::ops::try_trait::FromResidual<core::result::Result<core::convert::Infallible, humantime::duration::Error>>>::from_residual": 1,
+        "alloc::str::<impl alloc::borrow::ToOwned for str>::to_owned": 1,
+        "core::panicking::panic_const::panic_const_rem_by_zero": 9,
+        "core::str::slice_error_fail": 1
+      }
+    },
+    "w6": {
+      "start": "0x19900",
+      "size": 4176,
+      "total": 33,
+      "branches": 0,
+      "calls": {
+        "<str as core::ops::index::Index<core::ops::range::Range<usize>>>::index": 1,
+        "<humantime::duration::Unit as core::str::traits::FromStr>::from_str": 1,
+        "humantime::duration::add_current": 2,
+        "<u64 as humantime::duration::OverflowOp>::mul": 17,
+        "<core::result::Result<(), humantime::duration::Error> as core::ops::try_trait::FromResidual<core::result::Result<core::convert::Infallible, humantime::duration::Error>>>::from_residual": 1,
+        "alloc::str::<impl alloc::borrow::ToOwned for str>::to_owned": 1,
+        "core::panicking::panic_const::panic_const_rem_by_zero": 9,
+        "core::str::slice_error_fail": 1
+      }
+    }
+  },
+  "fingerprints": {
+    "source.tar.gz": "08c14632357c665e737b0948eab24c858fa72d39c119d11dbde573387ef8afdb",
+    "corpus.tar.gz": "7c957683c702d2886d27f4739d0fd2ef2ef22654d5c8f8ba78042c208950b6b5",
+    "vendor.tar.gz": "638f48d40e21fd612da58a7ba70d92558cc6494864abf47aa60ea3fb32b1d463",
+    "helpers.tar.gz": "d51fcec68ed1abf03a3e445be57accc1d68390c56e214f4b0b8b3dd4cc730891",
+    "extras.tar": "713369ea6e3f3e55f30cd2f6c43acc9d2ec5f7c5a5acccb74a852f6d546a7478",
+    "top.tar.gz": "cb0e91e78e6695a962c7cca2186f00d7e620adc3f0220b5136434c3dca3b3705",
+    "holdout-audited.py": "156f9fd63036c4ec734565da78c33aaf9a5ef9336847f6556a2267527f4f74b6",
+    "sample.c": "8649a4d8710b02c76515fb3f47ea2dbd3e7823c9cd9d7ec6b13320178086122c",
+    "base/librustc_codegen_kfrc.so": "553f517ad8ff99403b5abe9b755c949dd8b3cf15be278ab93463c04122aa6f04",
+    "w6/librustc_codegen_kfrc.so": "af795fd7f8631e124e8ccdf8d4d2ab61bf1371cd25724e49f6eaddc4f1ae3c28",
+    "/tmp/w6.patch": "5475265191a0b0bfb003ff090c43274aec1f187672aca2b791f53dab82ac8c8e"
+  },
+  "executable_sha256": {
+    "holdout:base64:decode": {
+      "base": "f67b0c5fe2c67f0d8d1a35ea73da5a8f381f4ba32a26d496ec5c32ffb0f0468d",
+      "w6": "f67b0c5fe2c67f0d8d1a35ea73da5a8f381f4ba32a26d496ec5c32ffb0f0468d",
+      "llvm": "d3b8bb54a2e6b7c10b94a9554f478e7d333a802e3d82e0b958940c5e58894825"
+    },
+    "holdout:base64:encode": {
+      "base": "f67b0c5fe2c67f0d8d1a35ea73da5a8f381f4ba32a26d496ec5c32ffb0f0468d",
+      "w6": "f67b0c5fe2c67f0d8d1a35ea73da5a8f381f4ba32a26d496ec5c32ffb0f0468d",
+      "llvm": "d3b8bb54a2e6b7c10b94a9554f478e7d333a802e3d82e0b958940c5e58894825"
+    },
+    "holdout:base64:short": {
+      "base": "f67b0c5fe2c67f0d8d1a35ea73da5a8f381f4ba32a26d496ec5c32ffb0f0468d",
+      "w6": "f67b0c5fe2c67f0d8d1a35ea73da5a8f381f4ba32a26d496ec5c32ffb0f0468d",
+      "llvm": "d3b8bb54a2e6b7c10b94a9554f478e7d333a802e3d82e0b958940c5e58894825"
+    },
+    "holdout:humantime:dur-format": {
+      "base": "4fd5907e6b623818eb90bc58cdbec614a054939ed16f866a5f4c474a210ee49e",
+      "w6": "de3841cca25fb6e3d79ab9c61bc714fddc513c4ad88d7c0b31deff988585b191",
+      "llvm": "a00adaa1b6e8eb608eb69828a72fece0357afd39af925d95f786976c986326df"
+    },
+    "holdout:humantime:dur-parse": {
+      "base": "4fd5907e6b623818eb90bc58cdbec614a054939ed16f866a5f4c474a210ee49e",
+      "w6": "de3841cca25fb6e3d79ab9c61bc714fddc513c4ad88d7c0b31deff988585b191",
+      "llvm": "a00adaa1b6e8eb608eb69828a72fece0357afd39af925d95f786976c986326df"
+    },
+    "holdout:humantime:ts-format": {
+      "base": "4fd5907e6b623818eb90bc58cdbec614a054939ed16f866a5f4c474a210ee49e",
+      "w6": "de3841cca25fb6e3d79ab9c61bc714fddc513c4ad88d7c0b31deff988585b191",
+      "llvm": "a00adaa1b6e8eb608eb69828a72fece0357afd39af925d95f786976c986326df"
+    },
+    "holdout:humantime:ts-parse": {
+      "base": "4fd5907e6b623818eb90bc58cdbec614a054939ed16f866a5f4c474a210ee49e",
+      "w6": "de3841cca25fb6e3d79ab9c61bc714fddc513c4ad88d7c0b31deff988585b191",
+      "llvm": "a00adaa1b6e8eb608eb69828a72fece0357afd39af925d95f786976c986326df"
+    },
+    "holdout:regex-syntax:ast": {
+      "base": "1a49e452f984e5eb6ea7e2e079427ff4562c86f5db317d23ca741d27b09b892b",
+      "w6": "22444660f46dd0f2eb36e35fda2d167122030a035b12417d5a0140f56e1c6e2f",
+      "llvm": "638623e0dee8b032607b5bc9e638b4d6c9156bd1763f0610ba111f599cf566c9"
+    },
+    "holdout:regex-syntax:hir": {
+      "base": "1a49e452f984e5eb6ea7e2e079427ff4562c86f5db317d23ca741d27b09b892b",
+      "w6": "22444660f46dd0f2eb36e35fda2d167122030a035b12417d5a0140f56e1c6e2f",
+      "llvm": "638623e0dee8b032607b5bc9e638b4d6c9156bd1763f0610ba111f599cf566c9"
+    },
+    "holdout:regex-syntax:unicode": {
+      "base": "1a49e452f984e5eb6ea7e2e079427ff4562c86f5db317d23ca741d27b09b892b",
+      "w6": "22444660f46dd0f2eb36e35fda2d167122030a035b12417d5a0140f56e1c6e2f",
+      "llvm": "638623e0dee8b032607b5bc9e638b4d6c9156bd1763f0610ba111f599cf566c9"
+    },
+    "holdout:semver:identifier": {
+      "base": "a4b62885f8c35a94ad9fb6913dc61c4c0fa1f804c1362b1f8235eb446896d9ad",
+      "w6": "a4b62885f8c35a94ad9fb6913dc61c4c0fa1f804c1362b1f8235eb446896d9ad",
+      "llvm": "6e4f0c13a129657ebe1254f58daac227fcea152d5359c3f7733305a5c8599eae"
+    },
+    "holdout:semver:parse": {
+      "base": "a4b62885f8c35a94ad9fb6913dc61c4c0fa1f804c1362b1f8235eb446896d9ad",
+      "w6": "a4b62885f8c35a94ad9fb6913dc61c4c0fa1f804c1362b1f8235eb446896d9ad",
+      "llvm": "6e4f0c13a129657ebe1254f58daac227fcea152d5359c3f7733305a5c8599eae"
+    },
+    "holdout:semver:req": {
+      "base": "a4b62885f8c35a94ad9fb6913dc61c4c0fa1f804c1362b1f8235eb446896d9ad",
+      "w6": "a4b62885f8c35a94ad9fb6913dc61c4c0fa1f804c1362b1f8235eb446896d9ad",
+      "llvm": "6e4f0c13a129657ebe1254f58daac227fcea152d5359c3f7733305a5c8599eae"
+    },
+    "holdout:unicode-segmentation:graphemes-ascii": {
+      "base": "b49e2b31f9405e2ae13bda0f15da22518b6f8dca81754058af91e14d661265a4",
+      "w6": "b49e2b31f9405e2ae13bda0f15da22518b6f8dca81754058af91e14d661265a4",
+      "llvm": "046754d2576653f326868210e368644dd49c9667c3b1f694da74912b5c9e3ff6"
+    },
+    "holdout:unicode-segmentation:graphemes-mixed": {
+      "base": "b49e2b31f9405e2ae13bda0f15da22518b6f8dca81754058af91e14d661265a4",
+      "w6": "b49e2b31f9405e2ae13bda0f15da22518b6f8dca81754058af91e14d661265a4",
+      "llvm": "046754d2576653f326868210e368644dd49c9667c3b1f694da74912b5c9e3ff6"
+    },
+    "holdout:unicode-segmentation:graphemes-rev": {
+      "base": "b49e2b31f9405e2ae13bda0f15da22518b6f8dca81754058af91e14d661265a4",
+      "w6": "b49e2b31f9405e2ae13bda0f15da22518b6f8dca81754058af91e14d661265a4",
+      "llvm": "046754d2576653f326868210e368644dd49c9667c3b1f694da74912b5c9e3ff6"
+    },
+    "primary:adler2": {
+      "base": "351ed027310e206a7985a4c843782017c08a104f058e36245d8c96439ae40be7",
+      "w6": "351ed027310e206a7985a4c843782017c08a104f058e36245d8c96439ae40be7",
+      "llvm": "0369ae2e6774324625b24c7d87607f19a3460bfd6220d8e4662c96f210d2478d"
+    },
+    "primary:base64": {
+      "base": "998f44a0e7c38587e1a48c49364764b3a6b235e08cb41f4b068230934337bf2f",
+      "w6": "998f44a0e7c38587e1a48c49364764b3a6b235e08cb41f4b068230934337bf2f",
+      "llvm": "a293ea1a22503f96e7cc54d5302936f23f8e03da5549b2066396a461aa0042b2"
+    },
+    "primary:crc32fast": {
+      "base": "dcba3088bf2d2eaf1fa4ff34e333b42dc8461aa64d26cdab1eccbae58cc63b6d",
+      "w6": "48f3f377fab755eef26e8ee259212abd258d86fee73541c6ae276c46da39d69f",
+      "llvm": "6a5b815c0a29d38099b3f152abe55db1284d35ddd458e7c599efa3be80998690"
+    },
+    "primary:fastrand": {
+      "base": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+      "w6": "e03cfa575066b53eb7400e9f833962480f4171c08f4ae1ad6130d30bddc0588c",
+      "llvm": "e68e188e97befc45260ab19474c2f2a090f539dbe51027085a6f724376542585"
+    },
+    "primary:flate2": {
+      "base": "2ef2c05bcae0e7a5b7cc9777dda9f06032ee9940c50e4a94daf9d4ea4dda2351",
+      "w6": "9b476b3aa9145f147b9bbe8448d0b2c44e4691ee3abed5250a8302ac22ab181f",
+      "llvm": "61cc11e5a9d900f53802cc082c7adce69b8f759deaa3e9e9c3f7e9758f6f9a70"
+    },
+    "primary:hashbrown": {
+      "base": "6055f679558b02b54f2f095a47061b206e5532db5d85366cf6bbc4f6ac0f89f6",
+      "w6": "6055f679558b02b54f2f095a47061b206e5532db5d85366cf6bbc4f6ac0f89f6",
+      "llvm": "c3f15c684887f9788d47441ba6fb39a1a0ea44910c9eb9a9552631d3287e1a40"
+    },
+    "primary:httparse": {
+      "base": "79368496547703a54ec41843ff00eb83c6f855a7b13afabc3c648377493960af",
+      "w6": "79368496547703a54ec41843ff00eb83c6f855a7b13afabc3c648377493960af",
+      "llvm": "c4576330570d707952669974e4076043267957d9e0db7e68acadd8dec07f1b80"
+    },
+    "primary:itoa": {
+      "base": "f9068943a64551d3d1e046ddcf341ac2c3640f3c211179986de0dc445781b59f",
+      "w6": "f9068943a64551d3d1e046ddcf341ac2c3640f3c211179986de0dc445781b59f",
+      "llvm": "299446d580be89e7c7e0b696fd5b6adaa84c860d6313dcd3c1ccbf131627d482"
+    },
+    "primary:memchr": {
+      "base": "dcbcd83d3600c54929f524b87f053f88ffcb2fb46335777399dbdaf524ac7f52",
+      "w6": "dcbcd83d3600c54929f524b87f053f88ffcb2fb46335777399dbdaf524ac7f52",
+      "llvm": "3dd27cbe56046e44b73b03841bb4637b7af5ed5a2ddeef05c4ea0deaa85bca24"
+    },
+    "primary:percent-encoding": {
+      "base": "1ebf98ea0f80d36a006bc62d09f317a76234053f169e65dcbc384f658dbd10ae",
+      "w6": "1ebf98ea0f80d36a006bc62d09f317a76234053f169e65dcbc384f658dbd10ae",
+      "llvm": "afcde834fc9df6d073bdbf9e2927ea2427820aa6a7227a888a46f7c66af6f452"
+    },
+    "primary:ryu": {
+      "base": "31e8dc34a28c95740753ba494925d24a66eef3df01e3f1a814fb68cad53f6829",
+      "w6": "c81434d632dd335017bd831c624ec98386f5601b7348ff5bf320499172f6ef36",
+      "llvm": "a3ab9dc11fc5fa8f81ea1a131b01c7e910e0cd9c47f85d2af18e466dd298564e"
+    },
+    "primary:semver": {
+      "base": "241ea3732be0bfced28ec542701dec72fe2417bd03757caad166a785949c3fed",
+      "w6": "241ea3732be0bfced28ec542701dec72fe2417bd03757caad166a785949c3fed",
+      "llvm": "8a0bb453c8236b88121a5a374fbbcea69c15e7096f426db18e8b009a0edc535e"
+    },
+    "primary:serde_json": {
+      "base": "2a4a6df55fd1f2f29dd8ed4424ff4f57d4801fa2f365fcfe895297ed244e2c4b",
+      "w6": "3683bfe3c8b16245436f2240f07791b5b00e40bbadcfd3e1133a47f76f2f09a9",
+      "llvm": "a38d56efd964cc77d99481303bae78ea980639bc5cf8aa879254aa7c8f078fe7"
+    },
+    "primary:shlex": {
+      "base": "a10bda007f9f6796dcc411539028ee39e4e4efa0bb551a8ae565518022acba19",
+      "w6": "1fa65f562f72406a5fed4aa02629b1ea1811540e3993b047654bc94e440bc3f9",
+      "llvm": "11f5c71c1a7d116d2831c9578018ff346071e4438d98970f4937e5f513d7f687"
+    },
+    "primary:unicode-segmentation": {
+      "base": "0e6dda8b14a748f0485c1ad6edb971a14707db162e2fc6bb3165345b89b6ad58",
+      "w6": "0e6dda8b14a748f0485c1ad6edb971a14707db162e2fc6bb3165345b89b6ad58",
+      "llvm": "d3249de4041738bd3395205e82f0910802db4b098c020dbbe7b633538faeaa70"
+    }
+  }
+}

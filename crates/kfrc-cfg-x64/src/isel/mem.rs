@@ -325,6 +325,19 @@ impl<'a> IselCtx<'a> {
     }
 
     pub(super) fn lower_copy_bytes(&mut self, v: ValueId, out: &mut Vec<MInst>) {
+        if let Some(&call) = self.wide_edges.copies.get(&v) {
+            let r = self.func.inst(v);
+            let dst = ValueId(self.func.extra_slice(r.a, r.b)[0]);
+            for k in 0..self.wide_edges.calls[&call].len() {
+                let mem = self.select_mem_op(dst, (k * 8) as i32);
+                out.push(MInst::Store {
+                    mem,
+                    src: Reg::Virt(self.wide_edges.calls[&call][k]),
+                    bytes: 8,
+                });
+            }
+            return;
+        }
         let rec = self.func.inst(v);
         let slice = self.func.extra_slice(rec.a, rec.b);
         if slice.len() < 3 {

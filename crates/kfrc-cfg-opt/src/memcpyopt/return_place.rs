@@ -16,18 +16,33 @@ fn return_place(f: &Function) -> Option<(SlotId, ValueId)> {
 }
 
 pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
-    return_place(f).is_some_and(|(slot, dst)| forward_whole_return(f, slot, dst))
+    return_place(f).is_some_and(|(slot, dst)| forward_whole_return(f, slot, dst, false))
 }
 
 /// Keep a shared epilogue for inlining and aggregate simplification in S-IR.
 /// Once layout is fixed, a full-copy predecessor can return independently.
 pub(crate) fn forward_final_return(f: &mut Function) -> bool {
     return_place(f).is_some_and(|(slot, dst)| {
-        forward_whole_return(f, slot, dst) || super::return_relay::fold(f, slot, dst)
+        forward_whole_return(f, slot, dst, true) || super::return_relay::fold(f, slot, dst)
     })
 }
 
-fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {
+// A by-value ABI pair is already captured at function entry. In particular
+// the unchanged input slice on a fallback path needs no staging copy.
+fn pair_snapshot(f: &Function, value: ValueId) -> bool {
+    use kfrc_body::PassMode;
+    let r = f.inst(value);
+    match r.op {
+        Opcode::PackWords | Opcode::Const => true,
+        Opcode::Param => matches!(
+            f.abi.args.get(r.aux as usize),
+            Some(PassMode::Pair | PassMode::ScalarPair(_))
+        ),
+        _ => false,
+    }
+}
+
+fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: bool) -> bool {
     let si = slot.index();
 
     // Projected stores frequently survive ABI lowering as a FieldAddr followed
@@ -102,7 +117,10 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId) -> bool {
                     return false;
                 };
                 let off = offset(ValueId(r.a)).unwrap() + u64::from(r.aux);
-                if !(matches!(sa.size, 1 | 2 | 4 | 8)
+                // After ABI lowering a scalar pair is an SSA snapshot, just
+                // like a vector. Neither word is read from the slot at commit.
+                let pair = lowered && sa.size == 16 && pair_snapshot(f, ValueId(r.b));
+                if !(matches!(sa.size, 1 | 2 | 4 | 8) || pair
                     || f.vec_width_bits(f.ty(ValueId(r.b))).is_some()
                         && matches!(sa.size, 16 | 32 | 64))
                     || off + sa.size > u64::from(f.slots[si].size)
@@ -373,6 +391,64 @@ mod tests {
             !forward_return_stores(&mut escaped),
             "a projected scratch address escapes"
         );
+    }
+
+    #[test]
+    fn incoming_pair_can_fill_a_projected_return_field() {
+        let Fixture { mut f, build, field, .. } = sized_fixture(24);
+        let pair = f.types.intern(
+            TypeShape::Adt { name: "Pair".into() },
+            Some(SizeAlign { size: 16, align: 8 }),
+        );
+        f.abi.args.push(PassMode::Pair);
+        let input = f.add_param(pair, ValueFact::Unknown, 0);
+        f.append_inst(
+            build,
+            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, field.0, input.0),
+            pair,
+            ValueFact::Unknown,
+        );
+        let mut indirect = f.clone();
+        indirect.abi.args[1] = PassMode::Indirect;
+        assert!(!forward_final_return(&mut indirect));
+        assert!(!forward_return_stores(&mut f));
+
+        let eval = |f: &Function| {
+            let mut mem = Memory::new();
+            let p = mem.alloc(24, 8);
+            mem.write_u64(p, 0).unwrap();
+            let args = [EvalValue::Scalar(p), EvalValue::Scalar128((17 << 64) | 9)];
+            eval_function_with_memory(f, &args, &HashMap::default(), &mut mem).unwrap();
+            [0, 8, 16].map(|off| mem.read_u64(p + off).unwrap())
+        };
+        assert_eq!(eval(&f), [24, 9, 17]);
+        assert!(forward_final_return(&mut f));
+        assert_eq!(eval(&f), [24, 9, 17]);
+    }
+
+    #[test]
+    fn lowered_pair_is_committed_after_reading_the_caller() {
+        let Fixture { mut f, build, addr, field, old, n, record, .. } = fixture();
+        let pair = f.append_inst(
+            build,
+            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, old.0, n.0),
+            record,
+            ValueFact::Unknown,
+        );
+        let store = f.append_inst(
+            build,
+            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, addr.0, pair.0),
+            record,
+            ValueFact::Unknown,
+        );
+        let mut projected = f.clone();
+        projected.inst_mut(store).a = field.0;
+        assert!(!forward_final_return(&mut projected), "pair extends past return slot");
+        assert!(!forward_return_stores(&mut f));
+        let expected = run(&f);
+        assert_eq!(expected, (0x1122334455667788, 16));
+        assert!(forward_final_return(&mut f));
+        assert_eq!(run(&f), expected);
     }
 
     #[test]

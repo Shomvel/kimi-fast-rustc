@@ -175,6 +175,29 @@ impl PathFacts {
         false
     }
 
+    /// Bound a new unsigned subtraction under a dominating guard. Check the
+    /// total offset against the original base, including a shared earlier
+    /// subtraction, without changing facts on either of those definitions.
+    pub(super) fn sub_range(&self, f: &Function, lhs: ValueId, rhs: ValueId) -> Option<ValueFact> {
+        let mut offset = const_scalar_of(f, rhs)?;
+        let mut base = lhs;
+        let r = f.inst(lhs);
+        if r.op == Opcode::BinOp && !r.is_signed()
+            && matches!(decode_binop(r.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+        {
+            offset = offset.checked_add(const_scalar_of(f, ValueId(r.b))?)?;
+            base = ValueId(r.a);
+        }
+        let ValueFact::UnsignedRange { min, max } = f.fact(base) else { return None };
+        if max == u64::MAX || !self.proves_u_ge_const(f, base, offset) {
+            return None;
+        }
+        Some(ValueFact::UnsignedRange {
+            min: min.saturating_sub(offset),
+            max: max.checked_sub(offset)?,
+        })
+    }
+
     pub(super) fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
         if matches!(out.types.shape(out.ty(v)), TypeShape::Float { .. }) {
             return None;
@@ -702,8 +725,31 @@ pub(super) fn refine_path_facts_from_edge(
 }
 
 
-/// Fold loads from immutable, relocation-free `.rodata` data objects (e.g. promoted Rust
-/// `Option::None`, `Result::Err(0)`, `size_hint` constants) directly into `Const` / `PackWords`!
+/// A slice data projection through a change of slice view still addresses
+/// the original allocation. Keep the typed casts in IR; only canonicalize
+/// the memory-cache key, so the normal overlap and alias checks still apply.
+fn slice_data(f: &Function, mut v: ValueId) -> Option<ValueId> {
+    for _ in 0..6 {
+        let ty = f.ty(v);
+        let (TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. })
+            = f.types.shape(ty) else { return None };
+        if !matches!(f.types.shape(*pointee), TypeShape::Slice { .. } | TypeShape::Str)
+            || f.types.size_align(ty)?.size != 16
+        {
+            return None;
+        }
+        let r = f.inst(v);
+        match r.op {
+            Opcode::Cast if matches!(decode_cast(r.aux), CastKind::Transmute | CastKind::PtrToPtr) => {
+                v = ValueId(r.a);
+            }
+            Opcode::MakeSlice => return Some(ValueId(r.a)),
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(super) fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off: u32) -> (ValueId, u32) {
     for _ in 0..8 {
         if !addr.is_valid() || addr.index() >= out.num_insts() {
@@ -713,6 +759,10 @@ pub(super) fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off:
         match rec.op {
             Opcode::Copy => addr = ValueId(rec.a),
             Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => addr = ValueId(rec.a),
+            Opcode::Field if rec.aux == 0 => {
+                let Some(data) = slice_data(out, ValueId(rec.a)) else { break };
+                addr = data;
+            }
             Opcode::FieldAddr => {
                 if let Some(next_off) = off.checked_add(rec.aux) {
                     off = next_off;
@@ -1338,6 +1388,49 @@ pub(super) fn try_inline_mem_intrinsic_call(
             Some(ret_val(out, dst, ret_ty))
         }
         _ => None,
+    }
+}
+
+#[test]
+fn slice_view_observes_the_last_overlapping_store() {
+    use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
+    let mut t = RecordedTypes::new();
+    let byte = t.intern(TypeShape::Int { width: IntegerWidth::W8, signed: false },
+        Some(SizeAlign { size: 1, align: 1 }));
+    let word = t.intern(TypeShape::Int { width: IntegerWidth::Pointer, signed: false },
+        Some(SizeAlign { size: 8, align: 8 }));
+    let text = t.intern_shape(TypeShape::Str);
+    let bytes = t.intern_shape(TypeShape::Slice { element: byte });
+    let [ptr, slice, view] = [(byte, 8), (bytes, 16), (text, 16)].map(|(pointee, size)| {
+        t.intern(TypeShape::RawPointer { pointee, mutability: Mutability::Mut },
+            Some(SizeAlign { size, align: 8 }))
+    });
+    let mut f = Function::new("slice_view", FunctionAbi {
+        args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic: false,
+    }, byte, t);
+    let p = f.add_param(ptr, ValueFact::Unknown, 2);
+    let a = f.add_param(byte, ValueFact::Unknown, 0);
+    let b = f.add_param(byte, ValueFact::Unknown, 0);
+    let bb = f.new_block();
+    let len = crate::reducers::emit_scalar_const(&mut f, bb, 2, word);
+    let alias = AliasDomain::SHARED_UNKNOWN;
+    let store = |offset, v| InstRec::new(Opcode::Store, alias, offset, p.0, v);
+    f.append_inst(bb, store(0, a.0), byte, ValueFact::Unknown);
+    let s = f.append_inst(bb, InstRec::new(Opcode::MakeSlice, alias, 0, p.0, len.0),
+        slice, ValueFact::Unknown);
+    let cast = kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute);
+    let v = f.append_inst(bb, InstRec::new(Opcode::Cast, alias, cast, s.0, 0), view, ValueFact::Unknown);
+    let data = f.append_inst(bb, InstRec::new(Opcode::Field, alias, 0, v.0, 0), ptr, ValueFact::Unknown);
+    for (offset, expected) in [(0, 2), (1, 1)] {
+        let mut f = f.clone();
+        f.append_inst(bb, store(offset, b.0), byte, ValueFact::Unknown);
+        let value = f.append_inst(bb, InstRec::new(Opcode::Load, alias, 0, data.0, 0),
+            byte, ValueFact::Unknown);
+        f.set_term(bb, Terminator::Return(Some(value)));
+        f.analyze_cfg_and_escapes();
+        f.recompute_uses();
+        let (out, _) = fused_forward_reduce(f, None, &NoCallees, false);
+        assert_eq!(out.blocks[0].term, Terminator::Return(Some(out.param_values[expected])));
     }
 }
 

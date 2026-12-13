@@ -930,6 +930,57 @@ fn narrowing_cmp_requires_a_representable_constant() {
 }
 
 #[test]
+fn scaled_index_combines_stride_without_rescaling_the_displacement() {
+    for stride in [2, 4, 8] {
+        let (mut types, word, _, _, _, _, _, unit) = make_int_types();
+        let byte = types.intern(
+            TypeShape::Int { width: IntegerWidth::W8, signed: false },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        let ptr = types.intern(
+            TypeShape::RawPointer { pointee: byte, mutability: Mutability::Mut },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            "scaled_load",
+            FunctionAbi { args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false },
+            byte, types,
+        );
+        let base = f.add_param(ptr, ValueFact::NonNull, 0);
+        let i = f.add_param(word, ValueFact::Unknown, 0);
+        let b = f.new_block();
+        let alias = AliasDomain::SHARED_UNKNOWN;
+        for (index, value) in [(1, 42u8), (3, 89u8)] {
+            let c = f.add_const(ConstData::Scalar(value.into()));
+            let data = f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                byte, ValueFact::Const(value.into()));
+            f.append_inst(b, InstRec::new(Opcode::Store, alias, index * stride + 1, base.0, data.0),
+                unit, ValueFact::Unknown);
+        }
+        let c = f.add_const(ConstData::Scalar(1));
+        let one = f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            word, ValueFact::Const(1));
+        let twice = f.append_inst(b, InstRec::binop(BinaryOp::Shl, false, i.0, one.0), word, ValueFact::Unknown);
+        let odd = f.append_inst(b, InstRec::binop(BinaryOp::Add, false, twice.0, one.0), word, ValueFact::Unknown);
+        let addr = f.append_inst(b, InstRec::new(Opcode::IndexAddr, alias, stride, base.0, odd.0), ptr, ValueFact::Unknown);
+        let load = f.append_inst(b, InstRec::new(Opcode::Load, alias, 1, addr.0, 0), byte, ValueFact::Unknown);
+        f.blocks[b.index()].term = Terminator::Return(Some(load));
+        f.compile_tier = CompileTier::Tier2Hot;
+        f.recompute_uses();
+        let lowered = lower_to_x86_64(&lower_sir_to_lir(SirFunction::new(f)).unwrap());
+        // 16 is not an x86 scale: retain the shift for stride 8.
+        let scale = (stride * 2).min(8) as u8;
+        assert!(lowered.mfunc.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            matches!(inst, MInst::Load { mem, bytes: 1, .. }
+                if mem.disp == stride as i32 + 1 && mem.index.is_some_and(|(_, s)| s == scale))
+        }));
+        for (i, want) in [(0, 42), (1, 89), (1 << 63, 42)] {
+            assert_eq!(eval_machine(&lowered.mfunc, &[1024, i]).unwrap().0, want);
+        }
+    }
+}
+
+#[test]
 fn subword_rmw_preserves_neighbors_and_tests_see_only_the_loaded_word() {
     use kfrc_cfg::ir::{JumpTarget, RangeU32};
     for (width, bytes) in [(IntegerWidth::W8, 1), (IntegerWidth::W16, 2)] {

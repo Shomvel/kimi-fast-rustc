@@ -19,3 +19,18 @@ subject!(s32,m32,i32);
 subject!(u8s,u8m,u8);
 subject!(u16s,u16m,u16);
 subject!(u32s,u32m,u32);
+
+#[no_mangle]
+pub unsafe extern "C" fn signed_byte(p: *const Word<u8>) -> bool {
+    ((*p).1 as i8) >= -64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unsigned_word(p: *const Word<i16>) -> bool {
+    ((*p).1 as u16) < 0xc001
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn signed_word(p: *const Word<u16>) -> bool {
+    ((*p).1 as i16) <= -129
+}

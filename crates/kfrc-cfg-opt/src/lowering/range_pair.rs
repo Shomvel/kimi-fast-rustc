@@ -162,5 +162,78 @@ pub(super) fn fold(f: &mut Function) {
     }
 }
 
+// In "x < a && x < b", failure of the first comparison implies failure
+// of the second when b <= a. After copy cleanup the two miss edges may
+// carry identical values even if their original block parameters differed.
+pub(super) fn fold_nested_bounds(f: &mut Function) -> bool {
+    let mut changed = false;
+    for i in 0..f.blocks.len() {
+        let Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } = f.blocks[i].term
+        else {
+            continue;
+        };
+        let outer = f.inst(cond);
+        if outer.op != Opcode::BinOp
+            || outer.is_signed()
+            || then_target.args.len != 0
+            || !matches!(decode_binop(outer.aux), BinaryOp::Lt | BinaryOp::Le)
+        {
+            continue;
+        }
+        let mid = &f.blocks[then_target.block.index()];
+        let Terminator::Branch {
+            cond: test,
+            else_target: miss,
+            ..
+        } = mid.term
+        else {
+            continue;
+        };
+        let inner = f.inst(test);
+        if inner.op != Opcode::BinOp
+            || inner.is_signed()
+            || inner.aux != outer.aux
+            || inner.a != outer.a
+            || then_target.block.index() == i
+            || miss.block != else_target.block
+            || f.edge_arg_slice(miss.args) != f.edge_arg_slice(else_target.args)
+            || mid.is_feature_guard
+            || f.blocks[i].is_feature_guard
+            || mid.required_features != f.blocks[i].required_features
+            || mid.insts.iter().any(|&v| {
+                let r = f.inst(v);
+                !r.is_dead() && (r.is_pinned() || (v != test && r.op != Opcode::Const))
+            })
+        {
+            continue;
+        }
+        let ty = f.ty(ValueId(outer.a));
+        let TypeShape::Int {
+            width,
+            signed: false,
+        } = f.types.shape(ty)
+        else {
+            continue;
+        };
+        let bits = width.bits(64);
+        let (a, b) = (ValueId(outer.b), ValueId(inner.b));
+        if bits > 64 || f.ty(a) != ty || f.ty(b) != ty {
+            continue;
+        }
+        if let (Some(x), Some(y)) = (const_scalar_of(f, a), const_scalar_of(f, b))
+            && y <= x
+            && (bits == 64 || x < 1u64 << bits)
+        {
+            f.set_term(BlockId(i as u32), Terminator::Goto(then_target));
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,4 @@
 use super::*;
-use kfrc_cfg_ir::ir::SlotId;
 
 /// Color non-overlapping local `StackSlot` lifetimes into shared `[rbp - off]` frame intervals!
 /// Shrinks multi-temporary frames (e.g. sequential `?` error slots in parsers) by 4x-8x,
@@ -376,14 +375,11 @@ pub(super) fn assign_colored_slot_offsets(
 
     // Each placed entry: (rpo_min, rpo_max, optional verified single-block (blk, start_rank, end_rank), lo, hi).
     let mut placed: Vec<(usize, usize, Option<(u32, u32, u32)>, u32, u32)> = Vec::new();
-    // L48: Skip explicitly retired slots, while keeping live addressable ZST slots
-    // (size == 0, e.g. `#[repr(align(64))] struct Zst;`) so their stack address is
-    // non-null and satisfies their full alignment requirement!
+    // Only SlotAddr can reference this storage. In particular, forwarding an
+    // indirect return leaves the declaration for ABI metadata, but all writes
+    // now use the caller's pointer. Addressable ZSTs still need full alignment.
     let mut order: Vec<usize> = (0..n_slots)
-        .filter(|&si| {
-            !func.is_slot_retired(SlotId(si as u32))
-                && (func.slots[si].size > 0 || slot_has_addr[si])
-        })
+        .filter(|&si| slot_has_addr[si])
         .collect();
     order.sort_by_key(|&si| {
         let span = if slot_escaped[si]
@@ -460,18 +456,6 @@ pub(super) fn assign_colored_slot_offsets(
         prioritize_locals(func, slot_offsets, &access_count, *local_frame_bytes, max_local_slot_align);
     }
 
-    // Zero-sized slots are skipped above; never leave them at `[rbp + 0]` (saved `%rbp`).
-    let mut used_zst = false;
-    let zst_off = -((*local_frame_bytes).max(8) as i32);
-    for off in slot_offsets.iter_mut() {
-        if *off == 0 {
-            *off = zst_off;
-            used_zst = true;
-        }
-    }
-    if used_zst {
-        *local_frame_bytes = (*local_frame_bytes).max(8);
-    }
     max_local_slot_align
 }
 
@@ -785,6 +769,63 @@ pub(super) fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
 mod tests {
     use super::*;
     use kfrc_body::{RecordedTypes, SizeAlign};
+
+    #[test]
+    fn forwarded_return_needs_no_local_frame_but_addressable_zst_does() {
+        use kfrc_cfg_ir::{
+            alias::AliasDomain,
+            ir::{InstRec, StackSlotDecl},
+        };
+        let mut types = RecordedTypes::new();
+        let unit = types.intern_shape(TypeShape::Unit);
+        let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: unit });
+        let mut f = Function::new(
+            "forwarded",
+            FunctionAbi {
+                args: vec![],
+                ret: PassMode::Ignore,
+                c_variadic: false,
+            },
+            unit,
+            types,
+        );
+        let entry = f.new_block();
+        f.add_slot(StackSlotDecl {
+            size: 128,
+            align: 16,
+            ty: unit,
+            alias: AliasDomain::local(0),
+            is_indirect_ret: true,
+        });
+        let mut offsets = Vec::new();
+        let mut bytes = 0;
+        assert_eq!(
+            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes),
+            8
+        );
+        assert_eq!(bytes, 0);
+
+        let dom = AliasDomain::local(1);
+        let slot = f.add_slot(StackSlotDecl {
+            size: 0,
+            align: 64,
+            ty: unit,
+            alias: dom,
+            is_indirect_ret: false,
+        });
+        f.append_inst(
+            entry,
+            InstRec::new(Opcode::SlotAddr, dom, slot.0, 0, 0),
+            ptr,
+            ValueFact::NonNull,
+        );
+        assert_eq!(
+            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes),
+            64
+        );
+        assert_eq!(bytes, 64);
+        assert_eq!(offsets[1], -64);
+    }
 
     #[test]
     fn density_packing_keeps_overlapping_colored_slots_together() {
