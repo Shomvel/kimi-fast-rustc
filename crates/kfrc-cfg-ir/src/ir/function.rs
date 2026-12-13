@@ -1764,6 +1764,33 @@ impl Function {
         }
     }
 
+    /// True if `ty` is proven `Unpin` (via `RecordedTypes::is_unpin` or structural primitives).
+    /// Required before assigning `AliasDomain::Unique` to `&mut T` or `Box<T>` (Rust `noalias`
+    /// is unsound for `!Unpin` self-referential types such as `Pin<&mut Generator>`).
+    pub fn is_type_guaranteed_unpin(&self, ty: TyId) -> bool {
+        if self.types.is_unpin(ty) {
+            return true;
+        }
+        match self.types.shape(ty) {
+            TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::Int { .. }
+            | TypeShape::Float { .. }
+            | TypeShape::Unit
+            | TypeShape::Never
+            | TypeShape::Str
+            | TypeShape::FunctionItem { .. }
+            | TypeShape::Reference { .. }
+            | TypeShape::RawPointer { .. }
+            | TypeShape::PlaceAddress { .. } => true,
+            TypeShape::Array { element, .. }
+            | TypeShape::Slice { element }
+            | TypeShape::Simd { element, .. } => self.is_type_guaranteed_unpin(*element),
+            TypeShape::Tuple(elems) => elems.iter().all(|&e| self.is_type_guaranteed_unpin(e)),
+            _ => false,
+        }
+    }
+
     pub fn mark_term_escapes(&self, bb: BlockId, esc: &mut EscapeState) {
         let term = &self.blocks[bb.index()].term;
         term.for_each_target(|t| {

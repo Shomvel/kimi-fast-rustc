@@ -15,6 +15,7 @@ pub(super) struct CachedTyRecord<'tcx> {
     pub(super) layout: Option<SizeAlign>,
     pub(super) scalar_validity: Option<kfrc_body::ScalarValidity>,
     pub(super) is_freeze: bool,
+    pub(super) is_unpin: bool,
     pub(super) field_permissions: Option<Vec<kfrc_body::FieldPerm>>,
     pub(super) is_ordering: bool,
     pub(super) result_err: Option<u32>,
@@ -42,6 +43,7 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         align: l.align.abi.bytes(),
     });
     let is_freeze = ty.is_freeze(tcx, typing_env);
+    let is_unpin = ty.is_unpin(tcx, typing_env);
     let field_permissions = match ty.kind() {
         ty::Adt(def, args) if def.is_struct() => {
             let perms: Vec<kfrc_body::FieldPerm> = def
@@ -242,6 +244,7 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         layout,
         scalar_validity,
         is_freeze,
+        is_unpin,
         field_permissions,
         is_ordering,
         result_err,
@@ -351,6 +354,9 @@ impl<'tcx> Converter<'tcx> {
         }
         if rec.is_freeze {
             self.builder.types().record_freeze(id);
+        }
+        if rec.is_unpin {
+            self.builder.types().record_unpin(id);
         }
         if let Some(perms) = rec.field_permissions {
             self.builder.types().record_field_permissions(id, perms);

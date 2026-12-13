@@ -821,11 +821,17 @@ fn assign_param_alias(
     match func.types.shape(ty) {
         TypeShape::Reference {
             mutability: Mutability::Mut,
-            ..
+            pointee,
         } => {
-            let id = *unique_counter;
-            *unique_counter += 1;
-            AliasDomain::unique(id)
+            // Only assign Unique if the pointee is proven Unpin (mirrors rustc's `noalias`
+            // rule: `&mut T` where `T: !Unpin` may alias self-referential pointers).
+            if func.is_type_guaranteed_unpin(*pointee) {
+                let id = *unique_counter;
+                *unique_counter += 1;
+                AliasDomain::unique(id)
+            } else {
+                AliasDomain::SHARED_UNKNOWN
+            }
         }
         TypeShape::Reference {
             mutability: Mutability::Not,
