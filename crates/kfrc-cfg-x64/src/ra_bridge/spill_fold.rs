@@ -48,13 +48,8 @@ fn consumer(inst: &MInst, tmp: Reg, mem: MemOp, dead_after: bool) -> Option<MIns
                 bytes: if is_32 { 4 } else { 8 },
             })
         }
-        MInst::TestRI { lhs, imm, is_32 } if lhs == tmp && dead_after => {
-            Some(MInst::TestMI {
-                mem,
-                imm,
-                bytes: if is_32 { 4 } else { 8 },
-            })
-        }
+        // Keep `TestRI` unfused from reloads: `test reg, imm` + `jcc` macro-fuses on x86-64
+        // while `test mem, imm` + `jcc` does not.
         _ => None,
     }
 }
@@ -244,8 +239,8 @@ mod tests {
             ret_xmms: vec![],
         };
 
-        // 1. TestRI -> TestMI
-        let mut insts = vec![
+        // 1. TestRI stays unfused to preserve `test reg, imm + jcc` macro-fusion on x86-64.
+        let test_seq = vec![
             reload.clone(),
             MInst::TestRI {
                 lhs: tmp,
@@ -254,11 +249,9 @@ mod tests {
             },
             ret_rax.clone(),
         ];
+        let mut insts = test_seq.clone();
         fold_reloads(&mut insts, &[0]);
-        assert!(matches!(
-            insts[..],
-            [MInst::TestMI { imm: 0x1f, bytes: 4, .. }, MInst::Ret { .. }]
-        ));
+        assert_eq!(insts, test_seq);
 
         // 2. Commutative AluRR (dst == rhs && lhs == tmp) across 1 pure Mov
         let mut insts = vec![
