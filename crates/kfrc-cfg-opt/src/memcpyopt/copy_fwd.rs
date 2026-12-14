@@ -201,21 +201,6 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         write_may_clobber_read(w1, dom, global_esc) || write_may_clobber_read(w2, dom, global_esc)
     };
 
-    let is_pure_alloc_call = |f: &Function, rec: InstRec| -> bool {
-        if !enable_dom_fwd || rec.op != Opcode::Call {
-            return false;
-        }
-        let Some(callee) = f.callees.get(rec.aux as usize) else {
-            return false;
-        };
-        let sym = callee.symbol.as_str();
-        sym == "__rust_alloc"
-            || sym == "__rust_alloc_zeroed"
-            || sym == "malloc"
-            || sym == "calloc"
-            || sym.contains("exchange_malloc")
-    };
-
     // C5: Track all source slots whose lifetimes are extended by forwarding so we erase any
     // stale `StorageDead(src_slot)` across the function once after the per-block sweep.
     let mut extended_src_slots: HashSet<SlotId> = HashSet::default();
@@ -556,8 +541,10 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                     if matches!(rec.op, Opcode::HeapFree | Opcode::Opaque) {
                         active.clear();
                         last_full_write.clear();
-                    } else if matches!(rec.op, Opcode::HeapAlloc) || is_pure_alloc_call(func, rec) {
-                        // Pure allocator calls (`HeapAlloc` / `exchange_malloc` / `__rust_alloc`)
+                    } else if matches!(rec.op, Opcode::HeapAlloc)
+                        || (enable_dom_fwd && crate::is_allocation(func, v))
+                    {
+                        // Recognized allocation operations
                         // allocate fresh heap memory and never mutate local stack slots (unless
                         // a slot address was explicitly passed as a call operand).
                         let mut arg_slots: Vec<SlotId> = Vec::new();

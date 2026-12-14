@@ -168,6 +168,8 @@ pub struct CalleeHints {
     pub noreturn: bool,
     /// Call target carries `#[cold]` in Rust source / std metadata.
     pub cold: bool,
+    /// Compiler-recognized three-argument Rust deallocation shim.
+    pub deallocator: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1202,10 +1204,11 @@ impl BodyBuilder {
     }
 
     pub fn record_callee_hints(&mut self, symbol: String, hints: CalleeHints) {
-        if hints.noreturn || hints.cold {
+        if hints.noreturn || hints.cold || hints.deallocator {
             let entry = self.body.callee_hints.entry(symbol).or_default();
             entry.noreturn |= hints.noreturn;
             entry.cold |= hints.cold;
+            entry.deallocator |= hints.deallocator;
         }
     }
 

@@ -239,6 +239,54 @@ struct CachedMemVal {
     domain: AliasDomain,
 }
 
+/// A read-only call can still capture arguments. Conversely, a nocapture
+/// callee can overwrite them. Treat both effects independently, even after
+/// inlining (where the cloned instructions have already tracked escapes).
+fn apply_call_effects(
+    out: &Function,
+    args: impl Iterator<Item = ValueId>,
+    cache: &mut HashMap<MemLocKey, CachedMemVal>,
+    escape: &mut EscapeState,
+    no_write: bool,
+    nocapture: Option<u64>,
+    wide_ret: bool,
+) {
+    if no_write && nocapture.is_none() {
+        return;
+    }
+    let ipa = !PassEnv::get().is_disabled("ipa_fnattr");
+    let mut writers = Vec::new();
+    for (i, arg) in args.enumerate() {
+        let domain = out.value_ptr_alias(arg);
+        if domain.is_none() {
+            continue;
+        }
+        let frozen = ipa && out.is_freeze_shared_ref_val(arg);
+        if !no_write && !frozen && !cache.is_empty() {
+            writers.push(domain);
+        }
+        // Wide returns store the result locally; the sret pointer is never passed.
+        if let Some(mask) = nocapture
+            && !(wide_ret && i == 0)
+            && (i >= 64 || mask & (1 << i) == 0)
+        {
+            if frozen {
+                escape.mark_ro_escaped(domain);
+            } else {
+                escape.mark_escaped(domain);
+            }
+        }
+    }
+    if !no_write {
+        cache.retain(|_, cached| {
+            !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *escape)
+                && !writers
+                    .iter()
+                    .any(|&w| write_may_clobber_read(w, cached.domain, *escape))
+        });
+    }
+}
+
 /// Run one double-buffered Turboshaft-style fused forward pass (consuming `input` by value
 /// so `TypeTable`, `slots`, `symbols`, and `data_objects` are moved into `out` with zero cloning!).
 pub fn fused_forward_reduce(
@@ -602,7 +650,9 @@ fn fused_forward_reduce_impl(
             //    (e.g. `hashbrown` key-equality) inline in the VERY SAME pass!
             let direct_callee_sym: Option<(String, Vec<ValueId>)> = if !enable_inline {
                 None
-            } else if rec.op == Opcode::Call {
+            } else if rec.op == Opcode::Call
+                && input.callees[rec.aux as usize].atomic_kind.is_none()
+            {
                 let sym = input.callees[rec.aux as usize].symbol.clone();
                 let args = input
                     .extra_slice(rec.a, rec.b)
@@ -781,25 +831,15 @@ fn fused_forward_reduce_impl(
                     if gvn_by_block.len() < out.blocks.len() {
                         gvn_by_block.resize_with(out.blocks.len(), HashMap::default);
                     }
-                    if summary.may_write_memory {
-                        mem_cache.retain(|_, cached| {
-                            cached.domain.is_frozen_or_const()
-                                || (!cached.domain.is_escaped(cur_escape)
-                                    && (cached.domain.is_local()
-                                        || cached.domain.unique_index().is_some())
-                                    && !args
-                                        .iter()
-                                        .any(|&a| out.value_ptr_alias(a) == cached.domain))
-                        });
-                    } else {
-                        mem_cache.retain(|_, cached| {
-                            !write_may_clobber_read(
-                                AliasDomain::SHARED_UNKNOWN,
-                                cached.domain,
-                                cur_escape,
-                            )
-                        });
-                    }
+                    apply_call_effects(
+                        &out,
+                        args.iter().copied(),
+                        &mut mem_cache,
+                        &mut cur_escape,
+                        summary.no_write,
+                        None,
+                        false,
+                    );
                     val_map[old_v.index()] = ret_val;
                     if rec.op == Opcode::CallIndirect {
                         stats.calls_devirtualized += 1;

@@ -467,7 +467,6 @@ impl<'tcx> Converter<'tcx> {
             }
             self.maybe_record_heap_alloc_decl(
                 instance,
-                symbol,
                 *destination,
                 &mir.local_decls,
                 converted.len(),
@@ -520,7 +519,6 @@ impl<'tcx> Converter<'tcx> {
     fn maybe_record_heap_alloc_decl(
         &mut self,
         callee_inst: Instance<'tcx>,
-        symbol: &str,
         destination: mir::Place<'tcx>,
         local_decls: &mir::LocalDecls<'tcx>,
         arg_count: usize,
@@ -531,12 +529,11 @@ impl<'tcx> Converter<'tcx> {
         }
         let is_exchange_malloc = self
             .tcx
-            .is_lang_item(callee_inst.def_id(), rustc_hir::LangItem::ExchangeMalloc)
-            || symbol.ends_with("exchange_malloc");
-        let is_std_alloc = symbol == "__rust_alloc"
-            || (symbol.contains("___rustc") && symbol.ends_with("12___rust_alloc"));
-        let is_std_alloc_zeroed = symbol == "__rust_alloc_zeroed"
-            || (symbol.contains("___rustc") && symbol.ends_with("19___rust_alloc_zeroed"));
+            .is_lang_item(callee_inst.def_id(), rustc_hir::LangItem::ExchangeMalloc);
+        use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Attr;
+        let flags = self.tcx.codegen_fn_attrs(callee_inst.def_id()).flags;
+        let is_std_alloc = flags.contains(Attr::ALLOCATOR);
+        let is_std_alloc_zeroed = flags.contains(Attr::ALLOCATOR_ZEROED);
         if !is_exchange_malloc && !is_std_alloc && !is_std_alloc_zeroed {
             return;
         }

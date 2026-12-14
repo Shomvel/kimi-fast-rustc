@@ -53,24 +53,6 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("alloc_inplace_subcopy");
     let max_subcopies: usize = if allow_alloc_subcopy { 2 } else { 1 };
 
-    let is_pure_alloc_op = |f: &Function, rec: InstRec| -> bool {
-        if rec.op == Opcode::HeapAlloc {
-            return true;
-        }
-        if rec.op != Opcode::Call {
-            return false;
-        }
-        let Some(callee) = f.callees.get(rec.aux as usize) else {
-            return false;
-        };
-        let sym = callee.symbol.as_str();
-        sym == "__rust_alloc"
-            || sym == "__rust_alloc_zeroed"
-            || sym == "malloc"
-            || sym == "calloc"
-            || sym.contains("exchange_malloc")
-    };
-
     let trace_alloc_root = |f: &Function, mut v: ValueId| -> Option<ValueId> {
         for _ in 0..8 {
             if !v.is_valid() || v.index() >= f.num_insts() {
@@ -87,7 +69,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                 {
                     v = ValueId(r.a);
                 }
-                _ if is_pure_alloc_op(f, r) => return Some(v),
+                _ if crate::is_allocation(f, v) => return Some(v),
                 _ => return None,
             }
         }
@@ -486,8 +468,10 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                                 }
                             }
                             Opcode::HeapAlloc => {}
-                            Opcode::Call if allow_alloc_subcopy && is_pure_alloc_op(func, mr) => {
-                                // Pure allocator call (`__rust_alloc`/`exchange_malloc`) cannot
+                            Opcode::Call
+                                if allow_alloc_subcopy && crate::is_allocation(func, mid_v) =>
+                            {
+                                // A recognized allocator call cannot
                                 // mutate `sc.src` unless `src_slot` was passed as an operand.
                                 if let Some((ss_id, _)) = src_slot {
                                     let mut passed = false;

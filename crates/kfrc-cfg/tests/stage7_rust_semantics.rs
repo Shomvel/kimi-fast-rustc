@@ -1119,6 +1119,21 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
         build_function(&bb.finish()).expect("build_function must succeed")
     };
 
+    // A matching ABI and a suggestive suffix are not allocator metadata.
+    let other = build_alloc_fn("user_exchange_malloc", 64, false);
+    assert!(
+        other
+            .callees
+            .iter()
+            .any(|c| c.symbol == "user_exchange_malloc")
+    );
+    assert!(
+        !other
+            .insts()
+            .iter()
+            .any(|r| !r.is_dead() && r.op == Opcode::HeapAlloc)
+    );
+
     // Case 1: Small 64B `__rust_alloc` + `__rust_dealloc` -> recognized as HeapAlloc & promoted to StackSlot!
     let f_small = build_alloc_fn("__rust_alloc", 64, false);
     assert!(
@@ -1259,6 +1274,7 @@ fn returning_cold_calls_discount_work_without_changing_control_flow() {
             kfrc_body::CalleeHints {
                 noreturn: false,
                 cold: cold_target,
+                ..Default::default()
             },
         );
         body.finish_block(

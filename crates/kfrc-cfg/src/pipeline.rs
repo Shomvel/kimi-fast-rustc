@@ -896,7 +896,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                             &provider,
                             OptConfig::pre_inline_fast(),
                         );
-                        let new_sum = FunctionSummary::compute(&opt_f);
+                        let new_sum =
+                            FunctionSummary::compute_with_callees(&opt_f, |s| snap_sums.get(s));
                         // Preparing a wrapper should expose simplifications, not
                         // publish an expanded call chain with a much larger frame
                         // before its caller's arguments and budget are available.

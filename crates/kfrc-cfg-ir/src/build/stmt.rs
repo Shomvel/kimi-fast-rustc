@@ -470,18 +470,14 @@ impl<'a> BlockLowerCtx<'a> {
                             // preserving fallible `ValueFact::Unknown`, zeroed flag `aux = 1`,
                             // and all 3 `__rust_dealloc(ptr, size, align)` arguments!
                             let frontend_decl = self.body.call_heap_alloc(self.src_bb);
-                            let is_std_alloc = symbol == "__rust_alloc"
-                                || (symbol.contains("___rustc")
-                                    && symbol.ends_with("12___rust_alloc"));
-                            let is_std_alloc_zeroed = symbol == "__rust_alloc_zeroed"
-                                || (symbol.contains("___rustc")
-                                    && symbol.ends_with("19___rust_alloc_zeroed"));
-                            let is_exchange_malloc = symbol.ends_with("exchange_malloc");
+                            // Only the frontend can identify lang items and mangled shims.
+                            let is_std_alloc_zeroed = symbol == "__rust_alloc_zeroed";
                             if (frontend_decl.is_some()
-                                || is_std_alloc
-                                || is_std_alloc_zeroed
-                                || is_exchange_malloc)
+                                || symbol == "__rust_alloc"
+                                || is_std_alloc_zeroed)
                                 && args.len() == 2
+                                && !abi.c_variadic
+                                && abi.args == [PassMode::Direct; 2]
                                 && abi.ret == PassMode::Direct
                             {
                                 let sz = self.lower_operand(&args[0])?;
@@ -499,16 +495,10 @@ impl<'a> BlockLowerCtx<'a> {
                                     d.alloc_sym = sym_id;
                                     d
                                 } else {
-                                    let is_zeroed = is_std_alloc_zeroed;
-                                    let kind = if is_exchange_malloc {
-                                        crate::ir::HeapAllocKind::BoxedObject
-                                    } else {
-                                        crate::ir::HeapAllocKind::RawBytes
-                                    };
                                     crate::ir::HeapAllocDecl {
-                                        kind,
+                                        kind: crate::ir::HeapAllocKind::RawBytes,
                                         elem_ty: None,
-                                        zeroed: is_zeroed,
+                                        zeroed: is_std_alloc_zeroed,
                                         elem_needs_drop: false,
                                         elidable_std_alloc: true,
                                         alloc_sym: sym_id,
@@ -525,9 +515,16 @@ impl<'a> BlockLowerCtx<'a> {
                                 return Ok(());
                             }
                             let is_std_dealloc = symbol == "__rust_dealloc"
-                                || (symbol.contains("___rustc")
-                                    && symbol.ends_with("14___rust_dealloc"));
-                            if is_std_dealloc && args.len() == 3 {
+                                || self
+                                    .body
+                                    .callee_hints
+                                    .get(symbol)
+                                    .is_some_and(|h| h.deallocator);
+                            if is_std_dealloc
+                                && args.len() == 3
+                                && !abi.c_variadic
+                                && abi.args == [PassMode::Direct; 3]
+                            {
                                 let ptr = self.lower_operand(&args[0])?;
                                 let sz = self.lower_operand(&args[1])?;
                                 let al = self.lower_operand(&args[2])?;

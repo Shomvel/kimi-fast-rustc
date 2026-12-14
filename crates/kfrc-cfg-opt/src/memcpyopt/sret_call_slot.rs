@@ -15,23 +15,6 @@
 use super::*;
 use kfrc_cfg_ir::ir::DomTree;
 
-fn is_pure_alloc_call(func: &Function, rec: InstRec) -> bool {
-    if rec.op == Opcode::HeapAlloc {
-        return true;
-    }
-    if rec.op == Opcode::Call
-        && let Some(callee) = func.callees.get(rec.aux as usize)
-    {
-        let sym = callee.symbol.as_str();
-        return sym.contains("exchange_malloc")
-            || sym == "__rust_alloc"
-            || sym == "__rust_alloc_zeroed"
-            || sym == "malloc"
-            || sym == "calloc";
-    }
-    false
-}
-
 #[derive(Clone, Copy)]
 enum ElideDest {
     LocalSlot { sid: SlotId, off: u64 },
@@ -682,7 +665,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
                     | Opcode::CallIndirect
                     | Opcode::InlineAsm
                     | Opcode::HeapFree => {
-                        if !is_pure_alloc_call(func, mr) {
+                        if !crate::is_allocation(func, mid_v) {
                             intervening_hazard = true;
                             break;
                         }

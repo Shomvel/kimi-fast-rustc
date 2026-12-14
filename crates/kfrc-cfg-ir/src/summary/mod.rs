@@ -155,7 +155,6 @@ pub struct FunctionSummary {
     pub block_count: u32,
     pub has_loops: bool,
     pub is_pure: bool,
-    pub may_write_memory: bool,
     pub calls_external: bool,
     /// True if all calls inside this function are lightweight atomic/panic intrinsics
     /// (e.g. `core::sync::atomic::fence` / `atomic_compare_exchange`), never general sub-calls.
@@ -447,6 +446,15 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
 
 impl FunctionSummary {
     pub fn compute(func: &Function) -> Self {
+        Self::compute_with_callees(func, |_| None)
+    }
+
+    /// Publish a freshly optimized wrapper using already proven callee effects.
+    /// This does not imply purity, termination, or absence of traps.
+    pub fn compute_with_callees<'a>(
+        func: &Function,
+        lookup: impl Fn(&str) -> Option<&'a Self>,
+    ) -> Self {
         let scan = scan_local_effects_and_captures(func);
         let param_origin = &scan.param_origin;
         let mut live_insts = 0u32;
@@ -832,7 +840,10 @@ impl FunctionSummary {
         let has_fence_or_atomic = scan.has_fence_or_atomic;
         let has_general_call = scan.has_general_call;
         let is_pure = !may_write_memory && !may_trap && !calls_external;
-        let no_write = !may_write_memory && !has_fence_or_atomic && !calls_external;
+        let no_write = !scan.local_writes && !has_fence_or_atomic
+            && scan.direct_calls.iter().all(|(id, _)| {
+                lookup(&func.callees[*id].symbol).is_some_and(|s| s.no_write)
+            });
         let param_bits = if func.param_values.len() >= 64 {
             u64::MAX
         } else {
@@ -904,7 +915,6 @@ impl FunctionSummary {
             block_count: func.blocks.len() as u32,
             has_loops: func.has_loops,
             is_pure,
-            may_write_memory,
             calls_external,
             atomic_or_leaf_dispatcher: !has_general_call,
             switches_on_param,

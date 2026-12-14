@@ -3400,10 +3400,8 @@ pub(super) fn reduce_single_inst(
                     // by `allocator.rs` before `__rust_alloc`; folding it away matches LLVM's
                     // inlining of the empty `ret` and removes spurious call barriers in PEA/loops.
                     if mapped.is_empty()
-                        && (callee.symbol == "__rust_no_alloc_shim_is_unstable_v2"
-                            || callee
-                                .symbol
-                                .ends_with("___rust_no_alloc_shim_is_unstable_v2"))
+                        && callee.atomic_kind.is_none()
+                        && callee.symbol == "__rust_no_alloc_shim_is_unstable_v2"
                     {
                         stats.constants_folded += 1;
                         let cid = out.add_const(ConstData::ZeroSized);
@@ -3417,7 +3415,9 @@ pub(super) fn reduce_single_inst(
                     if let Some(s) = summary {
                         // Stage 3 ③ (Blueprint §4.1 ③ / ④): Interprocedural pure constant-return,
                         // identity passthrough, and parameter-relation `FastExitRule` call elision!
+                        // A constant on all normal exits says nothing about divergence.
                         if s.is_pure
+                            && !s.has_loops
                             && let ValueFact::Const(c) = s.return_fact
                             && out.scalar_int_info(ty).is_some()
                         {
@@ -3440,60 +3440,25 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     let ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
-                    let is_pure_alloc_sym = |sym: &str| {
-                        sym == "__rust_alloc"
-                            || sym == "__rust_alloc_zeroed"
-                            || sym == "malloc"
-                            || sym == "calloc"
-                            || sym.contains("exchange_malloc")
-                    };
                     let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
-                    let no_write = summary.is_some_and(|s| s.no_write)
-                        || (ipa_fnattr && is_pure_alloc_sym(&callee.symbol));
+                    let no_write = summary.map_or_else(
+                        || ipa_fnattr && crate::is_allocator_call(out, &callee, &mapped, ty),
+                        |s| s.no_write,
+                    );
                     let is_wide_ret = matches!(
                         callee.calling_conv,
                         kfrc_cfg_ir::ir::CallingConv::WideMultiRegReturn { .. }
                     );
-                    let mut arg_domains: Vec<AliasDomain> = Vec::new();
-                    for (ai, &arg_raw) in mapped.iter().enumerate() {
-                        let arg_v = ValueId(arg_raw);
-                        let dom = out.value_ptr_alias(arg_v);
-                        let is_ro_freeze = ipa_fnattr && out.is_freeze_shared_ref_val(arg_v);
-                        if !dom.is_none() && !is_ro_freeze {
-                            arg_domains.push(dom);
-                        }
-                        // Wave 2-A: Under `WideMultiRegReturn`, arg 0 (`sret` slot) is NEVER
-                        // passed to the callee — the caller writes the returned registers into
-                        // it locally on return, so arg 0 cannot escape through the call!
-                        if !(is_wide_ret && ai == 0)
-                            && (ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0)
-                        {
-                            if is_ro_freeze {
-                                cur_escape.mark_ro_escaped(dom);
-                            } else {
-                                cur_escape.mark_escaped(dom);
-                            }
-                        }
-                    }
+                    apply_call_effects(
+                        out,
+                        mapped.iter().copied().map(ValueId),
+                        mem_cache,
+                        cur_escape,
+                        no_write,
+                        Some(nocapture_mask),
+                        is_wide_ret,
+                    );
                     nrec.aux = out.add_callee(callee).0;
-                    // Non-atomic `no_write` callees cannot modify any caller-visible memory,
-                    // keeping `mem_cache` completely alive across pure/readonly helper calls!
-                    // Writing callees clobber `SharedUnknown` PLUS any pointer domain passed as an arg
-                    // (even if that argument is `nocapture`, the callee may still write through it!).
-                    if !no_write {
-                        mem_cache.retain(|_, cached| {
-                            if write_may_clobber_read(
-                                AliasDomain::SHARED_UNKNOWN,
-                                cached.domain,
-                                *cur_escape,
-                            ) {
-                                return false;
-                            }
-                            !arg_domains.iter().any(|&w| {
-                                write_may_clobber_read(w, cached.domain, *cur_escape)
-                            })
-                        });
-                    }
                 } else if rec.op == Opcode::CallIndirect {
                     // Lightweight devirtualization (`devirt`): if the indirect callee pointer
                     // resolved to a known static `SymbolAddr(sym)` (e.g., `hashbrown` key-equality
@@ -3512,39 +3477,15 @@ pub(super) fn reduce_single_inst(
                         });
                         let (cstart, clen) = out.push_extra(&call_args);
                         let summary = callees.get_summary(&sym_name);
-                        let ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
-                        let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
-                        let no_write = summary.is_some_and(|s| s.no_write);
-                        let mut arg_domains: Vec<AliasDomain> = Vec::new();
-                        for (ai, &arg_raw) in call_args.iter().enumerate() {
-                            let arg_v = ValueId(arg_raw);
-                            let dom = out.value_ptr_alias(arg_v);
-                            let is_ro_freeze = ipa_fnattr && out.is_freeze_shared_ref_val(arg_v);
-                            if !dom.is_none() && !is_ro_freeze {
-                                arg_domains.push(dom);
-                            }
-                            if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
-                                if is_ro_freeze {
-                                    cur_escape.mark_ro_escaped(dom);
-                                } else {
-                                    cur_escape.mark_escaped(dom);
-                                }
-                            }
-                        }
-                        if !no_write {
-                            mem_cache.retain(|_, cached| {
-                                if write_may_clobber_read(
-                                    AliasDomain::SHARED_UNKNOWN,
-                                    cached.domain,
-                                    *cur_escape,
-                                ) {
-                                    return false;
-                                }
-                                !arg_domains.iter().any(|&w| {
-                                    write_may_clobber_read(w, cached.domain, *cur_escape)
-                                })
-                            });
-                        }
+                        apply_call_effects(
+                            out,
+                            call_args.iter().copied().map(ValueId),
+                            mem_cache,
+                            cur_escape,
+                            summary.is_some_and(|s| s.no_write),
+                            Some(summary.map_or(0, |s| s.nocapture_mask)),
+                            false,
+                        );
                         stats.calls_devirtualized += 1;
                         return out.append_inst(
                             bb,

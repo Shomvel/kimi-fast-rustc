@@ -1058,3 +1058,49 @@ pub fn optimize_function_with_cha(
     stats.flags = reduced.compute_flags();
     (reduced, stats)
 }
+
+/// Known allocation operations only. Ordinary user symbols (including wrappers
+/// around the exchange_malloc lang item) require a real effect summary.
+fn is_allocation(func: &Function, v: ValueId) -> bool {
+    let rec = func.inst(v);
+    if rec.op == Opcode::HeapAlloc {
+        return true;
+    }
+    if rec.op != Opcode::Call {
+        return false;
+    }
+    let Some(callee) = func.callees.get(rec.aux as usize) else {
+        return false;
+    };
+    is_allocator_call(func, callee, func.extra_slice(rec.a, rec.b), func.ty(v))
+}
+
+fn is_allocator_call(
+    func: &Function,
+    callee: &kfrc_cfg_ir::ir::CalleeDecl,
+    args: &[u32],
+    ret: kfrc_body::TyId,
+) -> bool {
+    use kfrc_body::{PassMode, TypeShape};
+    use kfrc_cfg_ir::ir::CallingConv;
+
+    let arity = match callee.symbol.as_str() {
+        "malloc" => 1,
+        "calloc" | "__rust_alloc" | "__rust_alloc_zeroed" => 2,
+        _ => return false,
+    };
+    callee.atomic_kind.is_none()
+        && callee.calling_conv == CallingConv::SysV
+        && !callee.abi.c_variadic
+        && callee.abi.ret == PassMode::Direct
+        && matches!(func.types.shape(ret), TypeShape::RawPointer { .. })
+        && func.scalar_int_info(ret) == Some((64, false))
+        && args.len() == arity
+        && callee.abi.args.len() == arity
+        && callee.abi.args.iter().all(|m| *m == PassMode::Direct)
+        && args.iter().all(|&arg| {
+            let ty = func.ty(ValueId(arg));
+            matches!(func.types.shape(ty), TypeShape::Int { .. })
+                && func.scalar_int_info(ty) == Some((64, false))
+        })
+}
