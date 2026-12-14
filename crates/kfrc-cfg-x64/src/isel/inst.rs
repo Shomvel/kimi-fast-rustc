@@ -910,6 +910,51 @@ impl<'a> IselCtx<'a> {
                                     });
                                     true
                                 }
+                                // Wave 20 (`x64_mul_lea_3x`): Strength-reduce `*3*2^k`, `*5*2^k`,
+                                // `*9*2^k` (`6, 12, 24, 20, 40, 18, 36, 72`) to fast `lea + add/shl`.
+                                (k @ (6 | 12 | 24 | 20 | 40 | 18 | 36 | 72), false)
+                                    if !kfrc_cfg_ir::PassEnv::get()
+                                        .is_disabled("x64_mul_lea_3x") =>
+                                {
+                                    let (scale, shift): (u8, i32) = match k {
+                                        6 => (2, 1),
+                                        12 => (2, 2),
+                                        24 => (2, 3),
+                                        20 => (4, 2),
+                                        40 => (4, 3),
+                                        18 => (8, 1),
+                                        36 => (8, 2),
+                                        72 => (8, 3),
+                                        _ => unreachable!(),
+                                    };
+                                    let tmp = self.alloc_vreg();
+                                    out.push(MInst::Lea {
+                                        dst: Reg::Virt(tmp),
+                                        mem: MemOp {
+                                            base: Reg::Virt(lhs),
+                                            index: Some((Reg::Virt(lhs), scale)),
+                                            disp: 0,
+                                        },
+                                    });
+                                    if shift == 1 {
+                                        out.push(MInst::AluRR {
+                                            op: AluOp::Add,
+                                            dst: Reg::Virt(dst),
+                                            lhs: Reg::Virt(tmp),
+                                            rhs: Reg::Virt(tmp),
+                                            is_32: false,
+                                        });
+                                    } else {
+                                        out.push(MInst::AluRI {
+                                            op: AluOp::Shl,
+                                            dst: Reg::Virt(dst),
+                                            lhs: Reg::Virt(tmp),
+                                            imm: shift,
+                                            is_32: false,
+                                        });
+                                    }
+                                    true
+                                }
                                 _ => false,
                             };
                         if !lowered_lea_mul {
@@ -1268,6 +1313,42 @@ impl<'a> IselCtx<'a> {
                         lhs: Reg::Virt(base),
                         rhs: Reg::Virt(scaled),
                         is_32: false,
+                    });
+                } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_mul_lea_3x")
+                    && let Some((mul_scale, sib_scale)) = match stride {
+                        3 => Some((2u8, 1u8)),
+                        5 => Some((4, 1)),
+                        9 => Some((8, 1)),
+                        6 => Some((2, 2)),
+                        12 => Some((2, 4)),
+                        24 => Some((2, 8)),
+                        10 => Some((4, 2)),
+                        20 => Some((4, 4)),
+                        40 => Some((4, 8)),
+                        18 => Some((8, 2)),
+                        36 => Some((8, 4)),
+                        72 => Some((8, 8)),
+                        _ => None,
+                    }
+                {
+                    // Wave 20 (`x64_mul_lea_3x`): 2-cycle `lea (idx, idx, m-1), tmp; lea (base, tmp, s), dst`
+                    // instead of 4-cycle `imul + add` for 12B/24B/etc. struct indexing!
+                    let tmp = self.alloc_vreg();
+                    out.push(MInst::Lea {
+                        dst: Reg::Virt(tmp),
+                        mem: MemOp {
+                            base: Reg::Virt(idx),
+                            index: Some((Reg::Virt(idx), mul_scale)),
+                            disp: 0,
+                        },
+                    });
+                    out.push(MInst::Lea {
+                        dst: Reg::Virt(dst),
+                        mem: MemOp {
+                            base: Reg::Virt(base),
+                            index: Some((Reg::Virt(tmp), sib_scale)),
+                            disp: 0,
+                        },
                     });
                 } else {
                     let scaled = self.alloc_vreg();

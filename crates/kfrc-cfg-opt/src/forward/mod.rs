@@ -709,18 +709,29 @@ fn fused_forward_reduce_impl(
                     pruned_residual_preview: None,
                 };
                 let mut decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
+                let allow_loop_preview =
+                    !kfrc_cfg_ir::PassEnv::get().is_disabled("inline_const_prune_wide");
                 if matches!(
                     decision,
                     InlineDecision::Reject(
                         crate::policy::inline::InlineRejectReason::CostExceedsBenefit
                             | crate::policy::inline::InlineRejectReason::ColdSlowpathBarrier
                     )
-                ) && arg_const_mask != 0
-                    && let Some(pruned_res) =
-                        preview_const_pruned_residual_cost(callee_fn, &out, &args)
+                ) || (allow_loop_preview
+                    && matches!(
+                        decision,
+                        InlineDecision::Reject(
+                            crate::policy::inline::InlineRejectReason::LoopProfileDisallowed
+                        )
+                    ))
                 {
-                    site_ctx.pruned_residual_preview = Some(pruned_res);
-                    decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
+                    if arg_const_mask != 0
+                        && let Some(pruned_res) =
+                            preview_const_pruned_residual_cost(callee_fn, &out, &args)
+                    {
+                        site_ctx.pruned_residual_preview = Some(pruned_res);
+                        decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
+                    }
                 }
 
                 if inline_cfg.inline_stats {
@@ -736,18 +747,22 @@ fn fused_forward_reduce_impl(
                     net_growth,
                     ..
                 } = decision
-                    && let Some((cont_bb, ret_val)) = inline_callee_partial_eval(
-                        &mut out,
-                        cur_bb,
-                        callee_fn,
-                        &args,
-                        ty,
-                        &mut gvn,
-                        &mut cur_escape,
-                        callees,
-                        0,
-                        &mut stats,
-                    )
+                    && let Some((cont_bb, ret_val)) = {
+                        let mut ancestors = vec![out.symbol.clone()];
+                        inline_callee_partial_eval(
+                            &mut out,
+                            cur_bb,
+                            callee_fn,
+                            &args,
+                            ty,
+                            &mut gvn,
+                            &mut cur_escape,
+                            callees,
+                            0,
+                            &mut ancestors,
+                            &mut stats,
+                        )
+                    }
                 {
                     let emitted = out.insts()[before_out_len..]
                         .iter()
@@ -1466,6 +1481,8 @@ fn fused_forward_reduce_impl(
     chk(&out, "simplify_diamond");
     fold_unsigned_range_branches(&mut out, &mut stats);
     chk(&out, "fold_unsigned_range");
+    run_switchify(&mut out, &mut stats);
+    chk(&out, "switchify");
 
     // 7. Redundant & dead `BlockParam` elimination (drops unused params & identical-edge params).
     eliminate_redundant_block_params(&mut out);

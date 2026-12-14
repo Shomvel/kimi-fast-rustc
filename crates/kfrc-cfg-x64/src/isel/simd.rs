@@ -48,7 +48,11 @@ impl<'a> IselCtx<'a> {
         if let Some((load_v, mem_is_lhs)) = fused_load {
             let lrec = self.func.inst(load_v);
             let mem = self.select_mem_op(ValueId(lrec.a), lrec.aux as i32);
-            let bytes = self.func.scalar_int_info(self.func.ty(load_v)).unwrap().0 / 8;
+            let bytes = match self.func.scalar_int_info(self.func.ty(load_v)) {
+                Some((1, _)) => 1,
+                Some((bits, _)) => bits / 8,
+                None => self.func.types.size_align(self.func.ty(load_v)).unwrap().size as u8,
+            };
             if mem_is_lhs {
                 if let Some(imm) = self.const_i32(rhs_id) {
                     out.push(MInst::CmpMI { mem, imm, bytes });
@@ -61,6 +65,11 @@ impl<'a> IselCtx<'a> {
                         bytes,
                     });
                 }
+            } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_cmp_mem_zero")
+                && matches!(decode_binop(crec.aux), BinaryOp::Eq | BinaryOp::Ne)
+                && let Some(imm) = self.const_i32(lhs_id)
+            {
+                out.push(MInst::CmpMI { mem, imm, bytes });
             } else {
                 let lhs = self.vreg_of(lhs_id);
                 out.push(MInst::CmpRM {
@@ -95,18 +104,26 @@ impl<'a> IselCtx<'a> {
         &mut self,
         sel_v: ValueId,
         cmp_v: ValueId,
+        invert: bool,
         fused_load: Option<(ValueId, bool)>,
         out: &mut Vec<MInst>,
     ) {
         let srec = self.func.inst(sel_v);
         let crec = self.func.inst(cmp_v);
-        self.emit_cmp(cmp_v, fused_load, out);
-        let cc = binop_to_cc(decode_binop(crec.aux), crec.is_signed()).unwrap();
+        let base_cc = binop_to_cc(decode_binop(crec.aux), crec.is_signed()).unwrap();
+        let cc = if invert { base_cc.invert() } else { base_cc };
         let dst = self.vreg_of(sel_v);
         let t_id = ValueId(srec.a);
         let e_id = ValueId(srec.b);
-        if let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id)) {
+        let is_pair = self.val_to_vreg_hi[srec.a as usize].is_some()
+            || self.val_to_vreg_hi[srec.b as usize].is_some()
+            || self.vec_class_of_ty(self.func.ty(t_id)) == Some(RegClass::Vec128)
+            || self.vec_class_of_ty(self.func.ty(e_id)) == Some(RegClass::Vec128);
+        if !is_pair
+            && let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id))
+        {
             if tc == 1 && ec == 0 {
+                self.emit_cmp(cmp_v, fused_load, out);
                 out.push(MInst::SetCc {
                     dst: Reg::Virt(dst),
                     cc,
@@ -114,6 +131,7 @@ impl<'a> IselCtx<'a> {
                 return;
             }
             if tc == 0 && ec == 1 {
+                self.emit_cmp(cmp_v, fused_load, out);
                 out.push(MInst::SetCc {
                     dst: Reg::Virt(dst),
                     cc: cc.invert(),
@@ -121,15 +139,17 @@ impl<'a> IselCtx<'a> {
                 return;
             }
         }
-        let t = self.vreg_of(t_id);
-        let e = self.vreg_of(e_id);
-        let is_32_val = matches!(
-            self.func.scalar_int_info(self.func.ty(sel_v)),
-            Some((32, _))
-        ) || matches!(
-            self.func.scalar_int_info(self.func.ty(sel_v)),
-            Some((bits, false)) if bits <= 32
-        );
+        let t = self.ensure_gpr_vreg(t_id, out);
+        let e = self.ensure_gpr_vreg(e_id, out);
+        let is_32_val = !is_pair
+            && (matches!(
+                self.func.scalar_int_info(self.func.ty(sel_v)),
+                Some((32, _))
+            ) || matches!(
+                self.func.scalar_int_info(self.func.ty(sel_v)),
+                Some((bits, false)) if bits <= 32
+            ));
+        self.emit_cmp(cmp_v, fused_load, out);
         out.push(MInst::CMov {
             dst: Reg::Virt(dst),
             cc,
@@ -137,6 +157,23 @@ impl<'a> IselCtx<'a> {
             fallback: Reg::Virt(e),
             is_32: is_32_val,
         });
+        if is_pair {
+            let t_hi = self.ensure_gpr_hi_vreg(t_id, out);
+            let e_hi = self.ensure_gpr_hi_vreg(e_id, out);
+            let d_hi = self.val_to_vreg_hi[sel_v.index()].unwrap_or_else(|| {
+                let h = self.alloc_vreg();
+                self.val_to_vreg_hi[sel_v.index()] = Some(h);
+                h
+            });
+            self.emit_cmp(cmp_v, None, out);
+            out.push(MInst::CMov {
+                dst: Reg::Virt(d_hi),
+                cc,
+                src: Reg::Virt(t_hi),
+                fallback: Reg::Virt(e_hi),
+                is_32: false,
+            });
+        }
     }
 
     pub(super) fn is_32_alu(&self, ty: kfrc_body::TyId, alu: AluOp) -> bool {

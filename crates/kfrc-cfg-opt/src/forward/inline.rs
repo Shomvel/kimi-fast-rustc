@@ -8,7 +8,16 @@ pub(super) fn preview_const_pruned_residual_cost(
     caller: &Function,
     args: &[ValueId],
 ) -> Option<(u32, u32)> {
-    if callee.blocks.is_empty() || callee.blocks.len() > 64 || callee.num_insts() > 512 {
+    let (max_blocks, max_insts) =
+        if !kfrc_cfg_ir::PassEnv::get().is_disabled("inline_const_prune_wide") {
+            (160, 1400)
+        } else {
+            (64, 512)
+        };
+    if callee.blocks.is_empty()
+        || callee.blocks.len() > max_blocks
+        || callee.num_insts() > max_insts
+    {
         return None;
     }
     let mut const_vals: Vec<Option<u64>> = vec![None; callee.num_insts()];
@@ -215,11 +224,17 @@ pub(super) fn inline_callee_partial_eval(
     caller_escape: &mut EscapeState,
     callees: &dyn CalleeProvider,
     recurse_depth: u8,
+    ancestors: &mut Vec<String>,
     stats: &mut ForwardStats,
 ) -> Option<(BlockId, ValueId)> {
     let callee_dom = DomTree::build(callee);
     let rpo = &callee_dom.rpo;
     if rpo.is_empty() || callee.abi.c_variadic || args.len() != callee.param_values.len() {
+        return None;
+    }
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("inline_recursion_guard")
+        && ancestors.iter().any(|a| a == &callee.symbol)
+    {
         return None;
     }
 
@@ -330,6 +345,7 @@ pub(super) fn inline_callee_partial_eval(
     if rpo.len() == 1
         && let Terminator::Return(ret_opt) = &callee.blocks[rpo[0].index()].term
     {
+        ancestors.push(callee.symbol.clone());
         let mut mem_cache = HashMap::default();
         let mut esc = *caller_escape;
         let mut cur_bb = call_bb;
@@ -351,6 +367,7 @@ pub(super) fn inline_callee_partial_eval(
                     &mut esc,
                     callees,
                     recurse_depth + 1,
+                    ancestors,
                     stats,
                 )
             {
@@ -376,6 +393,7 @@ pub(super) fn inline_callee_partial_eval(
             out.mark_inst_escapes(nv, &mut esc);
             cmap[cv.index()] = nv;
         }
+        ancestors.pop();
         *caller_escape = caller_escape.merge(esc);
         let ret_val = match ret_opt {
             Some(rv) => {
@@ -388,6 +406,7 @@ pub(super) fn inline_callee_partial_eval(
     }
 
     // Multi-block partial-evaluation inlining:
+    ancestors.push(callee.symbol.clone());
     // Reachability is discovered dynamically in RPO while substituting callsite facts,
     // using dominator-scoped GVN so sibling callee branches never share non-dominating values!
     let cont_bb = out.new_block();
@@ -458,6 +477,7 @@ pub(super) fn inline_callee_partial_eval(
                         &mut esc,
                         callees,
                         recurse_depth + 1,
+                        ancestors,
                         stats,
                     )
                 {
@@ -618,6 +638,7 @@ pub(super) fn inline_callee_partial_eval(
         }
     }
 
+    ancestors.pop();
     Some((cont_bb, cont_ret_param))
 }
 
@@ -937,6 +958,7 @@ fn try_inline_tiny_leaf_call(
     esc: &mut EscapeState,
     callees: &dyn CalleeProvider,
     next_depth: u8,
+    ancestors: &mut Vec<String>,
     stats: &mut ForwardStats,
 ) -> Option<(BlockId, ValueId)> {
     let rec = callee.inst(cv);
@@ -945,6 +967,8 @@ fn try_inline_tiny_leaf_call(
         || cdecl.abi.c_variadic
         || cdecl.symbol == out.symbol
         || cdecl.symbol == callee.symbol
+        || (!kfrc_cfg_ir::PassEnv::get().is_disabled("inline_recursion_guard")
+            && ancestors.iter().any(|a| a == &cdecl.symbol))
     {
         return None;
     }
@@ -996,6 +1020,7 @@ fn try_inline_tiny_leaf_call(
         esc,
         callees,
         next_depth,
+        ancestors,
         stats,
     )?;
     stats.calls_inlined += 1;

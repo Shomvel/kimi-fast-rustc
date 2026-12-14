@@ -543,6 +543,34 @@ impl InlinePolicy {
             && summary.live_insts <= 36;
         let is_drop_glue = ctx.callee_sym.contains("drop_in_place");
         let caller_is_drop_glue = ctx.caller.symbol.contains("drop_in_place");
+        // Wave 20 (`inline_recursion_guard`): Prevent exponential/bloat inlining of:
+        // 1) Self-recursive callees (`median3_rec`, `Value::serialize`) into loops, repeated
+        //    callsites, or non-trivial bodies;
+        // 2) Compound/recursive `drop_in_place` destructors (calling nested `drop_in_place`/`::drop`)
+        //    when called from another `drop_in_place` or when large/looping, while still allowing
+        //    non-drop callers to inline small enum/struct drops (`Option`/`Ast::Literal`/`Version`)
+        //    so known-variant / inline-tag fast exits fold away to zero calls!
+        if !inline_cfg.is_disabled("inline_recursion_guard") && !is_always_inline {
+            if summary.is_self_recursive
+                && (in_loop
+                    || ctx.repeat_count > 0
+                    || summary.live_insts > 48
+                    || summary.block_count > 10
+                    || summary.has_loops)
+            {
+                return InlineDecision::Reject(InlineRejectReason::RecursionOrDepthLimit);
+            }
+            if is_drop_glue
+                && summary.calls_drop_glue
+                && ((caller_is_drop_glue
+                    && (summary.live_insts > 36 || summary.block_count > 8 || summary.has_loops))
+                    || summary.live_insts > 96
+                    || summary.block_count > 18
+                    || summary.has_loops)
+            {
+                return InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit);
+            }
+        }
         // Slice/Vec drop loops (`drop_in_place::<[T]>`) calling large/looping element destructors
         // (`drop_in_place::<T>`) must not receive hot-loop inlining amplification and clone huge
         // recursive enum drop trees into every slice destructor, while still allowing small
@@ -634,9 +662,26 @@ impl InlinePolicy {
 
         // This bound is in IR instructions (not weighted work units). Measure the
         // prospective body, including the callee replacing the call instruction.
+        let wide_prune = !inline_cfg.is_disabled("inline_const_prune_wide");
+        let sole_rebalance = !inline_cfg.is_disabled("inline_sole_rebalance");
+        let effective_live_insts = if wide_prune
+            && let Some((ph, pc)) = ctx.pruned_residual_preview
+        {
+            ph.saturating_add(pc).min(summary.live_insts)
+        } else {
+            summary.live_insts
+        };
         let merged_insts = ctx
             .projected_insts
-            .saturating_add(summary.live_insts.saturating_sub(1) as usize);
+            .saturating_add(effective_live_insts.saturating_sub(1) as usize);
+        let pruned_small_loop = wide_prune
+            && !in_cold
+            && !in_rare_arm
+            && !is_drop_glue
+            && merged_insts <= 640
+            && ctx
+                .pruned_residual_preview
+                .is_some_and(|(ph, pc)| ph <= 28 && pc <= 48);
         let bounded_simd = matches!(
             summary.loop_profile,
             LoopProfile::SingleSmallLoop {
@@ -689,10 +734,20 @@ impl InlinePolicy {
                 } else if has_devirt && body_insts <= 80 && summary.live_insts <= 200 {
                     true
                 } else if is_sole {
-                    ctx.projected_insts <= if caller_has_tf { 2400 } else { 700 }
+                    let sole_proj_cap = if caller_has_tf {
+                        2400
+                    } else if sole_rebalance && in_loop {
+                        1600
+                    } else if sole_rebalance && inherited_hot && is_hint_inline {
+                        1000
+                    } else {
+                        700
+                    };
+                    ctx.projected_insts <= sole_proj_cap
                         || (in_loop && body_insts <= 48)
                 } else if in_loop {
                     small_loop_candidate
+                        || pruned_small_loop
                         || is_simd
                         || body_insts <= 32
                         || (is_hint_inline && body_insts <= 48 && summary.live_insts <= 80)
@@ -701,8 +756,12 @@ impl InlinePolicy {
                             && body_insts <= 64
                             && summary.live_insts <= 120)
                 } else {
-                    net_growth == 0 || local_result_loop || (merged_insts <= 400 && (small_loop_candidate
-                        || (is_always_inline && (is_simd || body_insts <= 40))))
+                    net_growth == 0
+                        || local_result_loop
+                        || pruned_small_loop
+                        || (merged_insts <= 400
+                            && (small_loop_candidate
+                                || (is_always_inline && (is_simd || body_insts <= 40))))
                 }
             }
             LoopProfile::MultiOrLargeLoop | LoopProfile::CompactLoopRegion { .. } => {
@@ -711,12 +770,13 @@ impl InlinePolicy {
                 // bonus. At an actual hot loop, price its entire cloned region.
                 let compact_hot = matches!(summary.loop_profile, LoopProfile::CompactLoopRegion { .. })
                     && in_loop && !in_rare_arm && merged_insts <= 400;
+                let sole_multi_proj_cap = if sole_rebalance { 1400 } else { 700 };
                 !in_cold
                     && (compact_hot || is_fast_exit_hint
                         || (has_devirt && summary.live_insts <= 260)
                         || (is_sole
                             && ((in_loop
-                                && ctx.projected_insts <= 700
+                                && ctx.projected_insts <= sole_multi_proj_cap
                                 && summary.live_insts <= 320)
                                 || (!in_loop
                                     && ctx.projected_insts <= 100
@@ -880,11 +940,15 @@ impl InlinePolicy {
             if in_loop {
                 if caller_has_tf || (sole_monotonic && is_always_inline) {
                     2800
+                } else if sole_rebalance {
+                    2400
                 } else if sole_monotonic {
                     1600
                 } else {
                     1200
                 }
+            } else if sole_rebalance && inherited_hot && is_hint_inline {
+                1600
             } else if sole_monotonic && is_free_site {
                 if caller_has_tf { 2400 } else { 1200 }
             } else {
@@ -898,6 +962,14 @@ impl InlinePolicy {
             } else {
                 1600
             }
+        } else if sole_rebalance
+            && inherited_hot
+            && is_hint_inline
+            && !summary.has_loops
+            && !is_drop_glue
+            && summary.live_insts <= 96
+        {
+            1400
         } else {
             900
         };
@@ -1193,6 +1265,10 @@ impl InlinePolicy {
         if is_sole {
             let sole_total_cap = if caller_has_tf && (in_loop || is_hint_inline) {
                 3200
+            } else if sole_rebalance && in_loop {
+                2400
+            } else if sole_rebalance && inherited_hot && is_hint_inline {
+                2000
             } else {
                 1400
             };
@@ -1208,6 +1284,8 @@ impl InlinePolicy {
                     summary.live_insts <= 32 && summary.block_count <= 6
                 } else if caller_has_tf && is_hint_inline {
                     summary.live_insts <= 320 && summary.block_count <= 48
+                } else if sole_rebalance && inherited_hot && is_hint_inline {
+                    summary.live_insts <= 240 && summary.block_count <= 40
                 } else {
                     summary.live_insts <= 180 && summary.block_count <= 36
                 };
@@ -1247,9 +1325,14 @@ impl InlinePolicy {
                 && !summary.has_loops
                 && !inline_cfg.is_disabled("inherited_hot_budget")
             {
+                let ord_cap = if sole_rebalance && inherited_hot && is_hint_inline && !is_drop_glue {
+                    256
+                } else {
+                    192
+                };
                 (
                     ctx.ord_growth_used,
-                    inline_cfg.inline_ord_total.saturating_mul(3).min(192),
+                    inline_cfg.inline_ord_total.saturating_mul(3).min(ord_cap),
                 )
             } else {
                 (ctx.ord_growth_used, inline_cfg.inline_ord_total)
