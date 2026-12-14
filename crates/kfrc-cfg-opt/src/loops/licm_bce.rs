@@ -876,9 +876,14 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         }
 
         // Verify SSA safety:
-        // 1) No `header_live` instruction is used outside `header` (except in `exit_edge.args`).
+        // 1) Pure `header_live` instructions used outside `header` may only be used inside
+        //    `loop_blocks` (up to 4 values, lifted into `body` `BlockParam`s fed by `header` on
+        //    entry and by the cloned `latch` copy on the backedge — e.g. `slice_len` in Rust
+        //    `ChunksExact` headers). Uses outside `loop_blocks` (other than `exit_edge.args`)
+        //    are rejected.
         // 2) If any `h_params` are used outside `loop_blocks`, lift them into `exit_edge.block`
         //    `BlockParam`s (LCSSA) whenever `exit_edge.block` has `header` as sole predecessor!
+        let allow_header_uses = !kfrc_cfg_ir::PassEnv::get().is_disabled("rotate_header_uses");
         let h_inst_set: HashSet<ValueId> = header_live.iter().copied().collect();
         let h_param_set: HashSet<ValueId> = h_params.iter().copied().collect();
         let exit_sole_pred_is_header = preds[exit_edge.block.index()]
@@ -887,6 +892,7 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             .all(|&p| p == header);
         let mut ssa_safe = true;
         let mut lcssa_hps: Vec<ValueId> = Vec::new();
+        let mut body_hinsts: Vec<ValueId> = Vec::new();
         for (bi, blk) in func.blocks.iter().enumerate() {
             let bb = BlockId(bi as u32);
             if bb == header || (bi < dom.rpo_pos.len() && dom.rpo_pos[bi] == u32::MAX) {
@@ -898,7 +904,13 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
                 && dom.dominates(exit_edge.block, bb);
             let mut check_op = |op: ValueId| {
                 if h_inst_set.contains(&op) {
-                    ssa_safe = false;
+                    if allow_header_uses && in_loop {
+                        if !body_hinsts.contains(&op) {
+                            body_hinsts.push(op);
+                        }
+                    } else {
+                        ssa_safe = false;
+                    }
                 } else if !in_loop && h_param_set.contains(&op) {
                     if dom_by_exit {
                         if !lcssa_hps.contains(&op) {
@@ -916,12 +928,23 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
                 func.for_each_operand(iv, &mut check_op);
             }
             check_term_operands(func, bb, &mut check_op);
-            if !ssa_safe {
+            if !ssa_safe || body_hinsts.len() > 4 {
+                ssa_safe = false;
                 break;
             }
         }
         if !ssa_safe {
             continue;
+        }
+        // Keep `body_hinsts` in deterministic `header_live` order.
+        if body_hinsts.len() > 1 {
+            body_hinsts.retain(|v| h_inst_set.contains(v));
+            let order: Vec<ValueId> = header_live
+                .iter()
+                .copied()
+                .filter(|v| body_hinsts.contains(v))
+                .collect();
+            body_hinsts = order;
         }
         let mut exit_edge = exit_edge;
         if !lcssa_hps.is_empty() {
@@ -943,11 +966,11 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         }
 
         // Perform rotation:
-        // 1. Add cloned block parameters to `body` corresponding to `h_params` and rewrite all uses
-        //    of `h_params` inside `loop_blocks \ {header}` to `new_body_params`.
+        // 1. Add cloned block parameters to `body` corresponding to `h_params` and `body_hinsts`,
+        //    and rewrite all uses inside `loop_blocks \ {header}` to `new_body_params`.
         let mut param_remap: HashMap<ValueId, ValueId> = HashMap::default();
-        let mut new_body_params = Vec::with_capacity(h_params.len());
-        for &hp in &h_params {
+        let mut new_body_params = Vec::with_capacity(h_params.len() + body_hinsts.len());
+        for &hp in h_params.iter().chain(body_hinsts.iter()) {
             let ty = func.ty(hp);
             let nbp = func.add_block_param(body, ty);
             func.facts_mut()[nbp.index()] = func.fact(hp);
@@ -967,7 +990,10 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         func.blocks[rot_preheader.index()].loop_depth =
             func.blocks[preheader.index()].loop_depth;
         func.blocks[rot_preheader.index()].is_cold = func.blocks[header.index()].is_cold;
-        let entry_body_args = func.push_edge_args(&h_params);
+        let mut entry_args_vec = Vec::with_capacity(h_params.len() + body_hinsts.len());
+        entry_args_vec.extend_from_slice(&h_params);
+        entry_args_vec.extend_from_slice(&body_hinsts);
+        let entry_body_args = func.push_edge_args(&entry_args_vec);
         func.blocks[rot_preheader.index()].term = Terminator::Goto(JumpTarget {
             block: body,
             args: entry_body_args,
@@ -1004,7 +1030,13 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             latch_map.insert(hv, cloned);
         }
         let latch_cond = *latch_map.get(&cond).unwrap_or(&cond);
-        let latch_body_args = func.push_edge_args(&back_args_remapped);
+        let mut latch_body_args_vec =
+            Vec::with_capacity(back_args_remapped.len() + body_hinsts.len());
+        latch_body_args_vec.extend_from_slice(&back_args_remapped);
+        for &hv in &body_hinsts {
+            latch_body_args_vec.push(*latch_map.get(&hv).unwrap_or(&hv));
+        }
+        let latch_body_args = func.push_edge_args(&latch_body_args_vec);
         let latch_body_target = JumpTarget {
             block: body,
             args: latch_body_args,

@@ -21,6 +21,7 @@ mod inplace_nrvo;
 mod return_place;
 mod return_relay;
 mod slot_tag_thread;
+mod sret_call_slot;
 pub(crate) use self::return_place::forward_final_return;
 mod uninit_splat;
 mod store_merge;
@@ -62,6 +63,17 @@ impl std::ops::AddAssign for MemcpyOptStats {
 
 /// Run the `memcpyopt` suite on `func`.
 pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
+    run_memcpyopt_stage(func, true)
+}
+
+/// Run the `memcpyopt` suite on `func`.
+///
+/// `post_inline` is `false` during Stage 1 `pre_opt_fast` callee preparation (before
+/// `result_forward` and round-0 inlining), where `sret_call_slot_elision` and `run_sret_nrvo`
+/// stay off so they never destroy `producer(&mut tmp); CopyBytes(&mut arg, &tmp); Try::branch`
+/// patterns before `result_forward`, nor alter callee `sret` layouts / inline costs before
+/// Stage 2 inlining + SROA.
+pub fn run_memcpyopt_stage(func: &mut Function, post_inline: bool) -> MemcpyOptStats {
     let mut stats = MemcpyOptStats::default();
     let flags = func.compute_flags();
 
@@ -81,8 +93,13 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
             run_copy_forwarding(func, &mut stats);
             run_dead_slot_write_dse(func, &mut stats);
         }
-        run_sret_nrvo(func, &mut stats);
         run_narrow_and_inplace_copies(func, &mut stats);
+        if post_inline {
+            if sret_call_slot::run_sret_call_slot_elision(func, &mut stats) {
+                run_copy_forwarding(func, &mut stats);
+            }
+            run_sret_nrvo(func, &mut stats);
+        }
         run_dead_slot_write_dse(func, &mut stats);
     } else if !func.slots.is_empty() {
         run_dead_slot_write_dse(func, &mut stats);

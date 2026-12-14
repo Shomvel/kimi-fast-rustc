@@ -54,7 +54,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
     }
 
     let mut val_slot: Vec<Option<SlotId>> = vec![None; func.num_insts()];
+    let enable_ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
     let mut slot_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
+    let mut slot_mut_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
     for &bb in rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
@@ -88,16 +90,24 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
     };
     for block in &func.blocks {
         match &block.term {
-            Terminator::Return(Some(rv)) => mark_esc(*rv, &val_slot, &mut slot_escaped),
-            Terminator::Branch { cond, .. } => mark_esc(*cond, &val_slot, &mut slot_escaped),
+            Terminator::Return(Some(rv)) => {
+                mark_esc(*rv, &val_slot, &mut slot_escaped);
+                mark_esc(*rv, &val_slot, &mut slot_mut_escaped);
+            }
+            Terminator::Branch { cond, .. } => {
+                mark_esc(*cond, &val_slot, &mut slot_escaped);
+                mark_esc(*cond, &val_slot, &mut slot_mut_escaped);
+            }
             Terminator::Switch { discriminant, .. } => {
                 mark_esc(*discriminant, &val_slot, &mut slot_escaped);
+                mark_esc(*discriminant, &val_slot, &mut slot_mut_escaped);
             }
             _ => {}
         }
         block.term.for_each_target(|t| {
             for &a in func.edge_arg_slice(t.args) {
                 mark_esc(a, &val_slot, &mut slot_escaped);
+                mark_esc(a, &val_slot, &mut slot_mut_escaped);
             }
         });
         for &v in &block.insts {
@@ -110,15 +120,28 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                 Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {}
                 Opcode::Store => {
                     mark_esc(ValueId(rec.b), &val_slot, &mut slot_escaped);
+                    mark_esc(ValueId(rec.b), &val_slot, &mut slot_mut_escaped);
                 }
                 Opcode::CopyBytes => {
                     let args = func.extra_slice(rec.a, rec.b);
                     for &raw in args.iter().skip(2) {
                         mark_esc(ValueId(raw), &val_slot, &mut slot_escaped);
+                        mark_esc(ValueId(raw), &val_slot, &mut slot_mut_escaped);
                     }
                 }
+                Opcode::Call => {
+                    func.for_each_operand(v, |op| {
+                        mark_esc(op, &val_slot, &mut slot_escaped);
+                        if !enable_ipa_fnattr || !func.is_freeze_shared_ref_val(op) {
+                            mark_esc(op, &val_slot, &mut slot_mut_escaped);
+                        }
+                    });
+                }
                 _ => {
-                    func.for_each_operand(v, |op| mark_esc(op, &val_slot, &mut slot_escaped));
+                    func.for_each_operand(v, |op| {
+                        mark_esc(op, &val_slot, &mut slot_escaped);
+                        mark_esc(op, &val_slot, &mut slot_mut_escaped);
+                    });
                 }
             }
         }
@@ -549,6 +572,8 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             }
                             if let Some((src_sid, _)) = ac.src_slot {
                                 !arg_slots.contains(&src_sid)
+                            } else if enable_ipa_fnattr {
+                                true
                             } else {
                                 !write_may_clobber_read(
                                     AliasDomain::SHARED_UNKNOWN,
@@ -558,6 +583,11 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                             }
                         });
                     } else {
+                        let clob_esc = if enable_ipa_fnattr {
+                            &slot_mut_escaped
+                        } else {
+                            &slot_escaped
+                        };
                         active.retain(|&(mid_slot, mid_off), ac| {
                             let mid_clobbered = write_clobbers_slot(
                                 mid_slot,
@@ -567,7 +597,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                                 AliasDomain::SHARED_UNKNOWN,
                                 AliasDomain::SHARED_UNKNOWN,
                                 func,
-                                &slot_escaped,
+                                clob_esc,
                             );
                             if mid_clobbered {
                                 return false;
@@ -581,7 +611,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                                     AliasDomain::SHARED_UNKNOWN,
                                     AliasDomain::SHARED_UNKNOWN,
                                     func,
-                                    &slot_escaped,
+                                    clob_esc,
                                 )
                             } else {
                                 !write_may_clobber_read(

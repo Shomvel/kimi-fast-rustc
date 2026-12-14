@@ -31,6 +31,9 @@ pub(self) struct EncodeCtx<'a> {
     pub relocations: Vec<CodeRelocation>,
     pub label_offsets: HashMap<u32, usize>,
     pub fixups: Vec<(usize, u32, usize, bool)>,
+    /// Macro-fused `(pair_start, pair_end, target_label)` spans for hot-loop `Jcc` instructions
+    /// so `align::plan` can prevent 32-byte fetch-window straddles (Wave 7C `x64_fuse_align`).
+    pub jcc_spans: Vec<(usize, usize, u32)>,
     pub value_tables: Vec<(usize, u8, std::sync::Arc<[u8]>)>,
     pub jump_tables: Vec<(usize, Vec<u32>)>,
     pub use_long_branch: Vec<bool>,
@@ -50,6 +53,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         relocations: Vec::new(),
         label_offsets: HashMap::default(),
         fixups: Vec::new(),
+        jcc_spans: Vec::new(),
         jump_tables: Vec::new(),
         value_tables: Vec::new(),
         use_long_branch: vec![false; frame.branch_count],
@@ -65,6 +69,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         ctx.relocations.clear();
         ctx.label_offsets.clear();
         ctx.fixups.clear();
+        ctx.jcc_spans.clear();
         ctx.jump_tables.clear();
         ctx.value_tables.clear();
         ctx.branch_idx = 0;
@@ -96,8 +101,46 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 &block.insts
             };
             let flags_live = &block_flags_live[bi];
+            let track_jcc = !block.is_cold && block.loop_depth > 0;
+            let mut prev_start = ctx.bytes.len();
+            let mut prev_fusible = false;
             for (inst_idx, inst) in block_insts.iter().enumerate() {
+                let start = ctx.bytes.len();
                 emit_minst(&mut ctx, bi, block.is_cold, inst, flags_live[inst_idx]);
+                let end = ctx.bytes.len();
+                if track_jcc {
+                    if let MInst::Jcc { target, .. } = inst {
+                        let pair_start = if prev_fusible { prev_start } else { start };
+                        if end > pair_start {
+                            ctx.jcc_spans.push((pair_start, end, *target));
+                        }
+                        prev_fusible = false;
+                    } else if end > start {
+                        prev_start = start;
+                        prev_fusible = matches!(
+                            inst,
+                            MInst::CmpRR { .. }
+                                | MInst::CmpRI { .. }
+                                | MInst::CmpRM { .. }
+                                | MInst::CmpMI { .. }
+                                | MInst::TestRI { .. }
+                                | MInst::TestRM { .. }
+                                | MInst::TestMI { .. }
+                                | MInst::AluRR {
+                                    op: crate::mir::AluOp::Add
+                                        | crate::mir::AluOp::Sub
+                                        | crate::mir::AluOp::And,
+                                    ..
+                                }
+                                | MInst::AluRI {
+                                    op: crate::mir::AluOp::Add
+                                        | crate::mir::AluOp::Sub
+                                        | crate::mir::AluOp::And,
+                                    ..
+                                }
+                        );
+                    }
+                }
             }
         }
 

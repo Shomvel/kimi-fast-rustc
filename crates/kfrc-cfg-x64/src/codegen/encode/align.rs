@@ -75,13 +75,40 @@ pub(super) fn plan(
             }
         }
     }
+    let fuse_align = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
     let mut pads = vec![0; blocks.len()];
     let mut added = 0;
     for (i, off, size, limit) in headers {
         let target = if size <= 32 { 32 } else { 16 };
+        let header_lbl = blocks[i].label;
+        // Collect macro-fused `cmp/test + jcc` backedge spans belonging to this loop.
+        let backedge_span = if fuse_align && target == 16 {
+            ctx.jcc_spans
+                .iter()
+                .copied()
+                .filter(|&(ps, pe, lbl)| {
+                    lbl == header_lbl && ps >= off && pe <= off + size && pe.saturating_sub(ps) <= 15
+                })
+                .max_by_key(|&(_, pe, _)| pe)
+        } else {
+            None
+        };
         for alignment in [max_align.min(target), 16] {
-            let pad = (off + added).wrapping_neg() & (alignment - 1);
+            let mut pad = (off + added).wrapping_neg() & (alignment - 1);
             if pad <= usize::from(limit) {
+                // Wave 7C (`x64_fuse_align`): If 16-byte loop alignment places the hot backedge
+                // macro-fused `cmp/test + jcc` pair straddling a 32-byte fetch boundary, shift
+                // by +16 bytes (preserving 16-byte header alignment) so the pair stays inside
+                // one 32-byte decode/op-cache window.
+                if alignment == 16
+                    && let Some((ps, pe, _)) = backedge_span
+                {
+                    let shift = added + pad;
+                    let straddles_32 = ((ps + shift) >> 5) != ((pe - 1 + shift) >> 5);
+                    if straddles_32 && pad + 16 <= usize::from(limit) {
+                        pad += 16;
+                    }
+                }
                 pads[i] = pad as u8;
                 added += pad;
                 break;
