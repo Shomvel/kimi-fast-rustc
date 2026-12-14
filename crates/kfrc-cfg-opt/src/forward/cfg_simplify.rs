@@ -969,11 +969,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                     }
                     Opcode::Assume | Opcode::StorageDead | Opcode::Escape => {}
                     Opcode::Load => {
-                        if !allow_spec_load
-                            || block.infrequent()
-                            || load_count >= 1
-                            || pure_count >= 4
-                        {
+                        if !allow_spec_load || load_count >= 1 || pure_count >= 4 {
                             return None;
                         }
                         let ty = func.ty(v);
@@ -984,70 +980,9 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                         if !matches!(size, 1 | 2 | 4 | 8) {
                             return None;
                         }
-                        let mut cur = ValueId(rec.a);
-                        let mut off = u64::from(rec.aux);
-                        let mut spec_ok = false;
-                        for _ in 0..8 {
-                            if !cur.is_valid() || cur.index() >= func.num_insts() {
-                                break;
-                            }
-                            let pr = func.inst(cur);
-                            match pr.op {
-                                Opcode::Copy => cur = ValueId(pr.a),
-                                Opcode::Cast
-                                    if matches!(
-                                        decode_cast(pr.aux),
-                                        CastKind::PtrToPtr | CastKind::Transmute
-                                    ) =>
-                                {
-                                    cur = ValueId(pr.a);
-                                }
-                                Opcode::FieldAddr => {
-                                    let Some(next_off) = off.checked_add(u64::from(pr.aux)) else {
-                                        break;
-                                    };
-                                    off = next_off;
-                                    cur = ValueId(pr.a);
-                                }
-                                Opcode::SlotAddr => {
-                                    let sid = kfrc_cfg_ir::ir::SlotId(pr.aux);
-                                    if sid.index() < func.slots.len()
-                                        && !live_slots.contains(&sid)
-                                        && off.checked_add(size).is_some_and(|end| {
-                                            end <= u64::from(func.slots[sid.index()].size)
-                                        })
-                                        && (rec.alias.is_frozen_or_const()
-                                            || !func.slots[sid.index()]
-                                                .alias
-                                                .is_escaped(block.escape_out))
-                                    {
-                                        spec_ok = true;
-                                    }
-                                    break;
-                                }
-                                Opcode::Param => {
-                                    let pi = pr.aux as usize;
-                                    let deref_bytes =
-                                        func.deref_args.get(pi).copied().unwrap_or(0);
-                                    let race_free = rec.alias.is_frozen_or_const()
-                                        || (pi < 63
-                                            && ((func.protected_unique_mask
-                                                | func.protected_frozen_mask)
-                                                & (1u64 << pi))
-                                                != 0);
-                                    if race_free
-                                        && off
-                                            .checked_add(size)
-                                            .is_some_and(|end| end <= u64::from(deref_bytes))
-                                    {
-                                        spec_ok = true;
-                                    }
-                                    break;
-                                }
-                                _ => break,
-                            }
-                        }
-                        if !spec_ok {
+                        if !crate::semantic::SemanticQuery::new(func, &[], None)
+                            .is_race_free_speculatable_load(bb, v, &live_slots)
+                        {
                             return None;
                         }
                         let mut mrec = rec;

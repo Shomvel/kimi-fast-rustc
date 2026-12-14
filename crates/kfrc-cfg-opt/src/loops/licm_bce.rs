@@ -6,10 +6,39 @@ use super::*;
 /// 2. Coalesces straight-line runs of constant-index `BoundsCheck(Const(k_i), len)` on the same
 ///    `len` with zero intervening side effects into a single `BoundsCheck(Const(k_max), len)`
 ///    (e.g. `base64::decode_chunk_8` `chunk[0..8]`), and propagates `len >= k_max + 1` downward.
-pub(super) fn run_semantic_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) {
+pub(super) fn run_semantic_bce(
+    func: &mut Function,
+    dom: &DomTree,
+    semantic: Option<&crate::semantic::SemanticAnalysis>,
+    stats: &mut LoopOptStats,
+) {
     let mut active_lt_guards: HashSet<(ValueId, ValueId)> = HashSet::default();
     let mut active_len_min: HashMap<ValueId, u64> = HashMap::default();
     let preds = func.predecessors();
+    let sem_wiring = !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_query_wiring");
+    let owned_dr = if sem_wiring
+        && semantic.is_none_or(|s| s.dom_rel.is_none())
+        && !crate::semantic::DomRelationTable::should_skip(func)
+    {
+        let vals = semantic.map_or(&[][..], |s| s.vals.as_slice());
+        Some(crate::semantic::DomRelationTable::build_with_vals(
+            func, dom, vals,
+        ))
+    } else {
+        None
+    };
+    let sem_vals: &[crate::semantic::SemanticVal] = if sem_wiring {
+        semantic.map_or(&[][..], |s| s.vals.as_slice())
+    } else {
+        &[]
+    };
+    let dom_rel = if sem_wiring {
+        semantic
+            .and_then(|s| s.dom_rel.as_ref())
+            .or(owned_dr.as_ref())
+    } else {
+        None
+    };
     bce_dfs(
         func,
         dom,
@@ -17,6 +46,9 @@ pub(super) fn run_semantic_bce(func: &mut Function, dom: &DomTree, stats: &mut L
         BlockId(0),
         &mut active_lt_guards,
         &mut active_len_min,
+        sem_vals,
+        dom_rel,
+        sem_wiring,
         stats,
     );
 }
@@ -52,6 +84,9 @@ pub(super) fn bce_dfs(
     bb: BlockId,
     guards: &mut HashSet<(ValueId, ValueId)>,
     len_min: &mut HashMap<ValueId, u64>,
+    sem_vals: &[crate::semantic::SemanticVal],
+    dom_rel: Option<&crate::semantic::DomRelationTable>,
+    sem_wiring: bool,
     stats: &mut LoopOptStats,
 ) {
     let mut saved_len_min: Vec<(ValueId, Option<u64>)> = Vec::new();
@@ -66,78 +101,91 @@ pub(super) fn bce_dfs(
         }
     };
 
-    // Pass 1: Eliminate any BoundsCheck(idx, len) already proven by dominating guards, facts, or
-    // `len_min` lower bounds; ingest block-internal `Assume` conditions and record surviving
-    // `BoundsCheck(idx, len)` guards for downstream instructions and dominated blocks!
+    // Pass 1: Eliminate any BoundsCheck(idx, len) already proven by dominating guards,
+    // `SemanticQuery` (`DomRelationTable` + 5D `SemanticVal` + `eq_vars` + `AddUnchecked`), or
+    // `len_min` lower bounds; ingest block-internal `Assume` conditions via `BlockRelations::step_inst`
+    // and record surviving `BoundsCheck(idx, len)` guards for downstream instructions and blocks!
     let assume_dom_bce = !kfrc_cfg_ir::PassEnv::get().is_disabled("assume_dom_bce");
+    let mut local_rel = if sem_wiring {
+        dom_rel
+            .and_then(|dr| dr.entry.get(bb.index()).cloned())
+            .unwrap_or_default()
+    } else {
+        crate::semantic::BlockRelations::default()
+    };
     let mut added_local_guards: Vec<(ValueId, ValueId)> = Vec::new();
     let mut has_surviving_const_bc = false;
-    for &v in &func.blocks[bb.index()].insts {
+    let bb_insts = func.blocks[bb.index()].insts.clone();
+    for v in bb_insts {
         let rec = func.inst(v);
         if rec.is_dead() {
             continue;
         }
         if assume_dom_bce && rec.op == Opcode::Assume {
-            let cond = ValueId(rec.a);
-            if cond.is_valid() && cond.index() < func.num_insts() {
-                let crec = func.inst(cond);
-                if !crec.is_dead() && crec.op == Opcode::BinOp && !crec.is_signed() {
-                    let lhs = ValueId(crec.a);
-                    let rhs = ValueId(crec.b);
-                    let lhs_ty = func.ty(lhs);
-                    let rhs_ty = func.ty(rhs);
-                    if func.vec_width_bits(lhs_ty).is_none()
-                        && func.vec_width_bits(rhs_ty).is_none()
-                        && func.scalar_int_info(lhs_ty).is_some()
-                        && func.scalar_int_info(rhs_ty).is_some()
-                    {
-                        let lc = const_u64_of(func, lhs);
-                        let rc = const_u64_of(func, rhs);
-                        match decode_binop(crec.aux) {
-                            BinaryOp::Lt => {
-                                if guards.insert((lhs, rhs)) {
-                                    added_local_guards.push((lhs, rhs));
+            if sem_wiring {
+                local_rel.step_inst(func, sem_vals, v);
+            } else {
+                let cond = ValueId(rec.a);
+                if cond.is_valid() && cond.index() < func.num_insts() {
+                    let crec = func.inst(cond);
+                    if !crec.is_dead() && crec.op == Opcode::BinOp && !crec.is_signed() {
+                        let lhs = ValueId(crec.a);
+                        let rhs = ValueId(crec.b);
+                        let lhs_ty = func.ty(lhs);
+                        let rhs_ty = func.ty(rhs);
+                        if func.vec_width_bits(lhs_ty).is_none()
+                            && func.vec_width_bits(rhs_ty).is_none()
+                            && func.scalar_int_info(lhs_ty).is_some()
+                            && func.scalar_int_info(rhs_ty).is_some()
+                        {
+                            let lc = const_u64_of(func, lhs);
+                            let rc = const_u64_of(func, rhs);
+                            match decode_binop(crec.aux) {
+                                BinaryOp::Lt => {
+                                    if guards.insert((lhs, rhs)) {
+                                        added_local_guards.push((lhs, rhs));
+                                    }
+                                    if let Some(c) = lc {
+                                        record_len_min(
+                                            rhs,
+                                            c.saturating_add(1),
+                                            len_min,
+                                            &mut saved_len_min,
+                                        );
+                                    }
                                 }
-                                if let Some(c) = lc {
-                                    record_len_min(
-                                        rhs,
-                                        c.saturating_add(1),
-                                        len_min,
-                                        &mut saved_len_min,
-                                    );
+                                BinaryOp::Gt => {
+                                    if guards.insert((rhs, lhs)) {
+                                        added_local_guards.push((rhs, lhs));
+                                    }
+                                    if let Some(c) = rc {
+                                        record_len_min(
+                                            lhs,
+                                            c.saturating_add(1),
+                                            len_min,
+                                            &mut saved_len_min,
+                                        );
+                                    }
                                 }
+                                BinaryOp::Ge => {
+                                    if let Some(c) = rc {
+                                        record_len_min(lhs, c, len_min, &mut saved_len_min);
+                                    }
+                                }
+                                BinaryOp::Le => {
+                                    if let Some(c) = lc {
+                                        record_len_min(rhs, c, len_min, &mut saved_len_min);
+                                    }
+                                }
+                                BinaryOp::Eq => {
+                                    if let Some(c) = rc {
+                                        record_len_min(lhs, c, len_min, &mut saved_len_min);
+                                    } else if let Some(c) = lc {
+                                        record_len_min(rhs, c, len_min, &mut saved_len_min);
+                                    }
+                                }
+                                _ => {}
                             }
-                            BinaryOp::Gt => {
-                                if guards.insert((rhs, lhs)) {
-                                    added_local_guards.push((rhs, lhs));
-                                }
-                                if let Some(c) = rc {
-                                    record_len_min(
-                                        lhs,
-                                        c.saturating_add(1),
-                                        len_min,
-                                        &mut saved_len_min,
-                                    );
-                                }
-                            }
-                            BinaryOp::Ge => {
-                                if let Some(c) = rc {
-                                    record_len_min(lhs, c, len_min, &mut saved_len_min);
-                                }
-                            }
-                            BinaryOp::Le => {
-                                if let Some(c) = lc {
-                                    record_len_min(rhs, c, len_min, &mut saved_len_min);
-                                }
-                            }
-                            BinaryOp::Eq => {
-                                if let Some(c) = rc {
-                                    record_len_min(lhs, c, len_min, &mut saved_len_min);
-                                } else if let Some(c) = lc {
-                                    record_len_min(rhs, c, len_min, &mut saved_len_min);
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -152,15 +200,24 @@ pub(super) fn bce_dfs(
         let proven_by_min = upper_bound_of(func, idx)
             .zip(len_min.get(&len).copied())
             .is_some_and(|(imax, lmin)| imax < lmin);
+        let proven_by_sem = sem_wiring
+            && crate::semantic::SemanticQuery::with_block_rel(func, sem_vals, Some(&local_rel))
+                .provably_lt_u(idx, len, bb);
         let proven = guards.contains(&(idx, len))
             || proven_by_min
+            || proven_by_sem
             || proven_lt_via_facts(func, idx, len);
         if proven {
             func.inst_table.get_mut(v).mark_dead();
             stats.bounds_checks_eliminated += 1;
         } else {
-            if assume_dom_bce && guards.insert((idx, len)) {
-                added_local_guards.push((idx, len));
+            if assume_dom_bce {
+                if sem_wiring {
+                    local_rel.step_inst(func, sem_vals, v);
+                }
+                if guards.insert((idx, len)) {
+                    added_local_guards.push((idx, len));
+                }
             }
             if let Some(ic) = const_u64_of(func, idx) {
                 has_surviving_const_bc = true;
@@ -396,7 +453,9 @@ pub(super) fn bce_dfs(
                 }
             }
         }
-        bce_dfs(func, dom, preds, child, guards, len_min, stats);
+        bce_dfs(
+            func, dom, preds, child, guards, len_min, sem_vals, dom_rel, sem_wiring, stats,
+        );
         if let Some(pair) = added_lt {
             guards.remove(&pair);
         }
@@ -442,6 +501,7 @@ pub(super) fn run_alias_licm(
     func: &mut Function,
     dom: &DomTree,
     callees: &dyn CalleeProvider,
+    sem_vals: &[crate::semantic::SemanticVal],
     stats: &mut LoopOptStats,
 ) {
     let preds = func.predecessors();
@@ -720,7 +780,13 @@ pub(super) fn run_alias_licm(
                         !may_trap_pure || header_safe
                     } else if rec.op == Opcode::Load
                         && (header_safe
-                            || load_is_proven_deref_safe(func, v)
+                            || load_is_proven_deref_safe(
+                                func,
+                                lb,
+                                v,
+                                sem_vals,
+                                loop_is_read_only,
+                            )
                             || ((loop_is_read_only || rec.alias.is_frozen_or_const())
                                 && load_dom_deref(func, v)))
                     {

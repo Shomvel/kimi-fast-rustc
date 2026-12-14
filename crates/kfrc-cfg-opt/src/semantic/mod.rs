@@ -11,7 +11,58 @@ pub use dom_rel::{BlockRelations, DomRelationTable, SemanticQuery};
 pub use facts::{SemanticFacts, SemanticVal};
 
 use kfrc_body::{BinaryOp, ScalarValidity, TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{Function, Opcode, ValueId, decode_binop};
+use kfrc_cfg_ir::ir::{DomTree, Function, Opcode, ValueId, decode_binop};
+
+/// Epoch-cacheable whole-function semantic analysis bundle (`SemanticVal` lattice +
+/// lazily constructed `DomRelationTable`), consumed by mid-end passes via [`SemanticQuery`].
+#[derive(Clone, Debug)]
+pub struct SemanticAnalysis {
+    pub vals: Vec<SemanticVal>,
+    pub reachable_blocks: Vec<bool>,
+    pub dom_rel: Option<DomRelationTable>,
+    pub iterations: u32,
+}
+
+impl SemanticAnalysis {
+    /// Construct from a solved [`crate::lattice::LatticeResult`], optionally building
+    /// `DomRelationTable` (automatically skipped for trivial single-block functions).
+    pub fn from_lattice(
+        func: &Function,
+        dom: Option<&DomTree>,
+        lat: crate::lattice::LatticeResult,
+        build_dom_rel: bool,
+    ) -> Self {
+        let dom_rel = if build_dom_rel && !DomRelationTable::should_skip(func) {
+            if let Some(d) = dom {
+                Some(DomRelationTable::build_with_vals(func, d, &lat.values))
+            } else {
+                let d = DomTree::build(func);
+                Some(DomRelationTable::build_with_vals(func, &d, &lat.values))
+            }
+        } else {
+            None
+        };
+        Self {
+            vals: lat.values,
+            reachable_blocks: lat.reachable_blocks,
+            dom_rel,
+            iterations: lat.iterations,
+        }
+    }
+
+    /// Lazily populate `dom_rel` if not yet built and function is non-trivial.
+    pub fn ensure_dom_rel(&mut self, func: &Function, dom: &DomTree) {
+        if self.dom_rel.is_none() && !DomRelationTable::should_skip(func) {
+            self.dom_rel = Some(DomRelationTable::build_with_vals(func, dom, &self.vals));
+        }
+    }
+
+    /// Borrow a unified read-only [`SemanticQuery`] view over this analysis.
+    #[inline]
+    pub fn query<'a>(&'a self, func: &'a Function) -> SemanticQuery<'a> {
+        SemanticQuery::new(func, &self.vals, self.dom_rel.as_ref())
+    }
+}
 
 /// Unified boundary seeder (`TypeValiditySeeder`): derives sound Rust type validity facts
 /// for `Param`, `Load`, Rust-ABI `Call`, `ExtractWord`/`Field` (`ScalarValidity::Pair`),

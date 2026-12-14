@@ -7,29 +7,29 @@ use super::*;
 /// offset-implied bounds-check elimination (BCE) for Rust slice splits and chunked loops.
 #[derive(Clone, Default)]
 pub(super) struct PathFacts {
-    eq_const: Vec<(ValueId, u64)>,
-    /// Variable equalities `Eq(from, to)` for `eqprop` canonicalization (`from` -> dominating `to`).
-    eq_var: Vec<(ValueId, ValueId)>,
-    not_eq_const: Vec<(ValueId, u64)>,
+    /// Unified dominator-scoped relational facts (`eq_vars`, `eq_consts`, `not_eq_consts`,
+    /// `lt_u`, `assume_lt_u`, `u_ge_const`, and 5D `refined` facts).
+    pub(super) rel: crate::semantic::BlockRelations,
     known_bool: Vec<(ValueId, bool)>,
     /// Canonical true comparisons `(op, is_signed, lhs, rhs)`.
     known_cmps: Vec<(BinaryOp, bool, ValueId, ValueId)>,
-    /// Unsigned `<` pairs proved by `Opcode::Assume` or an earlier `BoundsCheck` (used for
-    /// loop-free `assume_dom_bce` in `reduce.rs` without bypassing loop `licm_bce` telemetry).
-    assume_lt_u: Vec<(ValueId, ValueId)>,
 }
 
 impl PathFacts {
     pub(super) fn known_const_of(&self, v: ValueId) -> Option<u64> {
-        self.eq_const.iter().rev().find(|&&(k, _)| k == v).map(|&(_, c)| c)
+        self.rel.known_const_of(v)
     }
 
     pub(super) fn is_not_eq_const(&self, v: ValueId, c: u64) -> bool {
-        self.not_eq_const.iter().any(|&(k, val)| k == v && val == c)
+        self.rel.is_not_eq_const(v, c)
     }
 
     pub(super) fn known_bool_of(&self, v: ValueId) -> Option<bool> {
-        self.known_bool.iter().rev().find(|&&(k, _)| k == v).map(|&(_, b)| b)
+        self.known_bool
+            .iter()
+            .rev()
+            .find(|&&(k, _)| k == v)
+            .map(|&(_, b)| b)
     }
 
     pub(super) fn subst_const(
@@ -39,21 +39,11 @@ impl PathFacts {
         v: ValueId,
         gvn: &mut HashMap<GvnKey, ValueId>,
     ) -> ValueId {
-        let mut cur = v;
-        if !self.eq_var.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
-            for _ in 0..4 {
-                if let Some(&(_, target)) = self.eq_var.iter().rev().find(|&&(k, _)| k == cur)
-                    && target.is_valid()
-                    && target.index() < out.num_insts()
-                    && !out.inst(target).is_dead()
-                    && out.ty(target) == out.ty(cur)
-                {
-                    cur = target;
-                } else {
-                    break;
-                }
-            }
-        }
+        let cur = if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
+            self.rel.canonical_var(out, v)
+        } else {
+            v
+        };
         if let Some(c) = self.known_const_of(cur) {
             let ty = out.ty(cur);
             if out.scalar_int_info(ty).is_some() {
@@ -63,44 +53,13 @@ impl PathFacts {
         cur
     }
 
-    pub(super) fn record_eq_var(&mut self, out: &Function, a: ValueId, b: ValueId) {
-        if a == b || self.eq_var.len() >= 24 || out.ty(a) != out.ty(b) {
-            return;
-        }
-        // Canonicalize the higher ValueId to the lower (earlier RPO) ValueId; both dominate the
-        // `Eq(a, b)` condition and therefore dominate every block inheriting these `PathFacts`.
-        let (from, to) = if a.0 > b.0 { (a, b) } else { (b, a) };
-        if !self.eq_var.iter().any(|&(k, _)| k == from) {
-            self.eq_var.push((from, to));
-        }
-    }
-
     pub(super) fn record_assume_true(&mut self, out: &Function, cond: ValueId) {
         self.record_true(out, cond);
-        let rec = out.inst(cond);
-        if rec.op == Opcode::BinOp && !rec.is_signed() {
-            let a = ValueId(rec.a);
-            let b = ValueId(rec.b);
-            if !matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
-                && !matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
-            {
-                match decode_binop(rec.aux) {
-                    BinaryOp::Lt if self.assume_lt_u.len() < 32 && !self.assume_lt_u.contains(&(a, b)) => {
-                        self.assume_lt_u.push((a, b));
-                    }
-                    BinaryOp::Gt if self.assume_lt_u.len() < 32 && !self.assume_lt_u.contains(&(b, a)) => {
-                        self.assume_lt_u.push((b, a));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        self.rel.ingest_true_cond_with_vals(out, &[], cond, true);
     }
 
-    pub(super) fn record_bounds_check(&mut self, _out: &Function, idx: ValueId, len: ValueId) {
-        if self.assume_lt_u.len() < 32 && !self.assume_lt_u.contains(&(idx, len)) {
-            self.assume_lt_u.push((idx, len));
-        }
+    pub(super) fn record_bounds_check(&mut self, out: &Function, idx: ValueId, len: ValueId) {
+        self.rel.record_bounds_check_with_vals(out, &[], idx, len);
         if self.known_cmps.len() < 32
             && !self
                 .known_cmps
@@ -111,22 +70,13 @@ impl PathFacts {
     }
 
     /// True if `idx <u len` is proven by an earlier dominating `Assume` or `BoundsCheck`.
-    pub(super) fn proves_u_lt_from_assume(&self, idx: ValueId, len: ValueId) -> bool {
-        self.assume_lt_u.contains(&(idx, len))
-    }
-
-    pub(super) fn record_const(&mut self, v: ValueId, c: u64) {
-        if self.eq_const.len() < 32 && !self.eq_const.iter().any(|&(k, _)| k == v) {
-            self.eq_const.push((v, c));
-        }
-    }
-
-    pub(super) fn record_not_const(&mut self, v: ValueId, c: u64) {
-        if self.not_eq_const.len() < 32
-            && !self.not_eq_const.iter().any(|&(k, val)| k == v && val == c)
-        {
-            self.not_eq_const.push((v, c));
-        }
+    pub(super) fn proves_u_lt_from_assume(
+        &self,
+        out: &Function,
+        idx: ValueId,
+        len: ValueId,
+    ) -> bool {
+        self.rel.proves_u_lt_from_assume(out, idx, len)
     }
 
     pub(super) fn record_true(&mut self, out: &Function, cond: ValueId) {
@@ -149,21 +99,7 @@ impl PathFacts {
                 op,
                 BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
             ) {
-                if op == BinaryOp::Eq {
-                    if let Some(c) = const_scalar_of(out, b) {
-                        self.record_const(a, c);
-                    } else if let Some(c) = const_scalar_of(out, a) {
-                        self.record_const(b, c);
-                    } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
-                        self.record_eq_var(out, a, b);
-                    }
-                } else if op == BinaryOp::Ne {
-                    if let Some(c) = const_scalar_of(out, b) {
-                        self.record_not_const(a, c);
-                    } else if let Some(c) = const_scalar_of(out, a) {
-                        self.record_not_const(b, c);
-                    }
-                }
+                self.rel.ingest_true_cond_with_vals(out, &[], cond, false);
                 if self.known_cmps.len() < 32 {
                     self.known_cmps.push((op, signed, a, b));
                 }
@@ -188,21 +124,7 @@ impl PathFacts {
             }
             let signed = rec.is_signed();
             if let Some(neg_op) = invert_cmp_op(op) {
-                if neg_op == BinaryOp::Eq {
-                    if let Some(c) = const_scalar_of(out, b) {
-                        self.record_const(a, c);
-                    } else if let Some(c) = const_scalar_of(out, a) {
-                        self.record_const(b, c);
-                    } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
-                        self.record_eq_var(out, a, b);
-                    }
-                } else if neg_op == BinaryOp::Ne {
-                    if let Some(c) = const_scalar_of(out, b) {
-                        self.record_not_const(a, c);
-                    } else if let Some(c) = const_scalar_of(out, a) {
-                        self.record_not_const(b, c);
-                    }
-                }
+                self.rel.ingest_false_cond_with_vals(out, &[], cond);
                 if self.known_cmps.len() < 32 {
                     self.known_cmps.push((neg_op, signed, a, b));
                 }
@@ -391,7 +313,7 @@ impl PathFacts {
 
         // 0. Direct `not_eq_const` checks (from `Branch(x != K)` and `Switch` `otherwise` edges!):
         //    proves `x == K -> false`, `x != K -> true`, and unsigned `x != 0 => x >= 1`!
-        if !self.not_eq_const.is_empty() {
+        if !self.rel.not_eq_consts.is_empty() {
             if let Some(d) = b_const {
                 if self.is_not_eq_const(a, d) {
                     if let Some(res) = cmp_implies(BinaryOp::Ne, op) {
@@ -781,18 +703,16 @@ pub(super) fn refine_path_facts_from_edge(
                 .filter(|&&(_, t)| t.block == dst_old)
                 .map(|&(k, _)| k)
                 .collect();
-            if matching.len() == 1 && otherwise.block != dst_old {
+            if !matching.is_empty() && otherwise.block != dst_old {
                 let d = resolve_val(val_map, *discriminant);
                 if d.is_valid() && d.index() < out.num_insts() {
-                    facts.record_const(d, matching[0]);
+                    facts.rel.record_switch_arm(d, &matching);
                 }
             } else if matching.is_empty() && otherwise.block == dst_old {
                 // On the `otherwise` edge of a `Switch`, `d` is provably NOT equal to any case key!
                 let d = resolve_val(val_map, *discriminant);
                 if d.is_valid() && d.index() < out.num_insts() {
-                    for &(k, _) in cases {
-                        facts.record_not_const(d, k);
-                    }
+                    facts.rel.record_switch_otherwise(d, cases);
                 }
             }
         }
