@@ -306,6 +306,101 @@ fn packed_i32_initializer(
     }))
 }
 
+/// Find short-lived raw snapshots without any field accesses to guide SROA.
+/// Keep the carrier opaque: even a copy through *const u64 may read uninitialized
+/// bytes. Only the producer-certified MaybeUninit wrapper admits those bytes.
+fn private_word_snapshots(
+    func: &Function,
+    rpo: &[BlockId],
+    exact: &[Option<(usize, u32)>],
+    blocked: &[bool],
+) -> HashMap<usize, TyId> {
+    use kfrc_cfg_ir::ir::inst_flags;
+
+    enum State {
+        Empty,
+        Saved(BlockId, usize),
+        Restored,
+    }
+    let mut slots = HashMap::default();
+    for (si, slot) in func.slots.iter().enumerate() {
+        if !blocked[si] && slot.alias.is_local() && matches!(slot.size, 1 | 2 | 4 | 8)
+            && let Some(inner) = func.types.semantic().maybe_uninit_inner(slot.ty)
+            && matches!(func.types.shape(inner), TypeShape::Int { .. })
+            && let Some(layout) = func.types.size_align(inner)
+            && layout.size == u64::from(slot.size)
+            && layout.align <= u64::from(slot.align)
+            && func.types.size_align(slot.ty) == Some(layout)
+        {
+            slots.insert(si, (inner, State::Empty));
+        }
+    }
+    if slots.is_empty() {
+        return HashMap::default();
+    }
+    for &bb in rpo {
+        let block = &func.blocks[bb.index()];
+        for (pos, &v) in block.insts.iter().enumerate() {
+            let r = func.inst(v);
+            if r.is_dead() || r.op == Opcode::Escape
+                || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::PtrToPtr)
+            {
+                continue;
+            }
+            // Escape is a marker on raw pointer formation. Reject actual address
+            // uses other than the two copies, including any further projections.
+            if r.op == Opcode::CopyBytes && !block.is_cold && r.b == 3
+                && r.flags == inst_flags::PINNED
+            {
+                let args = func.extra_slice(r.a, r.b);
+                let (dst, src) = (exact[args[0] as usize], exact[args[1] as usize]);
+                if let (Some((si, 0)), None) | (None, Some((si, 0))) = (dst, src)
+                    && let Some((inner, state)) = slots.get_mut(&si)
+                    && r.aux == func.slots[si].size
+                    && const_scalar_of(func, ValueId(args[2])) == Some(1)
+                    && exact[args[2] as usize].is_none()
+                    && args[..2].iter().all(|&a| matches!(
+                        func.types.shape(func.ty(ValueId(a))),
+                        TypeShape::RawPointer { pointee, .. } | TypeShape::PlaceAddress { pointee }
+                            if *pointee == *inner
+                    ))
+                {
+                    match (&*state, dst.is_some()) {
+                        (State::Empty, true) => {
+                            *state = State::Saved(bb, pos);
+                            continue;
+                        }
+                        (State::Saved(b, start), false) if *b == bb && pos - start <= 16
+                            && block.insts[start + 1..pos].iter().all(|&mid| {
+                                let m = func.inst(mid);
+                                m.is_dead() || !m.op.has_side_effects()
+                                    || matches!(m.op, Opcode::Escape | Opcode::Store)
+                            }) =>
+                        {
+                            *state = State::Restored;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            func.for_each_operand(v, |op| {
+                if let Some(Some((si, _))) = exact.get(op.index()) {
+                    slots.remove(si);
+                }
+            });
+        }
+        crate::module_opt::for_each_term_operand(func, &block.term, |op| {
+            if let Some(Some((si, _))) = exact.get(op.index()) {
+                slots.remove(si);
+            }
+        });
+    }
+    slots.into_iter().filter_map(|(si, (_, state))| {
+        matches!(state, State::Restored).then_some((si, func.slots[si].ty))
+    }).collect()
+}
+
 /// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
 /// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
 ///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
@@ -554,6 +649,11 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             }
         }
 
+        let snapshots = if !guided_only && !PassEnv::get().is_disabled("sroa_word_snapshot") {
+            private_word_snapshots(func, &rpo, &exact_slot_off, &slot_non_promotable)
+        } else {
+            HashMap::default()
+        };
         let is_disjoint = |slices: &[(u32, u32, TyId)]| -> bool {
             let mut tmp: Vec<(u32, u32)> = slices.iter().map(|&(o, s, _)| (o, s)).collect();
             tmp.sort_by_key(|&(o, _)| o);
@@ -1025,9 +1125,15 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             dst_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
                         let src_promotable =
                             src_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
+                        // Preserve the original read and write points. The external
+                        // addresses may overlap or change contents between copies.
+                        let snapshot = dst_slot.or(src_slot).and_then(|(si, _)| snapshots.get(&si));
                         let gather = |slot_opt: Option<(usize, u32)>| -> Vec<(u32, u32, TyId)> {
                             let mut out = Vec::new();
                             if let Some((si, base)) = slot_opt {
+                                if let Some(&ty) = snapshot {
+                                    return vec![(0, total, ty)];
+                                }
                                 for &(o, s, ty) in &slot_acc[si] {
                                     if o >= base && o.saturating_add(s) <= base + total {
                                         let rel = o - base;
@@ -1224,7 +1330,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                 let mut raw_plan: Vec<(u32, u32, TyId)> =
                                     Vec::with_capacity(plan.len() + 2);
                                 for &(rel_o, sz, chunk_ty) in &plan {
-                                    if func.vec_width_bits(chunk_ty).is_some() {
+                                    if snapshot.is_some() || func.vec_width_bits(chunk_ty).is_some() {
                                         raw_plan.push((rel_o, sz, chunk_ty));
                                         continue;
                                     }
@@ -1309,10 +1415,56 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
     changed_any
 }
 
+/// The publishing block must be outside every cycle. A branch may also
+/// reach earlier accesses without a backedge to this block, so loop depth
+/// or layout order alone cannot prove that the memory version is final.
+fn is_last_slot_use(
+    func: &Function,
+    si: usize,
+    publish: BlockId,
+    inst: ValueId,
+    origins: &[Option<usize>],
+    mut accesses: impl Iterator<Item = BlockId>,
+) -> bool {
+    let mut seen = vec![false; func.blocks.len()];
+    let mut work = vec![publish];
+    while let Some(bb) = work.pop() {
+        if seen[bb.index()] {
+            if bb == publish {
+                return false;
+            }
+            continue;
+        }
+        seen[bb.index()] = true;
+        func.blocks[bb.index()].term.for_each_target(|t| work.push(t.block));
+    }
+    if accesses.any(|b| seen[b.index()]) {
+        return false;
+    }
+    // Keep a single, uninterrupted lifetime through the new store. Explicit
+    // escape markers may describe uses not visible in the ordinary def-use graph.
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let mut published = seen[bi] && bi != publish.index();
+        for &v in &block.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            if (rec.op == Opcode::Escape && origins.get(rec.a as usize) == Some(&Some(si)))
+                || (rec.op == Opcode::StorageDead && rec.aux == si as u32 && !published)
+                || (rec.op == Opcode::StorageLive && rec.aux == si as u32 && bi == publish.index())
+            {
+                return false;
+            }
+            published |= v == inst;
+        }
+    }
+    true
+}
+
 pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bool {
     let n_slots = func.slots.len();
-    let dom = DomTree::build(func);
-    let preds = func.predecessors();
+    let (dom, preds) = DomTree::build_with_predecessors(func);
     let mut in_rpo = vec![false; func.blocks.len()];
     for &bb in &dom.rpo {
         in_rpo[bb.index()] = true;
@@ -1419,6 +1571,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     // Wave E2 Cold-Branch Materialization (Lightweight PEA): tracks cold-only escape blocks
     // where a slot escapes ONLY on cold error/panic branches so hot paths stay register-resident!
     let mut cold_escape_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_slots];
+    // A single store of &slot after the last use can consume an SSA value:
+    // keep the original slot addressable, but materialize it only at publication.
+    let allow_late = !PassEnv::get().is_disabled("sroa_late_escape");
+    let mut publish = HashMap::default();
     for (si, s) in func.slots.iter().enumerate() {
         if s.is_indirect_ret || func.is_slot_retired(SlotId(si as u32)) || s.size == 0 {
             ineligible[si] = true;
@@ -1497,7 +1653,13 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 }
                 Opcode::Store => {
                     if let Some(si) = any_slot_ptr[rec.b as usize] {
-                        ineligible[si] = true;
+                        if !allow_late
+                            || exact_slot_off[rec.b as usize] != Some((si, 0))
+                            || !matches!(func.types.shape(func.slots[si].ty), TypeShape::Int { .. })
+                            || publish.insert(si, (bb, v)).is_some()
+                        {
+                            ineligible[si] = true;
+                        }
                     }
                     if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
                         // `exact_slot_off[rec.a]` already proves the store targets unescaped local
@@ -1575,6 +1737,30 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         }
         let has_field_escapes = !escaped_ranges[si].is_empty();
         let has_cold_escapes = !cold_escape_blocks[si].is_empty();
+        let publication = publish.get(&si).copied();
+        if let Some((bb, inst)) = publication {
+            let slot = &func.slots[si];
+            let stores = &stores_of_slot[si];
+            let loads = &loads_of_slot[si];
+            // Only whole, initialized integer words. Partial writes, another
+            // escape, or an access reachable after publication would need
+            // additional memory state. Require a loop to pay for the rewrite.
+            if has_field_escapes || has_cold_escapes || !slot.alias.is_local()
+                || !matches!(slot.size, 1 | 2 | 4 | 8)
+                || stores.len() < 2 || loads.is_empty()
+                || !stores.iter().any(|&(b, ..)| func.blocks[b.index()].loop_depth > 0)
+                || stores.iter().any(|&(_, _, val, _, off, sz)| {
+                    off != 0 || sz != slot.size || func.ty(val) != slot.ty
+                })
+                || loads.iter().any(|&(_, v, _, off, sz)| {
+                    off != 0 || sz != slot.size || func.ty(v) != slot.ty || func.inst(v).is_pinned()
+                })
+                || !is_last_slot_use(func, si, bb, inst, &any_slot_ptr,
+                    stores.iter().map(|s| s.0).chain(loads.iter().map(|l| l.0)))
+            {
+                continue;
+            }
+        }
         // Case 0: Unescaped dead slot (0 loads across all offsets!) -> kill all stores & zero slot!
         if loads_of_slot[si].is_empty() && !has_field_escapes && !has_cold_escapes {
             for &(_, s_inst, _, _, _, _) in &stores_of_slot[si] {
@@ -1659,7 +1845,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         };
 
         // Promote each disjoint `(off, sz)` field independently!
-        let mut all_fields_promoted = !has_field_escapes && !has_cold_escapes;
+        let mut all_fields_promoted = !has_field_escapes && !has_cold_escapes && publication.is_none();
         for &(foff, fsz) in &fields {
             if escaped_ranges[si]
                 .iter()
@@ -1935,6 +2121,12 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             let mut live_in = vec![false; n_blocks];
             let mut work = Vec::new();
             let mut used_sl_undef = false;
+            if let Some((bb, _)) = publication {
+                // Virtual load at block entry. is_last_slot_use excludes any
+                // local writes in the publishing block itself.
+                live_in[bb.index()] = true;
+                work.push(bb);
+            }
             for &(l_bb, _, l_pos) in &floads {
                 let latest_store_before = fstores
                     .iter()
@@ -2041,6 +2233,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 && (!used_sl_undef
                     || is_small_gpr_scalar
                     || (live_in_count <= 3 && !live_in_hits_loop_header && !live_in[0]));
+            if publication.is_some() && (!all_live_defined || used_sl_undef) {
+                all_fields_promoted = false;
+                continue;
+            }
             let can_fill_undef = !has_field_escapes
                 && !has_cold_escapes
                 && (if is_small_gpr_scalar {
@@ -2201,6 +2397,29 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 func.blocks[bb.index()].term = term;
             }
 
+            if let Some((bb, inst)) = publication {
+                let value = entry_val[bb.index()].expect("defined at publication");
+                // The escaped address may have been cast to a different pointer
+                // type. Reuse the original slot with its own pointee and alias.
+                let alias = func.slots[si].alias;
+                let ptr_ty = func.types.intern(
+                    TypeShape::PlaceAddress { pointee: slot_ty },
+                    Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+                );
+                let addr = func.alloc_inst(
+                    InstRec::new(Opcode::SlotAddr, alias, si as u32, 0, 0),
+                    ptr_ty,
+                    ValueFact::NonNull,
+                );
+                let write = func.alloc_inst(
+                    InstRec::new(Opcode::Store, alias, 0, addr.0, value.0),
+                    func.ty(fstores[0].1),
+                    ValueFact::Unknown,
+                );
+                let block = &mut func.blocks[bb.index()];
+                let pos = block.insts.iter().position(|&v| v == inst).unwrap();
+                block.insts.splice(pos..pos, [addr, write]);
+            }
             let mut store_set: HashMap<ValueId, ValueId> = HashMap::default();
             for &(_, s_inst, sv, _) in &fstores {
                 store_set.insert(s_inst, sv);
