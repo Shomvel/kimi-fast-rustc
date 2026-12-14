@@ -497,10 +497,22 @@ pub enum Simd128Op {
     UnpackLo16,
     UnpackHi8,
     UnpackHi16,
+    /// Low half of each 16x16-bit product (signed or unsigned).
+    MulLo16,
+    /// High half of each unsigned 16x16-bit product.
+    MulHiU16,
+    /// Per-lane saturating subtraction, with signedness defined by the opcode.
+    SatSubU8,
+    SatSubU16,
+    SatSubS8,
+    SatSubS16,
+    /// AVX2 VPERMD: dst[i] = data[indices[i] & 7] across the entire 256-bit vector.
+    /// Operand order is (indices, data), allowing the data load to fold into the instruction.
+    PermD,
 }
 
 impl Simd128Op {
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 81] = [
         Self::BitAnd,
         Self::BitOr,
         Self::BitXor,
@@ -575,6 +587,13 @@ impl Simd128Op {
         Self::UnpackHi8,
         Self::UnpackHi16,
         Self::Broadcast128,
+        Self::MulLo16,
+        Self::MulHiU16,
+        Self::SatSubU8,
+        Self::SatSubU16,
+        Self::SatSubS8,
+        Self::SatSubS16,
+        Self::PermD,
     ];
 
     pub fn to_payload(self) -> u32 {
@@ -653,6 +672,13 @@ impl Simd128Op {
             Self::UnpackHi8 => 71,
             Self::UnpackHi16 => 72,
             Self::Broadcast128 => 73,
+            Self::MulLo16 => 74,
+            Self::MulHiU16 => 75,
+            Self::SatSubU8 => 76,
+            Self::SatSubU16 => 77,
+            Self::SatSubS8 => 78,
+            Self::SatSubS16 => 79,
+            Self::PermD => 80,
             Self::Palignr(imm) => 0x0100 | u32::from(imm),
             Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
             Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),

@@ -80,6 +80,12 @@ pub(super) fn emit_simd128_xmm(
         Simd128Op::Sub16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xF9], 0xF9, false),
         Simd128Op::Sub32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFA], 0xFA, false),
         Simd128Op::Sub64 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFB], 0xFB, false),
+        Simd128Op::MulLo16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xD5], 0xD5, true),
+        Simd128Op::MulHiU16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xE4], 0xE4, true),
+        Simd128Op::SatSubU8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xD8], 0xD8, false),
+        Simd128Op::SatSubU16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xD9], 0xD9, false),
+        Simd128Op::SatSubS8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xE8], 0xE8, false),
+        Simd128Op::SatSubS16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xE9], 0xE9, false),
         Simd128Op::CmpEq8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x74], 0x74, true),
         Simd128Op::CmpEq16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x75], 0x75, true),
         Simd128Op::CmpEq32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x76], 0x76, true),
@@ -398,7 +404,8 @@ pub(super) fn emit_simd128_xmm(
         Simd128Op::ScalarToVecZero | Simd128Op::ExtractLane0 => {
             unreachable!("{op:?} is lowered during isel")
         }
-        Simd128Op::Perm2x128(_)
+        Simd128Op::PermD
+        | Simd128Op::Perm2x128(_)
         | Simd128Op::Insert128(_)
         | Simd128Op::Extract128(_)
         | Simd128Op::ZeroExt128To256
@@ -589,6 +596,12 @@ pub(super) fn emit_simd_wide_xmm(
         Simd128Op::Sub16 => emit_256(1, 1, 0, 1, 0xF9),
         Simd128Op::Sub32 => emit_256(1, 1, 0, 1, 0xFA),
         Simd128Op::Sub64 => emit_256(1, 1, 0, 1, 0xFB),
+        Simd128Op::MulLo16 => emit_256(1, 1, 0, 1, 0xD5),
+        Simd128Op::MulHiU16 => emit_256(1, 1, 0, 1, 0xE4),
+        Simd128Op::SatSubU8 => emit_256(1, 1, 0, 1, 0xD8),
+        Simd128Op::SatSubU16 => emit_256(1, 1, 0, 1, 0xD9),
+        Simd128Op::SatSubS8 => emit_256(1, 1, 0, 1, 0xE8),
+        Simd128Op::SatSubS16 => emit_256(1, 1, 0, 1, 0xE9),
         Simd128Op::CmpEq8 => emit_256(1, 1, 0, 1, 0x74),
         Simd128Op::CmpEq16 => emit_256(1, 1, 0, 1, 0x75),
         Simd128Op::CmpEq32 => emit_256(1, 1, 0, 1, 0x76),
@@ -674,6 +687,7 @@ pub(super) fn emit_simd_wide_xmm(
             emit_256(3, 1, 0, 1, 0x0F);
             bytes.push(imm);
         }
+        Simd128Op::PermD => emit_256(2, 1, 0, 1, 0x36),
         Simd128Op::Perm2x128(imm) => {
             // VEX.256.66.0F3A.W0 46 /r ib: VPERM2I128 dst, lhs, rhs/m256, imm8
             emit_256(3, 1, 0, 1, 0x46);

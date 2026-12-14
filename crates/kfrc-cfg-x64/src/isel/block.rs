@@ -1274,6 +1274,8 @@ impl<'a> IselCtx<'a> {
                     | Simd128Op::Add16
                     | Simd128Op::Add32
                     | Simd128Op::Add64
+                    | Simd128Op::MulLo16
+                    | Simd128Op::MulHiU16
                     | Simd128Op::CmpEq8
                     | Simd128Op::CmpEq16
                     | Simd128Op::CmpEq32

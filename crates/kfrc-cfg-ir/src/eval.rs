@@ -1417,6 +1417,12 @@ fn eval_simd_op(
         Simd128Op::Sub16 => lane_op(2, u64::wrapping_sub),
         Simd128Op::Sub32 => lane_op(4, u64::wrapping_sub),
         Simd128Op::Sub64 => lane_op(8, u64::wrapping_sub),
+        Simd128Op::MulLo16 => lane_op(2, u64::wrapping_mul),
+        Simd128Op::MulHiU16 => lane_op(2, |x, y| (x * y) >> 16),
+        Simd128Op::SatSubU8 => lane_op(1, u64::saturating_sub),
+        Simd128Op::SatSubU16 => lane_op(2, u64::saturating_sub),
+        Simd128Op::SatSubS8 => lane_op(1, |x, y| (x as i8).saturating_sub(y as i8) as u64),
+        Simd128Op::SatSubS16 => lane_op(2, |x, y| (x as i16).saturating_sub(y as i16) as u64),
         Simd128Op::CmpEq8 => lane_op(1, |x, y| if x == y { 0xff } else { 0 }),
         Simd128Op::CmpEq16 => lane_op(2, |x, y| if x == y { 0xffff } else { 0 }),
         Simd128Op::CmpEq32 => lane_op(4, |x, y| if x == y { 0xffff_ffff } else { 0 }),
@@ -1445,6 +1451,14 @@ fn eval_simd_op(
         Simd128Op::MaxU8 => lane_op(1, |x, y| (x as u8).max(y as u8) as u64),
         Simd128Op::MinS8 => lane_op(1, |x, y| ((x as i8).min(y as i8) as u8) as u64),
         Simd128Op::MaxS8 => lane_op(1, |x, y| ((x as i8).max(y as i8) as u8) as u64),
+        Simd128Op::PermD if width_bytes == 32 => {
+            let mut res = vec![0; width_bytes];
+            for off in (0..width_bytes).step_by(4) {
+                let src = usize::from(ab[off] & 7) * 4;
+                res[off..off + 4].copy_from_slice(&bb[src..src + 4]);
+            }
+            res
+        }
         Simd128Op::Pshufb => {
             let mut res = vec![0u8; width_bytes];
             for lane_base in (0..width_bytes).step_by(16) {

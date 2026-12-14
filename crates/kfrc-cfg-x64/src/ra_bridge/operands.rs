@@ -23,6 +23,8 @@ fn simd128_is_commutative(op: kfrc_body::Simd128Op) -> bool {
             | kfrc_body::Simd128Op::Add16
             | kfrc_body::Simd128Op::Add32
             | kfrc_body::Simd128Op::Add64
+            | kfrc_body::Simd128Op::MulLo16
+            | kfrc_body::Simd128Op::MulHiU16
             | kfrc_body::Simd128Op::CmpEq8
             | kfrc_body::Simd128Op::CmpEq16
             | kfrc_body::Simd128Op::CmpEq32

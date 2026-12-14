@@ -213,6 +213,19 @@ impl<'tcx> Converter<'tcx> {
                 && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
                 && self.tcx.def_path_str(instance.def_id()).contains("arch::")
             {
+                // stdarch implements unsigned high multiply by widening each
+                // u16 lane to u32, multiplying, shifting, then truncating. Keep
+                // the native width: a 256-bit input otherwise creates 512-bit
+                // intermediates in an AVX2-only function.
+                let native_mulhi = |width: u64| {
+                    let out = fn_sig.output();
+                    !kfrc_cfg::PassEnv::get().is_disabled("simd_mulhi16")
+                        && self.tcx.lang_items().sized_trait().is_some_and(|sized| {
+                            sized.krate == instance.def_id().krate
+                        })
+                        && fn_sig.inputs() == [out, out]
+                        && self.simd_type(out).is_ok_and(|t| t.lanes * t.bits == width)
+                };
                 let imm8_const = || {
                     instance
                         .args
@@ -248,6 +261,9 @@ impl<'tcx> Converter<'tcx> {
                     }
                 } else if converted.len() == 2 {
                     let op_128 = match item_name.as_str() {
+                        "_mm_mulhi_epu16" if native_mulhi(128) => {
+                            Some(kfrc_body::Simd128Op::MulHiU16)
+                        }
                         "_mm_unpacklo_epi64" => Some(kfrc_body::Simd128Op::PunpcklQdq),
                         "_mm_unpackhi_epi64" => Some(kfrc_body::Simd128Op::PunpckhQdq),
                         _ => None,
@@ -390,6 +406,9 @@ impl<'tcx> Converter<'tcx> {
                         return Ok(Terminator::Goto(cont_bb));
                     }
                     let simple_op = match item_name.as_str() {
+                        "_mm256_mulhi_epu16" if native_mulhi(256) => {
+                            Some(kfrc_body::Simd128Op::MulHiU16)
+                        }
                         "_mm256_max_epu8" => Some(kfrc_body::Simd128Op::MaxU8),
                         "_mm256_min_epu8" => Some(kfrc_body::Simd128Op::MinU8),
                         "_mm256_max_epi8" => Some(kfrc_body::Simd128Op::MaxS8),

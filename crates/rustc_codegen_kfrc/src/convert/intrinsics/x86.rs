@@ -739,6 +739,18 @@ impl<'tcx> Converter<'tcx> {
         if out_simd.lanes != 8 || out_simd.bits != 32 {
             return Err(format!("{symbol} expects 8x32-bit vector"));
         }
+        if self.cfg_supports_simd_wide(256) && !kfrc_cfg::PassEnv::get().is_disabled("simd_permd") {
+            // LLVM takes (data, indices); VPERMD takes (indices, data/m256).
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::SimdWide {
+                    bits: 256,
+                    op: kfrc_body::Simd128Op::PermD,
+                    args: vec![args[1], args[0]],
+                },
+            ));
+            return Ok(());
+        }
         let src_lanes = self.simd_read_lanes(args[0], out_simd);
         let idx_lanes = self.simd_read_lanes(args[1], out_simd);
         let arr_ty = self.ty(Ty::new_array(self.tcx, out_simd.element, 8));
