@@ -705,8 +705,24 @@ impl LoopScev {
 /// with wrap-safe `len - m` and countdown `iv - 1 < len` patterns).
 ///
 /// Returns `true` if any `Terminator::Branch` was folded (so callers rebuild `DomTree`/CFG info).
-pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopOptStats) -> bool {
+pub(super) fn run_scev_bce(
+    func: &mut Function,
+    dom: &DomTree,
+    semantic: Option<&crate::semantic::SemanticAnalysis>,
+    stats: &mut LoopOptStats,
+) -> bool {
     let allow_branch_bce = !PassEnv::get().is_disabled("scev_branch_bce");
+    let use_sem_bounds = !PassEnv::get().is_disabled("scev_semantic_bounds");
+    let sem_vals = if use_sem_bounds {
+        semantic.map_or(&[][..], |s| s.vals.as_slice())
+    } else {
+        &[]
+    };
+    let sem_dr = if use_sem_bounds {
+        semantic.and_then(|s| s.dom_rel.as_ref())
+    } else {
+        None
+    };
     let preds = func.predecessors();
     let mut cfg_changed = false;
     for &header in &dom.rpo {
@@ -774,12 +790,21 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
                     scev.primary_iv_guard_is_ne,
                 ));
 
-        let proves_in_bounds = |func: &Function, idx: ValueId, len: ValueId, require_nuw: bool| -> bool {
+        let proves_in_bounds = |func: &Function,
+                                bb: BlockId,
+                                idx: ValueId,
+                                len: ValueId,
+                                require_nuw: bool|
+         -> bool {
+            let init_nonneg = init_c.is_some_and(|s| s >= 0)
+                || (use_sem_bounds
+                    && crate::semantic::SemanticQuery::new(func, sem_vals, sem_dr)
+                        .val_facts(iv_init_p, Some(scev.preheader))
+                        .smin
+                        >= 0);
             let asc_ok = iv_step > 0
                 && (!scev.primary_iv_guard_is_ne || (iv_step == 1 && init_c == Some(0)))
-                && (scev.primary_iv_guard_is_ne
-                    || iv_is_unsigned
-                    || init_c.is_some_and(|s| s >= 0));
+                && (scev.primary_iv_guard_is_ne || iv_is_unsigned || init_nonneg);
             // Case 1: Ascending loop guarded by `iv < bound_v` (or `iv != bound_v` from 0) with `bound_v == len`.
             if asc_ok && len == bound_p && idx == iv_bp {
                 return true;
@@ -790,7 +815,15 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
                 && k >= 0
             {
                 let m_opt = if require_nuw {
-                    match_val_minus_const_no_underflow(func, bound_p, len)
+                    match_val_minus_const_no_underflow(
+                        func,
+                        bound_p,
+                        len,
+                        bb,
+                        sem_vals,
+                        sem_dr,
+                        use_sem_bounds,
+                    )
                 } else {
                     match_val_minus_const(func, bound_p, len)
                 };
@@ -805,6 +838,19 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
                 && match_val_minus_const(func, idx, iv_bp) == Some(1)
             {
                 return true;
+            }
+            // Case 4 (Phase U4 `scev_semantic_bounds`): 5D `SemanticQuery` (`[umin, umax]`,
+            // `SliceLen`, `DomRelationTable`, `AddUnchecked`) directly proves `idx <u len` at `bb`.
+            if use_sem_bounds {
+                let exit_rel = sem_dr.and_then(|dr| dr.exit.get(bb.index()));
+                let q = if let Some(er) = exit_rel {
+                    crate::semantic::SemanticQuery::with_block_rel(func, sem_vals, Some(er))
+                } else {
+                    crate::semantic::SemanticQuery::new(func, sem_vals, sem_dr)
+                };
+                if q.provably_lt_u(idx, len, bb) {
+                    return true;
+                }
             }
             false
         };
@@ -822,7 +868,7 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
                 }
                 let idx = peel_copies(func, ValueId(rec.a));
                 let len = peel_copies(func, ValueId(rec.b));
-                if proves_in_bounds(func, idx, len, false) {
+                if proves_in_bounds(func, bb, idx, len, false) {
                     func.mark_dead(v);
                     stats.bounds_checks_eliminated += 1;
                 }
@@ -845,7 +891,7 @@ pub(super) fn run_scev_bce(func: &mut Function, dom: &DomTree, stats: &mut LoopO
                 }
                 if let Some((idx, len, live_is_then)) =
                     match_unsigned_bounds_branch(func, cond, iv_ty)
-                    && proves_in_bounds(func, idx, len, true)
+                    && proves_in_bounds(func, bb, idx, len, true)
                 {
                     let live_target = if live_is_then {
                         then_target
@@ -905,7 +951,16 @@ fn match_unsigned_bounds_branch(
     None
 }
 
-fn match_val_minus_const_no_underflow(func: &Function, v: ValueId, base: ValueId) -> Option<i64> {
+#[allow(clippy::too_many_arguments)]
+fn match_val_minus_const_no_underflow(
+    func: &Function,
+    v: ValueId,
+    base: ValueId,
+    at_bb: BlockId,
+    sem_vals: &[crate::semantic::SemanticVal],
+    sem_dr: Option<&crate::semantic::DomRelationTable>,
+    use_sem_bounds: bool,
+) -> Option<i64> {
     let pv = peel_copies(func, v);
     let rec = func.inst(pv);
     if rec.is_dead() || rec.op != Opcode::BinOp {
@@ -919,7 +974,15 @@ fn match_val_minus_const_no_underflow(func: &Function, v: ValueId, base: ValueId
         if m < 0 {
             return None;
         }
-        if op == BinaryOp::SubUnchecked || min_unsigned_val(func, base) >= m as u64 {
+        let base_min = if use_sem_bounds {
+            crate::semantic::SemanticQuery::new(func, sem_vals, sem_dr)
+                .val_facts(base, Some(at_bb))
+                .umin
+                .max(min_unsigned_val(func, base))
+        } else {
+            min_unsigned_val(func, base)
+        };
+        if op == BinaryOp::SubUnchecked || base_min >= m as u64 {
             return Some(m);
         }
     }

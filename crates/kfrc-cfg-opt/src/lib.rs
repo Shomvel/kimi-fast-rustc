@@ -42,7 +42,7 @@ use crate::idioms::{IdiomStats, run_endian_combine};
 use crate::lattice::solve_combined_lattice;
 use crate::legalize::LegalizeStats;
 use crate::loops::{LoopOptStats, optimize_loops_and_heap_with_semantic};
-use crate::memcpyopt::{MemcpyOptStats, run_memcpyopt_stage};
+use crate::memcpyopt::{MemcpyOptStats, run_memcpyopt_stage_with_semantic};
 use crate::semantic::{DomRelationTable, SemanticAnalysis};
 use kfrc_cfg_ir::summary::FuncTier;
 
@@ -638,7 +638,8 @@ pub fn optimize_function_with_cha(
         && (reduced.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
             || reduced.slots.iter().any(|s| s.size >= 16))
     {
-        let mc = run_memcpyopt_stage(&mut reduced, cfg.inline);
+        let sem_mc = cache.semantic_if_fresh(&reduced).cloned();
+        let mc = run_memcpyopt_stage_with_semantic(&mut reduced, cfg.inline, sem_mc.as_ref());
         let mc_progress = mc.copies_forwarded > 0
             || mc.narrow_or_inplace_copies > 0
             || mc.dead_slot_writes_removed > 0
@@ -741,7 +742,12 @@ pub fn optimize_function_with_cha(
                 if cache.ir.is_memcpyopt_fresh(&reduced2) {
                     cache.ir.skipped += 1;
                 } else {
-                    let mc2 = run_memcpyopt_stage(&mut reduced2, cfg.inline);
+                    let sem_mc2 = cache.semantic_if_fresh(&reduced2).cloned();
+                    let mc2 = run_memcpyopt_stage_with_semantic(
+                        &mut reduced2,
+                        cfg.inline,
+                        sem_mc2.as_ref(),
+                    );
                     mc_changed = mc2.copies_forwarded > 0
                         || mc2.narrow_or_inplace_copies > 0
                         || mc2.dead_slot_writes_removed > 0

@@ -1553,3 +1553,590 @@ fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
         "SOUNDNESS: escaped UnsafeCell slot must NEVER be speculatively hoisted even in read-only loop"
     );
 }
+
+#[test]
+fn phase_u4_variant_copy_trim_split_retest_branch_nonneg_proj_and_scev() {
+    // 1. `variant_copy_trim`: 64-byte local enum slot (`v0: Empty`, `v1: Small(u64)`, `v2: Big([u8; 56])`)
+    //    copied inside `Switch(tag) == 1` arm trims `CopyBytes(dst, src, 64)` -> `CopyBytes(dst, src, 16)`.
+    let mut types = RecordedTypes::new();
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u8_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let i8_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: true,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let usize_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::Pointer,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let big_arr_ty = types.intern(
+        TypeShape::Array {
+            element: u8_ty,
+            length: 56,
+        },
+        Some(SizeAlign { size: 56, align: 1 }),
+    );
+    let enum_ty = types.intern(
+        TypeShape::Adt {
+            name: "test::BigEnum".to_owned(),
+        },
+        Some(SizeAlign { size: 64, align: 8 }),
+    );
+    types.enums.insert(
+        enum_ty,
+        kfrc_body::EnumLayout {
+            tag: Some(kfrc_body::FieldLayout {
+                offset: 0,
+                ty: u8_ty,
+            }),
+            encoding: kfrc_body::TagEncoding::Direct {
+                discriminants: vec![0, 1, 2],
+            },
+        },
+    );
+    types.record_aggregate(
+        enum_ty,
+        kfrc_body::AggregateLayout {
+            fields: vec![],
+            variants: vec![
+                vec![],
+                vec![kfrc_body::FieldLayout {
+                    offset: 8,
+                    ty: u64_ty,
+                }],
+                vec![kfrc_body::FieldLayout {
+                    offset: 8,
+                    ty: big_arr_ty,
+                }],
+            ],
+        },
+    );
+    let ptr_enum = types.intern(
+        TypeShape::RawPointer {
+            pointee: enum_ty,
+            mutability: Mutability::Mut,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let mut f = Function::new(
+        "phase_u4_variant_trim",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        unit_ty,
+        types.clone(),
+    );
+    let s_enum = f.add_slot(StackSlotDecl {
+        ty: enum_ty,
+        size: 64,
+        align: 8,
+        alias: AliasDomain::local(0),
+        is_indirect_ret: false,
+    });
+    let bb0 = f.new_block();
+    let bb_small = f.new_block();
+    let bb_other = f.new_block();
+    let p_dst = f.add_param(ptr_enum, ValueFact::NonNull, 8);
+    let p_tag = f.add_param(u8_ty, ValueFact::Unknown, 0);
+    let p_val = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let sp = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_enum.0, 0, 0),
+        ptr_enum,
+        ValueFact::NonNull,
+    );
+    let p_f1 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 8, sp.0, 0),
+        ptr_enum,
+        ValueFact::NonNull,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sp.0, p_tag.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, p_f1.0, p_val.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let tag_ld = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp.0, 0),
+        u8_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(
+        bb0,
+        Terminator::Switch {
+            discriminant: tag_ld,
+            cases: vec![(
+                1,
+                JumpTarget {
+                    block: bb_small,
+                    args: RangeU32::EMPTY,
+                },
+            )],
+            otherwise: JumpTarget {
+                block: bb_other,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    let c64 = f.add_const(ConstData::Scalar(64));
+    let v64 = f.append_inst(
+        bb_small,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c64.0, 0, 0),
+        usize_ty,
+        ValueFact::Const(64),
+    );
+    let cb_args = f.push_extra(&[p_dst.0, sp.0, v64.0]);
+    let cb_v = f.append_inst(
+        bb_small,
+        InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 8, cb_args.0, cb_args.1),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(bb_small, Terminator::Return(None));
+    f.set_term(bb_other, Terminator::Return(None));
+    f.analyze_cfg_and_escapes();
+    f.recompute_uses();
+
+    let mc = kfrc_cfg_opt::memcpyopt::run_memcpyopt(&mut f);
+    assert!(
+        mc.narrow_or_inplace_copies >= 1,
+        "variant_copy_trim must trim 64B Small-variant CopyBytes to 16B; mc={mc:?}"
+    );
+    let rec = f.inst(cb_v);
+    let len_v = kfrc_cfg_ir::ir::ValueId(f.extra_slice(rec.a, rec.b)[2]);
+    assert_eq!(
+        f.fact(len_v),
+        ValueFact::Const(16),
+        "trimmed CopyBytes length must equal 16B (tag 0..1 + u64 8..16)"
+    );
+    kfrc_cfg_ir::verify::verify_function_strict(&f).expect("must verify after variant_copy_trim");
+
+    // 2. `split_retest_branch`: when `signed_nonneg_fact_proj` canonicalizes `Option<u8>`'s
+    //    `Switch(isize [0..=1])` into `Branch(tag)`, `tag_path::split_retest` must still split
+    //    `join(tag, byte) -> check(byte) -> exit(retest tag)` so `thread_variant_branch_blocks`
+    //    eliminates the redundant tag branch completely (serde_json `parse_whitespace` pattern).
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut fs = Function::new(
+        "split_retest_branch_test",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u8_ty,
+        types.clone(),
+    );
+    let b_entry = fs.new_block();
+    let b_some_in = fs.new_block();
+    let b_join = fs.new_block();
+    let b_check = fs.new_block();
+    let b_exit = fs.new_block();
+    let b_some_out = fs.new_block();
+    let b_none_out = fs.new_block();
+    let p_cond = fs.add_param(bool_ty, ValueFact::Unknown, 0);
+    let p_byte = fs.add_param(u8_ty, ValueFact::Unknown, 0);
+    let c0_u8 = fs.add_const(ConstData::Scalar(0));
+    let c1_u8 = fs.add_const(ConstData::Scalar(1));
+    let c99_u8 = fs.add_const(ConstData::Scalar(99));
+    let v0_u8 = fs.append_inst(
+        b_entry,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_u8.0, 0, 0),
+        u8_ty,
+        ValueFact::Const(0),
+    );
+    let v1_u8 = fs.append_inst(
+        b_some_in,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c1_u8.0, 0, 0),
+        u8_ty,
+        ValueFact::Const(1),
+    );
+    let none_args = fs.push_edge_args(&[v0_u8, v0_u8]);
+    let some_args = fs.push_edge_args(&[v1_u8, p_byte]);
+    fs.set_term(
+        b_entry,
+        Terminator::Branch {
+            cond: p_cond,
+            then_target: JumpTarget {
+                block: b_some_in,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: b_join,
+                args: none_args,
+            },
+        },
+    );
+    fs.set_term(
+        b_some_in,
+        Terminator::Goto(JumpTarget {
+            block: b_join,
+            args: some_args,
+        }),
+    );
+    let jp_tag = fs.add_block_param(b_join, u8_ty);
+    let jp_byte = fs.add_block_param(b_join, u8_ty);
+    fs.set_term(
+        b_join,
+        Terminator::Branch {
+            cond: jp_tag,
+            then_target: JumpTarget {
+                block: b_check,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: b_exit,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    fs.set_term(
+        b_check,
+        Terminator::Switch {
+            discriminant: jp_byte,
+            cases: vec![(
+                32,
+                JumpTarget {
+                    block: b_entry,
+                    args: RangeU32::EMPTY,
+                },
+            )],
+            otherwise: JumpTarget {
+                block: b_exit,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    let v99_u8 = fs.append_inst(
+        b_exit,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c99_u8.0, 0, 0),
+        u8_ty,
+        ValueFact::Const(99),
+    );
+    fs.set_term(
+        b_exit,
+        Terminator::Branch {
+            cond: jp_tag,
+            then_target: JumpTarget {
+                block: b_some_out,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: b_none_out,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    fs.set_term(b_some_out, Terminator::Return(Some(jp_byte)));
+    fs.set_term(b_none_out, Terminator::Return(Some(v99_u8)));
+    fs.analyze_cfg_and_escapes();
+    let (fs_opt1, fstats1) =
+        kfrc_cfg_opt::forward::fused_forward_reduce(fs, None, &kfrc_cfg_opt::forward::NoCallees, false);
+    let (fs_opt, fstats2) = kfrc_cfg_opt::forward::fused_forward_reduce(
+        fs_opt1,
+        None,
+        &kfrc_cfg_opt::forward::NoCallees,
+        false,
+    );
+    assert!(
+        fstats1.branches_folded + fstats2.branches_folded >= 2,
+        "split_retest_branch must split & thread Branch-based tag retest; s1={fstats1:?} s2={fstats2:?}"
+    );
+    assert!(
+        fs_opt.blocks.iter().filter(|b| matches!(b.term, Terminator::Branch { .. })).count() <= 1,
+        "after splitting and threading Option<u8> tag, only the entry cond Branch should remain"
+    );
+    kfrc_cfg_ir::verify::verify_function_strict(&fs_opt)
+        .expect("must verify after split_retest_branch");
+
+    // 3. `signed_nonneg_fact_proj`: strictly non-negative `i8` (`zext(u8 & 7)` -> `0..=7`)
+    //    projects `ValueFact::UnsignedRange { min: 0, max: 7 }` for x64 `typed_switch_guard`,
+    //    while `BinaryOp::Cmp` (`Ordering [-1, 1]`) stays `ValueFact::Unknown`.
+    let mut fp = Function::new(
+        "signed_nonneg_proj_test",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        i8_ty,
+        types,
+    );
+    let pb0 = fp.new_block();
+    let pa = fp.add_param(u8_ty, ValueFact::Unknown, 0);
+    let pb = fp.add_param(u8_ty, ValueFact::Unknown, 0);
+    let c7 = fp.add_const(ConstData::Scalar(7));
+    let v7 = fp.append_inst(
+        pb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c7.0, 0, 0),
+        u8_ty,
+        ValueFact::Const(7),
+    );
+    let masked = fp.append_inst(
+        pb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::BitAnd),
+            pa.0,
+            v7.0,
+        ),
+        u8_ty,
+        ValueFact::Unknown,
+    );
+    let nonneg_i8 = fp.append_inst(
+        pb0,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
+            masked.0,
+            0,
+        ),
+        i8_ty,
+        ValueFact::Unknown,
+    );
+    let ord_i8 = fp.append_inst(
+        pb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Cmp),
+            pa.0,
+            pb.0,
+        ),
+        i8_ty,
+        ValueFact::Unknown,
+    );
+    fp.set_term(pb0, Terminator::Return(Some(nonneg_i8)));
+    let _ = kfrc_cfg_opt::lattice::solve_combined_lattice(&mut fp);
+    assert_eq!(
+        fp.fact(nonneg_i8),
+        ValueFact::UnsignedRange { min: 0, max: 7 },
+        "strictly non-negative i8 (0..=7) must project UnsignedRange for typed_switch_guard"
+    );
+    assert_eq!(
+        fp.fact(ord_i8),
+        ValueFact::Unknown,
+        "Ordering [-1, 1] has negative value -1 and MUST NOT project UnsignedRange"
+    );
+
+    // 4. `scev_semantic_bounds`: `Assume(len >= 2)` gives `len.umin >= 2` in `SemanticAnalysis`,
+    //    proving `len - 2` cannot underflow so `run_scev_bce` folds the in-loop
+    //    MIR `Branch(iv + 2 < len)` to an unconditional `Goto` to the in-bounds block.
+    let mut ts2 = RecordedTypes::new();
+    let u64_2 = ts2.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let bool_2 = ts2.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut fbce = Function::new(
+        "scev_semantic_bounds_test",
+        FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_2,
+        ts2,
+    );
+    let b0 = fbce.new_block();
+    let b_hdr = fbce.new_block();
+    let b_body = fbce.new_block();
+    let b_ok = fbce.new_block();
+    let b_trap = fbce.new_block();
+    let b_done = fbce.new_block();
+    let p_len = fbce.add_param(u64_2, ValueFact::Unknown, 0);
+    let c0_b = fbce.add_const(ConstData::Scalar(0));
+    let c1_b = fbce.add_const(ConstData::Scalar(1));
+    let c2_b = fbce.add_const(ConstData::Scalar(2));
+    let v0_b = fbce.append_inst(
+        b0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_b.0, 0, 0),
+        u64_2,
+        ValueFact::Const(0),
+    );
+    let v1_b = fbce.append_inst(
+        b0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c1_b.0, 0, 0),
+        u64_2,
+        ValueFact::Const(1),
+    );
+    let v2_b = fbce.append_inst(
+        b0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c2_b.0, 0, 0),
+        u64_2,
+        ValueFact::Const(2),
+    );
+    let ge2 = fbce.append_inst(
+        b0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Ge),
+            p_len.0,
+            v2_b.0,
+        ),
+        bool_2,
+        ValueFact::Unknown,
+    );
+    fbce.append_inst(
+        b0,
+        InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, ge2.0, 0),
+        u64_2,
+        ValueFact::Unknown,
+    );
+    let limit = fbce.append_inst(
+        b0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Sub),
+            p_len.0,
+            v2_b.0,
+        ),
+        u64_2,
+        ValueFact::Unknown,
+    );
+    let init_args = fbce.push_edge_args(&[v0_b]);
+    fbce.set_term(
+        b0,
+        Terminator::Goto(JumpTarget {
+            block: b_hdr,
+            args: init_args,
+        }),
+    );
+    let iv = fbce.add_block_param(b_hdr, u64_2);
+    let loop_cond = fbce.append_inst(
+        b_hdr,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Lt),
+            iv.0,
+            limit.0,
+        ),
+        bool_2,
+        ValueFact::Unknown,
+    );
+    fbce.set_term(
+        b_hdr,
+        Terminator::Branch {
+            cond: loop_cond,
+            then_target: JumpTarget {
+                block: b_body,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: b_done,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    let iv_plus_2 = fbce.append_inst(
+        b_body,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            iv.0,
+            v2_b.0,
+        ),
+        u64_2,
+        ValueFact::Unknown,
+    );
+    let bce_cond = fbce.append_inst(
+        b_body,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Lt),
+            iv_plus_2.0,
+            p_len.0,
+        ),
+        bool_2,
+        ValueFact::Unknown,
+    );
+    fbce.set_term(
+        b_body,
+        Terminator::Branch {
+            cond: bce_cond,
+            then_target: JumpTarget {
+                block: b_ok,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: b_trap,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    let iv_next = fbce.append_inst(
+        b_ok,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            iv.0,
+            v1_b.0,
+        ),
+        u64_2,
+        ValueFact::Unknown,
+    );
+    let next_args = fbce.push_edge_args(&[iv_next]);
+    fbce.set_term(
+        b_ok,
+        Terminator::Goto(JumpTarget {
+            block: b_hdr,
+            args: next_args,
+        }),
+    );
+    fbce.set_term(b_trap, Terminator::Unreachable);
+    fbce.set_term(b_done, Terminator::Return(Some(iv)));
+    fbce.analyze_cfg_and_escapes();
+    let mut cache = kfrc_cfg_opt::OptCache::default();
+    let bce_stats = kfrc_cfg_opt::loops::optimize_loops_and_heap_with_semantic(
+        &mut fbce,
+        &kfrc_cfg_opt::forward::NoCallees,
+        Some(&mut cache),
+    );
+    assert!(
+        bce_stats.bounds_checks_eliminated >= 1,
+        "SCEV BCE with SemanticAnalysis must fold iv+2 < len using Assume(len >= 2); stats={bce_stats:?}"
+    );
+    assert!(
+        matches!(fbce.blocks[b_body.index()].term, Terminator::Goto(t) if t.block == b_ok),
+        "b_body must unconditionally jump to b_ok after semantic SCEV BCE"
+    );
+}
