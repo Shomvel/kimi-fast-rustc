@@ -110,6 +110,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let mut unique_counter = 0u32;
     let mut frozen_counter = 0u32;
     let mut field_unique_domains: HashMap<(u32, u32), AliasDomain> = HashMap::default();
+    let mut field_frozen_domains: HashMap<(u32, u32, u32), AliasDomain> = HashMap::default();
+    let enable_protectors = !crate::PassEnv::get().is_disabled("entry_protector_domains");
     let mut initial_ssa_env: Vec<Option<ValueId>> = vec![None; body.locals.len()];
 
     let sret_param = if has_sret {
@@ -118,6 +120,9 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         });
         func.return_ty = sret_ty;
         let alias = AliasDomain::unique(unique_counter);
+        if enable_protectors && unique_counter < 64 {
+            func.protected_unique_mask |= 1u64 << unique_counter;
+        }
         unique_counter += 1;
         let rec = InstRec::new(Opcode::Param, alias, 0, 0, 0);
         let val = func.alloc_inst(rec, sret_ty, ValueFact::NonNull);
@@ -160,6 +165,16 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 (ty, al, param_fact(&func, ty), db)
             };
         let rec = InstRec::new(Opcode::Param, alias, param_idx as u32, 0, 0);
+        if enable_protectors {
+            if let Some(uid) = alias.unique_index() {
+                func.protected_unique_mask |= 1u64 << uid;
+            } else if alias.is_frozen_or_const() && alias != AliasDomain::READONLY_CONST {
+                let fid = alias.0 - 128;
+                if fid < 64 {
+                    func.protected_frozen_mask |= 1u64 << fid;
+                }
+            }
+        }
         let val = func.alloc_inst(rec, param_ty, fact);
         func.param_values.push(val);
         func.param_tys.push(param_ty);
@@ -365,6 +380,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             frozen_counter: &mut frozen_counter,
             expectations: &mut expectations,
             field_unique_domains: &mut field_unique_domains,
+            field_frozen_domains: &mut field_frozen_domains,
             usize_ty,
             unit_ty,
         };
@@ -560,6 +576,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         frozen_counter: &mut frozen_counter,
                         expectations: &mut expectations,
                         field_unique_domains: &mut field_unique_domains,
+            field_frozen_domains: &mut field_frozen_domains,
                         usize_ty,
                         unit_ty,
                     };
@@ -681,6 +698,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         frozen_counter: &mut frozen_counter,
                         expectations: &mut expectations,
                         field_unique_domains: &mut field_unique_domains,
+            field_frozen_domains: &mut field_frozen_domains,
                         usize_ty,
                         unit_ty,
                     };
@@ -1005,6 +1023,7 @@ struct BlockLowerCtx<'a> {
     pub(super) unique_counter: &'a mut u32,
     pub(super) frozen_counter: &'a mut u32,
     pub(super) field_unique_domains: &'a mut HashMap<(u32, u32), AliasDomain>,
+    pub(super) field_frozen_domains: &'a mut HashMap<(u32, u32, u32), AliasDomain>,
     pub(super) usize_ty: TyId,
     pub(super) unit_ty: TyId,
 }

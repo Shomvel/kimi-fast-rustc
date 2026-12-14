@@ -286,6 +286,8 @@ pub fn fused_forward_reduce(
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
     out.deref_args = std::mem::take(&mut input.deref_args);
+    out.protected_unique_mask = input.protected_unique_mask;
+    out.protected_frozen_mask = input.protected_frozen_mask;
     out.target_features = std::mem::take(&mut input.target_features);
     out.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
     let input = &input;
@@ -487,6 +489,18 @@ pub fn fused_forward_reduce(
                 });
             }
             inter
+        } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("merge_load_pre")
+            && dom.idom[old_bb.index()].is_valid()
+            && let Some(idom_new) = block_map[dom.idom[old_bb.index()].index()]
+            && idom_new.index() < mem_by_block.len()
+        {
+            // L2 (`merge_load_pre`): Loop headers and high-fan-in merges safely inherit
+            // strictly read-only (`Frozen` / `READONLY_CONST`) cached loads from `idom`!
+            mem_by_block[idom_new.index()]
+                .iter()
+                .filter(|(_, cv)| cv.domain.is_frozen_or_const())
+                .map(|(k, cv)| (*k, *cv))
+                .collect()
         } else {
             HashMap::default()
         };
@@ -530,7 +544,7 @@ pub fn fused_forward_reduce(
                     break;
                 }
                 // Record `Assume(cond)` as a dominated true fact for subsequent instructions!
-                path_facts.record_true(&out, cond);
+                path_facts.record_assume_true(&out, cond);
             }
 
             // 1. Check if the combined optimistic lattice already proved this pure inst a constant!
@@ -769,6 +783,13 @@ pub fn fused_forward_reduce(
                 .filter(|r| !r.is_dead() && is_counted_inst(r.op))
                 .count() as i32;
             net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
+            if new_v.index() < out.num_insts()
+                && out.inst(new_v).op == Opcode::BoundsCheck
+                && !kfrc_cfg_ir::PassEnv::get().is_disabled("assume_dom_bce")
+            {
+                let bcr = out.inst(new_v);
+                path_facts.record_bounds_check(&out, ValueId(bcr.a), ValueId(bcr.b));
+            }
             let nocapture_mask = if new_v.index() < out.num_insts()
                 && out.inst(new_v).op == Opcode::Call
             {

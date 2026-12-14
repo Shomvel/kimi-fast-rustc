@@ -1,0 +1,598 @@
+//! Five-dimensional reduced-product Rust semantic facts (`SemanticVal` / `SemanticFacts`).
+//!
+//! Unifies bitwise `KnownBits`, unsigned range `[umin, umax]`, signed range `[smin, smax]`,
+//! enum `variant_mask` + small excluded niche bitmap (`excluded_small`), and pointer/reference
+//! provenance (`non_null`, `align_log2`, `deref_bytes`) into a single finite-height lattice
+//! with an O(1) reduction closure (`normalize`).
+
+use kfrc_body::{ScalarValidRange, TypeShape};
+
+/// Unified Rust semantic product lattice element for one SSA value.
+///
+/// Order: `Top` (unvisited/optimistic) ⊑ `Known(facts)` ⊑ `Bottom` (overdefined).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticVal {
+    /// Optimistic unvisited value (no executable path has defined it yet).
+    Top,
+    /// Five-dimensional reduced product of Rust semantic facts.
+    Known(SemanticFacts),
+    /// Overdefined (no usable constraints).
+    Bottom,
+}
+
+/// Five-dimensional Rust semantic facts for one SSA value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticFacts {
+    /// Dimension 1: Bitwise known-zero / known-one masks (`1` bit = proven 0 / proven 1).
+    pub known_zero: u64,
+    pub known_one: u64,
+    /// Dimension 2: Unsigned inclusive range `[umin, umax]`.
+    pub umin: u64,
+    pub umax: u64,
+    /// Dimension 3: Signed inclusive range `[smin, smax]` (natively models `Ordering` `[-1, 1]`,
+    /// `BinaryOp::Cmp`, and signed `i8..=i64` enums without losing wrap-around information).
+    pub smin: i64,
+    pub smax: i64,
+    /// Dimension 4: Active enum variant bitmask (`0` = unknown/non-enum; bit `v` = variant `v` reachable)
+    /// and excluded small values bitmap (`bit k` for `k in 0..8` = value `k` is provably impossible).
+    pub variant_mask: u64,
+    pub excluded_small: u8,
+    /// Dimension 5: Pointer / reference provenance.
+    pub non_null: bool,
+    /// Guaranteed alignment `2^align_log2` bytes (`0` = 1-byte aligned / unknown).
+    pub align_log2: u8,
+    /// Guaranteed dereferenceable prefix in bytes (`0` = unknown).
+    pub deref_bytes: u32,
+}
+
+impl Default for SemanticFacts {
+    #[inline]
+    fn default() -> Self {
+        Self::UNCONSTRAINED
+    }
+}
+
+impl SemanticFacts {
+    pub const UNCONSTRAINED: Self = Self {
+        known_zero: 0,
+        known_one: 0,
+        umin: 0,
+        umax: u64::MAX,
+        smin: i64::MIN,
+        smax: i64::MAX,
+        variant_mask: 0,
+        excluded_small: 0,
+        non_null: false,
+        align_log2: 0,
+        deref_bytes: 0,
+    };
+
+    /// Exact 64-bit constant.
+    #[inline]
+    pub const fn constant(v: u64) -> Self {
+        let excluded_small = if v < 8 { !(1u8 << (v as u8)) } else { 0xFF };
+        let align_log2 = if v == 0 {
+            0
+        } else {
+            let tz = v.trailing_zeros();
+            if tz > 12 { 12 } else { tz as u8 }
+        };
+        Self {
+            known_zero: !v,
+            known_one: v,
+            umin: v,
+            umax: v,
+            smin: v as i64,
+            smax: v as i64,
+            variant_mask: 0,
+            excluded_small,
+            non_null: v != 0,
+            align_log2,
+            deref_bytes: 0,
+        }
+    }
+
+    /// Unsigned closed interval `[umin, umax]` normalized across all 5 dimensions.
+    #[inline]
+    pub const fn unsigned_range(umin: u64, umax: u64) -> Self {
+        let mut f = Self::UNCONSTRAINED;
+        f.umin = umin;
+        f.umax = umax;
+        f.normalize()
+    }
+
+    /// Signed closed interval `[smin, smax]` (e.g., `Ordering` `[-1, 1]`) normalized across dimensions.
+    #[inline]
+    pub const fn signed_range(smin: i64, smax: i64, bits: u8) -> Self {
+        let mut f = Self::UNCONSTRAINED;
+        f.smin = smin;
+        f.smax = smax;
+        if bits < 64 {
+            let mask = (1u64 << bits) - 1;
+            f.known_zero = !mask;
+            f.umax = mask;
+        }
+        // Mark any small values `k in 0..8` outside `[smin, smax]` as excluded!
+        if smin <= smax {
+            let mut excl = 0u8;
+            let mut k = 0i64;
+            while k < 8 {
+                if k < smin || k > smax {
+                    excl |= 1u8 << (k as u8);
+                }
+                k += 1;
+            }
+            f.excluded_small = excl;
+        }
+        f.normalize()
+    }
+
+    /// `BinaryOp::Cmp` / `core::cmp::Ordering` exact semantics (`{-1, 0, 1}` in `i8` = `{255, 0, 1}`).
+    #[inline]
+    pub const fn ordering() -> Self {
+        Self::signed_range(-1, 1, 8)
+    }
+
+    /// Build `SemanticFacts` from a Rust `ScalarValidRange` (both normal `start <= end` and
+    /// wrap-around `start > end`, such as `Ordering` `255..=1` or `NonZeroI8` `1..=255`).
+    #[inline]
+    pub fn from_valid_range(vr: ScalarValidRange) -> Self {
+        let bits = vr.bits();
+        let width_mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let mut f = Self::UNCONSTRAINED;
+        f.known_zero = !width_mask;
+        f.umax = width_mask;
+
+        if vr.start() <= vr.end() {
+            f.umin = vr.start() as u64;
+            f.umax = (vr.end() as u64) & width_mask;
+            if f.umin > f.umax {
+                f.umin = 0;
+                f.umax = width_mask;
+            }
+        } else if bits <= 64 {
+            // Wrap-around valid range `[start..=width_mask] U [0..=end]`:
+            // In signed view (sign-extending `start` from `bits`), if `start` is negative and
+            // `end` is non-negative, the valid set is a single contiguous signed interval `[smin, smax]`!
+            let shift = 64 - bits;
+            let s_start = ((vr.start() as u64) << shift) as i64 >> shift;
+            let s_end = ((vr.end() as u64) << shift) as i64 >> shift;
+            if s_start <= s_end {
+                f.smin = s_start;
+                f.smax = s_end;
+            }
+            // Mark excluded small constants `k in 0..8` strictly in `(end, start)`.
+            let mut excl = 0u8;
+            let mut k = 0u128;
+            while k < 8 {
+                if k > vr.end() && k < vr.start() {
+                    excl |= 1u8 << (k as u8);
+                }
+                k += 1;
+            }
+            f.excluded_small = excl;
+        }
+        f.normalize()
+    }
+
+    /// Reference / non-null pointer facts (`&T`, `&mut T`, `Box<T>`).
+    #[inline]
+    pub const fn non_null_ref(align: u64, deref_bytes: u32) -> Self {
+        let align_log2 = if align.is_power_of_two() && align > 1 {
+            let tz = align.trailing_zeros();
+            if tz > 12 { 12 } else { tz as u8 }
+        } else {
+            0
+        };
+        let mut f = Self::UNCONSTRAINED;
+        f.non_null = true;
+        f.align_log2 = align_log2;
+        f.deref_bytes = deref_bytes;
+        f.normalize()
+    }
+
+    /// O(1) reduced-product closure (`normalize`): cross-propagates facts across all 5 dimensions.
+    #[inline]
+    pub const fn normalize(mut self) -> Self {
+        // Guard against inconsistent bitmasks (never fabricate contradictory facts).
+        if (self.known_zero & self.known_one) != 0 {
+            return Self::UNCONSTRAINED;
+        }
+
+        // 4. Alignment -> KnownBits low zeros.
+        if self.align_log2 > 0 {
+            let shift = if self.align_log2 > 12 {
+                12
+            } else {
+                self.align_log2
+            };
+            let align_mask = (1u64 << shift) - 1;
+            if (self.known_one & align_mask) == 0 {
+                self.known_zero |= align_mask;
+            }
+        }
+
+        // 1. KnownBits <-> Unsigned range.
+        let kb_min = self.known_one;
+        let kb_max = !self.known_zero;
+        if kb_min > self.umin && kb_min <= self.umax {
+            self.umin = kb_min;
+        }
+        if kb_max < self.umax && kb_max >= self.umin {
+            self.umax = kb_max;
+        }
+        if self.umin > self.umax {
+            self.umin = kb_min;
+            self.umax = kb_max;
+        }
+
+        // Derive common leading prefix bits from `[umin, umax]`.
+        if self.umin == self.umax {
+            let c = self.umin;
+            self.known_zero = !c;
+            self.known_one = c;
+            self.smin = c as i64;
+            self.smax = c as i64;
+            self.non_null = c != 0;
+            self.excluded_small = if c < 8 { !(1u8 << (c as u8)) } else { 0xFF };
+            return self;
+        } else if (self.known_zero | self.known_one) == u64::MAX {
+            let c = self.known_one;
+            self.umin = c;
+            self.umax = c;
+            self.smin = c as i64;
+            self.smax = c as i64;
+            self.non_null = c != 0;
+            self.excluded_small = if c < 8 { !(1u8 << (c as u8)) } else { 0xFF };
+            return self;
+        } else if self.umax < u64::MAX {
+            let common = (self.umin ^ self.umax).leading_zeros();
+            if common > 0 && common < 64 {
+                let prefix_mask = !((1u64 << (64 - common)) - 1);
+                let new_z = (!self.umax) & prefix_mask;
+                let new_o = self.umin & prefix_mask;
+                if ((self.known_zero | new_z) & (self.known_one | new_o)) == 0 {
+                    self.known_zero |= new_z;
+                    self.known_one |= new_o;
+                }
+            }
+        }
+
+        // 2. Signed <-> Unsigned synchronization.
+        if self.smin >= 0 && self.smin <= self.smax {
+            let su_min = self.smin as u64;
+            let su_max = self.smax as u64;
+            if su_min > self.umin && su_min <= self.umax {
+                self.umin = su_min;
+            }
+            if su_max < self.umax && su_max >= self.umin {
+                self.umax = su_max;
+            }
+        }
+        if self.umax <= i64::MAX as u64
+            && ((self.smin == i64::MIN && self.smax == i64::MAX) || self.smin >= 0)
+        {
+            let us_min = self.umin as i64;
+            let us_max = self.umax as i64;
+            if us_min > self.smin && us_min <= self.smax {
+                self.smin = us_min;
+            }
+            if us_max < self.smax && us_max >= self.smin {
+                self.smax = us_max;
+            }
+        }
+
+        // 3. Niche / excluded_small <-> NonNull & range.
+        if self.umin >= 1 || self.known_one != 0 {
+            self.non_null = true;
+        }
+        if self.non_null {
+            self.excluded_small |= 1;
+            if self.umin == 0 && self.umax >= 1 {
+                self.umin = 1;
+            }
+        }
+        if (self.excluded_small & 1) != 0 {
+            self.non_null = true;
+        }
+        // Populate `excluded_small` from `[umin, umax]` and `[smin, smax]`.
+        let mut k = 0u64;
+        while k < 8 {
+            if k < self.umin || k > self.umax {
+                self.excluded_small |= 1u8 << (k as u8);
+            } else if self.smin <= self.smax {
+                let ki = k as i64;
+                if ki < self.smin || ki > self.smax {
+                    self.excluded_small |= 1u8 << (k as u8);
+                }
+            }
+            k += 1;
+        }
+        // Advance `umin` past excluded small values if contiguous from `umin`.
+        while self.umin < 8
+            && self.umin < self.umax
+            && (self.excluded_small & (1u8 << (self.umin as u8))) != 0
+        {
+            self.umin += 1;
+        }
+
+        self
+    }
+
+    /// Exact constant if all bits determined or `umin == umax`.
+    #[inline]
+    pub const fn as_const(self) -> Option<u64> {
+        if self.umin == self.umax {
+            Some(self.umin)
+        } else if (self.known_zero | self.known_one) == u64::MAX {
+            Some(self.known_one)
+        } else {
+            None
+        }
+    }
+
+    /// True if `self` proves `val != k`.
+    #[inline]
+    pub const fn excludes_const(self, k: u64) -> bool {
+        if k < self.umin || k > self.umax {
+            return true;
+        }
+        if (k & self.known_zero) != 0 || ((!k) & self.known_one) != 0 {
+            return true;
+        }
+        if k < 8 && (self.excluded_small & (1u8 << (k as u8))) != 0 {
+            return true;
+        }
+        if self.smin <= self.smax && self.smin >= -128 && self.smax <= 127 && k < 128 {
+            let ki = k as i64;
+            if ki < self.smin || ki > self.smax {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if `val & mask == val` (every bit outside `mask` is already proven 0).
+    #[inline]
+    pub const fn is_mask_redundant(self, mask: u64) -> bool {
+        (!mask & !self.known_zero) == 0
+    }
+
+    /// True if this value is proven to be a valid `Ordering` (`{-1, 0, 1}` / `excluded_small` excludes `2`).
+    #[inline]
+    pub const fn is_ordering_non_none(self) -> bool {
+        (self.excluded_small & (1u8 << 2)) != 0 || (self.smin >= -1 && self.smax <= 1)
+    }
+
+    /// Self-consistency assertion (`verify.rs` / `KFRC_VERIFY=1` defense §6.2).
+    #[inline]
+    pub const fn is_consistent(self) -> bool {
+        (self.known_zero & self.known_one) == 0
+            && self.umin <= self.umax
+            && self.smin <= self.smax
+    }
+
+    /// Self-consistency check with IR type (Floats must never carry integer range / NonNull facts).
+    #[inline]
+    pub fn is_consistent_for_shape(self, shape: &TypeShape) -> bool {
+        if !self.is_consistent() {
+            return false;
+        }
+        if matches!(shape, TypeShape::Float { .. }) {
+            return self.known_zero == 0
+                && self.known_one == 0
+                && self.umin == 0
+                && self.umax == u64::MAX
+                && !self.non_null
+                && self.excluded_small == 0;
+        }
+        true
+    }
+
+    /// Monotone join (`⊔`) at CFG merge points.
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        let vm = if self.variant_mask != 0 && other.variant_mask != 0 {
+            self.variant_mask | other.variant_mask
+        } else {
+            0
+        };
+        let umin = if self.umin < other.umin {
+            self.umin
+        } else {
+            other.umin
+        };
+        let umax = if self.umax > other.umax {
+            self.umax
+        } else {
+            other.umax
+        };
+        let smin = if self.smin < other.smin {
+            self.smin
+        } else {
+            other.smin
+        };
+        let smax = if self.smax > other.smax {
+            self.smax
+        } else {
+            other.smax
+        };
+        let align_log2 = if self.align_log2 < other.align_log2 {
+            self.align_log2
+        } else {
+            other.align_log2
+        };
+        let deref_bytes = if self.deref_bytes < other.deref_bytes {
+            self.deref_bytes
+        } else {
+            other.deref_bytes
+        };
+        Self {
+            known_zero: self.known_zero & other.known_zero,
+            known_one: self.known_one & other.known_one,
+            umin,
+            umax,
+            smin,
+            smax,
+            variant_mask: vm,
+            excluded_small: self.excluded_small & other.excluded_small,
+            non_null: self.non_null && other.non_null,
+            align_log2,
+            deref_bytes,
+        }
+        .normalize()
+    }
+
+    /// Monotone meet (`⊓`) for combining branch/Assume refinements with type validity facts.
+    /// Returns `None` if the conjunction is unsatisfiable (provably dead branch!).
+    #[inline]
+    pub const fn meet(self, other: Self) -> Option<Self> {
+        let kz = self.known_zero | other.known_zero;
+        let ko = self.known_one | other.known_one;
+        if (kz & ko) != 0 {
+            return None;
+        }
+        let umin = if self.umin > other.umin {
+            self.umin
+        } else {
+            other.umin
+        };
+        let umax = if self.umax < other.umax {
+            self.umax
+        } else {
+            other.umax
+        };
+        if umin > umax {
+            return None;
+        }
+        let smin = if self.smin > other.smin {
+            self.smin
+        } else {
+            other.smin
+        };
+        let smax = if self.smax < other.smax {
+            self.smax
+        } else {
+            other.smax
+        };
+        if smin > smax {
+            return None;
+        }
+        let vm = match (self.variant_mask, other.variant_mask) {
+            (0, x) | (x, 0) => x,
+            (a, b) => {
+                let inter = a & b;
+                if inter == 0 {
+                    return None;
+                }
+                inter
+            }
+        };
+        let align_log2 = if self.align_log2 > other.align_log2 {
+            self.align_log2
+        } else {
+            other.align_log2
+        };
+        let deref_bytes = if self.deref_bytes > other.deref_bytes {
+            self.deref_bytes
+        } else {
+            other.deref_bytes
+        };
+        let res = Self {
+            known_zero: kz,
+            known_one: ko,
+            umin,
+            umax,
+            smin,
+            smax,
+            variant_mask: vm,
+            excluded_small: self.excluded_small | other.excluded_small,
+            non_null: self.non_null || other.non_null,
+            align_log2,
+            deref_bytes,
+        }
+        .normalize();
+        if let Some(c) = res.as_const()
+            && ((c < 8 && (res.excluded_small & (1u8 << (c as u8))) != 0)
+                || (res.non_null && c == 0))
+        {
+            return None;
+        }
+        Some(res)
+    }
+
+    /// Validity-bounded widening for loop-header `BlockParam`s: widens unstable range dimensions
+    /// to `type_bound` (NEVER looser than the value's Rust type validity invariant!).
+    #[inline]
+    pub const fn widen(self, new_val: Self, type_bound: Self) -> Self {
+        let mut out = self.join(new_val);
+        if new_val.umin < self.umin {
+            out.umin = type_bound.umin;
+        }
+        if new_val.umax > self.umax {
+            out.umax = type_bound.umax;
+        }
+        if new_val.smin < self.smin {
+            out.smin = type_bound.smin;
+        }
+        if new_val.smax > self.smax {
+            out.smax = type_bound.smax;
+        }
+        out.known_zero |= type_bound.known_zero;
+        out.excluded_small |= type_bound.excluded_small;
+        out.non_null = out.non_null || type_bound.non_null;
+        if type_bound.align_log2 > out.align_log2 {
+            out.align_log2 = type_bound.align_log2;
+        }
+        if type_bound.deref_bytes > out.deref_bytes {
+            out.deref_bytes = type_bound.deref_bytes;
+        }
+        out.normalize()
+    }
+}
+
+impl SemanticVal {
+    #[inline]
+    pub const fn constant(v: u64) -> Self {
+        Self::Known(SemanticFacts::constant(v))
+    }
+
+    #[inline]
+    pub const fn facts(self) -> SemanticFacts {
+        match self {
+            Self::Known(f) => f,
+            Self::Top | Self::Bottom => SemanticFacts::UNCONSTRAINED,
+        }
+    }
+
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Top, x) | (x, Self::Top) => x,
+            (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
+            (Self::Known(a), Self::Known(b)) => {
+                let j = a.join(b);
+                if j.known_zero == 0
+                    && j.known_one == 0
+                    && j.umin == 0
+                    && j.umax == u64::MAX
+                    && j.smin == i64::MIN
+                    && j.smax == i64::MAX
+                    && j.variant_mask == 0
+                    && j.excluded_small == 0
+                    && !j.non_null
+                    && j.align_log2 == 0
+                    && j.deref_bytes == 0
+                {
+                    Self::Bottom
+                } else {
+                    Self::Known(j)
+                }
+            }
+        }
+    }
+}

@@ -458,6 +458,11 @@ pub struct RecordedTypes {
     freeze_types: HashSet<TyId>,
     /// Producer-certified `T: Unpin` (safe for `noalias` / `AliasDomain::Unique` on `&mut T` / `Box<T>`).
     unpin_types: HashSet<TyId>,
+    /// Producer-certified `core::cell::UnsafeCell<T>` nominal types (forbids inner field-level Freeze).
+    unsafe_cells: HashSet<TyId>,
+    /// Producer-certified per-field `Freeze` bitmask for `!Freeze` structs/tuples (`bit i == 1` iff
+    /// field `i` is `Freeze` and outer type is neither `UnsafeCell` nor `union`).
+    field_freeze_masks: HashMap<TyId, u64>,
     /// Producer-certified struct field borrow permissions (`FieldPerm::Frozen` / `Unique`).
     field_permissions: HashMap<TyId, Vec<FieldPerm>>,
 }
@@ -659,6 +664,50 @@ impl RecordedTypes {
 
     pub fn record_unpin(&mut self, ty: TyId) {
         self.unpin_types.insert(ty);
+    }
+
+    pub fn record_unsafe_cell(&mut self, ty: TyId) {
+        self.unsafe_cells.insert(ty);
+    }
+
+    #[inline]
+    pub fn is_unsafe_cell(&self, ty: TyId) -> bool {
+        if let Some(base) = self.base_for(ty)
+            && base.unsafe_cells.contains(&ty)
+        {
+            return true;
+        }
+        self.unsafe_cells.contains(&ty)
+    }
+
+    pub fn record_field_freeze_mask(&mut self, ty: TyId, mask: u64) {
+        if mask != 0 && !self.is_union(ty) && !self.is_unsafe_cell(ty) {
+            self.field_freeze_masks.insert(ty, mask);
+        }
+    }
+
+    #[inline]
+    pub fn field_freeze_mask(&self, ty: TyId) -> u64 {
+        if self.is_union(ty) || self.is_unsafe_cell(ty) {
+            return 0;
+        }
+        if let Some(base) = self.base_for(ty)
+            && let Some(&m) = base.field_freeze_masks.get(&ty)
+        {
+            return m;
+        }
+        self.field_freeze_masks.get(&ty).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn is_field_freeze(&self, ty: TyId, field_idx: usize) -> bool {
+        if self.is_union(ty) || self.is_unsafe_cell(ty) {
+            return false;
+        }
+        if self.is_freeze(ty) {
+            return true;
+        }
+        field_idx < 64 && ((self.field_freeze_mask(ty) & (1u64 << field_idx)) != 0)
     }
 
     #[inline]
@@ -893,6 +942,8 @@ impl RecordedTypes {
             && !src.scalar_validity.contains_key(&ty)
             && !src.freeze_types.contains(&ty)
             && !src.unpin_types.contains(&ty)
+            && !src.unsafe_cells.contains(&ty)
+            && !src.field_freeze_masks.contains_key(&ty)
             && !src.field_permissions.contains_key(&ty)
         {
             return dst_ty;
@@ -930,6 +981,13 @@ impl RecordedTypes {
         }
         if src.is_unpin(ty) && !self.is_unpin(dst_ty) {
             self.record_unpin(dst_ty);
+        }
+        if src.is_unsafe_cell(ty) && !self.is_unsafe_cell(dst_ty) {
+            self.record_unsafe_cell(dst_ty);
+        }
+        let ffm = src.field_freeze_mask(ty);
+        if ffm != 0 && self.field_freeze_mask(dst_ty) == 0 {
+            self.record_field_freeze_mask(dst_ty, ffm);
         }
         if let Some(perms) = src.field_permissions(ty)
             && self.field_permissions(dst_ty).is_none()

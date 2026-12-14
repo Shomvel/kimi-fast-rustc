@@ -1,0 +1,170 @@
+//! Unified Rust Semantic Lattice Engine (`kfrc-cfg-opt::semantic`).
+//!
+//! Single source of truth for Rust type validity facts (`SemanticVal` / `SemanticFacts`),
+//! value-boundary seeding (`TypeValiditySeeder`), and dominator-scoped relations
+//! (`DomRelationTable` / `SemanticQuery`).
+
+pub mod dom_rel;
+pub mod facts;
+
+pub use dom_rel::{BlockRelations, DomRelationTable, SemanticQuery};
+pub use facts::{SemanticFacts, SemanticVal};
+
+use kfrc_body::{BinaryOp, ScalarValidity, TypeOracle, TypeShape};
+use kfrc_cfg_ir::ir::{Function, Opcode, ValueId, decode_binop};
+
+/// Unified boundary seeder (`TypeValiditySeeder`): derives sound Rust type validity facts
+/// for `Param`, `Load`, Rust-ABI `Call`, `ExtractWord`/`Field` (`ScalarValidity::Pair`),
+/// `SliceLen`, `BinaryOp::Cmp`, and `Discriminant`.
+pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
+    if !v.is_valid() || v.index() >= func.num_insts() {
+        return None;
+    }
+    let rec = func.inst(v);
+    if rec.is_dead() {
+        return None;
+    }
+    let ty = func.ty(v);
+    if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
+        return None;
+    }
+
+    match rec.op {
+        Opcode::SliceLen => {
+            let src = ValueId(rec.a);
+            let elem_sz = match func.types.shape(func.ty(src)) {
+                TypeShape::Reference { pointee, .. }
+                | TypeShape::RawPointer { pointee, .. }
+                | TypeShape::PlaceAddress { pointee } => match func.types.shape(*pointee) {
+                    TypeShape::Slice { element } => {
+                        func.types.size_align(*element).map_or(1, |sa| sa.size)
+                    }
+                    TypeShape::Str => 1,
+                    _ => 1,
+                },
+                _ => 1,
+            };
+            if elem_sz > 0 {
+                let max_len = (i64::MAX as u64) / elem_sz;
+                return Some(SemanticFacts::unsigned_range(0, max_len));
+            }
+            None
+        }
+        Opcode::BinOp if decode_binop(rec.aux) == BinaryOp::Cmp => {
+            Some(SemanticFacts::ordering())
+        }
+        Opcode::ExtractWord | Opcode::Field => {
+            let lane = rec.aux;
+            if lane > 1 {
+                return None;
+            }
+            let src = ValueId(rec.a);
+            if !src.is_valid() || src.index() >= func.num_insts() {
+                return None;
+            }
+            let src_ty = func.ty(src);
+            if let Some(ScalarValidity::Pair { first, second, .. }) =
+                func.types.scalar_validity(src_ty)
+            {
+                let range_opt = if lane == 0 { first } else { second };
+                if let Some(vr) = range_opt {
+                    let dst_bits = func.types.size_align(ty).map_or(0, |sa| sa.size * 8);
+                    if dst_bits == u64::from(vr.bits()) {
+                        return Some(SemanticFacts::from_valid_range(vr));
+                    }
+                }
+            }
+            // Fat reference data pointer (`lane == 0`) inherits non-null + pointee alignment.
+            if lane == 0
+                && let TypeShape::Reference { pointee, .. } = func.types.shape(src_ty)
+            {
+                let align = match func.types.shape(*pointee) {
+                    TypeShape::Slice { element } => {
+                        func.types.size_align(*element).map_or(1, |sa| sa.align)
+                    }
+                    TypeShape::Str => 1,
+                    _ => func.types.size_align(*pointee).map_or(1, |sa| sa.align),
+                };
+                return Some(SemanticFacts::non_null_ref(align, 0));
+            }
+            None
+        }
+        Opcode::Param => {
+            let mut f = seed_from_ty(func, ty)?;
+            if let Some(pi) = func.param_values.iter().position(|&p| p == v)
+                && let Some(&db) = func.deref_args.get(pi)
+                && db > f.deref_bytes
+            {
+                f.deref_bytes = db;
+            }
+            Some(f.normalize())
+        }
+        Opcode::Load | Opcode::Call => {
+            // For extern "C" FFI calls (unmangled C symbols), do NOT assume Rust bool/enum narrowing.
+            if rec.op == Opcode::Call
+                && let Some(cdecl) = func.callees.get(rec.aux as usize)
+                && !cdecl.symbol.starts_with("_R")
+                && !cdecl.symbol.starts_with("_ZN")
+            {
+                return None;
+            }
+            seed_from_ty(func, ty)
+        }
+        Opcode::Discriminant => {
+            let src = ValueId(rec.a);
+            if src.is_valid() && src.index() < func.num_insts() {
+                let src_ty = func.ty(src);
+                if let Some(nv) = func.types.semantic().variant_count(src_ty)
+                    && nv > 0
+                    && func.types.enum_layout(src_ty).is_some_and(|el| {
+                        matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
+                    })
+                {
+                    // Direct tag encodings may still have arbitrary explicit discriminants;
+                    // use recorded ScalarValidity if present.
+                    if let Some(ScalarValidity::Scalar(vr)) = func.types.scalar_validity(ty) {
+                        return Some(SemanticFacts::from_valid_range(vr));
+                    }
+                }
+            }
+            seed_from_ty(func, ty)
+        }
+        _ => None,
+    }
+}
+
+/// Derive base `SemanticFacts` from a Rust `TyId` alone (used at value boundaries and widening).
+pub fn seed_from_ty(func: &Function, ty: kfrc_body::TyId) -> Option<SemanticFacts> {
+    let shape = func.types.shape(ty);
+    if matches!(shape, TypeShape::Float { .. }) {
+        return None;
+    }
+    if let Some(ScalarValidity::Scalar(vr)) = func.types.scalar_validity(ty) {
+        return Some(SemanticFacts::from_valid_range(vr));
+    }
+    match shape {
+        TypeShape::Bool => Some(SemanticFacts::unsigned_range(0, 1)),
+        TypeShape::Char => Some(SemanticFacts::unsigned_range(0, 0x0010_FFFF)),
+        TypeShape::Reference { pointee, .. } => {
+            let (align, deref) = func.types.size_align(*pointee).map_or((1, 0), |sa| {
+                (sa.align, u32::try_from(sa.size).unwrap_or(u32::MAX))
+            });
+            Some(SemanticFacts::non_null_ref(align, deref))
+        }
+        TypeShape::Int { width, signed } => {
+            let bits = width.bits(64);
+            if bits < 64 {
+                if *signed {
+                    let smin = -(1i64 << (bits - 1));
+                    let smax = (1i64 << (bits - 1)) - 1;
+                    Some(SemanticFacts::signed_range(smin, smax, bits as u8))
+                } else {
+                    Some(SemanticFacts::unsigned_range(0, (1u64 << bits) - 1))
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}

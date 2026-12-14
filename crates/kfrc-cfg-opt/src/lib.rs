@@ -27,6 +27,7 @@ pub mod policy;
 pub mod reducers;
 mod result_forward;
 pub mod scalar_ext;
+pub mod semantic;
 pub mod slp;
 pub(crate) mod util;
 

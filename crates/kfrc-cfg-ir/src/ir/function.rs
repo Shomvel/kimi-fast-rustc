@@ -385,6 +385,12 @@ pub struct Function {
     /// Guaranteed dereferenceable byte count for each entry parameter (`0` if unknown).
     /// Populated from Rust `&T`, `&mut T`, `PassMode::Indirect`, and `sret` layouts.
     pub deref_args: Vec<u32>,
+    /// Stacked/Tree Borrows entry Protector bitmask for `AliasDomain::Unique(id)` (`id < 64`).
+    /// Set ONLY for entry parameters (`&mut T`, `sret`, `Indirect`), NEVER for local borrows or inlined callees.
+    pub protected_unique_mask: u64,
+    /// Stacked/Tree Borrows entry Protector bitmask for `AliasDomain::Frozen(id)` (`id < 64`).
+    /// Set ONLY for entry `&T` parameters (and their field-level `Freeze` projections), NEVER leaked across inline.
+    pub protected_frozen_mask: u64,
     /// Effective x86-64 target features for this function (crate base features
     /// unioned with per-function `#[target_feature]` attributes). Shared truth
     /// source for inlining compatibility and backend ISA legality.
@@ -492,6 +498,8 @@ impl Function {
             compile_tier: CompileTier::Tier1Warm,
             is_nounwind: false,
             deref_args: Vec::new(),
+            protected_unique_mask: 0,
+            protected_frozen_mask: 0,
             target_features: crate::target_features::TargetFeatureSet::baseline(),
             graph_id: next_graph_id(),
             cfg_epoch: 0,
