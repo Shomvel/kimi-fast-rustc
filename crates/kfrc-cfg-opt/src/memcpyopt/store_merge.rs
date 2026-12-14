@@ -808,11 +808,112 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
 
     merged_total += run_u64_splat_to_vec_promote(func);
     merged_total += run_simd_lane0_and_const_vec_promote(func);
+    if func.target_features.has_avx2()
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_const_broadcast")
+    {
+        merged_total += broadcast_repeated_halves(func);
+    }
 
     if merged_total > 0 {
         func.recompute_uses();
     }
     merged_total
+}
+
+/// After constant store merging, a local 256-bit literal can be two identical
+/// 128-bit constants stored to a temporary and immediately read back as a YMM.
+/// Broadcast the first constant directly, without widening any memory access.
+fn broadcast_repeated_halves(f: &mut Function) -> u32 {
+    use kfrc_body::Simd128Op;
+    use kfrc_cfg_ir::ir::encode_simd_op;
+
+    if !f.slots.iter().any(|s| s.size == 32 && s.align >= 32 && !s.is_indirect_ret) {
+        return 0;
+    }
+    let half_bits = |v: ValueId| {
+        let r = f.inst(v);
+        if r.op == Opcode::Const && f.vec_width_bits(f.ty(v)) == Some(128) {
+            match f.consts[r.aux as usize] {
+                ConstData::Scalar(bits) => return Some(bits),
+                ConstData::VecZero => return Some(0),
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut candidates = Vec::new();
+    for bb in f.compute_rpo() {
+        let mut stores = [ValueId::NONE; 2];
+        for &v in &f.blocks[bb.index()].insts {
+            let r = f.inst(v);
+            if r.is_dead() || r.op == Opcode::Const {
+                continue;
+            }
+            if r.op == Opcode::Store {
+                stores = [stores[1], v];
+                continue;
+            }
+            let [lo, hi] = std::mem::replace(&mut stores, [ValueId::NONE; 2]);
+            if r.op != Opcode::Load || r.is_pinned() || !lo.is_valid() || r.aux != 0 {
+                continue;
+            }
+            let (a, b) = (f.inst(lo), f.inst(hi));
+            let addr = ValueId(r.a);
+            let base = f.inst(addr);
+            if base.op != Opcode::SlotAddr || a.a != r.a || b.a != r.a
+                || (a.aux, b.aux) != (0, 16) || !r.alias.is_local()
+                || a.alias != r.alias || b.alias != r.alias
+                || f.vec_width_bits(f.ty(v)) != Some(256)
+            {
+                continue;
+            }
+            let sid = SlotId(base.aux);
+            let slot = &f.slots[sid.index()];
+            if slot.size != 32 || slot.align < 32 || slot.ty != f.ty(v)
+                || slot.is_indirect_ret || f.is_slot_retired(sid)
+            {
+                continue;
+            }
+            let half = ValueId(a.b);
+            if let Some(bits) = half_bits(half)
+                && half_bits(ValueId(b.b)) == Some(bits)
+            {
+                candidates.push((sid, addr, lo, hi, v, half));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    // Count slot definitions by identity, not alias tags (local(*) can be
+    // shared). Reject a second address or any lifetime marker. Fresh uses
+    // include terminators, edge arguments and all derived pointers.
+    let mut refs = vec![0u32; f.slots.len()];
+    for r in f.insts() {
+        if !r.is_dead() && matches!(r.op, Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead) {
+            refs[r.aux as usize] += 1;
+        }
+    }
+    f.recompute_uses();
+    let mut changed = 0;
+    for (sid, addr, lo, hi, load, half) in candidates {
+        if refs[sid.index()] != 1 || f.inst(addr).uses != 3
+            || f.inst(lo).uses != 0 || f.inst(hi).uses != 0
+        {
+            continue;
+        }
+        *f.inst_mut(load) = InstRec::new(
+            Opcode::VecUnary, AliasDomain::NONE, encode_simd_op(Simd128Op::Broadcast128), half.0, 0,
+        );
+        f.set_fact(load, ValueFact::Unknown);
+        f.mark_dead(lo);
+        f.mark_dead(hi);
+        f.mark_dead(addr);
+        f.retire_slot(sid);
+        changed += 1;
+    }
+    changed
 }
 
 /// P4 (Zen 4 STLF elimination): Promote contiguous runs of 4x 8-byte (AVX2 32B) or
