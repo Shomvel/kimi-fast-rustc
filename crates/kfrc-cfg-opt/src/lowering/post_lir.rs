@@ -16,7 +16,7 @@ use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, InstRec, Opcode, SymbolId, Terminator, ValueFact, ValueId, decode_binop,
+    ConstData, Function, InstRec, JumpTarget, Opcode, SymbolId, Terminator, ValueFact, ValueId, decode_binop,
     decode_cast, decode_unop, encode_binop, encode_unop,
 };
 use kfrc_cfg_ir::pointer::scalar_const_u64;
@@ -180,6 +180,80 @@ fn scalar_storage_bits(func: &Function, ty: kfrc_body::TyId) -> Option<u8> {
     match sa.size {
         1 | 2 | 4 | 8 => Some((sa.size * 8) as u8),
         _ => None,
+    }
+}
+
+/// Test the two arms under the *corresponding* value of the guard.
+/// A selected integer need not itself be a bool (e.g. a niche tag).
+/// Leave the select alive if another use needs its actual bits.
+fn select_branch(f: &Function, v: ValueId, yes: JumpTarget, no: JumpTarget) -> Option<Terminator> {
+    let s = f.inst(v);
+    if s.op != Opcode::Select || s.is_pinned() || s.is_dead() {
+        return None;
+    }
+    let guard = ValueId(s.aux);
+    if !matches!(f.types.shape(f.ty(guard)), TypeShape::Bool) {
+        return None;
+    }
+    let bits = f.scalar_int_info(f.ty(v))?.0;
+    if bits == 0 || bits > 64 {
+        return None;
+    }
+    let mask = bit_mask(bits);
+    let truth = |arm: ValueId, taken: bool| {
+        if f.scalar_int_info(f.ty(arm))?.0 != bits {
+            return None;
+        }
+        if let Some(c) = scalar_const_u64(f, arm) {
+            return Some(c & mask != 0);
+        }
+        match f.fact(arm) {
+            ValueFact::NonNull if bits == 64 => return Some(true),
+            ValueFact::UnsignedRange { min, max } if min > 0 && min <= max && max <= mask => {
+                return Some(true);
+            }
+            _ => {}
+        }
+        // If substituting zero would force the opposite branch, this
+        // arm cannot be zero. No nonnull assumption about raw pointers.
+        let cmp = f.inst(guard);
+        if cmp.op != Opcode::BinOp || !matches!(f.types.shape(f.ty(arm)), TypeShape::Int { .. }) {
+            return None;
+        }
+        let op = decode_binop(cmp.aux);
+        if !matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        ) {
+            return None;
+        }
+        let at_zero = |x| {
+            let id = ValueId(x);
+            if f.ty(id) != f.ty(arm) {
+                return None;
+            }
+            if id == arm {
+                Some(0)
+            } else {
+                scalar_const_u64(f, id)
+            }
+        };
+        let signed = cmp.is_signed();
+        if signed != f.scalar_int_info(f.ty(arm))?.1 && !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            return None;
+        }
+        let result =
+            eval_const_scalar_binop(op, signed, bits, 1, at_zero(cmp.a)?, at_zero(cmp.b)?)?;
+        ((result != 0) != taken).then_some(true)
+    };
+    match (truth(ValueId(s.a), true)?, truth(ValueId(s.b), false)?) {
+        (true, true) => Some(Terminator::Goto(yes)),
+        (false, false) => Some(Terminator::Goto(no)),
+        (t, _) => Some(Terminator::Branch {
+            cond: guard,
+            then_target: if t { yes } else { no },
+            else_target: if t { no } else { yes },
+        }),
     }
 }
 
@@ -713,6 +787,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
     }
 
     // Fold constant `Branch`/`Switch` terminators and 2-way Switches (`[0 => a, 1 => b] -> Branch`).
+    let select_truth = post_lir_fold && !PassEnv::get().is_disabled("select_truth");
     let mut cfg_changed = false;
     for &bb in &rpo {
         let replacement = match &func.blocks[bb.index()].term {
@@ -722,6 +797,12 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                 else_target,
             } => scalar_const_u64(func, *cond).map(|c| {
                 Terminator::Goto(if c != 0 { *then_target } else { *else_target })
+            }).or_else(|| {
+                if select_truth {
+                    select_branch(func, *cond, *then_target, *else_target)
+                } else {
+                    None
+                }
             }),
             Terminator::Switch {
                 discriminant,
@@ -735,6 +816,11 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         .find(|&&(k, _)| k == dv)
                         .map_or(*otherwise, |&(_, t)| t);
                     Some(Terminator::Goto(chosen))
+                } else if select_truth
+                    && let [(0, zero)] = cases.as_slice()
+                    && let Some(branch) = select_branch(func, d, *otherwise, *zero)
+                {
+                    Some(branch)
                 } else if let [(key @ (0 | 1), target)] = cases.as_slice()
                     && matches!(func.types.shape(func.ty(d)), TypeShape::Bool | TypeShape::Int { .. })
                     && func.scalar_int_info(func.ty(d)).is_some_and(|(bits, _)| bits <= 64)

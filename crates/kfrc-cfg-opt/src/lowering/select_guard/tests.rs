@@ -125,3 +125,83 @@ fn guard_polarity_and_payload_lifetime() {
         }
     }
 }
+
+#[test]
+fn selected_integer_is_nonzero_only_under_the_proven_comparison() {
+    for (op, swapped, can_fold) in [
+        (BinaryOp::Gt, false, true),
+        (BinaryOp::Le, true, true),
+        (BinaryOp::Lt, false, false), // x == 0 takes the unproven arm
+        (BinaryOp::Ge, true, false),
+    ] {
+        let mut types = RecordedTypes::new();
+        let ty = types.intern_shape(TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        });
+        let bit = types.intern_shape(TypeShape::Bool);
+        let mut f = Function::new(
+            "branch_on_select",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            ty,
+            types,
+        );
+        let x = f.add_param(ty, ValueFact::Unknown, 0);
+        let [entry, yes, no] = std::array::from_fn(|_| f.new_block());
+        let [zero, k] = [0u64, 128].map(|n| {
+            let c = f.add_const(ConstData::Scalar(n.into()));
+            f.append_inst(
+                entry,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                ty,
+                ValueFact::Const(n),
+            )
+        });
+        let guard = f.append_inst(
+            entry,
+            InstRec::binop(op, false, x.0, k.0),
+            bit,
+            ValueFact::Unknown,
+        );
+        let (t, e) = if swapped { (zero, x) } else { (x, zero) };
+        let v = f.append_inst(
+            entry,
+            InstRec::new(Opcode::Select, AliasDomain::NONE, guard.0, t.0, e.0),
+            ty,
+            ValueFact::Unknown,
+        );
+        let edge = |block| JumpTarget {
+            block,
+            args: Default::default(),
+        };
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: v,
+                then_target: edge(yes),
+                else_target: edge(no),
+            },
+        );
+        f.set_term(yes, Terminator::Return(Some(v)));
+        f.set_term(no, Terminator::Return(Some(k)));
+        let original = f.clone();
+        crate::lowering::post_lir::lir_cleanup(&mut f);
+        verify_function(&f).unwrap();
+        let Terminator::Branch { cond, .. } = f.blocks[0].term else {
+            panic!()
+        };
+        assert_eq!(cond, if can_fold { guard } else { v });
+        for n in 0..=255 {
+            let run = |f| {
+                eval_function(f, &[EvalValue::Scalar(n)], &Default::default())
+                    .unwrap()
+                    .value
+            };
+            assert_eq!(run(&original), run(&f));
+        }
+    }
+}
