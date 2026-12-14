@@ -1871,7 +1871,36 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             let mixed_enum = floads.iter().map(|&(_, l, _)| func.ty(l)).find(|&ty| func.types.semantic().is_enum(ty))
                 .is_some_and(|ty| fstores.iter().any(|&(_, _, v, _)| func.ty(v) != ty)
                     || floads.iter().any(|&(_, l, _)| func.ty(l) != ty));
-            if mixed_enum && (cold_pea_entries.is_some() || fstores.len() != 1) {
+            // A nullable pointer can arrive as two different *scalar*
+            // types, zero and a pointer. Carry a neutral word through SSA
+            // and reinterpret it only at the original enum read. Never copy
+            // a source enum's discriminant, or synthesize a missing word.
+            let nullable_word = mixed_enum && fstores.len() > 1 && floads.len() == 1
+                && !has_field_escapes && !has_cold_escapes && foff == 0 && fsz == 8
+                && !PassEnv::get().is_disabled("sroa_niche_word")
+                && {
+                    let (join, load, _) = floads[0];
+                    let ty = func.ty(load);
+                    let slot = &func.slots[si];
+                    let is_zero = |v: ValueId| {
+                        matches!(func.types.shape(func.ty(v)), TypeShape::Int { signed: false, .. })
+                            && func.inst(v).op == Opcode::Const && const_scalar_of(func, v) == Some(0)
+                    };
+                    slot.ty == ty && slot.size == 8 && !func.inst(load).is_pinned()
+                        && func.types.enum_layout(ty).is_some_and(|layout| {
+                            matches!(&layout.encoding, kfrc_body::TagEncoding::Niche {
+                                untagged_variant, niche_variants, ..
+                            } if niche_variants.start() == niche_variants.end()
+                                && cfg_simplify::excludes_zero_word(func, ty, *untagged_variant))
+                        })
+                        && fstores.iter().any(|&(_, _, v, _)| is_zero(v))
+                        && fstores.iter().all(|&(b, _, v, _)| {
+                            matches!(func.blocks[b.index()].term, Terminator::Goto(t) if t.block == join)
+                                && (is_zero(v) || matches!(func.types.shape(func.ty(v)),
+                                    TypeShape::RawPointer { .. } | TypeShape::Reference { .. }))
+                        })
+                };
+            if mixed_enum && !nullable_word && (cold_pea_entries.is_some() || fstores.len() != 1) {
                 all_fields_promoted = false;
                 continue;
             }
@@ -2064,7 +2093,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 }
             }
 
-            if mixed_enum {
+            if mixed_enum && !nullable_word {
                 all_fields_promoted = false;
                 continue;
             }
@@ -2233,7 +2262,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 && (!used_sl_undef
                     || is_small_gpr_scalar
                     || (live_in_count <= 3 && !live_in_hits_loop_header && !live_in[0]));
-            if publication.is_some() && (!all_live_defined || used_sl_undef) {
+            if (publication.is_some() || nullable_word) && (!all_live_defined || used_sl_undef) {
                 all_fields_promoted = false;
                 continue;
             }
@@ -2442,9 +2471,9 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         cur = undef_zero;
                     } else if load_set.contains_key(&v) {
                         let src = cur.or(undef_zero).expect("verified load has reaching def");
-                        let needs_transmute = allow_signedness_cast
+                        let needs_transmute = nullable_word || (allow_signedness_cast
                             && single_reg_layout(func, func.ty(v))
-                                != single_reg_layout(func, func.ty(src));
+                                != single_reg_layout(func, func.ty(src)));
                         if needs_transmute {
                             func.insts_mut()[v.index()] = InstRec::new(
                                 Opcode::Cast,
