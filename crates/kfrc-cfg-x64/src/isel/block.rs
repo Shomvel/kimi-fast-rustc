@@ -703,9 +703,15 @@ impl<'a> IselCtx<'a> {
         });
         let mut fused_cmp_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
         let mut skipped_loads: HashMap<ValueId, ()> = HashMap::default();
-        if !self.wide_edges.loads.is_empty() {
+        if !self.wide_edges.loads.is_empty()
+            || !self.wide_edges.dead_addrs.is_empty()
+            || !self.wide_edges.callee_skipped_writes.is_empty()
+        {
             for &v in &block.insts {
-                if self.wide_edges.loads.contains(&v) {
+                if self.wide_edges.loads.contains(&v)
+                    || self.wide_edges.dead_addrs.contains(&v)
+                    || self.wide_edges.callee_skipped_writes.contains(&v)
+                {
                     skipped_loads.insert(v, ());
                 }
             }
@@ -731,6 +737,8 @@ impl<'a> IselCtx<'a> {
             for (load,mask) in [(a,b),(b,a)] {
                 let lr = self.func.inst(load);
                 if lr.op != Opcode::Load || lr.is_pinned() || lr.uses != 1
+                    || skipped_loads.contains_key(&load)
+                    || self.wide_edges.sub_loads.contains_key(&load)
                     || self.func.ty(load) != self.func.ty(mask)
                     || !matches!(self.func.scalar_int_info(self.func.ty(load)),Some((8|16|32|64,_))) { continue; }
                 if let Some(&pos) = inst_pos.get(&load)
@@ -768,7 +776,12 @@ impl<'a> IselCtx<'a> {
                 let is_cast = cand_rec.op == Opcode::Cast;
                 let load = if is_cast { ValueId(cand_rec.a) } else { cand };
                 let lr = self.func.inst(load);
-                if lr.op != Opcode::Load || lr.is_pinned() || lr.uses != 1 || skipped_loads.contains_key(&load) {
+                if lr.op != Opcode::Load
+                    || lr.is_pinned()
+                    || lr.uses != 1
+                    || skipped_loads.contains_key(&load)
+                    || self.wide_edges.sub_loads.contains_key(&load)
+                {
                     return None;
                 }
                 let (bits, signed) = self.func.scalar_int_info(self.func.ty(load))?;
@@ -815,6 +828,7 @@ impl<'a> IselCtx<'a> {
         // Detect safe same-block `Load + VecBinOp(256/512) -> SimdWideXmm { rhs_mem }` fusion
         // using the S4 Memory Alias Epoch guard!
         let mut fused_vec_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
+        let unwrap_vec_cast = !kfrc_cfg_ir::PassEnv::get().is_disabled("vec_fuse_unwrap_cast");
         for (pi, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
             if rec.is_dead() || rec.op != Opcode::VecBinOp {
@@ -840,23 +854,50 @@ impl<'a> IselCtx<'a> {
             }
             let lhs_id = ValueId(rec.a);
             let rhs_id = ValueId(rec.b);
-            let can_fuse_vec = |cand: ValueId, skipped: &HashMap<ValueId, ()>| -> bool {
-                let lrec = self.func.inst(cand);
+            let can_fuse_vec = |cand: ValueId,
+                                skipped: &HashMap<ValueId, ()>|
+             -> Option<(ValueId, [ValueId; 4], usize)> {
+                let mut cur = cand;
+                let mut intermediates = [ValueId::NONE; 4];
+                let mut n_inter = 0usize;
+                if unwrap_vec_cast {
+                    while n_inter < 4 {
+                        let r = self.func.inst(cur);
+                        if r.is_dead()
+                            || r.uses != 1
+                            || skipped.contains_key(&cur)
+                            || self.func.vec_width_bits(self.func.ty(cur)) != Some(width_bits)
+                            || !inst_pos.contains_key(&cur)
+                        {
+                            break;
+                        }
+                        let is_trans_copy = r.op == Opcode::Copy
+                            || (r.op == Opcode::Cast
+                                && decode_cast(r.aux) == CastKind::Transmute);
+                        if !is_trans_copy {
+                            break;
+                        }
+                        intermediates[n_inter] = cur;
+                        n_inter += 1;
+                        cur = ValueId(r.a);
+                    }
+                }
+                let lrec = self.func.inst(cur);
                 if lrec.is_dead()
                     || lrec.op != Opcode::Load
                     || lrec.uses != 1
-                    || skipped.contains_key(&cand)
-                    || self.func.vec_width_bits(self.func.ty(cand)) != Some(width_bits)
+                    || skipped.contains_key(&cur)
+                    || self.func.vec_width_bits(self.func.ty(cur)) != Some(width_bits)
                 {
-                    return false;
+                    return None;
                 }
-                if let Some(&lpos) = inst_pos.get(&cand)
+                if let Some(&lpos) = inst_pos.get(&cur)
                     && lpos < pi
                     && effects.mem_safe_between(lpos, pi, lrec.alias)
                 {
-                    return true;
+                    return Some((cur, intermediates, n_inter));
                 }
-                false
+                None
             };
             let is_comm = matches!(
                 sop,
@@ -876,12 +917,210 @@ impl<'a> IselCtx<'a> {
                     | Simd128Op::MinS8
                     | Simd128Op::MaxS8
             );
-            if can_fuse_vec(rhs_id, &skipped_loads) {
-                fused_vec_loads.insert(v, (rhs_id, false));
-                skipped_loads.insert(rhs_id, ());
-            } else if is_comm && can_fuse_vec(lhs_id, &skipped_loads) {
-                fused_vec_loads.insert(v, (lhs_id, true));
-                skipped_loads.insert(lhs_id, ());
+            if let Some((load_v, inter, n_inter)) = can_fuse_vec(rhs_id, &skipped_loads) {
+                fused_vec_loads.insert(v, (load_v, false));
+                skipped_loads.insert(load_v, ());
+                for &iv in &inter[..n_inter] {
+                    skipped_loads.insert(iv, ());
+                }
+            } else if is_comm
+                && let Some((load_v, inter, n_inter)) = can_fuse_vec(lhs_id, &skipped_loads)
+            {
+                fused_vec_loads.insert(v, (load_v, true));
+                skipped_loads.insert(load_v, ());
+                for &iv in &inter[..n_inter] {
+                    skipped_loads.insert(iv, ());
+                }
+            }
+        }
+
+        // Fuse AVX-512 3-input 512-bit XOR `Xor(Xor(a, b), c/mem)` -> single `vpternlogq $0x96`.
+        #[derive(Clone, Copy)]
+        struct FusedTernlog {
+            src1: ValueId,
+            src2: ValueId,
+            src3: Option<ValueId>,
+            src3_load: Option<ValueId>,
+        }
+        let mut fused_ternlogs: HashMap<ValueId, FusedTernlog> = HashMap::default();
+        if self
+            .func
+            .target_features
+            .has(kfrc_cfg_ir::TargetFeatureSet::AVX512F)
+            && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_vpternlogq")
+        {
+            for (pi, &v) in block.insts.iter().enumerate().rev() {
+                if skipped_loads.contains_key(&v) {
+                    continue;
+                }
+                let rec = self.func.inst(v);
+                if rec.is_dead()
+                    || rec.op != Opcode::VecBinOp
+                    || decode_simd128(rec.aux) != Simd128Op::BitXor
+                    || self.func.vec_width_bits(self.func.ty(v)) != Some(512)
+                {
+                    continue;
+                }
+                let lhs_id = ValueId(rec.a);
+                let rhs_id = ValueId(rec.b);
+                let outer_load = fused_vec_loads.get(&v).copied();
+                let find_inner_xor = |cand: ValueId,
+                                      skipped: &HashMap<ValueId, ()>|
+                 -> Option<(ValueId, [ValueId; 4], usize)> {
+                    let mut cur = cand;
+                    let mut inter = [ValueId::NONE; 4];
+                    let mut n_inter = 0usize;
+                    while n_inter < 4 {
+                        let r = self.func.inst(cur);
+                        if r.is_dead()
+                            || r.uses != 1
+                            || skipped.contains_key(&cur)
+                            || self.func.vec_width_bits(self.func.ty(cur)) != Some(512)
+                            || !inst_pos.contains_key(&cur)
+                        {
+                            break;
+                        }
+                        if r.op == Opcode::Copy
+                            || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::Transmute)
+                        {
+                            inter[n_inter] = cur;
+                            n_inter += 1;
+                            cur = ValueId(r.a);
+                        } else {
+                            break;
+                        }
+                    }
+                    let ir = self.func.inst(cur);
+                    if !ir.is_dead()
+                        && ir.op == Opcode::VecBinOp
+                        && decode_simd128(ir.aux) == Simd128Op::BitXor
+                        && ir.uses == 1
+                        && !skipped.contains_key(&cur)
+                        && self.func.vec_width_bits(self.func.ty(cur)) == Some(512)
+                        && inst_pos.get(&cur).is_some_and(|&ip| ip < pi)
+                    {
+                        Some((cur, inter, n_inter))
+                    } else {
+                        None
+                    }
+                };
+                // Try the side that does NOT hold `outer_load` first (or either side if no outer_load).
+                let candidates = match outer_load {
+                    Some((_, false)) => [(lhs_id, rhs_id)],
+                    Some((_, true)) => [(rhs_id, lhs_id)],
+                    None => [(lhs_id, rhs_id)],
+                };
+                let mut found = None;
+                for (xor_side, other_side) in candidates {
+                    if let Some(m) = find_inner_xor(xor_side, &skipped_loads) {
+                        found = Some((m, other_side));
+                        break;
+                    }
+                }
+                if found.is_none() && outer_load.is_none() {
+                    if let Some(m) = find_inner_xor(rhs_id, &skipped_loads) {
+                        found = Some((m, lhs_id));
+                    }
+                }
+                let Some(((inner_v, inter, n_inter), other_outer)) = found else {
+                    continue;
+                };
+                let inner_load = fused_vec_loads.get(&inner_v).copied();
+                if outer_load.is_some() && inner_load.is_some() {
+                    // Two fused memory operands already take 2 `vpxorq [mem]` ops.
+                    continue;
+                }
+                let irec = self.func.inst(inner_v);
+                let ia = ValueId(irec.a);
+                let ib = ValueId(irec.b);
+                let (reg_a, reg_b, reg_c, mem_load) = if let Some((ol, _)) = outer_load {
+                    (ia, ib, None, Some(ol))
+                } else if let Some((il, swapped)) = inner_load {
+                    let ilrec = self.func.inst(il);
+                    let safe = inst_pos
+                        .get(&il)
+                        .is_some_and(|&lpos| lpos < pi && effects.mem_safe_between(lpos, pi, ilrec.alias));
+                    if !safe {
+                        continue;
+                    }
+                    let inner_reg = if swapped { ib } else { ia };
+                    (inner_reg, other_outer, None, Some(il))
+                } else {
+                    (ia, ib, Some(other_outer), None)
+                };
+                // Prefer placing a single-use operand in `src1` (tied to `dst`) for zero-move coalescing.
+                let (src1, src2, src3) = if self.func.inst(reg_a).uses == 1 {
+                    (reg_a, reg_b, reg_c)
+                } else if self.func.inst(reg_b).uses == 1 {
+                    (reg_b, reg_a, reg_c)
+                } else if let Some(rc) = reg_c
+                    && self.func.inst(rc).uses == 1
+                {
+                    (rc, reg_a, Some(reg_b))
+                } else {
+                    (reg_a, reg_b, reg_c)
+                };
+                fused_vec_loads.remove(&v);
+                fused_vec_loads.remove(&inner_v);
+                skipped_loads.insert(inner_v, ());
+                for &iv in &inter[..n_inter] {
+                    skipped_loads.insert(iv, ());
+                }
+                fused_ternlogs.insert(
+                    v,
+                    FusedTernlog {
+                        src1,
+                        src2,
+                        src3,
+                        src3_load: mem_load,
+                    },
+                );
+            }
+        }
+
+        // Fuse same-block dynamic `(Div, Rem)` / `(Rem, Div)` sharing `(lhs, rhs, signed, ty)`
+        // into a single hardware `MInst::DivRem` (`rax` quotient + `rdx` remainder).
+        let mut fused_div_rems: HashMap<ValueId, (ValueId, ValueId)> = HashMap::default();
+        if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_sdiv_const") {
+            let mut seen_dyn_div: HashMap<
+                (ValueId, ValueId, bool, kfrc_body::TyId),
+                (ValueId, bool),
+            > = HashMap::default();
+            for &v in &block.insts {
+                let rec = self.func.inst(v);
+                if rec.is_dead() || rec.op != Opcode::BinOp {
+                    continue;
+                }
+                let bop = decode_binop(rec.aux);
+                let is_rem = match bop {
+                    BinaryOp::Div | BinaryOp::DivExact => false,
+                    BinaryOp::Rem => true,
+                    _ => continue,
+                };
+                let lhs_id = ValueId(rec.a);
+                let rhs_id = ValueId(rec.b);
+                let ty = self.func.ty(lhs_id);
+                let Some((bits, ty_signed)) = self.func.scalar_int_info(ty) else {
+                    continue;
+                };
+                if !matches!(bits, 8 | 16 | 32 | 64) {
+                    continue;
+                }
+                // Only fuse dynamic (non-constant) divisors; constant divisors use magic-multiply cache.
+                if self.const_u64(rhs_id).is_some() {
+                    continue;
+                }
+                let is_signed = rec.is_signed() || ty_signed;
+                let key = (lhs_id, rhs_id, is_signed, ty);
+                if let Some(&(first_v, first_is_rem)) = seen_dyn_div.get(&key) {
+                    if first_is_rem != is_rem && !fused_div_rems.contains_key(&first_v) {
+                        let (q_v, r_v) = if first_is_rem { (v, first_v) } else { (first_v, v) };
+                        fused_div_rems.insert(first_v, (q_v, r_v));
+                        skipped_loads.insert(v, ());
+                    }
+                } else {
+                    seen_dyn_div.insert(key, (v, is_rem));
+                }
             }
         }
 
@@ -909,6 +1148,20 @@ impl<'a> IselCtx<'a> {
             }
             for &sel_v in fused_select_cmps.keys() {
                 pre_skipped.insert(sel_v);
+            }
+            for &tv in fused_ternlogs.keys() {
+                pre_skipped.insert(tv);
+            }
+            for &dv in fused_div_rems.keys() {
+                pre_skipped.insert(dv);
+            }
+            for &v in &block.insts {
+                if self.wide_edges.sub_loads.contains_key(&v)
+                    || self.wide_edges.copies.contains_key(&v)
+                    || self.wide_edges.calls.contains_key(&v)
+                {
+                    pre_skipped.insert(v);
+                }
             }
             super::match_dag::match_block_dag(
                 self.func,
@@ -943,6 +1196,105 @@ impl<'a> IselCtx<'a> {
             }
             if let Some(&cmp_v) = fused_select_cmps.get(&v) {
                 self.lower_fused_select(v, cmp_v, fused_cmp_loads.get(&cmp_v).copied(), &mut out);
+                continue;
+            }
+            if let Some(&ft) = fused_ternlogs.get(&v) {
+                let dst = self.vreg_of(v);
+                let s1 = self.ensure_vec_vreg(ft.src1, 512, &mut out);
+                let s2 = self.ensure_vec_vreg(ft.src2, 512, &mut out);
+                if let Some(load_v) = ft.src3_load {
+                    let lrec = self.func.inst(load_v);
+                    let mem = self.select_mem_op(ValueId(lrec.a), lrec.aux as i32);
+                    out.push(MInst::Vpternlogq512 {
+                        dst: XmmOperand::Virt(dst),
+                        src1: XmmOperand::Virt(s1),
+                        src2: XmmOperand::Virt(s2),
+                        src3: XmmOperand::Virt(s2),
+                        src3_mem: Some(mem),
+                        imm8: 0x96,
+                    });
+                } else {
+                    let s3 = self.ensure_vec_vreg(ft.src3.unwrap(), 512, &mut out);
+                    out.push(MInst::Vpternlogq512 {
+                        dst: XmmOperand::Virt(dst),
+                        src1: XmmOperand::Virt(s1),
+                        src2: XmmOperand::Virt(s2),
+                        src3: XmmOperand::Virt(s3),
+                        src3_mem: None,
+                        imm8: 0x96,
+                    });
+                }
+                continue;
+            }
+            if let Some(&(q_v, r_v)) = fused_div_rems.get(&v) {
+                let lhs_id = ValueId(rec.a);
+                let rhs_id = ValueId(rec.b);
+                let lhs = self.vreg_of(lhs_id);
+                let rhs = self.vreg_of(rhs_id);
+                let dst_q = self.vreg_of(q_v);
+                let dst_r = self.vreg_of(r_v);
+                let int_info = self.func.scalar_int_info(self.func.ty(lhs_id));
+                let is_signed_div = rec.is_signed() || matches!(int_info, Some((_, true)));
+                let allow_div32 = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_div32");
+                let fits_u32 = |vid: ValueId| -> bool {
+                    matches!(
+                        self.func.fact(vid),
+                        ValueFact::Const(c) if c <= u32::MAX as u64
+                    ) || matches!(
+                        self.func.fact(vid),
+                        ValueFact::UnsignedRange { max, .. } if max <= u32::MAX as u64
+                    )
+                };
+                let is_32_div = allow_div32
+                    && match int_info {
+                        Some((bits, _)) if bits <= 32 => true,
+                        Some((64, false)) if !is_signed_div => {
+                            fits_u32(lhs_id) && fits_u32(rhs_id)
+                        }
+                        _ => false,
+                    };
+                let (div_lhs, div_rhs) = if let Some((bits, signed)) = int_info
+                    && bits < if is_32_div { 32 } else { 64 }
+                {
+                    if signed || rec.is_signed() {
+                        (
+                            self.emit_sext_from_bits(lhs, bits, &mut out),
+                            self.emit_sext_from_bits(rhs, bits, &mut out),
+                        )
+                    } else {
+                        (
+                            self.emit_mask_bits(lhs, bits, &mut out),
+                            self.emit_mask_bits(rhs, bits, &mut out),
+                        )
+                    }
+                } else {
+                    (lhs, rhs)
+                };
+                out.push(MInst::DivRem {
+                    dst_q: Reg::Virt(dst_q),
+                    dst_r: Reg::Virt(dst_r),
+                    lhs: Reg::Virt(div_lhs),
+                    rhs: Reg::Virt(div_rhs),
+                    signed: is_signed_div,
+                    is_32: is_32_div,
+                });
+                if let Some((bits, _)) = int_info {
+                    if bits < 32 {
+                        self.emit_canonicalize_narrow_in_place(dst_q, self.func.ty(q_v), &mut out);
+                        self.emit_canonicalize_narrow_in_place(dst_r, self.func.ty(r_v), &mut out);
+                    } else if bits == 32 && is_signed_div && is_32_div {
+                        out.push(MInst::Movsx {
+                            dst: Reg::Virt(dst_q),
+                            src: Reg::Virt(dst_q),
+                            src_bits: 32,
+                        });
+                        out.push(MInst::Movsx {
+                            dst: Reg::Virt(dst_r),
+                            src: Reg::Virt(dst_r),
+                            src_bits: 32,
+                        });
+                    }
+                }
                 continue;
             }
             self.lower_inst(

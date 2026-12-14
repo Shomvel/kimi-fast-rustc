@@ -687,14 +687,56 @@ impl<'a> IselCtx<'a> {
                     let int_info = self.func.scalar_int_info(self.func.ty(lhs_id));
                     let is_signed_div = rec.is_signed()
                         || matches!(int_info, Some((_, true)));
-                    if !is_signed_div
+                    let bits = int_info.map_or(64, |(b, _)| b);
+                    let allow_sdiv_const =
+                        !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_sdiv_const");
+                    let signed_nonneg_pos_const = if allow_sdiv_const
+                        && is_signed_div
+                        && matches!(bits, 8 | 16 | 32 | 64)
+                        && let Some(d_raw) = self.const_u64(rhs_id)
+                    {
+                        let d_signed = if bits == 64 {
+                            d_raw as i64
+                        } else {
+                            let sh = 64 - u32::from(bits);
+                            ((d_raw << sh) as i64) >> sh
+                        };
+                        let signed_max = (1u64 << (bits - 1)) - 1;
+                        let lhs_nonneg = match self.func.fact(lhs_id) {
+                            ValueFact::Const(c) => (c & (u64::MAX >> (64 - bits))) <= signed_max,
+                            ValueFact::UnsignedRange { max, .. } => max <= signed_max,
+                            _ => false,
+                        };
+                        if d_signed >= 1 && lhs_nonneg {
+                            Some(d_signed as u64)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(d_pos) = signed_nonneg_pos_const
+                        && self.try_lower_unsigned_const_div_rem(
+                            dst,
+                            lhs,
+                            d_pos,
+                            bits,
+                            op == BinaryOp::Rem,
+                            self.func.fact(lhs_id),
+                            out,
+                        )
+                    {
+                        if bits < 32 {
+                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                        }
+                    } else if !is_signed_div
                         && let Some(d_const) = self.const_u64(rhs_id)
                         && d_const >= 1
                         && self.try_lower_unsigned_const_div_rem(
                             dst,
                             lhs,
                             d_const,
-                            int_info.map_or(64, |(b, _)| b),
+                            bits,
                             op == BinaryOp::Rem,
                             self.func.fact(lhs_id),
                             out,
@@ -703,6 +745,21 @@ impl<'a> IselCtx<'a> {
                         if let Some((bits, _)) = int_info
                             && bits < 32
                         {
+                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                        }
+                    } else if allow_sdiv_const
+                        && is_signed_div
+                        && let Some(d_raw) = self.const_u64(rhs_id)
+                        && self.try_lower_signed_const_div_rem(
+                            dst,
+                            lhs,
+                            d_raw,
+                            bits,
+                            op == BinaryOp::Rem,
+                            out,
+                        )
+                    {
+                        if bits < 32 {
                             self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
                         }
                     } else {

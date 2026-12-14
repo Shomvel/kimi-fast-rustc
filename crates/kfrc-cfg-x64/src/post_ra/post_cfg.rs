@@ -151,6 +151,12 @@ pub(crate) fn eliminate_dead_spill_stores(
                     on_access(si, false)
                 });
             }
+            MInst::Vpternlogq512 {
+                src3_mem: Some(mem),
+                ..
+            } => {
+                mark_overlapping_reads(*mem, 64, &mut |si| on_access(si, false));
+            }
             MInst::MovImm { .. }
             | MInst::Mov { .. }
             | MInst::Mov32 { .. }
@@ -160,6 +166,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::UnaryNeg { .. }
             | MInst::UnaryNot { .. }
             | MInst::Div { .. }
+            | MInst::DivRem { .. }
             | MInst::MulHi { .. }
             | MInst::MulWide { .. }
             | MInst::BitOp { .. }
@@ -207,6 +214,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::MovVecWide { .. }
             | MInst::BroadcastVecWide { .. }
             | MInst::SimdWideXmm { rhs_mem: None, .. }
+            | MInst::Vpternlogq512 { src3_mem: None, .. }
             | MInst::Trap => {}
             MInst::InlineAsm { .. } | MInst::InlineAsmRendered(_) => {
                 // Conservatively mark all spill slots read across inline asm memory effects.
@@ -325,6 +333,7 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
                         | MInst::StoreVecWide { .. }
                         | MInst::MovVecWide { .. }
                         | MInst::SimdWideXmm { .. }
+                        | MInst::Vpternlogq512 { .. }
                 )
             })
         }));
@@ -754,6 +763,7 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
                         | MInst::StoreVecWide { .. }
                         | MInst::MovVecWide { .. }
                         | MInst::SimdWideXmm { .. }
+                        | MInst::Vpternlogq512 { .. }
                 )
             })
         }));

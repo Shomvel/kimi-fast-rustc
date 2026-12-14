@@ -267,6 +267,48 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         };
                     }
                 }
+                MInst::DivRem {
+                    dst_q,
+                    dst_r,
+                    lhs,
+                    rhs,
+                    signed,
+                    is_32,
+                } => {
+                    let l = regs[phys(*lhs) as usize];
+                    let r = regs[phys(*rhs) as usize];
+                    if *is_32 {
+                        let l32 = l as u32;
+                        let r32 = r as u32;
+                        if r32 == 0 {
+                            return Err("division by zero".into());
+                        }
+                        let (q, rem) = if *signed {
+                            (
+                                u64::from((l32 as i32).wrapping_div(r32 as i32) as u32),
+                                u64::from((l32 as i32).wrapping_rem(r32 as i32) as u32),
+                            )
+                        } else {
+                            (u64::from(l32 / r32), u64::from(l32 % r32))
+                        };
+                        regs[phys(*dst_q) as usize] = q;
+                        regs[phys(*dst_r) as usize] = rem;
+                    } else {
+                        if r == 0 {
+                            return Err("division by zero".into());
+                        }
+                        let (q, rem) = if *signed {
+                            (
+                                (l as i64).wrapping_div(r as i64) as u64,
+                                (l as i64).wrapping_rem(r as i64) as u64,
+                            )
+                        } else {
+                            (l / r, l % r)
+                        };
+                        regs[phys(*dst_q) as usize] = q;
+                        regs[phys(*dst_r) as usize] = rem;
+                    }
+                }
                 MInst::MulHi {
                     dst,
                     lhs,
@@ -935,6 +977,43 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         }
                         _ => {}
                     }
+                }
+                MInst::Vpternlogq512 {
+                    dst,
+                    src1,
+                    src2,
+                    src3,
+                    src3_mem,
+                    imm8,
+                } => {
+                    let a = xmms[src1.to_phys().0 as usize];
+                    let b = xmms[src2.to_phys().0 as usize];
+                    let c = if let Some(mem) = src3_mem {
+                        let addr = calc_addr(&regs, *mem) as usize;
+                        if addr + 64 > stack.len() {
+                            return Err(format!("machine eval vpternlogq512 mem OOB at {addr}"));
+                        }
+                        let mut buf = [0u8; 64];
+                        buf.copy_from_slice(&stack[addr..addr + 64]);
+                        buf
+                    } else {
+                        xmms[src3.to_phys().0 as usize]
+                    };
+                    let dx = dst.to_phys().0 as usize;
+                    let mut out = [0u8; 64];
+                    for i in 0..64 {
+                        let mut byte = 0u8;
+                        for bit in 0..8 {
+                            let idx = (((a[i] >> bit) & 1) << 2)
+                                | (((b[i] >> bit) & 1) << 1)
+                                | ((c[i] >> bit) & 1);
+                            if (imm8 >> idx) & 1 != 0 {
+                                byte |= 1u8 << bit;
+                            }
+                        }
+                        out[i] = byte;
+                    }
+                    xmms[dx] = out;
                 }
                 MInst::SimdWideXmm {
                     op,

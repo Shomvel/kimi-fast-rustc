@@ -263,6 +263,19 @@ pub(super) fn push_inst_operands(
             use_r!(*rhs);
             (0, div_clobber_id)
         }
+        MInst::DivRem {
+            dst_q,
+            dst_r,
+            lhs,
+            rhs,
+            ..
+        } => {
+            def!(*dst_q);
+            def!(*dst_r);
+            use_r!(*lhs);
+            use_r!(*rhs);
+            (0, div_clobber_id)
+        }
         MInst::MulWide {
             dst_lo,
             dst_hi,
@@ -455,6 +468,24 @@ pub(super) fn push_inst_operands(
         MInst::BroadcastVecWide { dst, src, .. } => {
             def_x!(*dst);
             use_r!(*src);
+            (0, NO_CLOBBER)
+        }
+        MInst::Vpternlogq512 {
+            dst,
+            src1,
+            src2,
+            src3,
+            src3_mem,
+            ..
+        } => {
+            tied_def_x!(*dst, 1);
+            use_x!(*src1);
+            use_x!(*src2);
+            if let Some(mem) = src3_mem {
+                use_mem!(mem);
+            } else {
+                use_x!(*src3);
+            }
             (0, NO_CLOBBER)
         }
         MInst::SimdWideXmm {
@@ -857,6 +888,18 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take!(fallback);
             take!(src);
         }
+        MInst::DivRem {
+            dst_q,
+            dst_r,
+            lhs,
+            rhs,
+            ..
+        } => {
+            take!(dst_q);
+            take!(dst_r);
+            take!(lhs);
+            take!(rhs);
+        }
         MInst::MulWide {
             dst_lo,
             dst_hi,
@@ -1001,6 +1044,24 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
         MInst::BroadcastVecWide { dst, src, .. } => {
             take_x!(dst);
             take!(src);
+        }
+        MInst::Vpternlogq512 {
+            dst,
+            src1,
+            src2,
+            src3,
+            src3_mem,
+            ..
+        } => {
+            take_x!(dst);
+            take_x!(src1);
+            take_x!(src2);
+            if let Some(mem) = src3_mem {
+                take_mem!(mem);
+                *src3 = *src2;
+            } else {
+                take_x!(src3);
+            }
         }
         MInst::SimdWideXmm {
             op,
@@ -1241,6 +1302,7 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         }
         MInst::AluRR { lhs, rhs, .. }
         | MInst::Div { lhs, rhs, .. }
+        | MInst::DivRem { lhs, rhs, .. }
         | MInst::MulHi { lhs, rhs, .. }
         | MInst::MulWide { lhs, rhs, .. }
         | MInst::AddCarry { lhs, rhs, .. }
@@ -1292,6 +1354,11 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         }
         MInst::SimdWideXmm { rhs_mem, .. } => {
             if let Some(mem) = rhs_mem {
+                mem_f!(mem);
+            }
+        }
+        MInst::Vpternlogq512 { src3_mem, .. } => {
+            if let Some(mem) = src3_mem {
                 mem_f!(mem);
             }
         }
@@ -1394,6 +1461,10 @@ pub(crate) fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
             }
         }
         MInst::JumpTable { tmp, .. } => f(tmp),
+        MInst::DivRem { dst_q, dst_r, .. } => {
+            f(dst_q);
+            f(dst_r);
+        }
         MInst::MulWide { dst_lo, dst_hi, .. } => {
             f(dst_lo);
             f(dst_hi);
@@ -1500,6 +1571,19 @@ pub(crate) fn rewrite_inst_uses_xmm(inst: &mut MInst, mut f: impl FnMut(&mut Xmm
                 f(rhs);
             }
         }
+        MInst::Vpternlogq512 {
+            src1,
+            src2,
+            src3,
+            src3_mem,
+            ..
+        } => {
+            f(src1);
+            f(src2);
+            if src3_mem.is_none() {
+                f(src3);
+            }
+        }
         MInst::CallDirect {
             xmm_args,
             stack_args,
@@ -1596,6 +1680,7 @@ pub(crate) fn rewrite_inst_defs_xmm(inst: &mut MInst, mut f: impl FnMut(&mut Xmm
                 f(t);
             }
         }
+        MInst::Vpternlogq512 { dst, .. } => f(dst),
         MInst::CallDirect { xmm_rets, .. } | MInst::CallIndirect { xmm_rets, .. } => {
             for (_, x) in xmm_rets {
                 f(x);

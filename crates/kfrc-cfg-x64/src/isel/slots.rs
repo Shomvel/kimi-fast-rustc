@@ -759,7 +759,12 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::FloatBinOpXmm { dst, .. }
         | MInst::FloatToFloatXmm { dst, .. }
         | MInst::IntToFloatXmm { dst, .. }
-        | MInst::FloatUnaryXmm { dst, .. } => match *dst {
+        | MInst::FloatUnaryXmm { dst, .. }
+        | MInst::Vpternlogq512 {
+            dst,
+            src3_mem: None,
+            ..
+        } => match *dst {
             XmmOperand::Virt(v) => Some(v),
             XmmOperand::Phys(_) => None,
         },

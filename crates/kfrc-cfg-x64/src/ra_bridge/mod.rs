@@ -277,6 +277,10 @@ pub fn allocate_registers_wimmer_with_ipra(
                 }
                 MInst::SimdWideXmm {
                     rhs_mem: Some(mem), ..
+                }
+                | MInst::Vpternlogq512 {
+                    src3_mem: Some(mem),
+                    ..
                 } => {
                     if (mem.base == Reg::Phys(PReg::Rsp)
                         && !(mem.index.is_none() && (0..mfunc.outgoing_stack_bytes as i32).contains(&mem.disp)))
@@ -352,6 +356,7 @@ pub fn allocate_registers_wimmer_with_ipra(
                         | MInst::MovVecWide { .. }
                         | MInst::BroadcastVecWide { .. }
                         | MInst::SimdWideXmm { .. }
+                        | MInst::Vpternlogq512 { .. }
                 ) || matches!(
                     i,
                     MInst::InlineAsmRendered(asm)
@@ -577,7 +582,10 @@ pub fn allocate_registers_wimmer_with_ipra(
                         merge_callee(pr);
                     }
                 }
-                MInst::Div { .. } | MInst::MulHi { .. } | MInst::MulWide { .. }
+                MInst::Div { .. }
+                | MInst::DivRem { .. }
+                | MInst::MulHi { .. }
+                | MInst::MulWide { .. }
                     if is_cold_preserve_most =>
                 {
                     merge_callee(PReg::Rdx);

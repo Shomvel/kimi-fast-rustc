@@ -738,7 +738,7 @@ impl<'a> IselCtx<'a> {
             return true;
         }
         if !d.is_power_of_two()
-            && let Some(&cached_q) = self.const_div_cache.get(&(lhs, d, bits))
+            && let Some(&cached_q) = self.const_div_cache.get(&(lhs, d, bits, false))
         {
             if is_rem {
                 let prod = self.alloc_vreg();
@@ -941,7 +941,7 @@ impl<'a> IselCtx<'a> {
                     is_32: false,
                 });
             }
-            self.const_div_cache.insert((lhs, d, bits), q_reg);
+            self.const_div_cache.insert((lhs, d, bits, false), q_reg);
             if is_rem {
                 emit_rem_from_q(self, q_reg, x, d, true, out);
             }
@@ -968,7 +968,7 @@ impl<'a> IselCtx<'a> {
                 imm: shift,
                 is_32: false,
             });
-            self.const_div_cache.insert((lhs, d, bits), q);
+            self.const_div_cache.insert((lhs, d, bits, false), q);
             if is_rem {
                 emit_rem_from_q(self, q, x, d, false, out);
             }
@@ -1094,10 +1094,493 @@ impl<'a> IselCtx<'a> {
                 });
             }
         }
-        self.const_div_cache.insert((lhs, d, bits), q_reg);
+        self.const_div_cache.insert((lhs, d, bits, false), q_reg);
         if is_rem {
             emit_rem_from_q(self, q_reg, x, d, false, out);
         }
         true
+    }
+
+    /// Granlund–Montgomery exact constant signed division & remainder strength reduction
+    /// for `i8`/`i16`/`i32`/`i64` (Hacker's Delight §10-3 / §10-4, eliminating hardware `idiv`
+    /// in `humantime`, `ryu`, etc., and sharing quotient `q` with subsequent `SRem` via
+    /// `const_div_cache`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_lower_signed_const_div_rem(
+        &mut self,
+        dst: VReg,
+        lhs: VReg,
+        d_raw: u64,
+        bits: u8,
+        is_rem: bool,
+        out: &mut Vec<MInst>,
+    ) -> bool {
+        if !matches!(bits, 8 | 16 | 32 | 64) {
+            return false;
+        }
+        let d: i64 = if bits >= 64 {
+            d_raw as i64
+        } else {
+            let sh = 64 - u32::from(bits);
+            ((d_raw << sh) as i64) >> sh
+        };
+        if d == 0 || d == -1 {
+            return false;
+        }
+        let min_i = if bits == 64 {
+            i64::MIN
+        } else {
+            -(1i64 << (bits - 1))
+        };
+        if d == min_i {
+            return false;
+        }
+
+        let sx = if bits < 64 {
+            self.emit_sext_from_bits(lhs, bits, out)
+        } else {
+            lhs
+        };
+        if d == 1 {
+            if is_rem {
+                out.push(MInst::MovImm {
+                    dst: Reg::Virt(dst),
+                    imm: 0,
+                });
+            } else {
+                out.push(MInst::Mov {
+                    dst: Reg::Virt(dst),
+                    src: Reg::Virt(sx),
+                });
+            }
+            return true;
+        }
+
+        let emit_srem_from_q =
+            |this: &mut Self, q: VReg, sx_reg: VReg, d_val: i64, out: &mut Vec<MInst>| {
+                let prod = this.alloc_vreg();
+                if let Ok(imm32) = i32::try_from(d_val) {
+                    out.push(MInst::AluRI {
+                        op: AluOp::Imul,
+                        dst: Reg::Virt(prod),
+                        lhs: Reg::Virt(q),
+                        imm: imm32,
+                        is_32: false,
+                    });
+                } else {
+                    let dv = this.alloc_vreg();
+                    out.push(MInst::MovImm {
+                        dst: Reg::Virt(dv),
+                        imm: d_val,
+                    });
+                    out.push(MInst::AluRR {
+                        op: AluOp::Imul,
+                        dst: Reg::Virt(prod),
+                        lhs: Reg::Virt(q),
+                        rhs: Reg::Virt(dv),
+                        is_32: false,
+                    });
+                }
+                out.push(MInst::AluRR {
+                    op: AluOp::Sub,
+                    dst: Reg::Virt(dst),
+                    lhs: Reg::Virt(sx_reg),
+                    rhs: Reg::Virt(prod),
+                    is_32: false,
+                });
+            };
+
+        if let Some(&cached_q) = self.const_div_cache.get(&(lhs, d as u64, bits, true)) {
+            if is_rem {
+                emit_srem_from_q(self, cached_q, sx, d, out);
+            } else {
+                out.push(MInst::Mov {
+                    dst: Reg::Virt(dst),
+                    src: Reg::Virt(cached_q),
+                });
+            }
+            return true;
+        }
+
+        let ad = d.unsigned_abs();
+        if ad.is_power_of_two() {
+            let k = ad.trailing_zeros() as i32;
+            let q_pos = if !is_rem && d > 0 {
+                dst
+            } else {
+                self.alloc_vreg()
+            };
+            if k == 1 {
+                let t = self.alloc_vreg();
+                out.push(MInst::AluRI {
+                    op: AluOp::Shr,
+                    dst: Reg::Virt(t),
+                    lhs: Reg::Virt(sx),
+                    imm: 63,
+                    is_32: false,
+                });
+                let sum = self.alloc_vreg();
+                out.push(MInst::AluRR {
+                    op: AluOp::Add,
+                    dst: Reg::Virt(sum),
+                    lhs: Reg::Virt(sx),
+                    rhs: Reg::Virt(t),
+                    is_32: false,
+                });
+                out.push(MInst::AluRI {
+                    op: AluOp::Sar,
+                    dst: Reg::Virt(q_pos),
+                    lhs: Reg::Virt(sum),
+                    imm: 1,
+                    is_32: false,
+                });
+            } else {
+                let sign = self.alloc_vreg();
+                out.push(MInst::AluRI {
+                    op: AluOp::Sar,
+                    dst: Reg::Virt(sign),
+                    lhs: Reg::Virt(sx),
+                    imm: 63,
+                    is_32: false,
+                });
+                let bias = self.alloc_vreg();
+                out.push(MInst::AluRI {
+                    op: AluOp::Shr,
+                    dst: Reg::Virt(bias),
+                    lhs: Reg::Virt(sign),
+                    imm: 64 - k,
+                    is_32: false,
+                });
+                let sum = self.alloc_vreg();
+                out.push(MInst::AluRR {
+                    op: AluOp::Add,
+                    dst: Reg::Virt(sum),
+                    lhs: Reg::Virt(sx),
+                    rhs: Reg::Virt(bias),
+                    is_32: false,
+                });
+                out.push(MInst::AluRI {
+                    op: AluOp::Sar,
+                    dst: Reg::Virt(q_pos),
+                    lhs: Reg::Virt(sum),
+                    imm: k,
+                    is_32: false,
+                });
+            }
+            if is_rem {
+                let shifted = self.alloc_vreg();
+                out.push(MInst::AluRI {
+                    op: AluOp::Shl,
+                    dst: Reg::Virt(shifted),
+                    lhs: Reg::Virt(q_pos),
+                    imm: k,
+                    is_32: false,
+                });
+                out.push(MInst::AluRR {
+                    op: AluOp::Sub,
+                    dst: Reg::Virt(dst),
+                    lhs: Reg::Virt(sx),
+                    rhs: Reg::Virt(shifted),
+                    is_32: false,
+                });
+                if d > 0 {
+                    self.const_div_cache.insert((lhs, d as u64, bits, true), q_pos);
+                }
+            } else if d < 0 {
+                out.push(MInst::UnaryNeg {
+                    dst: Reg::Virt(dst),
+                    src: Reg::Virt(q_pos),
+                    is_32: false,
+                });
+                self.const_div_cache.insert((lhs, d as u64, bits, true), dst);
+            } else {
+                self.const_div_cache.insert((lhs, d as u64, bits, true), q_pos);
+            }
+            return true;
+        }
+
+        let q_reg = if is_rem { self.alloc_vreg() } else { dst };
+        if bits <= 32 {
+            let (m, s) = signed_magic_u64(d, 32);
+            let prod = self.alloc_vreg();
+            out.push(MInst::AluRI {
+                op: AluOp::Imul,
+                dst: Reg::Virt(prod),
+                lhs: Reg::Virt(sx),
+                imm: m as i32,
+                is_32: false,
+            });
+            let shifted = if (d > 0 && m < 0) || (d < 0 && m > 0) {
+                let hi = self.alloc_vreg();
+                out.push(MInst::AluRI {
+                    op: AluOp::Sar,
+                    dst: Reg::Virt(hi),
+                    lhs: Reg::Virt(prod),
+                    imm: 32,
+                    is_32: false,
+                });
+                let adj = self.alloc_vreg();
+                out.push(MInst::AluRR {
+                    op: if d > 0 { AluOp::Add } else { AluOp::Sub },
+                    dst: Reg::Virt(adj),
+                    lhs: Reg::Virt(hi),
+                    rhs: Reg::Virt(sx),
+                    is_32: false,
+                });
+                if s > 0 {
+                    let sh = self.alloc_vreg();
+                    out.push(MInst::AluRI {
+                        op: AluOp::Sar,
+                        dst: Reg::Virt(sh),
+                        lhs: Reg::Virt(adj),
+                        imm: s as i32,
+                        is_32: false,
+                    });
+                    sh
+                } else {
+                    adj
+                }
+            } else {
+                let sh = self.alloc_vreg();
+                out.push(MInst::AluRI {
+                    op: AluOp::Sar,
+                    dst: Reg::Virt(sh),
+                    lhs: Reg::Virt(prod),
+                    imm: (32 + s) as i32,
+                    is_32: false,
+                });
+                sh
+            };
+            let sign = self.alloc_vreg();
+            out.push(MInst::AluRI {
+                op: AluOp::Shr,
+                dst: Reg::Virt(sign),
+                lhs: Reg::Virt(shifted),
+                imm: 63,
+                is_32: false,
+            });
+            out.push(MInst::AluRR {
+                op: AluOp::Add,
+                dst: Reg::Virt(q_reg),
+                lhs: Reg::Virt(shifted),
+                rhs: Reg::Virt(sign),
+                is_32: false,
+            });
+        } else {
+            let (m, s) = signed_magic_u64(d, 64);
+            let mv = self.alloc_vreg();
+            out.push(MInst::MovImm {
+                dst: Reg::Virt(mv),
+                imm: m,
+            });
+            let hi = self.alloc_vreg();
+            out.push(MInst::MulHi {
+                dst: Reg::Virt(hi),
+                lhs: Reg::Virt(sx),
+                rhs: Reg::Virt(mv),
+                signed: true,
+            });
+            let adj = if d > 0 && m < 0 {
+                let a = self.alloc_vreg();
+                out.push(MInst::AluRR {
+                    op: AluOp::Add,
+                    dst: Reg::Virt(a),
+                    lhs: Reg::Virt(hi),
+                    rhs: Reg::Virt(sx),
+                    is_32: false,
+                });
+                a
+            } else if d < 0 && m > 0 {
+                let a = self.alloc_vreg();
+                out.push(MInst::AluRR {
+                    op: AluOp::Sub,
+                    dst: Reg::Virt(a),
+                    lhs: Reg::Virt(hi),
+                    rhs: Reg::Virt(sx),
+                    is_32: false,
+                });
+                a
+            } else {
+                hi
+            };
+            let shifted = if s > 0 {
+                let sh = self.alloc_vreg();
+                out.push(MInst::AluRI {
+                    op: AluOp::Sar,
+                    dst: Reg::Virt(sh),
+                    lhs: Reg::Virt(adj),
+                    imm: s as i32,
+                    is_32: false,
+                });
+                sh
+            } else {
+                adj
+            };
+            let sign = self.alloc_vreg();
+            out.push(MInst::AluRI {
+                op: AluOp::Shr,
+                dst: Reg::Virt(sign),
+                lhs: Reg::Virt(shifted),
+                imm: 63,
+                is_32: false,
+            });
+            out.push(MInst::AluRR {
+                op: AluOp::Add,
+                dst: Reg::Virt(q_reg),
+                lhs: Reg::Virt(shifted),
+                rhs: Reg::Virt(sign),
+                is_32: false,
+            });
+        }
+        self.const_div_cache.insert((lhs, d as u64, bits, true), q_reg);
+        if is_rem {
+            emit_srem_from_q(self, q_reg, sx, d, out);
+        }
+        true
+    }
+}
+
+/// Hacker's Delight (2nd ed., Fig. 10-1) signed division magic multiplier & shift for
+/// `w in {32, 64}` and `|d| >= 3` (non-power-of-two).
+fn signed_magic_u64(d: i64, w: u8) -> (i64, u32) {
+    let two_w_m1: u64 = 1u64 << (w - 1);
+    let ad: u64 = d.unsigned_abs();
+    let t: u64 = two_w_m1.wrapping_add(u64::from(d < 0));
+    let anc: u64 = t.wrapping_sub(1).wrapping_sub(t % ad);
+    let mut p: u32 = u32::from(w) - 1;
+    let mut q1: u64 = two_w_m1 / anc;
+    let mut r1: u64 = two_w_m1 - q1 * anc;
+    let mut q2: u64 = two_w_m1 / ad;
+    let mut r2: u64 = two_w_m1 - q2 * ad;
+    loop {
+        p += 1;
+        q1 = q1.wrapping_mul(2);
+        r1 = r1.wrapping_mul(2);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_mul(2);
+        r2 = r2.wrapping_mul(2);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mag = q2.wrapping_add(1);
+    let magic = if d < 0 {
+        0u64.wrapping_sub(mag) as i64
+    } else {
+        mag as i64
+    };
+    let magic = if w == 32 {
+        (magic as i32) as i64
+    } else {
+        magic
+    };
+    let shift = p - u32::from(w);
+    (magic, shift)
+}
+
+#[cfg(test)]
+mod signed_div_tests {
+    use super::*;
+
+    fn eval_magic32(x: i32, d: i32) -> i32 {
+        let (m, s) = signed_magic_u64(i64::from(d), 32);
+        let sx = i64::from(x);
+        let prod = sx.wrapping_mul(m);
+        let shifted = if (d > 0 && m < 0) || (d < 0 && m > 0) {
+            let hi = prod >> 32;
+            let adj = if d > 0 { hi.wrapping_add(sx) } else { hi.wrapping_sub(sx) };
+            adj >> s
+        } else {
+            prod >> (32 + s)
+        };
+        let sign = ((shifted as u64) >> 63) as i64;
+        shifted.wrapping_add(sign) as i32
+    }
+
+    fn eval_magic64(x: i64, d: i64) -> i64 {
+        let (m, s) = signed_magic_u64(d, 64);
+        let hi = ((i128::from(x) * i128::from(m)) >> 64) as i64;
+        let adj = if d > 0 && m < 0 {
+            hi.wrapping_add(x)
+        } else if d < 0 && m > 0 {
+            hi.wrapping_sub(x)
+        } else {
+            hi
+        };
+        let shifted = adj >> s;
+        let sign = ((shifted as u64) >> 63) as i64;
+        shifted.wrapping_add(sign)
+    }
+
+    #[test]
+    fn signed_magic_exact_32_and_64() {
+        let divs32 = [
+            3, -3, 5, -5, 7, -7, 9, -9, 10, -10, 12, -12, 60, -60, 100, -100, 300, -300, 400,
+            -400, 1000, -1000, 3600, -3600, 86400, -86400, 1_000_000_000, -1_000_000_000,
+            i32::MAX, i32::MIN + 1,
+        ];
+        for &d in &divs32 {
+            let mut xs = vec![
+                i32::MIN,
+                i32::MIN + 1,
+                i32::MIN + 2,
+                i32::MAX,
+                i32::MAX - 1,
+                i32::MAX - 2,
+                0,
+                1,
+                -1,
+                d,
+                -d,
+                d.saturating_sub(1),
+                d.saturating_add(1),
+                (-d).saturating_sub(1),
+                (-d).saturating_add(1),
+            ];
+            for k in -256..=256 {
+                xs.push(k);
+            }
+            for &x in &xs {
+                assert_eq!(eval_magic32(x, d), x / d, "32-bit {x} / {d}");
+            }
+        }
+        let divs64 = [
+            3i64, -3, 5, -5, 7, -7, 10, -10, 60, -60, 100, -100, 300, -300, 400, -400, 1000,
+            -1000, 3600, -3600, 86400, -86400, 1_000_000_000, -1_000_000_000, i64::MAX,
+            i64::MIN + 1,
+        ];
+        for &d in &divs64 {
+            let mut xs = vec![
+                i64::MIN,
+                i64::MIN + 1,
+                i64::MIN + 2,
+                i64::MAX,
+                i64::MAX - 1,
+                i64::MAX - 2,
+                0,
+                1,
+                -1,
+                d,
+                -d,
+                d.saturating_sub(1),
+                d.saturating_add(1),
+                (-d).saturating_sub(1),
+                (-d).saturating_add(1),
+            ];
+            for k in -256..=256 {
+                xs.push(k);
+            }
+            for &x in &xs {
+                assert_eq!(eval_magic64(x, d), x / d, "64-bit {x} / {d}");
+            }
+        }
     }
 }

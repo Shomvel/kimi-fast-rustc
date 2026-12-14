@@ -15,12 +15,12 @@
 
 pub(crate) mod recurrence;
 
-use kfrc_body::fx_hash::HashMap;
+use kfrc_body::fx_hash::{HashMap, HashSet};
 
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, SizeAlign, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,
+    BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,
     encode_simd128,
 };
 
@@ -462,7 +462,13 @@ struct StoreCand {
     alias: AliasDomain,
 }
 
-fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
+fn vectorize_block(
+    func: &mut Function,
+    bb: BlockId,
+    wide_sret_param: Option<ValueId>,
+    narrow_loaded_slots: &HashSet<u32>,
+    no_stlf: bool,
+) -> u32 {
     let mut packs = 0u32;
 
     // Iterate up to 8 packs per block (re-scanning after each pack so indices stay exact).
@@ -515,7 +521,21 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
         }
 
         let mut chosen: Option<(Vec<StoreCand>, SlpNode, usize)> = None;
-        for ((_, elem_bytes), mut group) in groups {
+        for ((base, elem_bytes), mut group) in groups {
+            if no_stlf {
+                if Some(base) == wide_sret_param {
+                    continue;
+                }
+                if elem_bytes == 8 {
+                    let brec = func.inst(base);
+                    if !brec.is_dead()
+                        && brec.op == Opcode::SlotAddr
+                        && narrow_loaded_slots.contains(&brec.aux)
+                    {
+                        continue;
+                    }
+                }
+            }
             let lanes = (16 / elem_bytes) as usize;
             if group.len() < lanes {
                 continue;
@@ -644,11 +664,46 @@ fn vectorize_block(func: &mut Function, bb: BlockId) -> u32 {
 /// Run intra-block SLP vectorization across all non-cold blocks.
 pub fn run_slp(func: &mut Function) -> SlpStats {
     let mut stats = SlpStats::default();
+    let no_stlf = !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_ret_no_slp_stlf");
+    let wide_sret_param = if no_stlf
+        && (matches!(func.calling_conv, CallingConv::WideMultiRegReturn { .. })
+            || kfrc_cfg_ir::abi::sret_return_size(func)
+                .is_some_and(|sz| (24..=48).contains(&sz) && sz % 8 == 0))
+    {
+        func.param_values.first().copied()
+    } else {
+        None
+    };
+    let mut narrow_loaded_slots: HashSet<u32> = HashSet::default();
+    if no_stlf && !func.slots.is_empty() {
+        for bi in 0..func.blocks.len() {
+            for &v in &func.blocks[bi].insts {
+                let rec = func.inst(v);
+                if rec.is_dead() || rec.op != Opcode::Load {
+                    continue;
+                }
+                let load_bytes = func.types.size_align(func.ty(v)).map_or(8, |sa| sa.size);
+                if load_bytes <= 8 {
+                    let (base, _) = decompose_addr(func, ValueId(rec.a), rec.aux);
+                    let brec = func.inst(base);
+                    if !brec.is_dead() && brec.op == Opcode::SlotAddr {
+                        narrow_loaded_slots.insert(brec.aux);
+                    }
+                }
+            }
+        }
+    }
     for bi in 0..func.blocks.len() {
         if func.blocks[bi].is_cold {
             continue;
         }
-        stats.store_packs_vectorized += vectorize_block(func, BlockId(bi as u32));
+        stats.store_packs_vectorized += vectorize_block(
+            func,
+            BlockId(bi as u32),
+            wide_sret_param,
+            &narrow_loaded_slots,
+            no_stlf,
+        );
     }
     if stats.store_packs_vectorized > 0 {
         func.recompute_uses();

@@ -103,6 +103,8 @@ fn is_fast_alloc_eligible(mfunc: &MFunc) -> bool {
                     | MInst::MovVecWide { .. }
                     | MInst::BroadcastVecWide { .. }
                     | MInst::SimdWideXmm { .. }
+                    | MInst::Vpternlogq512 { .. }
+                    | MInst::DivRem { .. }
             ) {
                 return false;
             }
@@ -797,7 +799,10 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                             extra_preserved_mask |= 1u16 << (pr as u8);
                         }
                     }
-                    MInst::Div { .. } | MInst::MulHi { .. } | MInst::MulWide { .. } => {
+                    MInst::Div { .. }
+                    | MInst::DivRem { .. }
+                    | MInst::MulHi { .. }
+                    | MInst::MulWide { .. } => {
                         extra_preserved_mask |= 1u16 << (PReg::Rdx as u8);
                     }
                     MInst::AluRR {

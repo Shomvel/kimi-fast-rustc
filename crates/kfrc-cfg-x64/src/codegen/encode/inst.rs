@@ -384,6 +384,66 @@ pub(super) fn emit_minst(
                         emit_mov_rr(bytes, d, res);
                     }
                 }
+                MInst::DivRem {
+                    dst_q,
+                    dst_r,
+                    lhs,
+                    rhs,
+                    signed,
+                    is_32,
+                } => {
+                    let dq = phys(*dst_q);
+                    let dr = phys(*dst_r);
+                    let l = phys(*lhs);
+                    let r = phys(*rhs);
+                    if r == PReg::Rax && l == PReg::R11 {
+                        bytes.extend_from_slice(&[0x49, 0x93]);
+                    } else if r == PReg::Rax {
+                        emit_mov_rr(bytes, PReg::R11, PReg::Rax);
+                        if l != PReg::Rax {
+                            emit_mov_rr(bytes, PReg::Rax, l);
+                        }
+                    } else {
+                        if l != PReg::Rax {
+                            emit_mov_rr(bytes, PReg::Rax, l);
+                        }
+                        if r != PReg::R11 {
+                            emit_mov_rr(bytes, PReg::R11, r);
+                        }
+                    }
+                    let rex_w = !*is_32;
+                    if *signed {
+                        if *is_32 {
+                            bytes.push(0x99); // cdq
+                        } else {
+                            bytes.extend_from_slice(&[0x48, 0x99]); // cqo
+                        }
+                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
+                        bytes.push(0xF7);
+                        bytes.push(modrm(3, 7, PReg::R11 as u8)); // idiv r11d / r11
+                    } else {
+                        emit_xor_r32_zero(bytes, PReg::Rdx);
+                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
+                        bytes.push(0xF7);
+                        bytes.push(modrm(3, 6, PReg::R11 as u8)); // div r11d / r11
+                    }
+                    if dq == PReg::Rdx && dr == PReg::Rax {
+                        // `xchg rax, rdx` (`48 92`)
+                        bytes.extend_from_slice(&[0x48, 0x92]);
+                    } else if dq == PReg::Rdx {
+                        if dr != PReg::Rdx {
+                            emit_mov_rr(bytes, dr, PReg::Rdx);
+                        }
+                        emit_mov_rr(bytes, dq, PReg::Rax);
+                    } else {
+                        if dq != PReg::Rax {
+                            emit_mov_rr(bytes, dq, PReg::Rax);
+                        }
+                        if dr != PReg::Rdx {
+                            emit_mov_rr(bytes, dr, PReg::Rdx);
+                        }
+                    }
+                }
                 MInst::Bt { lhs, rhs } => {
                     let (bits, index) = (phys(*lhs) as u8, phys(*rhs) as u8);
                     emit_rex(bytes, true, index, 0, bits);
@@ -1435,6 +1495,30 @@ pub(super) fn emit_minst(
                         bitmask_dst.map(phys),
                         tmp.map(|t| t.to_phys().0),
                     );
+                }
+                MInst::Vpternlogq512 {
+                    dst,
+                    src1,
+                    src2,
+                    src3,
+                    src3_mem,
+                    imm8,
+                } => {
+                    let d = dst.to_phys().0;
+                    let s1 = src1.to_phys().0;
+                    let s2 = src2.to_phys().0;
+                    if d != s1 {
+                        // `vmovdqa64 zmm_d, zmm_s1`
+                        emit_evex512_rr(bytes, 1, 1, 1, 0x6F, d, 0, s1);
+                    }
+                    if let Some(mem) = *src3_mem {
+                        // EVEX.512.66.0F3A.W1 25 /r ib: `vpternlogq $imm8, [mem], zmm_s2, zmm_d`
+                        emit_evex512_mem(bytes, 3, 1, 1, 0x25, d, s2, mem);
+                    } else {
+                        let s3 = src3.to_phys().0;
+                        emit_evex512_rr(bytes, 3, 1, 1, 0x25, d, s2, s3);
+                    }
+                    bytes.push(*imm8);
                 }
                 MInst::FloatBinOpXmm {
                     op,
