@@ -279,7 +279,7 @@ pub enum MInst {
     AluRI { op: AluOp, dst: Reg, lhs: Reg, imm: i32, is_32: bool },
     UnaryNeg { dst: Reg, src: Reg, is_32: bool },
     UnaryNot { dst: Reg, src: Reg, is_32: bool },
-    Div { dst: Reg, lhs: Reg, rhs: Reg, signed: bool, is_rem: bool },
+    Div { dst: Reg, lhs: Reg, rhs: Reg, signed: bool, is_rem: bool, is_32: bool },
     /// High 64 bits of 64×64→128 multiplication (`mul`/`imul`, clobbers `rax`/`rdx` like `Div`).
     MulHi { dst: Reg, lhs: Reg, rhs: Reg, signed: bool },
     /// Full 64×64→128 multiplication in ONE hardware `mul`/`imul` (`rax` -> `dst_lo`, `rdx` -> `dst_hi`).

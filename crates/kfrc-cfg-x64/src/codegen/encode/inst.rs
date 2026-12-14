@@ -340,6 +340,7 @@ pub(super) fn emit_minst(
                     rhs,
                     signed,
                     is_rem,
+                    is_32,
                 } => {
                     let d = phys(*dst);
                     let l = phys(*lhs);
@@ -362,16 +363,21 @@ pub(super) fn emit_minst(
                             emit_mov_rr(bytes, PReg::R11, r);
                         }
                     }
+                    let rex_w = !*is_32;
                     if *signed {
-                        bytes.extend_from_slice(&[0x48, 0x99]); // cqo
-                        emit_rex(bytes, true, 0, 0, PReg::R11 as u8);
+                        if *is_32 {
+                            bytes.push(0x99); // cdq
+                        } else {
+                            bytes.extend_from_slice(&[0x48, 0x99]); // cqo
+                        }
+                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
                         bytes.push(0xF7);
-                        bytes.push(modrm(3, 7, PReg::R11 as u8)); // idiv r11
+                        bytes.push(modrm(3, 7, PReg::R11 as u8)); // idiv r11d / r11
                     } else {
                         emit_xor_r32_zero(bytes, PReg::Rdx);
-                        emit_rex(bytes, true, 0, 0, PReg::R11 as u8);
+                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
                         bytes.push(0xF7);
-                        bytes.push(modrm(3, 6, PReg::R11 as u8)); // div r11
+                        bytes.push(modrm(3, 6, PReg::R11 as u8)); // div r11d / r11
                     }
                     let res = if *is_rem { PReg::Rdx } else { PReg::Rax };
                     if d != res {

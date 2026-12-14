@@ -542,6 +542,20 @@ impl InlinePolicy {
             && !summary.calls_external
             && summary.live_insts <= 36;
         let is_drop_glue = ctx.callee_sym.contains("drop_in_place");
+        let caller_is_drop_glue = ctx.caller.symbol.contains("drop_in_place");
+        // Slice/Vec drop loops (`drop_in_place::<[T]>`) calling large/looping element destructors
+        // (`drop_in_place::<T>`) must not receive hot-loop inlining amplification and clone huge
+        // recursive enum drop trees into every slice destructor, while still allowing small
+        // straight-line leaf drops (e.g. `String`, `Comparator`).
+        if !inline_cfg.is_disabled("drop_glue_loop_cap")
+            && caller_is_drop_glue
+            && is_drop_glue
+            && in_loop
+            && !is_always_inline
+            && (summary.live_insts > 48 || summary.block_count > 8 || summary.has_loops)
+        {
+            return InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit);
+        }
 
         let (mut net_growth, savings) = summary.call_site_net_growth(
             ctx.arg_const_mask,
@@ -744,12 +758,33 @@ impl InlinePolicy {
                 || is_always_inline
                 || (in_loop && summary.atomic_or_leaf_dispatcher && summary.live_insts <= 20));
 
+        // Tiny call-free, loop-free `sret` leaf helpers (e.g. `checked_mul().ok_or(...)` writing
+        // a 16B+ indirect return value into a caller local slot with `<= 18` live insts and
+        // `<= 16` emitted hot insts) cost as much or more at the call boundary (`call` + `sret`
+        // staging slot + tag unpack) than when inlined.
+        let is_tiny_sret_leaf = !inline_cfg.is_disabled("inline_tiny_leaf_sret")
+            && !in_cold
+            && !is_drop_glue
+            && !summary.calls_external
+            && !summary.has_loops
+            && !effective_cold_heavy_slowpath
+            && summary.sret_bytes >= 16
+            && (ctx.arg_slot_mask & 1) != 0
+            && summary.live_insts <= 18
+            && summary.block_count <= 4
+            && summary.emitted_hot <= 16
+            && summary.residual_cold_cost <= 12
+            && summary.slot_count <= 2
+            && ctx.repeat_count < 24
+            && ctx.projected_insts <= 1600;
+
         let must_price_loop = small_loop_candidate && !in_loop && !is_sole && net_growth != 0;
         let is_free_site = !must_price_loop
             && ((net_growth <= 4 && summary.residual_cold_cost <= 12)
                 || (summary.passthrough_param.is_some() && summary.live_insts <= 6)
                 || is_tiny_always_inline
                 || is_tiny_leaf
+                || is_tiny_sret_leaf
                 || (is_micro_reader && ctx.repeat_count < if in_loop { 16 } else { 8 })
                 || exposes_feature_leaves(ctx, callees));
 
@@ -824,6 +859,7 @@ impl InlinePolicy {
             4
         };
         if !is_tiny_leaf
+            && !is_tiny_sret_leaf
             && !short_compare
             && ctx.repeat_count >= repeat_max
             && summary.live_insts > 10
@@ -836,6 +872,8 @@ impl InlinePolicy {
         let sole_monotonic = !inline_cfg.is_disabled("sole_inline_monotonic");
         let caller_hard_cap = if is_micro_reader {
             if in_loop || caller_has_tf { 6000 } else { 5200 }
+        } else if is_tiny_sret_leaf {
+            1600
         } else if caller_has_tf && is_tiny_leaf {
             4800
         } else if is_sole {
