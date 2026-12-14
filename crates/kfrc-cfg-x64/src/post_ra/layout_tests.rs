@@ -286,6 +286,102 @@ fn ext_tsp_layout_prefers_non_call_loop_continuation_over_ret_arm() {
 }
 
 #[test]
+fn byte_compare_encodes_low_registers_and_rex_for_unsigned_conditions() {
+    use crate::encode::encode_x86_64;
+    for (r, cc, expected) in [
+        (PReg::Rax, CondCode::E, &[0x3c, 0xff][..]),
+        (PReg::Rcx, CondCode::Ne, &[0x80, 0xf9, 0xff]),
+        (PReg::Rsi, CondCode::B, &[0x40, 0x80, 0xfe, 0xff]),
+        (PReg::R12, CondCode::Ae, &[0x41, 0x80, 0xfc, 0xff]),
+    ] {
+        let dst = Reg::Phys(r);
+        let m = machine(vec![bb(
+            0,
+            0,
+            vec![
+                MInst::Load {
+                    dst,
+                    mem: MemOp::base_disp(Reg::Phys(PReg::Rdi), 0),
+                    bytes: 1,
+                },
+                MInst::CmpRI {
+                    lhs: dst,
+                    imm: 255,
+                    is_32: true,
+                },
+                MInst::SetCc {
+                    cc,
+                    dst: Reg::Phys(PReg::Rax),
+                },
+                ret(),
+            ],
+        )]);
+        let code = encode_x86_64(&m).bytes;
+        assert!(
+            code.windows(expected.len()).any(|w| w == expected),
+            "{code:02x?}"
+        );
+    }
+}
+
+#[test]
+fn byte_compare_requires_a_fresh_byte_and_dead_signed_flags_on_both_edges() {
+    use crate::encode::encode_x86_64;
+    let cmp = MInst::CmpRI {
+        lhs: Reg::Phys(PReg::Rdi),
+        imm: 255,
+        is_32: true,
+    };
+    let signed = MInst::SetCc {
+        cc: CondCode::L,
+        dst: Reg::Phys(PReg::Rax),
+    };
+    let expect_wide = |m: MFunc| {
+        let code = encode_x86_64(&m).bytes;
+        assert!(
+            code.windows(6).any(|w| w == [0x81, 0xff, 0xff, 0, 0, 0]),
+            "{code:02x?}"
+        );
+    };
+    expect_wide(machine(vec![bb(
+        0,
+        0,
+        vec![mov(PReg::Rdi, 42), cmp.clone(), signed.clone(), ret()],
+    )]));
+    expect_wide(machine(vec![bb(
+        0,
+        0,
+        vec![
+            mov(PReg::Rdi, 42),
+            mov(PReg::Rdi, 511),
+            cmp.clone(),
+            MInst::SetCc {
+                cc: CondCode::E,
+                dst: Reg::Phys(PReg::Rax),
+            },
+            ret(),
+        ],
+    )]));
+    // Both outcomes pass the same flags through the branch. In particular,
+    // Jcc; Jmp must not hide the taken edge from the liveness check.
+    for target in [1, 2] {
+        let split = MInst::Jcc {
+            cc: CondCode::Ne,
+            target,
+        };
+        expect_wide(machine(vec![
+            bb(
+                0,
+                0,
+                vec![mov(PReg::Rdi, 42), cmp.clone(), split, j(3 - target)],
+            ),
+            bb(1, 0, vec![signed.clone(), ret()]),
+            bb(2, 0, vec![mov(PReg::Rax, 99), ret()]),
+        ]));
+    }
+}
+
+#[test]
 fn folded_fallthrough_keeps_flags_for_join() {
     let mut m = machine(vec![
         bb(0, 0, vec![cmp(), je(1)]),

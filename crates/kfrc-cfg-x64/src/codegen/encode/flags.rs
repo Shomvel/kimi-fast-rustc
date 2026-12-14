@@ -4,7 +4,35 @@
 
 use kfrc_body::fx_hash::HashMap;
 
-use crate::mir::{AluOp, MFunc, MInst, PReg, Reg};
+use crate::mir::{AluOp, CondCode, MFunc, MInst, PReg, Reg};
+
+/// Narrowing a compare of two zero-extended bytes preserves CF and ZF,
+/// but not signed conditions. Require one consumer and a fresh byte result.
+pub(super) fn can_compare_byte(insts: &[MInst], i: usize, live: &[bool], lhs: Reg) -> bool {
+    let Some(MInst::Jcc { cc, .. } | MInst::SetCc { cc, .. } | MInst::CMov { cc, .. }) =
+        insts.get(i + 1)
+    else {
+        return false;
+    };
+    if i == 0
+        || live[i + 1]
+        || !matches!(
+            cc,
+            CondCode::E | CondCode::Ne | CondCode::B | CondCode::Be | CondCode::A | CondCode::Ae
+        )
+    {
+        return false;
+    }
+    matches!(
+        insts[i - 1],
+        MInst::Load { dst, bytes: 1, .. }
+            | MInst::AtomicLoad { dst, bytes: 1, .. }
+            | MInst::SetCc { dst, .. }
+            | MInst::MovImm { dst, imm: 0..=255 }
+            | MInst::AluRI { op: AluOp::And, dst, imm: 0..=255, .. }
+            if dst == lhs
+    )
+}
 
 /// Compute per-block, per-instruction EFLAGS liveness (`true` if EFLAGS is live AFTER `inst`).
 pub(super) fn compute_block_flags_live(
@@ -156,7 +184,13 @@ pub(super) fn compute_block_flags_live(
             let mut flags_live = vec![false; n_insts];
             let mut live_f = flags_live_out[bi];
             for i in (0..n_insts).rev() {
-                flags_live[i] = live_f;
+                // A nonterminal Jcc (notably Jcc; Jmp) also passes flags to
+                // its taken edge. The fixed point already treats Jcc as a use.
+                flags_live[i] = live_f || matches!(
+                    block_insts[i],
+                    MInst::Jcc { target, .. }
+                        if lbl_to_bi.get(&target).is_some_and(|&t| flags_live_in[t])
+                );
                 live_f = step_flags_live(&block_insts[i], live_f);
             }
             flags_live

@@ -14,9 +14,12 @@ pub(super) fn emit_minst(
     ctx: &mut EncodeCtx<'_>,
     bi: usize,
     is_cold_block: bool,
-    inst: &MInst,
-    preserve_flags: bool,
+    insts: &[MInst],
+    i: usize,
+    flags_live: &[bool],
 ) {
+    let inst = &insts[i];
+    let preserve_flags = flags_live[i];
     let mfunc = ctx.mfunc;
     let frame = ctx.frame;
     let use_vex_128 = frame.use_vex_128;
@@ -213,7 +216,23 @@ pub(super) fn emit_minst(
                     } else {
                         !*is_32
                     };
-                    if *op == AluOp::Add && d != l && *imm != 0 {
+                    if *op == AluOp::And
+                        && matches!(*imm, 0xff | 0xffff)
+                        && !preserve_flags
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_mask_movzx")
+                    {
+                        // MOVZX to r32 clears the high half too, but unlike AND leaves EFLAGS intact.
+                        let (dst, src) = (d as u8, l as u8);
+                        let byte = *imm == 0xff;
+                        if byte && dst < 8 && (4..8).contains(&src) {
+                            // Without REX, SPL/BPL/SIL/DIL would read AH/CH/DH/BH.
+                            bytes.push(0x40);
+                        } else {
+                            emit_rex(bytes, false, dst, 0, src);
+                        }
+                        let opcode = if byte { 0xB6 } else { 0xB7 };
+                        bytes.extend_from_slice(&[0x0F, opcode, modrm(3, dst, src)]);
+                    } else if *op == AluOp::Add && d != l && *imm != 0 {
                         // Three-operand `lea d, [l + imm]` (3-4B vs 6-10B `mov d, l; add d, imm`)!
                         emit_mem_op(
                             bytes,
@@ -460,6 +479,20 @@ pub(super) fn emit_minst(
                     if *imm == 0 {
                         // `test r32/r64, r32/r64` (2-3 bytes, smaller & faster than `cmp r, 0`!)
                         emit_alu_rr_w(bytes, rex_w, 0x85, l, l);
+                    } else if (128..=255).contains(imm)
+                        && super::flags::can_compare_byte(insts, i, flags_live, *lhs)
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_cmp_byte")
+                    {
+                        // Values >= 128 otherwise need imm32 (83 /7 sign-extends its imm8).
+                        if l == PReg::Rax {
+                            bytes.extend_from_slice(&[0x3C, *imm as u8]);
+                        } else {
+                            let r = l as u8;
+                            if r >= 4 {
+                                bytes.push(0x40 | (r >> 3)); // SPL..DIL and R8B..R15B
+                            }
+                            bytes.extend_from_slice(&[0x80, modrm(3, 7, r), *imm as u8]);
+                        }
                     } else {
                         emit_alu_ri_w(bytes, rex_w, 7, l, *imm);
                     }

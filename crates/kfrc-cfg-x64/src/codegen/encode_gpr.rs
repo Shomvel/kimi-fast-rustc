@@ -14,6 +14,25 @@ pub(super) fn emit_bit_op(
     has_bmi1: bool,
     has_lzcnt: bool,
 ) {
+    // A nonzero low word fixes the first set bit regardless of any higher bits.
+    // Otherwise set bit N as a sentinel: a zero low word now scans to N on
+    // both BSF and TZCNT. Use the output register so a live source stays intact.
+    let (src, bits, nonzero) = if kind == BitCountKind::TrailingZeros
+        && matches!(bits, 8 | 16)
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_narrow_cttz")
+    {
+        if nonzero {
+            (src, 32, true)
+        } else {
+            if dst != src {
+                emit_mov_rr_w(bytes, false, dst, src);
+            }
+            emit_alu_ri_w(bytes, false, 1, dst, 1i32 << bits);
+            (dst, 32, true)
+        }
+    } else {
+        (src, bits, nonzero)
+    };
     // Fast direct 32/64-bit path without staging through `R11`!
     // x86-64 32-bit `popcnt`/`bsf`/`bsr`/`tzcnt`/`lzcnt` read only low 32 bits of `src`
     // and zero-extend `dst`.
@@ -446,6 +465,69 @@ pub(super) fn cc_code(cc: CondCode) -> u8 {
         CondCode::Ae => 0x3,
         CondCode::Be => 0x6,
         CondCode::A => 0x7,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Decode the emitted instructions for eax <- eax/r9d. The MIR evaluator
+    // masks operands before scanning, so it can't catch a wrong sentinel or
+    // destructive register reuse in the encoder.
+    fn scan(code: &[u8], input: u32, same: bool, bmi1: bool) -> u32 {
+        let mut eax = if same { input } else { 0xdead_beef };
+        let mut code = match code {
+            [0x44, 0x89, 0xc8, rest @ ..] => { // mov eax, r9d
+                assert!(!same);
+                eax = input;
+                rest
+            }
+            [0x31, 0xc0, rest @ ..] => { // xor eax, eax
+                eax = 0;
+                rest
+            }
+            _ => code,
+        };
+        if let [0x0d, a, b, c, d, rest @ ..] = code { // or eax, imm32
+            eax |= u32::from_le_bytes([*a, *b, *c, *d]);
+            code = rest;
+        }
+        if bmi1 {
+            code = code.strip_prefix(&[0xf3]).expect("missing TZCNT prefix");
+        }
+        let operand = match code {
+            [0x0f, 0xbc, 0xc0] => eax,
+            [0x41, 0x0f, 0xbc, 0xc1] if !same => input,
+            _ => panic!("unexpected scan: {code:02x?}"),
+        };
+        assert_ne!(operand, 0, "BSF on zero is undefined");
+        operand.trailing_zeros()
+    }
+
+    #[test]
+    fn narrow_cttz_ignores_high_bits_and_handles_zero() {
+        for bits in [8, 16] {
+            let mask = (1u32 << bits) - 1;
+            for src in [PReg::Rax, PReg::R9] {
+                for bmi1 in [false, true] {
+                    for nonzero in [false, true] {
+                        let mut code = Vec::new();
+                        emit_bit_op(
+                            &mut code, BitCountKind::TrailingZeros, bits, PReg::Rax, src,
+                            nonzero, false, bmi1, false,
+                        );
+                        for low in u32::from(nonzero)..=mask {
+                            let expected = low.trailing_zeros().min(u32::from(bits));
+                            for high in [0, u32::MAX, 0xa5a5_5a5a] {
+                                let word = low | (high & !mask);
+                                assert_eq!(scan(&code, word, src == PReg::Rax, bmi1), expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

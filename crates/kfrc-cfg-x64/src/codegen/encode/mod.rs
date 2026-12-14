@@ -106,7 +106,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             let mut prev_fusible = false;
             for (inst_idx, inst) in block_insts.iter().enumerate() {
                 let start = ctx.bytes.len();
-                emit_minst(&mut ctx, bi, block.is_cold, inst, flags_live[inst_idx]);
+                emit_minst(&mut ctx, bi, block.is_cold, block_insts, inst_idx, flags_live);
                 let end = ctx.bytes.len();
                 if track_jcc {
                     if let MInst::Jcc { target, .. } = inst {
