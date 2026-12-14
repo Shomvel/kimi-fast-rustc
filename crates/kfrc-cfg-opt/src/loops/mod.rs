@@ -38,7 +38,7 @@ pub use self::cloner::FullUnrollBudget;
 pub use self::unroll::{run_full_unroll, run_runtime_unroll};
 use self::autovec::run_guardless_simd_autovec;
 use self::idiom::run_loop_idiom_recognize;
-use self::licm_bce::{run_alias_licm, run_loop_rotate, run_semantic_bce};
+use self::licm_bce::{run_alias_licm, run_loop_exit_sink, run_loop_rotate, run_semantic_bce};
 use self::promote::run_loop_scalar_promote;
 use self::unroll::{match_iv_step, peel_ptr_copy};
 
@@ -335,6 +335,17 @@ pub fn optimize_loops_and_heap_with_semantic(
         if do_tiny_unroll {
             env.post_pass(func, "unroll");
         }
+    }
+    if !env.is_disabled("loop_exit_sink") {
+        if dom_dirty {
+            dom = DomTree::build(func);
+            dom_dirty = false;
+        }
+        let sunk = run_loop_exit_sink(func, &dom);
+        if sunk > 0 {
+            func.bump_def_epoch();
+        }
+        env.post_pass(func, "loop_exit_sink");
     }
     let _ = dom_dirty;
     func.recompute_uses();

@@ -809,7 +809,8 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                         op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
                         ..
                     }
-                    | MInst::RotateCl { .. } => {
+                    | MInst::RotateCl { .. }
+                    | MInst::ShrdCl { .. } => {
                         extra_preserved_mask |= 1u16 << (PReg::Rcx as u8);
                     }
                     _ => {}

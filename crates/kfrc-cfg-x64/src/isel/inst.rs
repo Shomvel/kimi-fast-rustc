@@ -1543,8 +1543,14 @@ impl<'a> IselCtx<'a> {
             Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
                 self.lower_vec_op(v, rec, fused_vec_load, out);
             }
-            Opcode::Call => self.lower_call_inst(v, rec, out),
-            Opcode::CallIndirect => self.lower_call_indirect_inst(v, rec, out),
+            Opcode::Call => {
+                self.rodata_xmm_cache.clear();
+                self.lower_call_inst(v, rec, out);
+            }
+            Opcode::CallIndirect => {
+                self.rodata_xmm_cache.clear();
+                self.lower_call_indirect_inst(v, rec, out);
+            }
             Opcode::InlineAsm => {
                 self.lower_inline_asm_inst(rec, out);
             }

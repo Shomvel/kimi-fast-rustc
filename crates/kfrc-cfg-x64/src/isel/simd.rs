@@ -669,6 +669,32 @@ impl<'a> IselCtx<'a> {
         None
     }
 
+    pub(super) fn const_u128(&self, mut v: ValueId) -> Option<u128> {
+        for _ in 0..4 {
+            let rec = self.func.inst(v);
+            match rec.op {
+                Opcode::Const => {
+                    if let ConstData::Scalar(c) = self.func.consts[rec.aux as usize] {
+                        return Some(c);
+                    }
+                    return None;
+                }
+                Opcode::Copy => {
+                    v = ValueId(rec.a);
+                }
+                _ => {
+                    if self.is_128_int(self.func.ty(v)).is_none()
+                        && let kfrc_cfg_ir::ir::ValueFact::Const(c) = self.func.fact(v)
+                    {
+                        return Some(u128::from(c));
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     // For a difficult even divisor d = 2^k * odd, the same rounded-up
     // reciprocal works on y = x >> k with k fewer post-shift bits.
     // With N-bit x and l = floor(log2 d), the reciprocal is

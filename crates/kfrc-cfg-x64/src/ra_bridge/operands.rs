@@ -213,6 +213,13 @@ pub(super) fn push_inst_operands(
             use_r!(*hi);
             (0, NO_CLOBBER)
         }
+        MInst::ShrdCl { dst, lo, hi, cnt } => {
+            tied_def!(*dst, 1);
+            use_r!(*lo);
+            use_r!(*hi);
+            use_r!(*cnt);
+            (0, NO_CLOBBER)
+        }
         MInst::AddCarry {
             dst_lo,
             carry,
@@ -857,6 +864,12 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take!(lo);
             take!(hi);
         }
+        MInst::ShrdCl { dst, lo, hi, cnt } => {
+            take!(dst);
+            take!(lo);
+            take!(hi);
+            take!(cnt);
+        }
         MInst::AddCarry {
             dst_lo,
             carry,
@@ -1316,6 +1329,11 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
             f(lo);
             f(hi);
         }
+        MInst::ShrdCl { lo, hi, cnt, .. } => {
+            f(lo);
+            f(hi);
+            f(cnt);
+        }
         MInst::AluRI { lhs, .. }
         | MInst::AdcRI { lhs, .. }
         | MInst::CmpRI { lhs, .. }
@@ -1443,6 +1461,7 @@ pub(crate) fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::RotateImm { dst, .. }
         | MInst::RotateCl { dst, .. }
         | MInst::ShrdImm { dst, .. }
+        | MInst::ShrdCl { dst, .. }
         | MInst::AdcRR { dst, .. }
         | MInst::AdcRI { dst, .. }
         | MInst::AluRI { dst, .. }

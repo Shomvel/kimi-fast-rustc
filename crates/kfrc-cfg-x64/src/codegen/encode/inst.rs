@@ -1213,6 +1213,70 @@ pub(super) fn emit_minst(
                         bytes.extend_from_slice(&[0x0F, 0xAC, modrm(3, h_reg as u8, d as u8), *imm]);
                     }
                 }
+                MInst::ShrdCl { dst, lo, hi, cnt } => {
+                    let d = phys(*dst);
+                    let l = phys(*lo);
+                    let h = phys(*hi);
+                    let c = phys(*cnt);
+                    debug_assert_eq!(c, PReg::Rcx, "ShrdCl count must be in Rcx");
+                    if d == l {
+                        // `shrdq %cl, h, d` (`REX.W 0F AD /r`) — safe even when `d == Rcx` or `d == h`.
+                        emit_rex(bytes, true, h as u8, 0, d as u8);
+                        bytes.extend_from_slice(&[0x0F, 0xAD, modrm(3, h as u8, d as u8)]);
+                    } else if d == PReg::Rcx {
+                        // `d == Rcx && l != Rcx`: must not clobber `%cl` before `shrdq`.
+                        if l == PReg::R11 {
+                            emit_rex(bytes, true, h as u8, 0, PReg::R11 as u8);
+                            bytes.extend_from_slice(&[
+                                0x0F,
+                                0xAD,
+                                modrm(3, h as u8, PReg::R11 as u8),
+                            ]);
+                            emit_mov_rr(bytes, PReg::Rcx, PReg::R11);
+                        } else if h == PReg::R11 {
+                            emit_push(bytes, l);
+                            emit_rex(bytes, true, PReg::R11 as u8, 0, l as u8);
+                            bytes.extend_from_slice(&[
+                                0x0F,
+                                0xAD,
+                                modrm(3, PReg::R11 as u8, l as u8),
+                            ]);
+                            emit_mov_rr(bytes, PReg::Rcx, l);
+                            emit_pop(bytes, l);
+                        } else {
+                            emit_mov_rr(bytes, PReg::R11, l);
+                            emit_rex(bytes, true, h as u8, 0, PReg::R11 as u8);
+                            bytes.extend_from_slice(&[
+                                0x0F,
+                                0xAD,
+                                modrm(3, h as u8, PReg::R11 as u8),
+                            ]);
+                            emit_mov_rr(bytes, PReg::Rcx, PReg::R11);
+                        }
+                    } else if d == h && l == PReg::R11 {
+                        emit_rex(bytes, true, h as u8, 0, PReg::R11 as u8);
+                        bytes.extend_from_slice(&[0x0F, 0xAD, modrm(3, h as u8, PReg::R11 as u8)]);
+                        emit_mov_rr(bytes, d, PReg::R11);
+                    } else if d == h && d == PReg::R11 {
+                        emit_push(bytes, l);
+                        emit_rex(bytes, true, PReg::R11 as u8, 0, l as u8);
+                        bytes.extend_from_slice(&[0x0F, 0xAD, modrm(3, PReg::R11 as u8, l as u8)]);
+                        emit_mov_rr(bytes, PReg::R11, l);
+                        emit_pop(bytes, l);
+                    } else {
+                        let h_reg = if d == h {
+                            emit_mov_rr(bytes, PReg::R11, h);
+                            emit_mov_rr(bytes, d, l);
+                            PReg::R11
+                        } else {
+                            emit_mov_rr(bytes, d, l);
+                            h
+                        };
+                        // `shrdq %cl, h_reg, d` (`REX.W 0F AD /r`)
+                        emit_rex(bytes, true, h_reg as u8, 0, d as u8);
+                        bytes.extend_from_slice(&[0x0F, 0xAD, modrm(3, h_reg as u8, d as u8)]);
+                    }
+                }
                 MInst::AddCarry {
                     dst_lo,
                     carry,

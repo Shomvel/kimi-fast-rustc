@@ -8,6 +8,8 @@ impl<'a> IselCtx<'a> {
         fallthrough: Option<BlockId>,
     ) -> MBlock {
         self.const_div_cache.clear();
+        self.rodata_xmm_cache.clear();
+        self.u128_hi_dead.clear();
         let block = &self.func.blocks[bb.index()];
         let mut out = Vec::with_capacity(block.insts.len() + 4);
 
@@ -495,7 +497,7 @@ impl<'a> IselCtx<'a> {
         }
 
         // Detect fused compare-and-branch AND `(x & mask) == 0 / != 0` (`TestRI + Jcc`)!
-        let fused_cmp_val = if let Terminator::Branch { cond, .. } = block.term {
+        let mut fused_cmp_val = if let Terminator::Branch { cond, .. } = block.term {
             let crec = self.func.inst(cond);
             if crec.op == Opcode::BinOp
                 && (crec.uses <= 1 || shared.contains_key(&cond))
@@ -683,26 +685,263 @@ impl<'a> IselCtx<'a> {
         // Backend v3 M2: Build O(N) block-local S4 effect-epoch & 1B AliasDomain writer map.
         let effects = super::match_dag::BlockEffectMap::build(self.func, block);
         let inst_pos = &effects.inst_pos;
+        // Identify 128-bit values whose sole uses in the function extract only the low 64 bits
+        // (`Cast(IntToInt)` to `<= 64`-bit or `ExtractWord(0)` from `legalize_i128`), allowing
+        // `lower_binop_128` to skip dead upper-limb emission.
+        if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_u128_shrd") {
+            let mut trunc_uses: HashMap<ValueId, usize> = HashMap::default();
+            for &v in &block.insts {
+                let r = self.func.inst(v);
+                if r.is_dead() {
+                    continue;
+                }
+                let is_low_extract = (r.op == Opcode::Cast
+                    && decode_cast(r.aux) == CastKind::IntToInt
+                    && self
+                        .func
+                        .scalar_int_info(self.func.ty(v))
+                        .is_some_and(|(bits, _)| bits <= 64))
+                    || (r.op == Opcode::ExtractWord && r.aux == 0);
+                if is_low_extract {
+                    let src = ValueId(r.a);
+                    if self.is_128_int(self.func.ty(src)).is_some() {
+                        *trunc_uses.entry(src).or_default() += 1;
+                    }
+                }
+            }
+            for (src, cnt) in trunc_uses {
+                let sr = self.func.inst(src);
+                if sr.uses < u8::MAX
+                    && usize::from(sr.uses) == cnt
+                    && self.val_to_vreg_hi[src.index()].is_none()
+                {
+                    self.u128_hi_dead.insert(src);
+                }
+            }
+        }
+        let mut fused_cmp_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
+        let mut skipped_loads: HashMap<ValueId, ()> = HashMap::default();
         // The target-independent switch reducer has already turned many
         // membership switches into Branch((mask >> index) & 1). The low
         // bit of a 64-bit variable shift and BT use exactly the same low
         // six index bits. Leave the reducer's separate range guard intact.
-        let bit_test = fused_test_and.and_then(|(_, shift, mask, _, cc)| {
+        let mut bit_test = fused_test_and.and_then(|(_, shift, mask, _, cc)| {
             let sr = self.func.inst(shift);
-            if mask != 1 || sr.op != Opcode::BinOp || decode_binop(sr.aux) != BinaryOp::Shr
-                || sr.is_pinned() || sr.uses != 1 || !inst_pos.contains_key(&shift)
+            if mask != 1
+                || sr.op != Opcode::BinOp
+                || decode_binop(sr.aux) != BinaryOp::Shr
+                || sr.is_pinned()
+                || sr.uses != 1
+                || !inst_pos.contains_key(&shift)
                 || self.func.scalar_int_info(self.func.ty(shift)) != Some((64, false))
                 || self.const_u64(ValueId(sr.b)).is_some()
             {
                 return None;
             }
+            skipped_loads.insert(shift, ());
             Some(super::terminator::BranchBitTest {
-                shift, bits: ValueId(sr.a), index: ValueId(sr.b),
-                cc: if cc == CondCode::Ne { CondCode::B } else { CondCode::Ae },
+                bits: ValueId(sr.a),
+                index: ValueId(sr.b),
+                cc: if cc == CondCode::Ne {
+                    CondCode::B
+                } else {
+                    CondCode::Ae
+                },
+                is_128: false,
             })
         });
-        let mut fused_cmp_loads: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
-        let mut skipped_loads: HashMap<ValueId, ()> = HashMap::default();
+        // Recognize 128-bit single-bit branch tests:
+        //   `((x: u128/i128 >> s) & 1) != 0` (or `== 0`, with or without truncating cast)
+        //   `(x: u128/i128 & (1 << s)) != 0` (or `== 0`)
+        // Lower directly to `test $64, s; cmovne x_hi, x_lo; bt s, word; jb/jae` (4 insns, 0 spills).
+        let allow_u128_bt = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_u128_bt");
+        let allow_u64_bt = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_u64_bt");
+        let match_bt_and = |and_v: ValueId,
+                            allow_shl_mask: bool,
+                            allow_128: bool,
+                            allow_64: bool,
+                            skipped: &HashMap<ValueId, ()>|
+         -> Option<(ValueId, ValueId, bool, [ValueId; 3], usize)> {
+            let ar = self.func.inst(and_v);
+            if ar.is_dead()
+                || ar.is_pinned()
+                || ar.op != Opcode::BinOp
+                || decode_binop(ar.aux) != BinaryOp::BitAnd
+                || !inst_pos.contains_key(&and_v)
+                || skipped.contains_key(&and_v)
+            {
+                return None;
+            }
+            let a = ValueId(ar.a);
+            let b = ValueId(ar.b);
+            // Form 1: `(sh >> s) & 1` or `1 & (sh >> s)` (optional truncating IntToInt cast on `sh`).
+            for (cand, one) in [(a, b), (b, a)] {
+                if self.const_u128(one) != Some(1) {
+                    continue;
+                }
+                let mut cur = cand;
+                let mut extra = [ValueId::NONE; 3];
+                let mut n_extra = 0usize;
+                let cr = self.func.inst(cur);
+                let is_low_trunc = (cr.op == Opcode::Cast
+                    && decode_cast(cr.aux) == CastKind::IntToInt
+                    && self
+                        .func
+                        .scalar_int_info(self.func.ty(cur))
+                        .is_some_and(|(bits, _)| bits <= 64))
+                    || (cr.op == Opcode::ExtractWord && cr.aux == 0);
+                if !cr.is_dead()
+                    && !cr.is_pinned()
+                    && cr.uses == 1
+                    && is_low_trunc
+                    && inst_pos.contains_key(&cur)
+                    && !skipped.contains_key(&cur)
+                {
+                    extra[n_extra] = cur;
+                    n_extra += 1;
+                    cur = ValueId(cr.a);
+                }
+                let sr = self.func.inst(cur);
+                if sr.is_dead()
+                    || sr.is_pinned()
+                    || sr.uses != 1
+                    || sr.op != Opcode::BinOp
+                    || !matches!(decode_binop(sr.aux), BinaryOp::Shr | BinaryOp::ShrUnchecked)
+                    || !inst_pos.contains_key(&cur)
+                    || skipped.contains_key(&cur)
+                {
+                    continue;
+                }
+                let x = ValueId(sr.a);
+                let idx = ValueId(sr.b);
+                if self.const_u128(idx).is_some() {
+                    continue;
+                }
+                let is_128 = self.is_128_int(self.func.ty(x)).is_some();
+                let is_64 = !is_128
+                    && self
+                        .func
+                        .scalar_int_info(self.func.ty(x))
+                        .is_some_and(|(bits, _)| bits == 64);
+                if (is_128 && allow_128) || (is_64 && allow_64) {
+                    extra[n_extra] = cur;
+                    n_extra += 1;
+                    return Some((x, idx, is_128, extra, n_extra));
+                }
+            }
+            // Form 2: `(x & (1 << s))` tested for `== 0 / != 0`.
+            if allow_shl_mask {
+                for (sh_v, x) in [(a, b), (b, a)] {
+                    let sr = self.func.inst(sh_v);
+                    if sr.is_dead()
+                        || sr.is_pinned()
+                        || sr.uses != 1
+                        || sr.op != Opcode::BinOp
+                        || !matches!(decode_binop(sr.aux), BinaryOp::Shl | BinaryOp::ShlUnchecked)
+                        || !inst_pos.contains_key(&sh_v)
+                        || skipped.contains_key(&sh_v)
+                    {
+                        continue;
+                    }
+                    if self.const_u128(ValueId(sr.a)) != Some(1) {
+                        continue;
+                    }
+                    let idx = ValueId(sr.b);
+                    if self.const_u128(idx).is_some() {
+                        continue;
+                    }
+                    let is_128 = self.is_128_int(self.func.ty(x)).is_some();
+                    let is_64 = !is_128
+                        && self
+                            .func
+                            .scalar_int_info(self.func.ty(x))
+                            .is_some_and(|(bits, _)| bits == 64);
+                    if (is_128 && allow_128) || (is_64 && allow_64) {
+                        let extra = [sh_v, ValueId::NONE, ValueId::NONE];
+                        return Some((x, idx, is_128, extra, 1));
+                    }
+                }
+            }
+            None
+        };
+        if bit_test.is_none()
+            && allow_u128_bt
+            && let Terminator::Branch { cond, .. } = block.term
+            && !shared.contains_key(&cond)
+        {
+            let mut extra_skip = [ValueId::NONE; 4];
+            let mut n_skip = 0usize;
+            let (mut inner, cc) = {
+                let cr = self.func.inst(cond);
+                if !cr.is_dead()
+                    && !cr.is_pinned()
+                    && cr.uses == 1
+                    && cr.op == Opcode::BinOp
+                    && matches!(decode_binop(cr.aux), BinaryOp::Eq | BinaryOp::Ne)
+                    && inst_pos.contains_key(&cond)
+                {
+                    let ca = ValueId(cr.a);
+                    let cb = ValueId(cr.b);
+                    let zero_side = if self.const_u128(cb) == Some(0) {
+                        Some(ca)
+                    } else if self.const_u128(ca) == Some(0) {
+                        Some(cb)
+                    } else {
+                        None
+                    };
+                    if let Some(lhs) = zero_side {
+                        extra_skip[n_skip] = cond;
+                        n_skip += 1;
+                        let cc = if decode_binop(cr.aux) == BinaryOp::Eq {
+                            CondCode::Ae
+                        } else {
+                            CondCode::B
+                        };
+                        (lhs, cc)
+                    } else {
+                        (cond, CondCode::B)
+                    }
+                } else {
+                    (cond, CondCode::B)
+                }
+            };
+            // Unwrap optional single-use `Cast(IntToInt)` on a `BitAnd(..., 1)` result.
+            let mut saw_post_cast = false;
+            let ir = self.func.inst(inner);
+            if !ir.is_dead()
+                && !ir.is_pinned()
+                && ir.uses == 1
+                && ((ir.op == Opcode::Cast && decode_cast(ir.aux) == CastKind::IntToInt)
+                    || (ir.op == Opcode::ExtractWord && ir.aux == 0))
+                && inst_pos.contains_key(&inner)
+            {
+                extra_skip[n_skip] = inner;
+                n_skip += 1;
+                inner = ValueId(ir.a);
+                saw_post_cast = true;
+            }
+            let and_r = self.func.inst(inner);
+            if and_r.uses == 1
+                && let Some((bits, index, true, extra, n_extra)) =
+                    match_bt_and(inner, !saw_post_cast, true, false, &skipped_loads)
+            {
+                bit_test = Some(super::terminator::BranchBitTest {
+                    bits,
+                    index,
+                    cc,
+                    is_128: true,
+                });
+                skipped_loads.insert(inner, ());
+                for &sv in &extra_skip[..n_skip] {
+                    skipped_loads.insert(sv, ());
+                }
+                for &sv in &extra[..n_extra] {
+                    skipped_loads.insert(sv, ());
+                }
+                fused_cmp_val = None;
+                fused_test_and = None;
+            }
+        }
         if !self.wide_edges.loads.is_empty()
             || !self.wide_edges.dead_addrs.is_empty()
             || !self.wide_edges.callee_skipped_writes.is_empty()
@@ -1125,6 +1364,152 @@ impl<'a> IselCtx<'a> {
         }
 
         let skipped_test_and = mem_test.map(|t| t.0).or_else(|| fused_test_and.map(|t| t.0));
+
+        // Value-producing 128-bit and 64-bit single-bit tests (`btq` + `setb`/`setae`),
+        // plus direct `Select(Ne/Eq(bt_val, 0), t, e)` -> `btq + cmovb/cmovae` fusion!
+        let mut fused_val_bt: HashMap<ValueId, (ValueId, ValueId, CondCode, bool)> =
+            HashMap::default();
+        let mut fused_select_bt: HashMap<ValueId, (ValueId, ValueId, CondCode, bool)> =
+            HashMap::default();
+        if allow_u128_bt || allow_u64_bt {
+            // Upgrade `Select(Ne/Eq(bt_val, 0), t, e)` from `fused_select_cmps` directly into
+            // `TestRI 64; CMov; Bt; CMov` (eliminating `SetCc` + `CmpRI 0`!).
+            let sel_keys: Vec<(ValueId, ValueId)> =
+                fused_select_cmps.iter().map(|(&s, &c)| (s, c)).collect();
+            for (sel_v, cmp_v) in sel_keys {
+                if shared.contains_key(&cmp_v) {
+                    continue;
+                }
+                let crec = self.func.inst(cmp_v);
+                if crec.is_dead() || crec.is_pinned() || crec.op != Opcode::BinOp {
+                    continue;
+                }
+                let bop = decode_binop(crec.aux);
+                if !matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
+                    continue;
+                }
+                let ca = ValueId(crec.a);
+                let cb = ValueId(crec.b);
+                let inner_opt = if self.const_u128(cb) == Some(0) {
+                    Some(ca)
+                } else if self.const_u128(ca) == Some(0) {
+                    Some(cb)
+                } else {
+                    None
+                };
+                if let Some(mut inner) = inner_opt {
+                    let mut post_cast = None;
+                    let ir = self.func.inst(inner);
+                    if !ir.is_dead()
+                        && !ir.is_pinned()
+                        && ir.uses == 1
+                        && ((ir.op == Opcode::Cast && decode_cast(ir.aux) == CastKind::IntToInt)
+                            || (ir.op == Opcode::ExtractWord && ir.aux == 0))
+                        && inst_pos.contains_key(&inner)
+                        && !skipped_loads.contains_key(&inner)
+                    {
+                        post_cast = Some(inner);
+                        inner = ValueId(ir.a);
+                    }
+                    if self.func.inst(inner).uses == 1
+                        && let Some((bits, index, is_128, extra, n_extra)) = match_bt_and(
+                            inner,
+                            post_cast.is_none(),
+                            allow_u128_bt,
+                            allow_u64_bt,
+                            &skipped_loads,
+                        )
+                    {
+                        let cc = if bop == BinaryOp::Eq {
+                            CondCode::Ae
+                        } else {
+                            CondCode::B
+                        };
+                        fused_select_cmps.remove(&sel_v);
+                        fused_select_bt.insert(sel_v, (bits, index, cc, is_128));
+                        skipped_loads.insert(inner, ());
+                        if let Some(pc) = post_cast {
+                            skipped_loads.insert(pc, ());
+                        }
+                        for &sv in &extra[..n_extra] {
+                            skipped_loads.insert(sv, ());
+                        }
+                    }
+                }
+            }
+            for &v in block.insts.iter().rev() {
+                let rec = self.func.inst(v);
+                if rec.is_dead()
+                    || rec.is_pinned()
+                    || Some(v) == fused_cmp_val
+                    || Some(v) == skipped_test_and
+                    || skipped_cmps.contains_key(&v)
+                    || skipped_loads.contains_key(&v)
+                    || rec.op != Opcode::BinOp
+                {
+                    continue;
+                }
+                let bop = decode_binop(rec.aux);
+                if matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
+                    let a = ValueId(rec.a);
+                    let b = ValueId(rec.b);
+                    let inner_opt = if self.const_u128(b) == Some(0) {
+                        Some(a)
+                    } else if self.const_u128(a) == Some(0) {
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    if let Some(mut inner) = inner_opt {
+                        let mut post_cast = None;
+                        let ir = self.func.inst(inner);
+                        if !ir.is_dead()
+                            && !ir.is_pinned()
+                            && ir.uses == 1
+                            && ((ir.op == Opcode::Cast
+                                && decode_cast(ir.aux) == CastKind::IntToInt)
+                                || (ir.op == Opcode::ExtractWord && ir.aux == 0))
+                            && inst_pos.contains_key(&inner)
+                            && !skipped_loads.contains_key(&inner)
+                        {
+                            post_cast = Some(inner);
+                            inner = ValueId(ir.a);
+                        }
+                        if self.func.inst(inner).uses == 1
+                            && let Some((bits, index, is_128, extra, n_extra)) = match_bt_and(
+                                inner,
+                                post_cast.is_none(),
+                                allow_u128_bt,
+                                allow_u64_bt,
+                                &skipped_loads,
+                            )
+                        {
+                            let cc = if bop == BinaryOp::Eq {
+                                CondCode::Ae
+                            } else {
+                                CondCode::B
+                            };
+                            fused_val_bt.insert(v, (bits, index, cc, is_128));
+                            skipped_loads.insert(inner, ());
+                            if let Some(pc) = post_cast {
+                                skipped_loads.insert(pc, ());
+                            }
+                            for &sv in &extra[..n_extra] {
+                                skipped_loads.insert(sv, ());
+                            }
+                        }
+                    }
+                } else if bop == BinaryOp::BitAnd
+                    && let Some((bits, index, is_128, extra, n_extra)) =
+                        match_bt_and(v, false, allow_u128_bt, allow_u64_bt, &skipped_loads)
+                {
+                    fused_val_bt.insert(v, (bits, index, CondCode::B, is_128));
+                    for &sv in &extra[..n_extra] {
+                        skipped_loads.insert(sv, ());
+                    }
+                }
+            }
+        }
         // Backend v3 M2: V8 Reverse-RPO Block-Local DAG Pattern Matcher (Tier 1 / Tier 2).
         let dag_plan = if self.func.compile_tier != kfrc_cfg_ir::ir::CompileTier::Tier0Cold
             && !kfrc_cfg_ir::PassEnv::get().is_disabled("dag_isel")
@@ -1133,7 +1518,6 @@ impl<'a> IselCtx<'a> {
             if let Some(fc) = fused_cmp_val {
                 pre_skipped.insert(fc);
             }
-            if let Some(bt) = bit_test { pre_skipped.insert(bt.shift); }
             if let Some(ft) = skipped_test_and {
                 pre_skipped.insert(ft);
             }
@@ -1154,6 +1538,12 @@ impl<'a> IselCtx<'a> {
             }
             for &dv in fused_div_rems.keys() {
                 pre_skipped.insert(dv);
+            }
+            for &bv in fused_val_bt.keys() {
+                pre_skipped.insert(bv);
+            }
+            for &sv in fused_select_bt.keys() {
+                pre_skipped.insert(sv);
             }
             for &v in &block.insts {
                 if self.wide_edges.sub_loads.contains_key(&v)
@@ -1181,13 +1571,121 @@ impl<'a> IselCtx<'a> {
             let rec = self.func.inst(v);
             if rec.is_dead()
                 || Some(v) == fused_cmp_val
-                || bit_test.is_some_and(|bt| v == bt.shift)
                 || Some(v) == skipped_test_and
                 || skipped_cmps.contains_key(&v)
                 || skipped_loads.contains_key(&v)
                 || Some(v) == tail_call_inst
                 || dag_plan.covered.contains(&v)
             {
+                continue;
+            }
+            if let Some(&(bits_id, idx_id, cc, is_128)) = fused_select_bt.get(&v) {
+                let srec = self.func.inst(v);
+                let dst = self.vreg_of(v);
+                let t_id = ValueId(srec.a);
+                let e_id = ValueId(srec.b);
+                let rhs = Reg::Virt(self.vreg_of(idx_id));
+                if is_128 {
+                    let x_lo = self.vreg_of(bits_id);
+                    let x_hi = self.vreg_hi_or_zero(bits_id, &mut out);
+                    let word = self.alloc_vreg();
+                    out.push(MInst::TestRI {
+                        lhs: rhs,
+                        imm: 64,
+                        is_32: true,
+                    });
+                    out.push(MInst::CMov {
+                        dst: Reg::Virt(word),
+                        cc: CondCode::Ne,
+                        src: Reg::Virt(x_hi),
+                        fallback: Reg::Virt(x_lo),
+                        is_32: false,
+                    });
+                    out.push(MInst::Bt {
+                        lhs: Reg::Virt(word),
+                        rhs,
+                    });
+                } else {
+                    let lhs = Reg::Virt(self.vreg_of(bits_id));
+                    out.push(MInst::Bt { lhs, rhs });
+                }
+                if let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id)) {
+                    if tc == 1 && ec == 0 {
+                        out.push(MInst::SetCc {
+                            dst: Reg::Virt(dst),
+                            cc,
+                        });
+                        continue;
+                    }
+                    if tc == 0 && ec == 1 {
+                        out.push(MInst::SetCc {
+                            dst: Reg::Virt(dst),
+                            cc: cc.invert(),
+                        });
+                        continue;
+                    }
+                }
+                let t = self.vreg_of(t_id);
+                let e = self.vreg_of(e_id);
+                let is_32_val = matches!(
+                    self.func.scalar_int_info(self.func.ty(v)),
+                    Some((32, _))
+                ) || matches!(
+                    self.func.scalar_int_info(self.func.ty(v)),
+                    Some((bits, false)) if bits <= 32
+                );
+                out.push(MInst::CMov {
+                    dst: Reg::Virt(dst),
+                    cc,
+                    src: Reg::Virt(t),
+                    fallback: Reg::Virt(e),
+                    is_32: is_32_val,
+                });
+                continue;
+            }
+            if let Some(&(bits_id, idx_id, cc, is_128)) = fused_val_bt.get(&v) {
+                let dst = self.vreg_of(v);
+                let rhs = Reg::Virt(self.vreg_of(idx_id));
+                if is_128 {
+                    let x_lo = self.vreg_of(bits_id);
+                    let x_hi = self.vreg_hi_or_zero(bits_id, &mut out);
+                    let word = self.alloc_vreg();
+                    out.push(MInst::TestRI {
+                        lhs: rhs,
+                        imm: 64,
+                        is_32: true,
+                    });
+                    out.push(MInst::CMov {
+                        dst: Reg::Virt(word),
+                        cc: CondCode::Ne,
+                        src: Reg::Virt(x_hi),
+                        fallback: Reg::Virt(x_lo),
+                        is_32: false,
+                    });
+                    out.push(MInst::Bt {
+                        lhs: Reg::Virt(word),
+                        rhs,
+                    });
+                } else {
+                    let lhs = Reg::Virt(self.vreg_of(bits_id));
+                    out.push(MInst::Bt { lhs, rhs });
+                }
+                out.push(MInst::SetCc {
+                    dst: Reg::Virt(dst),
+                    cc,
+                });
+                if self.is_128_int(self.func.ty(v)).is_some() && !self.u128_hi_dead.contains(&v) {
+                    let dst_hi = self.val_to_vreg_hi[v.index()].unwrap_or_else(|| {
+                        let h = self.alloc_vreg();
+                        self.val_to_vreg_hi[v.index()] = Some(h);
+                        h
+                    });
+                    self.remat_consts.insert(dst_hi, 0);
+                    out.push(MInst::MovImm {
+                        dst: Reg::Virt(dst_hi),
+                        imm: 0,
+                    });
+                }
                 continue;
             }
             if let Some(&dag_m) = dag_plan.matches.get(&v) {

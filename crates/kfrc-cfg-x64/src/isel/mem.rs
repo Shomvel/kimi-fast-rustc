@@ -462,13 +462,37 @@ impl<'a> IselCtx<'a> {
                 );
                 let src_narrow_written = !kfrc_cfg_ir::PassEnv::get().is_disabled("stlf_copy_guard")
                     && self.ptr_is_narrow_written_slot(src_id);
-                if !src_narrow_written && ((total >= 32 && !is_slot_copy) || total >= 48) {
+                let allow_rodata_xmm = !kfrc_cfg_ir::PassEnv::get().is_disabled("rodata_copy_xmm");
+                let src_rodata = allow_rodata_xmm && self.rodata_src_key(src_id, 0).is_some();
+                if !src_narrow_written
+                    && (total >= 48
+                        || (total >= 32 && (!is_slot_copy || src_rodata))
+                        || (total >= 16 && src_rodata))
+                {
                     while rem >= 16 {
-                        let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
-                        out.push(MInst::LoadXmm128 {
-                            xmm: XmmOperand::Virt(tmp_x),
-                            mem: self.select_mem_op(src_id, off as i32),
-                        });
+                        let tmp_x = if let Some(key) = allow_rodata_xmm
+                            .then(|| self.rodata_src_key(src_id, off as i64))
+                            .flatten()
+                        {
+                            if let Some(&cached) = self.rodata_xmm_cache.get(&key) {
+                                cached
+                            } else {
+                                let x = self.alloc_xmm_vreg(RegClass::Vec128);
+                                out.push(MInst::LoadXmm128 {
+                                    xmm: XmmOperand::Virt(x),
+                                    mem: self.select_mem_op(src_id, off as i32),
+                                });
+                                self.rodata_xmm_cache.insert(key, x);
+                                x
+                            }
+                        } else {
+                            let x = self.alloc_xmm_vreg(RegClass::Vec128);
+                            out.push(MInst::LoadXmm128 {
+                                xmm: XmmOperand::Virt(x),
+                                mem: self.select_mem_op(src_id, off as i32),
+                            });
+                            x
+                        };
                         out.push(MInst::StoreXmm128 {
                             mem: self.select_mem_op(dst_id, off as i32),
                             xmm: XmmOperand::Virt(tmp_x),
@@ -534,4 +558,53 @@ impl<'a> IselCtx<'a> {
         });
     }
 
+    /// If `ptr` derives via constant offsets from an immutable `READONLY_CONST` symbol address,
+    /// return `(symbol_id, total_byte_offset)` so `CopyBytes` can use 16B XMM loads AND reuse
+    /// already-loaded XMM registers across repeated `.rodata` copies in the same block.
+    fn rodata_src_key(
+        &self,
+        mut ptr: ValueId,
+        extra_off: i64,
+    ) -> Option<(kfrc_cfg_ir::ir::SymbolId, i64)> {
+        let mut off = extra_off;
+        for _ in 0..8 {
+            let r = self.func.inst(ptr);
+            match r.op {
+                Opcode::Const if r.alias == kfrc_cfg_ir::alias::AliasDomain::READONLY_CONST => {
+                    if let ConstData::SymbolAddress { symbol, addend } =
+                        self.func.consts[r.aux as usize]
+                    {
+                        return off.checked_add(addend).map(|total| (symbol, total));
+                    }
+                    return None;
+                }
+                Opcode::SymbolAddr
+                    if r.alias == kfrc_cfg_ir::alias::AliasDomain::READONLY_CONST =>
+                {
+                    return Some((kfrc_cfg_ir::ir::SymbolId(r.aux), off));
+                }
+                Opcode::Copy => ptr = ValueId(r.a),
+                Opcode::Cast
+                    if matches!(
+                        decode_cast(r.aux),
+                        CastKind::PtrToPtr | CastKind::Transmute
+                    ) =>
+                {
+                    ptr = ValueId(r.a);
+                }
+                Opcode::FieldAddr => {
+                    off = off.checked_add(i64::from(r.aux))?;
+                    ptr = ValueId(r.a);
+                }
+                Opcode::IndexAddr => {
+                    let idx = self.const_i32(ValueId(r.b))?;
+                    let delta = i64::from(idx).checked_mul(i64::from(r.aux))?;
+                    off = off.checked_add(delta)?;
+                    ptr = ValueId(r.a);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
 }

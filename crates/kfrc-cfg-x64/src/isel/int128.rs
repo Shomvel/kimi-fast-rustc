@@ -184,11 +184,20 @@ impl<'a> IselCtx<'a> {
             return;
         }
 
-        let dst_hi = self.val_to_vreg_hi[v.index()].unwrap_or_else(|| {
-            let h = self.alloc_vreg();
-            self.val_to_vreg_hi[v.index()] = Some(h);
-            h
-        });
+        let hi_dead = self.u128_hi_dead.contains(&v)
+            && matches!(
+                op,
+                BinaryOp::Shr | BinaryOp::ShrUnchecked | BinaryOp::Shl | BinaryOp::ShlUnchecked
+            );
+        let dst_hi = if hi_dead {
+            VReg(0)
+        } else {
+            self.val_to_vreg_hi[v.index()].unwrap_or_else(|| {
+                let h = self.alloc_vreg();
+                self.val_to_vreg_hi[v.index()] = Some(h);
+                h
+            })
+        };
 
         match op {
             BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor => {
@@ -470,6 +479,36 @@ impl<'a> IselCtx<'a> {
                     }
                     return;
                 }
+                if hi_dead {
+                    // Upper 64 bits are dead: `dst = (b_lo & 64 != 0) ? 0 : (a_lo << (b_lo & 63))`.
+                    let lo_sm = self.alloc_vreg();
+                    out.push(MInst::AluRR {
+                        op: AluOp::Shl,
+                        dst: Reg::Virt(lo_sm),
+                        lhs: Reg::Virt(a_lo),
+                        rhs: Reg::Virt(b_lo),
+                        is_32: false,
+                    });
+                    let zero = self.alloc_vreg();
+                    self.remat_consts.insert(zero, 0);
+                    out.push(MInst::MovImm {
+                        dst: Reg::Virt(zero),
+                        imm: 0,
+                    });
+                    out.push(MInst::TestRI {
+                        lhs: Reg::Virt(b_lo),
+                        imm: 64,
+                        is_32: true,
+                    });
+                    out.push(MInst::CMov {
+                        dst: Reg::Virt(dst),
+                        cc: CondCode::Ne,
+                        src: Reg::Virt(zero),
+                        fallback: Reg::Virt(lo_sm),
+                        is_32: false,
+                    });
+                    return;
+                }
                 let amt = self.alloc_vreg();
                 out.push(MInst::AluRI {
                     op: AluOp::And,
@@ -587,30 +626,34 @@ impl<'a> IselCtx<'a> {
                             dst: Reg::Virt(dst),
                             src: Reg::Virt(a_lo),
                         });
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst_hi),
-                            src: Reg::Virt(a_hi),
-                        });
+                        if !hi_dead {
+                            out.push(MInst::Mov {
+                                dst: Reg::Virt(dst_hi),
+                                src: Reg::Virt(a_hi),
+                            });
+                        }
                     } else if k == 64 {
                         // Ultra-hot `u128 >> 64` (`fastrand`, `itoa`, `ryu`): 1 move!
                         out.push(MInst::Mov {
                             dst: Reg::Virt(dst),
                             src: Reg::Virt(a_hi),
                         });
-                        if signed {
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sar,
-                                dst: Reg::Virt(dst_hi),
-                                lhs: Reg::Virt(a_hi),
-                                imm: 63,
-                                is_32: false,
-                            });
-                        } else {
-                            self.remat_consts.insert(dst_hi, 0);
-                            out.push(MInst::MovImm {
-                                dst: Reg::Virt(dst_hi),
-                                imm: 0,
-                            });
+                        if !hi_dead {
+                            if signed {
+                                out.push(MInst::AluRI {
+                                    op: AluOp::Sar,
+                                    dst: Reg::Virt(dst_hi),
+                                    lhs: Reg::Virt(a_hi),
+                                    imm: 63,
+                                    is_32: false,
+                                });
+                            } else {
+                                self.remat_consts.insert(dst_hi, 0);
+                                out.push(MInst::MovImm {
+                                    dst: Reg::Virt(dst_hi),
+                                    imm: 0,
+                                });
+                            }
                         }
                     } else if k > 64 {
                         out.push(MInst::AluRI {
@@ -620,20 +663,22 @@ impl<'a> IselCtx<'a> {
                             imm: k - 64,
                             is_32: false,
                         });
-                        if signed {
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sar,
-                                dst: Reg::Virt(dst_hi),
-                                lhs: Reg::Virt(a_hi),
-                                imm: 63,
-                                is_32: false,
-                            });
-                        } else {
-                            self.remat_consts.insert(dst_hi, 0);
-                            out.push(MInst::MovImm {
-                                dst: Reg::Virt(dst_hi),
-                                imm: 0,
-                            });
+                        if !hi_dead {
+                            if signed {
+                                out.push(MInst::AluRI {
+                                    op: AluOp::Sar,
+                                    dst: Reg::Virt(dst_hi),
+                                    lhs: Reg::Virt(a_hi),
+                                    imm: 63,
+                                    is_32: false,
+                                });
+                            } else {
+                                self.remat_consts.insert(dst_hi, 0);
+                                out.push(MInst::MovImm {
+                                    dst: Reg::Virt(dst_hi),
+                                    imm: 0,
+                                });
+                            }
                         }
                     } else {
                         // `(a_lo >> k) | (a_hi << (64 - k))` in ONE `shrdq $k, a_hi, a_lo`!
@@ -643,11 +688,78 @@ impl<'a> IselCtx<'a> {
                             hi: Reg::Virt(a_hi),
                             imm: k as u8,
                         });
-                        out.push(MInst::AluRI {
-                            op: r_op,
+                        if !hi_dead {
+                            out.push(MInst::AluRI {
+                                op: r_op,
+                                dst: Reg::Virt(dst_hi),
+                                lhs: Reg::Virt(a_hi),
+                                imm: k,
+                                is_32: false,
+                            });
+                        }
+                    }
+                    return;
+                }
+                if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_u128_shrd") {
+                    // Hardware `shrdq %cl, a_hi, lo_sm` masks `%cl` by 63 and handles `s == 0`
+                    // directly; `shr/sar %cl` masks `%cl` by 63; bit 6 (`test $64`) selects `>= 64`.
+                    let lo_sm = self.alloc_vreg();
+                    out.push(MInst::ShrdCl {
+                        dst: Reg::Virt(lo_sm),
+                        lo: Reg::Virt(a_lo),
+                        hi: Reg::Virt(a_hi),
+                        cnt: Reg::Virt(b_lo),
+                    });
+                    let hi_sm = self.alloc_vreg();
+                    out.push(MInst::AluRR {
+                        op: r_op,
+                        dst: Reg::Virt(hi_sm),
+                        lhs: Reg::Virt(a_hi),
+                        rhs: Reg::Virt(b_lo),
+                        is_32: false,
+                    });
+                    out.push(MInst::TestRI {
+                        lhs: Reg::Virt(b_lo),
+                        imm: 64,
+                        is_32: true,
+                    });
+                    out.push(MInst::CMov {
+                        dst: Reg::Virt(dst),
+                        cc: CondCode::Ne,
+                        src: Reg::Virt(hi_sm),
+                        fallback: Reg::Virt(lo_sm),
+                        is_32: false,
+                    });
+                    if !hi_dead {
+                        let hi_lg = if signed {
+                            let sg = self.alloc_vreg();
+                            out.push(MInst::AluRI {
+                                op: AluOp::Sar,
+                                dst: Reg::Virt(sg),
+                                lhs: Reg::Virt(a_hi),
+                                imm: 63,
+                                is_32: false,
+                            });
+                            sg
+                        } else {
+                            let z = self.alloc_vreg();
+                            self.remat_consts.insert(z, 0);
+                            out.push(MInst::MovImm {
+                                dst: Reg::Virt(z),
+                                imm: 0,
+                            });
+                            z
+                        };
+                        out.push(MInst::TestRI {
+                            lhs: Reg::Virt(b_lo),
+                            imm: 64,
+                            is_32: true,
+                        });
+                        out.push(MInst::CMov {
                             dst: Reg::Virt(dst_hi),
-                            lhs: Reg::Virt(a_hi),
-                            imm: k,
+                            cc: CondCode::Ne,
+                            src: Reg::Virt(hi_lg),
+                            fallback: Reg::Virt(hi_sm),
                             is_32: false,
                         });
                     }

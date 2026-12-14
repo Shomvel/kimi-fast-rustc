@@ -1002,6 +1002,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && !env.is_disabled("fsched") {
         crate::fsched::run_fsched_post_sink(func);
     }
+    // Refresh exact SSA use counts after `cleanup_layout_cfg` / `fsched` so single-use
+    // instruction selection patterns never see stale counts.
+    func.recompute_uses();
 
     // Step 4 (C3): Extract exact post-`fsched` single-block slot lifetimes, then erase every
     // remaining `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.

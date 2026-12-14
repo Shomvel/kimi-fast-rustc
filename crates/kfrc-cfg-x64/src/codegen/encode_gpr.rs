@@ -377,9 +377,30 @@ pub(super) fn emit_group1_mem_imm(out: &mut Vec<u8>, width: u8, sub: u8, mem: Me
     }
 }
 
+#[inline]
+pub(super) fn canonicalize_sib_base_idx(
+    base: u8,
+    idx: Option<(u8, u8)>,
+    disp: i32,
+) -> (u8, Option<(u8, u8)>) {
+    // Avoid `mod=01 disp8=0` (1 extra byte AND slow 3-source LEA on Zen 4 / Intel)
+    // when `base` is `rbp`/`r13` (`base & 7 == 5`), `disp == 0`, and `scale == 1`.
+    if disp == 0
+        && (base & 7) == 5
+        && let Some((ir, 1)) = idx
+        && (ir & 7) != 5
+        && ir != 4
+    {
+        (ir, Some((base, 1)))
+    } else {
+        (base, idx)
+    }
+}
+
 pub(super) fn emit_mem_op_byte(bytes: &mut Vec<u8>, opcodes: &[u8], reg: u8, mem: MemOp) {
-    let base = phys(mem.base) as u8;
-    let idx = mem.index.map(|(ir, sc)| (phys(ir) as u8, sc));
+    let raw_base = phys(mem.base) as u8;
+    let raw_idx = mem.index.map(|(ir, sc)| (phys(ir) as u8, sc));
+    let (base, idx) = canonicalize_sib_base_idx(raw_base, raw_idx, mem.disp);
     let idx_num = idx.map_or(0, |(r, _)| r);
     let rex = 0x40
         | (if reg >= 8 { 4 } else { 0 })
@@ -393,8 +414,9 @@ pub(super) fn emit_mem_op_byte(bytes: &mut Vec<u8>, opcodes: &[u8], reg: u8, mem
 }
 
 pub(super) fn emit_mem_op(bytes: &mut Vec<u8>, rex_w: bool, opcodes: &[u8], reg: u8, mem: MemOp) {
-    let base = phys(mem.base) as u8;
-    let idx = mem.index.map(|(ir, sc)| (phys(ir) as u8, sc));
+    let raw_base = phys(mem.base) as u8;
+    let raw_idx = mem.index.map(|(ir, sc)| (phys(ir) as u8, sc));
+    let (base, idx) = canonicalize_sib_base_idx(raw_base, raw_idx, mem.disp);
     let idx_num = idx.map_or(0, |(r, _)| r);
 
     emit_rex(bytes, rex_w, reg, idx_num, base);
