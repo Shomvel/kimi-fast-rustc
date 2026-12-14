@@ -222,6 +222,29 @@ fn backward_join_inside_loop_does_not_get_header_padding() {
 }
 
 #[test]
+fn shift_split_backward_join_only_when_both_windows_improve() {
+    let encode = |count| {
+        let mut entry = vec![mov(PReg::Rax, 1); 5];
+        entry.extend([mov(PReg::Rax, 0), mov(PReg::Rax, 0), j(2)]);
+        let mut body = vec![mov(PReg::Rax, 42); count];
+        body.push(j(2));
+        crate::encode::encode_x86_64(&machine(vec![
+            bb(0, 0, entry),
+            bb(1, 1, body),
+            bb(2, 1, vec![cmp(), je(1)]),
+            bb(3, 0, vec![ret()]),
+        ]))
+        .bytes
+    };
+    // Entry jumps over the pad. The target at 31 and CMP/Jcc at 63
+    // now start at 32 and 64, and both displacements account for the NOP.
+    let bytes = encode(6);
+    assert_eq!(&bytes[29..33], &[0xeb, 33, 0x90, 0xb8]);
+    assert_eq!(&bytes[64..69], &[0x48, 0x85, 0xff, 0x74, 0xdb]);
+    assert_eq!(encode(5)[31], 0xb8);
+}
+
+#[test]
 fn edge_hoist_preserves_cmp_jcc_macro_fusion() {
     // When `cmp` does not read hoisted `dest`, hoisted copy lands BEFORE `cmp`,
     // keeping `cmp + jcc` adjacent for macro-fusion.

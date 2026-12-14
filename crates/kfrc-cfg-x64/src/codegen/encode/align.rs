@@ -94,9 +94,6 @@ pub(super) fn plan(
             headers.push((first, off, end - off, 31));
         }
     }
-    if headers.is_empty() {
-        return None;
-    }
     if respect_rel8_slack {
         for &(at, label, _, long) in &ctx.fixups {
             if long {
@@ -178,5 +175,36 @@ pub(super) fn plan(
             }
         }
     }
-    (added != 0).then_some(pads)
+    if added != 0 {
+        return Some(pads);
+    }
+    // Even a non-header join can split both a backwards branch and
+    // the first instruction it jumps to. With no header pads shifting
+    // offsets, move both into the next fetch window at once.
+    if max_align >= 32
+        && !respect_rel8_slack
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_join_boundary")
+    {
+        for &(start, end, label) in &ctx.jcc_spans {
+            if start / 32 == (end - 1) / 32 {
+                continue;
+            }
+            let Some(&i) = indices.get(&label) else { continue };
+            let at = offsets[i];
+            let pad = at.wrapping_neg() & 31;
+            if i > 0
+                && at < start
+                && (1..=3).contains(&pad)
+                && !blocks[i].is_cold
+                && blocks[i].loop_depth != 0
+                && !blocks[i - 1].falls_through()
+                && offsets[i - 1] != at
+                && (start + pad) / 32 == (end - 1 + pad) / 32
+            {
+                pads[i] = pad as u8;
+                return Some(pads);
+            }
+        }
+    }
+    None
 }
