@@ -32,7 +32,7 @@ pub const MAX_INLINE_DEPTH: u8 = 2;
 /// Cross-block call-aware stack coloring + compact slot packing reuse disjoint frames cleanly.
 pub const MAX_INLINED_FRAME_BYTES: u32 = 8192;
 /// Maximum combined live stack slots allowed after inlining (`AliasDomain::local` overflows safely past 63).
-pub const MAX_INLINED_LIVE_SLOTS: usize = 96;
+pub const MAX_INLINED_LIVE_SLOTS: usize = 160;
 /// Exemption thresholds for tiny `#[inline(always)]` helpers (e.g. `_mm_*` / `_mm256_*` / `_mm512_*` wrappers).
 pub const TINY_ALWAYS_INLINE_MAX_SLOTS: u16 = 4;
 pub const TINY_ALWAYS_INLINE_MAX_SLOT_BYTES: u32 = 256;
@@ -436,7 +436,11 @@ impl InlinePolicy {
             4096
         };
         let max_live_slots = if lift_budget {
-            MAX_INLINED_LIVE_SLOTS
+            if !PassEnv::get().is_disabled("wave6_inline_slots") {
+                MAX_INLINED_LIVE_SLOTS
+            } else {
+                96
+            }
         } else {
             56
         };

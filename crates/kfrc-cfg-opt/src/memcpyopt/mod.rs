@@ -20,6 +20,7 @@ pub(crate) use discarded::sink_discarded_copies;
 mod inplace_nrvo;
 mod return_place;
 mod return_relay;
+mod slot_tag_thread;
 pub(crate) use self::return_place::forward_final_return;
 mod uninit_splat;
 mod store_merge;
@@ -42,11 +43,12 @@ use kfrc_cfg_ir::ir::{
     ValueId, decode_binop, decode_cast, encode_binop, encode_cast,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemcpyOptStats {
     pub copies_forwarded: u32,
     pub narrow_or_inplace_copies: u32,
     pub dead_slot_writes_removed: u32,
+    pub tags_threaded: u32,
 }
 
 impl std::ops::AddAssign for MemcpyOptStats {
@@ -54,6 +56,7 @@ impl std::ops::AddAssign for MemcpyOptStats {
         self.copies_forwarded += rhs.copies_forwarded;
         self.narrow_or_inplace_copies += rhs.narrow_or_inplace_copies;
         self.dead_slot_writes_removed += rhs.dead_slot_writes_removed;
+        self.tags_threaded += rhs.tags_threaded;
     }
 }
 
@@ -74,6 +77,10 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
         }
         run_copy_forwarding(func, &mut stats);
         run_dead_slot_write_dse(func, &mut stats);
+        if slot_tag_thread::run_slot_tag_threading(func, &mut stats) {
+            run_copy_forwarding(func, &mut stats);
+            run_dead_slot_write_dse(func, &mut stats);
+        }
         run_sret_nrvo(func, &mut stats);
         run_narrow_and_inplace_copies(func, &mut stats);
         run_dead_slot_write_dse(func, &mut stats);
@@ -84,6 +91,7 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
     if stats.copies_forwarded > 0
         || stats.narrow_or_inplace_copies > 0
         || stats.dead_slot_writes_removed > 0
+        || stats.tags_threaded > 0
     {
         func.recompute_uses();
     }

@@ -1685,6 +1685,8 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
                 ) && func.types.size_align(ty).is_some_and(|sa| sa.size == 16)
             };
+            let allow_signedness_cast =
+                !kfrc_cfg_ir::PassEnv::get().is_disabled("phi_three_way_cmp");
             let types_compatible = |ty: TyId| -> bool {
                 if ty == slot_ty {
                     return true;
@@ -1703,8 +1705,23 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     false
                 }
             };
+            let load_compatible = |ty: TyId| -> bool {
+                if types_compatible(ty) {
+                    return true;
+                }
+                if allow_signedness_cast
+                    && let (Some(l1), Some(l2)) = (slot_layout, single_reg_layout(func, ty))
+                    && l1.2 == 0
+                    && l2.2 == 0
+                    && l1.0 == 1
+                    && l2.0 == 1
+                {
+                    return true;
+                }
+                false
+            };
             let all_compat = fstores.iter().all(|&(_, _, sv, _)| types_compatible(func.ty(sv)))
-                && floads.iter().all(|&(_, li, _)| types_compatible(func.ty(li)));
+                && floads.iter().all(|&(_, li, _)| load_compatible(func.ty(li)));
             if !all_compat {
                 all_fields_promoted = false;
                 continue;
@@ -1718,7 +1735,11 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 });
                 if all_dominated {
                     for &(_, l_inst, _) in &floads {
-                        if mixed_enum && func.ty(l_inst) != func.ty(stored_val) {
+                        let needs_transmute = (mixed_enum && func.ty(l_inst) != func.ty(stored_val))
+                            || (allow_signedness_cast
+                                && single_reg_layout(func, func.ty(l_inst))
+                                    != single_reg_layout(func, func.ty(stored_val)));
+                        if needs_transmute {
                             func.insts_mut()[l_inst.index()] = InstRec::new(Opcode::Cast, AliasDomain::NONE,
                                 kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute), stored_val.0, 0);
                             func.facts_mut()[l_inst.index()] = ValueFact::Unknown;
@@ -2081,9 +2102,24 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         cur = undef_zero;
                     } else if load_set.contains_key(&v) {
                         let src = cur.or(undef_zero).expect("verified load has reaching def");
-                        let alias = func.value_ptr_alias(src);
-                        func.insts_mut()[v.index()] = InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
-                        func.facts_mut()[v.index()] = func.fact(src);
+                        let needs_transmute = allow_signedness_cast
+                            && single_reg_layout(func, func.ty(v))
+                                != single_reg_layout(func, func.ty(src));
+                        if needs_transmute {
+                            func.insts_mut()[v.index()] = InstRec::new(
+                                Opcode::Cast,
+                                AliasDomain::NONE,
+                                kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                                src.0,
+                                0,
+                            );
+                            func.facts_mut()[v.index()] = ValueFact::Unknown;
+                        } else {
+                            let alias = func.value_ptr_alias(src);
+                            func.insts_mut()[v.index()] =
+                                InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
+                            func.facts_mut()[v.index()] = func.fact(src);
+                        }
                         stats.loads_forwarded += 1;
                         promoted_any = true;
                     }

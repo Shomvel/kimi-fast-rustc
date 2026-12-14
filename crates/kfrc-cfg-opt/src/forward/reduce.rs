@@ -26,46 +26,55 @@ pub(super) fn three_way_is_neg1(c: u64, rep: ThreeWayCmpRep, cmp_bits: u8) -> bo
     }
 }
 
-/// Unwrap transparent `Copy`, `Cast(IntToInt)`, 1-byte `Cast(Transmute)`, `BitAnd(_, 0xff)`,
-/// and 1-byte niche `VariantPayload` wrappers around `BinaryOp::Cmp(a, b)` (which yields `Ordering`
-/// bytes `{0xff (-1), 0x00 (0), 0x01 (+1)}`).
-pub(super) fn unwrap_three_way_cmp(
+#[derive(Clone, Copy)]
+enum ThreeWayStep {
+    MaskU8,
+    Cast(u8, bool),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ThreeWayArm {
+    Cmp {
+        a: ValueId,
+        b: ValueId,
+        signed: bool,
+        rep: ThreeWayCmpRep,
+    },
+    Const {
+        ord: i8,
+        rep: ThreeWayCmpRep,
+    },
+}
+
+fn byte_signedness(out: &Function, ty: TyId) -> Option<bool> {
+    if let Some((8, signed)) = out.scalar_int_info(ty) {
+        return Some(signed);
+    }
+    if kfrc_cfg_ir::summary::mem_access_bytes(out, ty) == 1
+        && let Some(tag) = out.types.enum_layout(ty).and_then(|e| e.tag)
+        && let Some((8, signed)) = out.scalar_int_info(tag.ty)
+    {
+        return Some(signed);
+    }
+    None
+}
+
+fn unwrap_three_way_wrappers(
     out: &Function,
     mut v: ValueId,
-) -> Option<(ValueId, ValueId, bool, ThreeWayCmpRep)> {
-    enum Step {
-        MaskU8,
-        Cast(u8, bool),
-    }
-    let mut steps: [Option<Step>; 6] = [None, None, None, None, None, None];
+) -> Option<(ValueId, [Option<ThreeWayStep>; 6], usize)> {
+    let mut steps: [Option<ThreeWayStep>; 6] = [None; 6];
     let mut n_steps = 0usize;
-    let mut root: Option<(ValueId, ValueId, bool)> = None;
-    let byte_signedness = |ty: TyId| -> Option<bool> {
-        if let Some((8, signed)) = out.scalar_int_info(ty) {
-            return Some(signed);
-        }
-        if kfrc_cfg_ir::summary::mem_access_bytes(out, ty) == 1
-            && let Some(tag) = out.types.enum_layout(ty).and_then(|e| e.tag)
-            && let Some((8, signed)) = out.scalar_int_info(tag.ty)
-        {
-            return Some(signed);
-        }
-        None
-    };
     for _ in 0..6 {
         let r = out.inst(v);
         match r.op {
-            Opcode::BinOp if decode_binop(r.aux) == BinaryOp::Cmp => {
-                root = Some((ValueId(r.a), ValueId(r.b), r.is_signed()));
-                break;
-            }
             Opcode::Copy => v = ValueId(r.a),
             Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
                 let (dst_bits, dst_signed) = out.scalar_int_info(out.ty(v))?;
                 if dst_bits < 8 || n_steps >= steps.len() {
                     return None;
                 }
-                steps[n_steps] = Some(Step::Cast(dst_bits, dst_signed));
+                steps[n_steps] = Some(ThreeWayStep::Cast(dst_bits, dst_signed));
                 n_steps += 1;
                 v = ValueId(r.a);
             }
@@ -77,8 +86,8 @@ pub(super) fn unwrap_three_way_cmp(
                 {
                     return None;
                 }
-                let dst_signed = byte_signedness(out.ty(v))?;
-                steps[n_steps] = Some(Step::Cast(8, dst_signed));
+                let dst_signed = byte_signedness(out, out.ty(v))?;
+                steps[n_steps] = Some(ThreeWayStep::Cast(8, dst_signed));
                 n_steps += 1;
                 v = src;
             }
@@ -101,8 +110,8 @@ pub(super) fn unwrap_three_way_cmp(
                 if r.aux != untagged_variant {
                     return None;
                 }
-                let dst_signed = byte_signedness(out.ty(v))?;
-                steps[n_steps] = Some(Step::Cast(8, dst_signed));
+                let dst_signed = byte_signedness(out, out.ty(v))?;
+                steps[n_steps] = Some(ThreeWayStep::Cast(8, dst_signed));
                 n_steps += 1;
                 v = src;
             }
@@ -111,26 +120,31 @@ pub(super) fn unwrap_three_way_cmp(
                     return None;
                 }
                 if const_scalar_of(out, ValueId(r.b)) == Some(0xff) {
-                    steps[n_steps] = Some(Step::MaskU8);
+                    steps[n_steps] = Some(ThreeWayStep::MaskU8);
                     n_steps += 1;
                     v = ValueId(r.a);
                 } else if const_scalar_of(out, ValueId(r.a)) == Some(0xff) {
-                    steps[n_steps] = Some(Step::MaskU8);
+                    steps[n_steps] = Some(ThreeWayStep::MaskU8);
                     n_steps += 1;
                     v = ValueId(r.b);
                 } else {
-                    return None;
+                    return Some((v, steps, n_steps));
                 }
             }
-            _ => return None,
+            _ => return Some((v, steps, n_steps)),
         }
     }
-    let (ca, cb, csigned) = root?;
-    let mut rep = ThreeWayCmpRep::Signed8;
-    for step in steps[..n_steps].iter().rev() {
+    Some((v, steps, n_steps))
+}
+
+fn apply_three_way_steps(
+    mut rep: ThreeWayCmpRep,
+    steps: &[Option<ThreeWayStep>],
+) -> Option<ThreeWayCmpRep> {
+    for step in steps.iter().rev() {
         match step.as_ref().unwrap() {
-            Step::MaskU8 => rep = ThreeWayCmpRep::Unsigned8,
-            Step::Cast(dst_bits, dst_signed) => {
+            ThreeWayStep::MaskU8 => rep = ThreeWayCmpRep::Unsigned8,
+            ThreeWayStep::Cast(dst_bits, dst_signed) => {
                 if *dst_bits == 8 {
                     rep = if *dst_signed {
                         ThreeWayCmpRep::Signed8
@@ -142,9 +156,7 @@ pub(super) fn unwrap_three_way_cmp(
                         ThreeWayCmpRep::Signed8 => ThreeWayCmpRep::SignedWide(*dst_bits),
                         ThreeWayCmpRep::Unsigned8 => ThreeWayCmpRep::Unsigned8,
                         ThreeWayCmpRep::SignedWide(old_bits) => {
-                            if *dst_bits <= old_bits {
-                                ThreeWayCmpRep::SignedWide(*dst_bits)
-                            } else if *dst_signed {
+                            if *dst_bits <= old_bits || *dst_signed {
                                 ThreeWayCmpRep::SignedWide(*dst_bits)
                             } else {
                                 return None;
@@ -155,7 +167,164 @@ pub(super) fn unwrap_three_way_cmp(
             }
         }
     }
-    Some((ca, cb, csigned, rep))
+    Some(rep)
+}
+
+/// Unwrap transparent `Copy`, `Cast(IntToInt)`, 1-byte `Cast(Transmute)`, `BitAnd(_, 0xff)`,
+/// and 1-byte niche `VariantPayload` wrappers around `BinaryOp::Cmp(a, b)` (which yields `Ordering`
+/// bytes `{0xff (-1), 0x00 (0), 0x01 (+1)}`).
+pub(super) fn unwrap_three_way_cmp(
+    out: &Function,
+    v: ValueId,
+) -> Option<(ValueId, ValueId, bool, ThreeWayCmpRep)> {
+    let (root_v, steps, n_steps) = unwrap_three_way_wrappers(out, v)?;
+    let r = out.inst(root_v);
+    if r.op != Opcode::BinOp || decode_binop(r.aux) != BinaryOp::Cmp {
+        return None;
+    }
+    let rep = apply_three_way_steps(ThreeWayCmpRep::Signed8, &steps[..n_steps])?;
+    Some((ValueId(r.a), ValueId(r.b), r.is_signed(), rep))
+}
+
+/// Unwrap transparent wrappers around `Select(cond, arm_t, arm_e)` where each arm is a three-way
+/// `BinaryOp::Cmp` or an `Ordering` constant (`{-1, 0, 1}`), with at least one arm being a `Cmp`.
+pub(super) fn unwrap_select_three_way_cmp(
+    out: &Function,
+    v: ValueId,
+) -> Option<(ValueId, ThreeWayArm, ThreeWayArm)> {
+    if kfrc_cfg_ir::PassEnv::get().is_disabled("phi_three_way_cmp") {
+        return None;
+    }
+    let (root_v, steps, n_steps) = unwrap_three_way_wrappers(out, v)?;
+    let r = out.inst(root_v);
+    if r.op != Opcode::Select {
+        return None;
+    }
+    let sel_ty = out.ty(root_v);
+    let parse_arm = |arm: ValueId| -> Option<ThreeWayArm> {
+        if let Some((a, b, signed, arm_rep)) = unwrap_three_way_cmp(out, arm) {
+            let rep = apply_three_way_steps(arm_rep, &steps[..n_steps])?;
+            return Some(ThreeWayArm::Cmp { a, b, signed, rep });
+        }
+        let c = const_scalar_of(out, arm)?;
+        if kfrc_cfg_ir::summary::mem_access_bytes(out, sel_ty) == 1 {
+            let sel_signed = byte_signedness(out, sel_ty)?;
+            let ord = if c == 0 {
+                0
+            } else if c == 1 {
+                1
+            } else if c == 0xff || (sel_signed && c == u64::MAX) {
+                -1
+            } else {
+                return None;
+            };
+            let base_rep = if sel_signed {
+                ThreeWayCmpRep::Signed8
+            } else {
+                ThreeWayCmpRep::Unsigned8
+            };
+            let rep = apply_three_way_steps(base_rep, &steps[..n_steps])?;
+            return Some(ThreeWayArm::Const { ord, rep });
+        }
+        if let Some((bits, true)) = out.scalar_int_info(sel_ty)
+            && bits > 8
+        {
+            let base_rep = ThreeWayCmpRep::SignedWide(bits);
+            let ord = if c == 0 {
+                0
+            } else if c == 1 {
+                1
+            } else if three_way_is_neg1(c, base_rep, bits) {
+                -1
+            } else {
+                return None;
+            };
+            let rep = apply_three_way_steps(base_rep, &steps[..n_steps])?;
+            return Some(ThreeWayArm::Const { ord, rep });
+        }
+        None
+    };
+    let arm_t = parse_arm(ValueId(r.a))?;
+    let arm_e = parse_arm(ValueId(r.b))?;
+    if !matches!(arm_t, ThreeWayArm::Cmp { .. }) && !matches!(arm_e, ThreeWayArm::Cmp { .. }) {
+        return None;
+    }
+    Some((ValueId(r.aux), arm_t, arm_e))
+}
+
+fn eval_three_way_arm_cmp(
+    arm: ThreeWayArm,
+    norm_op: BinaryOp,
+    c: u64,
+    cmp_is_signed: bool,
+    cmp_bits: u8,
+) -> Option<Result<(BinaryOp, ValueId, ValueId, bool), bool>> {
+    match arm {
+        ThreeWayArm::Cmp { a, b, signed, rep } => {
+            if matches!(norm_op, BinaryOp::Eq | BinaryOp::Ne) {
+                let is_eq = norm_op == BinaryOp::Eq;
+                let is_neg1 = three_way_is_neg1(c, rep, cmp_bits);
+                if c == 0 {
+                    Some(Ok((if is_eq { BinaryOp::Eq } else { BinaryOp::Ne }, a, b, signed)))
+                } else if c == 1 {
+                    Some(Ok((if is_eq { BinaryOp::Gt } else { BinaryOp::Le }, a, b, signed)))
+                } else if is_neg1 {
+                    Some(Ok((if is_eq { BinaryOp::Lt } else { BinaryOp::Ge }, a, b, signed)))
+                } else {
+                    Some(Err(!is_eq))
+                }
+            } else if cmp_is_signed
+                && matches!(rep, ThreeWayCmpRep::Signed8 | ThreeWayCmpRep::SignedWide(_))
+            {
+                let sc = if cmp_bits < 64 {
+                    let sh = 64 - u32::from(cmp_bits);
+                    ((c << sh) as i64) >> sh
+                } else {
+                    c as i64
+                };
+                let fop = match (norm_op, sc) {
+                    (BinaryOp::Gt, 0) | (BinaryOp::Ge, 1) => Some(BinaryOp::Gt),
+                    (BinaryOp::Ge, 0) | (BinaryOp::Gt, -1) => Some(BinaryOp::Ge),
+                    (BinaryOp::Lt, 0) | (BinaryOp::Le, -1) => Some(BinaryOp::Lt),
+                    (BinaryOp::Le, 0) | (BinaryOp::Lt, 1) => Some(BinaryOp::Le),
+                    _ => None,
+                }?;
+                Some(Ok((fop, a, b, signed)))
+            } else {
+                None
+            }
+        }
+        ThreeWayArm::Const { ord, rep } => {
+            if matches!(norm_op, BinaryOp::Eq | BinaryOp::Ne) {
+                let is_eq = norm_op == BinaryOp::Eq;
+                let is_neg1 = three_way_is_neg1(c, rep, cmp_bits);
+                let matches_c = (ord == 0 && c == 0)
+                    || (ord == 1 && c == 1)
+                    || (ord == -1 && is_neg1);
+                Some(Err(if is_eq { matches_c } else { !matches_c }))
+            } else if cmp_is_signed
+                && matches!(rep, ThreeWayCmpRep::Signed8 | ThreeWayCmpRep::SignedWide(_))
+            {
+                let sc = if cmp_bits < 64 {
+                    let sh = 64 - u32::from(cmp_bits);
+                    ((c << sh) as i64) >> sh
+                } else {
+                    c as i64
+                };
+                let o = i64::from(ord);
+                let res = match norm_op {
+                    BinaryOp::Gt => o > sc,
+                    BinaryOp::Ge => o >= sc,
+                    BinaryOp::Lt => o < sc,
+                    BinaryOp::Le => o <= sc,
+                    _ => return None,
+                };
+                Some(Err(res))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,8 +526,10 @@ pub(super) fn reduce_single_inst(
             let allow_3way = !kfrc_cfg_ir::PassEnv::get().is_disabled("three_way_cmp_switch");
             let base_is_direct_cmp = out.inst(base).op == Opcode::BinOp
                 && decode_binop(out.inst(base).aux) == BinaryOp::Cmp;
-            let base_unwraps_cmp =
-                base_is_direct_cmp || (allow_3way && unwrap_three_way_cmp(out, base).is_some());
+            let base_unwraps_cmp = base_is_direct_cmp
+                || (allow_3way
+                    && (unwrap_three_way_cmp(out, base).is_some()
+                        || unwrap_select_three_way_cmp(out, base).is_some()));
             if base_unwraps_cmp && let Some(el) = out.types.enum_layout(out.ty(base)) {
                 if allow_3way
                     && matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. })
@@ -734,9 +905,7 @@ pub(super) fn reduce_single_inst(
                 } else {
                     None
                 };
-                if let Some((cmp_v, c, swapped)) = cmp_and_const
-                    && let Some((ca, cb, csigned, rep)) = unwrap_three_way_cmp(out, cmp_v)
-                {
+                if let Some((cmp_v, c, swapped)) = cmp_and_const {
                     let norm_op = if swapped {
                         match op {
                             BinaryOp::Gt => BinaryOp::Lt,
@@ -751,85 +920,136 @@ pub(super) fn reduce_single_inst(
                     let cmp_is_signed =
                         rec.is_signed() || int_info.is_some_and(|(_, s)| s);
                     let cmp_bits = int_info.map_or(8u8, |(b, _)| b);
-                    if matches!(norm_op, BinaryOp::Eq | BinaryOp::Ne) {
-                        let is_eq = norm_op == BinaryOp::Eq;
-                        let is_neg1 = three_way_is_neg1(c, rep, cmp_bits);
-                        let folded = if c == 0 {
-                            Some(Ok(if is_eq { BinaryOp::Eq } else { BinaryOp::Ne }))
-                        } else if c == 1 {
-                            Some(Ok(if is_eq { BinaryOp::Gt } else { BinaryOp::Le }))
-                        } else if is_neg1 {
-                            Some(Ok(if is_eq { BinaryOp::Lt } else { BinaryOp::Ge }))
-                        } else {
-                            // `BinaryOp::Cmp` only ever yields `{-1, 0, 1}` (as u8: `{0xff, 0, 1}`),
-                            // so comparing against any other constant (e.g. `Option<Ordering>::None == 2`)
-                            // is statically decided!
-                            Some(Err(!is_eq))
-                        };
-                        match folded {
-                            Some(Err(const_bool)) => {
-                                stats.constants_folded += 1;
-                                return emit_const_scalar(out, bb, u64::from(const_bool), ty, gvn);
-                            }
-                            Some(Ok(fop)) => {
-                                if let Some(b_res) = path_facts.eval_cmp(out, fop, csigned, ca, cb) {
+                    if let Some((ca, cb, csigned, rep)) = unwrap_three_way_cmp(out, cmp_v) {
+                        if let Some(folded) = eval_three_way_arm_cmp(
+                            ThreeWayArm::Cmp {
+                                a: ca,
+                                b: cb,
+                                signed: csigned,
+                                rep,
+                            },
+                            norm_op,
+                            c,
+                            cmp_is_signed,
+                            cmp_bits,
+                        ) {
+                            match folded {
+                                Err(const_bool) => {
                                     stats.constants_folded += 1;
-                                    return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
+                                    return emit_const_scalar(
+                                        out,
+                                        bb,
+                                        u64::from(const_bool),
+                                        ty,
+                                        gvn,
+                                    );
                                 }
-                                let mut nrec = InstRec::new(
-                                    Opcode::BinOp,
-                                    AliasDomain::NONE,
-                                    encode_binop(fop),
-                                    ca.0,
-                                    cb.0,
-                                );
-                                if csigned {
-                                    nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+                                Ok((fop, fa, fb, fsigned)) => {
+                                    if let Some(b_res) =
+                                        path_facts.eval_cmp(out, fop, fsigned, fa, fb)
+                                    {
+                                        stats.constants_folded += 1;
+                                        return emit_const_scalar(
+                                            out,
+                                            bb,
+                                            u64::from(b_res),
+                                            ty,
+                                            gvn,
+                                        );
+                                    }
+                                    let mut nrec = InstRec::new(
+                                        Opcode::BinOp,
+                                        AliasDomain::NONE,
+                                        encode_binop(fop),
+                                        fa.0,
+                                        fb.0,
+                                    );
+                                    if fsigned {
+                                        nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+                                    }
+                                    stats.constants_folded += 1;
+                                    return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                                 }
-                                stats.constants_folded += 1;
-                                return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                             }
-                            None => {}
                         }
-                    } else if cmp_is_signed
-                        && matches!(
-                            rep,
-                            ThreeWayCmpRep::Signed8 | ThreeWayCmpRep::SignedWide(_)
+                    } else if let Some((sel_cond, arm_t, arm_e)) =
+                        unwrap_select_three_way_cmp(out, cmp_v)
+                        && let (Some(mut res_t), Some(mut res_e)) = (
+                            eval_three_way_arm_cmp(arm_t, norm_op, c, cmp_is_signed, cmp_bits),
+                            eval_three_way_arm_cmp(arm_e, norm_op, c, cmp_is_signed, cmp_bits),
                         )
                     {
-                        // Signed ordering comparison (`ord > 0`, `ord >= 0`, `ord < 0`, `ord <= 0`, etc.)
-                        // where `ord ∈ {-1, 0, 1}` (only valid when not zero-extended to >8 bits!).
-                        let sc = if cmp_bits < 64 {
-                            let sh = 64 - u32::from(cmp_bits);
-                            ((c << sh) as i64) >> sh
-                        } else {
-                            c as i64
-                        };
-                        let fop = match (norm_op, sc) {
-                            (BinaryOp::Gt, 0) | (BinaryOp::Ge, 1) => Some(BinaryOp::Gt),
-                            (BinaryOp::Ge, 0) | (BinaryOp::Gt, -1) => Some(BinaryOp::Ge),
-                            (BinaryOp::Lt, 0) | (BinaryOp::Le, -1) => Some(BinaryOp::Lt),
-                            (BinaryOp::Le, 0) | (BinaryOp::Lt, 1) => Some(BinaryOp::Le),
-                            _ => None,
-                        };
-                        if let Some(fop) = fop {
-                            if let Some(b_res) = path_facts.eval_cmp(out, fop, csigned, ca, cb) {
-                                stats.constants_folded += 1;
-                                return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
-                            }
-                            let mut nrec = InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(fop),
-                                ca.0,
-                                cb.0,
-                            );
-                            if csigned {
-                                nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                            }
-                            stats.constants_folded += 1;
-                            return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                        if let Ok((fop, fa, fb, fsigned)) = res_t
+                            && let Some(b_res) = path_facts.eval_cmp(out, fop, fsigned, fa, fb)
+                        {
+                            res_t = Err(b_res);
                         }
+                        if let Ok((fop, fa, fb, fsigned)) = res_e
+                            && let Some(b_res) = path_facts.eval_cmp(out, fop, fsigned, fa, fb)
+                        {
+                            res_e = Err(b_res);
+                        }
+                        if let (Err(bt), Err(be)) = (res_t, res_e) {
+                            if bt == be {
+                                stats.constants_folded += 1;
+                                return emit_const_scalar(out, bb, u64::from(bt), ty, gvn);
+                            }
+                            if out.ty(sel_cond) == ty {
+                                stats.constants_folded += 1;
+                                if bt && !be {
+                                    return sel_cond;
+                                }
+                                let inv = InstRec::new(
+                                    Opcode::UnaryOp,
+                                    AliasDomain::NONE,
+                                    kfrc_cfg_ir::ir::encode_unop(UnaryOp::Not),
+                                    sel_cond.0,
+                                    0,
+                                );
+                                return emit_gvn_inst(out, bb, inv, ty, fact, gvn, stats);
+                            }
+                        }
+                        let mut materialize =
+                            |res: Result<(BinaryOp, ValueId, ValueId, bool), bool>| -> ValueId {
+                                match res {
+                                    Err(b) => emit_const_scalar(out, bb, u64::from(b), ty, gvn),
+                                    Ok((fop, fa, fb, fsigned)) => {
+                                        let mut nrec = InstRec::new(
+                                            Opcode::BinOp,
+                                            AliasDomain::NONE,
+                                            encode_binop(fop),
+                                            fa.0,
+                                            fb.0,
+                                        );
+                                        if fsigned {
+                                            nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+                                        }
+                                        emit_gvn_inst(
+                                            out,
+                                            bb,
+                                            nrec,
+                                            ty,
+                                            ValueFact::UnsignedRange { min: 0, max: 1 },
+                                            gvn,
+                                            stats,
+                                        )
+                                    }
+                                }
+                            };
+                        let vt = materialize(res_t);
+                        let ve = materialize(res_e);
+                        stats.constants_folded += 1;
+                        if vt == ve {
+                            return vt;
+                        }
+                        let sel = InstRec::new(
+                            Opcode::Select,
+                            AliasDomain::NONE,
+                            sel_cond.0,
+                            vt.0,
+                            ve.0,
+                        );
+                        return emit_gvn_inst(out, bb, sel, ty, fact, gvn, stats);
                     }
                 }
             }
@@ -1217,6 +1437,42 @@ pub(super) fn reduce_single_inst(
                             return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                         }
                     }
+                    BinaryOp::BitXor
+                        if rc == 1
+                            && matches!(out.types.shape(ty), TypeShape::Bool)
+                            && !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra") =>
+                    {
+                        let lrec = out.inst(l);
+                        if lrec.op == Opcode::BinOp
+                            && !lrec.is_pinned()
+                            && !matches!(
+                                out.types.shape(out.ty(ValueId(lrec.a))),
+                                TypeShape::Float { .. }
+                            )
+                            && let Some(inv_op) = match decode_binop(lrec.aux) {
+                                BinaryOp::Eq => Some(BinaryOp::Ne),
+                                BinaryOp::Ne => Some(BinaryOp::Eq),
+                                BinaryOp::Lt => Some(BinaryOp::Ge),
+                                BinaryOp::Le => Some(BinaryOp::Gt),
+                                BinaryOp::Gt => Some(BinaryOp::Le),
+                                BinaryOp::Ge => Some(BinaryOp::Lt),
+                                _ => None,
+                            }
+                        {
+                            let mut nrec = InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(inv_op),
+                                lrec.a,
+                                lrec.b,
+                            );
+                            if lrec.is_signed() {
+                                nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+                            }
+                            stats.constants_folded += 1;
+                            return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                        }
+                    }
                     BinaryOp::BitAnd => {
                         // P6: Fold redundant `x & mask` when `x` is already proven to have zero
                         // bits outside `mask` (via `UnsignedRange`, `KnownBits`, prior `BitAnd`,
@@ -1277,6 +1533,35 @@ pub(super) fn reduce_single_inst(
                     // (for `k < 31` so `isel.rs` fuses into a single `test $(1 << k), x`!).
                     BinaryOp::Eq | BinaryOp::Ne if rc == 0 => {
                         let lrec = out.inst(l);
+                        // Wave 6C (`wave6_algebra`): `(a - b) == 0` <=> `a == b`, `(a - b) != 0` <=> `a != b`
+                        // for wrapping <=64-bit integer subtraction (eliminates `mov $C; sub; je`).
+                        if !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra")
+                            && lrec.op == Opcode::BinOp
+                            && !lrec.is_pinned()
+                            && matches!(
+                                decode_binop(lrec.aux),
+                                BinaryOp::Sub | BinaryOp::SubUnchecked
+                            )
+                            && !matches!(
+                                out.types.shape(out.ty(ValueId(lrec.a))),
+                                TypeShape::Float { .. }
+                            )
+                            && out.ty(ValueId(lrec.a)) == out.ty(ValueId(lrec.b))
+                            && out.ty(ValueId(lrec.a)) == out.ty(l)
+                        {
+                            let mut nrec = InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(op),
+                                lrec.a,
+                                lrec.b,
+                            );
+                            if rec.is_signed() {
+                                nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+                            }
+                            stats.constants_folded += 1;
+                            return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                        }
                         if lrec.op == Opcode::BinOp
                             && decode_binop(lrec.aux) == BinaryOp::BitAnd
                             && const_scalar_of(out, ValueId(lrec.b)) == Some(1)
@@ -1728,12 +2013,59 @@ pub(super) fn reduce_single_inst(
 
         Opcode::UnaryOp => {
             let x = resolve_val(val_map, ValueId(rec.a));
+            let uop = decode_unop(rec.aux);
             if let Some(xc) = const_scalar_of(out, x)
                 && let Some(res) =
-                    kfrc_cfg_ir::eval::eval_unop_typed(decode_unop(rec.aux), xc, out.types.shape(ty))
+                    kfrc_cfg_ir::eval::eval_unop_typed(uop, xc, out.types.shape(ty))
             {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, res, ty, gvn);
+            }
+            if !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra") {
+                let xrec = out.inst(x);
+                // Double negation/complement: `!!x -> x` (bool/int), `--x -> x` (int).
+                if xrec.op == Opcode::UnaryOp
+                    && decode_unop(xrec.aux) == uop
+                    && matches!(uop, UnaryOp::Not | UnaryOp::Neg)
+                    && !matches!(out.types.shape(ty), TypeShape::Float { .. })
+                    && out.ty(ValueId(xrec.a)) == ty
+                {
+                    stats.constants_folded += 1;
+                    return ValueId(xrec.a);
+                }
+                // `!(a cmp b)` -> `a inv_cmp b` for non-float integer/pointer/bool comparisons
+                // (eliminates `setcc + movzbl + xor $1 + jz` across all of Rust!).
+                if uop == UnaryOp::Not
+                    && matches!(out.types.shape(ty), TypeShape::Bool)
+                    && xrec.op == Opcode::BinOp
+                    && !xrec.is_pinned()
+                    && !matches!(
+                        out.types.shape(out.ty(ValueId(xrec.a))),
+                        TypeShape::Float { .. }
+                    )
+                    && let Some(inv_op) = match decode_binop(xrec.aux) {
+                        BinaryOp::Eq => Some(BinaryOp::Ne),
+                        BinaryOp::Ne => Some(BinaryOp::Eq),
+                        BinaryOp::Lt => Some(BinaryOp::Ge),
+                        BinaryOp::Le => Some(BinaryOp::Gt),
+                        BinaryOp::Gt => Some(BinaryOp::Le),
+                        BinaryOp::Ge => Some(BinaryOp::Lt),
+                        _ => None,
+                    }
+                {
+                    let mut nrec = InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(inv_op),
+                        xrec.a,
+                        xrec.b,
+                    );
+                    if xrec.is_signed() {
+                        nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+                    }
+                    stats.constants_folded += 1;
+                    return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                }
             }
             let nrec = InstRec::new(Opcode::UnaryOp, AliasDomain::NONE, rec.aux, x.0, 0);
             emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats)
@@ -2924,6 +3256,58 @@ pub(super) fn reduce_single_inst(
                         )
                     });
                 } else if rec.op == Opcode::IntIntrinsic {
+                    // Wave 6C (`wave6_algebra`): SaturatingAdd/SaturatingSub identities with 0
+                    // (eliminates `sub + cmp + cmovb` on `chunk_start = 0` in `unicode-segmentation`!).
+                    if !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra")
+                        && mapped.len() == 2
+                        && let Some((bits, signed)) = out.scalar_int_info(ty)
+                        && bits <= 64
+                        && let Some(intr) = out.intrinsics.get(rec.aux as usize).cloned()
+                    {
+                        let a_v = ValueId(mapped[0]);
+                        let b_v = ValueId(mapped[1]);
+                        let ac = const_scalar_of(out, a_v);
+                        let bc = const_scalar_of(out, b_v);
+                        match intr {
+                            kfrc_body::IntegerIntrinsic::SaturatingSub => {
+                                if bc == Some(0) && out.ty(a_v) == ty {
+                                    stats.constants_folded += 1;
+                                    return a_v;
+                                }
+                                if !signed && ac == Some(0) {
+                                    stats.constants_folded += 1;
+                                    return emit_const_scalar(out, bb, 0, ty, gvn);
+                                }
+                                if !signed
+                                    && let (Some(av), Some(bv)) = (ac, bc)
+                                {
+                                    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                    let res = (av & mask).saturating_sub(bv & mask);
+                                    stats.constants_folded += 1;
+                                    return emit_const_scalar(out, bb, res, ty, gvn);
+                                }
+                            }
+                            kfrc_body::IntegerIntrinsic::SaturatingAdd => {
+                                if bc == Some(0) && out.ty(a_v) == ty {
+                                    stats.constants_folded += 1;
+                                    return a_v;
+                                }
+                                if ac == Some(0) && out.ty(b_v) == ty {
+                                    stats.constants_folded += 1;
+                                    return b_v;
+                                }
+                                if !signed
+                                    && let (Some(av), Some(bv)) = (ac, bc)
+                                {
+                                    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                    let res = (av & mask).saturating_add(bv & mask).min(mask);
+                                    stats.constants_folded += 1;
+                                    return emit_const_scalar(out, bb, res, ty, gvn);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     // P1-2: Propagate `PathFacts` (`x != 0`) and `ValueFact` non-zero proofs to
                     // `TrailingZeros` / `LeadingZeros` (`zero_poison = true` -> single `bsf`/`bsr`,
                     // eliminating the redundant `jne + mov $32/$64` guard!).

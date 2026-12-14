@@ -8,6 +8,9 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
     // `testq`/`cmpq` -> 2B `testl`/`cmpl`, `cmovq` -> 3B `cmovl`) + redundant `test reg, reg`
     // elision right after flag-setting `sub`/`and`/`or`/`xor`/`add`/`dec`/`inc`!
     let mut zext32: u16 = 0;
+    let mut zext16: u16 = 0;
+    let mut zext8: u16 = 0;
+    let allow_narrow_and = !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra");
     let reg_bit = |r: Reg| -> Option<u16> {
         match r {
             Reg::Phys(p) => Some(1u16 << (p as u8)),
@@ -22,6 +25,12 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
             } else {
                 *mask &= !b;
             }
+        }
+    };
+    let clear_narrow = |z8: &mut u16, z16: &mut u16, r: Reg| {
+        if let Some(b) = reg_bit(r) {
+            *z8 &= !b;
+            *z16 &= !b;
         }
     };
     let caller_saved_mask: u16 = PReg::CALLER_SAVED_MASK;
@@ -97,6 +106,102 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
             };
             if flags_already_set {
                 continue;
+            }
+        }
+
+        let next_reads_flags = iter.peek().is_none_or(|ni| {
+            matches!(
+                ni,
+                MInst::Jcc { .. }
+                    | MInst::SetCc { .. }
+                    | MInst::CMov { .. }
+                    | MInst::AdcRR { .. }
+                    | MInst::AdcRI { .. }
+                    | MInst::InlineAsm { .. }
+                    | MInst::InlineAsmRendered(_)
+            )
+        });
+        // Wave 6C (`wave6_algebra`): Elide redundant `and $0xff, %r` / `and $0xffff, %r` when
+        // `%r` is already provably zero-extended from 8 or 16 bits (`movzbl`, `movzwl`, `setcc`,
+        // `pmovmskb`, small imm, or prior mask) and the following instruction does not read flags!
+        if allow_narrow_and
+            && !next_reads_flags
+            && let MInst::AluRI {
+                op: crate::isel::AluOp::And,
+                dst,
+                lhs,
+                imm,
+                ..
+            } = cur
+            && dst == lhs
+            && ((imm == 0xff && is_z(zext8, dst))
+                || (imm == 0xffff && (is_z(zext8, dst) || is_z(zext16, dst))))
+        {
+            continue;
+        }
+
+        // Conservatively clear `zext8`/`zext16` on any register modified by `cur`, then
+        // re-assert them below for the narrow-producing instructions.
+        match &cur {
+            MInst::Mov { dst, src } | MInst::Mov32 { dst, src } => {
+                let s8 = is_z(zext8, *src);
+                let s16 = is_z(zext16, *src);
+                set_z(&mut zext8, *dst, s8);
+                set_z(&mut zext16, *dst, s16);
+            }
+            MInst::MovImm { dst, imm } => {
+                set_z(&mut zext8, *dst, *imm >= 0 && *imm <= 0xff);
+                set_z(&mut zext16, *dst, *imm >= 0 && *imm <= 0xffff);
+            }
+            MInst::Load { dst, bytes, .. } | MInst::AtomicLoad { dst, bytes, .. } => {
+                set_z(&mut zext8, *dst, *bytes == 1);
+                set_z(&mut zext16, *dst, *bytes <= 2);
+            }
+            MInst::SetCc { dst, .. } => {
+                set_z(&mut zext8, *dst, true);
+                set_z(&mut zext16, *dst, true);
+            }
+            MInst::AluRI {
+                op: crate::isel::AluOp::And,
+                dst,
+                imm,
+                ..
+            } => {
+                set_z(&mut zext8, *dst, *imm >= 0 && *imm <= 0xff);
+                set_z(&mut zext16, *dst, *imm >= 0 && *imm <= 0xffff);
+            }
+            MInst::Simd128Xmm {
+                op, bitmask_dst, ..
+            } => {
+                clear_narrow(&mut zext8, &mut zext16, Reg::Phys(PReg::R11));
+                if let Some(dst) = bitmask_dst {
+                    let is_16 = matches!(
+                        op,
+                        kfrc_body::Simd128Op::Bitmask8 | kfrc_body::Simd128Op::Bitmask16
+                    );
+                    set_z(&mut zext8, *dst, false);
+                    set_z(&mut zext16, *dst, is_16);
+                }
+            }
+            MInst::Store { .. }
+            | MInst::StoreImm { .. }
+            | MInst::StoreFloat { .. }
+            | MInst::StoreXmm128 { .. }
+            | MInst::StoreVecWide { .. }
+            | MInst::CmpRR { .. }
+            | MInst::CmpRI { .. }
+            | MInst::TestRI { .. }
+            | MInst::Jcc { .. }
+            | MInst::Jmp { .. }
+            | MInst::Ret { .. } => {}
+            MInst::CallDirect { .. } | MInst::CallIndirect { .. } => {
+                zext8 &= !caller_saved_mask;
+                zext16 &= !caller_saved_mask;
+            }
+            _ => {
+                // Clear all narrow tracking for any other GPR-writing/clobbering op (sound & cheap).
+                zext8 = 0;
+                zext16 = 0;
             }
         }
 

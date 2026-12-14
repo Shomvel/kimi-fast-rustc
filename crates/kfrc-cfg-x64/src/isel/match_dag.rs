@@ -226,9 +226,27 @@ pub(super) fn resolve_mem_addr(
                 }
                 break;
             }
-            Opcode::IndexAddr if matches!(arec.aux, 1 | 2 | 4 | 8) => {
-                let stride = arec.aux as i32;
+            Opcode::IndexAddr => {
+                let stride = arec.aux;
                 let idx_id = ValueId(arec.b);
+                // Wave 6C (`wave6_algebra`): Fold ANY constant-index `IndexAddr` (including
+                // negative offsets like `hashbrown::Bucket::as_ptr` `idx = -1, stride = 16`)
+                // directly into `[base + disp]` whenever `idx * stride` fits in `i32`!
+                if !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra")
+                    && let Some(k) = const_i32_of(func, idx_id)
+                    && let Some(scaled64) = i64::from(k).checked_mul(i64::from(stride))
+                    && let Ok(scaled) = i32::try_from(scaled64)
+                    && let Some(next_disp) = extra_disp.checked_add(scaled)
+                {
+                    absorbed.push(addr);
+                    extra_disp = next_disp;
+                    addr = ValueId(arec.a);
+                    continue;
+                }
+                if !matches!(stride, 1 | 2 | 4 | 8) {
+                    break;
+                }
+                let stride = stride as i32;
                 if let Some(k) = const_i32_of(func, idx_id)
                     && let Some(scaled) = k.checked_mul(stride)
                     && let Some(next_disp) = extra_disp.checked_add(scaled)

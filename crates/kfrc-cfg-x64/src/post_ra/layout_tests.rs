@@ -220,6 +220,33 @@ fn edge_hoist_preserves_cmp_jcc_macro_fusion() {
 }
 
 #[test]
+fn edge_hoist_allows_rbp_when_rsp_framed_and_protects_frame_reg() {
+    let mk = || {
+        vec![
+            bb(0, 0, vec![cmp(), je(2)]),
+            bb(1, 0, vec![mov(PReg::Rbp, 7), ret()]),
+            bb(2, 0, vec![mov(PReg::Rbp, 0), j(3)]),
+            bb(3, 0, vec![ret()]),
+        ]
+    };
+    let mut rsp_framed = mk();
+    super::edge_hoist::run(&mut rsp_framed, Some(PReg::Rsp), (0, 0));
+    assert_eq!(
+        rsp_framed[0].insts.len(),
+        3,
+        "Rbp is an ordinary GPR when frame is Rsp"
+    );
+
+    let mut rbp_framed = mk();
+    super::edge_hoist::run(&mut rbp_framed, Some(PReg::Rbp), (0, 0));
+    assert_eq!(
+        rbp_framed[0].insts.len(),
+        2,
+        "Rbp must never be hoisted when frame is Rbp"
+    );
+}
+
+#[test]
 fn hot_returns_keep_inline_epilogue_while_cold_returns_share() {
     let mut m = machine(vec![
         bb(0, 0, vec![mov(PReg::Rbx, 3), cmp(), je(1)]),

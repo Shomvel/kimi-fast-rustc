@@ -412,12 +412,33 @@ impl<'a> IselCtx<'a> {
                         }
                     }
                 }
-                let need_trunc_mask = if rec.op == Opcode::Cast
+                let dst_trunc_bits = if rec.op == Opcode::Cast
                     && matches!(decode_cast(rec.aux), CastKind::IntToInt | CastKind::Transmute)
-                    && let Some((dst_bits, false)) = self.func.scalar_int_info(self.func.ty(v))
-                    && dst_bits < 64
-                    && dst_bits <= 31
                 {
+                    if let Some((dst_bits, false)) = self.func.scalar_int_info(self.func.ty(v))
+                        && dst_bits < 64
+                        && dst_bits <= 31
+                    {
+                        Some(dst_bits)
+                    } else if decode_cast(rec.aux) == CastKind::Transmute
+                        && self.func.scalar_int_info(self.func.ty(v)).is_none()
+                        && self.float_bits_of_ty(self.func.ty(v)).is_none()
+                        && self.vec_class_of_ty(self.func.ty(v)).is_none()
+                        && self
+                            .func
+                            .scalar_int_info(self.func.ty(src_id))
+                            .is_some_and(|(_, src_signed)| src_signed)
+                        && let Some(sa) = self.func.types.size_align(self.func.ty(v))
+                        && matches!(sa.size, 1 | 2)
+                    {
+                        Some((sa.size * 8) as u8)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let need_trunc_mask = if let Some(dst_bits) = dst_trunc_bits {
                     // Skip redundant `and $mask` when widening an already-narrow unsigned value
                     // OR when `ValueFact` already proves the source fits in `0..=(1<<dst_bits)-1`!
                     let u_max = (1u64 << dst_bits) - 1;
@@ -439,9 +460,23 @@ impl<'a> IselCtx<'a> {
                 } else {
                     None
                 };
+                let dst_is_4b_adt_from_signed = decode_cast(rec.aux) == CastKind::Transmute
+                    && self.func.scalar_int_info(self.func.ty(v)).is_none()
+                    && self.float_bits_of_ty(self.func.ty(v)).is_none()
+                    && self.vec_class_of_ty(self.func.ty(v)).is_none()
+                    && self
+                        .func
+                        .scalar_int_info(self.func.ty(src_id))
+                        .is_some_and(|(_, src_signed)| src_signed)
+                    && self
+                        .func
+                        .types
+                        .size_align(self.func.ty(v))
+                        .is_some_and(|sa| sa.size == 4);
                 let need_zext_32 = rec.op == Opcode::Cast
                     && matches!(decode_cast(rec.aux), CastKind::IntToInt | CastKind::Transmute)
-                    && self.func.scalar_int_info(self.func.ty(v)) == Some((32, false))
+                    && (self.func.scalar_int_info(self.func.ty(v)) == Some((32, false))
+                        || dst_is_4b_adt_from_signed)
                     && !matches!(
                         self.func.fact(src_id),
                         ValueFact::Const(c) if c <= u32::MAX as u64
@@ -1075,8 +1110,29 @@ impl<'a> IselCtx<'a> {
             Opcode::IndexAddr => {
                 let dst = self.vreg_of(v);
                 let base = self.vreg_of(ValueId(rec.a));
-                let idx = self.vreg_of(ValueId(rec.b));
                 let stride = rec.aux;
+                // Wave 6C (`wave6_algebra`): Fold constant-index `IndexAddr` (including negative
+                // offsets with stride > 8 such as `hashbrown` `idx = -1, stride = 16`) into a
+                // single `lea dst, [base + disp]` instead of runtime `shl/imul + add`!
+                if !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra")
+                    && let Some(k) = self.const_i32(ValueId(rec.b))
+                    && let Some(scaled64) = i64::from(k).checked_mul(i64::from(stride))
+                    && let Ok(disp) = i32::try_from(scaled64)
+                {
+                    if disp == 0 {
+                        out.push(MInst::Mov {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(base),
+                        });
+                    } else {
+                        out.push(MInst::Lea {
+                            dst: Reg::Virt(dst),
+                            mem: MemOp::base_disp(Reg::Virt(base), disp),
+                        });
+                    }
+                    return;
+                }
+                let idx = self.vreg_of(ValueId(rec.b));
                 if matches!(stride, 1 | 2 | 4 | 8) {
                     // Addressing-mode SIB LEA fusion: `lea dst, [base + idx * stride]`!
                     out.push(MInst::Lea {

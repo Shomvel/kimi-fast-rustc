@@ -1394,6 +1394,8 @@ pub fn fused_forward_reduce(
     chk(&out, "thread_empty_branch");
     thread_variant_branch_blocks(&mut out, &mut stats);
     chk(&out, "thread_variant_branch");
+    thread_three_way_cmp_joins(&mut out, &mut stats);
+    chk(&out, "thread_three_way_cmp");
     repeated_guard::thread(&mut out, &mut stats);
     chk(&out, "thread_repeated_guard");
 
