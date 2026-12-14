@@ -315,6 +315,33 @@ fn convert_instance_inner<'tcx>(
                     op,
                     args: vec![arg0],
                 })
+                .or_else(|| {
+                    if !converter.cfg_supports_simd_wide(512)
+                        || kfrc_cfg::PassEnv::get().is_disabled("x64_avx512_lane_ops")
+                    {
+                        return None;
+                    }
+                    let op_512 = match item_name.as_str() {
+                        "_mm512_extracti32x4_epi32"
+                        | "_mm512_extractf32x4_ps"
+                        | "_mm512_extracti64x2_epi64"
+                        | "_mm512_extractf64x2_pd" => {
+                            imm8_const().map(|imm| kfrc_body::Simd128Op::Extract128(imm & 3))
+                        }
+                        "_mm512_castsi128_si512" | "_mm512_zextsi128_si512" => {
+                            Some(kfrc_body::Simd128Op::ZeroExt128To256)
+                        }
+                        "_mm512_broadcast_i32x4" | "_mm512_broadcast_i64x2" => {
+                            Some(kfrc_body::Simd128Op::Broadcast128)
+                        }
+                        _ => None,
+                    };
+                    op_512.map(|op| Rvalue::SimdWide {
+                        bits: 512,
+                        op,
+                        args: vec![arg0],
+                    })
+                })
             } else {
                 None
             }

@@ -435,6 +435,28 @@ fn eval_with_memory(
                                 EvalValue::Scalar(src_val.as_u64()?)
                             }
                         }
+                        CastKind::IntToFloat => {
+                            let (src_bits, src_signed) = src_info.unwrap_or((64, false));
+                            let raw = mask_or_sext(src_val.as_u64()?, src_bits, src_signed);
+                            match func.types.shape(func.ty(v)) {
+                                kfrc_body::TypeShape::Float { bits: 32 } => {
+                                    let f = if src_signed {
+                                        (raw as i64) as f32
+                                    } else {
+                                        raw as f32
+                                    };
+                                    EvalValue::Scalar(u64::from(f.to_bits()))
+                                }
+                                _ => {
+                                    let f = if src_signed {
+                                        (raw as i64) as f64
+                                    } else {
+                                        raw as f64
+                                    };
+                                    EvalValue::Scalar(f.to_bits())
+                                }
+                            }
+                        }
                         _ => EvalValue::Scalar(src_val.as_u64()?),
                     }
                 }
@@ -825,12 +847,24 @@ fn eval_with_memory(
                         EvalValue::Scalar(u64::from_le_bytes(le))
                     } else if sop == kfrc_body::Simd128Op::ZeroExt128To256 {
                         let ab = a_val.to_vec_bytes(16)?;
-                        let mut out = vec![0u8; 32];
+                        let mut out = vec![0u8; width_bytes];
                         out[0..16].copy_from_slice(&ab);
                         EvalValue::from_vec_bytes(&out)?
+                    } else if sop == kfrc_body::Simd128Op::Broadcast128 {
+                        let ab = a_val.to_vec_bytes(16)?;
+                        let mut out = vec![0u8; width_bytes];
+                        for chunk in out.chunks_exact_mut(16) {
+                            chunk.copy_from_slice(&ab);
+                        }
+                        EvalValue::from_vec_bytes(&out)?
                     } else if let kfrc_body::Simd128Op::Extract128(imm) = sop {
-                        let ab = a_val.to_vec_bytes(32)?;
-                        let base = if (imm & 1) == 0 { 0 } else { 16 };
+                        let src_bytes = func
+                            .vec_width_bits(func.ty(ValueId(rec.a)))
+                            .unwrap_or(256) as usize
+                            / 8;
+                        let ab = a_val.to_vec_bytes(src_bytes)?;
+                        let mask = (src_bytes / 16).saturating_sub(1) as u8;
+                        let base = usize::from(imm & mask) * 16;
                         EvalValue::from_vec_bytes(&ab[base..base + 16])?
                     } else if let kfrc_body::Simd128Op::Insert128(imm) = sop {
                         let mut out = a_val.to_vec_bytes(32)?;

@@ -585,7 +585,7 @@ impl<'a> IselCtx<'a> {
             });
             return;
         }
-        if sop == Simd128Op::ZeroExt128To256 {
+        if matches!(sop, Simd128Op::ZeroExt128To256 | Simd128Op::Broadcast128) {
             let dst_x = self.vreg_of(v);
             let lhs_x = self.ensure_vec_vreg(a_id, 128, out);
             out.push(MInst::SimdWideXmm {
@@ -594,7 +594,7 @@ impl<'a> IselCtx<'a> {
                 lhs: XmmOperand::Virt(lhs_x),
                 rhs: XmmOperand::Virt(lhs_x),
                 rhs_mem: None,
-                is_512: false,
+                is_512,
                 bitmask_dst: None,
                 tmp: None,
             });

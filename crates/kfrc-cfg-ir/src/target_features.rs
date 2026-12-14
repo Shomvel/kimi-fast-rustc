@@ -6,9 +6,32 @@
 //! `vpclmulqdq` erroneously implied `avx512f`, and all unknown features collided
 //! on bit `1 << 31`).
 
-/// Fixed-size copies expanded to loads and stores by the x86-64 selector.
+/// Fixed-size copies expanded to loads and stores by the baseline x86-64 selector
+/// (also used by `return_relay` to decide when bypassing a shared epilogue avoids
+/// an out-of-line `memcpy` call).
 pub fn inline_fixed_copy(bytes: u64, cold: bool) -> bool {
     bytes <= if cold { 16 } else { 80 }
+}
+
+/// Feature-aware inline copy threshold for the x86-64 instruction selector
+/// (`inline_fixed_copy_wide`). Uses wider caps when AVX2 (32B YMM) or AVX-512F
+/// (64B ZMM) moves keep code size compact; baseline SSE2 stays at 80B so large
+/// copies never bloat `.text` with long 16B XMM sequences.
+pub fn inline_fixed_copy_for_features(bytes: u64, cold: bool, tf: &TargetFeatureSet) -> bool {
+    if cold {
+        return bytes <= 16;
+    }
+    if crate::PassEnv::get().is_disabled("inline_fixed_copy_wide") {
+        return bytes <= 80;
+    }
+    let cap = if tf.has(TargetFeatureSet::AVX512F) {
+        256
+    } else if tf.has(TargetFeatureSet::AVX2) {
+        160
+    } else {
+        80
+    };
+    bytes <= cap
 }
 
 /// Exact target feature set for a function or compilation unit.
@@ -577,8 +600,8 @@ pub fn simd_legality(
             // SHA-NI (legacy 0F 38 / 0F 3A only)
             Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1
             | Sha256Msg2 => tf.has_sha(),
-            // 256-bit only
-            Perm2x128(_) | Insert128(_) | Extract128(_) | ZeroExt128To256 => false,
+            // 256/512-bit only
+            Perm2x128(_) | Insert128(_) | Extract128(_) | ZeroExt128To256 | Broadcast128 => false,
         }
     };
 
@@ -597,7 +620,7 @@ pub fn simd_legality(
             | Pshufb | Bitmask8 | Splat8 | Palignr(_) | Perm2x128(_) | ShrU16Imm(_)
             | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | Pshufd(_)
             | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ExtractLane0 | Insert128(_)
-            | Extract128(_) | ZeroExt128To256 => true,
+            | Extract128(_) | ZeroExt128To256 | Broadcast128 => true,
             // 256-bit VPCLMULQDQ explicitly requires `vpclmulqdq` (NOT implied by avx2+pclmulqdq!).
             Pclmul00 | Pclmul01 | Pclmul10 | Pclmul11 => tf.has_vpclmulqdq(),
             // Not natively encoded at 256-bit in `encode.rs`: must split to 128-bit or reject.
@@ -615,8 +638,9 @@ pub fn simd_legality(
             return false;
         }
         match op {
-            // Native AVX-512F 32/64-bit integer & bitwise ops implemented in `encode.rs`.
+            // Native AVX-512F 32/64-bit integer, bitwise & 128-bit lane ops implemented in `encode.rs`.
             BitAnd | BitOr | BitXor | Add32 | Add64 | Sub32 | Sub64 => true,
+            Extract128(_) | ZeroExt128To256 | Broadcast128 => true,
             // 512-bit VPCLMULQDQ requires both `avx512f` and `vpclmulqdq`.
             Pclmul00 | Pclmul01 | Pclmul10 | Pclmul11 => tf.has_vpclmulqdq(),
             // 8/16-bit and remaining ops are not natively encoded at 512-bit (split to 256/128).

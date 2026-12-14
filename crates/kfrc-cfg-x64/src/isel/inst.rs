@@ -197,12 +197,35 @@ impl<'a> IselCtx<'a> {
                         CastKind::IntToFloat => {
                             let dst = self.vreg_of(v);
                             let src_g = self.ensure_gpr_vreg(src_id, out);
-                            let (src_bits, src_signed) = self
+                            let (src_bits, mut src_signed) = self
                                 .func
                                 .scalar_int_info(self.func.ty(src_id))
                                 .unwrap_or((64, false));
                             let dst_is_f32 =
                                 self.float_bits_of_ty(self.func.ty(v)).unwrap_or(false);
+                            // Wave 21 (`x64_float_u64_nonneg`): when a `u64` value is proven
+                            // `<= i64::MAX`, its unsigned and signed bit patterns represent the
+                            // exact same integer, so we can emit a single `cvtsi2sd`/`cvtsi2ss`
+                            // instead of the 7-instruction high-bit test/branch sequence.
+                            if src_bits == 64
+                                && !src_signed
+                                && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_float_u64_nonneg")
+                                && matches!(
+                                    self.func.fact(src_id),
+                                    kfrc_cfg_ir::ir::ValueFact::Const(c) if c <= i64::MAX as u64
+                                )
+                                || (src_bits == 64
+                                    && !src_signed
+                                    && !kfrc_cfg_ir::PassEnv::get()
+                                        .is_disabled("x64_float_u64_nonneg")
+                                    && matches!(
+                                        self.func.fact(src_id),
+                                        kfrc_cfg_ir::ir::ValueFact::UnsignedRange { max, .. }
+                                            if max <= i64::MAX as u64
+                                    ))
+                            {
+                                src_signed = true;
+                            }
                             let tmp_gpr = (src_bits == 64 && !src_signed)
                                 .then(|| Reg::Virt(self.alloc_vreg()));
                             out.push(MInst::IntToFloatXmm {

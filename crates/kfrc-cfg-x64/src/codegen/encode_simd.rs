@@ -401,8 +401,9 @@ pub(super) fn emit_simd128_xmm(
         Simd128Op::Perm2x128(_)
         | Simd128Op::Insert128(_)
         | Simd128Op::Extract128(_)
-        | Simd128Op::ZeroExt128To256 => {
-            unreachable!("{op:?} is only valid for 256-bit SimdWide")
+        | Simd128Op::ZeroExt128To256
+        | Simd128Op::Broadcast128 => {
+            unreachable!("{op:?} is only valid for 256/512-bit SimdWide")
         }
     }
 }
@@ -547,6 +548,21 @@ pub(super) fn emit_simd_wide_xmm(
             Simd128Op::Pclmul11 => {
                 emit_512(3, 1, 0, 0x44);
                 bytes.push(0x11);
+            }
+            Simd128Op::ZeroExt128To256 => {
+                // VEX.128.66.0F.WIG 6F /r: VMOVDQA xmm_dst, xmm_lhs (zeroes bits [511:128] of zmm_dst)
+                emit_vex_rr(bytes, 1, 1, 0, 0, 0x6F, dst, 0, lhs);
+            }
+            Simd128Op::Broadcast128 => {
+                // EVEX.512.66.0F3A.W1 43 /r 00: VSHUFI64X2 zmm_dst, zmm_lhs, zmm_lhs, $0x00
+                // Broadcasts lhs[127:0] into all four 128-bit lanes of zmm_dst (baseline AVX-512F, reg-reg).
+                emit_evex512_rr(bytes, 3, 1, 1, 0x43, dst, lhs, lhs);
+                bytes.push(0x00);
+            }
+            Simd128Op::Extract128(imm) => {
+                // EVEX.512.66.0F3A.W0 39 /r ib: VEXTRACTI32X4 xmm_dst(rm), zmm_lhs(reg), imm8 (AVX-512F)
+                emit_evex512_rr(bytes, 3, 1, 0, 0x39, lhs, 0, dst);
+                bytes.push(imm & 3);
             }
             _ => panic!("illegal 512-bit SimdWide op reached x86-64 encoder: {op:?}"),
         }
@@ -696,6 +712,11 @@ pub(super) fn emit_simd_wide_xmm(
         Simd128Op::ZeroExt128To256 => {
             // VEX.128.66.0F.WIG 6F /r: VMOVDQA xmm_dst, xmm_lhs (zeroes upper 128 bits of ymm_dst)
             emit_vex_rr(bytes, 1, 1, 0, 0, 0x6F, dst, 0, lhs);
+        }
+        Simd128Op::Broadcast128 => {
+            // VEX.256.66.0F3A.W0 46 /r 00: VPERM2I128 ymm_dst, ymm_lhs, ymm_lhs, $0x00
+            emit_vex_rr(bytes, 3, 1, 0, 1, 0x46, dst, lhs, lhs);
+            bytes.push(0x00);
         }
         Simd128Op::Extract128(imm) => {
             // VEX.256.66.0F3A.W0 39 /r ib: VEXTRACTI128 xmm_dst(rm), ymm_lhs(reg), imm8

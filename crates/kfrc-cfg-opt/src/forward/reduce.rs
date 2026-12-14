@@ -843,6 +843,40 @@ pub(super) fn reduce_single_inst(
                 return emit_const_scalar(out, bb, res, ty, gvn);
             }
 
+            // Wave 21 (`x64_fdiv_pow2_fmul`): exact IEEE-754 float division by a normal
+            // power-of-2 constant whose reciprocal is also normal (`x / (±2^k) == x * (±2^-k)`
+            // bit-for-bit for all finite, subnormal, ±0.0, ±Inf, and NaN inputs).
+            if op == BinaryOp::Div
+                && !PassEnv::get().is_disabled("x64_fdiv_pow2_fmul")
+                && let TypeShape::Float { bits } = *out.types.shape(ty)
+                && matches!(bits, 32 | 64)
+                && let Some(rc) = const_scalar_of(out, r)
+            {
+                let recip_bits = if bits == 64 {
+                    let exp = (rc >> 52) & 0x7ff;
+                    ((rc & ((1u64 << 52) - 1)) == 0 && (1..=2045).contains(&exp))
+                        .then(|| (rc & (1u64 << 63)) | ((2046 - exp) << 52))
+                } else {
+                    let rc32 = rc as u32;
+                    let exp = (rc32 >> 23) & 0xff;
+                    ((rc32 & ((1u32 << 23) - 1)) == 0 && (1..=253).contains(&exp))
+                        .then(|| u64::from((rc32 & (1u32 << 31)) | ((254 - exp) << 23)))
+                };
+                if let Some(recip) = recip_bits {
+                    let recip_v = emit_const_scalar(out, bb, recip, ty, gvn);
+                    stats.constants_folded += 1;
+                    let mut mul_rec = InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(BinaryOp::Mul),
+                        l.0,
+                        recip_v.0,
+                    );
+                    mul_rec.flags = rec.flags;
+                    return emit_gvn_inst(out, bb, mul_rec, ty, ValueFact::Unknown, gvn, stats);
+                }
+            }
+
             // Inlined option tests can compare a constructed niche word
             // directly with integer zero, without a Discriminant instruction.
             if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {

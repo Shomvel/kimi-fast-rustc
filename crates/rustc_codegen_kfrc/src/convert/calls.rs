@@ -329,6 +329,38 @@ impl<'tcx> Converter<'tcx> {
                         return Ok(Terminator::Goto(cont_bb));
                     }
                 }
+                if self.cfg_supports_simd_wide(512)
+                    && converted.len() == 1
+                    && !kfrc_cfg::PassEnv::get().is_disabled("x64_avx512_lane_ops")
+                {
+                    let op_512 = match item_name.as_str() {
+                        "_mm512_extracti32x4_epi32"
+                        | "_mm512_extractf32x4_ps"
+                        | "_mm512_extracti64x2_epi64"
+                        | "_mm512_extractf64x2_pd" => {
+                            imm8_const().map(|imm| kfrc_body::Simd128Op::Extract128(imm & 3))
+                        }
+                        "_mm512_castsi128_si512" | "_mm512_zextsi128_si512" => {
+                            Some(kfrc_body::Simd128Op::ZeroExt128To256)
+                        }
+                        "_mm512_broadcast_i32x4" | "_mm512_broadcast_i64x2" => {
+                            Some(kfrc_body::Simd128Op::Broadcast128)
+                        }
+                        _ => None,
+                    };
+                    if let Some(op) = op_512 {
+                        let dest = self.place(*destination)?;
+                        self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                            dest,
+                            Rvalue::SimdWide {
+                                bits: 512,
+                                op,
+                                args: vec![converted[0]],
+                            },
+                        ));
+                        return Ok(Terminator::Goto(cont_bb));
+                    }
+                }
                 if self.cfg_supports_simd_wide(256) && converted.len() == 2 {
                     if matches!(item_name.as_str(), "_mm256_set_m128i" | "_mm256_setr_m128i") {
                         let (lo_arg, hi_arg) = if item_name.as_str() == "_mm256_set_m128i" {

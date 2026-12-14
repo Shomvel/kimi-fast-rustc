@@ -1187,12 +1187,18 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             }
                             kfrc_body::Simd128Op::ZeroExt128To256 => {
                                 out[0..16].copy_from_slice(&ab[0..16]);
-                                out[16..32].fill(0);
+                                out[16..len].fill(0);
+                            }
+                            kfrc_body::Simd128Op::Broadcast128 => {
+                                for off in (0..len).step_by(16) {
+                                    out[off..off + 16].copy_from_slice(&ab[0..16]);
+                                }
                             }
                             kfrc_body::Simd128Op::Extract128(imm) => {
-                                let base = if (imm & 1) == 0 { 0 } else { 16 };
+                                let mask = if *is_512 { 3 } else { 1 };
+                                let base = usize::from(imm & mask) * 16;
                                 out[0..16].copy_from_slice(&ab[base..base + 16]);
-                                out[16..32].fill(0);
+                                out[16..len].fill(0);
                             }
                             kfrc_body::Simd128Op::Insert128(imm) => {
                                 out[0..32].copy_from_slice(&ab[0..32]);
