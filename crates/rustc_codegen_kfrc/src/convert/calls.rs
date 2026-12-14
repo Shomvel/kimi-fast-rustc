@@ -38,6 +38,7 @@ impl<'tcx> Converter<'tcx> {
         instance: Instance<'tcx>,
         extra_args: Option<&'tcx ty::List<ty::Ty<'tcx>>>,
     ) -> Result<Callee, String> {
+        crate::constants::require_direct_linkage(self.tcx, instance.def_id())?;
         if extra_args.is_none() {
             let (symbol, abi, hints) = {
                 let mut cache = self.cache.borrow_mut();

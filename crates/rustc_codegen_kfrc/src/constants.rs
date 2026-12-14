@@ -15,6 +15,19 @@ use rustc_middle::mir::interpret::{
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::def_id::DefId;
 
+/// Weak imports require an extra level of indirection, not a normal address.
+pub(crate) fn require_direct_linkage(tcx: TyCtxt<'_>, id: DefId) -> Result<(), String> {
+    if tcx.is_foreign_item(id)
+        && let Some(linkage) = tcx.codegen_fn_attrs(id).import_linkage
+    {
+        return Err(format!(
+            "unsupported {linkage:?} reference to `{}`",
+            tcx.def_path_str(id)
+        ));
+    }
+    Ok(())
+}
+
 /// The converter supplies the Rust type and materializes pair/aggregate values
 /// in places. This module only translates evaluated storage and provenance.
 pub enum LoweredConstant {
@@ -96,7 +109,10 @@ impl<'tcx> ConstantCx<'tcx> {
                 }
                 self.memory_symbol(alloc_id, builder)?
             }
-            GlobalAlloc::Function { instance } => self.tcx.symbol_name(instance).name.to_owned(),
+            GlobalAlloc::Function { instance } => {
+                require_direct_linkage(self.tcx, instance.def_id())?;
+                self.tcx.symbol_name(instance).name.to_owned()
+            }
             GlobalAlloc::Static(def_id) => {
                 // A TLS address is resolved in the executing thread, never
                 // through a process-wide constant/data relocation. MIR uses
@@ -107,10 +123,47 @@ impl<'tcx> ConstantCx<'tcx> {
                         self.tcx.def_path_str(def_id)
                     ));
                 }
-                self.tcx
-                    .symbol_name(Instance::mono(self.tcx, def_id))
-                    .name
-                    .to_owned()
+                let instance = Instance::mono(self.tcx, def_id);
+                let target = self.tcx.symbol_name(instance).name.to_owned();
+                if let Some(linkage) = self.tcx.codegen_fn_attrs(def_id).import_linkage {
+                    // Like rustc's check_and_apply_linkage, the MIR static names a
+                    // *slot* initialized by the linker, not the imported object.
+                    let env = rustc_middle::ty::TypingEnv::fully_monomorphized();
+                    let ty = instance.ty(self.tcx, env);
+                    if linkage != rustc_hir::attrs::Linkage::ExternalWeak
+                        || !self.emitted_statics.is_empty()
+                        || !self
+                            .tcx
+                            .layout_of(env.as_query_input(ty))
+                            .is_ok_and(|l| l.size.bytes() == 8)
+                    {
+                        return Err(format!(
+                            "unsupported {linkage:?} static import `{target}` in {}",
+                            self.namespace
+                        ));
+                    }
+                    let id = self
+                        .tcx
+                        .stable_crate_id(rustc_hir::def_id::LOCAL_CRATE)
+                        .as_u64();
+                    let slot = format!(".Lkfrc_import_{id:016x}_{target}");
+                    builder.record_weak_extern(target.clone());
+                    builder.add_data_object(DataObject {
+                        symbol: slot.clone(),
+                        binding: DataBinding::Local,
+                        bytes: vec![0; 8].into(),
+                        align: 8,
+                        relocations: vec![DataRelocation {
+                            offset: 0,
+                            target,
+                            addend: 0,
+                        }],
+                        ..DataObject::default()
+                    });
+                    slot
+                } else {
+                    target
+                }
             }
             GlobalAlloc::VTable(ty, dyn_ty) => {
                 let trait_ref = dyn_ty

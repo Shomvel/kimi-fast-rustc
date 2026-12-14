@@ -54,6 +54,7 @@ impl<'tcx> Converter<'tcx> {
             _ => None,
         };
         if let Some(instance) = reified {
+            crate::constants::require_direct_linkage(self.tcx, instance.def_id())?;
             let symbol = self.tcx.symbol_name(instance).name.to_string();
             return Ok(Rvalue::Use(Operand::Constant(self.builder.add_constant(
                 Constant {

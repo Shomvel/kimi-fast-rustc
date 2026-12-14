@@ -36,6 +36,7 @@ mod config;
 mod constants;
 mod convert;
 mod dod_bridge;
+mod emission;
 mod enum_layout;
 mod inmem_lto;
 mod parallel;

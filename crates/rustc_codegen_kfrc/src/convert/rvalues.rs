@@ -115,6 +115,7 @@ impl<'tcx> Converter<'tcx> {
                 Rvalue::Repeat(operand, length)
             }
             mir::Rvalue::ThreadLocalRef(def_id) => {
+                crate::constants::require_direct_linkage(self.tcx, *def_id)?;
                 if !self.tcx.is_thread_local_static(*def_id) {
                     return Err(format!(
                         "ThreadLocalRef does not name a thread-local static: `{}`",

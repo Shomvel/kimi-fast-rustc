@@ -1090,6 +1090,8 @@ pub struct Body {
     pub projections: Vec<Vec<ProjectionElem>>,
     pub constants: Vec<Constant>,
     pub data_objects: Vec<DataObject>,
+    /// Undefined ELF symbols whose addresses can resolve to zero.
+    pub weak_extern_symbols: crate::fx_hash::HashSet<String>,
     pub abi: FunctionAbi,
     pub types: RecordedTypes,
     pub callee_hints: std::collections::BTreeMap<String, CalleeHints>,
@@ -1170,6 +1172,7 @@ impl BodyBuilder {
                 projections: vec![Vec::new()],
                 constants: Vec::new(),
                 data_objects: Vec::new(),
+                weak_extern_symbols: Default::default(),
                 abi,
                 types,
                 callee_hints: std::collections::BTreeMap::new(),
@@ -1223,6 +1226,10 @@ impl BodyBuilder {
         } else {
             self.body.call_heap_allocs.push((block, decl));
         }
+    }
+
+    pub fn record_weak_extern(&mut self, symbol: String) {
+        self.body.weak_extern_symbols.insert(symbol);
     }
 
     pub fn add_data_object(&mut self, object: DataObject) {

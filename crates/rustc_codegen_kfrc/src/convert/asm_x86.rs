@@ -530,11 +530,13 @@ impl<'tcx> Converter<'tcx> {
                     .ok()
                     .flatten()
                     .ok_or_else(|| "terminator \"InlineAsm\" (unresolved SymFn)".to_owned())?;
+                    crate::constants::require_direct_linkage(self.tcx, inst.def_id())?;
                     let name = self.tcx.symbol_name(inst).name.to_string();
                     syms.push(SymOperand { name: name.clone() });
                     OpVal::Text(name)
                 }
                 mir::InlineAsmOperand::SymStatic { def_id } => {
+                    crate::constants::require_direct_linkage(self.tcx, *def_id)?;
                     if self.tcx.is_thread_local_static(*def_id) {
                         return Err("terminator \"InlineAsm\" (TLS sym unsupported)".to_owned());
                     }

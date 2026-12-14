@@ -73,6 +73,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         body.types.clone(),
     );
     func.data_objects = body.data_objects.clone();
+    func.weak_extern_symbols
+        .clone_from(&body.weak_extern_symbols);
     func.container_elem_info = body.container_elem_info;
 
     let usize_ty = func.types.intern_shape(TypeShape::Int {

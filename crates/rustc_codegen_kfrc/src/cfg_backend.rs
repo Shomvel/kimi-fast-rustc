@@ -244,7 +244,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                         // crate-private cross-CGU functions from `Linkage::Internal` to
                         // `Linkage::External + Visibility::Hidden`. Because `kfrc` merges all CGUs
                         // into a unified pipeline (and automatically promotes cross-shard `Local`
-                        // refs to `Weak { hidden: true }` only when emitting >1 ELF shard), restore
+                        // refs to crate-qualified hidden globals when necessary), restore
                         // crate-private functions back to `internal_symbols` + `SymbolBinding::Local`
                         // to unlock GlobalDCE, `WideMultiRegReturn`, `ColdPreserveMost`,
                         // `sole_call_site` inlining, IPCP, and `argfacts`.
@@ -949,6 +949,7 @@ fn finish_cfg_codegen(
         }
     }
 
+    let weak = crate::emission::weak_imports(&pipeline_input.s_irs);
     let pipeline_out = kfrc_cfg::pipeline::run_crate_pipeline(
         pipeline_input,
         Some(&mut all_data),
@@ -1162,17 +1163,12 @@ fn finish_cfg_codegen(
             let chunk_size = surviving_fns.len().div_ceil(num_shards);
             let mut emitted_fn_owner: HashMap<String, usize> =
                 HashMap::with_capacity_and_hasher(surviving_fns.len(), Default::default());
-            let mut emitted_data_owner: HashMap<String, usize> =
-                HashMap::with_capacity_and_hasher(surviving_data.len(), Default::default());
             for (idx, f) in surviving_fns.into_iter().enumerate() {
                 let shard = (idx / chunk_size).min(num_shards - 1);
                 emitted_fn_owner.insert(f.function.symbol.clone(), shard);
                 object_tasks[shard].2.push(f);
             }
-            for obj in surviving_data {
-                emitted_data_owner.insert(obj.symbol.clone(), 0);
-                object_tasks[0].3.push(obj);
-            }
+            object_tasks[0].3 = surviving_data;
             if let Some((expected_main, entry_name, wrapper)) = precomputed_entry {
                 if emitted_fn_owner.contains_key(&entry_name) {
                     return Err(format!(
@@ -1186,105 +1182,14 @@ fn finish_cfg_codegen(
                 emitted_fn_owner.insert(entry_name, target_shard);
                 object_tasks[target_shard].2.push(wrapper);
             }
-            // Promote any `Local` function or `DataObject` referenced from another shard to
-            // `Weak { hidden: true }` so multi-shard linking resolves cross-shard references cleanly.
-            let mut cross_cgu_fns: HashSet<String> = HashSet::default();
-            let mut cross_cgu_data: HashSet<String> = HashSet::default();
-            for (cgu_idx, (_, _, functions, data_objects)) in object_tasks.iter().enumerate() {
-                for f in functions {
-                    for target in f.function.references() {
-                        if let Some(&owner) = emitted_fn_owner.get(target)
-                            && owner != cgu_idx
-                        {
-                            cross_cgu_fns.insert(target.to_owned());
-                        }
-                        if let Some(&owner) = emitted_data_owner.get(target)
-                            && owner != cgu_idx
-                        {
-                            cross_cgu_data.insert(target.to_owned());
-                        }
-                    }
-                }
-                for obj in data_objects {
-                    for r in &obj.relocations {
-                        if let Some(&owner) = emitted_fn_owner.get(&r.target)
-                            && owner != cgu_idx
-                        {
-                            cross_cgu_fns.insert(r.target.clone());
-                        }
-                        if let Some(&owner) = emitted_data_owner.get(&r.target)
-                            && owner != cgu_idx
-                        {
-                            cross_cgu_data.insert(r.target.clone());
-                        }
-                    }
-                }
-            }
-            for (_, _, functions, data_objects) in &mut object_tasks {
-                for f in functions {
-                    if f.binding == SymbolBinding::Local
-                        && cross_cgu_fns.contains(&f.function.symbol)
-                    {
-                        f.binding = SymbolBinding::Weak { hidden: true };
-                    }
-                }
-                for obj in data_objects {
-                    if obj.binding == kfrc_body::DataBinding::Local
-                        && cross_cgu_data.contains(&obj.symbol)
-                    {
-                        obj.binding = kfrc_body::DataBinding::Weak { hidden: true };
-                    }
-                }
-            }
-        }
-
-        fn write_cgu_object(
-            mut functions: Vec<ObjectFunction>,
-            mut data_objects: Vec<kfrc_body::DataObject>,
-            kfrc_ir_payload: Option<&[u8]>,
-        ) -> Result<Vec<u8>, kfrc_object::ObjectError> {
-            let needs_cpu_caps = functions.iter().any(|f| {
-                f.function
-                    .relocations
-                    .iter()
-                    .any(|r| r.target == kfrc_cfg::codegen::runtime::CPU_CAPS_SYMBOL)
-            });
-            let empty_weak = HashSet::default();
-            if needs_cpu_caps
-                && !data_objects
-                    .iter()
-                    .any(|d| d.symbol == kfrc_cfg::codegen::runtime::CPU_CAPS_SYMBOL)
-            {
-                let (init_fn, caps_data) =
-                    kfrc_cfg::codegen::runtime::emit_cpu_caps_runtime_shim();
-                functions.push(ObjectFunction {
-                    function: init_fn,
-                    binding: SymbolBinding::Weak { hidden: true },
-                });
-                data_objects.push(caps_data);
-                kfrc_object::write_object_with_options(
-                    &functions,
-                    &data_objects,
-                    &empty_weak,
-                    &[kfrc_cfg::codegen::runtime::CPU_CAPS_INIT_SYMBOL],
-                    kfrc_ir_payload,
-                )
-            } else {
-                kfrc_object::write_object_with_options(
-                    &functions,
-                    &data_objects,
-                    &empty_weak,
-                    &[],
-                    kfrc_ir_payload,
-                )
-            }
+            crate::emission::resolve_shards(&mut object_tasks, inmem_plan.crate_id)?;
         }
 
         let mut built_modules = Vec::with_capacity(object_tasks.len());
         let embedded_ir_len = embedded_ir_bytes.as_ref().map_or(0, Vec::len);
         if object_tasks.len() == 1 {
             let (name, path, functions, data_objects) = object_tasks.pop().unwrap();
-            let bytes = write_cgu_object(functions, data_objects, embedded_ir_bytes.as_deref())
+            let bytes = crate::emission::write_cgu_object(functions, data_objects, &weak, embedded_ir_bytes.as_deref())
                 .map_err(|error| format!("kfrc-cfg: {error}"))?;
             fs::write(&path, bytes)
                 .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
@@ -1309,8 +1214,8 @@ fn finish_cfg_codegen(
                 })
                 .collect();
             let results =
-                pool.map(shard_tasks, |(name, path, functions, data_objects, ir)| {
-                    let bytes = write_cgu_object(functions, data_objects, ir.as_deref())
+                pool.map(shard_tasks, move |(name, path, functions, data_objects, ir)| {
+                    let bytes = crate::emission::write_cgu_object(functions, data_objects, &weak, ir.as_deref())
                         .map_err(|error| format!("kfrc-cfg: {error}"))?;
                     fs::write(&path, bytes)
                         .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
