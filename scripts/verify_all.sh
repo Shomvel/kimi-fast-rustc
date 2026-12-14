@@ -94,6 +94,7 @@ active_suites=(
     p3-semver
     program-data
     scalar-abi
+    semantic-facts
     static-loads
     storage-representation
     switches

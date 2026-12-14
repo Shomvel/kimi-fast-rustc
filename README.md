@@ -63,6 +63,18 @@ cargo test --workspace
 cd crates/rustc_codegen_kfrc && RUSTC_BOOTSTRAP=1 cargo test --lib
 ```
 
-Real Rust fixtures compare LLVM against `kfrc-cfg`.
+On Linux x86-64, run `bash scripts/verify_all.sh` from the repository root
+for the workspace, backend and native fixtures. To run just the semantic
+regressions used in CI, from `crates/rustc_codegen_kfrc`:
+
+```sh
+RUSTC_BOOTSTRAP=1 cargo build --lib
+tests/semantic-facts/run.sh target/debug/librustc_codegen_kfrc.so "$(mktemp -d)/facts"
+```
+
+The fixture compares stock rustc, `KFRC_OPTIMIZE=0` and optimized kfrc
+using a separately compiled driver. It checks raw slice metadata, memory
+effects, non-returning calls, argument propagation and optional ELF imports.
+
 The root wrapper's explicit LLVM benchmark, tuning and cache administration tools
 remain for baseline experiments. Their results are not semantic-backend results.

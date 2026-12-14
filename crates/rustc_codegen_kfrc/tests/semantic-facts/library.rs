@@ -1,0 +1,89 @@
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
+
+#[no_mangle]
+#[inline(never)]
+pub fn raw_len_mask(p: *const [u64]) -> usize {
+    p.len() & isize::MAX as usize
+}
+
+// Exercise PtrMetadata even when the standard-library len call is not inlined.
+#[no_mangle]
+#[inline(never)]
+pub fn raw_metadata_mask(p: *const [u64]) -> usize {
+    let len: usize = core::intrinsics::ptr_metadata(p);
+    len & isize::MAX as usize
+}
+
+extern "C" {
+    fn my_observer(p: *mut u64) -> u64;
+    fn my_exchange_malloc_observer(p: *mut u64) -> u64;
+}
+
+// The two observers have identical implementations in the separately built driver.
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn ordinary_call(p: *mut u64) -> u64 {
+    let before = *p;
+    my_observer(p);
+    before ^ *p
+}
+
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn substring_call(p: *mut u64) -> u64 {
+    let before = *p;
+    my_exchange_malloc_observer(p);
+    before ^ *p
+}
+
+static mut WRITABLE: u64 = 0;
+
+#[no_mangle]
+#[inline(never)]
+pub unsafe fn static_call(value: u64) -> u64 {
+    // A constant address does not imply that its contents survive a call.
+    WRITABLE = value;
+    my_observer(core::ptr::addr_of_mut!(WRITABLE));
+    WRITABLE
+}
+
+#[inline(never)]
+fn identity(x: u64) -> u64 {
+    x
+}
+
+#[inline(never)]
+#[allow(unnecessary_transmutes)]
+fn relay(x: f64, salt: u64) -> u64 {
+    // Keep a MIR Transmute on one incoming edge of identity, a constant on the other.
+    let bits = unsafe { std::mem::transmute::<f64, u64>(x) };
+    identity(bits) + salt
+}
+
+#[no_mangle]
+#[inline(never)]
+pub fn mixed(x: f64, salt: u64) -> u64 {
+    identity(7) ^ relay(x, salt)
+}
+
+#[inline(never)]
+fn sometimes(spin: bool) -> u64 {
+    if spin {
+        loop {}
+    }
+    7
+}
+
+#[no_mangle]
+#[inline(never)]
+pub fn counted(spin: bool, mut n: u64) -> u64 {
+    let r = sometimes(spin);
+    // Keep the caller on the full optimization path after pre_opt_fast.
+    let mut acc = 0;
+    while n > 0 {
+        acc ^= n;
+        n -= 1;
+    }
+    r ^ acc
+}
