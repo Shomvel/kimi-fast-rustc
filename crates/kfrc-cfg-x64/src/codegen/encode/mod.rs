@@ -20,7 +20,7 @@ use crate::mir::{MFunc, MInst};
 use super::encode_gpr::{emit_mov_rr, emit_nop_padding};
 pub(crate) use super::encode_gpr::phys;
 
-use self::flags::compute_block_flags_live;
+use self::flags::analyze_flow;
 use self::frame::FrameLayout;
 use self::inst::emit_minst;
 
@@ -44,7 +44,7 @@ pub(self) struct EncodeCtx<'a> {
 /// Encode a register-allocated `MFunc` directly into x86-64 bytes + ELF relocations.
 pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     let frame = FrameLayout::analyze(mfunc);
-    let block_flags_live = compute_block_flags_live(mfunc, frame.sw_bb0_insts.as_deref());
+    let (block_flags_live, loop_headers) = analyze_flow(mfunc, frame.sw_bb0_insts.as_deref());
 
     let mut ctx = EncodeCtx {
         mfunc,
@@ -183,7 +183,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             {
                 let respect_slack = align_rounds >= MAX_ALIGN_ROUNDS;
                 align_rounds = align_rounds.saturating_add(1);
-                if let Some(pads) = align::plan(&ctx, fn_align() as usize, respect_slack) {
+                if let Some(pads) = align::plan(&ctx, loop_headers.as_deref(), fn_align() as usize, respect_slack) {
                     padding = Some(pads);
                     continue;
                 }

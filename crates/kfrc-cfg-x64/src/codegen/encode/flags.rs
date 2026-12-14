@@ -35,10 +35,10 @@ pub(super) fn can_compare_byte(insts: &[MInst], i: usize, live: &[bool], lhs: Re
 }
 
 /// Compute per-block, per-instruction EFLAGS liveness (`true` if EFLAGS is live AFTER `inst`).
-pub(super) fn compute_block_flags_live(
+pub(super) fn analyze_flow(
     mfunc: &MFunc,
     sw_bb0_insts: Option<&[MInst]>,
-) -> Vec<Vec<bool>> {
+) -> (Vec<Vec<bool>>, Option<Vec<bool>>) {
     // L32 + L45: Compute exact inter-block backward EFLAGS liveness fixpoint across all
     // physical blocks so `MovImm(0)` (`xor`) and `MovImm(-1)` (`or -1`) NEVER clobber
     // live EFLAGS — even when `post_cfg` tail-merges a shared `SetCc`/`CMov`/`Adc`/`Jcc`
@@ -196,5 +196,22 @@ pub(super) fn compute_block_flags_live(
             flags_live
         })
         .collect();
-    block_flags_live
+    // The liveness fixed point needs only terminal successors: every
+    // Jcc consumes flags. For layout include the internal taken edges
+    // (Jcc; Jmp, switch chains) as well, reusing the same physical CFG.
+    let headers = (mfunc.blocks.iter().any(|b| b.loop_depth != 0)
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_loop_headers"))
+        .then(|| {
+            for (bi, succs) in phys_succs.iter_mut().enumerate() {
+                for inst in block_insts_of(bi).iter().rev().skip(1) {
+                    if let MInst::Jcc { target, .. } = inst
+                        && let Some(&ti) = lbl_to_bi.get(target)
+                    {
+                        succs.push(ti);
+                    }
+                }
+            }
+            super::align::loop_headers(&phys_succs)
+        });
+    (block_flags_live, headers)
 }

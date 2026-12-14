@@ -1123,6 +1123,22 @@ pub struct MBlock {
     pub insts: Vec<MInst>,
 }
 
+impl MBlock {
+    pub(crate) fn falls_through(&self) -> bool {
+        !self.is_diverging
+            && !matches!(
+                self.insts.last(),
+                Some(
+                    MInst::Jmp { .. }
+                        | MInst::Ret { .. }
+                        | MInst::Trap
+                        | MInst::TailCallDirect { .. }
+                        | MInst::JumpTable { .. }
+                )
+            )
+    }
+}
+
 /// Machine-level function ready for tiered register allocation and binary encoding.
 #[derive(Clone, Debug)]
 pub struct MFunc {

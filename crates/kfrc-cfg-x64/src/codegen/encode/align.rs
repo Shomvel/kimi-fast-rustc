@@ -5,8 +5,37 @@
 use super::{EncodeCtx, MInst};
 use kfrc_body::fx_hash::HashMap;
 
+/// A backward branch in physical layout may just rejoin a diamond in
+/// the loop body. Pad only targets of DFS backedges: the source must
+/// reach an ancestor on its current path, not a completed sibling.
+pub(super) fn loop_headers(succs: &[Vec<usize>]) -> Vec<bool> {
+    let mut headers = vec![false; succs.len()];
+    let mut entered = vec![false; succs.len()];
+    let mut active = vec![false; succs.len()];
+    let mut stack = vec![(0, 0)];
+    entered[0] = true;
+    active[0] = true;
+    while let Some((block, next)) = stack.last_mut() {
+        let Some(&target) = succs[*block].get(*next) else {
+            active[*block] = false;
+            stack.pop();
+            continue;
+        };
+        *next += 1;
+        if active[target] {
+            headers[target] = true;
+        } else if !entered[target] {
+            entered[target] = true;
+            active[target] = true;
+            stack.push((target, 0));
+        }
+    }
+    headers
+}
+
 pub(super) fn plan(
     ctx: &EncodeCtx<'_>,
+    headers: Option<&[bool]>,
     max_align: usize,
     respect_rel8_slack: bool,
 ) -> Option<Vec<u8>> {
@@ -27,12 +56,25 @@ pub(super) fn plan(
         .collect();
     let offsets: Vec<_> = blocks.iter().map(|b| ctx.label_offsets[&b.label]).collect();
     let mut ends = vec![0usize; blocks.len()];
+    let align_latch = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_align_latch");
     for &(at, label, _, long) in &ctx.fixups {
         let Some(&i) = indices.get(&label) else {
             continue;
         };
         if i == 0 || offsets[i] > at || blocks[i].is_cold || blocks[i].loop_depth == 0 {
             continue;
+        }
+        if let Some(h) = headers
+            && !h[i]
+        {
+            // A rotated loop may enter at the test, then jump back to an
+            // increment immediately before it. Align that repeated entry
+            // when its padding cannot execute on the fallthrough path.
+            let rotated = align_latch && !blocks[i - 1].falls_through()
+                && blocks[i].falls_through() && h.get(i + 1) == Some(&true);
+            if !rotated {
+                continue;
+            }
         }
         let src = offsets.partition_point(|&off| off <= at) - 1;
         if !blocks[src].is_cold && blocks[src].loop_depth >= blocks[i].loop_depth {
@@ -78,7 +120,28 @@ pub(super) fn plan(
     let fuse_align = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
     let mut pads = vec![0; blocks.len()];
     let mut added = 0;
-    for (i, off, size, limit) in headers {
+    let move_padding = !respect_rel8_slack
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_skip_padding");
+    let bound_padding = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_bound_padding");
+    let mut previous_header = None;
+    for (i, off, size, mut limit) in headers {
+        // A fallthrough preheader otherwise executes all padding on entry.
+        // If it is itself entered only by branches, put the NOPs before its
+        // label. Do not move a prior header, split co-located labels, or
+        // change the insertion point during the rel8-slack fallback.
+        let mut place = i;
+        if i > 0 && blocks[i - 1].falls_through() {
+            if move_padding && i >= 2 && !blocks[i - 2].falls_through()
+                && previous_header != Some(i - 1) && offsets[i - 2] != offsets[i - 1]
+            {
+                place -= 1;
+            } else if bound_padding && blocks[i - 1].loop_depth > 0 {
+                // An outer loop repeatedly pays for this inner-loop entry.
+                // The encoder emits up to nine bytes in a single NOP.
+                limit = limit.min(9);
+            }
+        }
+        previous_header = Some(i);
         let target = if size <= 32 { 32 } else { 16 };
         let header_lbl = blocks[i].label;
         // Collect macro-fused `cmp/test + jcc` backedge spans belonging to this loop.
@@ -109,7 +172,7 @@ pub(super) fn plan(
                         pad += 16;
                     }
                 }
-                pads[i] = pad as u8;
+                pads[place] = pad as u8;
                 added += pad;
                 break;
             }

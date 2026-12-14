@@ -188,6 +188,40 @@ fn loop_padding_relaxes_tight_short_branch_to_align_hot_loop() {
 }
 
 #[test]
+fn preheader_branch_skips_padding_and_preserves_loop_alignment() {
+    let blocks = vec![
+        bb(0, 0, vec![j(1)]),
+        bb(1, 0, vec![mov(PReg::Rax, 0x12345678)]),
+        bb(2, 1, vec![cmp(), je(2)]),
+        bb(3, 0, vec![ret()]),
+    ];
+    let bytes = crate::encode::encode_x86_64(&machine(blocks)).bytes;
+    let entry = 2 + usize::from(bytes[1]);
+    assert_eq!(&bytes[entry..entry + 5], &[0xb8, 0x78, 0x56, 0x34, 0x12]);
+    assert_eq!(entry + 5, 32);
+}
+
+#[test]
+fn backward_join_inside_loop_does_not_get_header_padding() {
+    // Both arms feed block 2. The layout puts 3 after 2 so its jump goes
+    // backwards, but the only cycle goes through block 1.
+    let blocks = vec![
+        bb(0, 0, vec![j(1)]),
+        bb(1, 1, vec![cmp(), je(3), j(2)]),
+        bb(2, 1, vec![mov(PReg::Rax, 0x12345678), j(1)]),
+        bb(3, 1, vec![mov(PReg::Rax, 0x76543210), j(2)]),
+    ];
+    let bytes = crate::encode::encode_x86_64(&machine(blocks)).bytes;
+    let join = bytes.windows(5)
+        .position(|x| x == [0xb8, 0x78, 0x56, 0x34, 0x12])
+        .unwrap();
+    assert_eq!(&bytes[join - 2..join], &[0xeb, 0x00]);
+    let header = join + 7 - usize::from(bytes[join + 6].wrapping_neg());
+    assert_eq!(header % 16, 0);
+    assert!(join - header < 16);
+}
+
+#[test]
 fn edge_hoist_preserves_cmp_jcc_macro_fusion() {
     // When `cmp` does not read hoisted `dest`, hoisted copy lands BEFORE `cmp`,
     // keeping `cmp + jcc` adjacent for macro-fusion.

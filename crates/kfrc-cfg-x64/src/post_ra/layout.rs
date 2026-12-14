@@ -4,20 +4,6 @@ use kfrc_body::fx_hash::HashMap;
 
 use crate::mir::{CondCode, MBlock, MInst};
 
-fn falls_through(b: &MBlock) -> bool {
-    !b.is_diverging
-        && !matches!(
-            b.insts.last(),
-            Some(
-                MInst::Jmp { .. }
-                    | MInst::Ret { .. }
-                    | MInst::Trap
-                    | MInst::TailCallDirect { .. }
-                    | MInst::JumpTable { .. }
-            )
-        )
-}
-
 // If no lanes matched, a vector scan often just advances to its next chunk.
 // Keep this common outer-loop edge adjacent rather than falling through into
 // a nested loop that verifies candidate lanes.
@@ -87,7 +73,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
                 MInst::Jmp { target: otherwise },
             ] => options = [labels.get(otherwise).copied(), labels.get(taken).copied()],
             [.., MInst::Jmp { target }] => options[0] = labels.get(target).copied(),
-            _ if falls_through(&blocks[i]) => {
+            _ if blocks[i].falls_through() => {
                 options[0] = (i + 1 < n).then_some(i + 1);
                 if let Some(MInst::Jcc { target, .. }) = insts.last() {
                     options[1] = labels.get(target).copied();
@@ -174,7 +160,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
     // Preserve every implicit edge broken by placement. The ordinary final
     // branch fold can now invert Jcc/Jmp pairs against the new successor.
     for (at, &i) in order.iter().enumerate() {
-        if falls_through(&blocks[i]) && i + 1 < n && order.get(at + 1) != Some(&(i + 1)) {
+        if blocks[i].falls_through() && i + 1 < n && order.get(at + 1) != Some(&(i + 1)) {
             let target = blocks[i + 1].label;
             blocks[i].insts.push(MInst::Jmp { target });
         }
