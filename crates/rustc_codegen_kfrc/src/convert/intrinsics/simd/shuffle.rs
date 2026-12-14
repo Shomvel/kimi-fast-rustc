@@ -401,6 +401,23 @@ impl<'tcx> Converter<'tcx> {
                 {
                     let chunk_idx = (byte_off / 16) as usize;
                     if chunk_idx < chunks_in {
+                        // A whole 128-bit lane can be read from the original
+                        // register. Keep the source width for ISA checks and
+                        // register allocation; only the result is narrow.
+                        let bits = (chunks_in * 128) as u16;
+                        if self.cfg_supports_simd_wide(bits)
+                            && !kfrc_cfg::PassEnv::get().is_disabled("simd_lane_view")
+                        {
+                            self.builder.push_statement(StatementKind::Assign(
+                                destination,
+                                Rvalue::SimdWide {
+                                    bits,
+                                    op: kfrc_body::Simd128Op::Extract128(chunk_idx as u8),
+                                    args: vec![src_arg],
+                                },
+                            ));
+                            return Ok(());
+                        }
                         let chunks = self.simd_read_chunks_128(src_arg, input, chunks_in);
                         return self.simd_write_chunks_128(destination, result, &[chunks[chunk_idx]]);
                     }

@@ -38,7 +38,26 @@ fn check(a: &[u8], b: &[u8], width: usize) {
     assert_eq!(result, expected);
 }
 
+fn check_views(src: &[u8], width: usize) {
+    let mut out = [0xa5; 134];
+    let mut expected = out;
+    let dst = out[1..].as_mut_ptr();
+    unsafe {
+        if width == 64 {
+            packed::views_512(src.as_ptr(), dst);
+        } else {
+            packed::views_256(src.as_ptr(), dst);
+        }
+    }
+    for i in 0..width / 16 {
+        expected[1 + i * 17..17 + i * 17].copy_from_slice(&src[i * 16..(i + 1) * 16]);
+    }
+    expected[69..69 + width].copy_from_slice(&src[..width]);
+    assert_eq!(out, expected);
+}
+
 fn main() {
+    let avx512f = std::is_x86_feature_detected!("avx512f");
     let avx2 = std::is_x86_feature_detected!("avx2");
     let mut seed = 0xcafe1234u32;
     let special = [0, 1, 127, 128, 254, 255];
@@ -56,7 +75,11 @@ fn main() {
         check(a, b, 16);
         if avx2 {
             check(a, b, 32);
+            check_views(&input[1..], 32);
+        }
+        if avx512f {
+            check_views(&input[1..], 64);
         }
     }
-    println!("4096 cases: SSE2, AVX2={avx2}");
+    println!("4096 cases: SSE2, AVX2={avx2}, AVX512F={avx512f}");
 }

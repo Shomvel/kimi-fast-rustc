@@ -213,6 +213,46 @@ impl<'tcx> Converter<'tcx> {
                 && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
                 && self.tcx.def_path_str(instance.def_id()).contains("arch::")
             {
+                // The 256-bit stdarch wrapper itself only requires AVX.
+                // A caller with AVX2 can select the lane before inlining it.
+                let view_bits = match item_name.as_str() {
+                    "_mm256_castsi256_si128"
+                    | "_mm256_castps256_ps128"
+                    | "_mm256_castpd256_pd128" => 256,
+                    "_mm512_castsi512_si128"
+                    | "_mm512_castps512_ps128"
+                    | "_mm512_castpd512_pd128" => 512,
+                    _ => 0,
+                };
+                if view_bits != 0
+                    && self.cfg_supports_simd_wide(view_bits)
+                    && !kfrc_cfg::PassEnv::get().is_disabled("simd_lane_view")
+                    && self
+                        .tcx
+                        .lang_items()
+                        .sized_trait()
+                        .is_some_and(|t| t.krate == instance.def_id().krate)
+                    && let [src] = converted.as_slice()
+                    && let [input] = fn_sig.inputs()
+                    && self
+                        .simd_type_any(*input)
+                        .is_ok_and(|t| t.lanes * t.bits == u64::from(view_bits))
+                    && self
+                        .simd_type_any(fn_sig.output())
+                        .is_ok_and(|t| t.lanes * t.bits == 128)
+                {
+                    let dest = self.place(*destination)?;
+                    self.builder
+                        .push_statement(kfrc_body::StatementKind::Assign(
+                            dest,
+                            Rvalue::SimdWide {
+                                bits: view_bits,
+                                op: kfrc_body::Simd128Op::Extract128(0),
+                                args: vec![*src],
+                            },
+                        ));
+                    return Ok(Terminator::Goto(cont_bb));
+                }
                 // stdarch implements unsigned high multiply by widening each
                 // u16 lane to u32, multiplying, shifting, then truncating. Keep
                 // the native width: a 256-bit input otherwise creates 512-bit

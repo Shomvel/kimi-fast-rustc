@@ -524,6 +524,13 @@ pub(super) fn emit_simd_wide_xmm(
     bitmask_dst: Option<PReg>,
     tmp: Option<u8>,
 ) {
+    // Extracting the low lane is a register view. A coalesced view
+    // needs no write at all; an explicit widening still clears the high bits.
+    if op == Simd128Op::Extract128(0) && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_lane_view")
+    {
+        emit_movdqa_rr(bytes, true, dst, lhs);
+        return;
+    }
     if is_512 {
         let mut emit_512 = |mmm: u8, pp: u8, w: u8, opcode: u8| {
             if let Some(mem) = rhs_mem {
