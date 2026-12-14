@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use kfrc_body::fx_hash::{FxHasher, HashMap};
 use kfrc_body::{PassMode, TyId, TypeOracle};
 
-use crate::ir::{Function, Opcode, Terminator, ValueFact};
+use crate::ir::{ConstData, Function, Opcode, Terminator, ValueFact, ValueId};
 
 /// Hot/cold compilation tier (inspired by TPDE & `forge` `FuncFlags`, Issue #24 P0.5).
 ///
@@ -788,7 +788,7 @@ impl FunctionSummary {
                 let rf = if ret_is_float {
                     ValueFact::Unknown
                 } else {
-                    func.fact(rv)
+                    extract_block_return_fact(func, block, rv)
                 };
                 ret_fact = Some(match ret_fact {
                     None => rf,
@@ -1165,6 +1165,104 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     })
 }
 
+fn resolve_return_value(func: &Function, block: &crate::ir::BlockData, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        if !v.is_valid() || v.index() >= func.num_insts() {
+            break;
+        }
+        let rec = func.inst(v);
+        if rec.op == Opcode::Copy {
+            v = ValueId(rec.a);
+            continue;
+        }
+        // Trace 1-hop same-block `Store(SlotAddr(sid), sv) -> Load(SlotAddr(sid))` when no
+        // intervening memory write or call occurs between the store and load (common for
+        // un-promoted MIR `_0 = Result::Ok(())` return slots prior to SROA).
+        if rec.op == Opcode::Load && rec.aux == 0 {
+            let ptr = ValueId(rec.a);
+            if ptr.is_valid()
+                && ptr.index() < func.num_insts()
+                && func.inst(ptr).op == Opcode::SlotAddr
+            {
+                let sid = func.inst(ptr).aux;
+                if let Some(load_pos) = block.insts.iter().rposition(|&iv| iv == v) {
+                    let mut found = None;
+                    for &prev in block.insts[..load_pos].iter().rev() {
+                        let prec = func.inst(prev);
+                        if prec.is_dead() {
+                            continue;
+                        }
+                        if prec.op == Opcode::Store && prec.aux == 0 {
+                            let sp = ValueId(prec.a);
+                            if sp.is_valid()
+                                && sp.index() < func.num_insts()
+                                && func.inst(sp).op == Opcode::SlotAddr
+                                && func.inst(sp).aux == sid
+                            {
+                                let sv = ValueId(prec.b);
+                                if func.ty(sv) == func.ty(v) {
+                                    found = Some(sv);
+                                }
+                                break;
+                            }
+                        }
+                        if matches!(
+                            prec.op,
+                            Opcode::Store
+                                | Opcode::CopyBytes
+                                | Opcode::Call
+                                | Opcode::CallIndirect
+                                | Opcode::InlineAsm
+                                | Opcode::HeapFree
+                        ) {
+                            break;
+                        }
+                    }
+                    if let Some(sv) = found {
+                        v = sv;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    v
+}
+
+fn extract_block_return_fact(func: &Function, block: &crate::ir::BlockData, rv: ValueId) -> ValueFact {
+    let f_direct = func.fact(rv);
+    if f_direct != ValueFact::Unknown {
+        return f_direct;
+    }
+    let resolved = resolve_return_value(func, block, rv);
+    let f_res = func.fact(resolved);
+    if f_res != ValueFact::Unknown {
+        return f_res;
+    }
+    if !resolved.is_valid() || resolved.index() >= func.num_insts() {
+        return ValueFact::Unknown;
+    }
+    let rec = func.inst(resolved);
+    match rec.op {
+        Opcode::MakeVariant => ValueFact::KnownVariant(rec.aux),
+        Opcode::Const => {
+            if let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
+                && *c <= u128::from(u64::MAX)
+                && !matches!(
+                    func.types.shape(func.ty(resolved)),
+                    kfrc_body::TypeShape::Float { .. }
+                )
+            {
+                ValueFact::Const(*c as u64)
+            } else {
+                ValueFact::Unknown
+            }
+        }
+        _ => ValueFact::Unknown,
+    }
+}
+
 fn join_return_facts(a: ValueFact, b: ValueFact) -> ValueFact {
     if a == b {
         return a;
@@ -1343,6 +1441,111 @@ pub fn compute_module_fnattrs(
         }
     }
 
+    // Interprocedural tail-return `return_fact` propagation (`ipa_return_fact`):
+    // propagates proven single-variant / constant return facts (e.g. `<Vec<u8> as Write>::write_all`
+    // -> `<&mut Vec<u8> as Write>::write_all` -> `Formatter::write_*` all unconditionally returning
+    // `Ok(())`) so callers fold dead `Err` branches and price infallible wrappers accurately.
+    let mut prop_ret_facts: Vec<ValueFact> = syms
+        .iter()
+        .map(|s| summaries.get(s).map_or(ValueFact::Unknown, |sum| sum.return_fact))
+        .collect();
+    if !crate::PassEnv::get().is_disabled("ipa_return_fact") {
+        #[derive(Clone, Copy)]
+        enum RetSource {
+            Fixed(ValueFact),
+            FromCall(usize),
+        }
+        let mut ret_sources: Vec<Option<Vec<RetSource>>> = vec![None; n];
+        for (i, sym) in syms.iter().enumerate() {
+            if prop_ret_facts[i] != ValueFact::Unknown {
+                continue;
+            }
+            let func = &irs[sym];
+            if matches!(
+                func.types.shape(func.return_ty),
+                kfrc_body::TypeShape::Float { .. }
+            ) {
+                continue;
+            }
+            let mut srcs = Vec::new();
+            let mut ok = true;
+            let mut has_call_dep = false;
+            for block in &func.blocks {
+                match block.term {
+                    Terminator::Return(Some(rv)) => {
+                        let local_f = extract_block_return_fact(func, block, rv);
+                        if local_f != ValueFact::Unknown {
+                            srcs.push(RetSource::Fixed(local_f));
+                            continue;
+                        }
+                        let resolved = resolve_return_value(func, block, rv);
+                        let rec = func.inst(resolved);
+                        if rec.op == Opcode::Call
+                            && func.ty(resolved) == func.return_ty
+                            && let Some(cdecl) = func.callees.get(rec.aux as usize)
+                            && let Some(&ci) = sym_to_idx.get(cdecl.symbol.as_str())
+                            && let Some(cfunc) = irs.get(&syms[ci])
+                            && cfunc.abi.ret == func.abi.ret
+                            && cfunc.types.size_align(cfunc.return_ty)
+                                == func.types.size_align(func.return_ty)
+                        {
+                            srcs.push(RetSource::FromCall(ci));
+                            has_call_dep = true;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Terminator::Return(None) => {
+                        ok = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if ok && has_call_dep && !srcs.is_empty() {
+                ret_sources[i] = Some(srcs);
+            }
+        }
+        for _ in 0..16 {
+            let mut rchanged = false;
+            for i in 0..n {
+                let Some(srcs) = &ret_sources[i] else {
+                    continue;
+                };
+                if prop_ret_facts[i] != ValueFact::Unknown {
+                    continue;
+                }
+                let mut acc: Option<ValueFact> = None;
+                let mut all_ready = true;
+                for s in srcs {
+                    let f = match *s {
+                        RetSource::Fixed(vf) => vf,
+                        RetSource::FromCall(ci) => prop_ret_facts[ci],
+                    };
+                    if f == ValueFact::Unknown {
+                        all_ready = false;
+                        break;
+                    }
+                    acc = Some(match acc {
+                        None => f,
+                        Some(prev) => join_return_facts(prev, f),
+                    });
+                }
+                if all_ready
+                    && let Some(joined) = acc
+                    && joined != ValueFact::Unknown
+                {
+                    prop_ret_facts[i] = joined;
+                    rchanged = true;
+                }
+            }
+            if !rchanged {
+                break;
+            }
+        }
+    }
+
     for (i, l) in locals.iter().enumerate() {
         if let Some(sum) = summaries.get_mut(&l.symbol) {
             let mut updated = false;
@@ -1356,6 +1559,10 @@ pub fn compute_module_fnattrs(
             }
             if sum.nocapture_mask != nocapture[i] {
                 sum.nocapture_mask = nocapture[i];
+                updated = true;
+            }
+            if sum.return_fact == ValueFact::Unknown && prop_ret_facts[i] != ValueFact::Unknown {
+                sum.return_fact = prop_ret_facts[i];
                 updated = true;
             }
             if updated {
