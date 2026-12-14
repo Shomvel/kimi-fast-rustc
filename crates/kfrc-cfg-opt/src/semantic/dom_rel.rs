@@ -1266,7 +1266,8 @@ impl<'a> SemanticQuery<'a> {
                                 Some(false)
                             } else if rel.is_some_and(|r| {
                                 r.lt_u.contains(&(lhs, rhs)) || r.lt_u.contains(&(cl, cr))
-                            }) {
+                            }) || self.provably_lt_u_mulhi(lhs, rhs, at_block, Some(bits))
+                            {
                                 Some(true)
                             } else {
                                 None
@@ -1276,6 +1277,8 @@ impl<'a> SemanticQuery<'a> {
                             if u_in_width && fa.umax <= fb.umin {
                                 Some(true)
                             } else if u_in_width && fa.umin > fb.umax {
+                                Some(false)
+                            } else if self.provably_lt_u_mulhi(rhs, lhs, at_block, Some(bits)) {
                                 Some(false)
                             } else {
                                 None
@@ -1288,7 +1291,8 @@ impl<'a> SemanticQuery<'a> {
                                 Some(false)
                             } else if rel.is_some_and(|r| {
                                 r.lt_u.contains(&(rhs, lhs)) || r.lt_u.contains(&(cr, cl))
-                            }) {
+                            }) || self.provably_lt_u_mulhi(rhs, lhs, at_block, Some(bits))
+                            {
                                 Some(true)
                             } else {
                                 None
@@ -1298,6 +1302,8 @@ impl<'a> SemanticQuery<'a> {
                             if u_in_width && fa.umin >= fb.umax {
                                 Some(true)
                             } else if u_in_width && fa.umax < fb.umin {
+                                Some(false)
+                            } else if self.provably_lt_u_mulhi(lhs, rhs, at_block, Some(bits)) {
                                 Some(false)
                             } else {
                                 None
@@ -1423,6 +1429,234 @@ impl<'a> SemanticQuery<'a> {
                     }
                 }
             }
+        }
+        if self.provably_lt_u_mulhi(idx, len, Some(at_block), None) {
+            return true;
+        }
+        false
+    }
+
+    /// Wave 21 (`sem_mulhi_lt`): prove `((zext(x) * zext(b)) >> N) as uN <u len` (Lemire's
+    /// fast bounded-random reduction `mulhi_u(x, b) < b <= len`).
+    ///
+    /// Soundness: for unsigned `x, b` of width `N` (`32` or `64`), widening zero-extended
+    /// multiplication into `2N` bits cannot overflow (`(2^N - 1)^2 < 2^{2N}`). Thus
+    /// `floor(x * b / 2^N) == 0` when `b == 0` and `floor(x * b / 2^N) <= b - 1 < b` when
+    /// `b >= 1`. Therefore `mulhi_u(x, b) <u len` whenever:
+    ///   - `b <u len` (holds even if `b == 0`, since `0 = b <u len`), OR
+    ///   - `b == len` and `len >= 1`, OR
+    ///   - `b == i + 1` (wrapping or unchecked) and `i <u len` (since `i <u len <= uN::MAX`
+    ///     guarantees `1 <= i + 1 <= len` without wrap).
+    fn provably_lt_u_mulhi(
+        &self,
+        idx: ValueId,
+        len: ValueId,
+        at_block: Option<BlockId>,
+        cmp_bits: Option<u8>,
+    ) -> bool {
+        if kfrc_cfg_ir::PassEnv::get().is_disabled("sem_mulhi_lt") {
+            return false;
+        }
+        let n_insts = self.func.num_insts();
+        let unwrap_copy = |mut v: ValueId| -> ValueId {
+            for _ in 0..4 {
+                if !v.is_valid() || v.index() >= n_insts {
+                    break;
+                }
+                let r = self.func.inst(v);
+                if r.is_dead() {
+                    break;
+                }
+                if r.op == Opcode::Copy {
+                    v = ValueId(r.a);
+                } else {
+                    break;
+                }
+            }
+            v
+        };
+        let idx = unwrap_copy(idx);
+        if !idx.is_valid() || idx.index() >= n_insts {
+            return false;
+        }
+        let Some((idx_bits, false)) = self.func.scalar_int_info(self.func.ty(idx)) else {
+            return false;
+        };
+        if !matches!(idx_bits, 32 | 64) || cmp_bits.is_some_and(|b| b != idx_bits) {
+            return false;
+        }
+        let wide_bits = idx_bits * 2;
+        let irec = self.func.inst(idx);
+        if irec.is_dead()
+            || irec.op != Opcode::Cast
+            || decode_cast(irec.aux) != CastKind::IntToInt
+        {
+            return false;
+        }
+        let shr_v = unwrap_copy(ValueId(irec.a));
+        if !shr_v.is_valid() || shr_v.index() >= n_insts {
+            return false;
+        }
+        let srec = self.func.inst(shr_v);
+        if srec.is_dead()
+            || srec.op != Opcode::BinOp
+            || srec.is_signed()
+            || !matches!(decode_binop(srec.aux), BinaryOp::Shr | BinaryOp::ShrUnchecked)
+            || const_u64_with_vals(self.func, self.vals, ValueId(srec.b))
+                != Some(u64::from(idx_bits))
+        {
+            return false;
+        }
+        let mul_root = unwrap_copy(ValueId(srec.a));
+        let factor_bounded_by_len = |b: ValueId| -> bool {
+            let b = unwrap_copy(b);
+            if !b.is_valid() || b.index() >= n_insts {
+                return false;
+            }
+            let fb = self.val_facts(b, at_block);
+            let fl = self.val_facts(len, at_block);
+            let rel = self.rel_at(at_block);
+            let cb = rel.map_or(b, |r| r.canonical_var(self.func, b));
+            let cl = rel.map_or(len, |r| r.canonical_var(self.func, len));
+            // (1) `b <u len`
+            if fb.umax < fl.umin
+                || rel.is_some_and(|r| r.lt_u.contains(&(b, len)) || r.lt_u.contains(&(cb, cl)))
+            {
+                return true;
+            }
+            // (2) `b == len` and `len >= 1`
+            if b == len || cb == cl {
+                let len_nonzero = fl.umin >= 1
+                    || rel.is_some_and(|r| {
+                        r.u_ge_const
+                            .iter()
+                            .any(|&(lv, k)| (lv == len || lv == cl) && k >= 1)
+                            || r.lt_u.iter().any(|&(_, lr)| lr == len || lr == cl)
+                    });
+                if len_nonzero {
+                    return true;
+                }
+            }
+            // (3) `b == i + 1` (Add / AddUnchecked) where `i <u len`
+            let brec = self.func.inst(b);
+            if !brec.is_dead()
+                && brec.op == Opcode::BinOp
+                && matches!(
+                    decode_binop(brec.aux),
+                    BinaryOp::Add | BinaryOp::AddUnchecked
+                )
+            {
+                for (lhs_a, rhs_a) in [
+                    (ValueId(brec.a), ValueId(brec.b)),
+                    (ValueId(brec.b), ValueId(brec.a)),
+                ] {
+                    if const_u64_with_vals(self.func, self.vals, rhs_a) == Some(1) {
+                        let i = unwrap_copy(lhs_a);
+                        let fi = self.val_facts(i, at_block);
+                        let ci = rel.map_or(i, |r| r.canonical_var(self.func, i));
+                        if fi.umax < fl.umin
+                            || rel.is_some_and(|r| {
+                                r.lt_u.contains(&(i, len)) || r.lt_u.contains(&(ci, cl))
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let zext_u_operand = |v: ValueId| -> Option<ValueId> {
+            let v = unwrap_copy(v);
+            if !v.is_valid() || v.index() >= n_insts {
+                return None;
+            }
+            let r = self.func.inst(v);
+            if r.is_dead() || r.op != Opcode::Cast || decode_cast(r.aux) != CastKind::IntToInt {
+                return None;
+            }
+            let src = unwrap_copy(ValueId(r.a));
+            let (src_bits, false) = self.func.scalar_int_info(self.func.ty(src))? else {
+                return None;
+            };
+            (src_bits <= idx_bits).then_some(src)
+        };
+        let mul_is_bounded = |mv: ValueId| -> bool {
+            let mv = unwrap_copy(mv);
+            if !mv.is_valid() || mv.index() >= n_insts {
+                return false;
+            }
+            let mrec = self.func.inst(mv);
+            if mrec.is_dead()
+                || mrec.op != Opcode::BinOp
+                || decode_binop(mrec.aux) != BinaryOp::Mul
+            {
+                return false;
+            }
+            let Some((mbits, _)) = self.func.scalar_int_info(self.func.ty(mv)) else {
+                return false;
+            };
+            if mbits != wide_bits {
+                return false;
+            }
+            let (Some(fa), Some(fb)) = (
+                zext_u_operand(ValueId(mrec.a)),
+                zext_u_operand(ValueId(mrec.b)),
+            ) else {
+                return false;
+            };
+            factor_bounded_by_len(fa) || factor_bounded_by_len(fb)
+        };
+        if mul_is_bounded(mul_root) {
+            return true;
+        }
+        // Handle 1-2 level BlockParam phis from rejection-sampling loops (e.g. `fastrand::Rng::usize`):
+        // every incoming non-self value must itself be a bounded widening `mul`.
+        if mul_root.is_valid()
+            && mul_root.index() < n_insts
+            && self.func.inst(mul_root).op == Opcode::BlockParam
+            && self.func.blocks.len() <= 128
+        {
+            let mut work = vec![mul_root];
+            let mut seen = vec![mul_root];
+            let mut checked_any_mul = false;
+            while let Some(cur) = work.pop() {
+                if seen.len() > 8 {
+                    return false;
+                }
+                let crec = self.func.inst(cur);
+                if crec.op == Opcode::BlockParam {
+                    let target_bb = BlockId(crec.a);
+                    let param_idx = crec.aux as usize;
+                    let mut incoming_count = 0usize;
+                    let mut bad = false;
+                    for blk in &self.func.blocks {
+                        blk.term.for_each_target(|t| {
+                            if t.block == target_bb {
+                                incoming_count += 1;
+                                let args = self.func.edge_arg_slice(t.args);
+                                if let Some(&arg) = args.get(param_idx) {
+                                    let arg = unwrap_copy(arg);
+                                    if !seen.contains(&arg) {
+                                        seen.push(arg);
+                                        work.push(arg);
+                                    }
+                                } else {
+                                    bad = true;
+                                }
+                            }
+                        });
+                    }
+                    if bad || incoming_count == 0 {
+                        return false;
+                    }
+                } else if mul_is_bounded(cur) {
+                    checked_any_mul = true;
+                } else {
+                    return false;
+                }
+            }
+            return checked_any_mul;
         }
         false
     }

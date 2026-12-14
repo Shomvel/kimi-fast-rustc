@@ -46,7 +46,12 @@ pub(super) fn run_sret_call_slot_elision(func: &mut Function, stats: &mut Memcpy
         return false;
     }
     let mut any_changed = false;
-    for _round in 0..4 {
+    let max_rounds = if kfrc_cfg_ir::PassEnv::get().is_disabled("sret_multi_arm") {
+        4
+    } else {
+        16
+    };
+    for _round in 0..max_rounds {
         if !run_one_round(func, stats) {
             break;
         }
@@ -229,6 +234,8 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
                 }
                 Opcode::StorageDead => {}
                 Opcode::Call => {
+                    let enable_multi_arm =
+                        !kfrc_cfg_ir::PassEnv::get().is_disabled("sret_multi_arm");
                     let args = func.extra_slice(rec.a, rec.b);
                     let is_sret_call = matches!(
                         func.types.shape(func.ty(v)),
@@ -239,13 +246,22 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
                         if !op.is_valid() || op.index() >= n_insts {
                             continue;
                         }
-                        if val_sret_off[op.index()].is_some() {
+                        if !(enable_multi_arm && ai == 0 && is_sret_call)
+                            && val_sret_off[op.index()].is_some()
+                        {
                             sret_escaped = true;
                         }
                         if let Some((sid, off)) = val_slot[op.index()] {
                             let su = &mut slot_uses[sid.index()];
                             if ai == 0 && is_sret_call && off == 0 && su.sret_call.is_none() {
                                 su.sret_call = Some((bb, ii, v));
+                            } else if enable_multi_arm && ai == 0 && is_sret_call {
+                                // Wave 21 (`sret_multi_arm`): write-only `sret` out-param on
+                                // another arm does not escape or read the destination slot; keep
+                                // `other_use = true` so this slot is not itself treated as a
+                                // single-call temp, without blocking sibling arms from eliding
+                                // into it.
+                                su.other_use = true;
                             } else {
                                 su.other_use = true;
                                 su.escapes.push((bb, ii));

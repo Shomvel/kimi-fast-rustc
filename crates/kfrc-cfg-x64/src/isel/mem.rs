@@ -409,7 +409,11 @@ impl<'a> IselCtx<'a> {
             if total == 0 {
                 return;
             }
-            if kfrc_cfg_ir::target_features::inline_fixed_copy(total, self.cur_block_is_cold) {
+            if kfrc_cfg_ir::target_features::inline_fixed_copy_for_features(
+                total,
+                self.cur_block_is_cold,
+                &self.func.target_features,
+            ) {
                 let has_simd = self.has_simd;
                 let allows_avx2 = self
                     .func
@@ -464,11 +468,46 @@ impl<'a> IselCtx<'a> {
                     && self.ptr_is_narrow_written_slot(src_id);
                 let allow_rodata_xmm = !kfrc_cfg_ir::PassEnv::get().is_disabled("rodata_copy_xmm");
                 let src_rodata = allow_rodata_xmm && self.rodata_src_key(src_id, 0).is_some();
+                let allow_wide_copy = !kfrc_cfg_ir::PassEnv::get().is_disabled("inline_fixed_copy_wide");
                 if !src_narrow_written
                     && (total >= 48
                         || (total >= 32 && (!is_slot_copy || src_rodata))
                         || (total >= 16 && src_rodata))
                 {
+                    if allow_wide_copy && allows_avx512f && !src_rodata {
+                        while rem >= 64 {
+                            let tmp_z = self.alloc_xmm_vreg(RegClass::Vec512);
+                            out.push(MInst::LoadVecWide {
+                                reg: XmmOperand::Virt(tmp_z),
+                                mem: self.select_mem_op(src_id, off as i32),
+                                is_512: true,
+                            });
+                            out.push(MInst::StoreVecWide {
+                                mem: self.select_mem_op(dst_id, off as i32),
+                                reg: XmmOperand::Virt(tmp_z),
+                                is_512: true,
+                            });
+                            off += 64;
+                            rem -= 64;
+                        }
+                    }
+                    if allow_wide_copy && (allows_avx2 || allows_avx512f) && !src_rodata {
+                        while rem >= 32 {
+                            let tmp_y = self.alloc_xmm_vreg(RegClass::Vec256);
+                            out.push(MInst::LoadVecWide {
+                                reg: XmmOperand::Virt(tmp_y),
+                                mem: self.select_mem_op(src_id, off as i32),
+                                is_512: false,
+                            });
+                            out.push(MInst::StoreVecWide {
+                                mem: self.select_mem_op(dst_id, off as i32),
+                                reg: XmmOperand::Virt(tmp_y),
+                                is_512: false,
+                            });
+                            off += 32;
+                            rem -= 32;
+                        }
+                    }
                     while rem >= 16 {
                         let tmp_x = if let Some(key) = allow_rodata_xmm
                             .then(|| self.rodata_src_key(src_id, off as i64))

@@ -514,6 +514,7 @@ impl<'a> BlockLowerCtx<'a> {
         for (oi, o) in ops.iter().take(arity).enumerate() {
             let op_bits = match (op, oi) {
                 (kfrc_body::Simd128Op::ZeroExt128To256, 0)
+                | (kfrc_body::Simd128Op::Broadcast128, 0)
                 | (kfrc_body::Simd128Op::Insert128(_), 1) => 128,
                 _ => bits,
             };

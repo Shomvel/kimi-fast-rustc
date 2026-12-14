@@ -667,8 +667,17 @@ pub fn allocate_registers_wimmer_with_ipra(
         total_spill_slots > 0 || mfunc.local_frame_bytes > 0 || mfunc.outgoing_stack_bytes > 0;
     // Choose RSP fixed-frame whenever `%rbp` is needed as a GPR, OR when there is a frame
     // eligible for RSP addressing with few `[rbp - off]` refs (saves `push rbp; mov rsp, rbp; leave`).
+    let relax_rsp = !kfrc_cfg_ir::PassEnv::get().is_disabled("ra_rsp_frame_relax");
     let use_rsp_frame = can_use_rsp_frame
-        && (rbp_used_as_gpr || mfunc.outgoing_stack_bytes != 0 || (has_any_frame && rbp_mem_refs <= 4 && total_spill_slots <= 2));
+        && (rbp_used_as_gpr
+            || mfunc.outgoing_stack_bytes != 0
+            || (has_any_frame
+                && ((rbp_mem_refs <= 4 && total_spill_slots <= 2)
+                    || (relax_rsp
+                        && !mfunc.has_calls
+                        && total_spill_slots == 0
+                        && rbp_mem_refs <= 10
+                        && mfunc.local_frame_bytes <= 96))));
     let rbp_as_gpr = !use_dynamic_realign && (rbp_used_as_gpr || use_rsp_frame);
 
     let frame_reg = if use_rsp_frame || use_dynamic_realign {

@@ -209,7 +209,32 @@ pub(super) fn run_variant_copy_trim(
                         slot_mut_blocks[si].push(bb);
                     }
                 }
-                Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::Escape => {
+                Opcode::Call => {
+                    let allow_sret_trim = !kfrc_cfg_ir::PassEnv::get().is_disabled("variant_trim_sret");
+                    let is_sret_call = allow_sret_trim
+                        && (matches!(
+                            func.types.shape(func.ty(v)),
+                            TypeShape::PlaceAddress { .. }
+                        ) || func
+                            .callees
+                            .get(rec.aux as usize)
+                            .is_some_and(|c| matches!(c.abi.ret, kfrc_body::PassMode::Indirect)));
+                    let args = func.extra_slice(rec.a, rec.b);
+                    for (ai, &raw) in args.iter().enumerate() {
+                        if let Some((sid, off)) = val_slot.get(raw as usize).copied().flatten() {
+                            if !slot_mut_blocks[sid.index()].contains(&bb) {
+                                slot_mut_blocks[sid.index()].push(bb);
+                            }
+                            // An `sret` output slot (`args[0]` at offset 0) is written by the callee
+                            // and never captured past call return, so keep it eligible for post-call
+                            // dominating-tag `variant_copy_trim` (e.g. `Result<(), LargeErr>` `Ok(())`).
+                            if !(is_sret_call && ai == 0 && off == 0) {
+                                slot_escaped[sid.index()] = true;
+                            }
+                        }
+                    }
+                }
+                Opcode::CallIndirect | Opcode::InlineAsm | Opcode::Escape => {
                     func.for_each_operand(v, |op| {
                         if let Some((sid, _)) = val_slot.get(op.index()).copied().flatten() {
                             slot_escaped[sid.index()] = true;
@@ -293,7 +318,22 @@ pub(super) fn run_variant_copy_trim(
                             local_variant.retain(|sid, _| !slot_escaped[sid.index()]);
                         }
                     }
-                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => {
+                    Opcode::Call => {
+                        let args = func.extra_slice(rec.a, rec.b);
+                        for &raw in args {
+                            if let Some((sid, _)) = val_slot.get(raw as usize).copied().flatten() {
+                                local_variant.remove(&sid);
+                                local_clobbered.insert(sid);
+                            }
+                        }
+                        local_variant.retain(|sid, _| !slot_escaped[sid.index()]);
+                        for sid_i in 0..n_slots {
+                            if slot_escaped[sid_i] {
+                                local_clobbered.insert(SlotId(sid_i as u32));
+                            }
+                        }
+                    }
+                    Opcode::CallIndirect | Opcode::InlineAsm => {
                         local_variant.retain(|sid, _| !slot_escaped[sid.index()]);
                         for sid_i in 0..n_slots {
                             if slot_escaped[sid_i] {
@@ -385,7 +425,19 @@ pub(super) fn run_variant_copy_trim(
                                                                             .flatten()
                                                                     })
                                                                     .map(|(s, _)| s)
-                                                                    == Some(src_sid)))
+                                                                    == Some(src_sid))
+                                                            || (r.op == Opcode::Call
+                                                                && func
+                                                                    .extra_slice(r.a, r.b)
+                                                                    .iter()
+                                                                    .any(|&a| {
+                                                                        val_slot
+                                                                            .get(a as usize)
+                                                                            .copied()
+                                                                            .flatten()
+                                                                            .map(|(s, _)| s)
+                                                                            == Some(src_sid)
+                                                                    })))
                                                 });
                                             matches!((last_mut_pos, load_pos), (Some(mp), Some(lp)) if mp < lp)
                                         })
