@@ -98,6 +98,13 @@ impl TargetFeatureSet {
         &self.unknown
     }
 
+    /// Reconstruct a `TargetFeatureSet` from persisted `(known, unknown)` raw parts.
+    pub fn from_raw_parts(known: u64, mut unknown: Vec<String>) -> Self {
+        unknown.sort();
+        unknown.dedup();
+        Self { known, unknown }
+    }
+
     /// True iff every feature in `self` is also enabled in `superset`.
     ///
     /// Used by the inliner (`callee.is_subset_of(caller)`) to guarantee that

@@ -19,7 +19,7 @@ use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
 use rustc_middle::middle::dependency_format::Linkage as DepLinkage;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{CrateType, OutFileName, OutputType};
+use rustc_session::config::{CrateType, Lto, OutFileName, OutputType};
 
 /// In-memory cross-crate optimization mode (controlled by `KFRC_INMEM_LTO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,21 +36,32 @@ pub(crate) enum InMemLtoMode {
 }
 
 impl InMemLtoMode {
-    pub(crate) fn from_env() -> Self {
+    pub(crate) fn for_session(tcx: TyCtxt<'_>) -> Self {
         let cfg = crate::config::get();
         match cfg.inmem_lto.as_deref().map(str::trim) {
             Some("0" | "off" | "OFF" | "false" | "FALSE") => Self::Off,
             Some("thin" | "THIN") => Self::Thin,
             Some("fat" | "FAT") => Self::Fat,
             Some("auto" | "AUTO" | "1" | "true" | "TRUE") => Self::Auto,
-            _ => {
-                if cfg.in_server {
-                    Self::Auto
-                } else {
-                    Self::Off
+            _ => match tcx.sess.lto() {
+                Lto::Fat => Self::Fat,
+                Lto::Thin => Self::Thin,
+                Lto::No | Lto::ThinLocal => {
+                    if cfg.in_server {
+                        Self::Auto
+                    } else {
+                        Self::Off
+                    }
                 }
-            }
+            },
         }
+    }
+
+    pub(crate) fn is_explicit_off() -> bool {
+        matches!(
+            crate::config::get().inmem_lto.as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE")
+        )
     }
 
     pub(crate) fn is_enabled(self) -> bool {
@@ -161,6 +172,10 @@ pub(crate) struct InMemCratePlan {
     pub(crate) crate_id: u64,
     /// When `Some`, publish an `Arc<InMemCrateUnit>` for this `rlib` into RAM.
     pub(crate) publish_rlib: Option<Option<PathBuf>>,
+    /// When `true`, serialize & embed a non-allocated `SHF_EXCLUDE` `.kfrc.ir` ELF section into
+    /// the primary `.o` shard of this `.rlib` so downstream standalone `rustc` processes can run
+    /// cross-crate Thin-Import or Whole-Program Fat LTO (`-Clto=thin|fat` / `KFRC_INMEM_LTO`).
+    pub(crate) embed_rlib_ir: bool,
     /// When `true`, this `rlib` skips native codegen and emits a tiny deferred stub `.o`.
     pub(crate) emit_deferred_stub: bool,
     /// True when this `Executable` crate should run Whole-Program Fat LTO across `inmem_deps`.
@@ -217,6 +232,7 @@ impl InMemCratePlan {
             mode: InMemLtoMode::Off,
             crate_id,
             publish_rlib: None,
+            embed_rlib_ir: false,
             emit_deferred_stub: false,
             run_fat_lto: false,
             inmem_deps: Vec::new(),
@@ -227,12 +243,21 @@ impl InMemCratePlan {
     }
 }
 
-/// Discover upstream in-memory crate units and opaque `.rlib` boundary pins for the current crate.
+/// Discover upstream in-memory or `.rlib`-embedded crate units and opaque `.rlib` boundary pins.
 pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan {
     let crate_id = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
-    let mode = InMemLtoMode::from_env();
+    let mode = InMemLtoMode::for_session(tcx);
     let crate_types = tcx.crate_types();
     let is_exe = crate_types.contains(&CrateType::Executable);
+    let is_rlib = crate_types.contains(&CrateType::Rlib) && !is_exe;
+    let is_compiler_builtins = tcx.is_compiler_builtins(LOCAL_CRATE);
+    let embed_rlib_ir = is_rlib
+        && !is_compiler_builtins
+        && optimize
+        && !InMemLtoMode::is_explicit_off()
+        && !crate::config::get().in_server
+        && !kfrc_cfg::PassEnv::get().is_disabled("rlib_embed_ir")
+        && (tcx.sess.opts.cg.embed_bitcode || mode.is_enabled());
     // L36: Any crate type that links `.rlib` dependencies (`exe`, `cdylib`, `dylib`,
     // `proc-macro`, `staticlib`) MUST materialize deferred stubs even at `-Copt-level=0`!
     let needs_link_deps = is_exe
@@ -243,8 +268,10 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
             )
         });
     if !mode.is_enabled() || !optimize {
-        // Even at `-O0` or `mode == Off`, check if any linked `.rlib` is a `fat_lazy` deferred stub!
+        // Even at `-O0` or `mode == Off`, check if any linked `.rlib` is a `fat_lazy` deferred stub,
+        // and still allow standalone `rlib` crates to embed `.kfrc.ir` when `-Cembed-bitcode=yes`.
         let mut plan = InMemCratePlan::disabled(crate_id);
+        plan.embed_rlib_ir = embed_rlib_ir;
         if needs_link_deps {
             let cur_nonce = server_session_nonce();
             let mut seen_ids: HashSet<u64> = HashSet::default();
@@ -286,9 +313,7 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
         return plan;
     }
 
-    let is_rlib = crate_types.contains(&CrateType::Rlib) && !is_exe;
     let is_pure_rlib = crate_types == [CrateType::Rlib];
-    let is_compiler_builtins = tcx.is_compiler_builtins(LOCAL_CRATE);
 
     let publish_rlib = if is_rlib && !is_compiler_builtins {
         let name = tcx.crate_name(LOCAL_CRATE);
@@ -378,7 +403,19 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
             continue;
         }
 
-        // Not in RAM: if this `.rlib` carries a `fat_lazy` deferred stub marker, fail fast!
+        // Not in RAM: check if this `.rlib` carries an embedded `.kfrc.ir` ELF section
+        // (written by a prior standalone `rustc` invocation for cross-process Thin/Fat LTO).
+        if let Some(rlib) = rlib_path
+            && !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum))
+            && let Some(unit) = load_rlib_embedded_unit(rlib, dep_id)
+        {
+            if seen_ids.insert(unit.crate_id) {
+                inmem_deps.push(unit);
+            }
+            continue;
+        }
+
+        // Not in RAM or embedded: if this `.rlib` carries a `fat_lazy` deferred stub marker, fail fast!
         if needs_link_deps
             && let Some(rlib) = rlib_path
             && let Some((stub_cid, stub_nonce)) = scan_rlib_deferred_marker(rlib)
@@ -430,6 +467,7 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
         mode,
         crate_id,
         publish_rlib,
+        embed_rlib_ir,
         emit_deferred_stub,
         run_fat_lto,
         inmem_deps,
@@ -658,6 +696,53 @@ pub(crate) fn lower_runtime_routine(
         RuntimeRoutineSpec::VolatileCopy => Ok(kfrc_cfg::runtime::lower_volatile_copy(sym)),
         RuntimeRoutineSpec::Clmul => Ok(kfrc_cfg::runtime::lower_clmul_u64(sym)),
     }
+}
+
+/// Scan an `.rlib` `ar` archive for any ELF64 object member carrying an embedded `.kfrc.ir`
+/// section, decode its [`InMemCrateUnit`], verify `crate_id`, and cache it in the process store.
+pub(crate) fn load_rlib_embedded_unit(
+    rlib: &Path,
+    expected_crate_id: u64,
+) -> Option<Arc<InMemCrateUnit>> {
+    let bytes = fs::read(rlib).ok()?;
+    let payload = extract_kfrc_ir_from_archive(&bytes)?;
+    let unit = kfrc_cfg::cross_crate_codec::decode_crate_unit(&payload, Some(rlib.to_path_buf()))
+        .ok()?;
+    if unit.crate_id != expected_crate_id {
+        return None;
+    }
+    let arc = Arc::new(unit);
+    store().publish(Arc::clone(&arc));
+    Some(arc)
+}
+
+fn extract_kfrc_ir_from_archive(bytes: &[u8]) -> Option<Vec<u8>> {
+    const AR_MAGIC: &[u8] = b"!<arch>\n";
+    if bytes.len() < AR_MAGIC.len() || &bytes[..AR_MAGIC.len()] != AR_MAGIC {
+        return None;
+    }
+    let mut pos = AR_MAGIC.len();
+    while pos + 60 <= bytes.len() {
+        let hdr = &bytes[pos..pos + 60];
+        if &hdr[58..60] != b"`\n" {
+            return None;
+        }
+        let size_str = std::str::from_utf8(&hdr[48..58]).ok()?.trim();
+        let size: usize = size_str.parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > bytes.len() {
+            return None;
+        }
+        let member = &bytes[data_start..data_end];
+        pos = data_end + (size & 1);
+        if member.starts_with(b"\x7fELF")
+            && let Some(ir) = kfrc_object::extract_kfrc_ir_from_elf(member)
+        {
+            return Some(ir);
+        }
+    }
+    None
 }
 
 /// Pure-Rust (`#![forbid(unsafe_code)]`) `ar` + ELF64 scanner extracting undefined external

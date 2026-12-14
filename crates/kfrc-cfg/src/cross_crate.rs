@@ -683,7 +683,9 @@ pub fn merge_whole_program_lto(
                 continue;
             }
             if let Some(obj) = dep.all_data.get(dsym) {
-                if dep.rust_private_symbols.contains(dsym) || obj.binding == DataBinding::Local {
+                let is_priv_data =
+                    dep.rust_private_symbols.contains(dsym) || obj.binding == DataBinding::Local;
+                if is_priv_data {
                     rust_private_data.insert(dsym.clone());
                 }
                 if !obj.relocations.is_empty() {
@@ -696,8 +698,16 @@ pub fn merge_whole_program_lto(
                         .data_reloc_targets
                         .insert(dsym.clone(), targets);
                 }
+                let mut merged_obj = obj.clone();
+                if is_priv_data
+                    && !pipeline_input.root_symbols.contains(dsym)
+                    && !opaque_pins.contains(dsym)
+                    && !asm_symbols.contains(dsym)
+                {
+                    merged_obj.binding = DataBinding::Local;
+                }
                 data_order.push(dsym.clone());
-                all_data.insert(dsym.clone(), obj.clone());
+                all_data.insert(dsym.clone(), merged_obj);
             }
         }
 

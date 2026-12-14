@@ -122,6 +122,21 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
                         f(target);
                     }
                 }
+                Opcode::HeapAlloc => {
+                    let decl = func.heap_alloc_decl(rec.aux);
+                    if let Some(sid) = decl.alloc_sym
+                        && let Some(target) = func.symbols.get(sid as usize)
+                    {
+                        f(target);
+                    }
+                }
+                Opcode::HeapFree => {
+                    if rec.aux >= 1
+                        && let Some(target) = func.symbols.get((rec.aux - 1) as usize)
+                    {
+                        f(target);
+                    }
+                }
                 Opcode::InlineAsm => {
                     if let Some(asm) = func.inline_asms.get(rec.aux as usize) {
                         for op in &asm.operands {
@@ -259,7 +274,7 @@ fn compute_call_graph_info(
         let sym = name.to_owned();
         let count = uses.incoming.sites;
         let mask = uses.constant_mask;
-        if mask != 0 && !internals.contains(&sym) {
+        if mask != 0 {
             constant_callers.insert(sym.clone());
         }
         incoming.insert(sym.clone(), uses.incoming);
@@ -791,6 +806,22 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     let eligible = if prep_hot_helper {
                         !no_inline_symbols.contains(sym)
                     } else if is_internal {
+                        if !crate::PassEnv::get().is_disabled("phase15_const_wrapper_shrink")
+                            && !prep_pair_args
+                            && !sum.has_loops
+                            && sum.live_insts <= 64
+                            && initial.constant_callers.contains(sym)
+                            && shared_initial_incoming
+                                .get(sym)
+                                .is_some_and(|u| u.sites >= 2)
+                        {
+                            // Multi-site small wrappers called with constant arguments (e.g.
+                            // distinct delimiters like `str::strip_prefix(char)` internalized
+                            // by Fat LTO) must only publish Phase 1.5 pre-opt when strictly
+                            // shrinking; expanding them before callers' constants are visible
+                            // blocks constant-folding inlining at the call sites.
+                            shrink_only = true;
+                        }
                         sum.live_insts <= 160 || prep_pair_args
                     } else if always_inline_symbols.contains(sym)
                         && !no_inline_symbols.contains(sym)

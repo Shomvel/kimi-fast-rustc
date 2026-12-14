@@ -126,6 +126,56 @@ pub enum Opcode {
 }
 
 impl Opcode {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Param),
+            1 => Some(Self::BlockParam),
+            2 => Some(Self::Const),
+            3 => Some(Self::SymbolAddr),
+            4 => Some(Self::TlsAddr),
+            5 => Some(Self::Copy),
+            6 => Some(Self::Opaque),
+            10 => Some(Self::BinOp),
+            11 => Some(Self::UnaryOp),
+            12 => Some(Self::CheckedBinOp),
+            13 => Some(Self::Cast),
+            14 => Some(Self::IntIntrinsic),
+            15 => Some(Self::Select),
+            16 => Some(Self::FloatIntrinsic),
+            17 => Some(Self::VecUnary),
+            18 => Some(Self::VecBinOp),
+            19 => Some(Self::VecOp3),
+            20 => Some(Self::MakeAggregate),
+            21 => Some(Self::Field),
+            22 => Some(Self::UpdateField),
+            23 => Some(Self::MakeVariant),
+            24 => Some(Self::Discriminant),
+            25 => Some(Self::VariantPayload),
+            26 => Some(Self::MakeSlice),
+            27 => Some(Self::SlicePtr),
+            28 => Some(Self::SliceLen),
+            30 => Some(Self::SlotAddr),
+            31 => Some(Self::FieldAddr),
+            32 => Some(Self::IndexAddr),
+            33 => Some(Self::Load),
+            34 => Some(Self::Store),
+            35 => Some(Self::CopyBytes),
+            37 => Some(Self::Escape),
+            38 => Some(Self::BoundsCheck),
+            39 => Some(Self::Assume),
+            40 => Some(Self::HeapAlloc),
+            41 => Some(Self::HeapFree),
+            47 => Some(Self::StorageLive),
+            48 => Some(Self::StorageDead),
+            50 => Some(Self::Call),
+            51 => Some(Self::CallIndirect),
+            52 => Some(Self::InlineAsm),
+            60 => Some(Self::ExtractWord),
+            61 => Some(Self::PackWords),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub const fn is_pure_for_gvn(self) -> bool {
         matches!(
