@@ -482,6 +482,22 @@ fn adv4_scalar_validity_pair_and_redundant_mask_fold() {
         },
         Some(SizeAlign { size: 16, align: 8 }),
     );
+    types.record_aggregate(
+        pair_ty,
+        AggregateLayout {
+            fields: vec![
+                FieldLayout {
+                    ty: u64_ty,
+                    offset: 8,
+                },
+                FieldLayout {
+                    ty: u64_ty,
+                    offset: 0,
+                },
+            ],
+            variants: vec![],
+        },
+    );
     types.record_scalar_validity(
         pair_ty,
         ScalarValidity::Pair {
@@ -535,7 +551,95 @@ fn adv4_scalar_validity_pair_and_redundant_mask_fold() {
     let sf_ref = seed_value_facts(&f, p_ref).expect("&u64 param must seed 8B align");
     assert!(sf_ref.is_mask_redundant(!7u64));
     assert_eq!(sf_ref.deref_bytes, 8);
-    f.set_term(bb0, Terminator::Return(Some(v_ptr)));
+    let field = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Field, AliasDomain::NONE, 0, p_pair.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(bb0, Terminator::Return(Some(field)));
+    let local = seed_value_facts(&f, field).unwrap();
+    assert!(
+        !local.non_null,
+        "logical field zero is the second physical scalar"
+    );
+    assert_eq!(local.umax, i64::MAX as u64);
+    let lat = kfrc_cfg_opt::lattice::solve_combined_lattice(&mut f);
+    assert_eq!(lat.values[field.index()].facts().umax, local.umax);
+    assert!(!lat.values[field.index()].facts().non_null);
+}
+
+#[test]
+fn slice_length_bounds_require_a_valid_non_zst_reference() {
+    let mut types = RecordedTypes::new();
+    let word = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let zst = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let unknown = types.intern(
+        TypeShape::Param {
+            index: 0,
+            name: "T".into(),
+        },
+        None,
+    );
+    let string = types.intern(TypeShape::Str, None);
+    let [slice, empty, generic] =
+        [word, zst, unknown].map(|element| types.intern(TypeShape::Slice { element }, None));
+    let max = i64::MAX as u64;
+    let reference = |pointee| TypeShape::Reference {
+        pointee,
+        mutability: Mutability::Not,
+    };
+    for (shape, bound) in [
+        (reference(slice), max / 8),
+        (reference(string), max),
+        (reference(empty), u64::MAX),
+        (reference(generic), u64::MAX),
+        (
+            TypeShape::RawPointer {
+                pointee: slice,
+                mutability: Mutability::Not,
+            },
+            u64::MAX,
+        ),
+        (
+            TypeShape::RawPointer {
+                pointee: slice,
+                mutability: Mutability::Mut,
+            },
+            u64::MAX,
+        ),
+    ] {
+        let ptr = types.intern(shape.clone(), Some(SizeAlign { size: 16, align: 8 }));
+        let abi = FunctionAbi {
+            args: vec![PassMode::Pair],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("slice_len", abi, word, types.clone());
+        let bb = f.new_block();
+        let p = f.add_param(ptr, ValueFact::Unknown, 0);
+        let len = f.append_inst(
+            bb,
+            InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, p.0, 0),
+            word,
+            ValueFact::Unknown,
+        );
+        f.set_term(bb, Terminator::Return(Some(len)));
+        let local = kfrc_cfg_opt::semantic::value_facts(&f, &[], len);
+        let lat = kfrc_cfg_opt::lattice::solve_combined_lattice(&mut f);
+        assert_eq!(local.umax, bound, "local: {shape:?}");
+        assert_eq!(
+            lat.values[len.index()].facts().umax,
+            bound,
+            "solved: {shape:?}"
+        );
+    }
 }
 
 #[test]

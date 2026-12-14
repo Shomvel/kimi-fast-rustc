@@ -726,50 +726,13 @@ fn eval_inst_lattice(
             }
         }
         Opcode::SliceLen => {
-            let mut base = ValueId(rec.a);
-            for _ in 0..6 {
-                let brec = func.inst(base);
-                if brec.op == Opcode::Copy
-                    || (brec.op == Opcode::Cast
-                        && matches!(
-                            decode_cast(brec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ))
-                {
-                    base = ValueId(brec.a);
-                } else {
-                    break;
-                }
-            }
-            let brec = func.inst(base);
-            if brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords {
-                vals[brec.b as usize]
-            } else if brec.op == Opcode::MakeAggregate && brec.b >= 2 {
-                let fields = func.extra_slice(brec.a, brec.b);
-                vals[fields[1] as usize]
+            let src = ValueId(rec.a);
+            let base = crate::module_opt::peel_copy_cast(func, src);
+            if let Some([_, len]) = crate::semantic::pair_words(func, base) {
+                vals[len.index()]
             } else {
-                // Static array length from type shape (`[T; N]` or `&[T; N]`), or non-ZST
-                // Rust slice upper bound `0..=isize::MAX / elem_size` (excluding ZST `&[()]`).
-                let slice_shape = match func.types.shape(func.ty(ValueId(rec.a))) {
-                    TypeShape::Array { length, .. } => return SemanticVal::constant(*length),
-                    TypeShape::Reference { pointee, .. }
-                    | TypeShape::RawPointer { pointee, .. } => func.types.shape(*pointee),
-                    other => other,
-                };
-                match slice_shape {
-                    TypeShape::Array { length, .. } => SemanticVal::constant(*length),
-                    TypeShape::Str => SemanticVal::range(0, i64::MAX as u64),
-                    TypeShape::Slice { element } => {
-                        if let Some(sa) = func.types.size_align(*element)
-                            && sa.size > 0
-                        {
-                            SemanticVal::range(0, (i64::MAX as u64) / sa.size)
-                        } else {
-                            SemanticVal::Bottom
-                        }
-                    }
-                    _ => SemanticVal::Bottom,
-                }
+                crate::semantic::slice_len_facts(func, src)
+                    .map_or(SemanticVal::Bottom, SemanticVal::from_facts)
             }
         }
         Opcode::SlicePtr => {
@@ -1110,9 +1073,9 @@ fn eval_inst_lattice(
                 eval_checked_binop_field_lattice(func, brec, rec.aux, vals)
                     .unwrap_or_else(|| val_from_type(func, func.ty(v)))
             } else if (brec.op == Opcode::PackWords || brec.op == Opcode::MakeSlice)
-                && rec.aux <= 1
+                && let Some(word) = crate::semantic::projection_word(func, v)
             {
-                vals[if rec.aux == 0 { brec.a } else { brec.b } as usize]
+                vals[if word == 0 { brec.a } else { brec.b } as usize]
             } else if brec.op == Opcode::MakeAggregate {
                 let fields = func.extra_slice(brec.a, brec.b);
                 if let Some(&raw) = fields.get(rec.aux as usize) {
@@ -1123,27 +1086,7 @@ fn eval_inst_lattice(
             } else {
                 val_from_type(func, func.ty(v))
             };
-            let agg_ty = func.ty(ValueId(rec.a));
-            let base_sv = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
-                && let Some(agg) = func.types.aggregate(agg_ty)
-                && let Some(field) = agg.fields.get(rec.aux as usize)
-                && let Some(pair_sv) =
-                    pair_lane_lattice(func, agg_ty, field.offset, func.ty(v), false)
-            {
-                base_sv.meet(pair_sv)
-            } else {
-                base_sv
-            };
-            if rec.aux == 0 && matches!(func.types.shape(agg_ty), TypeShape::Reference { .. }) {
-                let align = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts") {
-                    guaranteed_ref_align(func, agg_ty)
-                } else {
-                    1
-                };
-                base_sv.meet(SemanticVal::non_null_ref(align, 0))
-            } else {
-                base_sv
-            }
+            seed_value_facts(func, v).map_or(base_sv, |f| base_sv.meet(SemanticVal::from_facts(f)))
         }
         Opcode::VecUnary => {
             let src_bits = func
@@ -1173,25 +1116,8 @@ fn eval_inst_lattice(
             {
                 return sv;
             }
-            let agg_ty = func.ty(ValueId(rec.a));
-            let mut sv = val_from_type(func, func.ty(v));
-            if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
-                && rec.aux <= 1
-                && let Some(pair_sv) =
-                    pair_lane_lattice(func, agg_ty, u64::from(rec.aux) * 8, func.ty(v), true)
-            {
-                sv = sv.meet(pair_sv);
-            }
-            if rec.aux == 0 && matches!(func.types.shape(agg_ty), TypeShape::Reference { .. }) {
-                let align = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts") {
-                    guaranteed_ref_align(func, agg_ty)
-                } else {
-                    1
-                };
-                sv.meet(SemanticVal::non_null_ref(align, 0))
-            } else {
-                sv
-            }
+            let sv = val_from_type(func, func.ty(v));
+            seed_value_facts(func, v).map_or(sv, |f| sv.meet(SemanticVal::from_facts(f)))
         }
         Opcode::Call => {
             // Skip Rust bool/enum narrowing for unmangled `extern "C"` FFI calls, while still
@@ -1606,52 +1532,6 @@ fn eval_binop_abstract(
         }
         _ => SemanticVal::Bottom,
     }
-}
-
-fn lattice_from_valid_range(
-    func: &Function,
-    val_ty: kfrc_body::TyId,
-    vr: kfrc_body::ScalarValidRange,
-) -> Option<SemanticVal> {
-    if vr.bits() == 0 || vr.bits() > 64 || vr.is_full() {
-        return None;
-    }
-    let is_signed = !is_unsigned_valid_range_ty(func, val_ty, 4);
-    Some(SemanticVal::from_facts(
-        SemanticFacts::from_valid_range_typed(vr, is_signed),
-    ))
-}
-
-fn pair_lane_lattice(
-    func: &Function,
-    agg_ty: kfrc_body::TyId,
-    byte_offset: u64,
-    lane_ty: kfrc_body::TyId,
-    is_extract_word: bool,
-) -> Option<SemanticVal> {
-    let kfrc_body::ScalarValidity::Pair {
-        first,
-        second,
-        second_offset,
-    } = func.types.scalar_validity(agg_ty)?
-    else {
-        return None;
-    };
-    let vr = if byte_offset == 0 {
-        if is_extract_word && second_offset < 8 {
-            return None;
-        }
-        first?
-    } else if byte_offset == second_offset {
-        second?
-    } else {
-        return None;
-    };
-    let lane_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, lane_ty);
-    if lane_bytes == 0 || u64::from(lane_bytes) * 8 != u64::from(vr.bits()) {
-        return None;
-    }
-    lattice_from_valid_range(func, lane_ty, vr)
 }
 
 /// Evaluate `Field(CheckedBinOp, 0|1)` / `ExtractWord(CheckedBinOp, 0|1)` in the SCCP lattice:

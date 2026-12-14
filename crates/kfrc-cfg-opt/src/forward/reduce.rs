@@ -460,8 +460,11 @@ pub(super) fn reduce_single_inst(
             {
                 return folded;
             }
-            if (brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords) && rec.aux <= 1 {
-                let chosen = ValueId(if rec.aux == 0 { brec.a } else { brec.b });
+            if matches!(brec.op, Opcode::MakeSlice | Opcode::PackWords)
+                && out.types.size_align(ty).is_some_and(|s| s.size == 8)
+                && let Some(off @ (0 | 8)) = crate::semantic::field_offset(out, base, rec.aux, ty)
+            {
+                let chosen = ValueId(if off == 0 { brec.a } else { brec.b });
                 if let Some(coerced) = coerce_extracted_value(out, bb, chosen, ty, gvn, stats) {
                     stats.aggregates_folded += 1;
                     return coerced;
@@ -722,30 +725,12 @@ pub(super) fn reduce_single_inst(
 
         Opcode::SlicePtr => {
             let base = resolve_val(val_map, ValueId(rec.a));
-            let mut cur = base;
-            for _ in 0..6 {
-                let crec = out.inst(cur);
-                if crec.op == Opcode::Copy
-                    || (crec.op == Opcode::Cast
-                        && matches!(
-                            decode_cast(crec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ))
-                {
-                    cur = ValueId(crec.a);
-                } else {
-                    break;
-                }
-            }
-            let crec = out.inst(cur);
-            if crec.op == Opcode::MakeSlice || crec.op == Opcode::PackWords {
+            let cur = crate::module_opt::peel_copy_cast(out, base);
+            if let Some([ptr, _]) = crate::semantic::pair_words(out, cur)
+                && let Some(value) = coerce_extracted_value(out, bb, ptr, ty, gvn, stats)
+            {
                 stats.aggregates_folded += 1;
-                return ValueId(crec.a);
-            }
-            if crec.op == Opcode::MakeAggregate && crec.b >= 1 {
-                let fields = out.extra_slice(crec.a, crec.b);
-                stats.aggregates_folded += 1;
-                return ValueId(fields[0]);
+                return value;
             }
             emit_gvn_inst(
                 out,
@@ -760,44 +745,16 @@ pub(super) fn reduce_single_inst(
 
         Opcode::SliceLen => {
             let base = resolve_val(val_map, ValueId(rec.a));
-            let mut cur = base;
-            for _ in 0..6 {
-                let crec = out.inst(cur);
-                if crec.op == Opcode::Copy
-                    || (crec.op == Opcode::Cast
-                        && matches!(
-                            decode_cast(crec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ))
-                {
-                    cur = ValueId(crec.a);
-                } else {
-                    break;
-                }
-            }
-            let crec = out.inst(cur);
-            if crec.op == Opcode::MakeSlice || crec.op == Opcode::PackWords {
+            let cur = crate::module_opt::peel_copy_cast(out, base);
+            if let Some([_, len]) = crate::semantic::pair_words(out, cur)
+                && let Some(value) = coerce_extracted_value(out, bb, len, ty, gvn, stats)
+            {
                 stats.aggregates_folded += 1;
-                return ValueId(crec.b);
+                return value;
             }
-            if crec.op == Opcode::MakeAggregate && crec.b >= 2 {
-                let fields = out.extra_slice(crec.a, crec.b);
-                stats.aggregates_folded += 1;
-                return ValueId(fields[1]);
-            }
-            // Also fold static array length (`[T; N]` / `&[T; N]`) directly to `Const(N)`!
-            let static_len = match out.types.shape(out.ty(base)) {
-                TypeShape::Array { length, .. } => Some(*length),
-                TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. } => {
-                    if let TypeShape::Array { length, .. } = out.types.shape(*pointee) {
-                        Some(*length)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(len) = static_len {
+            if let Some(len) =
+                crate::semantic::slice_len_facts(out, base).and_then(|f| f.as_const())
+            {
                 stats.aggregates_folded += 1;
                 return emit_const_scalar(out, bb, len, ty, gvn);
             }
@@ -3971,28 +3928,15 @@ pub(super) fn reduce_single_inst(
                             && crec.b == 2
                             && rec.aux <= 1
                         {
-                            // L15: Map `ExtractWord(word_idx)` to a `MakeAggregate` field ONLY
-                            // when the recorded layout confirms exact byte offsets `(0, 8)`.
-                            let agg_ty = out.ty(cur);
-                            let off0 = kfrc_cfg_ir::abi::field_byte_offset_in(
-                                &out.types, agg_ty, None, 0,
-                            );
-                            let off1 = kfrc_cfg_ir::abi::field_byte_offset_in(
-                                &out.types, agg_ty, None, 1,
-                            );
-                            let fs = out.extra_slice(crec.a, crec.b);
-                            let f0_sz = out.types.size_align(out.ty(ValueId(fs[0]))).map(|s| s.size);
-                            let chosen_opt = match (off0, off1) {
-                                (Some(0), Some(8)) => Some(ValueId(fs[rec.aux as usize])),
-                                (Some(8), Some(0)) => Some(ValueId(fs[1 - rec.aux as usize])),
-                                (None, None) if f0_sz == Some(8) => {
-                                    Some(ValueId(fs[rec.aux as usize]))
-                                }
-                                _ => None,
-                            };
-                            if let Some(chosen) = chosen_opt
-                                && let Some(coerced) =
-                                    coerce_extracted_value(out, bb, chosen, ty, gvn, stats)
+                            if let Some(words) = crate::semantic::pair_words(out, cur)
+                                && let Some(coerced) = coerce_extracted_value(
+                                    out,
+                                    bb,
+                                    words[rec.aux as usize],
+                                    ty,
+                                    gvn,
+                                    stats,
+                                )
                             {
                                 stats.aggregates_folded += 1;
                                 return coerced;

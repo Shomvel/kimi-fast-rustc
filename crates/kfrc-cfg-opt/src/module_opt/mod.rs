@@ -13,7 +13,7 @@ pub use self::fastpath::{run_module_fastpath, run_module_fastpath_lir, try_split
 pub use self::ipcp::{IpLattice, run_module_ipcp, run_module_ipsccp};
 
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet};
-use kfrc_body::CastKind;
+use kfrc_body::{CastKind, TypeOracle};
 use kfrc_cfg_ir::ir::{
     ConstData, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueFact, ValueId,
     decode_cast,
@@ -56,7 +56,7 @@ pub(super) fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
     None
 }
 
-pub(super) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
+pub(crate) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..8 {
         let rec = func.inst(v);
         match rec.op {
@@ -65,7 +65,11 @@ pub(super) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
                 if matches!(
                     decode_cast(rec.aux),
                     CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
+                ) && func.types.size_align(func.ty(v)).is_some_and(|dst| {
+                    func.types
+                        .size_align(func.ty(ValueId(rec.a)))
+                        .is_some_and(|src| src.size == dst.size)
+                }) =>
             {
                 v = ValueId(rec.a);
             }
