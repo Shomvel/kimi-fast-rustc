@@ -168,6 +168,7 @@ impl IselCtx<'_> {
             out.push(MInst::Bt {
                 lhs: mask,
                 rhs: idx,
+                is_32: false,
             });
             out.push(MInst::Jcc {
                 cc: CondCode::B,

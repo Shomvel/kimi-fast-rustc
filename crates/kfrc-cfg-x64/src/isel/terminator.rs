@@ -1,15 +1,14 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct BranchBitTest {
+pub(super) struct BitTest {
     pub(super) bits: ValueId,
     pub(super) index: ValueId,
     pub(super) cc: CondCode,
-    pub(super) is_128: bool,
 }
 
 pub(super) struct TermLowerCtx<'b> {
-    pub(super) bit_test: Option<BranchBitTest>,
+    pub(super) bit_test: Option<BitTest>,
     pub(super) fused_cmp_val: Option<ValueId>,
     pub(super) fused_cmp_loads: &'b HashMap<ValueId, (ValueId, bool)>,
     pub(super) mem_test: Option<(ValueId, ValueId, ValueId, CondCode)>,
@@ -19,6 +18,31 @@ pub(super) struct TermLowerCtx<'b> {
 }
 
 impl<'a> IselCtx<'a> {
+    /// Use the width of the shifted word, not that of the index or result.
+    /// A 128-bit test first selects the 64-bit half with bit 6 of the index.
+    pub(super) fn emit_bit_test(&mut self, bt: BitTest, out: &mut Vec<MInst>) {
+        let rhs = Reg::Virt(self.vreg_of(bt.index));
+        let ty = self.func.ty(bt.bits);
+        let low = Reg::Virt(self.vreg_of(bt.bits));
+        let lhs = if self.is_128_int(ty).is_some() {
+            let high = Reg::Virt(self.vreg_hi_or_zero(bt.bits, out));
+            let word = Reg::Virt(self.alloc_vreg());
+            out.push(MInst::TestRI { lhs: rhs, imm: 64, is_32: true });
+            out.push(MInst::CMov {
+                dst: word,
+                cc: CondCode::Ne,
+                src: high,
+                fallback: low,
+                is_32: false,
+            });
+            word
+        } else {
+            low
+        };
+        let is_32 = matches!(self.func.scalar_int_info(ty), Some((32, _)));
+        out.push(MInst::Bt { lhs, rhs, is_32 });
+    }
+
     pub(super) fn lower_block_terminator(
         &mut self,
         bb: BlockId,
@@ -50,31 +74,7 @@ impl<'a> IselCtx<'a> {
                 else_target,
             } => {
                 let cc = if let Some(bt) = bit_test {
-                    let rhs = Reg::Virt(self.vreg_of(bt.index));
-                    if bt.is_128 {
-                        let x_lo = self.vreg_of(bt.bits);
-                        let x_hi = self.vreg_hi_or_zero(bt.bits, &mut out);
-                        let word = self.alloc_vreg();
-                        out.push(MInst::TestRI {
-                            lhs: rhs,
-                            imm: 64,
-                            is_32: true,
-                        });
-                        out.push(MInst::CMov {
-                            dst: Reg::Virt(word),
-                            cc: CondCode::Ne,
-                            src: Reg::Virt(x_hi),
-                            fallback: Reg::Virt(x_lo),
-                            is_32: false,
-                        });
-                        out.push(MInst::Bt {
-                            lhs: Reg::Virt(word),
-                            rhs,
-                        });
-                    } else {
-                        let lhs = Reg::Virt(self.vreg_of(bt.bits));
-                        out.push(MInst::Bt { lhs, rhs });
-                    }
+                    self.emit_bit_test(bt, &mut out);
                     bt.cc
                 } else if let Some((_, load, mask, cc)) = mem_test {
                     let lr = self.func.inst(load);

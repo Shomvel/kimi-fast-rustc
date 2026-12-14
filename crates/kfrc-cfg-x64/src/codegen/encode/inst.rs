@@ -463,9 +463,9 @@ pub(super) fn emit_minst(
                         }
                     }
                 }
-                MInst::Bt { lhs, rhs } => {
+                MInst::Bt { lhs, rhs, is_32 } => {
                     let (bits, index) = (phys(*lhs) as u8, phys(*rhs) as u8);
-                    emit_rex(bytes, true, index, 0, bits);
+                    emit_rex(bytes, !*is_32, index, 0, bits);
                     bytes.extend_from_slice(&[0x0f, 0xa3, modrm(3, index, bits)]);
                 }
                 MInst::CmpRR { lhs, rhs, is_32 } => {

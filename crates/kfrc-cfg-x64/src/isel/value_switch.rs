@@ -151,6 +151,7 @@ impl IselCtx<'_> {
                 out.push(MInst::Bt {
                     lhs: mask,
                     rhs: bounded,
+                    is_32: false,
                 });
                 out.push(MInst::SetCc {
                     dst,
