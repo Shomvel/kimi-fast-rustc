@@ -795,15 +795,22 @@ pub struct SmallCopyReducer {
 
 impl SmallCopyReducer {
     pub fn from_input(input: &Function, enabled: bool) -> Self {
-        const MAX_SITES: usize = 4;
         let mut allowed_sites = HashSet::default();
-        if !enabled || input.live_inst_count() > 800 {
+        let live_insts = input.live_inst_count();
+        if !enabled || live_insts > 800 {
             return Self {
                 enabled: false,
                 smallcopies_inlined: 0,
                 allowed_sites,
             };
         }
+        let cap_enabled = !kfrc_cfg_ir::PassEnv::get().is_disabled("smallcopy_site_cap");
+        let max_sites: usize = if cap_enabled && live_insts > 250 { 2 } else { 4 };
+        let max_non_loop: usize = if cap_enabled && live_insts > 200 {
+            1
+        } else {
+            max_sites
+        };
         let leads_to_cold = |bi: usize| -> bool {
             match &input.blocks[bi].term {
                 Terminator::Trap { .. } | Terminator::Unreachable => true,
@@ -835,15 +842,22 @@ impl SmallCopyReducer {
                 candidates.push((blk.loop_depth, bi as u32, ii, v));
             }
         }
-        if candidates.len() > MAX_SITES {
-            candidates.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            candidates.truncate(MAX_SITES);
-        }
-        for (_, _, _, v) in candidates {
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut non_loop_used = 0usize;
+        for (depth, _, _, v) in candidates {
+            if allowed_sites.len() >= max_sites {
+                break;
+            }
+            if depth == 0 {
+                if non_loop_used >= max_non_loop {
+                    continue;
+                }
+                non_loop_used += 1;
+            }
             allowed_sites.insert(v);
         }
         Self {

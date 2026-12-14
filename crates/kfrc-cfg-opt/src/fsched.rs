@@ -221,9 +221,13 @@ fn sink_constants(func: &mut Function) -> u32 {
     }
 
     let mut moved = 0u32;
-    // 1. Cross-block sink to NCD (never into a deeper loop).
+    let sink_to_preheader = !kfrc_cfg_ir::PassEnv::get().is_disabled("fsched_sink_to_preheader");
+    // 1. Cross-block sink to NCD (never into a deeper hot loop; when NCD lies inside a deeper
+    //    loop, walk up `dom.idom` to the nearest dominating preheader/guard at `<= orig_depth`
+    //    so loop-only constants such as 64-bit SWAR masks are materialized AFTER early exits
+    //    rather than occupying callee-saved registers from function entry).
     for (v, orig_bb) in sinkable_vals {
-        let target = ncd[v.index()];
+        let mut target = ncd[v.index()];
         if !target.is_valid() || target == orig_bb {
             continue;
         }
@@ -231,13 +235,27 @@ fn sink_constants(func: &mut Function) -> u32 {
             continue;
         }
         let def_cold = func.blocks[orig_bb.index()].is_cold;
-        let target_cold = func.blocks[target.index()].is_cold;
-        // Never sink from outside a loop into a hot loop; sinking from a hot block into a cold
-        // panic/error block is always a win (absorbs old `abi::sink_single_use_constants`).
-        if func.blocks[target.index()].loop_depth > func.blocks[orig_bb.index()].loop_depth
-            && (def_cold || !target_cold)
+        let orig_depth = func.blocks[orig_bb.index()].loop_depth;
+        if func.blocks[target.index()].loop_depth > orig_depth
+            && (def_cold || !func.blocks[target.index()].is_cold)
         {
-            continue;
+            if !sink_to_preheader {
+                continue;
+            }
+            while target != orig_bb
+                && target.is_valid()
+                && func.blocks[target.index()].loop_depth > orig_depth
+            {
+                target = dom.idom[target.index()];
+            }
+            if !target.is_valid()
+                || target == orig_bb
+                || !dom.dominates(orig_bb, target)
+                || (func.blocks[target.index()].loop_depth > orig_depth
+                    && (def_cold || !func.blocks[target.index()].is_cold))
+            {
+                continue;
+            }
         }
         // Remove from `orig_bb` and insert before first use in `target` (or at end of `target`).
         if let Some(pos) = func.blocks[orig_bb.index()].insts.iter().position(|&x| x == v) {

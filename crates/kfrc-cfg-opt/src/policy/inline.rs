@@ -781,10 +781,44 @@ impl InlinePolicy {
                     && matches!(ctx.callee_fn.callees[r.aux as usize].symbol.as_str(), "memcmp" | "bcmp")
             });
         let is_free_site = is_free_site || short_compare;
+        let is_const_return_enum = !inline_cfg.is_disabled("const_return_inline_credit")
+            && !in_cold
+            && !summary.has_loops
+            && !effective_cold_heavy_slowpath
+            && summary.live_insts <= 48
+            && summary.slot_count <= 2
+            && matches!(
+                summary.return_fact,
+                ValueFact::Const(_) | ValueFact::KnownVariant(_)
+            )
+            && (ctx
+                .callee_fn
+                .types
+                .enum_layout(ctx.callee_fn.return_ty)
+                .is_some()
+                || ctx
+                    .callee_fn
+                    .types
+                    .semantic_discriminants(ctx.callee_fn.return_ty)
+                    .is_some());
+        let is_const_return_bool = !inline_cfg.is_disabled("const_return_inline_credit")
+            && !in_cold
+            && !summary.has_loops
+            && !effective_cold_heavy_slowpath
+            && summary.live_insts <= 32
+            && summary.slot_count <= 1
+            && matches!(summary.return_fact, ValueFact::Const(_))
+            && matches!(
+                ctx.callee_fn.types.shape(ctx.callee_fn.return_ty),
+                kfrc_body::TypeShape::Bool
+            );
+
         // Per-caller repeat cap
         let repeat_max = if is_micro_reader {
             if in_loop { 16 } else { 8 }
         } else if in_loop {
+            8
+        } else if is_const_return_enum && summary.live_insts <= 32 && summary.slot_count == 0 {
             8
         } else {
             4
@@ -1084,6 +1118,14 @@ impl InlinePolicy {
         let heat = if in_rare_arm { 0.25 } else if in_loop { 1.0 }
             else if inherited_hot { 0.75 } else { 0.5 };
         benefit += heat * f64::from(cycles_saved.saturating_sub(boundary_instructions)) + sret_bonus;
+        // A small loop-free callee that unconditionally returns a single enum/Result variant
+        // (e.g. `Vec<u8>::write_all` always returning `Ok(())`) or constant `bool` folds away the
+        // caller's error/tag branch, error constructor call, and Result stack slot upon inlining.
+        if is_const_return_enum && !in_rare_arm {
+            benefit += 16.0;
+        } else if is_const_return_bool && !in_rare_arm {
+            benefit += 8.0;
+        }
         if inherited_hot && !summary.has_loops && summary.slot_count == 0
             && !summary.no_write && ctx.arg_const_mask != 0 && ctx.repeat_count == 0
         {
