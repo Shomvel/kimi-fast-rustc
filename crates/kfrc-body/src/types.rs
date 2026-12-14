@@ -135,6 +135,10 @@ impl TypeTable {
         &self.shapes[ty.0 as usize]
     }
 
+    pub fn shapes(&self) -> &[TypeShape] {
+        &self.shapes
+    }
+
     pub fn len(&self) -> usize {
         self.shapes.len()
     }

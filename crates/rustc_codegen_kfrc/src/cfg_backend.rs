@@ -506,7 +506,27 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         .clone()
         .unwrap_or_else(|| tcx.sess.target.cpu.to_string());
     let allocator_module = allocator::codegen(tcx);
-    let crate_info = CrateInfo::new(tcx, target_cpu);
+    let mut crate_info = CrateInfo::new(tcx, target_cpu);
+    // When `-Clto=thin` or `-Clto=fat` is passed, `rustc_codegen_ssa::back::link` normally strips
+    // Rust object files from every upstream `.rlib` (including sysroot `std`/`core`/`alloc`)
+    // assuming LLVM LTO absorbed them. Mark every upstream crate NOT absorbed into kfrc's
+    // Whole-Program Fat LTO so `rustc`'s linker keeps those `.rlib` archives intact!
+    if matches!(
+        tcx.sess.lto(),
+        rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat
+    ) {
+        let absorbed_ids: HashSet<u64> = if inmem_plan.run_fat_lto {
+            inmem_plan.inmem_deps.iter().map(|u| u.crate_id).collect()
+        } else {
+            HashSet::default()
+        };
+        for &cnum in tcx.crates(()) {
+            let dep_id = tcx.stable_crate_id(cnum).as_u64();
+            if !absorbed_ids.contains(&dep_id) {
+                crate_info.is_no_builtins.insert(cnum);
+            }
+        }
+    }
 
     // Freeze the single crate-wide `Arc<RecordedTypes>` and immediately hand off `build +
     // pre_opt_fast + opt+cg + obj` to the background coordinator thread so `rustc` starts
@@ -763,8 +783,12 @@ fn finish_cfg_codegen(
         }
     }
 
-    // Route C: Publish immutable post-`pre_opt_fast` S-IR unit for upstream `rlib` into RAM.
-    if let Some(rlib_path) = inmem_plan.publish_rlib {
+    // Route C: Publish immutable post-`pre_opt_fast` S-IR unit for upstream `rlib` into RAM
+    // (`kfrc-server`) and/or serialize `.kfrc.ir` for embedding inside `.rlib` (cross-process LTO).
+    let mut embedded_ir_bytes: Option<Vec<u8>> = None;
+    if inmem_plan.publish_rlib.is_some() || inmem_plan.embed_rlib_ir {
+        let publish_to_ram = inmem_plan.publish_rlib.is_some();
+        let rlib_path = inmem_plan.publish_rlib.flatten();
         let unit = Arc::new(InMemCrateUnit {
             crate_name: crate_name.clone(),
             crate_id: inmem_plan.crate_id,
@@ -789,7 +813,12 @@ fn finish_cfg_codegen(
             runtime_specs: runtime_specs.clone(),
             is_deferred_stub: inmem_plan.emit_deferred_stub,
         });
-        inmem_lto::store().publish(unit);
+        if inmem_plan.embed_rlib_ir && !inmem_plan.emit_deferred_stub {
+            embedded_ir_bytes = Some(kfrc_cfg::cross_crate_codec::encode_crate_unit(&unit));
+        }
+        if publish_to_ram {
+            inmem_lto::store().publish(unit);
+        }
 
         if inmem_plan.emit_deferred_stub {
             let modules = if let Some((name, path)) = output_shards.into_iter().next() {
@@ -1092,6 +1121,7 @@ fn finish_cfg_codegen(
         }
     }
 
+    let embedded_ir_size = embedded_ir_bytes.as_ref().map_or(0, Vec::len);
     let modules = if output_shards.is_empty() {
         Vec::new()
     } else {
@@ -1210,6 +1240,7 @@ fn finish_cfg_codegen(
         fn write_cgu_object(
             mut functions: Vec<ObjectFunction>,
             mut data_objects: Vec<kfrc_body::DataObject>,
+            kfrc_ir_payload: Option<&[u8]>,
         ) -> Result<Vec<u8>, kfrc_object::ObjectError> {
             let needs_cpu_caps = functions.iter().any(|f| {
                 f.function
@@ -1217,6 +1248,7 @@ fn finish_cfg_codegen(
                     .iter()
                     .any(|r| r.target == kfrc_cfg::codegen::runtime::CPU_CAPS_SYMBOL)
             });
+            let empty_weak = HashSet::default();
             if needs_cpu_caps
                 && !data_objects
                     .iter()
@@ -1229,22 +1261,29 @@ fn finish_cfg_codegen(
                     binding: SymbolBinding::Weak { hidden: true },
                 });
                 data_objects.push(caps_data);
-                let empty_weak = HashSet::default();
-                kfrc_object::write_object_with_init_array(
+                kfrc_object::write_object_with_options(
                     &functions,
                     &data_objects,
                     &empty_weak,
                     &[kfrc_cfg::codegen::runtime::CPU_CAPS_INIT_SYMBOL],
+                    kfrc_ir_payload,
                 )
             } else {
-                kfrc_object::write_object_with_data(&functions, &data_objects)
+                kfrc_object::write_object_with_options(
+                    &functions,
+                    &data_objects,
+                    &empty_weak,
+                    &[],
+                    kfrc_ir_payload,
+                )
             }
         }
 
         let mut built_modules = Vec::with_capacity(object_tasks.len());
+        let embedded_ir_len = embedded_ir_bytes.as_ref().map_or(0, Vec::len);
         if object_tasks.len() == 1 {
             let (name, path, functions, data_objects) = object_tasks.pop().unwrap();
-            let bytes = write_cgu_object(functions, data_objects)
+            let bytes = write_cgu_object(functions, data_objects, embedded_ir_bytes.as_deref())
                 .map_err(|error| format!("kfrc-cfg: {error}"))?;
             fs::write(&path, bytes)
                 .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
@@ -1259,26 +1298,37 @@ fn finish_cfg_codegen(
                 links_from_incr_cache: Vec::new(),
             });
         } else {
-            let results = pool.map(object_tasks, |(name, path, functions, data_objects)| {
-                let bytes = write_cgu_object(functions, data_objects)
-                    .map_err(|error| format!("kfrc-cfg: {error}"))?;
-                fs::write(&path, bytes)
-                    .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
-                Ok::<_, String>(CompiledModule {
-                    name,
-                    kind: ModuleKind::Regular,
-                    object: Some(path),
-                    dwarf_object: None,
-                    bytecode: None,
-                    assembly: None,
-                    llvm_ir: None,
-                    links_from_incr_cache: Vec::new(),
+            let mut ir_for_shard0 = embedded_ir_bytes;
+            let shard_tasks: Vec<_> = object_tasks
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (name, path, functions, data_objects))| {
+                    let ir = if idx == 0 { ir_for_shard0.take() } else { None };
+                    (name, path, functions, data_objects, ir)
                 })
-            });
+                .collect();
+            let results =
+                pool.map(shard_tasks, |(name, path, functions, data_objects, ir)| {
+                    let bytes = write_cgu_object(functions, data_objects, ir.as_deref())
+                        .map_err(|error| format!("kfrc-cfg: {error}"))?;
+                    fs::write(&path, bytes)
+                        .map_err(|error| format!("kfrc-cfg: writing {}: {error}", path.display()))?;
+                    Ok::<_, String>(CompiledModule {
+                        name,
+                        kind: ModuleKind::Regular,
+                        object: Some(path),
+                        dwarf_object: None,
+                        bytecode: None,
+                        assembly: None,
+                        llvm_ir: None,
+                        links_from_incr_cache: Vec::new(),
+                    })
+                });
             for res in results {
                 built_modules.push(res?);
             }
         }
+        let _ = embedded_ir_len;
         if let Some(ref out_dir) = inmem_plan.fallback_obj_dir {
             for dep in &deferred_fallback_deps {
                 built_modules.push(inmem_lto::materialize_deferred_unit(
@@ -1318,8 +1368,13 @@ fn finish_cfg_codegen(
             ),
             _ => String::new(),
         };
+        let ir_tag = if embedded_ir_size > 0 {
+            format!(" ir_embed={embedded_ir_size}B")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} reintern={cgu_reinternalized_count} inlined={total_inlined} shape_eq={shape_dedup} text={emitted_text_bytes}B{xcrate_tag} | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
+            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} reintern={cgu_reinternalized_count} inlined={total_inlined} shape_eq={shape_dedup} text={emitted_text_bytes}B{ir_tag}{xcrate_tag} | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
             ms(t0, tc),
             ms(tc, te),
             ms(te, tb),

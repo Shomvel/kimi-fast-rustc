@@ -17,6 +17,7 @@ pub use kfrc_cfg_x64 as codegen;
 pub use kfrc_cfg_x64::runtime;
 
 pub mod cross_crate;
+pub mod cross_crate_codec;
 pub mod pipeline;
 pub mod program;
 

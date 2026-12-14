@@ -92,6 +92,10 @@ pub fn write_object_with_data_and_weak_refs(
     write_object_with_init_array(functions, data, weak_undefined_refs, &[])
 }
 
+/// Non-allocated `SHF_EXCLUDE` ELF section name carrying serialized `kfrc-cfg` IR inside `.rlib`
+/// object members for cross-process Thin/Fat LTO (automatically stripped from linked binaries).
+pub const KFRC_IR_SECTION_NAME: &str = ".kfrc.ir";
+
 /// Emit an ELF64 object file with optional `.init_array` constructor function symbols
 /// (Backend v3 M5 S6: used for one-shot `.init_array` `__kfrc_init_cpu_caps` startup
 /// initialization with `Weak { hidden: true }` deduplication across crates).
@@ -100,6 +104,18 @@ pub fn write_object_with_init_array(
     data: &[DataObject],
     weak_undefined_refs: &HashSet<&str>,
     init_array_symbols: &[&str],
+) -> Result<Vec<u8>, ObjectError> {
+    write_object_with_options(functions, data, weak_undefined_refs, init_array_symbols, None)
+}
+
+/// Emit an ELF64 object file with optional `.init_array` entries and an optional non-allocated
+/// `SHF_EXCLUDE` `.kfrc.ir` section for cross-process LTO persistence inside `.rlib` archives.
+pub fn write_object_with_options(
+    functions: &[ObjectFunction],
+    data: &[DataObject],
+    weak_undefined_refs: &HashSet<&str>,
+    init_array_symbols: &[&str],
+    kfrc_ir_payload: Option<&[u8]>,
 ) -> Result<Vec<u8>, ObjectError> {
     let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     object.add_file_symbol(b"kfrc".to_vec());
@@ -333,6 +349,19 @@ pub fn write_object_with_init_array(
             ));
         }
     }
+    if let Some(payload) = kfrc_ir_payload
+        && !payload.is_empty()
+    {
+        let ir_sec = object.add_section(
+            Vec::new(),
+            KFRC_IR_SECTION_NAME.as_bytes().to_vec(),
+            object::SectionKind::Metadata,
+        );
+        object.section_mut(ir_sec).flags = object::SectionFlags::Elf {
+            sh_flags: u64::from(object::elf::SHF_EXCLUDE),
+        };
+        object.append_section_data(ir_sec, payload, 1);
+    }
     for (section, offset, target, addend, flags, thread_local) in pending_relocations {
         require_storage_kind(&mut storage_kinds, target, thread_local)?;
         let symbol = match sym_ids.get(target).copied() {
@@ -446,6 +475,15 @@ pub struct ExtractedX86Asm {
     pub align: u64,
     /// `(offset, kind ('c' = PLT32, 'p' = PC32, 'g' = GOTPCREL), symbol, addend)`.
     pub relocs: Vec<(u32, char, String, i64)>,
+}
+
+/// Extract the raw `.kfrc.ir` section bytes from an ELF64 object member, if present.
+pub fn extract_kfrc_ir_from_elf(elf: &[u8]) -> Option<Vec<u8>> {
+    use object::{Object as _, ObjectSection as _};
+    let file = object::File::parse(elf).ok()?;
+    let sec = file.section_by_name(KFRC_IR_SECTION_NAME)?;
+    let data = sec.data().ok()?;
+    (!data.is_empty()).then(|| data.to_vec())
 }
 
 /// Extract the single `.text` section bytes and 32-bit relocations from an x86-64 ELF object
@@ -747,5 +785,34 @@ mod bss_tests {
         assert_ne!(hi, wi);
         assert_ne!(hi, ci);
         assert_ne!(wi, ci);
+    }
+
+    #[test]
+    fn kfrc_ir_section_is_non_alloc_shf_exclude() {
+        let payload = b"KFRCIR\x00\x01test-payload";
+        let f = ObjectFunction {
+            function: EncodedFunction {
+                symbol: "f".into(),
+                bytes: vec![0xC3],
+                align: 1,
+                relocations: vec![],
+                section_tier: CodeSectionTier::Normal,
+            },
+            binding: SymbolBinding::Global { hidden: false },
+        };
+        let elf = write_object_with_options(&[f], &[], &HashSet::default(), &[], Some(payload))
+            .unwrap();
+        let parsed = object::File::parse(&*elf).unwrap();
+        let sec = parsed
+            .section_by_name(KFRC_IR_SECTION_NAME)
+            .expect(".kfrc.ir section missing");
+        match sec.flags() {
+            object::SectionFlags::Elf { sh_flags } => {
+                assert_ne!(sh_flags & u64::from(object::elf::SHF_EXCLUDE), 0);
+                assert_eq!(sh_flags & u64::from(object::elf::SHF_ALLOC), 0);
+            }
+            other => panic!("unexpected section flags: {other:?}"),
+        }
+        assert_eq!(extract_kfrc_ir_from_elf(&elf).as_deref(), Some(payload.as_slice()));
     }
 }
