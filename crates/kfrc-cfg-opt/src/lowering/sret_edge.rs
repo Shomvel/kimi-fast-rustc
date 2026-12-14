@@ -2,13 +2,71 @@
 //! merged with constants for its fieldless variant. Delay payload loads until
 //! the edge that passes them. Keep the slot lifetime and the callee ABI intact.
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
+use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::ir::{
-    BlockId, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueId, decode_binop,
+    BlockId, Function, JumpTarget, Opcode, RangeU32, SlotId, Terminator, ValueId, decode_binop,
 };
+
+mod retest;
+#[cfg(test)]
+#[path = "sret_edge/tests.rs"]
+mod split_tests;
+mod word;
+
+// The last call wrote a local return slot. From the call to the branch there
+// are only ordinary loads from it, literals, and the compare. A store, call,
+// pinned access or lifetime boundary would invalidate this snapshot.
+fn snapshot(f: &Function, head: BlockId) -> Option<(ValueId, &[ValueId])> {
+    let block = &f.blocks[head.index()];
+    let Terminator::Branch { cond, .. } = block.term else {
+        return None;
+    };
+    let insts = &block.insts;
+    let pos = insts.iter().rposition(|&v| {
+        let r = f.inst(v);
+        !r.is_dead() && r.op == Opcode::Call
+    })?;
+    let call = insts[pos];
+    let cr = f.inst(call);
+    let addr = ValueId(*f.extra_slice(cr.a, cr.b).first()?);
+    let slot = f.inst(addr);
+    if slot.op != Opcode::SlotAddr || f.is_slot_retired(SlotId(slot.aux)) {
+        return None;
+    }
+    let decl = &f.slots[slot.aux as usize];
+    if decl.is_indirect_ret
+        || !decl.alias.is_local()
+        || !matches!(f.types.shape(f.ty(call)), TypeShape::PlaceAddress { pointee } if *pointee == decl.ty)
+    {
+        return None;
+    }
+    let after = &insts[pos + 1..];
+    after
+        .iter()
+        .all(|&v| {
+            let r = f.inst(v);
+            r.is_dead()
+                || (!r.is_pinned()
+                    && match r.op {
+                        Opcode::Const => true,
+                        Opcode::BinOp => v == cond,
+                        Opcode::Load => r.a == addr.0 && r.alias == decl.alias,
+                        _ => false,
+                    })
+        })
+        .then_some((addr, after))
+}
 
 pub(super) fn sink_result_lanes(f: &mut Function) {
     if f.slots.is_empty() || f.callees.is_empty() {
         return;
+    }
+    let env = PassEnv::get();
+    if !env.is_disabled("sret_retest") {
+        retest::thread(f);
+    }
+    if !env.is_disabled("sret_word") {
+        word::fold(f);
     }
     let mut counted = false;
     for bi in 0..f.blocks.len() {
@@ -62,41 +120,20 @@ pub(super) fn sink_result_lanes(f: &mut Function) {
             continue;
         }
 
-        // Prove the snapshot stays unchanged up to the edge. In particular a
-        // StorageDead, another call, store, or volatile access always stops us.
-        let insts = &f.blocks[bi].insts;
-        let Some(call_pos) = insts
-            .iter()
-            .rposition(|&v| !f.inst(v).is_dead() && f.inst(v).op == Opcode::Call)
-        else {
+        let Some((base, after)) = snapshot(f, bb) else {
             continue;
         };
-        let call = insts[call_pos];
-        let cr = f.inst(call);
-        if !matches!(f.types.shape(f.ty(call)), TypeShape::PlaceAddress { pointee } if *pointee == decl.ty)
-            || f.extra_slice(cr.a, cr.b).first() != Some(&addr.0)
-        {
+        if base != addr || !after.contains(&tag) {
             continue;
         }
-        if insts[call_pos + 1..].iter().any(|&v| {
-            let r = f.inst(v);
-            !(r.is_dead()
-                || v == cond
-                || r.op == Opcode::Const
-                || (r.op == Opcode::Load
-                    && !r.is_pinned()
-                    && r.a == addr.0
-                    && r.alias == load.alias))
-        }) {
-            continue;
-        }
+        let start = f.blocks[bi].insts.len() - after.len();
 
         if !counted {
             f.recompute_uses();
             counted = true;
         }
         let args = f.edge_arg_slice(payload_edge.args);
-        let lanes: Vec<_> = f.blocks[bi].insts[call_pos + 1..]
+        let lanes: Vec<_> = f.blocks[bi].insts[start..]
             .iter()
             .copied()
             .filter(|&v| {
