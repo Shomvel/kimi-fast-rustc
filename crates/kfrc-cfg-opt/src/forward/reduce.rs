@@ -1499,8 +1499,19 @@ pub(super) fn reduce_single_inst(
                             };
                             let by_semantic =
                                 !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_lattice_v2")
-                                    && crate::semantic::seed_value_facts(out, l)
-                                        .is_some_and(|sf| sf.is_mask_redundant(rc));
+                                    && if !kfrc_cfg_ir::PassEnv::get()
+                                        .is_disabled("semantic_query_wiring")
+                                    {
+                                        crate::semantic::SemanticQuery::with_block_rel(
+                                            out,
+                                            &[],
+                                            Some(&path_facts.rel),
+                                        )
+                                        .is_mask_redundant(l, rc, None)
+                                    } else {
+                                        crate::semantic::seed_value_facts(out, l)
+                                            .is_some_and(|sf| sf.is_mask_redundant(rc))
+                                    };
                             by_fact || by_cast || by_semantic
                         } else {
                             false
@@ -1986,10 +1997,25 @@ pub(super) fn reduce_single_inst(
             if matches!(
                 final_op,
                 BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-            ) && let Some(b_res) = path_facts.eval_cmp(out, final_op, rec.is_signed(), ca, cb)
-            {
-                stats.constants_folded += 1;
-                return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
+            ) {
+                let folded_cmp = path_facts
+                    .eval_cmp(out, final_op, rec.is_signed(), ca, cb)
+                    .or_else(|| {
+                        if !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_query_wiring") {
+                            crate::semantic::SemanticQuery::with_block_rel(
+                                out,
+                                &[],
+                                Some(&path_facts.rel),
+                            )
+                            .eval_cmp(final_op, rec.is_signed(), ca, cb, None)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(b_res) = folded_cmp {
+                    stats.constants_folded += 1;
+                    return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
+                }
             }
             let mut nrec = InstRec::new(
                 Opcode::BinOp,
@@ -2765,7 +2791,7 @@ pub(super) fn reduce_single_inst(
                 return emit_const_scalar(out, bb, 0, ty, gvn);
             }
             if !kfrc_cfg_ir::PassEnv::get().is_disabled("assume_dom_bce")
-                && path_facts.proves_u_lt_from_assume(idx, len)
+                && path_facts.proves_u_lt_from_assume(out, idx, len)
             {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, 0, ty, gvn);

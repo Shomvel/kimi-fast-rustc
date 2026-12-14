@@ -242,8 +242,40 @@ struct CachedMemVal {
 /// Run one double-buffered Turboshaft-style fused forward pass (consuming `input` by value
 /// so `TypeTable`, `slots`, `symbols`, and `data_objects` are moved into `out` with zero cloning!).
 pub fn fused_forward_reduce(
-    mut input: Function,
+    input: Function,
     lattice: Option<&LatticeResult>,
+    callees: &dyn CalleeProvider,
+    enable_inline: bool,
+) -> (Function, ForwardStats) {
+    fused_forward_reduce_impl(
+        input,
+        lattice.map(|l| l.values.as_slice()),
+        lattice.map(|l| l.reachable_blocks.as_slice()),
+        callees,
+        enable_inline,
+    )
+}
+
+/// Run one fused forward pass consuming a cached [`crate::semantic::SemanticAnalysis`].
+pub fn fused_forward_reduce_with_semantic(
+    input: Function,
+    semantic: Option<&crate::semantic::SemanticAnalysis>,
+    callees: &dyn CalleeProvider,
+    enable_inline: bool,
+) -> (Function, ForwardStats) {
+    fused_forward_reduce_impl(
+        input,
+        semantic.map(|s| s.vals.as_slice()),
+        semantic.map(|s| s.reachable_blocks.as_slice()),
+        callees,
+        enable_inline,
+    )
+}
+
+fn fused_forward_reduce_impl(
+    mut input: Function,
+    lat_values: Option<&[crate::semantic::SemanticVal]>,
+    lat_reachable: Option<&[bool]>,
     callees: &dyn CalleeProvider,
     enable_inline: bool,
 ) -> (Function, ForwardStats) {
@@ -307,8 +339,8 @@ pub fn fused_forward_reduce(
     // Allocate reachable output blocks in RPO.
     let mut block_map: Vec<Option<BlockId>> = vec![None; input.blocks.len()];
     for &old_bb in &dom.rpo {
-        if let Some(lat) = lattice
-            && !lat.reachable_blocks[old_bb.index()]
+        if let Some(reach) = lat_reachable
+            && !reach[old_bb.index()]
         {
             continue;
         }
@@ -550,8 +582,8 @@ pub fn fused_forward_reduce(
             // 1. Check if the combined optimistic lattice already proved this pure inst a constant!
             if !rec.is_pinned()
                 && !matches!(rec.op, Opcode::Const | Opcode::Param | Opcode::BlockParam)
-                && let Some(lat) = lattice
-                && let Some(c) = lat.values[old_v.index()].as_const()
+                && let Some(vals) = lat_values
+                && let Some(c) = vals[old_v.index()].as_const()
                 && out.scalar_int_info(ty).is_some()
             {
                 let new_v = emit_const_scalar(&mut out, cur_bb, c, ty, &mut gvn);

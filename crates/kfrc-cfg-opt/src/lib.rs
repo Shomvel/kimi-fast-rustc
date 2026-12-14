@@ -35,13 +35,72 @@ pub use kfrc_cfg_ir::PassEnv;
 
 use kfrc_cfg_ir::analysis::AnalysisCache;
 use kfrc_cfg_ir::ir::{CompileTier, FuncFlags, Function, Opcode, Terminator, ValueId};
-use crate::forward::{CalleeProvider, ForwardStats, fused_forward_reduce};
+use crate::forward::{
+    CalleeProvider, ForwardStats, fused_forward_reduce, fused_forward_reduce_with_semantic,
+};
 use crate::idioms::{IdiomStats, run_endian_combine};
 use crate::lattice::solve_combined_lattice;
 use crate::legalize::LegalizeStats;
-use crate::loops::{LoopOptStats, optimize_loops_and_heap_with_callees};
+use crate::loops::{LoopOptStats, optimize_loops_and_heap_with_semantic};
 use crate::memcpyopt::{MemcpyOptStats, run_memcpyopt_stage};
+use crate::semantic::{DomRelationTable, SemanticAnalysis};
 use kfrc_cfg_ir::summary::FuncTier;
+
+/// Pipeline-scoped analysis cache combining IR structural epoch caches (`AnalysisCache`) with
+/// the `(graph_id, cfg_epoch, def_epoch)`-keyed [`SemanticAnalysis`] (`SemanticVal` lattice +
+/// lazily constructed `DomRelationTable`).
+#[derive(Clone, Debug, Default)]
+pub struct OptCache {
+    pub ir: AnalysisCache,
+    semantic: Option<((u64, u32, u32), SemanticAnalysis)>,
+}
+
+impl OptCache {
+    pub fn new(func: &Function) -> Self {
+        Self {
+            ir: AnalysisCache::new(func),
+            semantic: None,
+        }
+    }
+
+    /// Return cached [`SemanticAnalysis`] when `(graph_id, cfg_epoch, def_epoch)` matches
+    /// (lazily building `DomRelationTable` if requested and function is non-trivial);
+    /// otherwise solve `solve_combined_lattice` once and cache.
+    pub fn semantic(&mut self, func: &mut Function, build_dom_rel: bool) -> &SemanticAnalysis {
+        let key = (func.graph_id, func.cfg_epoch, func.def_epoch);
+        let hit = self.semantic.as_ref().is_some_and(|(k, _)| *k == key);
+        if hit {
+            self.ir.skipped += 1;
+            let need_dom = build_dom_rel
+                && self.semantic.as_ref().unwrap().1.dom_rel.is_none()
+                && !DomRelationTable::should_skip(func);
+            if need_dom {
+                let dom = self.ir.dom(func);
+                self.semantic.as_mut().unwrap().1.ensure_dom_rel(func, dom);
+            }
+            return &self.semantic.as_ref().unwrap().1;
+        }
+        let lat = solve_combined_lattice(func);
+        self.ir.mark_lattice_fresh(func);
+        let dom = if build_dom_rel && !DomRelationTable::should_skip(func) {
+            Some(self.ir.dom(func).clone())
+        } else {
+            None
+        };
+        let sem = SemanticAnalysis::from_lattice(func, dom.as_ref(), lat, build_dom_rel);
+        self.semantic = Some((key, sem));
+        &self.semantic.as_ref().unwrap().1
+    }
+
+    /// Borrow cached [`SemanticAnalysis`] only if already fresh for `func`'s current epochs.
+    #[inline]
+    pub fn semantic_if_fresh(&self, func: &Function) -> Option<&SemanticAnalysis> {
+        let key = (func.graph_id, func.cfg_epoch, func.def_epoch);
+        self.semantic
+            .as_ref()
+            .and_then(|(k, s)| (*k == key).then_some(s))
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptStats {
@@ -502,7 +561,7 @@ pub fn optimize_function_with_cha(
             CompileTier::Tier2Hot => cfg.max_forward_rounds,
         }
     };
-    let mut cache = AnalysisCache::new(&func);
+    let mut cache = OptCache::new(&func);
 
     // Stage 4 Early-SROA: lift unescaped local stack slots into SSA values BEFORE `CopyingPhase`
     // so `InliningReducer` sees clean `Const` / `KnownVariant` arguments immediately!
@@ -526,21 +585,20 @@ pub fn optimize_function_with_cha(
             let r = func.inst(v);
             !r.is_dead() && matches!(r.op, kfrc_cfg_ir::ir::Opcode::Discriminant)
         });
-    let lat = if env.is_disabled("lattice") || skip_trivial_lattice {
+    let sem_opt = if env.is_disabled("lattice") || skip_trivial_lattice {
         None
     } else {
-        let l = solve_combined_lattice(&mut func);
-        stats.lattice_rounds = l.iterations;
-        cache.mark_lattice_fresh(&func);
+        let s = cache.semantic(&mut func, false);
+        stats.lattice_rounds = s.iterations;
         env.post_pass(&func, "lattice");
-        Some(l)
+        Some(s)
     };
 
     // Phase 1b: Double-Buffered Turboshaft CopyingPhase (immediate terminator folding + live-slot compaction).
     let mut reduced = if env.is_disabled("forward") {
         func
     } else {
-        let (r, fstats) = fused_forward_reduce(func, lat.as_ref(), callees, cfg.inline);
+        let (r, fstats) = fused_forward_reduce_with_semantic(func, sem_opt, callees, cfg.inline);
         if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&r) {
             panic!("verify post-round0 `{}` failed: {e}", r.symbol);
         }
@@ -594,7 +652,7 @@ pub fn optimize_function_with_cha(
             }
             env.post_pass(&reduced, "memcpyopt");
         }
-        cache.mark_memcpyopt_fresh(&reduced);
+        cache.ir.mark_memcpyopt_fresh(&reduced);
     }
 
     // Phase 1c.5: Backend v3 M4 Two-Phase Partial Escape Analysis (PEA) & Allocation Sinking.
@@ -641,18 +699,13 @@ pub fn optimize_function_with_cha(
             let skip_mid_lat = reduced.blocks.len() == 1
                 && reduced.num_insts() <= 24
                 && !matches!(reduced.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. });
-            let lat_mid = if env.is_disabled("lattice") || skip_mid_lat {
-                None
-            } else if cache.is_lattice_fresh(&reduced) {
-                cache.skipped += 1;
+            let sem_mid = if env.is_disabled("lattice") || skip_mid_lat {
                 None
             } else {
-                let l = solve_combined_lattice(&mut reduced);
-                cache.mark_lattice_fresh(&reduced);
-                Some(l)
+                Some(cache.semantic(&mut reduced, false))
             };
             let (mut reduced2, f2) =
-                fused_forward_reduce(reduced, lat_mid.as_ref(), callees, allow_inline);
+                fused_forward_reduce_with_semantic(reduced, sem_mid, callees, allow_inline);
             if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced2) {
                 panic!(
                     "verify post-round{} `{}` failed: {e}",
@@ -685,8 +738,8 @@ pub fn optimize_function_with_cha(
                 && (reduced2.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
                     || reduced2.slots.iter().any(|s| s.size >= 16))
             {
-                if cache.is_memcpyopt_fresh(&reduced2) {
-                    cache.skipped += 1;
+                if cache.ir.is_memcpyopt_fresh(&reduced2) {
+                    cache.ir.skipped += 1;
                 } else {
                     let mc2 = run_memcpyopt_stage(&mut reduced2, cfg.inline);
                     mc_changed = mc2.copies_forwarded > 0
@@ -702,7 +755,7 @@ pub fn optimize_function_with_cha(
                         }
                         env.post_pass(&reduced2, "memcpyopt");
                     }
-                    cache.mark_memcpyopt_fresh(&reduced2);
+                    cache.ir.mark_memcpyopt_fresh(&reduced2);
                 }
             }
             prev_inlined = allow_inline && f2.calls_inlined > 0;
@@ -782,7 +835,7 @@ pub fn optimize_function_with_cha(
     if cfg.run_loops
         && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS | FuncFlags::HAS_BOUNDS_CHECK)
     {
-        let lstats = optimize_loops_and_heap_with_callees(&mut reduced, callees);
+        let lstats = optimize_loops_and_heap_with_semantic(&mut reduced, callees, Some(&mut cache));
         let loops_mutated = lstats.perceus_reuses > 0
             || lstats.heap_elided_to_stack > 0
             || lstats.bounds_checks_eliminated > 0
@@ -815,8 +868,8 @@ pub fn optimize_function_with_cha(
         // Stage 4 ordering invariant: `dse` (`dead_slot_dse` + `straight_line_overwrite_dse`)
         // ALWAYS runs BEFORE `store_coalesce` (`endian_combine` / `store_merge`).
         if !env.is_disabled("dse") && !env.is_disabled("straight_line_dse") {
-            if cache.is_dse_fresh(&reduced) {
-                cache.skipped += 1;
+            if cache.ir.is_dse_fresh(&reduced) {
+                cache.ir.skipped += 1;
             } else {
                 let dse_slots = memcpyopt::run_dead_slot_dse(&mut reduced);
                 let dse_sl = memcpyopt::run_straight_line_overwrite_dse(&mut reduced);
@@ -825,7 +878,7 @@ pub fn optimize_function_with_cha(
                     stats.memcpyopt.dead_slot_writes_removed += dse;
                     pass_state.record(&mut reduced, "straight_line_dse", PreservedAnalyses::CFG_ONLY);
                 }
-                cache.mark_dse_fresh(&reduced);
+                cache.ir.mark_dse_fresh(&reduced);
             }
         }
         if !env.is_disabled("memcpyopt") && !env.is_disabled("endian_combine") {
@@ -837,15 +890,15 @@ pub fn optimize_function_with_cha(
             }
         }
         if !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
-            if cache.is_store_coalesce_fresh(&reduced) {
-                cache.skipped += 1;
+            if cache.ir.is_store_coalesce_fresh(&reduced) {
+                cache.ir.skipped += 1;
             } else {
                 let merged = crate::memcpyopt::run_store_merge(&mut reduced);
                 if merged > 0 {
                     stats.memcpyopt.narrow_or_inplace_copies += merged;
                     pass_state.record(&mut reduced, "store_merge", PreservedAnalyses::CFG_ONLY);
                 }
-                cache.mark_store_coalesce_fresh(&reduced);
+                cache.ir.mark_store_coalesce_fresh(&reduced);
             }
         }
         if !env.is_disabled("slp") {
@@ -900,8 +953,8 @@ pub fn optimize_function_with_cha(
         stats.forward += f2;
         reduced = cleaned;
         if cfg.run_loops && !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
-            if cache.is_store_coalesce_fresh(&reduced) {
-                cache.skipped += 1;
+            if cache.ir.is_store_coalesce_fresh(&reduced) {
+                cache.ir.skipped += 1;
             } else {
                 let merged2 = crate::memcpyopt::run_store_merge(&mut reduced);
                 if merged2 > 0 {
@@ -910,7 +963,7 @@ pub fn optimize_function_with_cha(
                     reduced.bump_def_epoch();
                     env.post_pass(&reduced, "store_merge_post");
                 }
-                cache.mark_store_coalesce_fresh(&reduced);
+                cache.ir.mark_store_coalesce_fresh(&reduced);
             }
         }
     }
@@ -946,7 +999,7 @@ pub fn optimize_function_with_cha(
         }
     }
 
-    stats.epochs_skipped = cache.skipped;
+    stats.epochs_skipped = cache.ir.skipped;
     stats.flags = reduced.compute_flags();
     (reduced, stats)
 }

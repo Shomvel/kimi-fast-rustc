@@ -661,11 +661,7 @@ fn adv6_assume_dom_bce_and_eqprop_eliminate_redundant_checks() {
     // Also verify DomRelationTable directly.
     let dom = kfrc_cfg_ir::ir::DomTree::build(&f);
     let dr = DomRelationTable::build(&f, &dom);
-    let q = SemanticQuery {
-        func: &f,
-        vals: &[],
-        dom_rel: Some(&dr),
-    };
+    let q = SemanticQuery::new(&f, &[], Some(&dr));
     assert!(q.provably_lt_u(p_idx, p_len, bb_eq));
 
     let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
@@ -1238,4 +1234,322 @@ fn phase_u1_loop_widen_alignment_and_rotate_cross_typed_copy() {
         kfrc_cfg_ir::dump::dump_function(&opt)
     );
     kfrc_cfg_ir::verify::verify_function_strict(&opt).expect("must pass strict verify after rotate");
+}
+
+#[test]
+fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
+    // 1. Switch multi-case arm merges [2, 5]; otherwise excludes small cases {0, 1, 2, 5} via
+    //    `excluded_small` + `not_eq_consts`, allowing `SemanticQuery::eval_cmp` to fold `d != 1`.
+    // 2. Multi-hop `eq_vars` + `AddUnchecked` proves `idx < len` in `provably_lt_u`.
+    // 3. `is_race_free_speculatable_load` accepts Frozen/protected-Unique/local-slot/rodata
+    //    and rejects SHARED_UNKNOWN (`!Freeze`), cold blocks, and `live_slots_in_arm`.
+    // 4. `OptCache::semantic` hits cache on unchanged epochs and invalidates on `bump_cfg_epoch`.
+    let mut types = RecordedTypes::new();
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let ref_u64 = types.intern(
+        TypeShape::Reference {
+            pointee: u64_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let mut f = Function::new(
+        "phase_u2_u3_test",
+        FunctionAbi {
+            args: vec![
+                PassMode::Direct,
+                PassMode::Direct,
+                PassMode::Direct,
+                PassMode::Direct,
+            ],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        types,
+    );
+    let s0 = f.add_slot(StackSlotDecl {
+        ty: u64_ty,
+        size: 8,
+        align: 8,
+        alias: AliasDomain::local(0),
+        is_indirect_ret: false,
+    });
+    let bb0 = f.new_block();
+    let bb_mid = f.new_block();
+    let bb_other = f.new_block();
+    let bb_cold = f.new_block();
+    f.blocks[bb_cold.index()].is_cold = true;
+
+    let p_disc = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let p_frozen = f.add_param(ref_u64, ValueFact::NonNull, 8);
+    let p_shared = f.add_param(ref_u64, ValueFact::NonNull, 8);
+    let p_len = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    f.deref_args = vec![0, 8, 8, 0];
+    f.protected_frozen_mask = 1u64 << 1;
+
+    let c1 = f.add_const(ConstData::Scalar(1));
+    let v1 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(1),
+    );
+    let sp0 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
+        ref_u64,
+        ValueFact::NonNull,
+    );
+    let ld_frozen = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::frozen(1), 0, p_frozen.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let ld_shared = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p_shared.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let ld_slot = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp0.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let ld_cold = f.append_inst(
+        bb_cold,
+        InstRec::new(Opcode::Load, AliasDomain::frozen(1), 0, p_frozen.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(bb_cold, Terminator::Return(Some(ld_cold)));
+
+    f.set_term(
+        bb0,
+        Terminator::Switch {
+            discriminant: p_disc,
+            cases: vec![
+                (
+                    2,
+                    JumpTarget {
+                        block: bb_mid,
+                        args: RangeU32::EMPTY,
+                    },
+                ),
+                (
+                    5,
+                    JumpTarget {
+                        block: bb_mid,
+                        args: RangeU32::EMPTY,
+                    },
+                ),
+                (
+                    1,
+                    JumpTarget {
+                        block: bb_cold,
+                        args: RangeU32::EMPTY,
+                    },
+                ),
+            ],
+            otherwise: JumpTarget {
+                block: bb_other,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+
+    // Inside bb_mid: AddUnchecked(p_disc, 1) < p_len assumed -> proves `p_disc < p_len`!
+    let disc_plus_1 = f.append_inst(
+        bb_mid,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::AddUnchecked),
+            p_disc.0,
+            v1.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let lt_cond = f.append_inst(
+        bb_mid,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Lt),
+            disc_plus_1.0,
+            p_len.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    let assume_v = f.append_inst(
+        bb_mid,
+        InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, lt_cond.0, 0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(bb_mid, Terminator::Return(Some(ld_frozen)));
+    f.set_term(bb_other, Terminator::Return(Some(ld_shared)));
+    f.analyze_cfg_and_escapes();
+    f.blocks[bb_cold.index()].is_cold = true;
+    f.recompute_uses();
+
+    // Test OptCache epoch reuse & invalidation.
+    let mut opt_cache = kfrc_cfg_opt::OptCache::new(&f);
+    let _sem1 = opt_cache.semantic(&mut f, true);
+    assert_eq!(opt_cache.ir.skipped, 0);
+    let sem2 = opt_cache.semantic(&mut f, true).clone();
+    assert_eq!(opt_cache.ir.skipped, 1, "unchanged epochs must hit OptCache");
+    let q = sem2.query(&f);
+
+    // Switch multi-case range [2, 5] on bb_mid.
+    let mid_f = q.val_facts(p_disc, Some(bb_mid));
+    assert_eq!(mid_f.umin, 2);
+    assert_eq!(mid_f.umax, 5);
+    assert_eq!(
+        q.eval_cmp(BinaryOp::Ge, false, p_disc, v1, Some(bb_mid)),
+        Some(true)
+    );
+
+    // Switch otherwise exclusions on bb_other (excludes 1, 2, 5).
+    assert!(!q.may_equal_const(p_disc, 1, Some(bb_other)));
+    assert!(!q.may_equal_const(p_disc, 2, Some(bb_other)));
+    assert!(!q.may_equal_const(p_disc, 5, Some(bb_other)));
+    assert!(q.may_equal_const(p_disc, 3, Some(bb_other)));
+    assert_eq!(
+        q.eval_cmp(BinaryOp::Ne, false, p_disc, v1, Some(bb_other)),
+        Some(true)
+    );
+
+    // Block-local streaming `step_inst` + reverse `AddUnchecked` `provably_lt_u`.
+    let mut local_rel = sem2.dom_rel.as_ref().unwrap().entry[bb_mid.index()].clone();
+    local_rel.step_inst(&f, &sem2.vals, assume_v);
+    let q_mid = SemanticQuery::with_block_rel(&f, &sem2.vals, Some(&local_rel));
+    assert!(
+        q_mid.provably_lt_u(p_disc, p_len, bb_mid),
+        "AddUnchecked(p_disc, 1) < p_len must prove p_disc < p_len"
+    );
+
+    // Unified speculative load safety gate.
+    assert!(q.is_race_free_speculatable_load(bb0, ld_frozen, &[]));
+    assert!(q.is_race_free_speculatable_load(bb0, ld_slot, &[]));
+    assert!(
+        !q.is_race_free_speculatable_load(bb0, ld_slot, &[s0]),
+        "slot with StorageLive in arm must NOT be speculated"
+    );
+    assert!(
+        !q.is_race_free_speculatable_load(bb0, ld_shared, &[]),
+        "SHARED_UNKNOWN (!Freeze) load must NOT be speculated"
+    );
+    assert!(
+        !q.is_race_free_speculatable_load(bb_cold, ld_cold, &[]),
+        "cold/infrequent block load must NOT be speculated"
+    );
+
+    // Epoch bump invalidates OptCache cleanly.
+    f.bump_cfg_epoch();
+    assert!(opt_cache.semantic_if_fresh(&f).is_none());
+    let _sem3 = opt_cache.semantic(&mut f, true);
+    assert_eq!(opt_cache.ir.skipped, 1, "cfg_epoch bump must miss cache");
+
+    // 5. Soundness regression: comparing an `i8` Ordering value (`0..=255`, signed `[-1, 1]`)
+    //    against sign-extended `Const(u64::MAX)` (`-1i8`) MUST NOT fold to `false`!
+    let mut t2 = RecordedTypes::new();
+    let i8_ty = t2.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: true,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let u64_t2 = t2.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let cell_ty = t2.intern(
+        TypeShape::Adt {
+            name: "core::cell::UnsafeCell<u64>".to_owned(),
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    t2.record_unsafe_cell(cell_ty);
+    let ref_cell = t2.intern(
+        TypeShape::Reference {
+            pointee: cell_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let mut f2 = Function::new(
+        "eval_cmp_signext_neg1_and_licm_freeze",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        i8_ty,
+        t2,
+    );
+    let s_cell = f2.add_slot(StackSlotDecl {
+        ty: cell_ty,
+        size: 8,
+        align: 8,
+        alias: AliasDomain::local(0),
+        is_indirect_ret: false,
+    });
+    let b0 = f2.new_block();
+    let p_ord = f2.add_param(i8_ty, ValueFact::Unknown, 0);
+    let _p_unused = f2.add_param(u64_t2, ValueFact::Unknown, 0);
+    let c_neg1 = f2.add_const(ConstData::Scalar(u64::MAX as u128));
+    let v_neg1 = f2.append_inst(
+        b0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c_neg1.0, 0, 0),
+        i8_ty,
+        ValueFact::Const(u64::MAX),
+    );
+    let sp_cell = f2.append_inst(
+        b0,
+        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_cell.0, 0, 0),
+        ref_cell,
+        ValueFact::NonNull,
+    );
+    f2.append_inst(
+        b0,
+        InstRec::new(Opcode::Escape, AliasDomain::local(0), 0, sp_cell.0, 0),
+        u64_t2,
+        ValueFact::Unknown,
+    );
+    let ld_cell = f2.append_inst(
+        b0,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, sp_cell.0, 0),
+        u64_t2,
+        ValueFact::Unknown,
+    );
+    f2.set_term(b0, Terminator::Return(Some(p_ord)));
+    f2.analyze_cfg_and_escapes();
+    let q2 = SemanticQuery::new(&f2, &[], None);
+    assert_eq!(
+        q2.eval_cmp(BinaryOp::Eq, false, p_ord, v_neg1, Some(b0)),
+        None,
+        "SOUNDNESS: Eq(i8, Const(u64::MAX as -1i8)) must NOT falsely fold to false"
+    );
+    assert!(
+        !q2.is_licm_speculatable_load(b0, ld_cell, true),
+        "SOUNDNESS: escaped UnsafeCell slot must NEVER be speculatively hoisted even in read-only loop"
+    );
 }

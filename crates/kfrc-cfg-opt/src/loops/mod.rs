@@ -75,24 +75,48 @@ pub fn optimize_loops_and_heap_with_callees(
     func: &mut Function,
     callees: &dyn CalleeProvider,
 ) -> LoopOptStats {
+    optimize_loops_and_heap_with_semantic(func, callees, None)
+}
+
+/// Callee-aware hot-loop and heap-elision passes wired to the pipeline [`crate::OptCache`]
+/// (`SemanticAnalysis` + `DomRelationTable` epoch cache).
+pub fn optimize_loops_and_heap_with_semantic(
+    func: &mut Function,
+    callees: &dyn CalleeProvider,
+    mut opt_cache: Option<&mut crate::OptCache>,
+) -> LoopOptStats {
     let env = PassEnv::get();
     let flags = func.compute_flags();
     let mut stats = LoopOptStats::default();
+    let sem_wiring = !env.is_disabled("semantic_query_wiring");
 
     // Always run Perceus in-place reuse & non-escaping heap-to-stack promotion when heap ops exist.
     if flags.has(FuncFlags::HAS_HEAP_OPS) {
         if !env.is_disabled("perceus") {
+            let prev = stats.perceus_reuses;
             run_perceus_heap_reuse(func, &mut stats);
+            if stats.perceus_reuses > prev {
+                func.bump_mem_epoch();
+                func.bump_def_epoch();
+            }
             env.post_pass(func, "perceus");
         }
         if !env.is_disabled("heap2stack") {
+            let prev = stats.heap_elided_to_stack;
             run_heap_to_stack_elision(func, &mut stats);
+            if stats.heap_elided_to_stack > prev {
+                func.bump_mem_epoch();
+                func.bump_def_epoch();
+            }
             env.post_pass(func, "heap2stack");
         }
         if func.has_loops && !env.is_disabled("loop_perceus") {
             let lp = heap_opt::run_loop_carried_perceus(func, callees);
             if lp > 0 {
                 stats.loop_perceus_hoisted += lp;
+                func.bump_cfg_epoch();
+                func.bump_mem_epoch();
+                func.bump_def_epoch();
                 if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(func) {
                     panic!("verify post-loop_perceus `{}` failed: {e}", func.symbol);
                 }
@@ -104,7 +128,14 @@ pub fn optimize_loops_and_heap_with_callees(
     if !func.has_loops {
         if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
             let dom = DomTree::build(func);
-            run_semantic_bce(func, &dom, &mut stats);
+            let sem_snap = if sem_wiring && !env.is_disabled("lattice") {
+                opt_cache
+                    .as_deref_mut()
+                    .map(|c| c.semantic(func, true).clone())
+            } else {
+                None
+            };
+            run_semantic_bce(func, &dom, sem_snap.as_ref(), &mut stats);
             env.post_pass(func, "bce");
         }
         return stats;
@@ -121,6 +152,8 @@ pub fn optimize_loops_and_heap_with_callees(
         if scev::run_scev_bce(func, &dom, &mut stats) {
             func.analyze_cfg_and_escapes();
             func.recompute_uses();
+            func.bump_cfg_epoch();
+            func.bump_def_epoch();
             dom_dirty = true;
         }
         env.post_pass(func, "scev_bce");
@@ -132,9 +165,12 @@ pub fn optimize_loops_and_heap_with_callees(
     }
 
     if !env.is_disabled("rotate") {
+        let prev_rot = stats.loops_rotated;
         run_loop_rotate(func, &dom, &mut stats);
-        if stats.loops_rotated > 0 {
+        if stats.loops_rotated > prev_rot {
             func.analyze_cfg_and_escapes();
+            func.bump_cfg_epoch();
+            func.bump_def_epoch();
             dom_dirty = true;
         }
         env.post_pass(func, "rotate");
@@ -146,11 +182,20 @@ pub fn optimize_loops_and_heap_with_callees(
     }
     if !env.is_disabled("bce") {
         if flags.has(FuncFlags::HAS_BOUNDS_CHECK) {
-            run_semantic_bce(func, &dom, &mut stats);
+            let sem_snap = if sem_wiring && !env.is_disabled("lattice") {
+                opt_cache
+                    .as_deref_mut()
+                    .map(|c| c.semantic(func, true).clone())
+            } else {
+                None
+            };
+            run_semantic_bce(func, &dom, sem_snap.as_ref(), &mut stats);
         }
         if scev::run_scev_bce(func, &dom, &mut stats) {
             func.analyze_cfg_and_escapes();
             func.recompute_uses();
+            func.bump_cfg_epoch();
+            func.bump_def_epoch();
             dom_dirty = true;
         }
         env.post_pass(func, "bce");
@@ -160,7 +205,16 @@ pub fn optimize_loops_and_heap_with_callees(
         dom_dirty = false;
     }
     if !env.is_disabled("licm") {
-        run_alias_licm(func, &dom, callees, &mut stats);
+        let sem_vals = if sem_wiring {
+            opt_cache
+                .as_deref()
+                .and_then(|c| c.semantic_if_fresh(func))
+                .map(|s| s.vals.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        run_alias_licm(func, &dom, callees, &sem_vals, &mut stats);
         env.post_pass(func, "licm");
     }
     if !env.is_disabled("promote") {
@@ -684,10 +738,20 @@ fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
     crate::util::const_scalar_of(func, v)
 }
 
-/// Returns true if `Load` instruction `v` is provably in-bounds / non-faulting even when
-/// hoisted speculatively to a loop preheader, using `Function::deref_args` (`&T`/`&mut T`/
-/// `sret`/`PassMode::Indirect`) or local `StackSlot` size.
-pub(crate) fn load_is_proven_deref_safe(func: &Function, v: ValueId) -> bool {
+/// Returns true if `Load` instruction `v` in block `bb` is provably in-bounds, non-faulting,
+/// and race-free when hoisted speculatively to a loop preheader, delegating directly to
+/// [`crate::semantic::SemanticQuery::is_licm_speculatable_load`].
+pub(crate) fn load_is_proven_deref_safe(
+    func: &Function,
+    bb: BlockId,
+    v: ValueId,
+    sem_vals: &[crate::semantic::SemanticVal],
+    loop_is_read_only: bool,
+) -> bool {
+    if !PassEnv::get().is_disabled("semantic_query_wiring") {
+        return crate::semantic::SemanticQuery::new(func, sem_vals, None)
+            .is_licm_speculatable_load(bb, v, loop_is_read_only);
+    }
     let rec = func.inst(v);
     if rec.op != Opcode::Load {
         return false;
@@ -704,7 +768,9 @@ pub(crate) fn load_is_proven_deref_safe(func: &Function, v: ValueId) -> bool {
         let prec = func.inst(ptr);
         match prec.op {
             Opcode::Copy => ptr = ValueId(prec.a),
-            Opcode::Cast if kfrc_cfg_ir::ir::decode_cast(prec.aux) == kfrc_body::CastKind::PtrToPtr => {
+            Opcode::Cast
+                if kfrc_cfg_ir::ir::decode_cast(prec.aux) == kfrc_body::CastKind::PtrToPtr =>
+            {
                 ptr = ValueId(prec.a);
             }
             Opcode::FieldAddr => {
@@ -724,7 +790,6 @@ pub(crate) fn load_is_proven_deref_safe(func: &Function, v: ValueId) -> bool {
                 if total_off.saturating_add(load_sz) <= u64::from(deref) {
                     return true;
                 }
-                // Shared `&T` parameter is always dereferenceable for `size_of::<T>()` bytes.
                 if let kfrc_body::TypeShape::Reference {
                     pointee,
                     mutability: kfrc_body::Mutability::Not,
@@ -747,8 +812,6 @@ pub(crate) fn load_is_proven_deref_safe(func: &Function, v: ValueId) -> bool {
                 return false;
             }
             _ => {
-                // Any live immutable `&T` (`Frozen` load or reference value) is guaranteed
-                // dereferenceable for `size_of::<T>()` bytes by Rust's validity invariant.
                 if rec.alias.is_frozen_or_const()
                     && let kfrc_body::TypeShape::Reference {
                         pointee,
