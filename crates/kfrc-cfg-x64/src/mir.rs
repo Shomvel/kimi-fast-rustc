@@ -280,6 +280,8 @@ pub enum MInst {
     UnaryNeg { dst: Reg, src: Reg, is_32: bool },
     UnaryNot { dst: Reg, src: Reg, is_32: bool },
     Div { dst: Reg, lhs: Reg, rhs: Reg, signed: bool, is_rem: bool, is_32: bool },
+    /// Combined division + remainder in ONE hardware `div`/`idiv` (`rax` -> `dst_q`, `rdx` -> `dst_r`).
+    DivRem { dst_q: Reg, dst_r: Reg, lhs: Reg, rhs: Reg, signed: bool, is_32: bool },
     /// High 64 bits of 64×64→128 multiplication (`mul`/`imul`, clobbers `rax`/`rdx` like `Div`).
     MulHi { dst: Reg, lhs: Reg, rhs: Reg, signed: bool },
     /// Full 64×64→128 multiplication in ONE hardware `mul`/`imul` (`rax` -> `dst_lo`, `rdx` -> `dst_hi`).
@@ -552,6 +554,16 @@ pub enum MInst {
         bitmask_dst: Option<Reg>,
         tmp: Option<XmmOperand>,
     },
+    /// EVEX 512-bit 3-input bitwise ternary logic (`vpternlogq $imm8, src3/m512, src2, dst`).
+    /// `dst` is tied to `src1` (`dst = f(src1, src2, src3/mem)`).
+    Vpternlogq512 {
+        dst: XmmOperand,
+        src1: XmmOperand,
+        src2: XmmOperand,
+        src3: XmmOperand,
+        src3_mem: Option<MemOp>,
+        imm8: u8,
+    },
     /// In-place assembled x86-64 inline assembly block (Issue #29 Part 1.2).
     InlineAsm {
         code: Vec<u8>,
@@ -591,6 +603,10 @@ impl MInst {
             | Self::AluMR { mem, .. }
             | Self::SimdWideXmm {
                 rhs_mem: Some(mem), ..
+            }
+            | Self::Vpternlogq512 {
+                src3_mem: Some(mem),
+                ..
             } => f(mem),
             _ => {}
         }
@@ -648,6 +664,7 @@ impl MInst {
             Self::AluRR { lhs, rhs, .. }
             | Self::Div { lhs, rhs, .. }
             | Self::MulHi { lhs, rhs, .. }
+            | Self::DivRem { lhs, rhs, .. }
             | Self::MulWide { lhs, rhs, .. }
             | Self::AddCarry { lhs, rhs, .. }
             | Self::AluOverflow { lhs, rhs, .. }
@@ -748,6 +765,11 @@ impl MInst {
                     visit_mem(mem, &mut f);
                 }
             }
+            Self::Vpternlogq512 { src3_mem, .. } => {
+                if let Some(mem) = src3_mem {
+                    visit_mem(mem, &mut f);
+                }
+            }
             Self::InlineAsmRendered(asm) => {
                 for &(_, src) in &asm.in_gprs {
                     f(src);
@@ -800,6 +822,10 @@ impl MInst {
                 }
             }
             Self::JumpTable { tmp, .. } => f(*tmp),
+            Self::DivRem { dst_q, dst_r, .. } => {
+                f(*dst_q);
+                f(*dst_r);
+            }
             Self::MulWide { dst_lo, dst_hi, .. } => {
                 f(*dst_lo);
                 f(*dst_hi);
@@ -883,6 +909,7 @@ impl MInst {
             | Self::BroadcastVecWide { .. }
             | Self::StoreVecWide { .. }
             | Self::MovVecWide { .. }
+            | Self::Vpternlogq512 { .. }
             | Self::FloatBinOpXmm { .. }
             | Self::FloatToFloatXmm { .. }
             | Self::FloatUnaryXmm { .. }
@@ -940,6 +967,19 @@ impl MInst {
                 f(*lhs);
                 if !op.is_unary() && !op.is_bitmask() && rhs_mem.is_none() {
                     f(*rhs);
+                }
+            }
+            Self::Vpternlogq512 {
+                src1,
+                src2,
+                src3,
+                src3_mem,
+                ..
+            } => {
+                f(*src1);
+                f(*src2);
+                if src3_mem.is_none() {
+                    f(*src3);
                 }
             }
             Self::CallDirect {
@@ -1046,6 +1086,7 @@ impl MInst {
                     f(*t);
                 }
             }
+            Self::Vpternlogq512 { dst, .. } => f(*dst),
             Self::CallDirect { xmm_rets, .. } | Self::CallIndirect { xmm_rets, .. } => {
                 for &(_, x) in xmm_rets {
                     f(x);

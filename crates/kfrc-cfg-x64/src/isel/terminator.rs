@@ -194,14 +194,65 @@ impl<'a> IselCtx<'a> {
                     // Pillar 2 `WideMultiRegReturn`: load callee-local return words directly into
                     // `WIDE_RET_REGS[0..gprs]` (`rax, rdx, rcx, rsi, rdi, r8`), bypassing the
                     // normalized `Some(sret_param)` SysV `sret` return value.
-                    for k in 0..usize::from(gprs) {
-                        let pr = PReg::from_u8(WIDE_RET_REGS[k]);
-                        out.push(MInst::Load {
-                            dst: Reg::Phys(pr),
-                            mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), sret_off + (k as i32) * 8),
-                            bytes: 8,
-                        });
-                        ret_regs.push(pr);
+                    if let Some(plan) = self.wide_edges.callee_rets.get(&bb).cloned() {
+                        let mut ret_copies: Vec<(Reg, Reg)> = Vec::with_capacity(plan.len());
+                        for (k, word) in plan.into_iter().enumerate() {
+                            let pr = PReg::from_u8(WIDE_RET_REGS[k]);
+                            match word {
+                                super::wide_edges::WideCalleeWord::Uninit => {}
+                                super::wide_edges::WideCalleeWord::Mem => {
+                                    let tv = self.alloc_vreg();
+                                    self.reg_hints.insert(tv, pr);
+                                    out.push(MInst::Load {
+                                        dst: Reg::Virt(tv),
+                                        mem: MemOp::base_disp(
+                                            Reg::Phys(PReg::Rbp),
+                                            sret_off + (k as i32) * 8,
+                                        ),
+                                        bytes: 8,
+                                    });
+                                    ret_copies.push((Reg::Phys(pr), Reg::Virt(tv)));
+                                    ret_regs.push(pr);
+                                }
+                                super::wide_edges::WideCalleeWord::Val { val } => {
+                                    let vr = self.ensure_gpr_vreg(val, &mut out);
+                                    self.reg_hints.insert(vr, pr);
+                                    ret_copies.push((Reg::Phys(pr), Reg::Virt(vr)));
+                                    ret_regs.push(pr);
+                                }
+                                super::wide_edges::WideCalleeWord::CopyWord {
+                                    src_ptr,
+                                    src_off,
+                                } => {
+                                    let tv = self.alloc_vreg();
+                                    self.reg_hints.insert(tv, pr);
+                                    let mem = self.select_mem_op(src_ptr, src_off);
+                                    out.push(MInst::Load {
+                                        dst: Reg::Virt(tv),
+                                        mem,
+                                        bytes: 8,
+                                    });
+                                    ret_copies.push((Reg::Phys(pr), Reg::Virt(tv)));
+                                    ret_regs.push(pr);
+                                }
+                            }
+                        }
+                        if !ret_copies.is_empty() {
+                            out.push(MInst::ParallelCopy(ret_copies));
+                        }
+                    } else {
+                        for k in 0..usize::from(gprs) {
+                            let pr = PReg::from_u8(WIDE_RET_REGS[k]);
+                            out.push(MInst::Load {
+                                dst: Reg::Phys(pr),
+                                mem: MemOp::base_disp(
+                                    Reg::Phys(PReg::Rbp),
+                                    sret_off + (k as i32) * 8,
+                                ),
+                                bytes: 8,
+                            });
+                            ret_regs.push(pr);
+                        }
                     }
                 } else if let Some(rv) = ret_opt {
                     let mut ret_copies: Vec<(Reg, Reg)> = Vec::new();

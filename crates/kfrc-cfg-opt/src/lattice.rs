@@ -996,6 +996,21 @@ fn eval_inst_lattice(
                         };
                         return SemanticVal::constant(xc & mask);
                     }
+                    if !src_signed && !dst_signed {
+                        let mask = if bits >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << bits) - 1
+                        };
+                        let mut f = SemanticFacts::UNCONSTRAINED;
+                        f.known_zero = (xf.known_zero & mask) | !mask;
+                        f.known_one = xf.known_one & mask;
+                        f.umin = xf.umin.min(mask).max(f.known_one);
+                        f.umax = xf.umax.min(mask).min(!f.known_zero);
+                        f.excluded_small = xf.excluded_small;
+                        f.non_null = xf.non_null || f.umin > 0;
+                        return SemanticVal::from_facts(f);
+                    }
                     let pos_max = (1u64 << (bits - 1)) - 1;
                     if !src_signed && dst_signed && xf.umax <= pos_max {
                         let lo = xf.umin.min(xf.umax);
@@ -1225,6 +1240,58 @@ fn eval_inst_lattice(
             SemanticVal::non_null_ref(align, size)
         }
         Opcode::TlsAddr => SemanticVal::non_null(),
+        Opcode::IntIntrinsic => {
+            if let Some(intr) = func.intrinsics.get(rec.aux as usize)
+                && matches!(
+                    intr,
+                    kfrc_body::IntegerIntrinsic::SaturatingAdd
+                        | kfrc_body::IntegerIntrinsic::SaturatingSub
+                )
+                && let Some((bits, false)) = func.scalar_int_info(func.ty(v))
+                && bits > 0
+                && bits <= 64
+            {
+                let args = func.extra_slice(rec.a, rec.b);
+                if args.len() == 2 {
+                    let l = vals[args[0] as usize];
+                    let r = vals[args[1] as usize];
+                    if l == SemanticVal::Top || r == SemanticVal::Top {
+                        return SemanticVal::Top;
+                    }
+                    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                    let lf = l.facts();
+                    let rf = r.facts();
+                    let lmin = lf.umin.min(mask);
+                    let lmax = lf.umax.min(mask);
+                    let rmin = rf.umin.min(mask);
+                    let rmax = rf.umax.min(mask);
+                    if lmin <= lmax && rmin <= rmax {
+                        return match intr {
+                            kfrc_body::IntegerIntrinsic::SaturatingAdd => {
+                                let lo = (u128::from(lmin) + u128::from(rmin)).min(u128::from(mask)) as u64;
+                                let hi = (u128::from(lmax) + u128::from(rmax)).min(u128::from(mask)) as u64;
+                                if lo == hi {
+                                    SemanticVal::constant(lo)
+                                } else {
+                                    SemanticVal::range(lo, hi)
+                                }
+                            }
+                            kfrc_body::IntegerIntrinsic::SaturatingSub => {
+                                let lo = lmin.saturating_sub(rmax);
+                                let hi = lmax.saturating_sub(rmin);
+                                if lo == hi {
+                                    SemanticVal::constant(lo)
+                                } else {
+                                    SemanticVal::range(lo, hi)
+                                }
+                            }
+                            _ => val_from_type(func, func.ty(v)),
+                        };
+                    }
+                }
+            }
+            val_from_type(func, func.ty(v))
+        }
         Opcode::SymbolAddr => {
             if func.is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(rec.aux)) {
                 SemanticVal::Bottom

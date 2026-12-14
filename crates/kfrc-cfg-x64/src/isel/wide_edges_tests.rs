@@ -148,10 +148,154 @@ fn wide_return_writes_only_on_the_observing_edge() {
                     .filter(|i| matches!(i, MInst::Store { .. }))
                     .count()
             };
-            assert_eq!(stores(0), if extra { 4 } else { 0 });
-            if !extra {
-                assert_eq!(stores(1), 4);
-            }
+            // Generalized `wide_edges_general` forwards multiple dominated 8B word loads
+            // without spilling all 4 words to stack at block 0.
+            assert_eq!(stores(0), 0);
+            assert_eq!(stores(1), 4);
+        }
+        // Negative soundness check: an aliasing `Store` to `src` must inhibit forwarding.
+        {
+            let mut f = f.clone();
+            f.append_inst(
+                no,
+                InstRec::new(Opcode::Store, AliasDomain::local(0), 0, src.0, k.0),
+                word,
+                ValueFact::Unknown,
+            );
+            f.analyze_cfg_and_escapes();
+            f.recompute_uses();
+            let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
+            let entry_stores = mf
+                .blocks
+                .iter()
+                .find(|block| block.label == 0)
+                .unwrap()
+                .insts
+                .iter()
+                .filter(|i| matches!(i, MInst::Store { .. }))
+                .count();
+            assert_eq!(entry_stores, 4);
         }
     }
+}
+
+#[test]
+fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
+    let mut types = RecordedTypes::new();
+    let u8_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let body = types.intern(
+        TypeShape::Adt {
+            name: "wide32".into(),
+        },
+        Some(SizeAlign { size: 32, align: 8 }),
+    );
+    let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: body });
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct, PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("wide_callee", abi, ptr, types);
+    f.calling_conv = CallingConv::WideMultiRegReturn { gprs: 4, xmms: 0 };
+    let sret = f.add_param(ptr, ValueFact::NonNull, 32);
+    let flag = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let [entry, ok_bb, err_bb] = [(); 3].map(|_| f.new_block());
+    let zero_c = f.add_const(ConstData::Scalar(0));
+    let zero8 = f.append_inst(
+        entry,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, zero_c.0, 0, 0),
+        u8_ty,
+        ValueFact::Const(0),
+    );
+    let zero64 = f.append_inst(
+        entry,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, zero_c.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(0),
+    );
+    let cond = f.append_inst(
+        entry,
+        InstRec::binop(BinaryOp::Eq, false, flag.0, zero64.0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let edge = |block| JumpTarget {
+        block,
+        args: RangeU32::EMPTY,
+    };
+    f.set_term(
+        entry,
+        Terminator::Branch {
+            cond,
+            then_target: edge(ok_bb),
+            else_target: edge(err_bb),
+        },
+    );
+    // `ok_bb`: tag-only 1B store of 0 at offset 0 -> upper 3 words uninit, 0 stack stores/loads!
+    f.append_inst(
+        ok_bb,
+        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, sret.0, zero8.0),
+        u8_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(ok_bb, Terminator::Return(Some(sret)));
+
+    // `err_bb`: writes all 4 8B words -> forwarded via ParallelCopy, 0 stack stores/loads!
+    for w in 0..4u32 {
+        let cid = f.add_const(ConstData::Scalar(u128::from(w + 10)));
+        let cv = f.append_inst(
+            err_bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+            u64_ty,
+            ValueFact::Const(u64::from(w + 10)),
+        );
+        f.append_inst(
+            err_bb,
+            InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, w * 8, sret.0, cv.0),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+    }
+    f.set_term(err_bb, Terminator::Return(Some(sret)));
+
+    f.analyze_cfg_and_escapes();
+    f.recompute_uses();
+    let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
+
+    let ok_m = mf.blocks.iter().find(|b| b.label == 1).unwrap();
+    assert!(
+        !ok_m.insts.iter().any(|i| matches!(i, MInst::Store { .. } | MInst::Load { .. })),
+        "tag-only Ok return should emit zero stack stores/loads: {:?}",
+        ok_m.insts
+    );
+    let ok_ret_regs = match ok_m.insts.last().unwrap() {
+        MInst::Ret { ret_regs, .. } => ret_regs.len(),
+        other => panic!("expected Ret, got {other:?}"),
+    };
+    assert_eq!(ok_ret_regs, 1, "tag-only Ok return should only populate 1 return reg");
+
+    let err_m = mf.blocks.iter().find(|b| b.label == 2).unwrap();
+    assert!(
+        !err_m.insts.iter().any(|i| matches!(i, MInst::Store { .. } | MInst::Load { .. })),
+        "direct 4-word Err return should forward directly via ParallelCopy: {:?}",
+        err_m.insts
+    );
+    let err_ret_regs = match err_m.insts.last().unwrap() {
+        MInst::Ret { ret_regs, .. } => ret_regs.len(),
+        other => panic!("expected Ret, got {other:?}"),
+    };
+    assert_eq!(err_ret_regs, 4);
 }

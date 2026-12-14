@@ -318,6 +318,18 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
                 set_z(&mut zext32, *dst, *is_32);
             }
+            MInst::DivRem {
+                dst_q,
+                dst_r,
+                is_32,
+                ..
+            } => {
+                set_z(&mut zext32, Reg::Phys(PReg::Rax), false);
+                set_z(&mut zext32, Reg::Phys(PReg::Rdx), false);
+                set_z(&mut zext32, Reg::Phys(PReg::R11), false);
+                set_z(&mut zext32, *dst_q, *is_32);
+                set_z(&mut zext32, *dst_r, *is_32);
+            }
             MInst::MulHi { dst, .. } => {
                 set_z(&mut zext32, Reg::Phys(PReg::Rax), false);
                 set_z(&mut zext32, Reg::Phys(PReg::Rdx), false);

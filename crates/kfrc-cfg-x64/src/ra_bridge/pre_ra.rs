@@ -909,6 +909,39 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         });
                     }
                 }
+                MInst::DivRem {
+                    dst_q,
+                    dst_r,
+                    lhs,
+                    rhs,
+                    signed,
+                    is_32,
+                } => {
+                    out.push(MInst::Mov {
+                        dst: Reg::Phys(PReg::Rax),
+                        src: lhs,
+                    });
+                    out.push(MInst::DivRem {
+                        dst_q: Reg::Phys(PReg::Rax),
+                        dst_r: Reg::Phys(PReg::Rdx),
+                        lhs: Reg::Phys(PReg::Rax),
+                        rhs,
+                        signed,
+                        is_32,
+                    });
+                    if dst_q != Reg::Phys(PReg::Rax) {
+                        out.push(MInst::Mov {
+                            dst: dst_q,
+                            src: Reg::Phys(PReg::Rax),
+                        });
+                    }
+                    if dst_r != Reg::Phys(PReg::Rdx) {
+                        out.push(MInst::Mov {
+                            dst: dst_r,
+                            src: Reg::Phys(PReg::Rdx),
+                        });
+                    }
+                }
                 MInst::MulWide {
                     dst_lo,
                     dst_hi,

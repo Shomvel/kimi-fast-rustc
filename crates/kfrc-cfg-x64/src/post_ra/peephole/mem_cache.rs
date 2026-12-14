@@ -458,7 +458,12 @@ pub(super) fn run_mem_cache_pass(
                 inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 cached_out.push(inst);
             }
-            MInst::MulWide {
+            MInst::DivRem {
+                dst_q: Reg::Phys(dl),
+                dst_r: Reg::Phys(dh),
+                ..
+            }
+            | MInst::MulWide {
                 dst_lo: Reg::Phys(dl),
                 dst_hi: Reg::Phys(dh),
                 ..

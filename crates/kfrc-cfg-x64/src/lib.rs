@@ -91,7 +91,10 @@ pub fn compute_ipra_clobber_mask(
                 }
             });
             match inst {
-                MInst::Div { .. } | MInst::MulHi { .. } | MInst::MulWide { .. } => {
+                MInst::Div { .. }
+                | MInst::DivRem { .. }
+                | MInst::MulHi { .. }
+                | MInst::MulWide { .. } => {
                     body_gpr |= (1 << (PReg::Rax as u8)) | (1 << (PReg::Rdx as u8));
                 }
                 MInst::AluRR {
@@ -178,6 +181,7 @@ pub fn compute_ipra_clobber_mask(
                         | MInst::StoreVecWide { .. }
                         | MInst::MovVecWide { .. }
                         | MInst::SimdWideXmm { .. }
+                        | MInst::Vpternlogq512 { .. }
                 ) || matches!(
                     i,
                     MInst::InlineAsmRendered(asm)

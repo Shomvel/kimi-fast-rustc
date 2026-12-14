@@ -107,6 +107,10 @@ pub(super) fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
         | MInst::AluMR { mem, .. } => rw_mem(mem),
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
+        }
+        | MInst::Vpternlogq512 {
+            src3_mem: Some(mem),
+            ..
         } => rw_mem(mem),
         _ => {}
     }
@@ -140,6 +144,10 @@ pub(super) fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
         | MInst::AluMR { mem, .. } => rw_mem(mem),
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
+        }
+        | MInst::Vpternlogq512 {
+            src3_mem: Some(mem),
+            ..
         } => rw_mem(mem),
         _ => {}
     }
@@ -174,6 +182,10 @@ pub(super) fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
         | MInst::AluMR { mem, .. } => rw_mem(mem),
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
+        }
+        | MInst::Vpternlogq512 {
+            src3_mem: Some(mem),
+            ..
         } => rw_mem(mem),
         _ => {}
     }

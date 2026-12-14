@@ -117,6 +117,55 @@ impl<'a> IselCtx<'a> {
 
 
     pub(super) fn lower_load_inst(&mut self, v: ValueId, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
+                if let Some(&sub) = self.wide_edges.sub_loads.get(&v) {
+                    let dst = self.vreg_of(v);
+                    let shifted = if sub.shift_bits == 0 {
+                        sub.src_reg
+                    } else {
+                        let t = self.alloc_vreg();
+                        out.push(MInst::AluRI {
+                            op: AluOp::Shr,
+                            dst: Reg::Virt(t),
+                            lhs: Reg::Virt(sub.src_reg),
+                            imm: i32::from(sub.shift_bits),
+                            is_32: false,
+                        });
+                        t
+                    };
+                    if sub.signed {
+                        out.push(MInst::Movsx {
+                            dst: Reg::Virt(dst),
+                            src: Reg::Virt(shifted),
+                            src_bits: sub.bytes * 8,
+                        });
+                    } else {
+                        match sub.bytes {
+                            1 => out.push(MInst::AluRI {
+                                op: AluOp::And,
+                                dst: Reg::Virt(dst),
+                                lhs: Reg::Virt(shifted),
+                                imm: 0xff,
+                                is_32: true,
+                            }),
+                            2 => out.push(MInst::AluRI {
+                                op: AluOp::And,
+                                dst: Reg::Virt(dst),
+                                lhs: Reg::Virt(shifted),
+                                imm: 0xffff,
+                                is_32: true,
+                            }),
+                            4 => out.push(MInst::Mov32 {
+                                dst: Reg::Virt(dst),
+                                src: Reg::Virt(shifted),
+                            }),
+                            _ => out.push(MInst::Mov {
+                                dst: Reg::Virt(dst),
+                                src: Reg::Virt(shifted),
+                            }),
+                        }
+                    }
+                    return;
+                }
                 let mem = self.select_mem_op(ValueId(rec.a), rec.aux as i32);
                 let ty = self.func.ty(v);
                 if let Some(is_f32) = self.float_bits_of_ty(ty) {
@@ -325,14 +374,15 @@ impl<'a> IselCtx<'a> {
     }
 
     pub(super) fn lower_copy_bytes(&mut self, v: ValueId, out: &mut Vec<MInst>) {
-        if let Some(&call) = self.wide_edges.copies.get(&v) {
+        if let Some(&wc) = self.wide_edges.copies.get(&v) {
             let r = self.func.inst(v);
             let dst = ValueId(self.func.extra_slice(r.a, r.b)[0]);
-            for k in 0..self.wide_edges.calls[&call].len() {
+            for k in 0..wc.num_words {
                 let mem = self.select_mem_op(dst, (k * 8) as i32);
+                let src_reg = self.wide_edges.calls[&wc.call][wc.start_word + k];
                 out.push(MInst::Store {
                     mem,
-                    src: Reg::Virt(self.wide_edges.calls[&call][k]),
+                    src: Reg::Virt(src_reg),
                     bytes: 8,
                 });
             }

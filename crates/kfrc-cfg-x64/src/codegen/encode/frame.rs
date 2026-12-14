@@ -85,6 +85,7 @@ impl FrameLayout {
                         | MInst::StoreVecWide { .. }
                         | MInst::MovVecWide { .. }
                         | MInst::SimdWideXmm { .. }
+                        | MInst::Vpternlogq512 { .. }
                 ) || matches!(
                     i,
                     MInst::InlineAsmRendered(asm)

@@ -364,6 +364,7 @@ pub(super) fn run_combine_pass(
                 | MInst::SimdWideXmm {
                     bitmask_dst: None, ..
                 }
+                | MInst::Vpternlogq512 { .. }
                 | MInst::BroadcastVecWide { .. } => {
                     kept.push(inst);
                 }

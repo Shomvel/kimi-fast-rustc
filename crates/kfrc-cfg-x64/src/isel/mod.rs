@@ -422,9 +422,9 @@ struct IselCtx<'a> {
     has_simd: bool,
     narrow_written_slots: HashSet<usize>,
     cur_block_is_cold: bool,
-    /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits) -> q_vreg` so adjacent `x % d`
-    /// and `x / d` (e.g. `itoa`/`ryu` `10000` & `100` loops) share ONE magic multiply!
-    const_div_cache: HashMap<(VReg, u64, u8), VReg>,
+    /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits, signed) -> q_vreg` so adjacent
+    /// `x % d` and `x / d` (e.g. `itoa`/`ryu`/`humantime`) share ONE magic multiply!
+    const_div_cache: HashMap<(VReg, u64, u8, bool), VReg>,
     /// Pillar 2 `WideMultiRegReturn`: callee-local `(rbp_neg_offset, gprs)` replacing `sret` param 0.
     wide_sret_slot: Option<(i32, u8)>,
     wide_edges: wide_edges::WideEdges,

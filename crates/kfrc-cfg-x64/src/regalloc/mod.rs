@@ -72,6 +72,10 @@ pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         | MInst::AluMR { mem, .. } => shift_mem_if_local(mem, shift),
         MInst::SimdWideXmm {
             rhs_mem: Some(mem), ..
+        }
+        | MInst::Vpternlogq512 {
+            src3_mem: Some(mem),
+            ..
         } => shift_mem_if_local(mem, shift),
         MInst::InlineAsmRendered(asm) => {
             for xmm_in in &mut asm.in_xmms {
