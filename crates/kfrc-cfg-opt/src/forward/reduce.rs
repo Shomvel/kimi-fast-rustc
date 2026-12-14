@@ -1497,7 +1497,11 @@ pub(super) fn reduce_single_inst(
                                                 && (((1u64 << sb) - 1) & !rc) == 0
                                         })
                             };
-                            by_fact || by_cast
+                            let by_semantic =
+                                !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_lattice_v2")
+                                    && crate::semantic::seed_value_facts(out, l)
+                                        .is_some_and(|sf| sf.is_mask_redundant(rc));
+                            by_fact || by_cast || by_semantic
                         } else {
                             false
                         };
@@ -2659,16 +2663,23 @@ pub(super) fn reduce_single_inst(
                 }
             }
             let addr_dom = out.value_ptr_alias(addr);
-            let reader_dom = if rec.alias == AliasDomain::READONLY_CONST || reads_literal_storage(out, addr) {
-                AliasDomain::READONLY_CONST
-            } else if rec.alias.is_none()
-                || addr_dom == AliasDomain::SHARED_UNKNOWN
-                || out.inst(addr).op == Opcode::Load
-            {
-                AliasDomain::SHARED_UNKNOWN
-            } else {
-                rec.alias
-            };
+            let is_protected_frozen = rec.alias.is_frozen_or_const()
+                && rec.alias != AliasDomain::READONLY_CONST
+                && !kfrc_cfg_ir::PassEnv::get().is_disabled("field_level_freeze")
+                && ((out.protected_frozen_mask & (1u64 << (rec.alias.0 - 128))) != 0);
+            let reader_dom =
+                if rec.alias == AliasDomain::READONLY_CONST || reads_literal_storage(out, addr) {
+                    AliasDomain::READONLY_CONST
+                } else if is_protected_frozen {
+                    rec.alias
+                } else if rec.alias.is_none()
+                    || addr_dom == AliasDomain::SHARED_UNKNOWN
+                    || out.inst(addr).op == Opcode::Load
+                {
+                    AliasDomain::SHARED_UNKNOWN
+                } else {
+                    rec.alias
+                };
             let load_fact = if fact != ValueFact::Unknown {
                 fact
             } else {
@@ -2745,10 +2756,16 @@ pub(super) fn reduce_single_inst(
         }
 
         Opcode::BoundsCheck => {
-            let idx = resolve_val(val_map, ValueId(rec.a));
-            let len = resolve_val(val_map, ValueId(rec.b));
+            let idx = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.a)), gvn);
+            let len = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.b)), gvn);
             if let (Some(ic), Some(lc)) = (const_scalar_of(out, idx), const_scalar_of(out, len))
                 && ic < lc
+            {
+                stats.constants_folded += 1;
+                return emit_const_scalar(out, bb, 0, ty, gvn);
+            }
+            if !kfrc_cfg_ir::PassEnv::get().is_disabled("assume_dom_bce")
+                && path_facts.proves_u_lt_from_assume(idx, len)
             {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, 0, ty, gvn);

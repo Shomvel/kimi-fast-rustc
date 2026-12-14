@@ -8,10 +8,15 @@ use super::*;
 #[derive(Clone, Default)]
 pub(super) struct PathFacts {
     eq_const: Vec<(ValueId, u64)>,
+    /// Variable equalities `Eq(from, to)` for `eqprop` canonicalization (`from` -> dominating `to`).
+    eq_var: Vec<(ValueId, ValueId)>,
     not_eq_const: Vec<(ValueId, u64)>,
     known_bool: Vec<(ValueId, bool)>,
     /// Canonical true comparisons `(op, is_signed, lhs, rhs)`.
     known_cmps: Vec<(BinaryOp, bool, ValueId, ValueId)>,
+    /// Unsigned `<` pairs proved by `Opcode::Assume` or an earlier `BoundsCheck` (used for
+    /// loop-free `assume_dom_bce` in `reduce.rs` without bypassing loop `licm_bce` telemetry).
+    assume_lt_u: Vec<(ValueId, ValueId)>,
 }
 
 impl PathFacts {
@@ -34,13 +39,80 @@ impl PathFacts {
         v: ValueId,
         gvn: &mut HashMap<GvnKey, ValueId>,
     ) -> ValueId {
-        if let Some(c) = self.known_const_of(v) {
-            let ty = out.ty(v);
+        let mut cur = v;
+        if !self.eq_var.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
+            for _ in 0..4 {
+                if let Some(&(_, target)) = self.eq_var.iter().rev().find(|&&(k, _)| k == cur)
+                    && target.is_valid()
+                    && target.index() < out.num_insts()
+                    && !out.inst(target).is_dead()
+                    && out.ty(target) == out.ty(cur)
+                {
+                    cur = target;
+                } else {
+                    break;
+                }
+            }
+        }
+        if let Some(c) = self.known_const_of(cur) {
+            let ty = out.ty(cur);
             if out.scalar_int_info(ty).is_some() {
                 return emit_const_scalar(out, bb, c, ty, gvn);
             }
         }
-        v
+        cur
+    }
+
+    pub(super) fn record_eq_var(&mut self, out: &Function, a: ValueId, b: ValueId) {
+        if a == b || self.eq_var.len() >= 24 || out.ty(a) != out.ty(b) {
+            return;
+        }
+        // Canonicalize the higher ValueId to the lower (earlier RPO) ValueId; both dominate the
+        // `Eq(a, b)` condition and therefore dominate every block inheriting these `PathFacts`.
+        let (from, to) = if a.0 > b.0 { (a, b) } else { (b, a) };
+        if !self.eq_var.iter().any(|&(k, _)| k == from) {
+            self.eq_var.push((from, to));
+        }
+    }
+
+    pub(super) fn record_assume_true(&mut self, out: &Function, cond: ValueId) {
+        self.record_true(out, cond);
+        let rec = out.inst(cond);
+        if rec.op == Opcode::BinOp && !rec.is_signed() {
+            let a = ValueId(rec.a);
+            let b = ValueId(rec.b);
+            if !matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
+                && !matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
+            {
+                match decode_binop(rec.aux) {
+                    BinaryOp::Lt if self.assume_lt_u.len() < 32 && !self.assume_lt_u.contains(&(a, b)) => {
+                        self.assume_lt_u.push((a, b));
+                    }
+                    BinaryOp::Gt if self.assume_lt_u.len() < 32 && !self.assume_lt_u.contains(&(b, a)) => {
+                        self.assume_lt_u.push((b, a));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_bounds_check(&mut self, _out: &Function, idx: ValueId, len: ValueId) {
+        if self.assume_lt_u.len() < 32 && !self.assume_lt_u.contains(&(idx, len)) {
+            self.assume_lt_u.push((idx, len));
+        }
+        if self.known_cmps.len() < 32
+            && !self
+                .known_cmps
+                .contains(&(BinaryOp::Lt, false, idx, len))
+        {
+            self.known_cmps.push((BinaryOp::Lt, false, idx, len));
+        }
+    }
+
+    /// True if `idx <u len` is proven by an earlier dominating `Assume` or `BoundsCheck`.
+    pub(super) fn proves_u_lt_from_assume(&self, idx: ValueId, len: ValueId) -> bool {
+        self.assume_lt_u.contains(&(idx, len))
     }
 
     pub(super) fn record_const(&mut self, v: ValueId, c: u64) {
@@ -82,6 +154,8 @@ impl PathFacts {
                         self.record_const(a, c);
                     } else if let Some(c) = const_scalar_of(out, a) {
                         self.record_const(b, c);
+                    } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
+                        self.record_eq_var(out, a, b);
                     }
                 } else if op == BinaryOp::Ne {
                     if let Some(c) = const_scalar_of(out, b) {
@@ -119,6 +193,8 @@ impl PathFacts {
                         self.record_const(a, c);
                     } else if let Some(c) = const_scalar_of(out, a) {
                         self.record_const(b, c);
+                    } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
+                        self.record_eq_var(out, a, b);
                     }
                 } else if neg_op == BinaryOp::Ne {
                     if let Some(c) = const_scalar_of(out, b) {

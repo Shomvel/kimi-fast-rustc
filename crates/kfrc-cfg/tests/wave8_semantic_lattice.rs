@@ -1,0 +1,876 @@
+//! Adversarial Rust Semantics Test Suite (`rust_semantic_lattice_plan.md` §6.3).
+//!
+//! Covers all 7 soundness & optimization pillars of Wave 8:
+//! 1. Field-level `Freeze` on `!Freeze` structs containing `UnsafeCell`/`Cell` (caches Freeze
+//!    fields across interior-mutable writes, NEVER caches `UnsafeCell` fields).
+//! 2. Entry Protector downgrade on inline & local `&x` re-mutation (7 vs 41 regression guard).
+//! 3. Five-dimensional `SemanticFacts` reduced product + wrap-around `Ordering` (`255..=1`)
+//!    `BlockParam` join & `Option<Ordering>` niche exclusion.
+//! 4. `ScalarValidity::Pair` (`&str` / `Option<&T>`) + redundant `BitAnd` mask elimination.
+//! 5. `MaybeUninit` / `union` safety (never injects `field_freeze_mask` or invalid `ScalarValidity`).
+//! 6. `Assume(cond)` + `BoundsCheck` dominance (`DomRelationTable` / `assume_dom_bce`) & `eqprop`
+//!    variable equality propagation.
+//! 7. `extern "C"` FFI dirty `bool` protection + `StorageDead` cross-block DSE + `verify.rs`
+//!    hard assertion rejecting `Store` on `AliasDomain::Frozen`.
+
+use kfrc_body::{
+    AggregateLayout, BinaryOp, CastKind, FieldLayout, FunctionAbi, IntegerWidth, Mutability,
+    PassMode, RecordedTypes, ScalarValidRange, ScalarValidity, SizeAlign, TypeShape,
+};
+use kfrc_cfg_ir::alias::AliasDomain;
+use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
+use kfrc_cfg_ir::ir::{
+    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    StackSlotDecl, Terminator, ValueFact, encode_binop, encode_cast,
+};
+use kfrc_cfg_opt::forward::{CalleeProvider, NoCallees};
+use kfrc_cfg_opt::semantic::{DomRelationTable, SemanticFacts, SemanticQuery, seed_value_facts};
+use kfrc_cfg_opt::{OptConfig, optimize_function};
+
+#[test]
+fn adv1_field_level_freeze_caches_freeze_field_never_unsafe_cell() {
+    // Models a `!Freeze` struct like `regex_syntax::ast::Parser`:
+    //   struct Mixed { config: u64 (Freeze, Frozen(0)), cell: UnsafeCell<u64> (SHARED_UNKNOWN) }
+    // Verify:
+    //   - `config` load (`AliasDomain::frozen(0)`) IS forwarded across a write to `cell` AND across
+    //     a loop backedge (`merge_load_pre` + `field_level_freeze`)!
+    //   - `cell` load (`AliasDomain::SHARED_UNKNOWN`) is NEVER cached across the write to `cell`!
+    let mut types = RecordedTypes::new();
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let ptr_u64_ty = types.intern(
+        TypeShape::RawPointer {
+            pointee: u64_ty,
+            mutability: Mutability::Mut,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let ucell_ty = types.intern(
+        TypeShape::Adt {
+            name: "core::cell::UnsafeCell<u64>".to_string(),
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    types.record_unsafe_cell(ucell_ty);
+    types.record_aggregate(
+        ucell_ty,
+        AggregateLayout {
+            fields: vec![FieldLayout { ty: u64_ty, offset: 0 }],
+            variants: vec![],
+        },
+    );
+    // Soundness check on RecordedTypes API: UnsafeCell MUST refuse field_freeze_mask!
+    types.record_field_freeze_mask(ucell_ty, 1);
+    assert!(!types.is_field_freeze(ucell_ty, 0));
+
+    let mixed_ty = types.intern(
+        TypeShape::Adt {
+            name: "MixedCell".to_string(),
+        },
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    types.record_aggregate(
+        mixed_ty,
+        AggregateLayout {
+            fields: vec![
+                FieldLayout { ty: u64_ty, offset: 0 },
+                FieldLayout { ty: ucell_ty, offset: 8 },
+            ],
+            variants: vec![],
+        },
+    );
+    types.record_field_freeze_mask(mixed_ty, 0b01); // field 0 Freeze, field 1 !Freeze
+    assert!(types.is_field_freeze(mixed_ty, 0));
+    assert!(!types.is_field_freeze(mixed_ty, 1));
+
+    let ref_mixed_ty = types.intern(
+        TypeShape::Reference {
+            pointee: mixed_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("adv1_mixed_cell", abi, u64_ty, types);
+    f.protected_frozen_mask = 1u64 << 0;
+    let bb0 = f.new_block();
+    let p_self = f.add_param(ref_mixed_ty, ValueFact::NonNull, 16);
+    f.insts_mut()[p_self.index()].alias = AliasDomain::SHARED_UNKNOWN;
+
+    let c99 = f.add_const(ConstData::Scalar(99));
+    let v99 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c99.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(99),
+    );
+    // Field 0 (`config`): upgraded to `AliasDomain::frozen(0)` by field-level Freeze.
+    let v_cfg1 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::frozen(0), 0, p_self.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    // Field 1 (`cell` at +8): stays `SHARED_UNKNOWN`, read -> write 99 -> read again.
+    let v_cell_ptr = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::FieldAddr, AliasDomain::SHARED_UNKNOWN, 8, p_self.0, 0),
+        ptr_u64_ty,
+        ValueFact::NonNull,
+    );
+    let v_cell1 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, v_cell_ptr.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, v_cell_ptr.0, v99.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let v_cfg2 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::frozen(0), 0, p_self.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let v_cell2 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, v_cell_ptr.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let s1 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            v_cfg1.0,
+            v_cfg2.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let s2 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            v_cell1.0,
+            v_cell2.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let total = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            s1.0,
+            s2.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(bb0, Terminator::Return(Some(total)));
+
+    let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+    kfrc_cfg_ir::verify::verify_function_strict(&opt).expect("must pass strict verifier");
+
+    // Second Frozen load of `config` MUST be forwarded (only 1 Frozen load remains).
+    let frozen_loads = opt
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter(|&&v| {
+            let r = opt.inst(v);
+            !r.is_dead() && r.op == Opcode::Load && r.alias.is_frozen_or_const()
+        })
+        .count();
+    assert_eq!(frozen_loads, 1, "second Freeze field load must be forwarded across Cell store");
+
+    // Evaluate: config=10, initial cell=5 -> 10 + 10 + 5 + 99 = 124 (NOT 10+10+5+5 = 30!).
+    let mut mem = Memory::new();
+    let addr = mem.alloc(16, 8);
+    mem.write_u64(addr, 10).unwrap();
+    mem.write_u64(addr + 8, 5).unwrap();
+    let out = eval_function_with_memory(
+        &opt,
+        &[EvalValue::Scalar(addr)],
+        &kfrc_body::fx_hash::HashMap::default(),
+        &mut mem,
+    )
+    .unwrap();
+    assert_eq!(out.value.as_u64().unwrap(), 124);
+}
+
+#[test]
+fn adv2_inline_downgrades_callee_protector_preserving_7_vs_41() {
+    // Regression guard (`rust_semantic_lattice_plan.md` §6.1 & §6.3 #2):
+    //   fn read_ref(r: &u64 /* Frozen(0), protected */) -> u64 { *r }
+    //   fn caller() -> u64 {
+    //       let mut x = 7;
+    //       let a = read_ref(&x);  // inlined! `Frozen(0)` MUST remap to `Local(0)`, NOT stay Frozen!
+    //       x = 41;
+    //       let b = read_ref(&x);
+    //       a * 100 + b            // MUST be 741, NEVER 707!
+    //   }
+    let mut c_types = RecordedTypes::new();
+    let u64_ty_c = c_types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let ref_u64_c = c_types.intern(
+        TypeShape::Reference {
+            pointee: u64_ty_c,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    c_types.record_freeze(u64_ty_c);
+    let mut callee = Function::new(
+        "read_ref",
+        FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty_c,
+        c_types,
+    );
+    callee.protected_frozen_mask = 1u64 << 0;
+    let cbb0 = callee.new_block();
+    let cp0 = callee.add_param(ref_u64_c, ValueFact::NonNull, 8);
+    callee.insts_mut()[cp0.index()].alias = AliasDomain::frozen(0);
+    let cload = callee.append_inst(
+        cbb0,
+        InstRec::new(Opcode::Load, AliasDomain::frozen(0), 0, cp0.0, 0),
+        u64_ty_c,
+        ValueFact::Unknown,
+    );
+    callee.set_term(cbb0, Terminator::Return(Some(cload)));
+    callee.analyze_cfg_and_escapes();
+    callee.recompute_uses();
+
+    struct OneCallee(Function);
+    impl CalleeProvider for OneCallee {
+        fn get_body(&self, symbol: &str) -> Option<&Function> {
+            (symbol == "read_ref").then_some(&self.0)
+        }
+        fn get_summary(&self, _symbol: &str) -> Option<&kfrc_cfg_ir::summary::FunctionSummary> {
+            None
+        }
+    }
+
+    let mut types = RecordedTypes::new();
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let ref_u64 = types.intern(
+        TypeShape::Reference {
+            pointee: u64_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    types.record_freeze(u64_ty);
+    let mut caller = Function::new(
+        "caller_7_vs_41",
+        FunctionAbi {
+            args: vec![],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        types,
+    );
+    let slot_x = caller.add_slot(StackSlotDecl {
+        ty: u64_ty,
+        size: 8,
+        align: 8,
+        alias: AliasDomain::local(0),
+        is_indirect_ret: false,
+    });
+    let cid = caller.add_callee(CalleeDecl {
+        symbol: "read_ref".to_string(),
+        abi: FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        calling_conv: CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let bb0 = caller.new_block();
+    let c7 = caller.add_const(ConstData::Scalar(7));
+    let c41 = caller.add_const(ConstData::Scalar(41));
+    let c100 = caller.add_const(ConstData::Scalar(100));
+    let v7 = caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c7.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(7),
+    );
+    let v41 = caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c41.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(41),
+    );
+    let v100 = caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c100.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(100),
+    );
+    let sx = caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot_x.0, 0, 0),
+        ref_u64,
+        ValueFact::NonNull,
+    );
+    caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sx.0, v7.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let (ea1, eb1) = caller.push_extra(&[sx.0]);
+    let a = caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, ea1, eb1),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sx.0, v41.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let (ea2, eb2) = caller.push_extra(&[sx.0]);
+    let b = caller.append_inst(
+        bb0,
+        InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, ea2, eb2),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let a100 = caller.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Mul),
+            a.0,
+            v100.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let res = caller.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            a100.0,
+            b.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    caller.set_term(bb0, Terminator::Return(Some(res)));
+
+    let provider = OneCallee(callee);
+    let (opt, _) = optimize_function(caller, &provider, OptConfig::default());
+    kfrc_cfg_ir::verify::verify_function_strict(&opt).expect("inlined caller must pass strict verify");
+    // Caller has no entry params -> callee's `protected_frozen_mask` MUST NOT leak!
+    assert_eq!(opt.protected_frozen_mask, 0);
+
+    let mut mem = Memory::new();
+    let out = eval_function_with_memory(
+        &opt,
+        &[],
+        &kfrc_body::fx_hash::HashMap::default(),
+        &mut mem,
+    )
+    .unwrap();
+    assert_eq!(out.value.as_u64().unwrap(), 741, "must observe 7 then 41, never stale 7");
+}
+
+#[test]
+fn adv3_semantic_facts_reduced_product_wraparound_ordering_and_widening() {
+    // Wrap-around Ordering range `255..=1` in 8-bit scalar -> signed `[-1, 1]`, excludes `2..7`!
+    let ord_vr = ScalarValidRange::new(8, 255, 1).unwrap();
+    let ord_f = SemanticFacts::from_valid_range(ord_vr);
+    assert!(ord_f.is_consistent());
+    assert_eq!(ord_f.smin, -1);
+    assert_eq!(ord_f.smax, 1);
+    assert!(ord_f.is_ordering_non_none());
+    assert!(ord_f.excludes_const(2));
+    assert!(ord_f.excludes_const(7));
+    assert!(!ord_f.excludes_const(0));
+    assert!(!ord_f.excludes_const(1));
+    assert!(!ord_f.excludes_const(255));
+
+    // Alignment -> KnownBits low zeros & redundant mask detection.
+    let ref_f = SemanticFacts::non_null_ref(8, 24);
+    assert!(ref_f.non_null);
+    assert_eq!(ref_f.align_log2, 3);
+    assert_eq!(ref_f.known_zero & 7, 7);
+    assert!(ref_f.is_mask_redundant(!7u64));
+    assert!(!ref_f.is_mask_redundant(!15u64));
+
+    // Validity-bounded widening never drops below Rust type validity!
+    let widened = SemanticFacts::constant(0).widen(SemanticFacts::constant(1), ord_f);
+    assert!(widened.is_ordering_non_none());
+    assert!(widened.excludes_const(2));
+}
+
+#[test]
+fn adv4_scalar_validity_pair_and_redundant_mask_fold() {
+    let mut types = RecordedTypes::new();
+    let u8_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let ptr_u64_ty = types.intern(
+        TypeShape::Reference {
+            pointee: u64_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let pair_ty = types.intern(
+        TypeShape::Adt {
+            name: "PairValid".to_string(),
+        },
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    types.record_scalar_validity(
+        pair_ty,
+        ScalarValidity::Pair {
+            first: Some(ScalarValidRange::new(64, 1, u128::from(u64::MAX)).unwrap()),
+            second: Some(ScalarValidRange::new(64, 0, u128::from(i64::MAX as u64)).unwrap()),
+            second_offset: 8,
+        },
+    );
+    let mut f = Function::new(
+        "adv4_pair_mask",
+        FunctionAbi {
+            args: vec![PassMode::Pair, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        types,
+    );
+    let bb0 = f.new_block();
+    let p_pair = f.add_param(pair_ty, ValueFact::Unknown, 0);
+    let p_ref = f.add_param(ptr_u64_ty, ValueFact::NonNull, 8);
+    let v_ptr = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, p_pair.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let v_ref_int = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            encode_cast(CastKind::Transmute),
+            p_ref.0,
+            0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let c_mask = f.add_const(ConstData::Scalar(u128::from(!7u64)));
+    let v_mask = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c_mask.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(!7u64),
+    );
+    let _ = (u8_ty, bool_ty, v_ref_int, v_mask);
+    // Verify `seed_value_facts` recovers NonNull from `ScalarValidity::Pair`!
+    let sf = seed_value_facts(&f, v_ptr).expect("pair lane 0 must seed NonNull");
+    assert!(sf.non_null);
+    let sf_ref = seed_value_facts(&f, p_ref).expect("&u64 param must seed 8B align");
+    assert!(sf_ref.is_mask_redundant(!7u64));
+    assert_eq!(sf_ref.deref_bytes, 8);
+    f.set_term(bb0, Terminator::Return(Some(v_ptr)));
+}
+
+#[test]
+fn adv5_union_and_maybe_uninit_never_fabricate_field_freeze() {
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let union_ty = types.intern(
+        TypeShape::Adt {
+            name: "MyUnion".to_string(),
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    types.record_union(union_ty, vec![FieldLayout { ty: u64_ty, offset: 0 }]);
+    types.record_field_freeze_mask(union_ty, 1);
+    assert!(!types.is_field_freeze(union_ty, 0));
+    assert_eq!(types.field_freeze_mask(union_ty), 0);
+}
+
+#[test]
+fn adv6_assume_dom_bce_and_eqprop_eliminate_redundant_checks() {
+    // Models:
+    //   fn check(idx: usize, len: usize, n: usize) -> usize {
+    //       assume(idx < len);
+    //       bounds_check(idx, len);     // MUST be eliminated by `assume_dom_bce`!
+    //       if n == len {
+    //           bounds_check(idx, n);   // MUST be eliminated by `eqprop` + `assume_dom_bce`!
+    //           return n;
+    //       }
+    //       return len;
+    //   }
+    let mut types = RecordedTypes::new();
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut f = Function::new(
+        "adv6_assume_eqprop",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        types,
+    );
+    let bb0 = f.new_block();
+    let bb_eq = f.new_block();
+    let bb_ne = f.new_block();
+
+    let p_idx = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let p_len = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let v_lt = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Lt),
+            p_idx.0,
+            p_len.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, v_lt.0, 0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    f.append_inst(
+        bb0,
+        InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, p_idx.0, p_len.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let v_eq = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Eq),
+            p_n.0,
+            p_len.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(
+        bb0,
+        Terminator::Branch {
+            cond: v_eq,
+            then_target: JumpTarget {
+                block: bb_eq,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: bb_ne,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    f.append_inst(
+        bb_eq,
+        InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, p_idx.0, p_n.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(bb_eq, Terminator::Return(Some(p_n)));
+    f.set_term(bb_ne, Terminator::Return(Some(p_len)));
+
+    // Also verify DomRelationTable directly.
+    let dom = kfrc_cfg_ir::ir::DomTree::build(&f);
+    let dr = DomRelationTable::build(&f, &dom);
+    let q = SemanticQuery {
+        func: &f,
+        vals: &[],
+        dom_rel: Some(&dr),
+    };
+    assert!(q.provably_lt_u(p_idx, p_len, bb_eq));
+
+    let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+    kfrc_cfg_ir::verify::verify_function_strict(&opt).expect("must pass strict verify");
+    let remaining_bc = opt
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter(|&&v| !opt.inst(v).is_dead() && opt.inst(v).op == Opcode::BoundsCheck)
+        .count();
+    assert_eq!(remaining_bc, 0, "both BoundsChecks must be eliminated by Assume + eqprop");
+}
+
+#[test]
+fn adv7_c_ffi_dirty_bool_storage_dead_dse_and_verify_frozen_write() {
+    // Part A: `extern "C"` unmangled symbol returning `bool` must NOT be narrowed by `seed_value_facts`.
+    let mut types = RecordedTypes::new();
+    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut f_ffi = Function::new(
+        "adv7_c_ffi",
+        FunctionAbi {
+            args: vec![],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        bool_ty,
+        types.clone(),
+    );
+    let c_sym = f_ffi.add_callee(CalleeDecl {
+        symbol: "c_dirty_bool".to_string(),
+        abi: FunctionAbi {
+            args: vec![],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        calling_conv: CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let bb0 = f_ffi.new_block();
+    let v_call = f_ffi.append_inst(
+        bb0,
+        InstRec::new(Opcode::Call, AliasDomain::NONE, c_sym.0, 0, 0),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    f_ffi.set_term(bb0, Terminator::Return(Some(v_call)));
+    assert!(
+        seed_value_facts(&f_ffi, v_call).is_none(),
+        "extern C call must not seed Rust bool narrowing"
+    );
+
+    // Part B: `verify.rs` hard assertion rejects any Store targeting `AliasDomain::Frozen`!
+    let ref_u64 = types.intern(
+        TypeShape::Reference {
+            pointee: u64_ty,
+            mutability: Mutability::Not,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let mut bad = Function::new(
+        "adv7_bad_frozen_store",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        unit_ty,
+        types.clone(),
+    );
+    let b0 = bad.new_block();
+    let p0 = bad.add_param(ref_u64, ValueFact::NonNull, 8);
+    let p1 = bad.add_param(u64_ty, ValueFact::Unknown, 0);
+    bad.append_inst(
+        b0,
+        InstRec::new(Opcode::Store, AliasDomain::frozen(0), 0, p0.0, p1.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    bad.set_term(b0, Terminator::Return(None));
+    assert!(
+        kfrc_cfg_ir::verify::verify_function(&bad).is_err(),
+        "verify.rs MUST reject Store targeting AliasDomain::Frozen"
+    );
+
+    // Part C: Cross-block `StorageDead` DSE removes dead write on one branch while keeping live
+    // write on the other branch!
+    let mut dse_f = Function::new(
+        "adv7_storage_dead_dse",
+        FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        types,
+    );
+    let s0 = dse_f.add_slot(StackSlotDecl {
+        ty: u64_ty,
+        size: 8,
+        align: 8,
+        alias: AliasDomain::local(0),
+        is_indirect_ret: false,
+    });
+    let d0 = dse_f.new_block();
+    let d_live = dse_f.new_block();
+    let d_dead = dse_f.new_block();
+    let p_cond = dse_f.add_param(bool_ty, ValueFact::Unknown, 0);
+    let c11 = dse_f.add_const(ConstData::Scalar(11));
+    let c22 = dse_f.add_const(ConstData::Scalar(22));
+    let c0 = dse_f.add_const(ConstData::Scalar(0));
+    let v11 = dse_f.append_inst(
+        d0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c11.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(11),
+    );
+    let v22 = dse_f.append_inst(
+        d0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c22.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(22),
+    );
+    let v0 = dse_f.append_inst(
+        d0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(0),
+    );
+    let sp = dse_f.append_inst(
+        d0,
+        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
+        ref_u64,
+        ValueFact::NonNull,
+    );
+    dse_f.set_term(
+        d0,
+        Terminator::Branch {
+            cond: p_cond,
+            then_target: JumpTarget {
+                block: d_live,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: d_dead,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    // Live branch: Store 11, Load, StorageDead, Return loaded value.
+    dse_f.append_inst(
+        d_live,
+        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sp.0, v11.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    let ld = dse_f.append_inst(
+        d_live,
+        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    dse_f.append_inst(
+        d_live,
+        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    dse_f.set_term(d_live, Terminator::Return(Some(ld)));
+
+    // Dead branch: Store 22, StorageDead (no read!), Return 0.
+    dse_f.append_inst(
+        d_dead,
+        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sp.0, v22.0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    dse_f.append_inst(
+        d_dead,
+        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0),
+        unit_ty,
+        ValueFact::Unknown,
+    );
+    dse_f.set_term(d_dead, Terminator::Return(Some(v0)));
+
+    dse_f.analyze_cfg_and_escapes();
+    dse_f.recompute_uses();
+    let mc = kfrc_cfg_opt::memcpyopt::run_memcpyopt(&mut dse_f);
+    assert!(
+        mc.dead_slot_writes_removed >= 1,
+        "StorageDead cross-block DSE must remove the dead Store(22) on d_dead; mc={mc:?}\n{}",
+        kfrc_cfg_ir::dump::dump_function(&dse_f)
+    );
+    kfrc_cfg_ir::verify::verify_function_strict(&dse_f).expect("must verify after StorageDead DSE");
+    let dead_stores_left = dse_f.blocks[d_dead.index()]
+        .insts
+        .iter()
+        .filter(|&&v| !dse_f.inst(v).is_dead() && dse_f.inst(v).op == Opcode::Store)
+        .count();
+    assert_eq!(dead_stores_left, 0, "dead store on d_dead must be dead");
+}

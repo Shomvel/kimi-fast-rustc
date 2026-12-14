@@ -476,6 +476,7 @@ impl<'a> BlockLowerCtx<'a> {
     ) -> Result<(ValueId, PlaceMeta, AliasDomain), BuildError> {
         let proj = self.body.projection(place.projection);
         let mut cur_ty = self.body.locals[place.local.index()].ty;
+        let mut entry_shared_ref = false;
         let (mut addr, mut meta, mut alias, start_idx) =
             if let Some(slot) = self.local_slots[place.local.index()] {
                 let alias = self.func.slots[slot.index()].alias;
@@ -493,6 +494,15 @@ impl<'a> BlockLowerCtx<'a> {
             } else if matches!(proj.first(), Some(ProjectionElem::Deref)) {
                 let ptr = self.read_local_value(place.local)?;
                 let dom = self.func.ptr_access_alias(ptr);
+                entry_shared_ref = !crate::PassEnv::get().is_disabled("field_level_freeze")
+                    && self.func.inst(ptr).op == Opcode::Param
+                    && matches!(
+                        self.func.types.shape(self.func.ty(ptr)),
+                        TypeShape::Reference {
+                            mutability: kfrc_body::Mutability::Not,
+                            ..
+                        }
+                    );
                 let is_wide = self
                     .func
                     .types
@@ -569,8 +579,18 @@ impl<'a> BlockLowerCtx<'a> {
                         }
                         _ => AliasDomain::SHARED_UNKNOWN,
                     };
+                    let keep_entry_shared_ref = entry_shared_ref
+                        && alias.is_frozen_or_const()
+                        && matches!(
+                            self.func.types.shape(cur_ty),
+                            TypeShape::Reference {
+                                mutability: kfrc_body::Mutability::Not,
+                                ..
+                            }
+                        );
                     pending_field_perm = kfrc_body::FieldPerm::None;
                     pending_field_key = None;
+                    entry_shared_ref = keep_entry_shared_ref;
                     let is_wide = self
                         .func
                         .types
@@ -610,9 +630,13 @@ impl<'a> BlockLowerCtx<'a> {
                     active_variant = Some(v.0);
                     pending_field_perm = kfrc_body::FieldPerm::None;
                     pending_field_key = None;
+                    entry_shared_ref = false;
                 }
                 ProjectionElem::Field(f, fty) => {
                     let var = active_variant.take();
+                    if self.func.types.is_union(cur_ty) || self.func.types.is_unsafe_cell(cur_ty) {
+                        entry_shared_ref = false;
+                    }
                     if var.is_none() && !self.func.types.is_union(cur_ty) {
                         pending_field_perm = self.func.types.field_perm(cur_ty, f.0 as usize);
                         pending_field_key = if step == 0 {
@@ -620,6 +644,28 @@ impl<'a> BlockLowerCtx<'a> {
                         } else {
                             None
                         };
+                        // L2-1 (`rust_semantic_lattice_plan.md`): Field-level `Freeze` on entry
+                        // Protector `&T` params (e.g. `regex_syntax::ast::Parser` which has a
+                        // `Cell<Position>` field making `Parser: !Freeze`, while `pattern` /
+                        // `nest_limit` / `ignore_whitespace` are `Freeze` and outside `UnsafeCell`).
+                        if entry_shared_ref
+                            && alias.is_shared_unknown()
+                            && self.func.types.is_field_freeze(cur_ty, f.0 as usize)
+                        {
+                            let fkey = (place.local.0, cur_ty.0, f.0);
+                            let fdom = *self.field_frozen_domains.entry(fkey).or_insert_with(|| {
+                                let id = *self.frozen_counter;
+                                *self.frozen_counter = self.frozen_counter.saturating_add(1);
+                                let d = AliasDomain::frozen(id);
+                                if !crate::PassEnv::get().is_disabled("entry_protector_domains")
+                                    && id < 64
+                                {
+                                    self.func.protected_frozen_mask |= 1u64 << id;
+                                }
+                                d
+                            });
+                            alias = fdom;
+                        }
                     } else {
                         pending_field_perm = kfrc_body::FieldPerm::None;
                         pending_field_key = None;

@@ -205,6 +205,7 @@ impl LatticeVal {
 #[derive(Clone, Debug)]
 pub struct LatticeResult {
     pub values: Vec<LatticeVal>,
+    pub semantic: Vec<crate::semantic::SemanticVal>,
     pub reachable_blocks: Vec<bool>,
     pub iterations: u32,
 }
@@ -563,8 +564,65 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         }
     }
 
+    let semantic = if kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_lattice_v2") {
+        Vec::new()
+    } else {
+        let verify = kfrc_cfg_ir::PassEnv::get().verify;
+        let mut sem = Vec::with_capacity(vals.len());
+        for (vi, &lv) in vals.iter().enumerate() {
+            let v = ValueId(vi as u32);
+            let shape = func.types.shape(func.ty(v));
+            let sv = if matches!(shape, TypeShape::Float { .. }) {
+                crate::semantic::SemanticVal::Bottom
+            } else {
+                let mut facts = match lv {
+                    LatticeVal::Top => {
+                        sem.push(crate::semantic::SemanticVal::Top);
+                        continue;
+                    }
+                    LatticeVal::Bottom => crate::semantic::SemanticFacts::UNCONSTRAINED,
+                    LatticeVal::Known {
+                        known_zero,
+                        known_one,
+                        umin,
+                        umax,
+                        variant_mask,
+                        non_null,
+                    } => {
+                        let mut f = crate::semantic::SemanticFacts::UNCONSTRAINED;
+                        f.known_zero = known_zero;
+                        f.known_one = known_one;
+                        f.umin = umin;
+                        f.umax = umax;
+                        f.variant_mask = variant_mask;
+                        f.non_null = non_null;
+                        f.normalize()
+                    }
+                };
+                if let Some(seeded) = crate::semantic::seed_value_facts(func, v)
+                    && let Some(m) = facts.meet(seeded)
+                {
+                    facts = m;
+                }
+                if verify {
+                    debug_assert!(
+                        facts.is_consistent_for_shape(shape),
+                        "SemanticFacts inconsistent for {:?} ({:?}): {:?}",
+                        v,
+                        shape,
+                        facts
+                    );
+                }
+                crate::semantic::SemanticVal::Known(facts)
+            };
+            sem.push(sv);
+        }
+        sem
+    };
+
     LatticeResult {
         values: vals,
+        semantic,
         reachable_blocks: reachable,
         iterations,
     }

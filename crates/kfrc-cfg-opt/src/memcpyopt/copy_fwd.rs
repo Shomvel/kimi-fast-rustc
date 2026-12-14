@@ -663,6 +663,13 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
 /// in the function. Runs to a fixpoint (up to 6 rounds) so entire dead copy chains collapse!
 pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOptStats) {
     stats.dead_slot_writes_removed += run_dead_slot_dse(func);
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("storage_dead_dse") {
+        let sd = run_storage_dead_cross_block_dse(func);
+        if sd > 0 {
+            stats.dead_slot_writes_removed += sd;
+            stats.dead_slot_writes_removed += run_dead_slot_dse(func);
+        }
+    }
 }
 
 /// Unified dead-local-slot DSE shared by S-IR `memcpyopt` and L-IR `post_lir::lir_cleanup`.
@@ -811,5 +818,255 @@ pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
         }
     }
     total_removed
+}
+
+/// L1-3 (`storage_dead_dse`): Flow-sensitive cross-block Dead Store Elimination driven by
+/// `StorageDead` / `StorageLive` / `Return` backward liveness over unescaped `Local(0..64)` slots.
+///
+/// Unlike whole-function `run_dead_slot_dse` (which only removes writes to slots unread anywhere),
+/// this eliminates `Store` and `CopyBytes` to a reused/partially-live local slot whenever every
+/// outgoing CFG path hits `StorageDead(slot)`, `StorageLive(slot)`, or function exit before any
+/// read of `slot`.
+fn run_storage_dead_cross_block_dse(func: &mut Function) -> u32 {
+    let n_slots = func.slots.len().min(64);
+    let n_blocks = func.blocks.len();
+    if n_slots == 0 || n_blocks == 0 || n_blocks > 512 {
+        return 0;
+    }
+
+    let rpo = func.compute_rpo();
+    let mut val_slot: Vec<Option<u8>> = vec![None; func.num_insts()];
+    for &bb in &rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr if (rec.aux as usize) < n_slots => {
+                    val_slot[v.index()] = Some(rec.aux as u8);
+                }
+                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                    if (rec.a as usize) < val_slot.len() {
+                        val_slot[v.index()] = val_slot[rec.a as usize];
+                    }
+                }
+                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
+                    if (rec.a as usize) < val_slot.len() {
+                        val_slot[v.index()] = val_slot[rec.a as usize];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 1. Identify strictly unescaped local slots (`eligible_mask`).
+    let mut eligible_mask = 0u64;
+    for si in 0..n_slots {
+        if !func.slots[si].is_indirect_ret && !func.is_slot_retired(SlotId(si as u32)) {
+            eligible_mask |= 1u64 << si;
+        }
+    }
+    if eligible_mask == 0 {
+        return 0;
+    }
+
+    let disqualify = |v: ValueId, val_slot: &[Option<u8>], elig: &mut u64| {
+        if v.is_valid()
+            && v.index() < val_slot.len()
+            && let Some(si) = val_slot[v.index()]
+        {
+            *elig &= !(1u64 << si);
+        }
+    };
+    let mut has_any_storage_dead = false;
+    for block in &func.blocks {
+        match &block.term {
+            Terminator::Return(Some(rv)) => disqualify(*rv, &val_slot, &mut eligible_mask),
+            Terminator::Branch { cond, .. } => disqualify(*cond, &val_slot, &mut eligible_mask),
+            Terminator::Switch { discriminant, .. } => {
+                disqualify(*discriminant, &val_slot, &mut eligible_mask);
+            }
+            _ => {}
+        }
+        block.term.for_each_target(|t| {
+            for &a in func.edge_arg_slice(t.args) {
+                disqualify(a, &val_slot, &mut eligible_mask);
+            }
+        });
+        for &v in &block.insts {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::SlotAddr
+                | Opcode::Copy
+                | Opcode::FieldAddr
+                | Opcode::IndexAddr
+                | Opcode::StorageLive
+                | Opcode::Load => {}
+                Opcode::StorageDead => {
+                    has_any_storage_dead = true;
+                }
+                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {}
+                Opcode::Store => {
+                    disqualify(ValueId(rec.b), &val_slot, &mut eligible_mask);
+                }
+                Opcode::CopyBytes => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    if args.len() >= 3 {
+                        disqualify(ValueId(args[2]), &val_slot, &mut eligible_mask);
+                    } else {
+                        for &raw in args {
+                            disqualify(ValueId(raw), &val_slot, &mut eligible_mask);
+                        }
+                    }
+                }
+                _ => {
+                    func.for_each_operand(v, |op| disqualify(op, &val_slot, &mut eligible_mask));
+                    if let Some(id) = rec.alias.local_index()
+                        && (id as usize) < n_slots
+                    {
+                        eligible_mask &= !(1u64 << id);
+                    }
+                }
+            }
+        }
+    }
+    if eligible_mask == 0 || (!has_any_storage_dead && n_blocks < 2) {
+        return 0;
+    }
+
+    // 2. Summarize per-block backward `use_mask` and `kill_mask`.
+    let mut use_mask = vec![0u64; n_blocks];
+    let mut kill_mask = vec![0u64; n_blocks];
+    for bi in 0..n_blocks {
+        let mut blk_use = 0u64;
+        let mut blk_kill = 0u64;
+        for &v in func.blocks[bi].insts.iter().rev() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::StorageDead | Opcode::StorageLive => {
+                    let si = rec.aux as usize;
+                    if si < n_slots && (eligible_mask & (1u64 << si)) != 0 {
+                        let bit = 1u64 << si;
+                        blk_use &= !bit;
+                        blk_kill |= bit;
+                    }
+                }
+                Opcode::Load => {
+                    if let Some(si) = val_slot[rec.a as usize]
+                        && (eligible_mask & (1u64 << si)) != 0
+                    {
+                        let bit = 1u64 << si;
+                        blk_use |= bit;
+                        blk_kill &= !bit;
+                    }
+                }
+                Opcode::CopyBytes => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    if args.len() >= 3
+                        && let Some(si) = val_slot[args[1] as usize]
+                        && (eligible_mask & (1u64 << si)) != 0
+                    {
+                        let bit = 1u64 << si;
+                        blk_use |= bit;
+                        blk_kill &= !bit;
+                    }
+                }
+                _ => {}
+            }
+        }
+        use_mask[bi] = blk_use;
+        kill_mask[bi] = blk_kill;
+    }
+
+    // 3. Backward bitset fixpoint over RPO reversed.
+    let mut live_in = vec![0u64; n_blocks];
+    let mut live_out = vec![0u64; n_blocks];
+    for _ in 0..16 {
+        let mut changed = false;
+        for &bb in rpo.iter().rev() {
+            let bi = bb.index();
+            let mut out_m = 0u64;
+            func.blocks[bi].term.for_each_target(|t| {
+                out_m |= live_in[t.block.index()];
+            });
+            let in_m = (use_mask[bi] | (out_m & !kill_mask[bi])) & eligible_mask;
+            if out_m != live_out[bi] || in_m != live_in[bi] {
+                live_out[bi] = out_m;
+                live_in[bi] = in_m;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 4. Backward sweep per block: eliminate writes to slots that are strictly dead after the write!
+    let mut removed = 0u32;
+    for &bb in &rpo {
+        let bi = bb.index();
+        let mut live = live_out[bi];
+        let insts = func.blocks[bi].insts.clone();
+        for v in insts.into_iter().rev() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            match rec.op {
+                Opcode::StorageDead | Opcode::StorageLive => {
+                    let si = rec.aux as usize;
+                    if si < n_slots && (eligible_mask & (1u64 << si)) != 0 {
+                        live &= !(1u64 << si);
+                    }
+                }
+                Opcode::Load => {
+                    if let Some(si) = val_slot[rec.a as usize]
+                        && (eligible_mask & (1u64 << si)) != 0
+                    {
+                        live |= 1u64 << si;
+                    }
+                }
+                Opcode::Store => {
+                    if let Some(si) = val_slot[rec.a as usize]
+                        && (eligible_mask & (1u64 << si)) != 0
+                        && (live & (1u64 << si)) == 0
+                    {
+                        func.inst_table.get_mut(v).mark_dead();
+                        removed += 1;
+                    }
+                }
+                Opcode::CopyBytes => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    if args.len() >= 3 {
+                        let dst_si = val_slot[args[0] as usize];
+                        let src_si = val_slot[args[1] as usize];
+                        if let Some(si) = dst_si
+                            && (eligible_mask & (1u64 << si)) != 0
+                            && (live & (1u64 << si)) == 0
+                        {
+                            func.inst_table.get_mut(v).mark_dead();
+                            removed += 1;
+                            continue;
+                        }
+                        if let Some(si) = src_si
+                            && (eligible_mask & (1u64 << si)) != 0
+                        {
+                            live |= 1u64 << si;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    removed
 }
 

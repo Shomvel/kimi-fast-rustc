@@ -67,11 +67,84 @@ pub(super) fn bce_dfs(
     };
 
     // Pass 1: Eliminate any BoundsCheck(idx, len) already proven by dominating guards, facts, or
-    // `len_min` lower bounds, and record proven `len >= c + 1` from surviving checks!
+    // `len_min` lower bounds; ingest block-internal `Assume` conditions and record surviving
+    // `BoundsCheck(idx, len)` guards for downstream instructions and dominated blocks!
+    let assume_dom_bce = !kfrc_cfg_ir::PassEnv::get().is_disabled("assume_dom_bce");
+    let mut added_local_guards: Vec<(ValueId, ValueId)> = Vec::new();
     let mut has_surviving_const_bc = false;
     for &v in &func.blocks[bb.index()].insts {
         let rec = func.inst(v);
-        if rec.is_dead() || rec.op != Opcode::BoundsCheck {
+        if rec.is_dead() {
+            continue;
+        }
+        if assume_dom_bce && rec.op == Opcode::Assume {
+            let cond = ValueId(rec.a);
+            if cond.is_valid() && cond.index() < func.num_insts() {
+                let crec = func.inst(cond);
+                if !crec.is_dead() && crec.op == Opcode::BinOp && !crec.is_signed() {
+                    let lhs = ValueId(crec.a);
+                    let rhs = ValueId(crec.b);
+                    let lhs_ty = func.ty(lhs);
+                    let rhs_ty = func.ty(rhs);
+                    if func.vec_width_bits(lhs_ty).is_none()
+                        && func.vec_width_bits(rhs_ty).is_none()
+                        && func.scalar_int_info(lhs_ty).is_some()
+                        && func.scalar_int_info(rhs_ty).is_some()
+                    {
+                        let lc = const_u64_of(func, lhs);
+                        let rc = const_u64_of(func, rhs);
+                        match decode_binop(crec.aux) {
+                            BinaryOp::Lt => {
+                                if guards.insert((lhs, rhs)) {
+                                    added_local_guards.push((lhs, rhs));
+                                }
+                                if let Some(c) = lc {
+                                    record_len_min(
+                                        rhs,
+                                        c.saturating_add(1),
+                                        len_min,
+                                        &mut saved_len_min,
+                                    );
+                                }
+                            }
+                            BinaryOp::Gt => {
+                                if guards.insert((rhs, lhs)) {
+                                    added_local_guards.push((rhs, lhs));
+                                }
+                                if let Some(c) = rc {
+                                    record_len_min(
+                                        lhs,
+                                        c.saturating_add(1),
+                                        len_min,
+                                        &mut saved_len_min,
+                                    );
+                                }
+                            }
+                            BinaryOp::Ge => {
+                                if let Some(c) = rc {
+                                    record_len_min(lhs, c, len_min, &mut saved_len_min);
+                                }
+                            }
+                            BinaryOp::Le => {
+                                if let Some(c) = lc {
+                                    record_len_min(rhs, c, len_min, &mut saved_len_min);
+                                }
+                            }
+                            BinaryOp::Eq => {
+                                if let Some(c) = rc {
+                                    record_len_min(lhs, c, len_min, &mut saved_len_min);
+                                } else if let Some(c) = lc {
+                                    record_len_min(rhs, c, len_min, &mut saved_len_min);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if rec.op != Opcode::BoundsCheck {
             continue;
         }
         let idx = ValueId(rec.a);
@@ -85,9 +158,14 @@ pub(super) fn bce_dfs(
         if proven {
             func.inst_table.get_mut(v).mark_dead();
             stats.bounds_checks_eliminated += 1;
-        } else if let Some(ic) = const_u64_of(func, idx) {
-            has_surviving_const_bc = true;
-            record_len_min(len, ic.saturating_add(1), len_min, &mut saved_len_min);
+        } else {
+            if assume_dom_bce && guards.insert((idx, len)) {
+                added_local_guards.push((idx, len));
+            }
+            if let Some(ic) = const_u64_of(func, idx) {
+                has_surviving_const_bc = true;
+                record_len_min(len, ic.saturating_add(1), len_min, &mut saved_len_min);
+            }
         }
     }
 
@@ -331,6 +409,9 @@ pub(super) fn bce_dfs(
         }
     }
 
+    for pair in added_local_guards {
+        guards.remove(&pair);
+    }
     for (len, prev) in saved_len_min.into_iter().rev() {
         if let Some(p) = prev {
             len_min.insert(len, p);

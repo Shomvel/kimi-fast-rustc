@@ -16,6 +16,8 @@ pub(super) struct CachedTyRecord<'tcx> {
     pub(super) scalar_validity: Option<kfrc_body::ScalarValidity>,
     pub(super) is_freeze: bool,
     pub(super) is_unpin: bool,
+    pub(super) is_unsafe_cell: bool,
+    pub(super) field_freeze_mask: u64,
     pub(super) field_permissions: Option<Vec<kfrc_body::FieldPerm>>,
     pub(super) is_ordering: bool,
     pub(super) result_err: Option<u32>,
@@ -44,6 +46,30 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
     });
     let is_freeze = ty.is_freeze(tcx, typing_env);
     let is_unpin = ty.is_unpin(tcx, typing_env);
+    let is_unsafe_cell = matches!(
+        ty.kind(),
+        ty::Adt(def, _) if tcx.lang_items().unsafe_cell_type() == Some(def.did())
+    );
+    let mut field_freeze_mask = 0u64;
+    if !is_freeze && !is_unsafe_cell {
+        match ty.kind() {
+            ty::Adt(def, args) if def.is_struct() => {
+                for (i, f) in def.non_enum_variant().fields.iter().enumerate().take(64) {
+                    if f.ty(tcx, args).is_freeze(tcx, typing_env) {
+                        field_freeze_mask |= 1u64 << i;
+                    }
+                }
+            }
+            ty::Tuple(fields) => {
+                for (i, fty) in fields.iter().enumerate().take(64) {
+                    if fty.is_freeze(tcx, typing_env) {
+                        field_freeze_mask |= 1u64 << i;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let field_permissions = match ty.kind() {
         ty::Adt(def, args) if def.is_struct() => {
             let perms: Vec<kfrc_body::FieldPerm> = def
@@ -245,6 +271,8 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         scalar_validity,
         is_freeze,
         is_unpin,
+        is_unsafe_cell,
+        field_freeze_mask,
         field_permissions,
         is_ordering,
         result_err,
@@ -357,6 +385,14 @@ impl<'tcx> Converter<'tcx> {
         }
         if rec.is_unpin {
             self.builder.types().record_unpin(id);
+        }
+        if rec.is_unsafe_cell {
+            self.builder.types().record_unsafe_cell(id);
+        }
+        if rec.field_freeze_mask != 0 {
+            self.builder
+                .types()
+                .record_field_freeze_mask(id, rec.field_freeze_mask);
         }
         if let Some(perms) = rec.field_permissions {
             self.builder.types().record_field_permissions(id, perms);

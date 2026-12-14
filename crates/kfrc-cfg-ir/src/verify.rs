@@ -196,6 +196,14 @@ pub fn verify_function_strict(func: &Function) -> Result<(), VerifyError> {
         ));
     }
 
+    if (func.protected_unique_mask & (1u64 << 63)) != 0 {
+        return Err(err(
+            Some(BlockId(0)),
+            None,
+            "protected_unique_mask has bit 63 set (exceeds MAX_TRACKED_UNIQUES = 63)",
+        ));
+    }
+
     // Verify `has_loops` consistency against fresh RPO back-edge detection (reusing `dom`).
     let mut actual_has_back_edge = false;
     for &bb in &dom.rpo {
@@ -455,6 +463,21 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
             // Invariant 1b & 4: `TyId` bounds, float width, and float fact isolation.
             check_valid_ty(func, func.ty(v), Some(bb), Some(v))?;
             check_float_fact(func, v, bb)?;
+
+            // Invariant 7 (`rust_semantic_lattice_plan.md` §6.2): Never allow Store or CopyBytes
+            // to target a read-only `AliasDomain::Frozen` or `READONLY_CONST` domain!
+            if matches!(rec.op, Opcode::Store | Opcode::CopyBytes)
+                && rec.alias.is_frozen_or_const()
+            {
+                return Err(err(
+                    Some(bb),
+                    Some(v),
+                    format!(
+                        "write opcode {:?} targets read-only AliasDomain {}",
+                        rec.op, rec.alias
+                    ),
+                ));
+            }
 
             // Invariant 1c & 5: Table index bounds, aux discriminants, and `inst_flags`.
             match rec.op {

@@ -330,6 +330,8 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     output.intrinsics = std::mem::take(&mut input.intrinsics);
     output.data_objects = std::mem::take(&mut input.data_objects);
     output.deref_args = std::mem::take(&mut input.deref_args);
+    output.protected_unique_mask = input.protected_unique_mask;
+    output.protected_frozen_mask = input.protected_frozen_mask;
     output.target_features = std::mem::take(&mut input.target_features);
     output.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
 
