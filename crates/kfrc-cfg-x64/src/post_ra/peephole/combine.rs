@@ -227,6 +227,51 @@ pub(super) fn run_combine_pass(
                     is_32,
                 });
             }
+            // Both halves overwrite their input registers. Compute the first
+            // factor in RAX and use the original source of the other factor
+            // as MUL's explicit operand, even when the XOR reads old RAX.
+            MInst::MulWide {
+                dst_lo,
+                dst_hi,
+                lhs,
+                rhs,
+                signed,
+            } if dst_lo == Reg::Phys(PReg::Rax)
+                && dst_hi == Reg::Phys(PReg::Rdx)
+                && lhs == dst_lo
+                && rhs == dst_hi =>
+            {
+                let mut factor = rhs;
+                if let [
+                    ..,
+                    MInst::AluRR {
+                        op: AluOp::Xor,
+                        dst,
+                        lhs: a,
+                        rhs: b,
+                        is_32: false,
+                    },
+                    MInst::Mov { dst: copy, src },
+                ] = out.as_mut_slice()
+                    && *dst == dst_hi
+                    && *copy == dst_lo
+                    && *src != dst_lo
+                    && *src != dst_hi
+                    && (*a == dst_lo || *b == dst_lo || (*a != dst_hi && *b != dst_hi))
+                    && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_wide_mul_copy")
+                {
+                    *dst = dst_lo;
+                    factor = *src;
+                    out.pop();
+                }
+                out.push(MInst::MulWide {
+                    dst_lo,
+                    dst_hi,
+                    lhs,
+                    rhs: factor,
+                    signed,
+                });
+            }
             // Fuse `Mov d, s; AluRR(Add, d, d, r)` -> 3-operand `lea d, [s + r]`!
             MInst::AluRR {
                 op,

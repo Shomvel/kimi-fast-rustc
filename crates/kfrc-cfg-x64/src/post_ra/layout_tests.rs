@@ -416,6 +416,61 @@ fn byte_compare_requires_a_fresh_byte_and_dead_signed_flags_on_both_edges() {
 }
 
 #[test]
+fn wide_multiply_can_exchange_factors_but_not_read_an_overwritten_source() {
+    let [ax, dx, di, si] = [PReg::Rax, PReg::Rdx, PReg::Rdi, PReg::Rsi].map(Reg::Phys);
+    for (a, b, src, fold) in [
+        (di, si, di, true),
+        (dx, ax, si, true),
+        (ax, dx, di, true),
+        (di, si, dx, false),
+        (dx, si, di, false),
+    ] {
+        for signed in [false, true] {
+            let mut seq = vec![
+                mov(PReg::Rax, -27),
+                mov(PReg::Rdx, 317),
+                MInst::AluRR {
+                    op: AluOp::Xor,
+                    dst: dx,
+                    lhs: a,
+                    rhs: b,
+                    is_32: false,
+                },
+                MInst::Mov { dst: ax, src },
+                MInst::MulWide {
+                    dst_lo: ax,
+                    dst_hi: dx,
+                    lhs: ax,
+                    rhs: dx,
+                    signed,
+                },
+                MInst::AluRR {
+                    op: AluOp::Xor,
+                    dst: ax,
+                    lhs: ax,
+                    rhs: dx,
+                    is_32: false,
+                },
+                ret(),
+            ];
+            let before = machine(vec![bb(0, 0, seq.clone())]);
+            peephole_phys_block(&mut seq, false, None, (0, 0));
+            let after = machine(vec![bb(0, 0, seq)]);
+            let size = |m: &MFunc| crate::encode::encode_x86_64(m).bytes.len();
+            assert_eq!(size(&after) < size(&before), fold);
+            for args in [
+                [1, 0],
+                [u64::MAX, 257],
+                [0xabcdef0123456789, 0x8080808080808080],
+            ] {
+                let eval = |m: &MFunc| crate::eval::eval_machine(m, &args).unwrap().0;
+                assert_eq!(eval(&before), eval(&after));
+            }
+        }
+    }
+}
+
+#[test]
 fn folded_fallthrough_keeps_flags_for_join() {
     let mut m = machine(vec![
         bb(0, 0, vec![cmp(), je(1)]),
