@@ -1772,37 +1772,12 @@ fn is_commutative(op: BinaryOp) -> bool {
 
 /// Trace a function pointer value back to a static symbol name if it comes directly from
 /// `Opcode::SymbolAddr` or `ConstData::SymbolAddress { addend: 0 }` (through `Copy` / `Cast`).
-fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<String> {
-    for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            return None;
-        }
-        let rec = func.inst(v);
-        match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
-            Opcode::SymbolAddr => {
-                return func.symbols.get(rec.aux as usize).cloned();
-            }
-            Opcode::Const => {
-                if let Some(ConstData::SymbolAddress { symbol, addend: 0 }) =
-                    func.consts.get(rec.aux as usize)
-                {
-                    return func.symbols.get(symbol.index()).cloned();
-                }
-                return None;
-            }
-            _ => return None,
-        }
+fn resolve_static_callee_symbol(func: &Function, v: ValueId) -> Option<String> {
+    if !v.is_valid() || v.index() >= func.num_insts() {
+        return None;
     }
-    None
+    let (sym, off) = crate::module_opt::symbol_addr_of(func, v)?;
+    (off == 0).then_some(sym)
 }
 
 /// Returns `true` if `v` is a statically known function pointer OR a fat pointer

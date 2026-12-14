@@ -479,6 +479,30 @@ impl<'a> PassState<'a> {
     }
 }
 
+fn trivial_lattice(func: &Function) -> bool {
+    func.blocks.len() == 1
+        && func.num_insts() <= 24
+        && !matches!(
+            func.blocks[0].term,
+            kfrc_cfg_ir::ir::Terminator::Switch { .. }
+        )
+        && !func.blocks[0].insts.iter().any(|&v| {
+            let r = func.inst(v);
+            !r.is_dead() && matches!(r.op, kfrc_cfg_ir::ir::Opcode::Discriminant)
+        })
+}
+
+/// Revisit a prepared body when new module facts are the only reason to
+/// optimize it. Do not reopen inlining, loop work, or iterative cleanup.
+pub fn simplify_after_ipa(mut func: Function, callees: &dyn CalleeProvider) -> Function {
+    let env = PassEnv::get();
+    let lattice = (!env.is_disabled("lattice") && !trivial_lattice(&func))
+        .then(|| solve_combined_lattice(&mut func));
+    let (reduced, _) = forward::fused_forward_reduce(func, lattice.as_ref(), callees, false);
+    env.post_pass(&reduced, "ipa_revisit");
+    reduced
+}
+
 /// Run the full `kfrc-cfg` optimization pipeline on `func`, returning the optimized
 /// function and measured telemetry.
 pub fn optimize_function(
@@ -578,14 +602,7 @@ pub fn optimize_function_with_cha(
         }
     }
 
-    let skip_trivial_lattice = func.blocks.len() == 1
-        && func.num_insts() <= 24
-        && !matches!(func.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. })
-        && !func.blocks[0].insts.iter().any(|&v| {
-            let r = func.inst(v);
-            !r.is_dead() && matches!(r.op, kfrc_cfg_ir::ir::Opcode::Discriminant)
-        });
-    let sem_opt = if env.is_disabled("lattice") || skip_trivial_lattice {
+    let sem_opt = if env.is_disabled("lattice") || trivial_lattice(&func) {
         None
     } else {
         let s = cache.semantic(&mut func, false);

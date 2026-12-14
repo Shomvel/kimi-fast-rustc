@@ -1055,6 +1055,41 @@ impl Function {
             .is_some_and(|name| self.weak_extern_symbols.contains(name))
     }
 
+    /// A constant address is not proof of immutable storage. Only known local
+    /// data can establish this domain; other symbols may alias writable memory.
+    pub fn symbol_alias(&self, sid: SymbolId) -> AliasDomain {
+        let name = &self.symbols[sid.index()];
+        if self.data_objects.iter().any(|o| {
+            o.symbol == *name
+                && o.binding == kfrc_body::DataBinding::Local
+                && !o.writable
+                && !o.thread_local
+        }) {
+            AliasDomain::READONLY_CONST
+        } else {
+            AliasDomain::SHARED_UNKNOWN
+        }
+    }
+
+    /// Materialize a relocated address without inheriting the storage domain
+    /// of the table or parameter that supplied it.
+    pub fn alloc_symbol_address(&mut self, name: &str, addend: i64, ty: TyId) -> ValueId {
+        let symbol = self.intern_symbol(name);
+        let alias = self.symbol_alias(symbol);
+        let fact = if self.is_weak_extern_symbol(symbol) {
+            ValueFact::Unknown
+        } else {
+            ValueFact::NonNull
+        };
+        let rec = if addend == 0 {
+            InstRec::new(Opcode::SymbolAddr, alias, symbol.0, 0, 0)
+        } else {
+            let cid = self.add_const(ConstData::SymbolAddress { symbol, addend });
+            InstRec::new(Opcode::Const, alias, cid.0, 0, 0)
+        };
+        self.alloc_inst(rec, ty, fact)
+    }
+
     #[inline]
     pub fn intern_symbol(&mut self, name: &str) -> SymbolId {
         if let Some(pos) = self.symbols.iter().position(|s| s == name) {

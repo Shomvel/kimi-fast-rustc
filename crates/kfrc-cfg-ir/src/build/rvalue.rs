@@ -619,14 +619,22 @@ impl<'a> BlockLowerCtx<'a> {
                                 symbol: sid,
                                 addend: *addend,
                             },
-                            ValueFact::NonNull,
+                            if self.func.is_weak_extern_symbol(sid) {
+                                ValueFact::Unknown
+                            } else {
+                                ValueFact::NonNull
+                            },
                         )
                     }
+                };
+                let alias = match &data {
+                    ConstData::SymbolAddress { symbol, .. } => self.func.symbol_alias(*symbol),
+                    _ => AliasDomain::NONE,
                 };
                 let const_id = self.func.add_const(data);
                 Ok(self.func.append_inst(
                     self.bb,
-                    InstRec::new(Opcode::Const, AliasDomain::READONLY_CONST, const_id.0, 0, 0),
+                    InstRec::new(Opcode::Const, alias, const_id.0, 0, 0),
                     c.ty,
                     fact,
                 ))

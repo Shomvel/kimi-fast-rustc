@@ -971,6 +971,7 @@ fn finish_cfg_codegen(
 
     let mut encoded_map = pipeline_out.encoded_map;
     let total_inlined = pipeline_out.total_inlined;
+    let ipa_revisits = pipeline_out.ipa_revisits;
     let shape_dedup = pipeline_out.shape_dedup;
     for helper_sym in pipeline_out.merged_helpers {
         internal_symbols.insert(helper_sym.clone());
@@ -1374,7 +1375,7 @@ fn finish_cfg_codegen(
             String::new()
         };
         eprintln!(
-            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} reintern={cgu_reinternalized_count} inlined={total_inlined} shape_eq={shape_dedup} text={emitted_text_bytes}B{ir_tag}{xcrate_tag} | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
+            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} reintern={cgu_reinternalized_count} inlined={total_inlined} ipa_revisits={ipa_revisits} shape_eq={shape_dedup} text={emitted_text_bytes}B{ir_tag}{xcrate_tag} | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
             ms(t0, tc),
             ms(tc, te),
             ms(te, tb),

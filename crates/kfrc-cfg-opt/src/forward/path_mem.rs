@@ -441,6 +441,7 @@ pub(super) fn fold_rodata_bytes(
                 }
                 if sa.size == 8
                     && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+                    && !out.weak_extern_symbols.contains(&r.target)
                     && matches!(
                         out.types.shape(ty),
                         TypeShape::Reference { .. }
@@ -471,6 +472,7 @@ pub(super) fn fold_rodata_bytes(
                         | TypeShape::Tuple(_)
                 )
                 && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+                && !out.weak_extern_symbols.contains(&r.target)
                 && let Some(len_val) = read_le(off + 8, 8)
             {
                 return Some(RodataFold::FatPtr {

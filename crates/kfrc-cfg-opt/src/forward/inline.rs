@@ -253,6 +253,10 @@ pub(super) fn inline_callee_partial_eval(
         }
     }
 
+    // Imported addresses must remain nullable after remapping SymbolIds.
+    out.weak_extern_symbols
+        .extend(callee.weak_extern_symbols.iter().cloned());
+
     // O(1) identity type mapping when caller & callee share the same frozen `Arc<RecordedTypes>` base;
     // otherwise `import_ty` caches and migrates all 14 RecordedTypes side tables atomically (L14 + L47).
     let mut ty_cache: HashMap<TyId, TyId> = HashMap::default();

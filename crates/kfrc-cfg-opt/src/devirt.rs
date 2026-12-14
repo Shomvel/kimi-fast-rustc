@@ -105,7 +105,11 @@ fn read_rodata_slot(
         let rs = r.offset as usize;
         let re = rs.saturating_add(8);
         if rs < end && start < re {
-            if matched_reloc.is_some() || rs != start || size != 8 {
+            if matched_reloc.is_some()
+                || rs != start
+                || size != 8
+                || func.weak_extern_symbols.contains(&r.target)
+            {
                 return None;
             }
             matched_reloc = Some(RodataSlot::Addr(r.target.clone(), r.addend));
@@ -222,19 +226,9 @@ impl<'a> Walk<'a> {
             return None;
         }
         match rec.op {
-            Opcode::SymbolAddr => {
-                let sym = self.func.symbols.get(rec.aux as usize)?.clone();
-                Some((vec![(sym, 0)], CLOSED))
-            }
-            Opcode::Const => {
-                if let Some(ConstData::SymbolAddress { symbol, addend }) =
-                    self.func.consts.get(rec.aux as usize)
-                {
-                    let sym = self.func.symbols.get(symbol.index())?.clone();
-                    Some((vec![(sym, *addend)], CLOSED))
-                } else {
-                    None
-                }
+            Opcode::SymbolAddr | Opcode::Const => {
+                let target = crate::module_opt::symbol_addr_of(self.func, v)?;
+                Some((vec![target], CLOSED))
             }
             Opcode::Copy => self.targets(ValueId(rec.a)),
             Opcode::Cast
@@ -249,80 +243,18 @@ impl<'a> Walk<'a> {
             // `MakeAggregate`, and `MakeSlice` (L15: never confuse logical `Field` index with
             // physical `ExtractWord` word index!).
             Opcode::ExtractWord | Opcode::Field => {
-                let idx = rec.aux as usize;
-                let is_field = rec.op == Opcode::Field;
-                let mut src = ValueId(rec.a);
-                for _ in 0..4 {
-                    let sr = self.func.inst(src);
-                    if sr.op == Opcode::Copy
-                        || (sr.op == Opcode::Cast
-                            && matches!(
-                                decode_cast(sr.aux),
-                                CastKind::PtrToPtr | CastKind::Transmute
-                            ))
-                    {
-                        src = ValueId(sr.a);
-                    } else {
-                        break;
-                    }
-                }
+                let base = ValueId(rec.a);
+                let src = crate::module_opt::peel_copy_cast(self.func, base);
                 let sr = self.func.inst(src);
-                match sr.op {
-                    Opcode::PackWords | Opcode::MakeSlice => {
-                        let word = if !is_field {
-                            Some(idx)
-                        } else {
-                            let off = kfrc_cfg_ir::abi::field_byte_offset_in(
-                                &self.func.types,
-                                self.func.ty(ValueId(rec.a)),
-                                None,
-                                rec.aux,
-                            );
-                            match off {
-                                Some(0) => Some(0),
-                                Some(8) => Some(1),
-                                None => Some(idx),
-                                _ => None,
-                            }
-                        };
-                        match word {
-                            Some(0) => self.targets(ValueId(sr.a)),
-                            Some(1) => self.targets(ValueId(sr.b)),
-                            _ => None,
-                        }
-                    }
-                    Opcode::MakeAggregate => {
-                        let fields = self.func.extra_slice(sr.a, sr.b);
-                        if is_field {
-                            let &raw = fields.get(idx)?;
-                            self.targets(ValueId(raw))
-                        } else {
-                            let target_off = (idx as u64) * 8;
-                            let agg_ty = self.func.ty(src);
-                            let has_layout = self.func.types.aggregate(agg_ty).is_some();
-                            if !has_layout {
-                                let &raw = fields.get(idx)?;
-                                self.targets(ValueId(raw))
-                            } else {
-                                let mut matched = None;
-                                for (fi, &raw) in fields.iter().enumerate() {
-                                    if kfrc_cfg_ir::abi::field_byte_offset_in(
-                                        &self.func.types,
-                                        agg_ty,
-                                        None,
-                                        fi as u32,
-                                    ) == Some(target_off)
-                                    {
-                                        matched = Some(ValueId(raw));
-                                        break;
-                                    }
-                                }
-                                self.targets(matched?)
-                            }
-                        }
-                    }
-                    _ => None,
+                if rec.op == Opcode::Field
+                    && sr.op == Opcode::MakeAggregate
+                    && self.func.ty(base) == self.func.ty(src)
+                {
+                    let fields = self.func.extra_slice(sr.a, sr.b);
+                    return self.targets(ValueId(*fields.get(rec.aux as usize)?));
                 }
+                let word = crate::semantic::projection_word(self.func, v)?;
+                self.targets(crate::semantic::pair_words(self.func, src)?[word])
             }
             Opcode::FieldAddr => {
                 let (set, low) = self.targets(ValueId(rec.a))?;
@@ -769,26 +701,7 @@ pub fn run_devirt_with_cha(
         }
         let ty = func.ty(v);
         let replacement = match slot {
-            RodataSlot::Addr(sym, addend) => {
-                let sid = func.intern_symbol(&sym);
-                if addend == 0 {
-                    func.alloc_inst(
-                        InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sid.0, 0, 0),
-                        ty,
-                        ValueFact::NonNull,
-                    )
-                } else {
-                    let cid = func.add_const(ConstData::SymbolAddress {
-                        symbol: sid,
-                        addend,
-                    });
-                    func.alloc_inst(
-                        InstRec::new(Opcode::Const, AliasDomain::READONLY_CONST, cid.0, 0, 0),
-                        ty,
-                        ValueFact::NonNull,
-                    )
-                }
-            }
+            RodataSlot::Addr(sym, addend) => func.alloc_symbol_address(&sym, addend, ty),
             RodataSlot::Bits(bits) => {
                 let cid = func.add_const(ConstData::Scalar(u128::from(bits)));
                 func.alloc_inst(
@@ -809,24 +722,7 @@ pub fn run_devirt_with_cha(
     // Apply uniform-symbol `BlockParam` replacements (inserted at top of `bb`).
     for (bb, bp, sym, addend) in uniform_bps {
         let ty = func.ty(bp);
-        let sid = func.intern_symbol(&sym);
-        let sym_val = if addend == 0 {
-            func.alloc_inst(
-                InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sid.0, 0, 0),
-                ty,
-                ValueFact::NonNull,
-            )
-        } else {
-            let cid = func.add_const(ConstData::SymbolAddress {
-                symbol: sid,
-                addend,
-            });
-            func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::READONLY_CONST, cid.0, 0, 0),
-                ty,
-                ValueFact::NonNull,
-            )
-        };
+        let sym_val = func.alloc_symbol_address(&sym, addend, ty);
         func.blocks[bb.index()].insts.insert(0, sym_val);
         replace_all_uses(func, bp, sym_val);
         stats.uniform_params_replaced += 1;
@@ -906,13 +802,8 @@ pub fn run_devirt_with_cha(
                     bb_fallback
                 };
 
-                let sid = func.intern_symbol(&cmp_sym);
-                let sym_v = func.append_inst(
-                    cur_check,
-                    InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sid.0, 0, 0),
-                    cmp_ty,
-                    ValueFact::NonNull,
-                );
+                let sym_v = func.alloc_symbol_address(&cmp_sym, 0, cmp_ty);
+                func.blocks[cur_check.index()].insts.push(sym_v);
                 let eq = func.append_inst(
                     cur_check,
                     InstRec::new(

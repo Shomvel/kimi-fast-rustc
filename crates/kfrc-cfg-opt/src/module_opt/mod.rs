@@ -79,22 +79,21 @@ pub(crate) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
     v
 }
 
-pub(super) fn symbol_addr_of(func: &Function, v: ValueId) -> Option<(String, i64)> {
+pub(crate) fn symbol_addr_of(func: &Function, v: ValueId) -> Option<(String, i64)> {
     let v = peel_copy_cast(func, v);
     let rec = func.inst(v);
-    match rec.op {
-        Opcode::SymbolAddr => Some((func.symbols.get(rec.aux as usize)?.clone(), 0)),
-        Opcode::Const => {
-            if let Some(ConstData::SymbolAddress { symbol, addend }) =
-                func.consts.get(rec.aux as usize)
-            {
-                Some((func.symbols.get(symbol.index())?.clone(), *addend))
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let (sid, off) = match rec.op {
+        Opcode::SymbolAddr => (kfrc_cfg_ir::ir::SymbolId(rec.aux), 0),
+        Opcode::Const => match func.consts.get(rec.aux as usize)? {
+            ConstData::SymbolAddress { symbol, addend } => (*symbol, *addend),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if func.is_weak_extern_symbol(sid) {
+        return None;
     }
+    Some((func.symbols.get(sid.index())?.clone(), off))
 }
 
 pub(super) fn for_each_inst_operand(func: &Function, v: ValueId, f: impl FnMut(ValueId)) {
