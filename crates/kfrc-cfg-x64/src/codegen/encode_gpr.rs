@@ -195,24 +195,17 @@ pub(super) fn emit_wide_mul(bytes: &mut Vec<u8>, lhs: PReg, rhs: PReg, signed: b
     bytes.extend_from_slice(&[0xF7, modrm(3, if signed { 5 } else { 4 }, operand as u8)]);
 }
 
-pub(super) fn emit_setcc_zext(bytes: &mut Vec<u8>, dst: PReg, cc: CondCode) {
-    let opc = match cc {
-        CondCode::E => 0x94,
-        CondCode::Ne => 0x95,
-        CondCode::L => 0x9C,
-        CondCode::Le => 0x9E,
-        CondCode::G => 0x9F,
-        CondCode::Ge => 0x9D,
-        CondCode::B => 0x92,
-        CondCode::Be => 0x96,
-        CondCode::A => 0x97,
-        CondCode::Ae => 0x93,
-    };
+pub(super) fn emit_setcc_byte(bytes: &mut Vec<u8>, dst: PReg, cc: CondCode) {
     let d = dst as u8;
     if d >= 4 {
-        bytes.push(0x40 | if d >= 8 { 1 } else { 0 });
+        bytes.push(0x40 | (d >> 3));
     }
-    bytes.extend_from_slice(&[0x0F, opc, modrm(3, 0, d)]);
+    bytes.extend_from_slice(&[0x0F, 0x90 + cc_code(cc), modrm(3, 0, d)]);
+}
+
+pub(super) fn emit_setcc_zext(bytes: &mut Vec<u8>, dst: PReg, cc: CondCode) {
+    emit_setcc_byte(bytes, dst, cc);
+    let d = dst as u8;
     // movzx d32, d8
     let mut rex = 0u8;
     if d >= 8 {

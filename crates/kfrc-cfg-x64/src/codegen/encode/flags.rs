@@ -6,6 +6,40 @@ use kfrc_body::fx_hash::HashMap;
 
 use crate::mir::{AluOp, CondCode, MFunc, MInst, PReg, Reg};
 
+/// Only an adjacent compare/test kills all flags that SETcc may read
+/// without changing a GPR. The destination must be free even for address
+/// computation; e.g. clearing EAX before cmp [rdi+rax], 0 is not legal.
+pub(super) fn setcc_zero_first(pair: &[MInst]) -> Option<PReg> {
+    let [
+        cmp,
+        MInst::SetCc {
+            dst: Reg::Phys(dst),
+            ..
+        },
+        ..,
+    ] = pair
+    else {
+        return None;
+    };
+    if *dst == PReg::Rsp
+        || !matches!(
+            cmp,
+            MInst::CmpRR { .. }
+                | MInst::CmpRI { .. }
+                | MInst::CmpRM { .. }
+                | MInst::CmpMI { .. }
+                | MInst::TestRI { .. }
+                | MInst::TestRM { .. }
+                | MInst::TestMI { .. }
+        )
+    {
+        return None;
+    }
+    let mut used = false;
+    cmp.for_each_use_reg(|r| used |= r == Reg::Phys(*dst));
+    (!used && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_setcc_zero")).then_some(*dst)
+}
+
 /// Narrowing a compare of two zero-extended bytes preserves CF and ZF,
 /// but not signed conditions. Require one consumer and a fresh byte result.
 pub(super) fn can_compare_byte(insts: &[MInst], i: usize, live: &[bool], lhs: Reg) -> bool {

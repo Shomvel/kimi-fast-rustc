@@ -34,6 +34,10 @@ pub(super) fn emit_minst(
     let jump_tables = &mut ctx.jump_tables;
     let use_long_branch = &ctx.use_long_branch;
 
+    if let Some(dst) = super::flags::setcc_zero_first(&insts[i..]) {
+        emit_xor_r32_zero(bytes, dst);
+    }
+
                 match inst {
                 MInst::MovImm { dst, imm } => {
                     let d = phys(*dst);
@@ -601,24 +605,11 @@ pub(super) fn emit_minst(
                     emit_int_mem_reg(bytes,*w,opcode,s as u8,*mem);
                 }
                 MInst::SetCc { dst, cc } => {
-                    let d = phys(*dst);
-                    if (d as u8) >= 4 {
-                        bytes.push(0x40 | (((d as u8) >> 3) & 1));
+                    if i > 0 && super::flags::setcc_zero_first(&insts[i - 1..]).is_some() {
+                        emit_setcc_byte(bytes, phys(*dst), *cc);
+                    } else {
+                        emit_setcc_zext(bytes, phys(*dst), *cc);
                     }
-                    bytes.push(0x0F);
-                    bytes.push(0x90 + cc_code(*cc));
-                    bytes.push(modrm(3, 0, d as u8));
-                    // `movzbl r32, r8` automatically zero-extends to 64 bits without REX.W!
-                    let need_byte_rex = (d as u8) >= 4;
-                    if need_byte_rex {
-                        let rex = 0x40
-                            | (if (d as u8) >= 8 { 4 } else { 0 })
-                            | (if (d as u8) >= 8 { 1 } else { 0 });
-                        bytes.push(rex);
-                    }
-                    bytes.push(0x0F);
-                    bytes.push(0xB6);
-                    bytes.push(modrm(3, d as u8, d as u8));
                 }
                 MInst::CMov {
                     dst,

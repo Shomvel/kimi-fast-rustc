@@ -416,6 +416,43 @@ fn byte_compare_requires_a_fresh_byte_and_dead_signed_flags_on_both_edges() {
 }
 
 #[test]
+fn setcc_zero_first_respects_comparison_operands_and_rex() {
+    let emit = |compare, dst| {
+        let set = MInst::SetCc {
+            dst: Reg::Phys(dst),
+            cc: CondCode::Ne,
+        };
+        crate::encode::encode_x86_64(&machine(vec![bb(0, 0, vec![compare, set, ret()])])).bytes
+    };
+    assert_eq!(
+        emit(cmp(), PReg::R9),
+        [
+            0x45, 0x31, 0xc9, 0x48, 0x85, 0xff, 0x41, 0x0f, 0x95, 0xc1, 0xc3
+        ]
+    );
+    // The old destination supplies a value or part of an address. It must
+    // survive the compare; MOVZX can only be removed on the independent path.
+    let mut mem = MemOp::base_disp(Reg::Phys(PReg::Rdi), 0);
+    mem.index = Some((Reg::Phys(PReg::Rsi), 2));
+    let test = MInst::TestMI {
+        mem,
+        bytes: 1,
+        imm: 1,
+    };
+    for (compare, dst) in [
+        (cmp(), PReg::Rdi),
+        (test.clone(), PReg::Rdi),
+        (test, PReg::Rsi),
+    ] {
+        assert!(
+            emit(compare, dst)
+                .windows(3)
+                .any(|b| b == [0x40, 0x0f, 0xb6])
+        );
+    }
+}
+
+#[test]
 fn wide_multiply_can_exchange_factors_but_not_read_an_overwritten_source() {
     let [ax, dx, di, si] = [PReg::Rax, PReg::Rdx, PReg::Rdi, PReg::Rsi].map(Reg::Phys);
     for (a, b, src, fold) in [
