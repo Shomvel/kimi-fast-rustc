@@ -186,6 +186,11 @@ pub struct FunctionSummary {
     /// True if any live `InlineAsm` template defines a non-numeric local label (e.g. `.Lfoo:`),
     /// which would cause assembler duplicate-symbol errors if duplicated in the same `.o`.
     pub has_non_numeric_asm_labels: bool,
+    /// True if any live non-atomic direct `Call` in this function targets `&func.symbol` itself.
+    pub is_self_recursive: bool,
+    /// True if any live non-atomic direct `Call` in this function targets another `drop_in_place`
+    /// or `::drop` destructor (distinguishes recursive/compound drop glue from leaf drops like `String`).
+    pub calls_drop_glue: bool,
     /// Deterministic structural hash of this summary for F14 dependency keys.
     pub fingerprint: u64,
 }
@@ -865,6 +870,18 @@ impl FunctionSummary {
             }
         }
         let has_non_numeric_asm_labels = func_has_non_numeric_asm_labels(func);
+        let mut is_self_recursive = false;
+        let mut calls_drop_glue = false;
+        for &(ci, _) in &scan.direct_calls {
+            if let Some(cdecl) = func.callees.get(ci) {
+                if cdecl.symbol == func.symbol {
+                    is_self_recursive = true;
+                }
+                if cdecl.symbol.contains("drop_in_place") || cdecl.symbol.contains("::drop") {
+                    calls_drop_glue = true;
+                }
+            }
+        }
 
         let is_cold_heavy_slowpath = (cold_insts > 0 && hot_insts == 0)
             || (residual_cold_cost >= 24 && residual_cold_cost > residual_hot_cost.saturating_mul(2))
@@ -912,6 +929,8 @@ impl FunctionSummary {
             slot_bytes: live_slot_bytes,
             c_variadic: func.abi.c_variadic,
             has_non_numeric_asm_labels,
+            is_self_recursive,
+            calls_drop_glue,
             fingerprint: 0,
         };
         let mut h = FxHasher::default();

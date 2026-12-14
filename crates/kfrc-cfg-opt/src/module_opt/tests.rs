@@ -195,6 +195,7 @@ fn fastpath_splits_leaf_fast_return_from_calling_slow_path_and_matches_eval() {
     let c5 = emit_const(&mut f, bb_slow, 5, u64_ty);
     let slow_r = f.append_inst(bb_slow, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), called.0, c5.0), u64_ty, ValueFact::Unknown);
     f.blocks[bb_slow.index()].term = Terminator::Return(Some(slow_r));
+    f.blocks[bb_slow.index()].cold_path_hint = true;
 
     f.analyze_cfg_and_escapes();
     f.recompute_uses();
@@ -295,6 +296,8 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
     let c100 = emit_const(&mut f, bb_s2, 100, u64_ty);
     let r2p = f.append_inst(bb_s2, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), r2.0, c100.0), u64_ty, ValueFact::Unknown);
     f.blocks[bb_s2.index()].term = Terminator::Return(Some(r2p));
+    f.blocks[bb_s1.index()].cold_path_hint = true;
+    f.blocks[bb_s2.index()].cold_path_hint = true;
 
     f.analyze_cfg_and_escapes();
     f.recompute_uses();

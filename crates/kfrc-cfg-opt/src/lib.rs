@@ -776,6 +776,55 @@ pub fn optimize_function_with_cha(
                 break;
             }
         }
+        // Wave 20 (`inline_post_hardstop_clean`): If the final round inlined new callees
+        // (either hitting `max_rounds` or crossing `hard_stop` mid-round), always run one
+        // final `allow_inline = false` forward/SROA/const-fold/memcpyopt cleanup pass!
+        if prev_inlined && !env.is_disabled("inline_post_hardstop_clean") {
+            let skip_clean_lat = reduced.blocks.len() == 1
+                && reduced.num_insts() <= 24
+                && !matches!(
+                    reduced.blocks[0].term,
+                    kfrc_cfg_ir::ir::Terminator::Switch { .. }
+                );
+            let sem_clean = if env.is_disabled("lattice") || skip_clean_lat {
+                None
+            } else {
+                Some(cache.semantic(&mut reduced, false))
+            };
+            let (mut cleaned, fc) =
+                fused_forward_reduce_with_semantic(reduced, sem_clean, callees, false);
+            if env.verify
+                && let Err(e) = kfrc_cfg_ir::verify::verify_function(&cleaned)
+            {
+                panic!(
+                    "verify post-final-inline-clean `{}` failed: {e}",
+                    cleaned.symbol
+                );
+            }
+            env.post_pass(&cleaned, "forward");
+            if !env.is_disabled("memcpyopt")
+                && (cleaned.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
+                    || cleaned.slots.iter().any(|s| s.size >= 16))
+            {
+                let sem_mc = cache.semantic_if_fresh(&cleaned).cloned();
+                let mc = run_memcpyopt_stage_with_semantic(&mut cleaned, cfg.inline, sem_mc.as_ref());
+                let mc_changed = mc.copies_forwarded > 0
+                    || mc.narrow_or_inplace_copies > 0
+                    || mc.dead_slot_writes_removed > 0
+                    || mc.tags_threaded > 0;
+                stats.memcpyopt += mc;
+                if mc_changed {
+                    cleaned.bump_mem_epoch();
+                    cleaned.bump_def_epoch();
+                    if mc.tags_threaded > 0 {
+                        cleaned.bump_cfg_epoch();
+                    }
+                    env.post_pass(&cleaned, "memcpyopt");
+                }
+            }
+            stats.forward += fc;
+            reduced = cleaned;
+        }
     }
 
     // Stage 4 `pre_opt_fast` tight constant-trip unroll (`max_trip=8, max_unrolled_insts=48, total<=64`):

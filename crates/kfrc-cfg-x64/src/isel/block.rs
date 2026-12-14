@@ -475,18 +475,30 @@ impl<'a> IselCtx<'a> {
         // A boolean used solely as a local select/branch condition need not
         // occupy a register. Each consumer initially compares the original
         // SSA operands; the physical peephole shares identical live flags.
+        let allow_select_cmp_fuse = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_select_cmp_fuse");
+        let allow_cmp_mem_zero = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_cmp_mem_zero");
         let mut shared: HashMap<ValueId, usize> = HashMap::default();
         if !kfrc_cfg_ir::PassEnv::get().is_disabled("shared_flags") {
+            let max_sel_sz = if allow_select_cmp_fuse { 16 } else { 8 };
             for &v in &block.insts {
                 let r = self.func.inst(v);
                 if r.is_dead() || r.op != Opcode::Select || self.is_bank1_val(v)
-                    || self.func.types.size_align(self.func.ty(v)).is_some_and(|sa| sa.size > 8) { continue }
+                    || self.func.types.size_align(self.func.ty(v)).is_some_and(|sa| sa.size > max_sel_sz) { continue }
                 let c = ValueId(r.aux);
                 let cmp = self.func.inst(c);
+                let cmp_lhs_ty = self.func.ty(ValueId(cmp.a));
+                let lhs_ok = if allow_select_cmp_fuse {
+                    !self.is_bank1_val(ValueId(cmp.a))
+                        && self.float_bits_of_ty(cmp_lhs_ty).is_none()
+                        && self.is_128_int(cmp_lhs_ty).is_none()
+                        && self.func.types.size_align(cmp_lhs_ty).is_some_and(|sa| sa.size <= 8)
+                } else {
+                    matches!(self.func.types.shape(cmp_lhs_ty), TypeShape::Int { .. })
+                        && self.is_128_int(cmp_lhs_ty).is_none()
+                };
                 if cmp.op == Opcode::BinOp && (2..u8::MAX).contains(&cmp.uses)
                     && binop_to_cc(decode_binop(cmp.aux), cmp.is_signed()).is_some()
-                    && matches!(self.func.types.shape(self.func.ty(ValueId(cmp.a))), TypeShape::Int { .. })
-                    && self.is_128_int(self.func.ty(ValueId(cmp.a))).is_none() {
+                    && lhs_ok {
                     *shared.entry(c).or_default() += 1;
                 }
             }
@@ -559,9 +571,12 @@ impl<'a> IselCtx<'a> {
         }
 
         // Detect fused `Select(Cmp(a, b), t, e)` opportunities in the same block!
-        // L10: Never fuse GPR `CMov` when the Select result is Bank-1 (`Float` / `Vec128`) or >8B.
-        let mut fused_select_cmps: HashMap<ValueId, ValueId> = HashMap::default();
+        // L10: Never fuse GPR `CMov` when the Select result is Bank-1 (`Float` / `Vec128`) or >16B.
+        // Wave 20 (`x64_select_cmp_fuse`): Also fuse 16B GPR pair `Select`s and unwrap single-use
+        // `Copy`, `Cast(IntToInt)`, and `UnaryOp::Not` (on `Bool`) around `Cmp(a, b)`.
+        let mut fused_select_cmps: HashMap<ValueId, (ValueId, bool)> = HashMap::default();
         let mut skipped_cmps: HashMap<ValueId, ()> = HashMap::default();
+        let max_sel_sz = if allow_select_cmp_fuse { 16 } else { 8 };
         for &v in &block.insts {
             let rec = self.func.inst(v);
             if !rec.is_dead()
@@ -571,9 +586,48 @@ impl<'a> IselCtx<'a> {
                     .func
                     .types
                     .size_align(self.func.ty(v))
-                    .is_none_or(|sa| sa.size <= 8)
+                    .is_none_or(|sa| sa.size <= max_sel_sz)
             {
-                let c = ValueId(rec.aux);
+                let mut c = ValueId(rec.aux);
+                let mut invert = false;
+                let mut intermediates: [ValueId; 3] = [ValueId::NONE; 3];
+                let mut n_inter = 0usize;
+                if allow_select_cmp_fuse {
+                    while n_inter < 3 {
+                        let cr = self.func.inst(c);
+                        if cr.is_dead()
+                            || cr.is_pinned()
+                            || cr.uses != 1
+                            || !block.insts.contains(&c)
+                            || skipped_cmps.contains_key(&c)
+                            || Some(c) == fused_cmp_val
+                        {
+                            break;
+                        }
+                        if cr.op == Opcode::Copy
+                            || (cr.op == Opcode::Cast
+                                && decode_cast(cr.aux) == CastKind::IntToInt
+                                && matches!(
+                                    self.func.types.shape(self.func.ty(ValueId(cr.a))),
+                                    TypeShape::Bool
+                                ))
+                        {
+                            intermediates[n_inter] = c;
+                            n_inter += 1;
+                            c = ValueId(cr.a);
+                        } else if cr.op == Opcode::UnaryOp
+                            && decode_unop(cr.aux) == UnaryOp::Not
+                            && matches!(self.func.types.shape(self.func.ty(c)), TypeShape::Bool)
+                        {
+                            intermediates[n_inter] = c;
+                            n_inter += 1;
+                            invert = !invert;
+                            c = ValueId(cr.a);
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 let crec = self.func.inst(c);
                 if crec.op == Opcode::BinOp
                     && (crec.uses <= 1 || shared.contains_key(&c))
@@ -583,8 +637,11 @@ impl<'a> IselCtx<'a> {
                     && (Some(c) != fused_cmp_val || shared.contains_key(&c))
                     && block.insts.contains(&c)
                 {
-                    fused_select_cmps.insert(v, c);
+                    fused_select_cmps.insert(v, (c, invert));
                     skipped_cmps.insert(c, ());
+                    for &iv in &intermediates[..n_inter] {
+                        skipped_cmps.insert(iv, ());
+                    }
                 }
             }
         }
@@ -987,6 +1044,63 @@ impl<'a> IselCtx<'a> {
             None
         })();
         if let Some((_,load,_,_)) = mem_test { skipped_loads.insert(load,()); }
+        // Wave 20 (`x64_cmp_mem_zero`): Fold direct `Branch(Load(bool/u8/u16/u32/u64))`
+        // (or `Branch(Not(Load(bool)))`) into `cmp[b/w/l/q] $0, mem; jne/je` outside loops.
+        // Inside hot loops (`loop_depth > 0`), `cmp mem, imm` cannot macro-fuse with `jcc` on
+        // x86-64/Zen 4, whereas `movzbl + test; jcc` macro-fuses to fewer uops (e.g. `httparse`).
+        let branch_mem_zero: Option<(ValueId, CondCode)> = if allow_cmp_mem_zero
+            && block.loop_depth == 0
+            && fused_cmp_val.is_none()
+            && bit_test.is_none()
+            && mem_test.is_none()
+            && fused_test_and.is_none()
+            && let Terminator::Branch { cond, .. } = block.term
+            && !shared.contains_key(&cond)
+        {
+            let mut cur = cond;
+            let mut cc = CondCode::Ne;
+            let mut skipped_not = None;
+            let cr = self.func.inst(cur);
+            if !cr.is_dead()
+                && !cr.is_pinned()
+                && cr.uses == 1
+                && cr.op == Opcode::UnaryOp
+                && decode_unop(cr.aux) == UnaryOp::Not
+                && matches!(self.func.types.shape(self.func.ty(cur)), TypeShape::Bool)
+                && inst_pos.contains_key(&cur)
+                && !skipped_loads.contains_key(&cur)
+            {
+                skipped_not = Some(cur);
+                cc = CondCode::E;
+                cur = ValueId(cr.a);
+            }
+            let lr = self.func.inst(cur);
+            let width_ok = matches!(self.func.types.shape(self.func.ty(cur)), TypeShape::Bool)
+                || matches!(
+                    self.func.scalar_int_info(self.func.ty(cur)),
+                    Some((8 | 16 | 32 | 64, _))
+                );
+            if !lr.is_dead()
+                && lr.op == Opcode::Load
+                && !lr.is_pinned()
+                && lr.uses == 1
+                && width_ok
+                && !skipped_loads.contains_key(&cur)
+                && !self.wide_edges.sub_loads.contains_key(&cur)
+                && let Some(&pos) = inst_pos.get(&cur)
+                && effects.mem_safe_between(pos, block.insts.len(), lr.alias)
+            {
+                skipped_loads.insert(cur, ());
+                if let Some(nv) = skipped_not {
+                    skipped_loads.insert(nv, ());
+                }
+                Some((cur, cc))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         for (pi, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
             if rec.is_dead() || rec.op != Opcode::BinOp || (fused_test_and.is_some() || mem_test.is_some()) && Some(v) == fused_cmp_val {
@@ -1003,7 +1117,11 @@ impl<'a> IselCtx<'a> {
             // Determine the actual execution position of this `Cmp` in `block.insts`.
             let exec_pos = if Some(v) == fused_cmp_val {
                 block.insts.len()
-            } else if let Some((&sel_v, _)) = fused_select_cmps.iter().find(|&(_, &c)| c == v) {
+            } else if let Some((&sel_v, _)) = fused_select_cmps.iter().find(|&(_, &(c, _))| c == v) {
+                // Never fuse a memory load into a 16B pair Select (would execute twice for lo+hi).
+                if self.func.types.size_align(self.func.ty(sel_v)).is_some_and(|sa| sa.size > 8) {
+                    continue;
+                }
                 inst_pos.get(&sel_v).copied().unwrap_or(pi)
             } else {
                 pi
@@ -1023,12 +1141,28 @@ impl<'a> IselCtx<'a> {
                 {
                     return None;
                 }
-                let (bits, signed) = self.func.scalar_int_info(self.func.ty(load))?;
-                if !matches!(bits, 8 | 16 | 32 | 64) { return None; }
+                let allow_mem_zero_here = allow_cmp_mem_zero
+                    && (block.loop_depth == 0 || Some(v) != fused_cmp_val);
                 let eq = matches!(decode_binop(rec.aux), BinaryOp::Eq | BinaryOp::Ne);
+                let (bits, signed) = match self.func.scalar_int_info(self.func.ty(load)) {
+                    Some((1, false)) if allow_mem_zero_here => (8u8, false),
+                    Some((b @ (8 | 16 | 32 | 64), s)) => (b, s),
+                    None if allow_mem_zero_here
+                        && eq
+                        && self.func.types.size_align(self.func.ty(load)).is_some_and(|sa| sa.size == 1) =>
+                    {
+                        (8u8, false)
+                    }
+                    _ => return None,
+                };
                 if is_cast {
-                    let (dest_bits, dest_signed) = self.func.scalar_int_info(self.func.ty(cand))?;
-                    if !lhs || bits > dest_bits || bits > 16 || cand_rec.is_pinned()
+                    let (dest_bits, dest_signed) = match self.func.scalar_int_info(self.func.ty(cand)) {
+                        Some((1, false)) if allow_mem_zero_here => (8u8, false),
+                        Some(info) => info,
+                        None => return None,
+                    };
+                    if (!lhs && !(allow_mem_zero_here && eq))
+                        || bits > dest_bits || bits > 16 || cand_rec.is_pinned()
                         || decode_cast(cand_rec.aux) != CastKind::IntToInt || cand_rec.uses != 1
                         || !inst_pos.contains_key(&cand) { return None; }
                     // Reinterpreting a byte or word keeps all its bits. The
@@ -1061,6 +1195,7 @@ impl<'a> IselCtx<'a> {
             } else if let Some(load) = can_fuse(rhs_id,lhs_id,false) {
                 fused_cmp_loads.insert(v,(load,false));
                 skipped_loads.insert(load,());
+                skipped_loads.insert(rhs_id,());
             }
         }
 
@@ -1374,10 +1509,14 @@ impl<'a> IselCtx<'a> {
         if allow_u128_bt || allow_u64_bt {
             // Upgrade `Select(Ne/Eq(bt_val, 0), t, e)` from `fused_select_cmps` directly into
             // `TestRI 64; CMov; Bt; CMov` (eliminating `SetCc` + `CmpRI 0`!).
-            let sel_keys: Vec<(ValueId, ValueId)> =
-                fused_select_cmps.iter().map(|(&s, &c)| (s, c)).collect();
-            for (sel_v, cmp_v) in sel_keys {
-                if shared.contains_key(&cmp_v) {
+            let sel_keys: Vec<(ValueId, ValueId, bool)> = fused_select_cmps
+                .iter()
+                .map(|(&s, &(c, inv))| (s, c, inv))
+                .collect();
+            for (sel_v, cmp_v, inv) in sel_keys {
+                if shared.contains_key(&cmp_v)
+                    || self.func.types.size_align(self.func.ty(sel_v)).is_some_and(|sa| sa.size > 8)
+                {
                     continue;
                 }
                 let crec = self.func.inst(cmp_v);
@@ -1420,11 +1559,12 @@ impl<'a> IselCtx<'a> {
                             &skipped_loads,
                         )
                     {
-                        let cc = if bop == BinaryOp::Eq {
+                        let base_cc = if bop == BinaryOp::Eq {
                             CondCode::Ae
                         } else {
                             CondCode::B
                         };
+                        let cc = if inv { base_cc.invert() } else { base_cc };
                         fused_select_cmps.remove(&sel_v);
                         fused_select_bt.insert(sel_v, (bits, index, cc, is_128));
                         skipped_loads.insert(inner, ());
@@ -1692,8 +1832,14 @@ impl<'a> IselCtx<'a> {
                 self.lower_dag_match(v, dag_m, &mut out);
                 continue;
             }
-            if let Some(&cmp_v) = fused_select_cmps.get(&v) {
-                self.lower_fused_select(v, cmp_v, fused_cmp_loads.get(&cmp_v).copied(), &mut out);
+            if let Some(&(cmp_v, invert)) = fused_select_cmps.get(&v) {
+                self.lower_fused_select(
+                    v,
+                    cmp_v,
+                    invert,
+                    fused_cmp_loads.get(&cmp_v).copied(),
+                    &mut out,
+                );
                 continue;
             }
             if let Some(&ft) = fused_ternlogs.get(&v) {
@@ -1854,6 +2000,7 @@ impl<'a> IselCtx<'a> {
                 fused_test_and,
                 mem_test,
                 bit_test,
+                branch_mem_zero,
                 suppress_trap_after_diverge_call,
             },
             out,

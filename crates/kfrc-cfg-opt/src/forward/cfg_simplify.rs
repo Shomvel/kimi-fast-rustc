@@ -1,4 +1,5 @@
 use super::*;
+use kfrc_body::fx_hash::HashSet;
 
 /// Thread jumps through empty `Goto`-forwarding blocks (`mid(p0..): goto dst(args)`).
 /// Eliminates chained trampoline jumps and redundant block-param copies across nested `if`/`match`!
@@ -190,9 +191,225 @@ pub fn cleanup_layout_cfg(func: &mut Function) {
     let mut dummy = ForwardStats::default();
     thread_empty_goto_blocks(func);
     thread_empty_branch_blocks(func, &mut dummy);
+    run_switchify(func, &mut dummy);
     simplify_diamond_branches(func, &mut dummy);
     eliminate_redundant_block_params(func);
     merge_linear_blocks(func);
+}
+
+/// Wave 20 (`cfg_switchify`): Merge cascaded equality/inequality branches testing the same
+/// unsigned integer scalar `x` against distinct constants into a single `Terminator::Switch`.
+///
+/// Transforms:
+/// ```text
+///   B0: Branch(Eq(x, k0) ? T0 : B1)
+///   B1: Branch(Eq(x, k1) ? T1 : B2)
+///   B2: Branch(Eq(x, k2) ? T2 : Default)
+/// ```
+/// (or an existing `Switch` whose `otherwise` block continues testing `x == k_next`)
+/// into `Switch(x, [(k0, T0), (k1, T1), (k2, T2)], Default)`, enabling downstream
+/// dense-range and bitmask switch reductions.
+pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
+    if PassEnv::get().is_disabled("cfg_switchify") || func.blocks.len() < 3 {
+        return;
+    }
+    func.recompute_uses();
+    let preds = func.predecessors();
+    let rpo = func.compute_rpo();
+    let mut in_rpo = vec![false; func.blocks.len()];
+    for &b in &rpo {
+        in_rpo[b.index()] = true;
+    }
+
+    // Match `Branch(Eq/Ne(x, Const(k)))` returning `(x, key, match_target, fallthrough_target, cond_inst)`.
+    let match_eq_branch = |f: &Function, bb: BlockId| -> Option<(ValueId, u64, JumpTarget, JumpTarget, ValueId)> {
+        let Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } = f.blocks[bb.index()].term
+        else {
+            return None;
+        };
+        let crec = f.inst(cond);
+        if crec.is_dead() || crec.op != Opcode::BinOp {
+            return None;
+        }
+        let bop = decode_binop(crec.aux);
+        if !matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
+            return None;
+        }
+        let a = ValueId(crec.a);
+        let b = ValueId(crec.b);
+        let (x, raw_k) = if let Some(k) = const_scalar_of(f, b) {
+            (a, k)
+        } else if let Some(k) = const_scalar_of(f, a) {
+            (b, k)
+        } else {
+            return None;
+        };
+        let (bits, signed) = f.scalar_int_info(f.ty(x))?;
+        if signed || !matches!(bits, 8 | 16 | 32 | 64) {
+            return None;
+        }
+        let key = if bits < 64 {
+            raw_k & ((1u64 << bits) - 1)
+        } else {
+            raw_k
+        };
+        let (match_t, fall_t) = if bop == BinaryOp::Eq {
+            (then_target, else_target)
+        } else {
+            (else_target, then_target)
+        };
+        Some((x, key, match_t, fall_t, cond))
+    };
+
+    // Verify intermediate block `mid` has unique reachable pred `prev`, no params, no side effects,
+    // and defines no live value escaping outside `mid` (so bypassing `mid` preserves strict SSA).
+    let is_pure_chain_block = |f: &Function, mid: BlockId, prev: BlockId, cond_v: ValueId| -> bool {
+        if mid == BlockId(0) || !f.blocks[mid.index()].params.is_empty() {
+            return false;
+        }
+        let mut rpred_count = 0usize;
+        let mut pred_is_prev = false;
+        for &p in &preds[mid.index()] {
+            if in_rpo[p.index()] {
+                rpred_count += 1;
+                if p == prev {
+                    pred_is_prev = true;
+                }
+            }
+        }
+        if rpred_count != 1 || !pred_is_prev {
+            return false;
+        }
+        let crec = f.inst(cond_v);
+        if crec.uses != 1 {
+            return false;
+        }
+        let mut mid_defs: HashSet<ValueId> = HashSet::default();
+        for &v in &f.blocks[mid.index()].insts {
+            let r = f.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            mid_defs.insert(v);
+            if v == cond_v {
+                continue;
+            }
+            if r.op == Opcode::Const && r.uses <= 1 {
+                // Must only be used by `cond_v` (or unused).
+                if r.uses == 1 && v != ValueId(crec.a) && v != ValueId(crec.b) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        // Ensure `mid`'s terminator targets don't pass any value defined inside `mid`.
+        let mut escapes = false;
+        f.blocks[mid.index()].term.for_each_target(|t| {
+            for &arg in f.edge_arg_slice(t.args) {
+                if mid_defs.contains(&arg) {
+                    escapes = true;
+                }
+            }
+        });
+        !escapes
+    };
+
+    let mut consumed: HashSet<BlockId> = HashSet::default();
+    for &head in &rpo {
+        if consumed.contains(&head) {
+            continue;
+        }
+        let (x, orig_cases_len, mut cases, mut seen_keys, mut cur_fall, head_cond_opt) =
+            match &func.blocks[head.index()].term {
+                Terminator::Switch {
+                    discriminant,
+                    cases: existing_cases,
+                    otherwise,
+                } => {
+                    let Some((bits, signed)) = func.scalar_int_info(func.ty(*discriminant)) else {
+                        continue;
+                    };
+                    if signed || !matches!(bits, 8 | 16 | 32 | 64) {
+                        continue;
+                    }
+                    let mut seen = HashSet::default();
+                    for &(k, _) in existing_cases {
+                        seen.insert(k);
+                    }
+                    (
+                        *discriminant,
+                        existing_cases.len(),
+                        existing_cases.clone(),
+                        seen,
+                        *otherwise,
+                        None,
+                    )
+                }
+                Terminator::Branch { .. } => {
+                    let Some((x, k0, match_t0, fall_t0, cond0)) = match_eq_branch(func, head)
+                    else {
+                        continue;
+                    };
+                    let mut seen = HashSet::default();
+                    seen.insert(k0);
+                    (x, 0usize, vec![(k0, match_t0)], seen, fall_t0, Some(cond0))
+                }
+                _ => continue,
+            };
+
+        let mut prev_bb = head;
+        let mut chain_blocks: Vec<BlockId> = Vec::new();
+        while chain_blocks.len() < 64 {
+            if !cur_fall.args.is_empty() {
+                break;
+            }
+            let mid = cur_fall.block;
+            if mid == head || consumed.contains(&mid) || chain_blocks.contains(&mid) {
+                break;
+            }
+            let Some((mx, mk, m_match, m_fall, m_cond)) = match_eq_branch(func, mid) else {
+                break;
+            };
+            if mx != x || !is_pure_chain_block(func, mid, prev_bb, m_cond) {
+                break;
+            }
+            if seen_keys.insert(mk) {
+                cases.push((mk, m_match));
+            }
+            chain_blocks.push(mid);
+            prev_bb = mid;
+            cur_fall = m_fall;
+        }
+
+        let should_commit = if orig_cases_len == 0 {
+            cases.len() >= 3
+        } else {
+            !chain_blocks.is_empty() && cases.len() > orig_cases_len
+        };
+        if !should_commit {
+            continue;
+        }
+
+        func.blocks[head.index()].term = Terminator::Switch {
+            discriminant: x,
+            cases,
+            otherwise: cur_fall,
+        };
+        if let Some(c0) = head_cond_opt
+            && func.inst(c0).uses <= 1
+        {
+            func.inst_mut(c0).mark_dead();
+        }
+        for &cb in &chain_blocks {
+            consumed.insert(cb);
+        }
+        stats.branches_folded += chain_blocks.len() as u32;
+    }
 }
 
 pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -> Option<u64> {

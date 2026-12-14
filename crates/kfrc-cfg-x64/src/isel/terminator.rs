@@ -14,6 +14,7 @@ pub(super) struct TermLowerCtx<'b> {
     pub(super) fused_cmp_loads: &'b HashMap<ValueId, (ValueId, bool)>,
     pub(super) mem_test: Option<(ValueId, ValueId, ValueId, CondCode)>,
     pub(super) fused_test_and: Option<(ValueId, ValueId, i32, bool, CondCode)>,
+    pub(super) branch_mem_zero: Option<(ValueId, CondCode)>,
     pub(super) suppress_trap_after_diverge_call: bool,
 }
 
@@ -32,6 +33,7 @@ impl<'a> IselCtx<'a> {
             fused_cmp_val,
             fused_cmp_loads,
             fused_test_and,
+            branch_mem_zero,
             suppress_trap_after_diverge_call,
         } = tctx;
         // Lower terminator with fallthrough jump elimination & parallel edge copies.
@@ -91,6 +93,16 @@ impl<'a> IselCtx<'a> {
                         imm: mask,
                         is_32,
                     });
+                    cc
+                } else if let Some((load_v, cc)) = branch_mem_zero {
+                    let lr = self.func.inst(load_v);
+                    let mem = self.select_mem_op(ValueId(lr.a), lr.aux as i32);
+                    let bytes = match self.func.scalar_int_info(self.func.ty(load_v)) {
+                        Some((1, _)) => 1,
+                        Some((bits, _)) => bits / 8,
+                        None => 1,
+                    };
+                    out.push(MInst::CmpMI { mem, imm: 0, bytes });
                     cc
                 } else if Some(*cond) == fused_cmp_val {
                     self.emit_cmp(*cond, fused_cmp_loads.get(cond).copied(), &mut out);

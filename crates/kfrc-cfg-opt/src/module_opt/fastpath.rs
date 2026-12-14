@@ -276,6 +276,70 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     // Verify dominance of every `live_in` over ALL slow targets (trivially true for `Opcode::Param`,
     // checked via DomTree for instructions/block params defined in `kept`).
     let dom = kfrc_cfg_ir::ir::DomTree::build(func);
+
+    // Wave 20 (`fastpath_remat_field_addr`): Rematerialize `FieldAddr(base, off)` inside `f.slow`
+    // whenever `base` is already in `live_in`/`remat_vals`, or when 2+ `FieldAddr`s in `live_in`
+    // share the same dominating `base` (eliminates redundant derived-pointer parameters!).
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("fastpath_remat_field_addr") {
+        let base_doms_all = |bval: ValueId| -> bool {
+            if func.inst(bval).op == Opcode::Param {
+                return true;
+            }
+            def_bb
+                .get(&bval)
+                .is_some_and(|&db| targets.iter().all(|&t| dom.dominates(db, t)))
+        };
+        // First promote shared bases with >= 2 FieldAddr live-ins into `live_in`.
+        let mut base_counts: HashMap<ValueId, usize> = HashMap::default();
+        for &lv in &live_in {
+            let r = func.inst(lv);
+            if r.op == Opcode::FieldAddr {
+                let bval = ValueId(r.a);
+                if !def_in_rest.contains(&bval)
+                    && !live_in.contains(&bval)
+                    && base_doms_all(bval)
+                    && classify_sysv_gpr_arg(func, func.ty(bval)).is_some_and(|(_, regs)| regs == 1)
+                {
+                    *base_counts.entry(bval).or_default() += 1;
+                }
+            }
+        }
+        let mut shared_bases: Vec<ValueId> = base_counts
+            .into_iter()
+            .filter_map(|(b, c)| (c >= 2).then_some(b))
+            .collect();
+        shared_bases.sort_by_key(|v| v.0);
+        for bval in shared_bases {
+            if !live_in.contains(&bval) {
+                live_in.push(bval);
+            }
+        }
+        // Iteratively peel `FieldAddr` values whose base is already in `live_in` or `remat_vals`.
+        loop {
+            let mut moved = false;
+            let mut i = 0;
+            while i < live_in.len() {
+                let lv = live_in[i];
+                let r = func.inst(lv);
+                if r.op == Opcode::FieldAddr {
+                    let bval = ValueId(r.a);
+                    if live_in.contains(&bval) || remat_vals.contains(&bval) {
+                        live_in.remove(i);
+                        if !remat_vals.contains(&lv) {
+                            remat_vals.push(lv);
+                        }
+                        moved = true;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
     for &lv in &live_in {
         if func.inst(lv).op == Opcode::Param {
             continue;
@@ -323,6 +387,21 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     let rest_returns_any = rest_order
         .iter()
         .any(|&b| matches!(func.blocks[b.index()].term, Terminator::Return(_)));
+    // Wave 20 (`fastpath_no_hot_call`): Do NOT outline hot, non-cold returning call paths into
+    // `Tier0Cold` `.slow` helpers (e.g. `Shlex::next -> parse_word`) unless `rest` diverges,
+    // every returning block in `rest` is cold/diverging/returns_err, or `kept` has a hot loop!
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("fastpath_no_hot_call") && rest_returns_any {
+        let kept_has_loop = rpo
+            .iter()
+            .any(|&b| kept[b.index()] && func.blocks[b.index()].loop_depth > 0);
+        let all_rest_returns_cold_or_err = rest_order
+            .iter()
+            .filter(|&&b| matches!(func.blocks[b.index()].term, Terminator::Return(_)))
+            .all(|&b| func.blocks[b.index()].infrequent() || func.blocks[b.index()].returns_err);
+        if !kept_has_loop && !all_rest_returns_cold_or_err {
+            return None;
+        }
+    }
     let slow_ret_mode = if rest_returns_some {
         func.abi.ret.clone()
     } else {
@@ -432,9 +511,12 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         }
     }
 
-    // Rematerialize `Const` / `SymbolAddr` at top of `slow` entry block 0.
+    // Rematerialize `Const` / `SymbolAddr` / `FieldAddr` at top of `slow` entry block 0.
     for &rv in &remat_vals {
-        let rec = func.inst(rv);
+        let mut rec = func.inst(rv);
+        if rec.op == Opcode::FieldAddr {
+            rec.a = vmap.get(&ValueId(rec.a)).copied().unwrap_or(ValueId(rec.a)).0;
+        }
         let nv = slow.append_inst(BlockId(0), rec, func.ty(rv), func.fact(rv));
         vmap.insert(rv, nv);
     }
