@@ -3109,16 +3109,27 @@ pub(super) fn reduce_single_inst(
                             return emit_const_scalar(out, bb, rule.ret_val, ty, gvn);
                         }
                     }
+                    let ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
+                    let is_pure_alloc_sym = |sym: &str| {
+                        sym == "__rust_alloc"
+                            || sym == "__rust_alloc_zeroed"
+                            || sym == "malloc"
+                            || sym == "calloc"
+                            || sym.contains("exchange_malloc")
+                    };
                     let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
-                    let no_write = summary.is_some_and(|s| s.no_write);
+                    let no_write = summary.is_some_and(|s| s.no_write)
+                        || (ipa_fnattr && is_pure_alloc_sym(&callee.symbol));
                     let is_wide_ret = matches!(
                         callee.calling_conv,
                         kfrc_cfg_ir::ir::CallingConv::WideMultiRegReturn { .. }
                     );
                     let mut arg_domains: Vec<AliasDomain> = Vec::new();
                     for (ai, &arg_raw) in mapped.iter().enumerate() {
-                        let dom = out.value_ptr_alias(ValueId(arg_raw));
-                        if !dom.is_none() {
+                        let arg_v = ValueId(arg_raw);
+                        let dom = out.value_ptr_alias(arg_v);
+                        let is_ro_freeze = ipa_fnattr && out.is_freeze_shared_ref_val(arg_v);
+                        if !dom.is_none() && !is_ro_freeze {
                             arg_domains.push(dom);
                         }
                         // Wave 2-A: Under `WideMultiRegReturn`, arg 0 (`sret` slot) is NEVER
@@ -3127,7 +3138,11 @@ pub(super) fn reduce_single_inst(
                         if !(is_wide_ret && ai == 0)
                             && (ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0)
                         {
-                            cur_escape.mark_escaped(dom);
+                            if is_ro_freeze {
+                                cur_escape.mark_ro_escaped(dom);
+                            } else {
+                                cur_escape.mark_escaped(dom);
+                            }
                         }
                     }
                     nrec.aux = out.add_callee(callee).0;
@@ -3167,16 +3182,23 @@ pub(super) fn reduce_single_inst(
                         });
                         let (cstart, clen) = out.push_extra(&call_args);
                         let summary = callees.get_summary(&sym_name);
+                        let ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
                         let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
                         let no_write = summary.is_some_and(|s| s.no_write);
                         let mut arg_domains: Vec<AliasDomain> = Vec::new();
                         for (ai, &arg_raw) in call_args.iter().enumerate() {
-                            let dom = out.value_ptr_alias(ValueId(arg_raw));
-                            if !dom.is_none() {
+                            let arg_v = ValueId(arg_raw);
+                            let dom = out.value_ptr_alias(arg_v);
+                            let is_ro_freeze = ipa_fnattr && out.is_freeze_shared_ref_val(arg_v);
+                            if !dom.is_none() && !is_ro_freeze {
                                 arg_domains.push(dom);
                             }
                             if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
-                                cur_escape.mark_escaped(dom);
+                                if is_ro_freeze {
+                                    cur_escape.mark_ro_escaped(dom);
+                                } else {
+                                    cur_escape.mark_escaped(dom);
+                                }
                             }
                         }
                         if !no_write {

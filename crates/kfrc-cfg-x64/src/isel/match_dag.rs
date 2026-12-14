@@ -94,6 +94,106 @@ fn match_scaled_index(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     }
 }
 
+/// Unwrap loop-invariant / constant-offset pointer chains (`FieldAddr`, `Add`/`Sub`/`Offset`,
+/// constant-index `IndexAddr`, `Copy`, `PtrToPtr`/`Transmute`, and negative-offset `SlotAddr`)
+/// out of a SIB base pointer `base_v` so `t = p + C` folds directly into `[p + idx*scale + C]`
+/// (Wave 7C `x64_rebase`), freeing the GPR holding `t` across hot loops.
+fn rebase_const_base(
+    func: &Function,
+    slot_offsets: &[i32],
+    mut base: ValueId,
+    mut disp: i32,
+    absorbed: &mut Vec<ValueId>,
+) -> (ResolvedMemBase, i32) {
+    if kfrc_cfg_ir::PassEnv::get().is_disabled("x64_rebase") {
+        return (ResolvedMemBase::VReg(base), disp);
+    }
+    for _ in 0..6 {
+        let rec = func.inst(base);
+        match rec.op {
+            Opcode::Copy => {
+                absorbed.push(base);
+                base = ValueId(rec.a);
+            }
+            Opcode::Cast
+                if matches!(
+                    decode_cast(rec.aux),
+                    CastKind::PtrToPtr | CastKind::Transmute
+                ) =>
+            {
+                absorbed.push(base);
+                base = ValueId(rec.a);
+            }
+            Opcode::FieldAddr => {
+                if let Ok(aux_i32) = i32::try_from(rec.aux)
+                    && let Some(next_disp) = disp.checked_add(aux_i32)
+                {
+                    absorbed.push(base);
+                    disp = next_disp;
+                    base = ValueId(rec.a);
+                } else {
+                    break;
+                }
+            }
+            Opcode::IndexAddr => {
+                let stride = rec.aux;
+                if let Some(k) = const_i32_of(func, ValueId(rec.b))
+                    && let Some(scaled64) = i64::from(k).checked_mul(i64::from(stride))
+                    && let Ok(scaled) = i32::try_from(scaled64)
+                    && let Some(next_disp) = disp.checked_add(scaled)
+                {
+                    absorbed.push(base);
+                    disp = next_disp;
+                    base = ValueId(rec.a);
+                } else {
+                    break;
+                }
+            }
+            Opcode::BinOp => {
+                let bop = decode_binop(rec.aux);
+                let delta_and_base = match bop {
+                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
+                        if let Some(k) = const_i32_of(func, ValueId(rec.b)) {
+                            Some((k, ValueId(rec.a)))
+                        } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
+                            && let Some(k) = const_i32_of(func, ValueId(rec.a))
+                        {
+                            Some((k, ValueId(rec.b)))
+                        } else {
+                            None
+                        }
+                    }
+                    BinaryOp::Sub | BinaryOp::SubUnchecked => const_i32_of(func, ValueId(rec.b))
+                        .and_then(|k| k.checked_neg().map(|nk| (nk, ValueId(rec.a)))),
+                    _ => None,
+                };
+                if let Some((d, inner)) = delta_and_base
+                    && let Some(next_disp) = disp.checked_add(d)
+                {
+                    absorbed.push(base);
+                    disp = next_disp;
+                    base = inner;
+                } else {
+                    break;
+                }
+            }
+            Opcode::SlotAddr => {
+                // Keep `slot_disp < 0` so `rewrite_neg_rbp_to_rsp` recognizes it as a local slot.
+                let off = slot_offsets[rec.aux as usize];
+                if let Some(slot_disp) = off.checked_add(disp)
+                    && slot_disp < 0
+                {
+                    absorbed.push(base);
+                    return (ResolvedMemBase::RbpSlot(slot_disp), 0);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    (ResolvedMemBase::VReg(base), disp)
+}
+
 /// Single source of truth for folding an address `ValueId` + `extra_disp` into native
 /// x86-64 `[base + idx*scale + disp]` SIB form, recording the exact traversed chain in
 /// `absorbed` (outermost-first).
@@ -171,10 +271,12 @@ pub(super) fn resolve_mem_addr(
                     if let Some((idx_v, scale)) = match_scaled_index(func, b_id) {
                         absorbed.push(addr);
                         absorbed.push(b_id);
+                        let (base, disp) =
+                            rebase_const_base(func, slot_offsets, a_id, extra_disp, &mut absorbed);
                         return ResolvedMemAddr {
-                            base: ResolvedMemBase::VReg(a_id),
+                            base,
                             index: Some((idx_v, scale)),
-                            disp: extra_disp,
+                            disp,
                             absorbed,
                         };
                     }
@@ -183,10 +285,12 @@ pub(super) fn resolve_mem_addr(
                     {
                         absorbed.push(addr);
                         absorbed.push(a_id);
+                        let (base, disp) =
+                            rebase_const_base(func, slot_offsets, b_id, extra_disp, &mut absorbed);
                         return ResolvedMemAddr {
-                            base: ResolvedMemBase::VReg(b_id),
+                            base,
                             index: Some((idx_v, scale)),
-                            disp: extra_disp,
+                            disp,
                             absorbed,
                         };
                     }
@@ -203,10 +307,12 @@ pub(super) fn resolve_mem_addr(
                             .is_some_and(|sa| sa.size == 8)
                     {
                         absorbed.push(addr);
+                        let (base, disp) =
+                            rebase_const_base(func, slot_offsets, a_id, extra_disp, &mut absorbed);
                         return ResolvedMemAddr {
-                            base: ResolvedMemBase::VReg(a_id),
+                            base,
                             index: Some((b_id, 1)),
-                            disp: extra_disp,
+                            disp,
                             absorbed,
                         };
                     }
@@ -290,10 +396,17 @@ pub(super) fn resolve_mem_addr(
                     final_idx = index;
                     scale *= factor;
                 }
+                let (base, disp) = rebase_const_base(
+                    func,
+                    slot_offsets,
+                    ValueId(arec.a),
+                    extra_disp,
+                    &mut absorbed,
+                );
                 return ResolvedMemAddr {
-                    base: ResolvedMemBase::VReg(ValueId(arec.a)),
+                    base,
                     index: Some((final_idx, scale)),
-                    disp: extra_disp,
+                    disp,
                     absorbed,
                 };
             }
@@ -1036,17 +1149,11 @@ impl<'a> IselCtx<'a> {
     /// Convert a [`ResolvedMemAddr`] into an x86-64 [`MemOp`].
     #[inline]
     pub(super) fn materialize_mem_addr(&mut self, resolved: ResolvedMemAddr) -> MemOp {
-        let base = match resolved.base {
-            ResolvedMemBase::RbpSlot(slot_disp) => {
-                return MemOp::base_disp(Reg::Phys(PReg::Rbp), slot_disp);
-            }
-            ResolvedMemBase::VReg(v) => Reg::Virt(self.vreg_of(v)),
+        let (base, disp) = match resolved.base {
+            ResolvedMemBase::RbpSlot(slot_disp) => (Reg::Phys(PReg::Rbp), slot_disp),
+            ResolvedMemBase::VReg(v) => (Reg::Virt(self.vreg_of(v)), resolved.disp),
         };
         let index = resolved.index.map(|(iv, sc)| (Reg::Virt(self.vreg_of(iv)), sc));
-        MemOp {
-            base,
-            index,
-            disp: resolved.disp,
-        }
+        MemOp { base, index, disp }
     }
 }

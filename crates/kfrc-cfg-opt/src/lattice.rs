@@ -738,6 +738,54 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 } else {
                     lattice_from_type(func, dst_ty)
                 }
+            } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts") {
+                let base_v = ValueId(rec.a);
+                let base_ty = func.ty(base_v);
+                let dst_ty = func.ty(v);
+                if kfrc_cfg_ir::summary::mem_access_bytes(func, base_ty) == 1
+                    && let Some(el) = func.types.enum_layout(base_ty)
+                    && let kfrc_body::TagEncoding::Niche {
+                        untagged_variant,
+                        niche_variants,
+                        niche_start,
+                    } = &el.encoding
+                {
+                    let inner_vr = func.types.scalar_valid_range(base_ty).or_else(|| {
+                        let br = func.inst(base_v);
+                        if br.op == Opcode::Cast
+                            && decode_cast(br.aux) == CastKind::Transmute
+                            && kfrc_cfg_ir::summary::mem_access_bytes(
+                                func,
+                                func.ty(ValueId(br.a)),
+                            ) == 1
+                        {
+                            func.types.scalar_valid_range(func.ty(ValueId(br.a)))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(vr) = inner_vr
+                        && vr.bits() == 8
+                        && !vr.is_full()
+                    {
+                        let n_niches = (*niche_variants.end() - *niche_variants.start()) as u128;
+                        let all_niches_excluded = (0..=n_niches).all(|i| {
+                            let niche_byte = niche_start.wrapping_add(i) & 0xff;
+                            !vr.contains(niche_byte)
+                        });
+                        if all_niches_excluded {
+                            let disc = func
+                                .types
+                                .semantic()
+                                .discriminant(base_ty, *untagged_variant)
+                                .unwrap_or(u128::from(*untagged_variant));
+                            return LatticeVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
+                                func, dst_ty, disc,
+                            ));
+                        }
+                    }
+                }
+                lattice_from_type(func, dst_ty)
             } else {
                 lattice_from_type(func, func.ty(v))
             }
@@ -846,6 +894,34 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
                 && let Ok(res) = kfrc_cfg_ir::eval::eval_binop_typed(op, lc, rc, bits, signed)
             {
                 return LatticeVal::constant(res);
+            }
+            if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                && !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
+            {
+                let check_vr = |val_v: ValueId, c: u64| -> Option<LatticeVal> {
+                    let vr = func.types.scalar_valid_range(func.ty(val_v))?;
+                    if vr.bits() == bits && !vr.is_full() {
+                        let mask = if bits == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << bits) - 1
+                        };
+                        if !vr.contains(u128::from(c & mask)) {
+                            return Some(LatticeVal::constant(u64::from(op == BinaryOp::Ne)));
+                        }
+                    }
+                    None
+                };
+                if let Some(rc) = r.as_const()
+                    && let Some(res) = check_vr(ValueId(rec.a), rc)
+                {
+                    return res;
+                }
+                if let Some(lc) = l.as_const()
+                    && let Some(res) = check_vr(ValueId(rec.b), lc)
+                {
+                    return res;
+                }
             }
             // x - x % k is floor(x / k) * k. Independent intervals lose
             // the correlation near zero and treat the subtraction as wrapping.
@@ -1050,37 +1126,39 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             } else {
                 lattice_from_type(func, func.ty(v))
             };
+            let agg_ty = func.ty(ValueId(rec.a));
+            let base_lv = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
+                && let Some(agg) = func.types.aggregate(agg_ty)
+                && let Some(field) = agg.fields.get(rec.aux as usize)
+                && let Some(pair_lv) =
+                    pair_lane_lattice(func, agg_ty, field.offset, func.ty(v), false)
+            {
+                meet_lattice(base_lv, pair_lv)
+            } else {
+                base_lv
+            };
             if rec.aux == 0
                 && matches!(
-                    func.types.shape(func.ty(ValueId(rec.a))),
+                    func.types.shape(agg_ty),
                     TypeShape::Reference { .. }
                 )
             {
-                match base_lv {
+                let align_mask = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts") {
+                    guaranteed_ref_align_mask(func, agg_ty)
+                } else {
+                    0
+                };
+                meet_lattice(
+                    base_lv,
                     LatticeVal::Known {
-                        known_zero,
-                        known_one,
-                        umin,
-                        umax,
-                        variant_mask,
-                        ..
-                    } => LatticeVal::Known {
-                        known_zero,
-                        known_one,
-                        umin: umin.max(1),
-                        umax,
-                        variant_mask,
-                        non_null: true,
-                    },
-                    _ => LatticeVal::Known {
-                        known_zero: 0,
+                        known_zero: align_mask,
                         known_one: 0,
-                        umin: 1,
-                        umax: u64::MAX,
+                        umin: (align_mask + 1).max(1),
+                        umax: !align_mask,
                         variant_mask: 0,
                         non_null: true,
                     },
-                }
+                )
             } else {
                 base_lv
             }
@@ -1115,22 +1193,34 @@ fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[LatticeVal]) -> Lattic
             {
                 return lv;
             }
-            if rec.aux == 0
-                && matches!(
-                    func.types.shape(func.ty(ValueId(rec.a))),
-                    TypeShape::Reference { .. }
-                )
+            let agg_ty = func.ty(ValueId(rec.a));
+            let mut lv = lattice_from_type(func, func.ty(v));
+            if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
+                && rec.aux <= 1
+                && let Some(pair_lv) =
+                    pair_lane_lattice(func, agg_ty, u64::from(rec.aux) * 8, func.ty(v), true)
             {
-                LatticeVal::Known {
-                    known_zero: 0,
-                    known_one: 0,
-                    umin: 1,
-                    umax: u64::MAX,
-                    variant_mask: 0,
-                    non_null: true,
-                }
+                lv = meet_lattice(lv, pair_lv);
+            }
+            if rec.aux == 0 && matches!(func.types.shape(agg_ty), TypeShape::Reference { .. }) {
+                let align_mask = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts") {
+                    guaranteed_ref_align_mask(func, agg_ty)
+                } else {
+                    0
+                };
+                meet_lattice(
+                    lv,
+                    LatticeVal::Known {
+                        known_zero: align_mask,
+                        known_one: 0,
+                        umin: (align_mask + 1).max(1),
+                        umax: !align_mask,
+                        variant_mask: 0,
+                        non_null: true,
+                    },
+                )
             } else {
-                lattice_from_type(func, func.ty(v))
+                lv
             }
         }
         Opcode::Load
@@ -1495,6 +1585,115 @@ fn guaranteed_ref_align_mask(func: &Function, ty: kfrc_body::TyId) -> u64 {
     } else {
         0
     }
+}
+
+fn meet_lattice(a: LatticeVal, b: LatticeVal) -> LatticeVal {
+    match (a, b) {
+        (LatticeVal::Top, x) | (x, LatticeVal::Top) => x,
+        (LatticeVal::Bottom, x) | (x, LatticeVal::Bottom) => x,
+        (
+            LatticeVal::Known {
+                known_zero: az,
+                known_one: ao,
+                umin: amin,
+                umax: amax,
+                variant_mask: avm,
+                non_null: ann,
+            },
+            LatticeVal::Known {
+                known_zero: bz,
+                known_one: bo,
+                umin: bmin,
+                umax: bmax,
+                variant_mask: bvm,
+                non_null: bnn,
+            },
+        ) => {
+            let kz = az | bz;
+            let ko = ao | bo;
+            if (kz & ko) != 0 {
+                return a;
+            }
+            let umin = amin.max(bmin);
+            let umax = amax.min(bmax);
+            if umin > umax {
+                return a;
+            }
+            LatticeVal::Known {
+                known_zero: kz,
+                known_one: ko,
+                umin,
+                umax,
+                variant_mask: if avm != 0 && bvm != 0 {
+                    avm & bvm
+                } else if avm != 0 {
+                    avm
+                } else {
+                    bvm
+                },
+                non_null: ann || bnn || umin > 0,
+            }
+        }
+    }
+}
+
+fn lattice_from_valid_range(
+    func: &Function,
+    val_ty: kfrc_body::TyId,
+    vr: kfrc_body::ScalarValidRange,
+) -> Option<LatticeVal> {
+    if vr.bits() == 0 || vr.bits() > 64 || vr.is_full() {
+        return None;
+    }
+    if vr.start() <= vr.end() {
+        if is_unsigned_valid_range_ty(func, val_ty, 4) {
+            return Some(LatticeVal::range(vr.start() as u64, vr.end() as u64));
+        }
+        if vr.start() >= 1 {
+            return Some(LatticeVal::Known {
+                known_zero: 0,
+                known_one: 0,
+                umin: 0,
+                umax: u64::MAX,
+                variant_mask: 0,
+                non_null: true,
+            });
+        }
+    }
+    None
+}
+
+fn pair_lane_lattice(
+    func: &Function,
+    agg_ty: kfrc_body::TyId,
+    byte_offset: u64,
+    lane_ty: kfrc_body::TyId,
+    is_extract_word: bool,
+) -> Option<LatticeVal> {
+    let kfrc_body::ScalarValidity::Pair {
+        first,
+        second,
+        second_offset,
+    } = func.types.scalar_validity(agg_ty)?
+    else {
+        return None;
+    };
+    let vr = if byte_offset == 0 {
+        // For ExtractWord(_, 0), ensure lane 1 doesn't share word 0 (i.e. second_offset >= 8).
+        if is_extract_word && second_offset < 8 {
+            return None;
+        }
+        first?
+    } else if byte_offset == second_offset {
+        second?
+    } else {
+        return None;
+    };
+    let lane_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, lane_ty);
+    if lane_bytes == 0 || u64::from(lane_bytes) * 8 != u64::from(vr.bits()) {
+        return None;
+    }
+    lattice_from_valid_range(func, lane_ty, vr)
 }
 
 /// Derive a sound initial `LatticeVal` from Rust's static type & producer-certified `ScalarValidRange`.
