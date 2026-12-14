@@ -1494,25 +1494,44 @@ impl Function {
         if self.blocks.len() == 1 {
             return vec![BlockId(0)];
         }
-        // Push an exit marker below the successors. Mark blocks on entry
-        // (not on push) so cross edges preserve recursive DFS order.
+        // Keep one cursor per active block. Pushing all pending edges
+        // instead can grow the stack quadratically on dense switches.
         let mut visited = vec![false; self.blocks.len()];
         let mut postorder = Vec::with_capacity(self.blocks.len());
         let mut stack = Vec::with_capacity(self.blocks.len());
-        stack.push((BlockId(0), false));
-        while let Some((bb, exiting)) = stack.pop() {
-            if exiting {
-                postorder.push(bb);
-            } else if !visited[bb.index()] {
-                visited[bb.index()] = true;
-                stack.push((bb, true));
-                let first = stack.len();
-                self.blocks[bb.index()].term.for_each_target(|t| {
-                    if !visited[t.block.index()] {
-                        stack.push((t.block, false));
+        visited[0] = true;
+        stack.push((BlockId(0), 0usize));
+        while let Some((bb, index)) = stack.last_mut() {
+            // Visit edges in the same order as Terminator::for_each_target.
+            let next = match &self.blocks[bb.index()].term {
+                Terminator::Goto(t) => (*index == 0).then_some(t.block),
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => match *index {
+                    0 => Some(then_target.block),
+                    1 => Some(else_target.block),
+                    _ => None,
+                },
+                Terminator::Switch { cases, otherwise, .. } => {
+                    if *index == cases.len() {
+                        Some(otherwise.block)
+                    } else {
+                        cases.get(*index).map(|(_, t)| t.block)
                     }
-                });
-                stack[first..].reverse();
+                }
+                Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => None,
+            };
+            if let Some(succ) = next {
+                *index += 1;
+                if !visited[succ.index()] {
+                    visited[succ.index()] = true;
+                    stack.push((succ, 0));
+                }
+            } else {
+                postorder.push(*bb);
+                stack.pop();
             }
         }
         postorder.reverse();
