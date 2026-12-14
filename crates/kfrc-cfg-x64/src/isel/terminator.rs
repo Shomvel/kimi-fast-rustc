@@ -2,10 +2,10 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct BranchBitTest {
-    pub(super) shift: ValueId,
     pub(super) bits: ValueId,
     pub(super) index: ValueId,
     pub(super) cc: CondCode,
+    pub(super) is_128: bool,
 }
 
 pub(super) struct TermLowerCtx<'b> {
@@ -48,9 +48,31 @@ impl<'a> IselCtx<'a> {
                 else_target,
             } => {
                 let cc = if let Some(bt) = bit_test {
-                    let lhs = Reg::Virt(self.vreg_of(bt.bits));
                     let rhs = Reg::Virt(self.vreg_of(bt.index));
-                    out.push(MInst::Bt { lhs, rhs });
+                    if bt.is_128 {
+                        let x_lo = self.vreg_of(bt.bits);
+                        let x_hi = self.vreg_hi_or_zero(bt.bits, &mut out);
+                        let word = self.alloc_vreg();
+                        out.push(MInst::TestRI {
+                            lhs: rhs,
+                            imm: 64,
+                            is_32: true,
+                        });
+                        out.push(MInst::CMov {
+                            dst: Reg::Virt(word),
+                            cc: CondCode::Ne,
+                            src: Reg::Virt(x_hi),
+                            fallback: Reg::Virt(x_lo),
+                            is_32: false,
+                        });
+                        out.push(MInst::Bt {
+                            lhs: Reg::Virt(word),
+                            rhs,
+                        });
+                    } else {
+                        let lhs = Reg::Virt(self.vreg_of(bt.bits));
+                        out.push(MInst::Bt { lhs, rhs });
+                    }
                     bt.cc
                 } else if let Some((_, load, mask, cc)) = mem_test {
                     let lr = self.func.inst(load);

@@ -365,6 +365,33 @@ pub fn allocate_registers_wimmer_with_ipra(
             })
         });
     let use_vex_128 = uses_wide_vec && mfunc.func_allows_avx;
+    // Track the deepest loop depth at which each GPR VReg is used so 10-byte 64-bit `movabs`
+    // constants hoisted outside a loop are NOT unconditionally rematerialized inside the loop.
+    let no_loop_movabs_remat =
+        !kfrc_cfg_ir::PassEnv::get().is_disabled("ra_no_loop_movabs_remat");
+    let mut max_use_loop_depth = if no_loop_movabs_remat {
+        vec![0u16; nv]
+    } else {
+        Vec::new()
+    };
+    if no_loop_movabs_remat {
+        for blk in &mfunc.blocks {
+            let depth = blk.loop_depth;
+            if depth == 0 {
+                continue;
+            }
+            for inst in &blk.insts {
+                inst.for_each_use_reg(|r| {
+                    if let Reg::Virt(v) = r
+                        && (v.0 as usize) < nv
+                        && depth > max_use_loop_depth[v.0 as usize]
+                    {
+                        max_use_loop_depth[v.0 as usize] = depth;
+                    }
+                });
+            }
+        }
+    }
 
     for bi in 0..n_blocks {
         ra.block_cold[bi] = mfunc.blocks[bi].is_cold;
@@ -386,8 +413,14 @@ pub fn allocate_registers_wimmer_with_ipra(
                     dst: Reg::Virt(v),
                     imm,
                 } => {
-                    ra.remat[v.0 as usize] = true;
-                    remat_info[v.0 as usize] = RematKind::Imm(*imm);
+                    let is_loop_movabs = no_loop_movabs_remat
+                        && i32::try_from(*imm).is_err()
+                        && (*imm as u64) > u32::MAX as u64
+                        && max_use_loop_depth[v.0 as usize] > mfunc.blocks[bi].loop_depth;
+                    if !is_loop_movabs {
+                        ra.remat[v.0 as usize] = true;
+                        remat_info[v.0 as usize] = RematKind::Imm(*imm);
+                    }
                 }
                 MInst::LeaSymbol {
                     dst: Reg::Virt(v),
@@ -595,6 +628,7 @@ pub fn allocate_registers_wimmer_with_ipra(
                     ..
                 }
                 | MInst::RotateCl { .. }
+                | MInst::ShrdCl { .. }
                     if is_cold_preserve_most =>
                 {
                     merge_callee(PReg::Rcx);

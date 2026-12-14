@@ -929,3 +929,201 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
     }
 }
 
+/// Sink pure, non-trapping instructions out of loop blocks (`loop_depth >= 1`) into a
+/// unique-predecessor loop-exit successor (`exit_depth < bb_depth`, `preds[exit] == {bb}`)
+/// whenever ALL uses of the instruction are dominated by `exit`.
+///
+/// Scanning loop blocks in reverse instruction order sinks entire dead-in-loop chains
+/// (e.g. exit pointer/offset/length arithmetic in byte-scanning loops) while preserving
+/// exact SSA order in the exit block.
+pub(super) fn run_loop_exit_sink(func: &mut Function, dom: &DomTree) -> u32 {
+    let n_blocks = func.blocks.len();
+    let n_insts = func.num_insts();
+    if n_blocks < 2 || n_insts == 0 {
+        return 0;
+    }
+
+    // Compute unique predecessor for every reachable block (ignoring dead/unreachable preds).
+    // `unique_pred[b] = Some(p)` iff every reachable predecessor edge into `b` comes from `p`.
+    let mut unique_pred: Vec<Option<BlockId>> = vec![None; n_blocks];
+    let mut multi_pred = vec![false; n_blocks];
+    for &bb in &dom.rpo {
+        let bi = bb.index();
+        func.blocks[bi].term.for_each_target(|t| {
+            let si = t.block.index();
+            if multi_pred[si] {
+                return;
+            }
+            match unique_pred[si] {
+                None => unique_pred[si] = Some(bb),
+                Some(prev) if prev == bb => {}
+                Some(_) => {
+                    unique_pred[si] = None;
+                    multi_pred[si] = true;
+                }
+            }
+        });
+    }
+
+    // Collect loop blocks that have at least one unique-predecessor exit successor at lower depth.
+    let mut cand_blocks: Vec<(u16, BlockId, Vec<BlockId>)> = Vec::new();
+    for &bb in &dom.rpo {
+        let bi = bb.index();
+        let depth = func.blocks[bi].loop_depth;
+        if depth == 0 {
+            continue;
+        }
+        let mut exits: Vec<BlockId> = Vec::new();
+        func.blocks[bi].term.for_each_target(|t| {
+            let succ = t.block;
+            let si = succ.index();
+            if succ != bb
+                && func.blocks[si].loop_depth < depth
+                && unique_pred[si] == Some(bb)
+                && !exits.contains(&succ)
+            {
+                exits.push(succ);
+            }
+        });
+        if !exits.is_empty() {
+            cand_blocks.push((depth, bb, exits));
+        }
+    }
+    if cand_blocks.is_empty() {
+        return 0;
+    }
+    // Process innermost loops first so values sunk into an outer loop can cascade further out.
+    cand_blocks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+    #[derive(Clone, Copy)]
+    enum UseRef {
+        Inst(ValueId),
+        Term(BlockId),
+    }
+
+    let mut inst_block: Vec<BlockId> = vec![BlockId(0); n_insts];
+    let mut users: Vec<Vec<UseRef>> = vec![Vec::new(); n_insts];
+    for &bb in &dom.rpo {
+        let bi = bb.index();
+        for &v in &func.blocks[bi].insts {
+            if func.inst(v).is_dead() {
+                continue;
+            }
+            inst_block[v.index()] = bb;
+            func.for_each_operand(v, |op| {
+                if op.is_valid() && op.index() < n_insts {
+                    users[op.index()].push(UseRef::Inst(v));
+                }
+            });
+        }
+        let mut record_term_use = |op: ValueId| {
+            if op.is_valid() && op.index() < n_insts {
+                users[op.index()].push(UseRef::Term(bb));
+            }
+        };
+        match &func.blocks[bi].term {
+            Terminator::Branch { cond, .. } => record_term_use(*cond),
+            Terminator::Switch { discriminant, .. } => record_term_use(*discriminant),
+            Terminator::Return(Some(rv)) => record_term_use(*rv),
+            _ => {}
+        }
+        func.blocks[bi].term.for_each_target(|t| {
+            for &arg in func.edge_arg_slice(t.args) {
+                record_term_use(arg);
+            }
+        });
+    }
+
+    let mut total_sunk = 0u32;
+    for (_, bb, exits) in cand_blocks {
+        let bi = bb.index();
+        let orig_insts = func.blocks[bi].insts.clone();
+        // Avoid increasing live values across a `Call` inside `bb` when an instruction has >=2
+        // non-constant operands.
+        let last_call_pos = orig_insts.iter().rposition(|&v| {
+            let r = func.inst(v);
+            !r.is_dead() && matches!(r.op, Opcode::Call | Opcode::CallIndirect)
+        });
+        let mut sunk_by_exit: Vec<Vec<ValueId>> = vec![Vec::new(); exits.len()];
+        let mut is_sunk = vec![false; orig_insts.len()];
+
+        for (idx, &v) in orig_insts.iter().enumerate().rev() {
+            let rec = func.inst(v);
+            if rec.is_dead() || rec.is_pinned() {
+                continue;
+            }
+            let pure_ok = (rec.op.is_pure_for_gvn() || rec.op == Opcode::Copy)
+                && rec.op != Opcode::SlotAddr
+                && !(rec.op == Opcode::BinOp && decode_binop(rec.aux).may_trap());
+            if !pure_ok {
+                continue;
+            }
+            let v_users = &users[v.index()];
+            if v_users.is_empty() {
+                continue;
+            }
+            if let Some(call_pos) = last_call_pos
+                && idx < call_pos
+            {
+                let mut non_const_ops = 0u32;
+                func.for_each_operand(v, |op| {
+                    if op.is_valid()
+                        && op.index() < n_insts
+                        && func.inst(op).op != Opcode::Const
+                    {
+                        non_const_ops += 1;
+                    }
+                });
+                if non_const_ops >= 2 {
+                    continue;
+                }
+            }
+
+            // Find the unique exit `e` in `exits` dominating all current users of `v`.
+            let mut target_exit_idx: Option<usize> = None;
+            for (ei, &exit_bb) in exits.iter().enumerate() {
+                let all_dom = v_users.iter().all(|&u| {
+                    let ub = match u {
+                        UseRef::Inst(uv) => inst_block[uv.index()],
+                        UseRef::Term(tb) => tb,
+                    };
+                    dom.dominates(exit_bb, ub)
+                });
+                if all_dom {
+                    target_exit_idx = Some(ei);
+                    break;
+                }
+            }
+            if let Some(ei) = target_exit_idx {
+                let exit_bb = exits[ei];
+                inst_block[v.index()] = exit_bb;
+                is_sunk[idx] = true;
+                sunk_by_exit[ei].push(v);
+                total_sunk += 1;
+            }
+        }
+
+        if is_sunk.iter().any(|&s| s) {
+            let mut kept = Vec::with_capacity(orig_insts.len());
+            for (idx, &v) in orig_insts.iter().enumerate() {
+                if !is_sunk[idx] {
+                    kept.push(v);
+                }
+            }
+            func.blocks[bi].insts = kept;
+            for (ei, mut sunk_vec) in sunk_by_exit.into_iter().enumerate() {
+                if sunk_vec.is_empty() {
+                    continue;
+                }
+                // Reverse to restore original SSA def-before-use order at start of `exit_bb`.
+                sunk_vec.reverse();
+                let exit_bb = exits[ei];
+                let existing = std::mem::take(&mut func.blocks[exit_bb.index()].insts);
+                sunk_vec.extend(existing);
+                func.blocks[exit_bb.index()].insts = sunk_vec;
+            }
+        }
+    }
+    total_sunk
+}
+

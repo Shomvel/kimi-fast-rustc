@@ -737,6 +737,7 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::RotateImm { dst, .. }
         | MInst::RotateCl { dst, .. }
         | MInst::ShrdImm { dst, .. }
+        | MInst::ShrdCl { dst, .. }
         | MInst::SetCc { dst, .. }
         | MInst::CMov { dst, .. }
         | MInst::Lea { dst, .. }

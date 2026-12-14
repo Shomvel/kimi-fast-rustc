@@ -992,6 +992,18 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         is_32,
                     });
                 }
+                MInst::ShrdCl { dst, lo, hi, cnt } => {
+                    out.push(MInst::Mov {
+                        dst: Reg::Phys(PReg::Rcx),
+                        src: cnt,
+                    });
+                    out.push(MInst::ShrdCl {
+                        dst,
+                        lo,
+                        hi,
+                        cnt: Reg::Phys(PReg::Rcx),
+                    });
+                }
                 MInst::RotateCl {
                     dst,
                     src,

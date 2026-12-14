@@ -291,6 +291,9 @@ pub enum MInst {
     /// Double-precision right shift immediate (`shrdq $imm, hi, dst`):
     /// computes `(lo >> imm) | (hi << (64 - imm))` for `1 <= imm <= 63`.
     ShrdImm { dst: Reg, lo: Reg, hi: Reg, imm: u8 },
+    /// Double-precision right shift by `%cl` (`shrdq %cl, hi, dst`):
+    /// computes `(lo >> (cnt & 63)) | (hi << (64 - (cnt & 63)))` (or `lo` when `cnt & 63 == 0`).
+    ShrdCl { dst: Reg, lo: Reg, hi: Reg, cnt: Reg },
     /// 64-bit add capturing unsigned carry (`addq`, never `leaq`):
     /// `dst_lo = lhs + rhs`; if `carry` is `Some(c)`, `c = CF (0/1)`; always sets `CF`.
     AddCarry { dst_lo: Reg, carry: Option<Reg>, lhs: Reg, rhs: Reg },
@@ -677,6 +680,11 @@ impl MInst {
                 f(*lo);
                 f(*hi);
             }
+            Self::ShrdCl { lo, hi, cnt, .. } => {
+                f(*lo);
+                f(*hi);
+                f(*cnt);
+            }
             Self::AluRI { lhs, .. }
             | Self::AdcRI { lhs, .. }
             | Self::CmpRI { lhs, .. }
@@ -804,6 +812,7 @@ impl MInst {
             | Self::RotateImm { dst, .. }
             | Self::RotateCl { dst, .. }
             | Self::ShrdImm { dst, .. }
+            | Self::ShrdCl { dst, .. }
             | Self::AdcRR { dst, .. }
             | Self::AdcRI { dst, .. }
             | Self::AluRI { dst, .. }

@@ -56,6 +56,8 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         narrow_written_slots: HashSet::default(),
         cur_block_is_cold: false,
         const_div_cache: HashMap::default(),
+        rodata_xmm_cache: HashMap::default(),
+        u128_hi_dead: HashSet::default(),
         wide_sret_slot: None,
         wide_edges: Default::default(),
     };
@@ -425,6 +427,12 @@ struct IselCtx<'a> {
     /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits, signed) -> q_vreg` so adjacent
     /// `x % d` and `x / d` (e.g. `itoa`/`ryu`/`humantime`) share ONE magic multiply!
     const_div_cache: HashMap<(VReg, u64, u8, bool), VReg>,
+    /// Per-block read-only `.rodata` 16B XMM load cache `(symbol, byte_offset) -> xmm_vreg`
+    /// (cleared at block entry and across calls) so repeated `.rodata` copies (e.g. `[CONST; N]`)
+    /// load each 16B chunk once and store directly from XMM registers.
+    rodata_xmm_cache: HashMap<(kfrc_cfg_ir::ir::SymbolId, i64), VReg>,
+    /// Per-block 128-bit values whose sole uses truncate to `<= 64` bits (upper limb dead).
+    u128_hi_dead: HashSet<ValueId>,
     /// Pillar 2 `WideMultiRegReturn`: callee-local `(rbp_neg_offset, gprs)` replacing `sret` param 0.
     wide_sret_slot: Option<(i32, u8)>,
     wide_edges: wide_edges::WideEdges,

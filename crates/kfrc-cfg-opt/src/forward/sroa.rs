@@ -438,6 +438,9 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     || (s.size > 64 && !slot_is_pure_simd_agg[si])
             })
             .collect();
+        let gate_subword = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_gate");
+        let mut slot_has_unsplittable_copy = vec![false; n_slots];
+        let mut slot_has_non_pow2_access = vec![false; n_slots];
         for &bb in &rpo {
             let blk = &func.blocks[bb.index()];
             if let Terminator::Return(Some(rv)) = blk.term
@@ -467,17 +470,53 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         ) => {}
                     Opcode::MakeAggregate if rec.b == 1 => {}
                     Opcode::Field if rec.aux == 0 => {}
-                    Opcode::CopyBytes => {}
+                    Opcode::CopyBytes => {
+                        if gate_subword {
+                            let sl = func.extra_slice(rec.a, rec.b);
+                            if sl.len() >= 3 {
+                                let dst_s = exact_slot_off[sl[0] as usize];
+                                let src_s = exact_slot_off[sl[1] as usize];
+                                let total_opt = const_scalar_of(func, ValueId(sl[2]))
+                                    .and_then(|c| c.checked_mul(u64::from(rec.aux)))
+                                    .and_then(|t| u32::try_from(t).ok())
+                                    .filter(|&t| t > 0);
+                                let mark_if_unsplittable = |si: usize, other: Option<(usize, u32)>| {
+                                    match total_opt {
+                                        None => true,
+                                        Some(t) if t > 64 => !slot_is_pure_simd_agg[si],
+                                        Some(t) if t > 32 => {
+                                            !slot_is_pure_simd_agg[si] && other.is_none()
+                                        }
+                                        Some(_) => false,
+                                    }
+                                };
+                                if let Some((dsi, _)) = dst_s
+                                    && mark_if_unsplittable(dsi, src_s)
+                                {
+                                    slot_has_unsplittable_copy[dsi] = true;
+                                }
+                                if let Some((ssi, _)) = src_s
+                                    && mark_if_unsplittable(ssi, dst_s)
+                                {
+                                    slot_has_unsplittable_copy[ssi] = true;
+                                }
+                            }
+                        }
+                    }
                     Opcode::Load => {
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                            && let Some(off) = base_off.checked_add(rec.aux)
-                        {
-                            let ty = func.ty(v);
-                            let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                            if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64)
-                                && !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz)
-                            {
-                                slot_acc[si].push((off, sz, ty));
+                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
+                            if let Some(off) = base_off.checked_add(rec.aux) {
+                                let ty = func.ty(v);
+                                let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
+                                if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
+                                    if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
+                                        slot_acc[si].push((off, sz, ty));
+                                    }
+                                } else {
+                                    slot_has_non_pow2_access[si] = true;
+                                }
+                            } else {
+                                slot_has_non_pow2_access[si] = true;
                             }
                         }
                     }
@@ -485,15 +524,19 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         if let Some((si, _)) = exact_slot_off[rec.b as usize] {
                             slot_non_promotable[si] = true;
                         }
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                            && let Some(off) = base_off.checked_add(rec.aux)
-                        {
-                            let ty = func.ty(ValueId(rec.b));
-                            let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                            if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64)
-                                && !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz)
-                            {
-                                slot_acc[si].push((off, sz, ty));
+                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
+                            if let Some(off) = base_off.checked_add(rec.aux) {
+                                let ty = func.ty(ValueId(rec.b));
+                                let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
+                                if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
+                                    if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
+                                        slot_acc[si].push((off, sz, ty));
+                                    }
+                                } else {
+                                    slot_has_non_pow2_access[si] = true;
+                                }
+                            } else {
+                                slot_has_non_pow2_access[si] = true;
                             }
                         }
                     }
@@ -523,20 +566,25 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
         };
 
         let allow_aligned_gaps = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_aligned_gaps");
+        let allow_copy_field_align =
+            !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_copy_field_align");
         let fill_gaps = |mut slices: Vec<(u32, u32, TyId)>,
                          total: u32,
-                         align_leading_pad: bool|
+                         align_pad_target: u32|
          -> Vec<(u32, u32, TyId)> {
             slices.sort_by_key(|&(o, _, _)| o);
             let mut full = Vec::with_capacity(slices.len() + 4);
             let mut cursor = 0u32;
             let push_gap = |full: &mut Vec<(u32, u32, TyId)>, mut from: u32, to: u32| {
-                // Only step up through 2/4/8B alignment after a leading enum discriminant
-                // (`from in 1..8, to >= 8`) on an 8B-aligned compound struct/enum slot so
-                // payload words at +8/+16/+24 are never straddled, while leaving byte-array
-                // `[u8; N]` copies and offset-0 gaps on full 8B chunks (zero STLF splits).
-                let align_this_gap =
-                    allow_aligned_gaps && align_leading_pad && from > 0 && from < 8 && to >= 8;
+                // Step up through 2/4/8B alignment after a leading enum discriminant
+                // (`from in 1..align_pad_target, to >= align_pad_target`) on a 4B/8B-aligned
+                // compound struct/enum slot so payload words at +4/+8/+16 are never straddled,
+                // while leaving byte-array `[u8; N]` copies and offset-0 gaps on full 8B chunks.
+                let align_this_gap = allow_aligned_gaps
+                    && align_pad_target >= 4
+                    && from > 0
+                    && from < align_pad_target
+                    && to >= align_pad_target;
                 while from < to {
                     let rem = to - from;
                     let (sz, ty) = if align_this_gap {
@@ -586,7 +634,11 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             | TypeShape::PlaceAddress { .. }
                     )
                 };
-                if slot_non_promotable[si] || is_ptr_ty(acc_ty) {
+                if slot_non_promotable[si]
+                    || is_ptr_ty(acc_ty)
+                    || (gate_subword
+                        && (slot_has_unsplittable_copy[si] || slot_has_non_pow2_access[si]))
+                {
                     return None;
                 }
                 let Some((width, _, 0)) = single_reg_layout(func, acc_ty) else {
@@ -622,6 +674,19 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     }) {
                         return None;
                     }
+                }
+                if gate_subword
+                    && slot_acc[si].iter().any(|&(o, s, t)| {
+                        o < off + width
+                            && o + s > off
+                            && (s > width
+                                || (s == width
+                                    && (is_ptr_ty(t)
+                                        || single_reg_layout(func, t)
+                                            .is_none_or(|(w, _, d)| w != s || d != 0))))
+                    })
+                {
+                    return None;
                 }
                 let half_sz = width / 2;
                 aux.checked_add(half_sz)?;
@@ -979,6 +1044,47 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                         out = leaves;
                                     }
                                 }
+                                if out.is_empty()
+                                    && base == 0
+                                    && allow_copy_field_align
+                                    && matches!(total, 3 | 5 | 6 | 7)
+                                    && !matches!(
+                                        func.types.shape(func.slots[si].ty),
+                                        TypeShape::Array { .. }
+                                            | TypeShape::Int { .. }
+                                            | TypeShape::Simd { .. }
+                                    )
+                                {
+                                    let sty = func.slots[si].ty;
+                                    if let Some(el) = func.types.enum_layout(sty)
+                                        && let Some(tag) = el.tag
+                                        && let Some(tsa) = func.types.size_align(tag.ty)
+                                        && let Ok(toff) = u32::try_from(tag.offset)
+                                        && let Ok(tsz) = u32::try_from(tsa.size)
+                                        && matches!(tsz, 1 | 2 | 4 | 8)
+                                        && toff.checked_add(tsz).is_some_and(|e| e <= total)
+                                    {
+                                        out.push((toff, tsz, tag.ty));
+                                    } else if !func.types.is_union(sty)
+                                        && let Some(agg) = func.types.aggregate(sty)
+                                        && (2..=8).contains(&agg.fields.len())
+                                    {
+                                        let mut field_seeds = Vec::with_capacity(agg.fields.len());
+                                        for f in &agg.fields {
+                                            if let Some(fsa) = func.types.size_align(f.ty)
+                                                && let Ok(foff) = u32::try_from(f.offset)
+                                                && let Ok(fsz) = u32::try_from(fsa.size)
+                                                && matches!(fsz, 1 | 2 | 4 | 8)
+                                                && foff.checked_add(fsz).is_some_and(|e| e <= total)
+                                            {
+                                                field_seeds.push((foff, fsz, f.ty));
+                                            }
+                                        }
+                                        if !field_seeds.is_empty() && is_disjoint(&field_seeds) {
+                                            out = field_seeds;
+                                        }
+                                    }
+                                }
                             }
                             out
                         };
@@ -1058,25 +1164,40 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                 // moving the whole aggregate in two or more 16-byte chunks.
                                 // Keep small returns and densely used field layouts eligible.
                                 let field_bytes: u32 = seeds.iter().map(|&(_, width, _)| width).sum();
-                                let is_aligned_compound_slot = |slot_opt: Option<(usize, u32)>,
-                                                                promotable: bool|
-                                 -> bool {
-                                    promotable
-                                        && slot_opt.is_some_and(|(si, base)| {
-                                            base == 0
-                                                && func.slots[si].align >= 8
-                                                && !matches!(
-                                                    func.types.shape(func.slots[si].ty),
-                                                    TypeShape::Array { .. }
-                                                        | TypeShape::Int { .. }
-                                                        | TypeShape::Simd { .. }
-                                                )
-                                        })
+                                let compound_align_target = |slot_opt: Option<(usize, u32)>,
+                                                             promotable: bool|
+                                 -> u32 {
+                                    if !promotable {
+                                        return 0;
+                                    }
+                                    let Some((si, base)) = slot_opt else {
+                                        return 0;
+                                    };
+                                    if base != 0
+                                        || matches!(
+                                            func.types.shape(func.slots[si].ty),
+                                            TypeShape::Array { .. }
+                                                | TypeShape::Int { .. }
+                                                | TypeShape::Simd { .. }
+                                        )
+                                    {
+                                        return 0;
+                                    }
+                                    if func.slots[si].align >= 8 {
+                                        8
+                                    } else if allow_copy_field_align
+                                        && func.slots[si].align >= 4
+                                        && !seeds.is_empty()
+                                        && total.is_multiple_of(4)
+                                    {
+                                        4
+                                    } else {
+                                        0
+                                    }
                                 };
-                                let align_leading_pad =
-                                    is_aligned_compound_slot(dst_slot, dst_promotable)
-                                        || is_aligned_compound_slot(src_slot, src_promotable);
-                                let plan = fill_gaps(seeds, total, align_leading_pad);
+                                let align_pad_target = compound_align_target(dst_slot, dst_promotable)
+                                    .max(compound_align_target(src_slot, src_promotable));
+                                let plan = fill_gaps(seeds, total, align_pad_target);
                                 if total >= 2 * 16
                                     && field_bytes <= total / 2
                                     && (plan.len() > (total / 8) as usize + 1

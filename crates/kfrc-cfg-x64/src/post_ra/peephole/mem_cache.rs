@@ -499,6 +499,10 @@ pub(super) fn run_mem_cache_pass(
             MInst::RotateCl {
                 dst: Reg::Phys(d),
                 ..
+            }
+            | MInst::ShrdCl {
+                dst: Reg::Phys(d),
+                ..
             } => {
                 inval_reg(PReg::Rcx, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 inval_reg(PReg::R11, &mut mem_cache, &mut xmm_cache, &mut reg_imm);

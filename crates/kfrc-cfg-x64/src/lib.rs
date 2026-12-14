@@ -101,7 +101,8 @@ pub fn compute_ipra_clobber_mask(
                     op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
                     ..
                 }
-                | MInst::RotateCl { .. } => {
+                | MInst::RotateCl { .. }
+                | MInst::ShrdCl { .. } => {
                     body_gpr |= 1 << (PReg::Rcx as u8);
                 }
                 MInst::InlineAsm {

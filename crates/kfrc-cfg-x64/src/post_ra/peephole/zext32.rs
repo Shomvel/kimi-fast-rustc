@@ -369,7 +369,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                 set_z(&mut zext32, *ovf, true);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
             }
-            MInst::ShrdImm { dst, .. } => {
+            MInst::ShrdImm { dst, .. } | MInst::ShrdCl { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
             }

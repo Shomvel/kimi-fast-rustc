@@ -172,6 +172,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::BitOp { .. }
             | MInst::Bswap { .. }
             | MInst::ShrdImm { .. }
+            | MInst::ShrdCl { .. }
             | MInst::RotateImm { .. }
             | MInst::RotateCl { .. }
             | MInst::AddCarry { .. }
