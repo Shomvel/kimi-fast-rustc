@@ -1127,6 +1127,84 @@ impl RecordedTypes {
         }
         TyId(self.base_len + local.0)
     }
+    /// Guaranteed dereferenceable byte count for a thin safe Rust reference (`&T` / `&mut T`).
+    /// Returns `0` for raw pointers, fat references (`&[T]`, `&str`, `&dyn Trait`), or non-references.
+    #[inline]
+    pub fn ref_deref_bytes(&self, ty: TyId) -> u32 {
+        if let TypeShape::Reference { pointee, .. } = self.shape(ty)
+            && self.size_align(ty).is_some_and(|sa| sa.size == 8)
+            && let Some(sa) = self.size_align(*pointee)
+        {
+            u32::try_from(sa.size).unwrap_or(u32::MAX)
+        } else {
+            0
+        }
+    }
+
+    /// Guaranteed alignment for safe Rust references `&T` / `&mut T` (and `&[T]` element alignment).
+    /// Returns `1` for raw pointers (`*const T` / `*mut T`) or non-references.
+    #[inline]
+    pub fn guaranteed_ref_align(&self, ty: TyId) -> u64 {
+        let TypeShape::Reference { pointee, .. } = self.shape(ty) else {
+            return 1;
+        };
+        let align = match self.shape(*pointee) {
+            TypeShape::Slice { element } => self.size_align(*element).map_or(1, |sa| sa.align),
+            TypeShape::Str => 1,
+            _ => self.size_align(*pointee).map_or(1, |sa| sa.align),
+        };
+        if align >= 2 && align.is_power_of_two() {
+            align
+        } else {
+            1
+        }
+    }
+
+    /// True if `ty` is a thin (`<= 8` byte) Rust type statically guaranteed non-null
+    /// (`&T`, `&mut T`, `NonNull<T>`, `Box<T>`, `NonZero*`).
+    #[inline]
+    pub fn is_thin_non_null(&self, ty: TyId) -> bool {
+        if !self.size_align(ty).is_some_and(|sa| sa.size <= 8) {
+            return false;
+        }
+        match self.shape(ty) {
+            TypeShape::Reference { .. } => true,
+            TypeShape::Adt { name } => {
+                name.starts_with("core::ptr::non_null::NonNull<")
+                    || name.starts_with("alloc::boxed::Box<")
+                    || name.starts_with("core::num::nonzero::NonZero<")
+                    || name.starts_with("core::num::NonZero")
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `ty` is statically proven `Freeze` (no interior mutability) or a pure primitive
+    /// scalar/pointer/reference/array/slice thereof, strictly excluding `UnsafeCell` and `union`.
+    pub fn is_freeze_or_primitive(&self, ty: TyId) -> bool {
+        if self.is_unsafe_cell(ty) || self.is_union(ty) {
+            return false;
+        }
+        if self.is_freeze(ty) {
+            return true;
+        }
+        match self.shape(ty) {
+            TypeShape::Unit
+            | TypeShape::Never
+            | TypeShape::Bool
+            | TypeShape::Char
+            | TypeShape::Int { .. }
+            | TypeShape::Float { .. }
+            | TypeShape::RawPointer { .. }
+            | TypeShape::Reference { .. }
+            | TypeShape::Str => true,
+            TypeShape::Array { element, .. } | TypeShape::Slice { element } => {
+                self.is_freeze_or_primitive(*element)
+            }
+            _ => false,
+        }
+    }
+
     /// Authoritative cross-owner type import (L14 + L47):
     /// - Reuses `ty` verbatim ONLY when `self` and `src` share the exact same `Arc<RecordedTypes>`
     ///   base AND `ty.0 < self.base_len` (common base prefix).

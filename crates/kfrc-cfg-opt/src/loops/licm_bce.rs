@@ -1,497 +1,184 @@
 use super::*;
 
 /// Semantic Bounds-Check Elimination (BCE, Issue #24 P1.4 + Gap 4):
-/// 1. Collects dominating unsigned `<`/`<=`/`>`/`>=`/`==`/`!=` branch guards along the dominator
-///    tree, tracking both dynamic `(idx, len)` proofs and constant lower bounds `len >= K`.
+/// 1. Uses the unified [`crate::semantic::DomRelationTable`] + [`crate::semantic::SemanticQuery`]
+///    dominator-scoped proofs (`lt_u`, `u_ge_const`, `eq_vars`, `AddUnchecked`, 5D ranges, and
+///    `Assume` / `BoundsCheck` propagation) to eliminate redundant `BoundsCheck(idx, len)` ops.
 /// 2. Coalesces straight-line runs of constant-index `BoundsCheck(Const(k_i), len)` on the same
 ///    `len` with zero intervening side effects into a single `BoundsCheck(Const(k_max), len)`
-///    (e.g. `base64::decode_chunk_8` `chunk[0..8]`), and propagates `len >= k_max + 1` downward.
+///    (e.g. `base64::decode_chunk_8` `chunk[0..8]`).
 pub(super) fn run_semantic_bce(
     func: &mut Function,
     dom: &DomTree,
     semantic: Option<&crate::semantic::SemanticAnalysis>,
     stats: &mut LoopOptStats,
 ) {
-    let mut active_lt_guards: HashSet<(ValueId, ValueId)> = HashSet::default();
-    let mut active_len_min: HashMap<ValueId, u64> = HashMap::default();
-    let preds = func.predecessors();
-    let sem_wiring = !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_query_wiring");
-    let owned_dr = if sem_wiring
-        && semantic.is_none_or(|s| s.dom_rel.is_none())
+    let sem_vals: &[crate::semantic::SemanticVal] =
+        semantic.map_or(&[][..], |s| s.vals.as_slice());
+    let owned_dr = if semantic.is_none_or(|s| s.dom_rel.is_none())
         && !crate::semantic::DomRelationTable::should_skip(func)
     {
-        let vals = semantic.map_or(&[][..], |s| s.vals.as_slice());
         Some(crate::semantic::DomRelationTable::build_with_vals(
-            func, dom, vals,
+            func, dom, sem_vals,
         ))
     } else {
         None
     };
-    let sem_vals: &[crate::semantic::SemanticVal] = if sem_wiring {
-        semantic.map_or(&[][..], |s| s.vals.as_slice())
-    } else {
-        &[]
-    };
-    let dom_rel = if sem_wiring {
-        semantic
-            .and_then(|s| s.dom_rel.as_ref())
-            .or(owned_dr.as_ref())
-    } else {
-        None
-    };
-    bce_dfs(
-        func,
-        dom,
-        &preds,
-        BlockId(0),
-        &mut active_lt_guards,
-        &mut active_len_min,
-        sem_vals,
-        dom_rel,
-        sem_wiring,
-        stats,
-    );
-}
-
-fn const_u64_of(func: &Function, v: ValueId) -> Option<u64> {
-    match func.fact(v) {
-        ValueFact::Const(c) => Some(c),
-        _ => {
-            let r = func.inst(v);
-            if r.op == Opcode::Const
-                && let Some(&ConstData::Scalar(c)) = func.consts.get(r.aux as usize)
-            {
-                Some(c as u64)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn upper_bound_of(func: &Function, v: ValueId) -> Option<u64> {
-    match func.fact(v) {
-        ValueFact::Const(c) => Some(c),
-        ValueFact::UnsignedRange { max, .. } => Some(max),
-        _ => const_u64_of(func, v),
-    }
-}
-
-pub(super) fn bce_dfs(
-    func: &mut Function,
-    dom: &DomTree,
-    preds: &[Vec<BlockId>],
-    bb: BlockId,
-    guards: &mut HashSet<(ValueId, ValueId)>,
-    len_min: &mut HashMap<ValueId, u64>,
-    sem_vals: &[crate::semantic::SemanticVal],
-    dom_rel: Option<&crate::semantic::DomRelationTable>,
-    sem_wiring: bool,
-    stats: &mut LoopOptStats,
-) {
-    let mut saved_len_min: Vec<(ValueId, Option<u64>)> = Vec::new();
-    let record_len_min = |len: ValueId,
-                          min_val: u64,
-                          lm: &mut HashMap<ValueId, u64>,
-                          saved: &mut Vec<(ValueId, Option<u64>)>| {
-        let prev = lm.get(&len).copied();
-        if prev.is_none_or(|p| min_val > p) {
-            saved.push((len, prev));
-            lm.insert(len, min_val);
-        }
-    };
-
-    // Pass 1: Eliminate any BoundsCheck(idx, len) already proven by dominating guards,
-    // `SemanticQuery` (`DomRelationTable` + 5D `SemanticVal` + `eq_vars` + `AddUnchecked`), or
-    // `len_min` lower bounds; ingest block-internal `Assume` conditions via `BlockRelations::step_inst`
-    // and record surviving `BoundsCheck(idx, len)` guards for downstream instructions and blocks!
+    let dom_rel = semantic
+        .and_then(|s| s.dom_rel.as_ref())
+        .or(owned_dr.as_ref());
     let assume_dom_bce = !kfrc_cfg_ir::PassEnv::get().is_disabled("assume_dom_bce");
-    let mut local_rel = if sem_wiring {
-        dom_rel
-            .and_then(|dr| dr.entry.get(bb.index()).cloned())
-            .unwrap_or_default()
-    } else {
-        crate::semantic::BlockRelations::default()
-    };
-    let mut added_local_guards: Vec<(ValueId, ValueId)> = Vec::new();
-    let mut has_surviving_const_bc = false;
-    let bb_insts = func.blocks[bb.index()].insts.clone();
-    for v in bb_insts {
-        let rec = func.inst(v);
-        if rec.is_dead() {
-            continue;
-        }
-        if assume_dom_bce && rec.op == Opcode::Assume {
-            if sem_wiring {
-                local_rel.step_inst(func, sem_vals, v);
-            } else {
-                let cond = ValueId(rec.a);
-                if cond.is_valid() && cond.index() < func.num_insts() {
-                    let crec = func.inst(cond);
-                    if !crec.is_dead() && crec.op == Opcode::BinOp && !crec.is_signed() {
-                        let lhs = ValueId(crec.a);
-                        let rhs = ValueId(crec.b);
-                        let lhs_ty = func.ty(lhs);
-                        let rhs_ty = func.ty(rhs);
-                        if func.vec_width_bits(lhs_ty).is_none()
-                            && func.vec_width_bits(rhs_ty).is_none()
-                            && func.scalar_int_info(lhs_ty).is_some()
-                            && func.scalar_int_info(rhs_ty).is_some()
-                        {
-                            let lc = const_u64_of(func, lhs);
-                            let rc = const_u64_of(func, rhs);
-                            match decode_binop(crec.aux) {
-                                BinaryOp::Lt => {
-                                    if guards.insert((lhs, rhs)) {
-                                        added_local_guards.push((lhs, rhs));
-                                    }
-                                    if let Some(c) = lc {
-                                        record_len_min(
-                                            rhs,
-                                            c.saturating_add(1),
-                                            len_min,
-                                            &mut saved_len_min,
-                                        );
-                                    }
-                                }
-                                BinaryOp::Gt => {
-                                    if guards.insert((rhs, lhs)) {
-                                        added_local_guards.push((rhs, lhs));
-                                    }
-                                    if let Some(c) = rc {
-                                        record_len_min(
-                                            lhs,
-                                            c.saturating_add(1),
-                                            len_min,
-                                            &mut saved_len_min,
-                                        );
-                                    }
-                                }
-                                BinaryOp::Ge => {
-                                    if let Some(c) = rc {
-                                        record_len_min(lhs, c, len_min, &mut saved_len_min);
-                                    }
-                                }
-                                BinaryOp::Le => {
-                                    if let Some(c) = lc {
-                                        record_len_min(rhs, c, len_min, &mut saved_len_min);
-                                    }
-                                }
-                                BinaryOp::Eq => {
-                                    if let Some(c) = rc {
-                                        record_len_min(lhs, c, len_min, &mut saved_len_min);
-                                    } else if let Some(c) = lc {
-                                        record_len_min(rhs, c, len_min, &mut saved_len_min);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        if rec.op != Opcode::BoundsCheck {
-            continue;
-        }
-        let idx = ValueId(rec.a);
-        let len = ValueId(rec.b);
-        let proven_by_min = upper_bound_of(func, idx)
-            .zip(len_min.get(&len).copied())
-            .is_some_and(|(imax, lmin)| imax < lmin);
-        let proven_by_sem = sem_wiring
-            && crate::semantic::SemanticQuery::with_block_rel(func, sem_vals, Some(&local_rel))
-                .provably_lt_u(idx, len, bb);
-        let proven = guards.contains(&(idx, len))
-            || proven_by_min
-            || proven_by_sem
-            || proven_lt_via_facts(func, idx, len);
-        if proven {
-            func.inst_table.get_mut(v).mark_dead();
-            stats.bounds_checks_eliminated += 1;
-        } else {
-            if assume_dom_bce {
-                if sem_wiring {
-                    local_rel.step_inst(func, sem_vals, v);
-                }
-                if guards.insert((idx, len)) {
-                    added_local_guards.push((idx, len));
-                }
-            }
-            if let Some(ic) = const_u64_of(func, idx) {
-                has_surviving_const_bc = true;
-                record_len_min(len, ic.saturating_add(1), len_min, &mut saved_len_min);
-            }
-        }
-    }
 
-    // Pass 2: Coalesce straight-line ascending constant-index `BoundsCheck(Const(k), len)` runs
-    // on the same `len` with zero intervening side effects (e.g. `chunk[0]..chunk[7]` -> single
-    // `BoundsCheck(7, len)` at the first check's position)!
-    if has_surviving_const_bc {
-        let old_insts = func.blocks[bb.index()].insts.clone();
-        // Run state for active `len`: `(first_pos, first_v, max_k, max_v_list_to_kill)`.
-        let mut active: Option<(usize, ValueId, ValueId, u64, Vec<ValueId>)> = None;
-        let mut coalesces: Vec<(usize, ValueId, u64, Vec<ValueId>)> = Vec::new();
-        let flush = |active: &mut Option<(usize, ValueId, ValueId, u64, Vec<ValueId>)>,
-                     out: &mut Vec<(usize, ValueId, u64, Vec<ValueId>)>| {
-            if let Some((first_pos, first_v, _len, max_k, to_kill)) = active.take()
-                && !to_kill.is_empty()
-            {
-                out.push((first_pos, first_v, max_k, to_kill));
-            }
-        };
-        for (pos, &v) in old_insts.iter().enumerate() {
+    for &bb in &dom.rpo {
+        // Pass 1: Eliminate any BoundsCheck(idx, len) already proven by dominating guards,
+        // `DomRelationTable`, 5D `SemanticVal` ranges, `eq_vars`, `AddUnchecked`, or earlier
+        // block-internal `Assume` / `BoundsCheck` instructions.
+        let mut local_rel = dom_rel
+            .and_then(|dr| dr.entry.get(bb.index()).cloned())
+            .unwrap_or_default();
+        let mut has_surviving_const_bc = false;
+        let bb_insts = func.blocks[bb.index()].insts.clone();
+        for v in bb_insts {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
             }
-            match rec.op {
-                Opcode::BoundsCheck => {
-                    let idx = ValueId(rec.a);
-                    let len = ValueId(rec.b);
-                    if let Some(ic) = const_u64_of(func, idx) {
-                        if let Some((_, _, alen, ref mut max_k, ref mut to_kill)) = active
-                            && alen == len
+            if assume_dom_bce && rec.op == Opcode::Assume {
+                local_rel.step_inst(func, sem_vals, v);
+                continue;
+            }
+            if rec.op != Opcode::BoundsCheck {
+                continue;
+            }
+            let idx = ValueId(rec.a);
+            let len = ValueId(rec.b);
+            let proven = crate::semantic::SemanticQuery::with_block_rel(
+                func,
+                sem_vals,
+                Some(&local_rel),
+            )
+            .provably_lt_u(idx, len, bb);
+            if proven {
+                func.inst_table.get_mut(v).mark_dead();
+                stats.bounds_checks_eliminated += 1;
+            } else {
+                if assume_dom_bce {
+                    local_rel.step_inst(func, sem_vals, v);
+                }
+                if crate::semantic::const_u64_with_vals(func, sem_vals, idx).is_some() {
+                    has_surviving_const_bc = true;
+                }
+            }
+        }
+
+        // Pass 2: Coalesce straight-line ascending constant-index `BoundsCheck(Const(k), len)` runs
+        // on the same `len` with zero intervening side effects (e.g. `chunk[0]..chunk[7]` -> single
+        // `BoundsCheck(7, len)` at the first check's position)!
+        if has_surviving_const_bc {
+            let old_insts = func.blocks[bb.index()].insts.clone();
+            // Run state for active `len`: `(first_pos, first_v, len, max_k, to_kill)`.
+            let mut active: Option<(usize, ValueId, ValueId, u64, Vec<ValueId>)> = None;
+            let mut coalesces: Vec<(usize, ValueId, u64, Vec<ValueId>)> = Vec::new();
+            let flush = |active: &mut Option<(usize, ValueId, ValueId, u64, Vec<ValueId>)>,
+                         out: &mut Vec<(usize, ValueId, u64, Vec<ValueId>)>| {
+                if let Some((first_pos, first_v, _len, max_k, to_kill)) = active.take()
+                    && !to_kill.is_empty()
+                {
+                    out.push((first_pos, first_v, max_k, to_kill));
+                }
+            };
+            for (pos, &v) in old_insts.iter().enumerate() {
+                let rec = func.inst(v);
+                if rec.is_dead() {
+                    continue;
+                }
+                match rec.op {
+                    Opcode::BoundsCheck => {
+                        let idx = ValueId(rec.a);
+                        let len = ValueId(rec.b);
+                        if let Some(ic) = crate::semantic::const_u64_with_vals(func, sem_vals, idx)
                         {
-                            if ic > *max_k {
-                                *max_k = ic;
+                            if let Some((_, _, alen, ref mut max_k, ref mut to_kill)) = active
+                                && alen == len
+                            {
+                                if ic > *max_k {
+                                    *max_k = ic;
+                                }
+                                to_kill.push(v);
+                            } else {
+                                flush(&mut active, &mut coalesces);
+                                active = Some((pos, v, len, ic, Vec::new()));
                             }
-                            to_kill.push(v);
                         } else {
                             flush(&mut active, &mut coalesces);
-                            active = Some((pos, v, len, ic, Vec::new()));
                         }
-                    } else {
+                    }
+                    // Pure/read-only ops that cannot cause observable side effects before a trap.
+                    Opcode::Const
+                    | Opcode::Copy
+                    | Opcode::Cast
+                    | Opcode::UnaryOp
+                    | Opcode::Select
+                    | Opcode::SlotAddr
+                    | Opcode::FieldAddr
+                    | Opcode::IndexAddr
+                    | Opcode::SymbolAddr
+                    | Opcode::SlicePtr
+                    | Opcode::SliceLen
+                    | Opcode::MakeSlice
+                    | Opcode::MakeAggregate
+                    | Opcode::MakeVariant
+                    | Opcode::Field
+                    | Opcode::Discriminant
+                    | Opcode::VariantPayload
+                    | Opcode::PackWords
+                    | Opcode::ExtractWord
+                    | Opcode::Load
+                    | Opcode::VecUnary
+                    | Opcode::VecBinOp
+                    | Opcode::VecOp3
+                    | Opcode::Assume
+                    | Opcode::Escape
+                    | Opcode::StorageLive
+                    | Opcode::StorageDead => {}
+                    Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
+                    _ => {
                         flush(&mut active, &mut coalesces);
                     }
                 }
-                // Pure/read-only ops that cannot cause observable side effects before a trap.
-                Opcode::Const
-                | Opcode::Copy
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::Select
-                | Opcode::SlotAddr
-                | Opcode::FieldAddr
-                | Opcode::IndexAddr
-                | Opcode::SymbolAddr
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::MakeSlice
-                | Opcode::MakeAggregate
-                | Opcode::MakeVariant
-                | Opcode::Field
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::PackWords
-                | Opcode::ExtractWord
-                | Opcode::Load
-                | Opcode::VecUnary
-                | Opcode::VecBinOp
-                | Opcode::VecOp3
-                | Opcode::Assume
-                | Opcode::Escape
-                | Opcode::StorageLive
-                | Opcode::StorageDead => {}
-                Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
-                _ => {
-                    flush(&mut active, &mut coalesces);
-                }
             }
-        }
-        flush(&mut active, &mut coalesces);
+            flush(&mut active, &mut coalesces);
 
-        if !coalesces.is_empty() {
-            let mut insert_before: HashMap<usize, ValueId> = HashMap::default();
-            for (first_pos, first_v, max_k, to_kill) in coalesces {
-                let idx_ty = func.ty(ValueId(func.inst(first_v).a));
-                let cid = func.add_const(ConstData::Scalar(u128::from(max_k)));
-                let k_val = func.alloc_inst(
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                    idx_ty,
-                    ValueFact::Const(max_k),
-                );
-                func.inst_table.get_mut(first_v).a = k_val.0;
-                insert_before.insert(first_pos, k_val);
-                for kv in to_kill {
-                    func.inst_table.get_mut(kv).mark_dead();
-                    stats.bounds_checks_eliminated += 1;
+            if !coalesces.is_empty() {
+                let mut insert_before: HashMap<usize, ValueId> = HashMap::default();
+                for (first_pos, first_v, max_k, to_kill) in coalesces {
+                    let idx_ty = func.ty(ValueId(func.inst(first_v).a));
+                    let cid = func.add_const(ConstData::Scalar(u128::from(max_k)));
+                    let k_val = func.alloc_inst(
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
+                        idx_ty,
+                        ValueFact::Const(max_k),
+                    );
+                    func.inst_table.get_mut(first_v).a = k_val.0;
+                    insert_before.insert(first_pos, k_val);
+                    for kv in to_kill {
+                        func.inst_table.get_mut(kv).mark_dead();
+                        stats.bounds_checks_eliminated += 1;
+                    }
                 }
-            }
-            let mut new_insts = Vec::with_capacity(old_insts.len() + insert_before.len());
-            for (pos, v) in old_insts.into_iter().enumerate() {
-                if let Some(kv) = insert_before.remove(&pos) {
-                    new_insts.push(kv);
+                let mut new_insts = Vec::with_capacity(old_insts.len() + insert_before.len());
+                for (pos, v) in old_insts.into_iter().enumerate() {
+                    if let Some(kv) = insert_before.remove(&pos) {
+                        new_insts.push(kv);
+                    }
+                    if !func.inst(v).is_dead() {
+                        new_insts.push(v);
+                    }
                 }
-                if !func.inst(v).is_dead() {
-                    new_insts.push(v);
-                }
-            }
-            func.blocks[bb.index()].insts = new_insts;
-        }
-    }
-
-    // Check if this block ends in a conditional branch on an unsigned scalar integer comparison
-    // and propagate both dynamic `(idx < len)` and constant `len >= K` proofs strictly to the
-    // dominated `then` or `else` child (when `bb` is its sole predecessor).
-    // C2 soundness: NEVER accept signed comparisons or float/vector comparisons!
-    let mut then_lt: Option<(BlockId, (ValueId, ValueId))> = None;
-    let mut else_lt: Option<(BlockId, (ValueId, ValueId))> = None;
-    let mut then_min: Option<(BlockId, ValueId, u64)> = None;
-    let mut else_min: Option<(BlockId, ValueId, u64)> = None;
-    if let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = &func.blocks[bb.index()].term
-    {
-        let crec = func.inst(*cond);
-        if !crec.is_dead() && crec.op == Opcode::BinOp && !crec.is_signed() {
-            let lhs = ValueId(crec.a);
-            let rhs = ValueId(crec.b);
-            let lhs_ty = func.ty(lhs);
-            let rhs_ty = func.ty(rhs);
-            if func.vec_width_bits(lhs_ty).is_none()
-                && func.vec_width_bits(rhs_ty).is_none()
-                && func.scalar_int_info(lhs_ty).is_some()
-                && func.scalar_int_info(rhs_ty).is_some()
-            {
-                let lc = const_u64_of(func, lhs);
-                let rc = const_u64_of(func, rhs);
-                match decode_binop(crec.aux) {
-                    BinaryOp::Lt => {
-                        then_lt = Some((then_target.block, (lhs, rhs)));
-                        if let Some(c) = lc {
-                            then_min = Some((then_target.block, rhs, c.saturating_add(1)));
-                        }
-                        if let Some(c) = rc {
-                            else_min = Some((else_target.block, lhs, c));
-                        }
-                    }
-                    BinaryOp::Le => {
-                        else_lt = Some((else_target.block, (rhs, lhs)));
-                        if let Some(c) = lc {
-                            then_min = Some((then_target.block, rhs, c));
-                        }
-                        if let Some(c) = rc {
-                            else_min = Some((else_target.block, lhs, c.saturating_add(1)));
-                        }
-                    }
-                    BinaryOp::Gt => {
-                        then_lt = Some((then_target.block, (rhs, lhs)));
-                        if let Some(c) = rc {
-                            then_min = Some((then_target.block, lhs, c.saturating_add(1)));
-                        }
-                        if let Some(c) = lc {
-                            else_min = Some((else_target.block, rhs, c));
-                        }
-                    }
-                    BinaryOp::Ge => {
-                        else_lt = Some((else_target.block, (lhs, rhs)));
-                        if let Some(c) = rc {
-                            then_min = Some((then_target.block, lhs, c));
-                        }
-                        if let Some(c) = lc {
-                            else_min = Some((else_target.block, rhs, c.saturating_add(1)));
-                        }
-                    }
-                    BinaryOp::Eq => {
-                        if let Some(c) = rc {
-                            then_min = Some((then_target.block, lhs, c));
-                        } else if let Some(c) = lc {
-                            then_min = Some((then_target.block, rhs, c));
-                        }
-                    }
-                    BinaryOp::Ne => {
-                        if let Some(c) = rc {
-                            else_min = Some((else_target.block, lhs, c));
-                        } else if let Some(c) = lc {
-                            else_min = Some((else_target.block, rhs, c));
-                        }
-                    }
-                    _ => {}
-                }
+                func.blocks[bb.index()].insts = new_insts;
             }
         }
     }
-
-    let children = dom.children[bb.index()].clone();
-    for child in children {
-        let single_pred = preds[child.index()].len() == 1;
-        let mut added_lt = None;
-        let mut child_saved_min: Option<(ValueId, Option<u64>)> = None;
-        if single_pred {
-            if let Some((tbb, pair)) = then_lt
-                && child == tbb
-                && guards.insert(pair)
-            {
-                added_lt = Some(pair);
-            } else if let Some((ebb, pair)) = else_lt
-                && child == ebb
-                && guards.insert(pair)
-            {
-                added_lt = Some(pair);
-            }
-            let min_opt = if let Some((tbb, len, k)) = then_min
-                && child == tbb
-            {
-                Some((len, k))
-            } else if let Some((ebb, len, k)) = else_min
-                && child == ebb
-            {
-                Some((len, k))
-            } else {
-                None
-            };
-            if let Some((len, k)) = min_opt {
-                let prev = len_min.get(&len).copied();
-                if prev.is_none_or(|p| k > p) {
-                    child_saved_min = Some((len, prev));
-                    len_min.insert(len, k);
-                }
-            }
-        }
-        bce_dfs(
-            func, dom, preds, child, guards, len_min, sem_vals, dom_rel, sem_wiring, stats,
-        );
-        if let Some(pair) = added_lt {
-            guards.remove(&pair);
-        }
-        if let Some((len, prev)) = child_saved_min {
-            if let Some(p) = prev {
-                len_min.insert(len, p);
-            } else {
-                len_min.remove(&len);
-            }
-        }
-    }
-
-    for pair in added_local_guards {
-        guards.remove(&pair);
-    }
-    for (len, prev) in saved_len_min.into_iter().rev() {
-        if let Some(p) = prev {
-            len_min.insert(len, p);
-        } else {
-            len_min.remove(&len);
-        }
-    }
-}
-
-pub(super) fn proven_lt_via_facts(func: &Function, idx: ValueId, len: ValueId) -> bool {
-    let idx_max = match func.fact(idx) {
-        ValueFact::Const(c) => Some(c),
-        ValueFact::UnsignedRange { max, .. } => Some(max),
-        _ => None,
-    };
-    let len_min = match func.fact(len) {
-        ValueFact::Const(c) => Some(c),
-        ValueFact::UnsignedRange { min, .. } => Some(min),
-        _ => None,
-    };
-    matches!((idx_max, len_min), (Some(imax), Some(lmin)) if imax < lmin)
 }
 
 /// Alias-Domain LICM:
@@ -780,13 +467,14 @@ pub(super) fn run_alias_licm(
                         !may_trap_pure || header_safe
                     } else if rec.op == Opcode::Load
                         && (header_safe
-                            || load_is_proven_deref_safe(
-                                func,
-                                lb,
-                                v,
-                                sem_vals,
-                                loop_is_read_only,
-                            )
+                            || crate::semantic::SemanticQuery::new(func, sem_vals, None)
+                                .is_speculatable_load(
+                                    lb,
+                                    v,
+                                    crate::semantic::SpecLoadMode::ReadOnlyLoop {
+                                        loop_is_read_only,
+                                    },
+                                )
                             || ((loop_is_read_only || rec.alias.is_frozen_or_const())
                                 && load_dom_deref(func, v)))
                     {

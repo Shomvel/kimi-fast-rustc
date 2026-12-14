@@ -1443,18 +1443,48 @@ fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
     );
 
     // Unified speculative load safety gate.
-    assert!(q.is_race_free_speculatable_load(bb0, ld_frozen, &[]));
-    assert!(q.is_race_free_speculatable_load(bb0, ld_slot, &[]));
+    assert!(q.is_speculatable_load(
+        bb0,
+        ld_frozen,
+        kfrc_cfg_opt::semantic::SpecLoadMode::BranchSelect {
+            live_slots_in_arm: &[],
+        },
+    ));
+    assert!(q.is_speculatable_load(
+        bb0,
+        ld_slot,
+        kfrc_cfg_opt::semantic::SpecLoadMode::BranchSelect {
+            live_slots_in_arm: &[],
+        },
+    ));
     assert!(
-        !q.is_race_free_speculatable_load(bb0, ld_slot, &[s0]),
+        !q.is_speculatable_load(
+            bb0,
+            ld_slot,
+            kfrc_cfg_opt::semantic::SpecLoadMode::BranchSelect {
+                live_slots_in_arm: &[s0],
+            },
+        ),
         "slot with StorageLive in arm must NOT be speculated"
     );
     assert!(
-        !q.is_race_free_speculatable_load(bb0, ld_shared, &[]),
+        !q.is_speculatable_load(
+            bb0,
+            ld_shared,
+            kfrc_cfg_opt::semantic::SpecLoadMode::BranchSelect {
+                live_slots_in_arm: &[],
+            },
+        ),
         "SHARED_UNKNOWN (!Freeze) load must NOT be speculated"
     );
     assert!(
-        !q.is_race_free_speculatable_load(bb_cold, ld_cold, &[]),
+        !q.is_speculatable_load(
+            bb_cold,
+            ld_cold,
+            kfrc_cfg_opt::semantic::SpecLoadMode::BranchSelect {
+                live_slots_in_arm: &[],
+            },
+        ),
         "cold/infrequent block load must NOT be speculated"
     );
 
@@ -1549,7 +1579,13 @@ fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
         "SOUNDNESS: Eq(i8, Const(u64::MAX as -1i8)) must NOT falsely fold to false"
     );
     assert!(
-        !q2.is_licm_speculatable_load(b0, ld_cell, true),
+        !q2.is_speculatable_load(
+            b0,
+            ld_cell,
+            kfrc_cfg_opt::semantic::SpecLoadMode::ReadOnlyLoop {
+                loop_is_read_only: true,
+            },
+        ),
         "SOUNDNESS: escaped UnsafeCell slot must NEVER be speculatively hoisted even in read-only loop"
     );
 }

@@ -1,7 +1,7 @@
 //! Shared internal utilities for `kfrc-cfg-opt` passes (single source of truth).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{TyId, TypeOracle, TypeShape};
+use kfrc_body::TypeOracle;
 use kfrc_cfg_ir::ir::{BlockId, ConstData, DomTree, Function, Opcode, ValueFact, ValueId};
 
 /// Extract a compile-time `u64` scalar constant from `v` (up to 8 bytes wide).
@@ -33,24 +33,6 @@ pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
         return Some(c as u64);
     }
     None
-}
-
-/// True if `ty` is a thin (`<= 8` byte) Rust type statically guaranteed non-null
-/// (`&T`, `&mut T`, `NonNull<T>`, `Box<T>`, `NonZero*`).
-pub(crate) fn is_thin_non_null_type(func: &Function, ty: TyId) -> bool {
-    if !func.types.size_align(ty).is_some_and(|sa| sa.size <= 8) {
-        return false;
-    }
-    match func.types.shape(ty) {
-        TypeShape::Reference { .. } => true,
-        TypeShape::Adt { name } => {
-            name.starts_with("core::ptr::non_null::NonNull<")
-                || name.starts_with("alloc::boxed::Box<")
-                || name.starts_with("core::num::nonzero::NonZero<")
-                || name.starts_with("core::num::NonZero")
-        }
-        _ => false,
-    }
 }
 
 /// Collect all blocks belonging to the natural loop rooted at `header` from `back_preds`.
