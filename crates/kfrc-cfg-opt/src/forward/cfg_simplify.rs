@@ -923,13 +923,17 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
         Pure(ValueId, InstRec, TyId, ValueFact),
     }
 
+    let allow_spec_load = !kfrc_cfg_ir::PassEnv::get().is_disabled("deref_speculative_load");
+
     // Helper: if `target` is a direct join or a single-pred trampoline `Goto(join)` containing
-    // only `Const`, `Copy`, and at most 2 pure non-trapping single-reg scalar insts (e.g.
-    // `max(0, end - ptr)` or `if c { a + 1 } else { a }`), return `(join_block, resolved_args, arm_insts)`.
+    // only `Const`, `Copy`, at most 4 pure non-trapping single-reg scalar insts, and (optionally)
+    // at most 1 provably non-faulting, race-free scalar `Load` (`deref_args` / unescaped local
+    // slot), return `(join_block, resolved_args, arm_insts)`.
     fn resolve_arm(
         func: &Function,
         preds: &[Vec<BlockId>],
         target: JumpTarget,
+        allow_spec_load: bool,
     ) -> Option<(BlockId, Vec<ValueId>, Vec<ArmInst>)> {
         let bb = target.block;
         let block = &func.blocks[bb.index()];
@@ -940,7 +944,9 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
         {
             let mut arm_insts: Vec<ArmInst> = Vec::new();
             let mut copy_map: HashMap<ValueId, ValueId> = HashMap::default();
+            let mut live_slots: Vec<kfrc_cfg_ir::ir::SlotId> = Vec::new();
             let mut pure_count = 0usize;
+            let mut load_count = 0usize;
             for &v in &block.insts {
                 let rec = func.inst(v);
                 if rec.is_dead() {
@@ -958,10 +964,99 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                         }
                         copy_map.insert(v, src);
                     }
-                    Opcode::Assume
-                    | Opcode::StorageLive
-                    | Opcode::StorageDead
-                    | Opcode::Escape => {}
+                    Opcode::StorageLive => {
+                        live_slots.push(kfrc_cfg_ir::ir::SlotId(rec.aux));
+                    }
+                    Opcode::Assume | Opcode::StorageDead | Opcode::Escape => {}
+                    Opcode::Load => {
+                        if !allow_spec_load
+                            || block.infrequent()
+                            || load_count >= 1
+                            || pure_count >= 4
+                        {
+                            return None;
+                        }
+                        let ty = func.ty(v);
+                        if !is_single_reg_scalar_or_ptr(func, ty) {
+                            return None;
+                        }
+                        let size = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, ty));
+                        if !matches!(size, 1 | 2 | 4 | 8) {
+                            return None;
+                        }
+                        let mut cur = ValueId(rec.a);
+                        let mut off = u64::from(rec.aux);
+                        let mut spec_ok = false;
+                        for _ in 0..8 {
+                            if !cur.is_valid() || cur.index() >= func.num_insts() {
+                                break;
+                            }
+                            let pr = func.inst(cur);
+                            match pr.op {
+                                Opcode::Copy => cur = ValueId(pr.a),
+                                Opcode::Cast
+                                    if matches!(
+                                        decode_cast(pr.aux),
+                                        CastKind::PtrToPtr | CastKind::Transmute
+                                    ) =>
+                                {
+                                    cur = ValueId(pr.a);
+                                }
+                                Opcode::FieldAddr => {
+                                    let Some(next_off) = off.checked_add(u64::from(pr.aux)) else {
+                                        break;
+                                    };
+                                    off = next_off;
+                                    cur = ValueId(pr.a);
+                                }
+                                Opcode::SlotAddr => {
+                                    let sid = kfrc_cfg_ir::ir::SlotId(pr.aux);
+                                    if sid.index() < func.slots.len()
+                                        && !live_slots.contains(&sid)
+                                        && off.checked_add(size).is_some_and(|end| {
+                                            end <= u64::from(func.slots[sid.index()].size)
+                                        })
+                                        && (rec.alias.is_frozen_or_const()
+                                            || !func.slots[sid.index()]
+                                                .alias
+                                                .is_escaped(block.escape_out))
+                                    {
+                                        spec_ok = true;
+                                    }
+                                    break;
+                                }
+                                Opcode::Param => {
+                                    let pi = pr.aux as usize;
+                                    let deref_bytes =
+                                        func.deref_args.get(pi).copied().unwrap_or(0);
+                                    let race_free = rec.alias.is_frozen_or_const()
+                                        || (pi < 63
+                                            && ((func.protected_unique_mask
+                                                | func.protected_frozen_mask)
+                                                & (1u64 << pi))
+                                                != 0);
+                                    if race_free
+                                        && off
+                                            .checked_add(size)
+                                            .is_some_and(|end| end <= u64::from(deref_bytes))
+                                    {
+                                        spec_ok = true;
+                                    }
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !spec_ok {
+                            return None;
+                        }
+                        let mut mrec = rec;
+                        let vx = ValueId(mrec.a);
+                        mrec.a = copy_map.get(&vx).copied().unwrap_or(vx).0;
+                        load_count += 1;
+                        pure_count += 1;
+                        arm_insts.push(ArmInst::Pure(v, mrec, ty, func.fact(v)));
+                    }
                     Opcode::BinOp
                     | Opcode::UnaryOp
                     | Opcode::Cast
@@ -1066,10 +1161,14 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 continue;
             }
         }
-        let Some((t_join, t_args, t_insts)) = resolve_arm(func, &preds, then_t) else {
+        let Some((t_join, t_args, t_insts)) =
+            resolve_arm(func, &preds, then_t, allow_spec_load)
+        else {
             continue;
         };
-        let Some((e_join, e_args, e_insts)) = resolve_arm(func, &preds, else_t) else {
+        let Some((e_join, e_args, e_insts)) =
+            resolve_arm(func, &preds, else_t, allow_spec_load)
+        else {
             continue;
         };
         if t_join != e_join || t_args.len() != e_args.len() || t_join == bb {
@@ -1122,7 +1221,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                         map.get(&vx).copied().unwrap_or(vx).0
                     };
                     match rec.op {
-                        Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr => {
+                        Opcode::UnaryOp | Opcode::Cast | Opcode::FieldAddr | Opcode::Load => {
                             rec.a = rm(rec.a, &remapped);
                         }
                         Opcode::BinOp | Opcode::IndexAddr => {

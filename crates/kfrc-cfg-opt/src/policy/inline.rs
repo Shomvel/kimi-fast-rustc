@@ -799,13 +799,22 @@ impl InlinePolicy {
         }
 
         // Caller hard cap using `projected_insts` (eliminates prefix blind-spot!)
+        let sole_monotonic = !inline_cfg.is_disabled("sole_inline_monotonic");
         let caller_hard_cap = if is_micro_reader {
             if in_loop || caller_has_tf { 6000 } else { 5200 }
         } else if caller_has_tf && is_tiny_leaf {
             4800
         } else if is_sole {
             if in_loop {
-                if caller_has_tf { 2800 } else { 1200 }
+                if caller_has_tf || (sole_monotonic && is_always_inline) {
+                    2800
+                } else if sole_monotonic {
+                    1600
+                } else {
+                    1200
+                }
+            } else if sole_monotonic && is_free_site {
+                if caller_has_tf { 2400 } else { 1200 }
             } else {
                 900
             }
@@ -976,24 +985,7 @@ impl InlinePolicy {
             );
         let devirt_bonus: f64 = if has_devirt { 120.0 } else { 0.0 };
 
-        let mut benefit: f64 = if is_sole {
-            let pressure = (ctx.caller_has_wide_switch || merged_insts > 250)
-                && (effective_cold_cost >= 12
-                    || summary.calls_external
-                    || pressured_slots >= 3
-                    || summary.slot_bytes >= 256);
-            let sole_base =
-                if !in_loop && (in_rare_arm || (is_drop_glue && summary.live_insts > 14)) {
-                    32.0
-                } else if pressure {
-                    if in_loop { 80.0 } else { 60.0 }
-                } else if in_loop {
-                    260.0
-                } else {
-                    180.0
-                };
-            sole_base + (savings as f64) + devirt_bonus
-        } else if in_loop {
+        let non_sole_benefit: f64 = if in_loop {
             let tf_hint_simd_bonus = if caller_has_tf
                 && is_hint_inline
                 && !summary.has_loops
@@ -1031,6 +1023,37 @@ impl InlinePolicy {
                 }
                 + devirt_bonus
                 + if is_always_inline { 20.0 } else if is_hint_inline { 12.0 } else { 0.0 }
+        };
+
+        let mut benefit: f64 = if is_sole {
+            let pressure = (ctx.caller_has_wide_switch || merged_insts > 250)
+                && (effective_cold_cost >= 12
+                    || summary.calls_external
+                    || pressured_slots >= 3
+                    || summary.slot_bytes >= 256);
+            let is_rare_or_drop = !in_loop && (in_rare_arm || (is_drop_glue && summary.live_insts > 14));
+            let sole_base = if is_rare_or_drop {
+                32.0
+            } else if pressure {
+                if in_loop { 80.0 } else { 60.0 }
+            } else if in_loop {
+                260.0
+            } else {
+                180.0
+            };
+            let sole_benefit = sole_base + (savings as f64) + devirt_bonus;
+            // Monotonicity invariant (`sole_inline_monotonic`): being the sole call site of an
+            // internal callee (zero code duplication, out-of-line body deleted by GlobalDCE) must
+            // never receive lower inlining benefit than the identical call site would receive if
+            // the callee had multiple callers (e.g. when IPCP already devirtualized an indirect
+            // call inside a hot-loop sole callee, erasing `devirt_bonus` under `pressure`).
+            if sole_monotonic && !is_rare_or_drop {
+                sole_benefit.max(non_sole_benefit)
+            } else {
+                sole_benefit
+            }
+        } else {
+            non_sole_benefit
         };
 
         // One call and return retire on every invocation. ABI argument moves

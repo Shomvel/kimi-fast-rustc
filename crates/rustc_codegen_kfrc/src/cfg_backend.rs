@@ -81,6 +81,7 @@ struct AsyncCfgJob {
     all_data: HashMap<String, kfrc_body::DataObject>,
     data_order: Vec<String>,
     inmem_plan: inmem_lto::InMemCratePlan,
+    cgu_reinternalized_count: usize,
 }
 
 pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
@@ -199,6 +200,15 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let mut all_data: HashMap<String, kfrc_body::DataObject> = HashMap::default();
     let mut data_order: Vec<String> = Vec::new();
 
+    let enable_cgu_reinternalize =
+        optimize && !kfrc_cfg::PassEnv::get().is_disabled("cgu_reinternalize");
+    let is_compiler_builtins = tcx.is_compiler_builtins(rustc_span::def_id::LOCAL_CRATE);
+    let crate_types_list = tcx.crate_types();
+    let is_pure_exe = crate_types_list.len() == 1
+        && crate_types_list[0] == CrateType::Executable
+        && !tcx.sess.opts.cg.prefer_dynamic;
+    let mut cgu_reinternalized_count = 0usize;
+
     for cgu in partition.codegen_units {
         let cgu_name = cgu.name().to_string();
         if cgu.is_primary() {
@@ -214,47 +224,84 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
             match item {
                 MonoItem::Fn(instance) => {
                     let symbol = tcx.symbol_name(instance).name.to_string();
-                    let binding = match data.linkage {
-                        rustc_hir::attrs::Linkage::Internal => {
-                            internal_symbols.insert(symbol.clone());
-                            SymbolBinding::Local
-                        }
-                        rustc_hir::attrs::Linkage::LinkOnceODR
-                        | rustc_hir::attrs::Linkage::LinkOnceAny => {
-                            // LLVM LangRef (`GlobalDCE`): `linkonce_odr` / `linkonce` generics
-                            // are discardable when unreferenced from exported/WeakODR/data roots!
-                            discardable_symbols.insert(symbol.clone());
-                            SymbolBinding::Weak {
-                                hidden: data.visibility == Visibility::Hidden,
-                            }
-                        }
-                        rustc_hir::attrs::Linkage::WeakODR
-                        | rustc_hir::attrs::Linkage::WeakAny => {
-                            root_symbols.insert(symbol.clone());
-                            SymbolBinding::Weak {
-                                hidden: data.visibility == Visibility::Hidden,
-                            }
-                        }
-                        _ => {
-                            root_symbols.insert(symbol.clone());
-                            SymbolBinding::Global {
-                                hidden: data.visibility == Visibility::Hidden,
-                            }
-                        }
-                    };
-
                     if seen_symbols.insert(symbol.clone()) {
-                        all_fns.push((symbol.clone(), binding));
-                        if let Some(adapter) = entry_plan.as_ref().and_then(|plan| {
+                        let adapter_opt = entry_plan.as_ref().and_then(|plan| {
                             rustc_middle::ty::print::with_no_trimmed_paths!(
                                 plan.compile(tcx, instance)
                             )
-                        }) {
+                        });
+                        let shape_alias_opt = if adapter_opt.is_none() {
+                            crate::dod_bridge::probe_shape_alias(tcx, &symbol)
+                        } else {
+                            None
+                        };
+                        let fn_attrs = if adapter_opt.is_none() && shape_alias_opt.is_none() {
+                            Some(tcx.codegen_fn_attrs(instance.def_id()))
+                        } else {
+                            None
+                        };
+                        // Wave 9A (`cgu_reinternalize`): Under `-Ccodegen-units=16`, rustc promotes
+                        // crate-private cross-CGU functions from `Linkage::Internal` to
+                        // `Linkage::External + Visibility::Hidden`. Because `kfrc` merges all CGUs
+                        // into a unified pipeline (and automatically promotes cross-shard `Local`
+                        // refs to `Weak { hidden: true }` only when emitting >1 ELF shard), restore
+                        // crate-private functions back to `internal_symbols` + `SymbolBinding::Local`
+                        // to unlock GlobalDCE, `WideMultiRegReturn`, `ColdPreserveMost`,
+                        // `sole_call_site` inlining, IPCP, and `argfacts`.
+                        let cgu_reinternalize = enable_cgu_reinternalize
+                            && !is_compiler_builtins
+                            && data.linkage == rustc_hir::attrs::Linkage::External
+                            && data.visibility == Visibility::Hidden
+                            && entry_symbol.as_deref() != Some(symbol.as_str())
+                            && fn_attrs.is_some_and(inmem_lto::is_rust_private_attrs)
+                            && tcx.lang_items().from_def_id(instance.def_id()).is_none()
+                            && (is_pure_exe
+                                || (matches!(
+                                    instance.def,
+                                    rustc_middle::ty::InstanceKind::Item(_)
+                                ) && instance.def_id().is_local()
+                                    && instance.args.is_empty()
+                                    && !tcx.is_reachable_non_generic(instance.def_id())));
+                        let binding = if cgu_reinternalize {
+                            internal_symbols.insert(symbol.clone());
+                            cgu_reinternalized_count += 1;
+                            SymbolBinding::Local
+                        } else {
+                            match data.linkage {
+                                rustc_hir::attrs::Linkage::Internal => {
+                                    internal_symbols.insert(symbol.clone());
+                                    SymbolBinding::Local
+                                }
+                                rustc_hir::attrs::Linkage::LinkOnceODR
+                                | rustc_hir::attrs::Linkage::LinkOnceAny => {
+                                    // LLVM LangRef (`GlobalDCE`): `linkonce_odr` / `linkonce` generics
+                                    // are discardable when unreferenced from exported/WeakODR/data roots!
+                                    discardable_symbols.insert(symbol.clone());
+                                    SymbolBinding::Weak {
+                                        hidden: data.visibility == Visibility::Hidden,
+                                    }
+                                }
+                                rustc_hir::attrs::Linkage::WeakODR
+                                | rustc_hir::attrs::Linkage::WeakAny => {
+                                    root_symbols.insert(symbol.clone());
+                                    SymbolBinding::Weak {
+                                        hidden: data.visibility == Visibility::Hidden,
+                                    }
+                                }
+                                _ => {
+                                    root_symbols.insert(symbol.clone());
+                                    SymbolBinding::Global {
+                                        hidden: data.visibility == Visibility::Hidden,
+                                    }
+                                }
+                            }
+                        };
+
+                        all_fns.push((symbol.clone(), binding));
+                        if let Some(adapter) = adapter_opt {
                             root_symbols.insert(symbol.clone());
                             adapters.insert(symbol, adapter);
-                        } else if let Some(shape_alias) =
-                            crate::dod_bridge::probe_shape_alias(tcx, &symbol)
-                        {
+                        } else if let Some(shape_alias) = shape_alias_opt {
                             // Backend v3 M1 (Pillar 4 / S7): Pre-conversion ShapeErasure
                             // bypasses MIR->Body->S-IR->L-IR->x64 completely via a 5B tail-jmp
                             // thunk (preserving distinct function-pointer identity and keeping
@@ -265,7 +312,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                             );
                             adapters.insert(symbol, (thunk, Vec::new()));
                         } else {
-                            let fn_attrs = tcx.codegen_fn_attrs(instance.def_id());
+                            let fn_attrs = fn_attrs.unwrap();
                             if entry_symbol.as_deref() != Some(symbol.as_str())
                                 && inmem_lto::is_rust_private_attrs(fn_attrs)
                             {
@@ -511,6 +558,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         all_data,
         data_order,
         inmem_plan,
+        cgu_reinternalized_count,
     };
 
     let modules = {
@@ -584,6 +632,7 @@ fn finish_cfg_codegen(
         mut all_data,
         mut data_order,
         inmem_plan,
+        cgu_reinternalized_count,
     } = job;
 
     // Conservatively treat symbols referenced in data relocations as address-taken.
@@ -701,6 +750,14 @@ fn finish_cfg_codegen(
                     asm_symbols.insert(target.clone());
                     address_taken.insert(target.clone());
                     rust_private_symbols.remove(target);
+                    if internal_symbols.remove(target) {
+                        root_symbols.insert(target.clone());
+                        for (sym, bind) in &mut all_fns {
+                            if sym == target && *bind == SymbolBinding::Local {
+                                *bind = SymbolBinding::Global { hidden: true };
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1262,7 +1319,7 @@ fn finish_cfg_codegen(
             _ => String::new(),
         };
         eprintln!(
-            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} inlined={total_inlined} shape_eq={shape_dedup} text={emitted_text_bytes}B{xcrate_tag} | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
+            "kfrc-cfg {crate_name} ({threads}T): fns={emitted_fn_count} omitted={omitted_internal} reintern={cgu_reinternalized_count} inlined={total_inlined} shape_eq={shape_dedup} text={emitted_text_bytes}B{xcrate_tag} | collect={:.1}ms extract={:.1}ms build={:.1}ms opt+cg={:.1}ms obj={:.1}ms TOTAL={:.1}ms",
             ms(t0, tc),
             ms(tc, te),
             ms(te, tb),
