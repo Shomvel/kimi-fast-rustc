@@ -693,8 +693,18 @@ impl<'a> SemanticQuery<'a> {
     }
 
     /// True if unsigned `v >= k` is provable at `at_block` via 5D facts, `u_ge_const`,
-    /// `not_eq_consts(v, 0)`, or dominating `known_cmps`.
+    /// `not_eq_consts(v, 0)`, dominating `known_cmps`, or unsigned `Sub(a, C)` chains.
     pub fn proves_u_ge_const(&self, v: ValueId, k: u64, at_block: Option<BlockId>) -> bool {
+        self.proves_u_ge_const_depth(v, k, at_block, 6)
+    }
+
+    fn proves_u_ge_const_depth(
+        &self,
+        v: ValueId,
+        k: u64,
+        at_block: Option<BlockId>,
+        depth: u8,
+    ) -> bool {
         if k == 0 {
             return true;
         }
@@ -738,6 +748,47 @@ impl<'a> SemanticQuery<'a> {
                         _ => {}
                     }
                 }
+            }
+        }
+        if depth > 0
+            && !kfrc_cfg_ir::PassEnv::get().is_disabled("sub_const_dom_range")
+            && v.is_valid()
+            && v.index() < self.func.num_insts()
+        {
+            let rec = self.func.inst(v);
+            match rec.op {
+                Opcode::Copy => {
+                    return self.proves_u_ge_const_depth(ValueId(rec.a), k, at_block, depth - 1);
+                }
+                Opcode::BinOp
+                    if !rec.is_signed()
+                        && matches!(
+                            decode_binop(rec.aux),
+                            BinaryOp::Sub | BinaryOp::SubUnchecked
+                        ) =>
+                {
+                    if let Some((bits, false)) = self.func.scalar_int_info(self.func.ty(v))
+                        && let Some(c) = const_u64_with_vals(self.func, self.vals, ValueId(rec.b))
+                        && let Some(need) = k.checked_add(c)
+                    {
+                        let type_max = if bits >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << bits) - 1
+                        };
+                        if need <= type_max
+                            && self.proves_u_ge_const_depth(
+                                ValueId(rec.a),
+                                need,
+                                at_block,
+                                depth - 1,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         false
@@ -950,6 +1001,42 @@ impl<'a> SemanticQuery<'a> {
                     && let Some(res) = cmp_implies(BinaryOp::Le, swapped)
                 {
                     return Some(res);
+                }
+            }
+            // 2b. Unsigned lower-bound propagation (including through `Sub(x, C)` chains).
+            if !kfrc_cfg_ir::PassEnv::get().is_disabled("sub_const_dom_range")
+                && self
+                    .func
+                    .scalar_int_info(self.func.ty(lhs))
+                    .is_some_and(|(_, s)| !s)
+            {
+                if let Some(d) = b_const {
+                    if d < u64::MAX
+                        && self.proves_u_ge_const(lhs, d + 1, at_block)
+                        && let Some(res) = cmp_implies(BinaryOp::Gt, op)
+                    {
+                        return Some(res);
+                    }
+                    if d > 0
+                        && self.proves_u_ge_const(lhs, d, at_block)
+                        && let Some(res) = cmp_implies(BinaryOp::Ge, op)
+                    {
+                        return Some(res);
+                    }
+                } else if let Some(d) = a_const {
+                    let swapped = swap_cmp_op(op);
+                    if d < u64::MAX
+                        && self.proves_u_ge_const(rhs, d + 1, at_block)
+                        && let Some(res) = cmp_implies(BinaryOp::Gt, swapped)
+                    {
+                        return Some(res);
+                    }
+                    if d > 0
+                        && self.proves_u_ge_const(rhs, d, at_block)
+                        && let Some(res) = cmp_implies(BinaryOp::Ge, swapped)
+                    {
+                        return Some(res);
+                    }
                 }
             }
         }
