@@ -149,7 +149,22 @@ pub fn optimize_loops_and_heap_with_semantic(
     // `i - 1 < n` checks (both `Opcode::BoundsCheck` and real rustc MIR `Branch` checks)
     // vanish while the header guard is still intact, unlocking cleaner rotation and VPlan!
     if !env.is_disabled("bce") {
-        if scev::run_scev_bce(func, &dom, &mut stats) {
+        let sem_snap = if sem_wiring
+            && !env.is_disabled("lattice")
+            && !env.is_disabled("scev_semantic_bounds")
+        {
+            opt_cache
+                .as_deref_mut()
+                .map(|c| c.semantic(func, true).clone())
+        } else if sem_wiring && !env.is_disabled("lattice") {
+            opt_cache
+                .as_deref()
+                .and_then(|c| c.semantic_if_fresh(func))
+                .cloned()
+        } else {
+            None
+        };
+        if scev::run_scev_bce(func, &dom, sem_snap.as_ref(), &mut stats) {
             func.analyze_cfg_and_escapes();
             func.recompute_uses();
             func.bump_cfg_epoch();
@@ -181,17 +196,25 @@ pub fn optimize_loops_and_heap_with_semantic(
         dom_dirty = false;
     }
     if !env.is_disabled("bce") {
+        let sem_snap = if flags.has(FuncFlags::HAS_BOUNDS_CHECK)
+            && sem_wiring
+            && !env.is_disabled("lattice")
+        {
+            opt_cache
+                .as_deref_mut()
+                .map(|c| c.semantic(func, true).clone())
+        } else if sem_wiring && !env.is_disabled("lattice") {
+            opt_cache
+                .as_deref()
+                .and_then(|c| c.semantic_if_fresh(func))
+                .cloned()
+        } else {
+            None
+        };
         if flags.has(FuncFlags::HAS_BOUNDS_CHECK) {
-            let sem_snap = if sem_wiring && !env.is_disabled("lattice") {
-                opt_cache
-                    .as_deref_mut()
-                    .map(|c| c.semantic(func, true).clone())
-            } else {
-                None
-            };
             run_semantic_bce(func, &dom, sem_snap.as_ref(), &mut stats);
         }
-        if scev::run_scev_bce(func, &dom, &mut stats) {
+        if scev::run_scev_bce(func, &dom, sem_snap.as_ref(), &mut stats) {
             func.analyze_cfg_and_escapes();
             func.recompute_uses();
             func.bump_cfg_epoch();

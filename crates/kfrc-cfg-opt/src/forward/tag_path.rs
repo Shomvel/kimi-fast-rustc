@@ -251,19 +251,39 @@ pub(super) fn bypass(
 // Once separated, ordinary variant threading can sink the payload.
 pub(super) fn split_retest(f: &mut Function, join: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     let b = &f.blocks[join.index()];
-    let Terminator::Switch {
-        discriminant,
-        ref cases,
-        otherwise,
-    } = b.term
-    else {
-        return None;
+    let (discriminant, key, check, exit, is_branch) = match b.term {
+        Terminator::Switch {
+            discriminant,
+            ref cases,
+            otherwise,
+        } => {
+            let &[(key, taken)] = cases.as_slice() else {
+                return None;
+            };
+            (discriminant, key, taken.block, otherwise.block, false)
+        }
+        Terminator::Branch {
+            cond: join_cond,
+            then_target,
+            else_target,
+        } if !kfrc_cfg_ir::PassEnv::get().is_disabled("split_retest_branch") => {
+            let t = then_target.block;
+            let e = else_target.block;
+            if t == e {
+                return None;
+            }
+            // Either `then` is the intermediate payload check (`cond != 0`, key = 1) or
+            // `else` is the intermediate payload check (`cond == 0`, key = 0).
+            if preds[t.index()] == [join] && preds[e.index()].contains(&t) {
+                (join_cond, 1u64, t, e, true)
+            } else if preds[e.index()] == [join] && preds[t.index()].contains(&e) {
+                (join_cond, 0u64, e, t, true)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
     };
-    let &[(key, taken)] = cases.as_slice() else {
-        return None;
-    };
-    let check = taken.block;
-    let exit = otherwise.block;
     if [join, BlockId(0)].contains(&check)
         || [join, check, BlockId(0)].contains(&exit)
         || preds[check.index()] != [join]
@@ -282,27 +302,32 @@ pub(super) fn split_retest(f: &mut Function, join: BlockId, preds: &[Vec<BlockId
         return None;
     };
     let idx = b.params.iter().position(|&v| v == cond)?;
-    let (bits, signed) = f.scalar_int_info(f.ty(cond))?;
-    if !(1..=64).contains(&bits) || key > u64::MAX >> (64 - bits) {
-        return None;
-    }
-    if discriminant != cond {
-        let d = f.inst(discriminant);
-        let (width, _) = f.scalar_int_info(f.ty(discriminant))?;
-        if d.op != Opcode::Cast
-            || decode_cast(d.aux) != CastKind::IntToInt
-            || d.a != cond.0
-            || signed
-            || bits > width
-            || width > 64
-        {
+    let is_bool_direct =
+        is_branch && discriminant == cond && matches!(f.types.shape(f.ty(cond)), TypeShape::Bool);
+    if !is_bool_direct {
+        let (bits, signed) = f.scalar_int_info(f.ty(cond))?;
+        if !(1..=64).contains(&bits) || key > u64::MAX >> (64 - bits) {
             return None;
+        }
+        if discriminant != cond {
+            let d = f.inst(discriminant);
+            let (width, _) = f.scalar_int_info(f.ty(discriminant))?;
+            if d.op != Opcode::Cast
+                || decode_cast(d.aux) != CastKind::IntToInt
+                || d.a != cond.0
+                || signed
+                || bits > width
+                || width > 64
+            {
+                return None;
+            }
         }
     }
 
-    // Matching zero decides truth on either edge. For any other key,
+    // For `Terminator::Branch`, truth (`!= 0` vs `== 0`) is already decided on both edges.
+    // For `Terminator::Switch`, matching zero decides truth on either edge; for any other key,
     // also prove the default can only carry zero.
-    if key != 0 {
+    if !is_branch && key != 0 {
         if preds[join.index()].len() > 8 {
             return None;
         }

@@ -418,10 +418,23 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                 f
             );
         }
-        let allow_u = !matches!(shape, TypeShape::Int { signed: true, .. } | TypeShape::Float { .. })
-            && (is_unsigned_valid_range_ty(func, ty, 4)
-                || matches!(shape, TypeShape::PlaceAddress { .. })
-                || matches!(sv, SemanticVal::Known(f) if f.smin >= 0 && f.umax <= i64::MAX as u64));
+        let signed_nonneg_proj = !pass_env.is_disabled("signed_nonneg_fact_proj");
+        let strictly_nonneg = matches!(
+            (func.scalar_int_info(ty), sv),
+            (Some((bits, true)), SemanticVal::Known(f))
+                if (2..=64).contains(&bits)
+                    && f.smin >= 0
+                    && f.smax >= f.smin
+                    && f.umin == f.smin as u64
+                    && f.umax == f.smax as u64
+                    && f.umax <= ((1u64 << (bits - 1)) - 1)
+        );
+        let allow_u = !matches!(shape, TypeShape::Float { .. })
+            && ((!matches!(shape, TypeShape::Int { signed: true, .. })
+                && (is_unsigned_valid_range_ty(func, ty, 4)
+                    || matches!(shape, TypeShape::PlaceAddress { .. })
+                    || matches!(sv, SemanticVal::Known(f) if f.smin >= 0 && f.umax <= i64::MAX as u64)))
+                || (signed_nonneg_proj && strictly_nonneg));
         let fact = sv.to_value_fact(allow_u);
         if fact != ValueFact::Unknown {
             func.facts_mut()[i] = fact;
@@ -943,13 +956,21 @@ fn eval_inst_lattice(
                         return SemanticVal::signed_range(smin, smax, bits);
                     }
                     if let Some((sb, false)) = src_info
-                        && bits > sb
                         && let SemanticVal::Known(xf) = x
                     {
-                        // Zero-extending unsigned narrow int into wider signed int is non-negative!
-                        let hi = xf.umax.min((1u64 << sb) - 1);
-                        let lo = xf.umin.min(hi);
-                        return SemanticVal::signed_range(lo as i64, hi as i64, bits);
+                        if bits > sb {
+                            // Zero-extending unsigned narrow int into wider signed int is non-negative!
+                            let hi = xf.umax.min((1u64 << sb) - 1);
+                            let lo = xf.umin.min(hi);
+                            return SemanticVal::signed_range(lo as i64, hi as i64, bits);
+                        }
+                        if bits == sb && bits >= 2 {
+                            let pos_max = (1u64 << (bits - 1)) - 1;
+                            if xf.umax <= pos_max {
+                                let lo = xf.umin.min(xf.umax);
+                                return SemanticVal::signed_range(lo as i64, xf.umax as i64, bits);
+                            }
+                        }
                     }
                 }
             }
@@ -958,6 +979,39 @@ fn eval_inst_lattice(
                 && func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size)
                     == func.types.size_align(dst_ty).map(|s| s.size)
             {
+                if semantic_v2
+                    && ckind == CastKind::Transmute
+                    && let Some((bits, dst_signed)) = func.scalar_int_info(dst_ty)
+                    && let Some((sb, src_signed)) = func.scalar_int_info(func.ty(ValueId(rec.a)))
+                    && bits == sb
+                    && bits >= 2
+                    && bits <= 64
+                    && let SemanticVal::Known(xf) = x
+                {
+                    if let Some(xc) = x.as_const() {
+                        let mask = if bits >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << bits) - 1
+                        };
+                        return SemanticVal::constant(xc & mask);
+                    }
+                    let pos_max = (1u64 << (bits - 1)) - 1;
+                    if !src_signed && dst_signed && xf.umax <= pos_max {
+                        let lo = xf.umin.min(xf.umax);
+                        return SemanticVal::signed_range(lo as i64, xf.umax as i64, bits);
+                    }
+                    if src_signed && !dst_signed && xf.smin >= 0 && xf.smax >= xf.smin {
+                        let mut f = SemanticFacts::UNCONSTRAINED;
+                        f.umin = xf.smin as u64;
+                        f.umax = (xf.smax as u64).min(pos_max);
+                        f.known_zero = xf.known_zero;
+                        f.known_one = xf.known_one;
+                        f.excluded_small = xf.excluded_small;
+                        f.non_null = f.umin > 0;
+                        return SemanticVal::from_facts(f);
+                    }
+                }
                 let ty_sv = val_from_type(func, dst_ty);
                 let is_unsigned_dst = is_unsigned_valid_range_ty(func, dst_ty, 4);
                 let xf = x.facts();

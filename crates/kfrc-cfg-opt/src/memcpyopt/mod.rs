@@ -25,6 +25,7 @@ mod sret_call_slot;
 pub(crate) use self::return_place::forward_final_return;
 mod uninit_splat;
 mod store_merge;
+mod variant_trim;
 mod word_prefix;
 pub(crate) use word_prefix::forward_word_prefixes;
 
@@ -74,6 +75,16 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
 /// patterns before `result_forward`, nor alter callee `sret` layouts / inline costs before
 /// Stage 2 inlining + SROA.
 pub fn run_memcpyopt_stage(func: &mut Function, post_inline: bool) -> MemcpyOptStats {
+    run_memcpyopt_stage_with_semantic(func, post_inline, None)
+}
+
+/// Run the `memcpyopt` suite with an optional cached [`crate::semantic::SemanticAnalysis`]
+/// enabling Phase U4 `variant_copy_trim` on large local enum copies.
+pub fn run_memcpyopt_stage_with_semantic(
+    func: &mut Function,
+    post_inline: bool,
+    semantic: Option<&crate::semantic::SemanticAnalysis>,
+) -> MemcpyOptStats {
     let mut stats = MemcpyOptStats::default();
     let flags = func.compute_flags();
 
@@ -84,6 +95,7 @@ pub fn run_memcpyopt_stage(func: &mut Function, post_inline: bool) -> MemcpyOptS
         if !kfrc_cfg_ir::PassEnv::get().is_disabled("uninit_splat") {
             stats.dead_slot_writes_removed += uninit_splat::elide_uninit_splats(func);
         }
+        variant_trim::run_variant_copy_trim(func, semantic, &mut stats);
         if return_place::forward_return_stores(func) {
             stats.narrow_or_inplace_copies += 1;
         }
