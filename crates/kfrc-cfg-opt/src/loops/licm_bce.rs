@@ -887,25 +887,33 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         {
             continue;
         }
-        // Eliminate trivial loop-invariant `Copy`s sitting in `header` (typically left over
-        // from redundant `BlockParam` folding) before checking clonability / SSA safety!
+        // Eliminate or hoist trivial loop-invariant `Copy`s sitting in `header` (typically left
+        // over from redundant `BlockParam` folding, including cross-typed `u64 = Copy(usize/*ptr)`)
+        // before checking clonability / SSA safety!
+        let hoist_copy = !kfrc_cfg_ir::PassEnv::get().is_disabled("rotate_hoist_copy");
         let h_params = func.blocks[header.index()].params.clone();
         let h_param_set_init: HashSet<ValueId> = h_params.iter().copied().collect();
         let header_inst_set_init: HashSet<ValueId> =
             func.blocks[header.index()].insts.iter().copied().collect();
         let mut copy_subst: HashMap<ValueId, ValueId> = HashMap::default();
+        let mut hoisted_copies: Vec<ValueId> = Vec::new();
+        let mut hoisted_copy_set: HashSet<ValueId> = HashSet::default();
         for &v in &func.blocks[header.index()].insts {
             let r = func.inst(v);
-            if !r.is_dead() && r.op == Opcode::Copy {
+            if !r.is_dead() && !r.is_pinned() && r.op == Opcode::Copy {
                 let mut src = ValueId(r.a);
                 while let Some(&s2) = copy_subst.get(&src) {
                     src = s2;
                 }
-                if !h_param_set_init.contains(&src)
-                    && !header_inst_set_init.contains(&src)
-                    && func.ty(v) == func.ty(src)
-                {
-                    copy_subst.insert(v, src);
+                let src_outside_header = !h_param_set_init.contains(&src)
+                    && (!header_inst_set_init.contains(&src) || hoisted_copy_set.contains(&src));
+                if src_outside_header {
+                    if func.ty(v) == func.ty(src) {
+                        copy_subst.insert(v, src);
+                    } else if hoist_copy {
+                        hoisted_copies.push(v);
+                        hoisted_copy_set.insert(v);
+                    }
                 }
             }
         }
@@ -915,6 +923,14 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             }
             for &v in copy_subst.keys() {
                 func.insts_mut()[v.index()].mark_dead();
+            }
+        }
+        if !hoisted_copies.is_empty() {
+            func.blocks[header.index()]
+                .insts
+                .retain(|v| !hoisted_copy_set.contains(v));
+            for &v in &hoisted_copies {
+                func.blocks[preheader.index()].insts.push(v);
             }
         }
         // Re-read header terminator in case `exit_edge.args` or `cond` was updated by `copy_subst`.

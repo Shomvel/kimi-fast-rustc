@@ -70,7 +70,8 @@ pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
                 if let Some(vr) = range_opt {
                     let dst_bits = func.types.size_align(ty).map_or(0, |sa| sa.size * 8);
                     if dst_bits == u64::from(vr.bits()) {
-                        return Some(SemanticFacts::from_valid_range(vr));
+                        let is_signed = !is_unsigned_valid_range_ty(func, ty, 4);
+                        return Some(SemanticFacts::from_valid_range_typed(vr, is_signed));
                     }
                 }
             }
@@ -123,7 +124,8 @@ pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
                     // Direct tag encodings may still have arbitrary explicit discriminants;
                     // use recorded ScalarValidity if present.
                     if let Some(ScalarValidity::Scalar(vr)) = func.types.scalar_validity(ty) {
-                        return Some(SemanticFacts::from_valid_range(vr));
+                        let is_signed = !is_unsigned_valid_range_ty(func, ty, 4);
+                        return Some(SemanticFacts::from_valid_range_typed(vr, is_signed));
                     }
                 }
             }
@@ -133,24 +135,86 @@ pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
     }
 }
 
+/// L19: Returns `true` only when `ty` (or a transparent single-field wrapper around it)
+/// has an unsigned scalar representation so `ScalarValidRange` can soundly project to
+/// `ValueFact::UnsignedRange`.
+pub fn is_unsigned_valid_range_ty(func: &Function, ty: kfrc_body::TyId, depth: u8) -> bool {
+    match func.types.shape(ty) {
+        TypeShape::Int { signed: false, .. }
+        | TypeShape::Bool
+        | TypeShape::Char
+        | TypeShape::Reference { .. }
+        | TypeShape::RawPointer { .. } => true,
+        TypeShape::Int { signed: true, .. } | TypeShape::Float { .. } => false,
+        _ if depth > 0 => {
+            if let Some(layout) = func.types.aggregate(ty)
+                && let Some(sa) = func.types.size_align(ty)
+            {
+                let mut non_zst = layout.fields.iter().filter(|f| {
+                    func.types
+                        .size_align(f.ty)
+                        .is_some_and(|fsa| fsa.size > 0)
+                });
+                if let (Some(f0), None) = (non_zst.next(), non_zst.next())
+                    && f0.offset == 0
+                    && func.types.size_align(f0.ty).map(|s| s.size) == Some(sa.size)
+                {
+                    return is_unsigned_valid_range_ty(func, f0.ty, depth - 1);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Guaranteed alignment for safe Rust references `&T` / `&mut T` (and `&[T]` element alignment).
+/// NEVER emitted for raw pointers (`*const T` / `*mut T`) or packed fields.
+pub fn guaranteed_ref_align(func: &Function, ty: kfrc_body::TyId) -> u64 {
+    let TypeShape::Reference { pointee, .. } = func.types.shape(ty) else {
+        return 1;
+    };
+    let align = match func.types.shape(*pointee) {
+        TypeShape::Slice { element } => func.types.size_align(*element).map_or(1, |sa| sa.align),
+        TypeShape::Str => 1,
+        _ => func.types.size_align(*pointee).map_or(1, |sa| sa.align),
+    };
+    if align >= 2 && align.is_power_of_two() {
+        align
+    } else {
+        1
+    }
+}
+
 /// Derive base `SemanticFacts` from a Rust `TyId` alone (used at value boundaries and widening).
 pub fn seed_from_ty(func: &Function, ty: kfrc_body::TyId) -> Option<SemanticFacts> {
     let shape = func.types.shape(ty);
     if matches!(shape, TypeShape::Float { .. }) {
         return None;
     }
-    if let Some(ScalarValidity::Scalar(vr)) = func.types.scalar_validity(ty) {
-        return Some(SemanticFacts::from_valid_range(vr));
+    if let TypeShape::Reference { pointee, .. } = shape
+        && func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
+    {
+        let align = guaranteed_ref_align(func, ty);
+        let deref = func
+            .types
+            .size_align(*pointee)
+            .map_or(0, |sa| u32::try_from(sa.size).unwrap_or(u32::MAX));
+        return Some(SemanticFacts::non_null_ref(align, deref));
+    }
+    if let Some(ScalarValidity::Scalar(vr)) = func.types.scalar_validity(ty)
+        && vr.bits() <= 64
+        && !vr.is_full()
+    {
+        let is_signed = !is_unsigned_valid_range_ty(func, ty, 4);
+        return Some(SemanticFacts::from_valid_range_typed(vr, is_signed));
+    }
+    if crate::util::is_thin_non_null_type(func, ty) {
+        return Some(SemanticFacts::non_null_ref(1, 0));
     }
     match shape {
         TypeShape::Bool => Some(SemanticFacts::unsigned_range(0, 1)),
         TypeShape::Char => Some(SemanticFacts::unsigned_range(0, 0x0010_FFFF)),
-        TypeShape::Reference { pointee, .. } => {
-            let (align, deref) = func.types.size_align(*pointee).map_or((1, 0), |sa| {
-                (sa.align, u32::try_from(sa.size).unwrap_or(u32::MAX))
-            });
-            Some(SemanticFacts::non_null_ref(align, deref))
-        }
         TypeShape::Int { width, signed } => {
             let bits = width.bits(64);
             if bits < 64 {

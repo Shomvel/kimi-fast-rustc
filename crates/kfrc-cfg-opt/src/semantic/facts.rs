@@ -135,8 +135,13 @@ impl SemanticFacts {
 
     /// Build `SemanticFacts` from a Rust `ScalarValidRange` (both normal `start <= end` and
     /// wrap-around `start > end`, such as `Ordering` `255..=1` or `NonZeroI8` `1..=255`).
+    ///
+    /// When `is_signed_ty` is `true` (e.g. `NonZeroI8`/`NonZeroI32` or `#[repr(i8)]` enums),
+    /// a sub-64-bit range straddling the sign bit (`end >= 1 << (bits - 1)`) keeps the full
+    /// signed range `[-(1<<(bits-1)), (1<<(bits-1))-1]` so `normalize()` never falsely infers
+    /// non-negativity from raw unsigned bit-pattern bounds.
     #[inline]
-    pub fn from_valid_range(vr: ScalarValidRange) -> Self {
+    pub fn from_valid_range_typed(vr: ScalarValidRange, is_signed_ty: bool) -> Self {
         let bits = vr.bits();
         let width_mask = if bits >= 64 {
             u64::MAX
@@ -154,6 +159,24 @@ impl SemanticFacts {
                 f.umin = 0;
                 f.umax = width_mask;
             }
+            if is_signed_ty && bits > 0 && bits < 64 {
+                let sign_bit = 1u128 << (bits - 1);
+                let shift = 64 - bits;
+                if vr.end() < sign_bit {
+                    // Strictly non-negative even under signed interpretation.
+                    f.smin = vr.start() as i64;
+                    f.smax = vr.end() as i64;
+                } else if vr.start() >= sign_bit {
+                    // Strictly negative under signed interpretation.
+                    f.smin = ((vr.start() as u64) << shift) as i64 >> shift;
+                    f.smax = ((vr.end() as u64) << shift) as i64 >> shift;
+                } else {
+                    // Straddles the sign bit (e.g. `NonZeroI8` `1..=255`): preserve full signed
+                    // bounds so `normalize()` never overwrites `smin` with unsigned `umin`!
+                    f.smin = -(1i64 << (bits - 1));
+                    f.smax = (1i64 << (bits - 1)) - 1;
+                }
+            }
         } else if bits <= 64 {
             // Wrap-around valid range `[start..=width_mask] U [0..=end]`:
             // In signed view (sign-extending `start` from `bits`), if `start` is negative and
@@ -164,6 +187,9 @@ impl SemanticFacts {
             if s_start <= s_end {
                 f.smin = s_start;
                 f.smax = s_end;
+            } else if is_signed_ty && bits > 0 && bits < 64 {
+                f.smin = -(1i64 << (bits - 1));
+                f.smax = (1i64 << (bits - 1)) - 1;
             }
             // Mark excluded small constants `k in 0..8` strictly in `(end, start)`.
             let mut excl = 0u8;
@@ -177,6 +203,81 @@ impl SemanticFacts {
             f.excluded_small = excl;
         }
         f.normalize()
+    }
+
+    /// Build `SemanticFacts` from a Rust `ScalarValidRange` (default unsigned-or-wraparound view).
+    #[inline]
+    pub fn from_valid_range(vr: ScalarValidRange) -> Self {
+        Self::from_valid_range_typed(vr, false)
+    }
+
+    /// Active enum variant singleton fact.
+    #[inline]
+    pub const fn variant(v: u32) -> Self {
+        let mut f = Self::UNCONSTRAINED;
+        f.variant_mask = if v < 64 { 1u64 << v } else { u64::MAX };
+        f
+    }
+
+    /// If exactly one enum variant bit is set, returns that active variant index.
+    #[inline]
+    pub const fn as_single_variant(self) -> Option<u32> {
+        if self.variant_mask.is_power_of_two() {
+            Some(self.variant_mask.trailing_zeros())
+        } else {
+            None
+        }
+    }
+
+    /// Extract signed inclusive bounds `[smin, smax]` at integer width `bits` (`1..=64`),
+    /// properly sign-extending exact constants stored in zero-extended form.
+    #[inline]
+    pub const fn signed_bounds(self, bits: u8) -> (i64, i64) {
+        if bits == 0 || bits > 64 {
+            return (i64::MIN, i64::MAX);
+        }
+        let shift = 64 - bits;
+        if let Some(c) = self.as_const() {
+            let sc = ((c << shift) as i64) >> shift;
+            return (sc, sc);
+        }
+        let ty_min = if bits == 64 {
+            i64::MIN
+        } else {
+            -(1i64 << (bits - 1))
+        };
+        let ty_max = if bits == 64 {
+            i64::MAX
+        } else {
+            (1i64 << (bits - 1)) - 1
+        };
+        let lo = if self.smin > ty_min { self.smin } else { ty_min };
+        let hi = if self.smax < ty_max { self.smax } else { ty_max };
+        if lo <= hi { (lo, hi) } else { (ty_min, ty_max) }
+    }
+
+    /// Lightweight projection to `kfrc_cfg_ir::ir::ValueFact` for IR side-column & x64 backend.
+    ///
+    /// L19: Only emits `ValueFact::UnsignedRange` when `allow_unsigned_range` is `true`
+    /// (unsigned scalar types / pointers), because narrow signed integers sign-extend in 64-bit regs.
+    #[inline]
+    pub const fn to_value_fact(self, allow_unsigned_range: bool) -> kfrc_cfg_ir::ir::ValueFact {
+        if let Some(c) = self.as_const() {
+            return kfrc_cfg_ir::ir::ValueFact::Const(c);
+        }
+        if let Some(v) = self.as_single_variant() {
+            return kfrc_cfg_ir::ir::ValueFact::KnownVariant(v);
+        }
+        if allow_unsigned_range && (self.umin > 0 || self.umax < u64::MAX) {
+            return kfrc_cfg_ir::ir::ValueFact::UnsignedRange {
+                min: self.umin,
+                max: self.umax,
+            };
+        }
+        if self.non_null {
+            return kfrc_cfg_ir::ir::ValueFact::NonNull;
+        }
+        kfrc_cfg_ir::ir::ValueFact::Unknown
     }
 
     /// Reference / non-null pointer facts (`&T`, `&mut T`, `Box<T>`).
@@ -525,31 +626,46 @@ impl SemanticFacts {
         Some(res)
     }
 
-    /// Validity-bounded widening for loop-header `BlockParam`s: widens unstable range dimensions
-    /// to `type_bound` (NEVER looser than the value's Rust type validity invariant!).
+    /// Validity-bounded widening for loop-header `BlockParam`s: widens unstable range and bitmask
+    /// dimensions directly to at least `type_bound` in a single step while preserving strict
+    /// lattice monotonicity (`self.join(new_val) ⊑ result`).
     #[inline]
     pub const fn widen(self, new_val: Self, type_bound: Self) -> Self {
         let mut out = self.join(new_val);
-        if new_val.umin < self.umin {
+        let range_grew = new_val.umin < self.umin
+            || new_val.umax > self.umax
+            || new_val.smin < self.smin
+            || new_val.smax > self.smax;
+        if new_val.umin < self.umin && type_bound.umin < out.umin {
             out.umin = type_bound.umin;
         }
-        if new_val.umax > self.umax {
+        if new_val.umax > self.umax && type_bound.umax > out.umax {
             out.umax = type_bound.umax;
         }
-        if new_val.smin < self.smin {
+        if new_val.smin < self.smin && type_bound.smin < out.smin {
             out.smin = type_bound.smin;
         }
-        if new_val.smax > self.smax {
+        if new_val.smax > self.smax && type_bound.smax > out.smax {
             out.smax = type_bound.smax;
         }
-        out.known_zero |= type_bound.known_zero;
-        out.excluded_small |= type_bound.excluded_small;
-        out.non_null = out.non_null || type_bound.non_null;
-        if type_bound.align_log2 > out.align_log2 {
-            out.align_log2 = type_bound.align_log2;
+        if range_grew {
+            out.non_null &= type_bound.non_null;
         }
-        if type_bound.deref_bytes > out.deref_bytes {
-            out.deref_bytes = type_bound.deref_bytes;
+        if range_grew || (self.known_zero & new_val.known_zero) != self.known_zero {
+            let shared_zero = self.known_zero & new_val.known_zero;
+            let low_shift = shared_zero.trailing_ones();
+            let low_stable_zeros = if low_shift >= 12 {
+                (1u64 << 12) - 1
+            } else {
+                (1u64 << low_shift) - 1
+            };
+            out.known_zero = shared_zero & (type_bound.known_zero | low_stable_zeros);
+        }
+        if range_grew || (self.known_one & new_val.known_one) != self.known_one {
+            out.known_one &= type_bound.known_one;
+        }
+        if range_grew || (self.excluded_small & new_val.excluded_small) != self.excluded_small {
+            out.excluded_small &= type_bound.excluded_small;
         }
         out.normalize()
     }
@@ -557,8 +673,59 @@ impl SemanticFacts {
 
 impl SemanticVal {
     #[inline]
+    pub const fn from_facts(f: SemanticFacts) -> Self {
+        let f = f.normalize();
+        if f.known_zero == 0
+            && f.known_one == 0
+            && f.umin == 0
+            && f.umax == u64::MAX
+            && f.smin == i64::MIN
+            && f.smax == i64::MAX
+            && (f.variant_mask == 0 || f.variant_mask == u64::MAX)
+            && f.excluded_small == 0
+            && !f.non_null
+            && f.align_log2 == 0
+            && f.deref_bytes == 0
+        {
+            Self::Bottom
+        } else {
+            Self::Known(f)
+        }
+    }
+
+    #[inline]
     pub const fn constant(v: u64) -> Self {
         Self::Known(SemanticFacts::constant(v))
+    }
+
+    #[inline]
+    pub const fn variant(v: u32) -> Self {
+        Self::Known(SemanticFacts::variant(v))
+    }
+
+    #[inline]
+    pub const fn range(umin: u64, umax: u64) -> Self {
+        Self::from_facts(SemanticFacts::unsigned_range(umin, umax))
+    }
+
+    #[inline]
+    pub const fn signed_range(smin: i64, smax: i64, bits: u8) -> Self {
+        Self::from_facts(SemanticFacts::signed_range(smin, smax, bits))
+    }
+
+    #[inline]
+    pub const fn ordering() -> Self {
+        Self::Known(SemanticFacts::ordering())
+    }
+
+    #[inline]
+    pub const fn non_null() -> Self {
+        Self::Known(SemanticFacts::non_null_ref(1, 0))
+    }
+
+    #[inline]
+    pub const fn non_null_ref(align: u64, deref_bytes: u32) -> Self {
+        Self::Known(SemanticFacts::non_null_ref(align, deref_bytes))
     }
 
     #[inline]
@@ -570,29 +737,73 @@ impl SemanticVal {
     }
 
     #[inline]
+    pub const fn as_const(self) -> Option<u64> {
+        match self {
+            Self::Known(f) => f.as_const(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_single_variant(self) -> Option<u32> {
+        match self {
+            Self::Known(f) => f.as_single_variant(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_non_null(self) -> bool {
+        match self {
+            Self::Known(f) => f.non_null || f.umin >= 1,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub const fn to_value_fact(self, allow_unsigned_range: bool) -> kfrc_cfg_ir::ir::ValueFact {
+        match self {
+            Self::Known(f) => f.to_value_fact(allow_unsigned_range),
+            Self::Top | Self::Bottom => kfrc_cfg_ir::ir::ValueFact::Unknown,
+        }
+    }
+
+    /// Monotone meet (`⊓`), falling back to `self` on unsatisfiable contradictions.
+    #[inline]
+    pub const fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Top, x) | (x, Self::Top) => x,
+            (Self::Bottom, x) | (x, Self::Bottom) => x,
+            (Self::Known(a), Self::Known(b)) => match a.meet(b) {
+                Some(m) => Self::from_facts(m),
+                None => Self::Known(a),
+            },
+        }
+    }
+
+    /// Validity-bounded widening for loop-header `BlockParam`s and converging fixpoint values.
+    /// Strictly monotone: `self ⊑ result` and `incoming ⊑ result`.
+    #[inline]
+    pub const fn widen(self, incoming: Self, type_bound: Option<SemanticFacts>) -> Self {
+        match (self, incoming) {
+            (Self::Top, x) | (x, Self::Top) => x,
+            (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
+            (Self::Known(a), Self::Known(b)) => {
+                let tb = match type_bound {
+                    Some(t) => t,
+                    None => SemanticFacts::UNCONSTRAINED,
+                };
+                Self::from_facts(a.widen(b, tb))
+            }
+        }
+    }
+
+    #[inline]
     pub const fn join(self, other: Self) -> Self {
         match (self, other) {
             (Self::Top, x) | (x, Self::Top) => x,
             (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
-            (Self::Known(a), Self::Known(b)) => {
-                let j = a.join(b);
-                if j.known_zero == 0
-                    && j.known_one == 0
-                    && j.umin == 0
-                    && j.umax == u64::MAX
-                    && j.smin == i64::MIN
-                    && j.smax == i64::MAX
-                    && j.variant_mask == 0
-                    && j.excluded_small == 0
-                    && !j.non_null
-                    && j.align_log2 == 0
-                    && j.deref_bytes == 0
-                {
-                    Self::Bottom
-                } else {
-                    Self::Known(j)
-                }
-            }
+            (Self::Known(a), Self::Known(b)) => Self::from_facts(a.join(b)),
         }
     }
 }
