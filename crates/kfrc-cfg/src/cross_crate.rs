@@ -788,6 +788,11 @@ pub fn merge_whole_program_lto(
         for pin in opaque_pins {
             pinned.insert(pin.clone());
         }
+        if !kfrc_cfg_ir::PassEnv::get().is_disabled("lto_local_rodata") {
+            for func in pipeline_input.s_irs.values_mut() {
+                mark_local_rodata(func, &all_data, &pinned);
+            }
+        }
         pipeline_input.freeze_pinned_statics = pinned;
     }
 
@@ -801,6 +806,40 @@ pub fn merge_whole_program_lto(
         data_order,
         discardable_symbols,
         stats,
+    }
+}
+
+/// Only after owner resolution and internalization can we trust the storage
+/// behind a named static in another crate. Keep its single definition in the
+/// merged module; do not import bytes or propagate the domain through loads.
+fn mark_local_rodata(
+    f: &mut Function,
+    data: &HashMap<String, DataObject>,
+    pinned: &HashSet<String>,
+) {
+    for i in 0..f.num_insts() {
+        let r = &f.insts()[i];
+        if r.is_dead() || r.alias == AliasDomain::READONLY_CONST {
+            continue;
+        }
+        let symbol = match r.op {
+            Opcode::SymbolAddr => r.aux as usize,
+            Opcode::Const => match f.consts.get(r.aux as usize) {
+                Some(ConstData::SymbolAddress { symbol, .. }) => symbol.index(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let name = &f.symbols[symbol];
+        if let Some(obj) = data.get(name)
+            && obj.binding == DataBinding::Local
+            && !obj.writable
+            && !obj.thread_local
+            && !pinned.contains(name)
+            && !f.weak_extern_symbols.contains(name)
+        {
+            f.insts_mut()[i].alias = AliasDomain::READONLY_CONST;
+        }
     }
 }
 
@@ -1524,6 +1563,47 @@ mod tests {
         );
         // Opaque-pinned symbol MUST be emitted!
         assert!(out.encoded_map.contains_key("dep_opaque_used"));
+    }
+
+    #[test]
+    fn lto_only_trusts_resolved_private_readonly_addresses() {
+        let (_, mut f) = make_add_const_fn("reader", 1);
+        let ty = f.param_tys[0];
+        let mut data = HashMap::default();
+        let pinned = HashSet::from_iter(["pinned".to_owned()]);
+        f.weak_extern_symbols.insert("weak".into());
+        let mut cases = Vec::new();
+        for name in [
+            "table", "global", "mutable", "tls", "weak", "pinned", "missing",
+        ] {
+            if name != "missing" {
+                data.insert(name.to_owned(), DataObject {
+                    symbol: name.to_owned(),
+                    binding: if name == "global" {
+                        DataBinding::Global { hidden: false }
+                    } else {
+                        DataBinding::Local
+                    },
+                    writable: name == "mutable",
+                    thread_local: name == "tls",
+                    bytes: vec![0; 16].into(),
+                    ..DataObject::default()
+                });
+            }
+            for offset in [0, 4] {
+                cases.push((name, f.alloc_symbol_address(name, offset, ty)));
+            }
+        }
+        mark_local_rodata(&mut f, &data, &pinned);
+        for (name, addr) in cases {
+            let expected = if name == "table" {
+                AliasDomain::READONLY_CONST
+            } else {
+                AliasDomain::SHARED_UNKNOWN
+            };
+            assert_eq!(f.ptr_access_alias(addr), expected, "{name}");
+        }
+        assert!(f.data_objects.is_empty());
     }
 
     #[test]
