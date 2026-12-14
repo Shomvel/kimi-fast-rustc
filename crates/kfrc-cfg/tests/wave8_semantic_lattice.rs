@@ -874,3 +874,368 @@ fn adv7_c_ffi_dirty_bool_storage_dead_dse_and_verify_frozen_write() {
         .count();
     assert_eq!(dead_stores_left, 0, "dead store on d_dead must be dead");
 }
+
+#[test]
+fn phase_u1_single_fixpoint_ordering_signed_nonzero_and_sext() {
+    // 1. Live fixpoint proves `BinaryOp::Cmp` -> Ordering [-1, 1], `sext(cmp) < 2 == true`,
+    //    `cmp == 2 == false`, and prunes `Switch` arm `2` (Option<Ordering>::None niche).
+    // 2. Signed `NonZeroI8` (ScalarValidRange 1..=255 straddling the sign bit) MUST prove
+    //    `x != 0`, and MUST NOT falsely prove `x > 0` (since negative i8 values are valid!).
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let i8_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: true,
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    let i64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: true,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let nz_i8_ty = types.intern(
+        TypeShape::Adt {
+            name: "core::num::nonzero::NonZero<i8>".to_owned(),
+        },
+        Some(SizeAlign { size: 1, align: 1 }),
+    );
+    types.record_scalar_validity(
+        nz_i8_ty,
+        ScalarValidity::Scalar(ScalarValidRange::new(8, 1, 255).unwrap()),
+    );
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+
+    let mut f = Function::new(
+        "phase_u1_test",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        bool_ty,
+        types,
+    );
+    let bb0 = f.new_block();
+    let bb_none = f.new_block();
+    let bb_some = f.new_block();
+    let a = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let b = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let nz = f.add_param(nz_i8_ty, ValueFact::Unknown, 0);
+
+    let ord = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Cmp),
+            a.0,
+            b.0,
+        ),
+        i8_ty,
+        ValueFact::Unknown,
+    );
+    let ord64 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::IntToInt),
+            ord.0,
+            0,
+        ),
+        i64_ty,
+        ValueFact::Unknown,
+    );
+    let c2_i64 = f.add_const(ConstData::Scalar(2));
+    let v2_i64 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c2_i64.0, 0, 0),
+        i64_ty,
+        ValueFact::Const(2),
+    );
+    let lt2 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Lt),
+            ord64.0,
+            v2_i64.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    let nz_i8 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
+            nz.0,
+            0,
+        ),
+        i8_ty,
+        ValueFact::Unknown,
+    );
+    let c0_i8 = f.add_const(ConstData::Scalar(0));
+    let v0_i8 = f.append_inst(
+        bb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_i8.0, 0, 0),
+        i8_ty,
+        ValueFact::Const(0),
+    );
+    let nz_ne0 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Ne),
+            nz_i8.0,
+            v0_i8.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    let nz_gt0 = f.append_inst(
+        bb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Gt),
+            nz_i8.0,
+            v0_i8.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(
+        bb0,
+        Terminator::Switch {
+            discriminant: ord,
+            cases: vec![(
+                2,
+                JumpTarget {
+                    block: bb_none,
+                    args: RangeU32::EMPTY,
+                },
+            )],
+            otherwise: JumpTarget {
+                block: bb_some,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    f.set_term(bb_none, Terminator::Return(Some(nz_gt0)));
+    f.set_term(bb_some, Terminator::Return(Some(lt2)));
+
+    let res = kfrc_cfg_opt::lattice::solve_combined_lattice(&mut f);
+    assert_eq!(
+        res.values[lt2.index()].as_const(),
+        Some(1),
+        "sext(BinaryOp::Cmp) < 2 must fold to true inside single fixpoint"
+    );
+    assert_eq!(
+        res.values[nz_ne0.index()].as_const(),
+        Some(1),
+        "NonZero<i8> != 0 must fold to true via excluded_small/NonNull"
+    );
+    assert_eq!(
+        res.values[nz_gt0.index()].as_const(),
+        None,
+        "SOUNDNESS: NonZero<i8> > 0 MUST NOT fold to true (negative i8 values are valid!)"
+    );
+    assert!(
+        !res.reachable_blocks[bb_none.index()],
+        "Switch arm 2 on Ordering must be pruned as unreachable"
+    );
+    assert!(res.reachable_blocks[bb_some.index()]);
+}
+
+#[test]
+fn phase_u1_loop_widen_alignment_and_rotate_cross_typed_copy() {
+    // 1. Widening a decrementing loop counter `0x56c0, 0x56bc, ...` must keep its upper bound
+    //    `<= 0x56c0` AND preserve low 2-bit alignment (`known_zero & 3 == 3`).
+    // 2. A loop header containing a cross-typed loop-invariant `Copy` (e.g. `u64 = Copy(usize)`
+    //    left behind by redundant `BlockParam` folding) used after loop exit MUST hoist the Copy
+    //    into preheader so `run_loop_rotate` still rotates the loop into a single-block do-while.
+    let a = SemanticFacts::unsigned_range(0x56b8, 0x56c0).meet(SemanticFacts {
+        known_zero: 0b11,
+        ..SemanticFacts::UNCONSTRAINED
+    }).unwrap();
+    let b = SemanticFacts::unsigned_range(0x56b4, 0x56bc).meet(SemanticFacts {
+        known_zero: 0b11,
+        ..SemanticFacts::UNCONSTRAINED
+    }).unwrap();
+    let widened = a.widen(b, SemanticFacts::UNCONSTRAINED);
+    assert_eq!(widened.umin, 0);
+    assert_eq!(widened.umax, 0x56c0);
+    assert_eq!(
+        widened.known_zero & 0b11,
+        0b11,
+        "low stable alignment zeros must survive widening"
+    );
+
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let usize_ty = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::Pointer,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut f = Function::new(
+        "rotate_cross_typed_copy",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        types,
+    );
+    let pre = f.new_block();
+    let hdr = f.new_block();
+    let body = f.new_block();
+    let exit = f.new_block();
+    let p_n = f.add_param(usize_ty, ValueFact::Unknown, 0);
+    let p_tag = f.add_param(usize_ty, ValueFact::Unknown, 0);
+    let c4 = f.add_const(ConstData::Scalar(4));
+    let v4 = f.append_inst(
+        pre,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c4.0, 0, 0),
+        usize_ty,
+        ValueFact::Const(4),
+    );
+    let c0 = f.add_const(ConstData::Scalar(0));
+    let v0 = f.append_inst(
+        pre,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(0),
+    );
+    let c1 = f.add_const(ConstData::Scalar(1));
+    let v1 = f.append_inst(
+        pre,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
+        u64_ty,
+        ValueFact::Const(1),
+    );
+    let pre_args = f.push_edge_args(&[p_n, v0]);
+    f.set_term(
+        pre,
+        Terminator::Goto(JumpTarget {
+            block: hdr,
+            args: pre_args,
+        }),
+    );
+
+    let h_rem = f.add_block_param(hdr, usize_ty);
+    let h_acc = f.add_block_param(hdr, u64_ty);
+    // Cross-typed loop-invariant Copy (`u64 = Copy(usize)`) used only in `exit`!
+    let cross_copy = f.append_inst(
+        hdr,
+        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, p_tag.0, 0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let cond = f.append_inst(
+        hdr,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Ge),
+            h_rem.0,
+            v4.0,
+        ),
+        bool_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(
+        hdr,
+        Terminator::Branch {
+            cond,
+            then_target: JumpTarget {
+                block: body,
+                args: RangeU32::EMPTY,
+            },
+            else_target: JumpTarget {
+                block: exit,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+
+    let rem_next = f.append_inst(
+        body,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Sub),
+            h_rem.0,
+            v4.0,
+        ),
+        usize_ty,
+        ValueFact::Unknown,
+    );
+    let acc_next = f.append_inst(
+        body,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            h_acc.0,
+            v1.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    let back_args = f.push_edge_args(&[rem_next, acc_next]);
+    f.set_term(
+        body,
+        Terminator::Goto(JumpTarget {
+            block: hdr,
+            args: back_args,
+        }),
+    );
+
+    let out = f.append_inst(
+        exit,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Add),
+            h_acc.0,
+            cross_copy.0,
+        ),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    f.set_term(exit, Terminator::Return(Some(out)));
+
+    let (opt, stats) = optimize_function(f, &NoCallees, OptConfig::default());
+    assert!(
+        stats.loops.loops_rotated >= 1,
+        "loop with cross-typed invariant Copy in header must rotate; stats={:?}\n{}",
+        stats.loops,
+        kfrc_cfg_ir::dump::dump_function(&opt)
+    );
+    kfrc_cfg_ir::verify::verify_function_strict(&opt).expect("must pass strict verify after rotate");
+}
