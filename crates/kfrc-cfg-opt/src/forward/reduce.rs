@@ -1069,6 +1069,76 @@ pub(super) fn reduce_single_inst(
                         stats.constants_folded += 1;
                         return l;
                     }
+                    // Modular constant reassociation (`add_sub_const_reassoc`):
+                    // `(x - c1) - c2 -> x - (c1 + c2)`, `(x + c1) + c2 -> x + (c1 + c2)`,
+                    // `(x + c1) - c2 -> x +/- diff`, `(x - c1) + c2 -> x +/- diff`.
+                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Sub | BinaryOp::SubUnchecked
+                        if !PassEnv::get().is_disabled("add_sub_const_reassoc")
+                            && (int_bits == 64 || !rec.is_signed()) =>
+                    {
+                        let lrec = out.inst(l);
+                        if !lrec.is_dead()
+                            && lrec.op == Opcode::BinOp
+                            && out.ty(l) == ty
+                            && out.ty(ValueId(lrec.a)) == ty
+                            && matches!(
+                                decode_binop(lrec.aux),
+                                BinaryOp::Add
+                                    | BinaryOp::AddUnchecked
+                                    | BinaryOp::Sub
+                                    | BinaryOp::SubUnchecked
+                            )
+                            && let Some(c1) = const_scalar_of(out, ValueId(lrec.b))
+                        {
+                            let mask = if int_bits >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << int_bits) - 1
+                            };
+                            let inner_sub = matches!(
+                                decode_binop(lrec.aux),
+                                BinaryOp::Sub | BinaryOp::SubUnchecked
+                            );
+                            let outer_sub = matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked);
+                            let d1 = if inner_sub {
+                                0u64.wrapping_sub(c1)
+                            } else {
+                                c1
+                            };
+                            let d2 = if outer_sub {
+                                0u64.wrapping_sub(rc)
+                            } else {
+                                rc
+                            };
+                            let net = d1.wrapping_add(d2) & mask;
+                            if net == 0 {
+                                stats.constants_folded += 1;
+                                return ValueId(lrec.a);
+                            }
+                            let half = mask >> 1;
+                            let (new_op, imm) = if net <= half {
+                                (BinaryOp::Add, net)
+                            } else {
+                                let neg = 0u64.wrapping_sub(net) & mask;
+                                if rec.is_signed() && neg == half.wrapping_add(1) {
+                                    (BinaryOp::Add, net)
+                                } else {
+                                    (BinaryOp::Sub, neg)
+                                }
+                            };
+                            let imm_v = emit_const_scalar(out, bb, imm, ty, gvn);
+                            let mut nrec = InstRec::new(
+                                Opcode::BinOp,
+                                AliasDomain::NONE,
+                                encode_binop(new_op),
+                                lrec.a,
+                                imm_v.0,
+                            );
+                            nrec.flags = rec.flags;
+                            stats.constants_folded += 1;
+                            return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                        }
+                    }
                     BinaryOp::Mul | BinaryOp::MulUnchecked | BinaryOp::Div | BinaryOp::DivExact
                         if rc == 1 =>
                     {
@@ -1846,9 +1916,45 @@ pub(super) fn reduce_single_inst(
             // - `Eq/Ne(Offset(p, a), Offset(p, b)) -> Eq/Ne(a, b)` ONLY when both have identical base `p`
             //   and known NON-ZERO element stride (`elem_size > 0`, NEVER for ZST `elem_size == 0`!)
             // - `ShlUnchecked(x, s & (bits - 1))` / `ShrUnchecked(x, s & (bits - 1))` -> strip mask
-            if op == BinaryOp::Offset && const_scalar_of(out, r) == Some(0) {
-                stats.constants_folded += 1;
-                return l;
+            if op == BinaryOp::Offset {
+                if let Some(c2) = const_scalar_of(out, r) {
+                    if c2 == 0 {
+                        stats.constants_folded += 1;
+                        return l;
+                    }
+                    if !PassEnv::get().is_disabled("add_sub_const_reassoc") {
+                        let lrec = out.inst(l);
+                        if !lrec.is_dead()
+                            && lrec.op == Opcode::BinOp
+                            && decode_binop(lrec.aux) == BinaryOp::Offset
+                            && out.ty(l) == ty
+                            && out.ty(ValueId(lrec.a)) == ty
+                            && out.ty(ValueId(lrec.b)) == out.ty(r)
+                            && let Some(c1) = const_scalar_of(out, ValueId(lrec.b))
+                        {
+                            let s1 = c1 as i64;
+                            let s2 = c2 as i64;
+                            if (s1 == 0 || s2 == 0 || s1.signum() == s2.signum())
+                                && let Some(sum) = s1.checked_add(s2)
+                            {
+                                stats.constants_folded += 1;
+                                if sum == 0 {
+                                    return ValueId(lrec.a);
+                                }
+                                let sum_v = emit_const_scalar(out, bb, sum as u64, out.ty(r), gvn);
+                                let mut nrec = InstRec::new(
+                                    Opcode::BinOp,
+                                    rec.alias,
+                                    encode_binop(BinaryOp::Offset),
+                                    lrec.a,
+                                    sum_v.0,
+                                );
+                                nrec.flags = rec.flags;
+                                return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
+                            }
+                        }
+                    }
+                }
             }
             if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                 let lrec = out.inst(l);
@@ -3436,7 +3542,30 @@ pub(super) fn reduce_single_inst(
                             stats.constants_folded += 1;
                             return base;
                         }
-                        nrec.a = base.0;
+                        if !PassEnv::get().is_disabled("add_sub_const_reassoc") {
+                            let mut cur = base;
+                            for _ in 0..4 {
+                                let crec = out.inst(cur);
+                                if crec.op == Opcode::Copy {
+                                    cur = ValueId(crec.a);
+                                } else {
+                                    break;
+                                }
+                            }
+                            let crec = out.inst(cur);
+                            if !crec.is_dead()
+                                && crec.op == Opcode::FieldAddr
+                                && let Some(total) = crec.aux.checked_add(rec.aux)
+                            {
+                                stats.constants_folded += 1;
+                                nrec.a = crec.a;
+                                nrec.aux = total;
+                            } else {
+                                nrec.a = base.0;
+                            }
+                        } else {
+                            nrec.a = base.0;
+                        }
                     }
                     Opcode::IndexAddr => {
                         let base = resolve_val(val_map, ValueId(rec.a));
@@ -3451,11 +3580,25 @@ pub(super) fn reduce_single_inst(
                                 && let Ok(off_u32) = u32::try_from(byte_off)
                             {
                                 stats.constants_folded += 1;
+                                let (fa_base, fa_off) =
+                                    if !PassEnv::get().is_disabled("add_sub_const_reassoc") {
+                                        let brec = out.inst(base);
+                                        if !brec.is_dead()
+                                            && brec.op == Opcode::FieldAddr
+                                            && let Some(total) = brec.aux.checked_add(off_u32)
+                                        {
+                                            (brec.a, total)
+                                        } else {
+                                            (base.0, off_u32)
+                                        }
+                                    } else {
+                                        (base.0, off_u32)
+                                    };
                                 let fa = InstRec::new(
                                     Opcode::FieldAddr,
                                     rec.alias,
-                                    off_u32,
-                                    base.0,
+                                    fa_off,
+                                    fa_base,
                                     0,
                                 );
                                 return emit_gvn_inst(out, bb, fa, ty, fact, gvn, stats);

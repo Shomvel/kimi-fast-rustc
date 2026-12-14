@@ -5,9 +5,11 @@ use kfrc_cfg_ir::ir::Function;
 /// only the predecessor supplying a known Err receives the hint.
 pub(super) fn mark_err_returns(f: &mut Function) {
     use kfrc_cfg_ir::ir::{Opcode, Terminator, ValueFact, ValueId};
+    let sret_cold_en = !kfrc_cfg_ir::PassEnv::get().is_disabled("cold_result_sret");
     let (ret, sret) = match f.types.shape(f.return_ty) {
         kfrc_body::TypeShape::PlaceAddress { pointee }
-            if f.slots.iter().any(|s| s.is_indirect_ret) =>
+            if (sret_cold_en && kfrc_cfg_ir::abi::sret_return_size(f).is_some())
+                || f.slots.iter().any(|s| s.is_indirect_ret) =>
         {
             (*pointee, f.param_values.first().copied())
         }
@@ -16,8 +18,121 @@ pub(super) fn mark_err_returns(f: &mut Function) {
     let Some(err) = f.types.semantic().result_err(ret) else {
         return;
     };
+    let err_direct_tag: Option<(u32, u64)> = if sret_cold_en && sret.is_some() {
+        f.types.enum_layout(ret).and_then(|el| {
+            let tag = el.tag?;
+            let kfrc_body::TagEncoding::Direct { discriminants } = &el.encoding else {
+                return None;
+            };
+            let &disc = discriminants.get(err as usize)?;
+            Some((tag.offset as u32, u64::try_from(disc).ok()?))
+        })
+    } else {
+        None
+    };
+    fn is_sret_ret_join(
+        f: &Function,
+        dest: kfrc_cfg_ir::ir::BlockId,
+        sret_p: kfrc_cfg_ir::ir::ValueId,
+    ) -> bool {
+        let b = &f.blocks[dest.index()];
+        matches!(b.term, kfrc_cfg_ir::ir::Terminator::Return(Some(v)) if v == sret_p)
+            && b.insts.iter().all(|&iv| {
+                let r = f.inst(iv);
+                r.is_dead()
+                    || matches!(
+                        r.op,
+                        kfrc_cfg_ir::ir::Opcode::StorageDead
+                            | kfrc_cfg_ir::ir::Opcode::StorageLive
+                    )
+            })
+    }
     for bi in 1..f.blocks.len() {
         let block = &f.blocks[bi];
+        if sret_cold_en
+            && let Some(sret_p) = sret
+            && block.loop_depth == 0
+            && (matches!(block.term, Terminator::Return(Some(v)) if v == sret_p)
+                || matches!(block.term, Terminator::Goto(t) if is_sret_ret_join(f, t.block, sret_p)))
+        {
+            let mut found_err = false;
+            for &iv in block.insts.iter().rev() {
+                let r = f.inst(iv);
+                if r.is_dead() {
+                    continue;
+                }
+                match r.op {
+                    Opcode::Store => {
+                        let (base_p, off) = {
+                            let mut cur = ValueId(r.a);
+                            let mut acc = r.aux;
+                            for _ in 0..4 {
+                                let cr = f.inst(cur);
+                                match cr.op {
+                                    Opcode::Copy => cur = ValueId(cr.a),
+                                    Opcode::Cast
+                                        if matches!(
+                                            kfrc_cfg_ir::ir::decode_cast(cr.aux),
+                                            kfrc_body::CastKind::PtrToPtr
+                                                | kfrc_body::CastKind::Transmute
+                                        ) =>
+                                    {
+                                        cur = ValueId(cr.a);
+                                    }
+                                    Opcode::FieldAddr => {
+                                        acc = acc.saturating_add(cr.aux);
+                                        cur = ValueId(cr.a);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            (cur, acc)
+                        };
+                        if base_p == sret_p {
+                            if off == 0 {
+                                let mut sv = ValueId(r.b);
+                                for _ in 0..4 {
+                                    if f.ty(sv) != ret {
+                                        break;
+                                    }
+                                    let srec = f.inst(sv);
+                                    if f.fact(sv) == ValueFact::KnownVariant(err)
+                                        || (srec.op == Opcode::MakeVariant && srec.aux == err)
+                                    {
+                                        found_err = true;
+                                        break;
+                                    }
+                                    if srec.op != Opcode::Copy {
+                                        break;
+                                    }
+                                    sv = ValueId(srec.a);
+                                }
+                                if found_err {
+                                    break;
+                                }
+                            }
+                            if let Some((tag_off, err_disc)) = err_direct_tag
+                                && off == tag_off
+                            {
+                                if kfrc_cfg_ir::pointer::scalar_const_u64(f, ValueId(r.b))
+                                    == Some(err_disc)
+                                {
+                                    found_err = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect => break,
+                    _ => {}
+                }
+            }
+            if found_err {
+                f.blocks[bi].returns_err = true;
+                f.blocks[bi].is_cold = true;
+                continue;
+            }
+        }
         let value = match &block.term {
             Terminator::Return(Some(v)) if Some(*v) == sret => {
                 let Some(&last) = block.insts.iter().rev().find(|&&v| !f.inst(v).is_dead()) else {

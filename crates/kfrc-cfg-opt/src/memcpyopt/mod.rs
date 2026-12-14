@@ -212,11 +212,12 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                     if let Some(k) = rhs_c
                         && k <= 64
                     {
-                        let is_offset = match bop {
-                            BinaryOp::Add | BinaryOp::AddUnchecked => true,
+                        let signed_k: Option<i64> = match bop {
+                            BinaryOp::Add | BinaryOp::AddUnchecked => Some(k as i64),
+                            BinaryOp::Sub | BinaryOp::SubUnchecked => Some(-(k as i64)),
                             BinaryOp::BitOr => {
                                 let lrec = func.inst(lhs);
-                                lrec.op == Opcode::BinOp
+                                (lrec.op == Opcode::BinOp
                                     && matches!(
                                         decode_binop(lrec.aux),
                                         BinaryOp::Shl | BinaryOp::ShlUnchecked
@@ -224,12 +225,13 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                                     && matches!(
                                         func.fact(ValueId(lrec.b)),
                                         ValueFact::Const(s) if s >= 1 && s < 64 && k < (1u64 << s)
-                                    )
+                                    ))
+                                .then_some(k as i64)
                             }
-                            _ => false,
+                            _ => None,
                         };
-                        if is_offset {
-                            let delta = (k as i64).checked_mul(stride)?;
+                        if let Some(sk) = signed_k {
+                            let delta = sk.checked_mul(stride)?;
                             off = off.checked_add(delta)?;
                             dyn_idx = lhs;
                         }
