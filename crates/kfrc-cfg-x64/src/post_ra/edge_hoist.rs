@@ -126,7 +126,7 @@ pub(crate) fn run(blocks: &mut [MBlock], frame: Option<PReg>, spill: (i32, i32))
                 let Reg::Phys(p) = dst else {
                     return false;
                 };
-                if matches!(p, PReg::Rsp | PReg::Rbp) {
+                if p == PReg::Rsp || Some(p) == frame {
                     return false;
                 }
                 dests |= bit(p);

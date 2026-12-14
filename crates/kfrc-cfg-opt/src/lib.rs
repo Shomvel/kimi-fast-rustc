@@ -582,11 +582,15 @@ pub fn optimize_function_with_cha(
         let mc = run_memcpyopt(&mut reduced);
         let mc_progress = mc.copies_forwarded > 0
             || mc.narrow_or_inplace_copies > 0
-            || mc.dead_slot_writes_removed > 0;
+            || mc.dead_slot_writes_removed > 0
+            || mc.tags_threaded > 0;
         stats.memcpyopt += mc;
         if mc_progress {
             reduced.bump_mem_epoch();
             reduced.bump_def_epoch();
+            if mc.tags_threaded > 0 {
+                reduced.bump_cfg_epoch();
+            }
             env.post_pass(&reduced, "memcpyopt");
         }
         cache.mark_memcpyopt_fresh(&reduced);
@@ -686,11 +690,15 @@ pub fn optimize_function_with_cha(
                     let mc2 = run_memcpyopt(&mut reduced2);
                     mc_changed = mc2.copies_forwarded > 0
                         || mc2.narrow_or_inplace_copies > 0
-                        || mc2.dead_slot_writes_removed > 0;
+                        || mc2.dead_slot_writes_removed > 0
+                        || mc2.tags_threaded > 0;
                     stats.memcpyopt += mc2;
                     if mc_changed {
                         reduced2.bump_mem_epoch();
                         reduced2.bump_def_epoch();
+                        if mc2.tags_threaded > 0 {
+                            reduced2.bump_cfg_epoch();
+                        }
                         env.post_pass(&reduced2, "memcpyopt");
                     }
                     cache.mark_memcpyopt_fresh(&reduced2);
