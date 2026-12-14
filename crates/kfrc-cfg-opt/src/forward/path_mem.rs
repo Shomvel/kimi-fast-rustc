@@ -1,18 +1,18 @@
 use super::*;
+pub(super) use crate::semantic::dom_rel::{cmp_implies, invert_cmp_op, swap_cmp_op};
 
 /// Dominator-scoped path-sensitive facts inherited down the dominator tree and refined on
 /// single-predecessor `Branch` / `Switch` edges and `Assume` instructions.
 ///
-/// Enables sound deduplication of dominated comparisons, edge constant substitution, and
-/// offset-implied bounds-check elimination (BCE) for Rust slice splits and chunked loops.
+/// Thin forward-pass adapter over [`crate::semantic::BlockRelations`] and
+/// [`crate::semantic::SemanticQuery`] (single source of truth for comparison folding,
+/// edge constant substitution, and offset-implied BCE).
 #[derive(Clone, Default)]
 pub(super) struct PathFacts {
     /// Unified dominator-scoped relational facts (`eq_vars`, `eq_consts`, `not_eq_consts`,
-    /// `lt_u`, `assume_lt_u`, `u_ge_const`, and 5D `refined` facts).
+    /// `lt_u`, `assume_lt_u`, `u_ge_const`, `known_cmps`, and 5D `refined` facts).
     pub(super) rel: crate::semantic::BlockRelations,
     known_bool: Vec<(ValueId, bool)>,
-    /// Canonical true comparisons `(op, is_signed, lhs, rhs)`.
-    known_cmps: Vec<(BinaryOp, bool, ValueId, ValueId)>,
 }
 
 impl PathFacts {
@@ -54,19 +54,14 @@ impl PathFacts {
     }
 
     pub(super) fn record_assume_true(&mut self, out: &Function, cond: ValueId) {
-        self.record_true(out, cond);
+        if self.known_bool.len() < 32 && !self.known_bool.iter().any(|&(k, _)| k == cond) {
+            self.known_bool.push((cond, true));
+        }
         self.rel.ingest_true_cond_with_vals(out, &[], cond, true);
     }
 
     pub(super) fn record_bounds_check(&mut self, out: &Function, idx: ValueId, len: ValueId) {
         self.rel.record_bounds_check_with_vals(out, &[], idx, len);
-        if self.known_cmps.len() < 32
-            && !self
-                .known_cmps
-                .contains(&(BinaryOp::Lt, false, idx, len))
-        {
-            self.known_cmps.push((BinaryOp::Lt, false, idx, len));
-        }
     }
 
     /// True if `idx <u len` is proven by an earlier dominating `Assume` or `BoundsCheck`.
@@ -83,94 +78,19 @@ impl PathFacts {
         if self.known_bool.len() < 32 && !self.known_bool.iter().any(|&(k, _)| k == cond) {
             self.known_bool.push((cond, true));
         }
-        let rec = out.inst(cond);
-        if rec.op == Opcode::BinOp {
-            let op = decode_binop(rec.aux);
-            let a = ValueId(rec.a);
-            let b = ValueId(rec.b);
-            // L2: IEEE-754 float comparisons have NaN and -0.0 == +0.0 semantics; never record integer bit facts.
-            if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
-                || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
-            {
-                return;
-            }
-            let signed = rec.is_signed();
-            if matches!(
-                op,
-                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-            ) {
-                self.rel.ingest_true_cond_with_vals(out, &[], cond, false);
-                if self.known_cmps.len() < 32 {
-                    self.known_cmps.push((op, signed, a, b));
-                }
-            }
-        }
+        self.rel.ingest_true_cond_with_vals(out, &[], cond, false);
     }
 
     pub(super) fn record_false(&mut self, out: &Function, cond: ValueId) {
         if self.known_bool.len() < 32 && !self.known_bool.iter().any(|&(k, _)| k == cond) {
             self.known_bool.push((cond, false));
         }
-        let rec = out.inst(cond);
-        if rec.op == Opcode::BinOp {
-            let op = decode_binop(rec.aux);
-            let a = ValueId(rec.a);
-            let b = ValueId(rec.b);
-            // L2: `!(a < b)` does NOT imply `a >= b` for IEEE-754 floats (NaN)!
-            if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
-                || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
-            {
-                return;
-            }
-            let signed = rec.is_signed();
-            if let Some(neg_op) = invert_cmp_op(op) {
-                self.rel.ingest_false_cond_with_vals(out, &[], cond);
-                if self.known_cmps.len() < 32 {
-                    self.known_cmps.push((neg_op, signed, a, b));
-                }
-            }
-        }
+        self.rel.ingest_false_cond_with_vals(out, &[], cond);
     }
 
     pub(super) fn proves_u_ge_const(&self, out: &Function, v: ValueId, k: u64) -> bool {
-        if k == 0 {
-            return true;
-        }
-        if k == 1 && self.is_not_eq_const(v, 0) {
-            return true;
-        }
-        if let Some(c) = const_scalar_of(out, v) {
-            return c >= k;
-        }
-        if let ValueFact::UnsignedRange { min, .. } = out.fact(v)
-            && min >= k
-        {
-            return true;
-        }
-        for &(kop, ks, ka, kb) in &self.known_cmps {
-            if ks {
-                continue;
-            }
-            if ka == v && let Some(c) = const_scalar_of(out, kb) {
-                match kop {
-                    BinaryOp::Ge if c >= k => return true,
-                    BinaryOp::Gt if c.saturating_add(1) >= k => return true,
-                    BinaryOp::Eq if c >= k => return true,
-                    BinaryOp::Ne if c == 0 && k == 1 => return true,
-                    _ => {}
-                }
-            }
-            if kb == v && let Some(c) = const_scalar_of(out, ka) {
-                match kop {
-                    BinaryOp::Le if c >= k => return true,
-                    BinaryOp::Lt if c.saturating_add(1) >= k => return true,
-                    BinaryOp::Eq if c >= k => return true,
-                    BinaryOp::Ne if c == 0 && k == 1 => return true,
-                    _ => {}
-                }
-            }
-        }
-        false
+        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel))
+            .proves_u_ge_const(v, k, None)
     }
 
     /// Bound a new unsigned subtraction under a dominating guard. Check the
@@ -180,13 +100,16 @@ impl PathFacts {
         let mut offset = const_scalar_of(f, rhs)?;
         let mut base = lhs;
         let r = f.inst(lhs);
-        if r.op == Opcode::BinOp && !r.is_signed()
+        if r.op == Opcode::BinOp
+            && !r.is_signed()
             && matches!(decode_binop(r.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
         {
             offset = offset.checked_add(const_scalar_of(f, ValueId(r.b))?)?;
             base = ValueId(r.a);
         }
-        let ValueFact::UnsignedRange { min, max } = f.fact(base) else { return None };
+        let ValueFact::UnsignedRange { min, max } = f.fact(base) else {
+            return None;
+        };
         if max == u64::MAX || !self.proves_u_ge_const(f, base, offset) {
             return None;
         }
@@ -197,101 +120,8 @@ impl PathFacts {
     }
 
     pub(super) fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
-        if matches!(out.types.shape(out.ty(v)), TypeShape::Float { .. }) {
-            return None;
-        }
-        if let Some(c) = const_scalar_of(out, v) {
-            return Some(c);
-        }
-        let mut best = match out.fact(v) {
-            ValueFact::Const(c) => Some(c),
-            ValueFact::UnsignedRange { max, .. } => Some(max),
-            _ => None,
-        };
-        if let Some((bits, false)) = out.scalar_int_info(out.ty(v))
-            && bits < 64
-        {
-            let type_max = (1u64 << bits) - 1;
-            best = Some(best.map_or(type_max, |b| b.min(type_max)));
-        }
-        for &(kop, ks, ka, kb) in &self.known_cmps {
-            if ks {
-                continue;
-            }
-            if ka == v && let Some(c) = const_scalar_of(out, kb) {
-                let bound = match kop {
-                    BinaryOp::Lt => c.checked_sub(1),
-                    BinaryOp::Le | BinaryOp::Eq => Some(c),
-                    _ => None,
-                };
-                if let Some(b) = bound {
-                    best = Some(best.map_or(b, |prev| prev.min(b)));
-                }
-            } else if kb == v && let Some(c) = const_scalar_of(out, ka) {
-                let bound = match kop {
-                    BinaryOp::Gt => c.checked_sub(1),
-                    BinaryOp::Ge | BinaryOp::Eq => Some(c),
-                    _ => None,
-                };
-                if let Some(b) = bound {
-                    best = Some(best.map_or(b, |prev| prev.min(b)));
-                }
-            }
-        }
-        if depth > 0 {
-            let rec = out.inst(v);
-            match rec.op {
-                Opcode::BinOp => {
-                    let op = decode_binop(rec.aux);
-                    if op == BinaryOp::Shr && !rec.is_signed()
-                        && let Some(sh) = const_scalar_of(out, ValueId(rec.b))
-                        && sh < 64
-                        && let Some(am) = self.max_u_of(out, ValueId(rec.a), depth - 1)
-                    {
-                        let shifted = am >> (sh as u32);
-                        best = Some(best.map_or(shifted, |prev| prev.min(shifted)));
-                    } else if op == BinaryOp::Rem && !rec.is_signed()
-                        && let Some(k) = const_scalar_of(out, ValueId(rec.b))
-                        && k > 0
-                    {
-                        let rmax = k - 1;
-                        best = Some(best.map_or(rmax, |prev| prev.min(rmax)));
-                    } else if op == BinaryOp::BitAnd {
-                        if let Some(m) = const_scalar_of(out, ValueId(rec.b)) {
-                            let am = self
-                                .max_u_of(out, ValueId(rec.a), depth - 1)
-                                .unwrap_or(u64::MAX);
-                            let b = am.min(m);
-                            best = Some(best.map_or(b, |prev| prev.min(b)));
-                        } else if let Some(m) = const_scalar_of(out, ValueId(rec.a)) {
-                            let bm = self
-                                .max_u_of(out, ValueId(rec.b), depth - 1)
-                                .unwrap_or(u64::MAX);
-                            let b = bm.min(m);
-                            best = Some(best.map_or(b, |prev| prev.min(b)));
-                        }
-                    }
-                }
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::IntToInt => {
-                    let src = ValueId(rec.a);
-                    if let (Some((sb, false)), Some((db, false))) = (
-                        out.scalar_int_info(out.ty(src)),
-                        out.scalar_int_info(out.ty(v)),
-                    ) && sb <= db
-                        && let Some(sm) = self.max_u_of(out, src, depth - 1)
-                    {
-                        best = Some(best.map_or(sm, |prev| prev.min(sm)));
-                    }
-                }
-                Opcode::Copy => {
-                    if let Some(sm) = self.max_u_of(out, ValueId(rec.a), depth - 1) {
-                        best = Some(best.map_or(sm, |prev| prev.min(sm)));
-                    }
-                }
-                _ => {}
-            }
-        }
-        best
+        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel))
+            .max_u_of(v, None, depth)
     }
 
     pub(super) fn eval_cmp(
@@ -302,369 +132,9 @@ impl PathFacts {
         a: ValueId,
         b: ValueId,
     ) -> Option<bool> {
-        // L2: Never fold IEEE-754 float comparisons via integer path facts.
-        if matches!(out.types.shape(out.ty(a)), TypeShape::Float { .. })
-            || matches!(out.types.shape(out.ty(b)), TypeShape::Float { .. })
-        {
-            return None;
-        }
-        let a_const = const_scalar_of(out, a);
-        let b_const = const_scalar_of(out, b);
-
-        // 0. Direct `not_eq_const` checks (from `Branch(x != K)` and `Switch` `otherwise` edges!):
-        //    proves `x == K -> false`, `x != K -> true`, and unsigned `x != 0 => x >= 1`!
-        if !self.rel.not_eq_consts.is_empty() {
-            if let Some(d) = b_const {
-                if self.is_not_eq_const(a, d) {
-                    if let Some(res) = cmp_implies(BinaryOp::Ne, op) {
-                        return Some(res);
-                    }
-                }
-                if !is_signed && self.is_not_eq_const(a, 0) {
-                    if d == 1 && let Some(res) = cmp_implies(BinaryOp::Ge, op) {
-                        return Some(res);
-                    }
-                    if d == 0 && let Some(res) = cmp_implies(BinaryOp::Gt, op) {
-                        return Some(res);
-                    }
-                }
-            } else if let Some(d) = a_const {
-                let swapped = swap_cmp_op(op);
-                if self.is_not_eq_const(b, d) {
-                    if let Some(res) = cmp_implies(BinaryOp::Ne, swapped) {
-                        return Some(res);
-                    }
-                }
-                if !is_signed && self.is_not_eq_const(b, 0) {
-                    if d == 1 && let Some(res) = cmp_implies(BinaryOp::Ge, swapped) {
-                        return Some(res);
-                    }
-                    if d == 0 && let Some(res) = cmp_implies(BinaryOp::Gt, swapped) {
-                        return Some(res);
-                    }
-                }
-            }
-        }
-
-        // 0.5. Unsigned upper-bound propagation through `Shr`, `BitAnd`, `Cast(IntToInt)`
-        //      (e.g. `b <= 0x7f` => `(b as usize) >> 5 <= 3 < 4` -> eliminates array BCE!).
-        if !is_signed {
-            if let Some(d) = b_const
-                && let Some(a_max) = self.max_u_of(out, a, 3)
-            {
-                if a_max < d {
-                    if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
-                        return Some(res);
-                    }
-                } else if a_max == d {
-                    if let Some(res) = cmp_implies(BinaryOp::Le, op) {
-                        return Some(res);
-                    }
-                }
-            } else if let Some(d) = a_const
-                && let Some(b_max) = self.max_u_of(out, b, 3)
-            {
-                let swapped = swap_cmp_op(op);
-                if b_max < d {
-                    if let Some(res) = cmp_implies(BinaryOp::Lt, swapped) {
-                        return Some(res);
-                    }
-                } else if b_max == d {
-                    if let Some(res) = cmp_implies(BinaryOp::Le, swapped) {
-                        return Some(res);
-                    }
-                }
-            }
-        }
-
-        if self.known_cmps.is_empty() {
-            return None;
-        }
-
-        // In N-bit arithmetic, x - y is zero exactly when x == y, even if the
-        // subtraction wraps. A dominating strict comparison also proves x != y.
-        if let Some(c) = b_const
-            && let Some((x, y, want_equal)) = difference_zero_test(out, a, op, is_signed, c)
-        {
-            for &(known, _, lhs, rhs) in &self.known_cmps {
-                if ((lhs == x && rhs == y) || (lhs == y && rhs == x))
-                    && let Some(equal) = cmp_implies(known, BinaryOp::Eq)
-                {
-                    return Some(equal == want_equal);
-                }
-            }
-        }
-
-        // 1. Direct & swapped comparison implication + constant bound tightening.
-        for &(kop, ks, ka, kb) in &self.known_cmps {
-            if ks != is_signed {
-                continue;
-            }
-            if ka == a && kb == b {
-                if let Some(res) = cmp_implies(kop, op) {
-                    return Some(res);
-                }
-            } else if ka == b && kb == a {
-                if let Some(res) = cmp_implies(swap_cmp_op(kop), op) {
-                    return Some(res);
-                }
-            } else if !is_signed && ka == a && let (Some(c), Some(d)) = (const_scalar_of(out, kb), b_const) {
-                if let Some(res) = unsigned_const_bound_implies(kop, c, op, d) {
-                    return Some(res);
-                }
-            } else if !is_signed && kb == a && let (Some(c), Some(d)) = (const_scalar_of(out, ka), b_const) {
-                if let Some(res) = unsigned_const_bound_implies(swap_cmp_op(kop), c, op, d) {
-                    return Some(res);
-                }
-            }
-        }
-
-        // 2. Unsigned 64-bit Offset-Implied BCE (slice splits & chunked buffer windows)!
-        if !is_signed && out.scalar_int_info(out.ty(a)) == Some((64, false)) {
-            let (a_base, a_off) = split_add_const(out, a);
-            let (b_base, b_off) = split_add_const(out, b);
-
-            for &(kop, ks, ka, kb) in &self.known_cmps {
-                if ks {
-                    continue;
-                }
-                // Normalize `kop` so we test `lo_v < hi_v` or `lo_v <= hi_v`.
-                let (norm_op, lo_v, hi_v) = match kop {
-                    BinaryOp::Lt | BinaryOp::Le => (kop, ka, kb),
-                    BinaryOp::Gt => (BinaryOp::Lt, kb, ka),
-                    BinaryOp::Ge => (BinaryOp::Le, kb, ka),
-                    _ => continue,
-                };
-
-                // Case A: Known `i < len` => `i + 1 <= len` (no overflow since `i < len <= u64::MAX`)
-                // and `i + 1 > i`! Eliminates redundant slice-split checks (`&s[..i]`, `&s[i..i+1]`, `&s[i+1..]`).
-                if norm_op == BinaryOp::Lt {
-                    if a_base == lo_v && a_off == 1 && b == hi_v {
-                        if let Some(res) = cmp_implies(BinaryOp::Le, op) {
-                            return Some(res);
-                        }
-                    } else if b_base == lo_v && b_off == 1 && a == hi_v {
-                        if let Some(res) = cmp_implies(BinaryOp::Ge, op) {
-                            return Some(res);
-                        }
-                    } else if a_base == lo_v && a_off == 1 && b == lo_v {
-                        if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
-                            return Some(res);
-                        }
-                    } else if b_base == lo_v && b_off == 1 && a == lo_v {
-                        if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
-                            return Some(res);
-                        }
-                    }
-                }
-
-                // Case B: Known `i < len - K` (or `i <= len - K`) with `len >= K` (no underflow!)
-                // => for all `0 <= k <= K`: `i + k < len` (and `i + K + 1 <= len`)!
-                if let Some((len_v, big_k)) = split_sub_const(out, hi_v)
-                    && self.proves_u_ge_const(out, len_v, big_k)
-                {
-                    let strict_max = if norm_op == BinaryOp::Lt {
-                        big_k
-                    } else {
-                        big_k.saturating_sub(1)
-                    };
-                    let le_max = if norm_op == BinaryOp::Lt {
-                        big_k.saturating_add(1)
-                    } else {
-                        big_k
-                    };
-                    if a_base == lo_v && b == len_v {
-                        if a_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
-                            if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
-                                return Some(res);
-                            }
-                        } else if a_off <= le_max {
-                            if let Some(res) = cmp_implies(BinaryOp::Le, op) {
-                                return Some(res);
-                            }
-                        }
-                    } else if b_base == lo_v && a == len_v {
-                        if b_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
-                            if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
-                                return Some(res);
-                            }
-                        } else if b_off <= le_max {
-                            if let Some(res) = cmp_implies(BinaryOp::Ge, op) {
-                                return Some(res);
-                            }
-                        }
-                    }
-                }
-
-                // Case C: Known `i + K < len` (or `i + K <= len`) where `i + K` cannot overflow
-                // (e.g. `AddUnchecked` OR `len <= isize::MAX` from Rust slice invariant with `i < len`)
-                // => for all `0 <= k <= K`, `i + k < len` (or `<= len`)!
-                let (lo_base, lo_off) = split_add_const(out, lo_v);
-                if lo_off > 0 && lo_off <= (i64::MAX as u64) {
-                    let lo_rec = out.inst(lo_v);
-                    let no_wrap = (lo_rec.op == Opcode::BinOp
-                        && decode_binop(lo_rec.aux) == BinaryOp::AddUnchecked)
-                        || (matches!(out.fact(hi_v), ValueFact::UnsignedRange { max, .. } if max <= i64::MAX as u64)
-                            && self.known_cmps.iter().any(|&(k2, s2, a2, b2)| {
-                                !s2 && ((k2 == BinaryOp::Lt && a2 == lo_base && b2 == hi_v)
-                                    || (k2 == BinaryOp::Gt && a2 == hi_v && b2 == lo_base))
-                            }));
-                    if no_wrap {
-                        if a_base == lo_base && b == hi_v && a_off <= lo_off {
-                            let implied = if norm_op == BinaryOp::Lt || a_off < lo_off {
-                                BinaryOp::Lt
-                            } else {
-                                BinaryOp::Le
-                            };
-                            if let Some(res) = cmp_implies(implied, op) {
-                                return Some(res);
-                            }
-                        } else if b_base == lo_base && a == hi_v && b_off <= lo_off {
-                            let implied = if norm_op == BinaryOp::Lt || b_off < lo_off {
-                                BinaryOp::Gt
-                            } else {
-                                BinaryOp::Ge
-                            };
-                            if let Some(res) = cmp_implies(implied, op) {
-                                return Some(res);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel))
+            .eval_cmp(op, is_signed, a, b, None)
     }
-}
-
-/// Recognize predicates equivalent to equality (or inequality) of a subtraction's operands.
-fn difference_zero_test(
-    out: &Function,
-    diff: ValueId,
-    op: BinaryOp,
-    signed: bool,
-    rhs: u64,
-) -> Option<(ValueId, ValueId, bool)> {
-    let rec = out.inst(diff);
-    if rec.op != Opcode::BinOp
-        || !matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
-    {
-        return None;
-    }
-    let ty = out.ty(diff);
-    let x = ValueId(rec.a);
-    let y = ValueId(rec.b);
-    let TypeShape::Int { width, signed: ty_signed } = out.types.shape(ty) else {
-        return None;
-    };
-    if width.bits(64) > 64 || out.ty(x) != ty || out.ty(y) != ty {
-        return None;
-    }
-    let unsigned = !signed && !ty_signed;
-    let want_equal = match (op, rhs) {
-        (BinaryOp::Eq, 0) => true,
-        (BinaryOp::Ne, 0) => false,
-        (BinaryOp::Le, 0) | (BinaryOp::Lt, 1) if unsigned => true,
-        (BinaryOp::Gt, 0) | (BinaryOp::Ge, 1) if unsigned => false,
-        _ => return None,
-    };
-    Some((x, y, want_equal))
-}
-
-pub(super) fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
-    Some(match op {
-        BinaryOp::Eq => BinaryOp::Ne,
-        BinaryOp::Ne => BinaryOp::Eq,
-        BinaryOp::Lt => BinaryOp::Ge,
-        BinaryOp::Le => BinaryOp::Gt,
-        BinaryOp::Gt => BinaryOp::Le,
-        BinaryOp::Ge => BinaryOp::Lt,
-        _ => return None,
-    })
-}
-
-pub(super) fn swap_cmp_op(op: BinaryOp) -> BinaryOp {
-    match op {
-        BinaryOp::Lt => BinaryOp::Gt,
-        BinaryOp::Le => BinaryOp::Ge,
-        BinaryOp::Gt => BinaryOp::Lt,
-        BinaryOp::Ge => BinaryOp::Le,
-        other => other,
-    }
-}
-
-pub(super) fn cmp_implies(known: BinaryOp, query: BinaryOp) -> Option<bool> {
-    match known {
-        BinaryOp::Eq => Some(matches!(query, BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge)),
-        BinaryOp::Ne => match query {
-            BinaryOp::Ne => Some(true),
-            BinaryOp::Eq => Some(false),
-            _ => None,
-        },
-        BinaryOp::Lt => Some(matches!(query, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Ne)),
-        BinaryOp::Le => match query {
-            BinaryOp::Le => Some(true),
-            BinaryOp::Gt => Some(false),
-            _ => None,
-        },
-        BinaryOp::Gt => Some(matches!(query, BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Ne)),
-        BinaryOp::Ge => match query {
-            BinaryOp::Ge => Some(true),
-            BinaryOp::Lt => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(super) fn unsigned_const_bound_implies(known: BinaryOp, c: u64, query: BinaryOp, d: u64) -> Option<bool> {
-    match known {
-        BinaryOp::Eq => Some(match query {
-            BinaryOp::Eq => c == d,
-            BinaryOp::Ne => c != d,
-            BinaryOp::Lt => c < d,
-            BinaryOp::Le => c <= d,
-            BinaryOp::Gt => c > d,
-            BinaryOp::Ge => c >= d,
-            _ => return None,
-        }),
-        BinaryOp::Ne if c == d => cmp_implies(BinaryOp::Ne, query),
-        BinaryOp::Ne if c == 0 && d == 1 => cmp_implies(BinaryOp::Ge, query),
-        BinaryOp::Ne if c == 0 && d == 0 => cmp_implies(BinaryOp::Gt, query),
-        BinaryOp::Lt if d >= c => cmp_implies(BinaryOp::Lt, query),
-        BinaryOp::Le if d > c => cmp_implies(BinaryOp::Lt, query),
-        BinaryOp::Le if d == c => cmp_implies(BinaryOp::Le, query),
-        BinaryOp::Gt if d <= c => cmp_implies(BinaryOp::Gt, query),
-        BinaryOp::Ge if d < c => cmp_implies(BinaryOp::Gt, query),
-        BinaryOp::Ge if d == c => cmp_implies(BinaryOp::Ge, query),
-        _ => None,
-    }
-}
-
-pub(super) fn split_add_const(out: &Function, v: ValueId) -> (ValueId, u64) {
-    let rec = out.inst(v);
-    if rec.op == Opcode::BinOp
-        && matches!(decode_binop(rec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
-    {
-        if let Some(c) = const_scalar_of(out, ValueId(rec.b)) {
-            return (ValueId(rec.a), c);
-        }
-        if let Some(c) = const_scalar_of(out, ValueId(rec.a)) {
-            return (ValueId(rec.b), c);
-        }
-    }
-    (v, 0)
-}
-
-pub(super) fn split_sub_const(out: &Function, v: ValueId) -> Option<(ValueId, u64)> {
-    let rec = out.inst(v);
-    if rec.op == Opcode::BinOp
-        && matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
-        && let Some(c) = const_scalar_of(out, ValueId(rec.b))
-    {
-        return Some((ValueId(rec.a), c));
-    }
-    None
 }
 
 pub(super) fn refine_path_facts_from_edge(

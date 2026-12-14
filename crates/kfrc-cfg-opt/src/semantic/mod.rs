@@ -7,11 +7,11 @@
 pub mod dom_rel;
 pub mod facts;
 
-pub use dom_rel::{BlockRelations, DomRelationTable, SemanticQuery};
+pub use dom_rel::{BlockRelations, DomRelationTable, SemanticQuery, SpecLoadMode};
 pub use facts::{SemanticFacts, SemanticVal};
 
 use kfrc_body::{BinaryOp, ScalarValidity, TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{DomTree, Function, Opcode, ValueId, decode_binop};
+use kfrc_cfg_ir::ir::{ConstData, DomTree, Function, Opcode, ValueFact, ValueId, decode_binop};
 
 /// Epoch-cacheable whole-function semantic analysis bundle (`SemanticVal` lattice +
 /// lazily constructed `DomRelationTable`), consumed by mid-end passes via [`SemanticQuery`].
@@ -220,21 +220,74 @@ pub fn is_unsigned_valid_range_ty(func: &Function, ty: kfrc_body::TyId, depth: u
 }
 
 /// Guaranteed alignment for safe Rust references `&T` / `&mut T` (and `&[T]` element alignment).
-/// NEVER emitted for raw pointers (`*const T` / `*mut T`) or packed fields.
+/// Delegates directly to [`kfrc_body::RecordedTypes::guaranteed_ref_align`].
+#[inline]
 pub fn guaranteed_ref_align(func: &Function, ty: kfrc_body::TyId) -> u64 {
-    let TypeShape::Reference { pointee, .. } = func.types.shape(ty) else {
-        return 1;
-    };
-    let align = match func.types.shape(*pointee) {
-        TypeShape::Slice { element } => func.types.size_align(*element).map_or(1, |sa| sa.align),
-        TypeShape::Str => 1,
-        _ => func.types.size_align(*pointee).map_or(1, |sa| sa.align),
-    };
-    if align >= 2 && align.is_power_of_two() {
-        align
-    } else {
-        1
+    func.types.guaranteed_ref_align(ty)
+}
+
+/// Single value-level fact query unifying `vals[v]`, `seed_value_facts`, `Function::fact(v)`
+/// (width-masked), and `Opcode::Const` (width-masked).
+pub fn value_facts(func: &Function, vals: &[SemanticVal], v: ValueId) -> SemanticFacts {
+    if !v.is_valid() || v.index() >= func.num_insts() {
+        return SemanticFacts::UNCONSTRAINED;
     }
+    if v.index() < vals.len() {
+        return vals[v.index()].facts();
+    }
+    let width_mask = func
+        .scalar_int_info(func.ty(v))
+        .filter(|&(b, _)| b > 0 && b < 64)
+        .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
+    let mut f = seed_value_facts(func, v).unwrap_or(SemanticFacts::UNCONSTRAINED);
+    let ir_fact = match func.fact(v) {
+        ValueFact::Const(c) => Some(SemanticFacts::constant(c & width_mask)),
+        ValueFact::UnsignedRange { min, max } => Some(SemanticFacts::unsigned_range(min, max)),
+        ValueFact::NonNull => Some(SemanticFacts::non_null_ref(1, 0)),
+        ValueFact::KnownVariant(idx) => Some(SemanticFacts::variant(idx)),
+        ValueFact::Unknown => None,
+    };
+    if let Some(irf) = ir_fact
+        && let Some(m) = f.meet(irf)
+    {
+        f = m;
+    }
+    let rec = func.inst(v);
+    if !rec.is_dead()
+        && rec.op == Opcode::Const
+        && let Some(ConstData::Scalar(s)) = func.consts.get(rec.aux as usize)
+    {
+        let cf = SemanticFacts::constant((*s as u64) & width_mask);
+        f = f.meet(cf).unwrap_or(cf);
+    }
+    f
+}
+
+/// Single width-masked scalar constant lookup combining `vals[v]`, `Function::fact(v)`, and `Opcode::Const`.
+#[inline]
+pub fn const_u64_with_vals(func: &Function, vals: &[SemanticVal], v: ValueId) -> Option<u64> {
+    if !v.is_valid() || v.index() >= func.num_insts() {
+        return None;
+    }
+    let width_mask = func
+        .scalar_int_info(func.ty(v))
+        .filter(|&(b, _)| b > 0 && b < 64)
+        .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
+    if v.index() < vals.len()
+        && let Some(c) = vals[v.index()].as_const()
+    {
+        return Some(c & width_mask);
+    }
+    if let ValueFact::Const(c) = func.fact(v) {
+        return Some(c & width_mask);
+    }
+    let rec = func.inst(v);
+    if rec.op == Opcode::Const
+        && let Some(ConstData::Scalar(s)) = func.consts.get(rec.aux as usize)
+    {
+        return Some((*s as u64) & width_mask);
+    }
+    None
 }
 
 /// Derive base `SemanticFacts` from a Rust `TyId` alone (used at value boundaries and widening).
@@ -243,14 +296,11 @@ pub fn seed_from_ty(func: &Function, ty: kfrc_body::TyId) -> Option<SemanticFact
     if matches!(shape, TypeShape::Float { .. }) {
         return None;
     }
-    if let TypeShape::Reference { pointee, .. } = shape
+    if matches!(shape, TypeShape::Reference { .. })
         && func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
     {
-        let align = guaranteed_ref_align(func, ty);
-        let deref = func
-            .types
-            .size_align(*pointee)
-            .map_or(0, |sa| u32::try_from(sa.size).unwrap_or(u32::MAX));
+        let align = func.types.guaranteed_ref_align(ty);
+        let deref = func.types.ref_deref_bytes(ty);
         return Some(SemanticFacts::non_null_ref(align, deref));
     }
     if let Some(ScalarValidity::Scalar(vr)) = func.types.scalar_validity(ty)
@@ -260,7 +310,7 @@ pub fn seed_from_ty(func: &Function, ty: kfrc_body::TyId) -> Option<SemanticFact
         let is_signed = !is_unsigned_valid_range_ty(func, ty, 4);
         return Some(SemanticFacts::from_valid_range_typed(vr, is_signed));
     }
-    if crate::util::is_thin_non_null_type(func, ty) {
+    if func.types.is_thin_non_null(ty) {
         return Some(SemanticFacts::non_null_ref(1, 0));
     }
     match shape {

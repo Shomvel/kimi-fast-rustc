@@ -6,14 +6,27 @@
 //! uniform read-only query interface for `reduce`, `cfg_simplify`, `licm_bce`, `loops`, `scev`,
 //! and `memcpyopt`.
 
-use kfrc_body::{BinaryOp, CastKind, Mutability, TypeOracle, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, Mutability, TypeShape};
 use kfrc_cfg_ir::ir::{
-    BlockId, DomTree, Function, JumpTarget, Opcode, SlotId, Terminator, ValueFact, ValueId,
-    decode_binop, decode_cast,
+    BlockId, DomTree, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId, decode_binop,
+    decode_cast,
 };
 
 use super::facts::{SemanticFacts, SemanticVal};
-use super::seed_value_facts;
+use super::{const_u64_with_vals, value_facts};
+
+/// Mode governing speculative `Load` safety in [`SemanticQuery::is_speculatable_load`].
+#[derive(Clone, Copy, Debug)]
+pub enum SpecLoadMode<'a> {
+    /// Diamond branch -> `Select`: strictly forbids escaped slots, `SHARED_UNKNOWN`,
+    /// and slots initialized by `StorageLive` in `live_slots_in_arm`.
+    BranchSelect { live_slots_in_arm: &'a [SlotId] },
+    /// Loop LICM preheader hoisting: always accepts strictly race-free loads, and when
+    /// `loop_is_read_only == true` (read-only, call-free, atomic-free loop), also accepts
+    /// in-bounds `is_freeze_or_primitive` local `SlotAddr` / `Param(&T/&mut T)` loads while
+    /// still strictly rejecting `!Freeze` / `UnsafeCell` / raw pointers.
+    ReadOnlyLoop { loop_is_read_only: bool },
+}
 
 /// Scoped relational facts valid at a dominator-tree node (or streamed within a block).
 #[derive(Clone, Default, Debug)]
@@ -33,6 +46,8 @@ pub struct BlockRelations {
     pub u_ge_const: Vec<(ValueId, u64)>,
     /// Per-value refined `SemanticFacts` on this dominated path.
     pub refined: Vec<(ValueId, SemanticFacts)>,
+    /// Canonical true comparisons `(op, is_signed, lhs, rhs)` for relational implication & offset BCE.
+    pub known_cmps: Vec<(BinaryOp, bool, ValueId, ValueId)>,
 }
 
 impl BlockRelations {
@@ -213,6 +228,11 @@ impl BlockRelations {
                 self.record_u_ge_const(c_len, k);
             }
         }
+        if self.known_cmps.len() < 32
+            && !self.known_cmps.contains(&(BinaryOp::Lt, false, idx, len))
+        {
+            self.known_cmps.push((BinaryOp::Lt, false, idx, len));
+        }
     }
 
     /// True if `idx <u len` is proven by an earlier dominating `Assume` or `BoundsCheck`
@@ -257,6 +277,14 @@ impl BlockRelations {
         }
         let op = decode_binop(rec.aux);
         let signed = rec.is_signed();
+        if matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        ) && self.known_cmps.len() < 32
+            && !self.known_cmps.contains(&(op, signed, a, b))
+        {
+            self.known_cmps.push((op, signed, a, b));
+        }
         let ac = const_u64_with_vals(func, vals, a);
         let bc = const_u64_with_vals(func, vals, b);
         match op {
@@ -356,6 +384,12 @@ impl BlockRelations {
         }
         let op = decode_binop(rec.aux);
         let signed = rec.is_signed();
+        if let Some(neg_op) = invert_cmp_op(op)
+            && self.known_cmps.len() < 32
+            && !self.known_cmps.contains(&(neg_op, signed, a, b))
+        {
+            self.known_cmps.push((neg_op, signed, a, b));
+        }
         let ac = const_u64_with_vals(func, vals, a);
         let bc = const_u64_with_vals(func, vals, b);
         match op {
@@ -433,7 +467,7 @@ impl BlockRelations {
             return;
         }
         match rec.op {
-            Opcode::Assume => {
+            Opcode::Assume if !kfrc_cfg_ir::PassEnv::get().is_disabled("assume_dom_bce") => {
                 self.ingest_true_cond_with_vals(func, vals, ValueId(rec.a), true);
             }
             Opcode::BoundsCheck => {
@@ -593,48 +627,10 @@ impl<'a> SemanticQuery<'a> {
         None
     }
 
-    /// Derive base `SemanticFacts` for `v` from `self.vals` if present, or fall back to
-    /// `seed_value_facts` + `Function::fact` + `Opcode::Const` when `self.vals` is empty/unpopulated.
+    /// Derive base `SemanticFacts` for `v` via the single-point [`value_facts`] helper.
+    #[inline]
     fn base_facts(&self, v: ValueId) -> SemanticFacts {
-        if !v.is_valid() || v.index() >= self.func.num_insts() {
-            return SemanticFacts::UNCONSTRAINED;
-        }
-        if v.index() < self.vals.len() {
-            return self.vals[v.index()].facts();
-        }
-        let width_mask = self
-            .func
-            .scalar_int_info(self.func.ty(v))
-            .filter(|&(b, _)| b > 0 && b < 64)
-            .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
-        let mut f = seed_value_facts(self.func, v).unwrap_or(SemanticFacts::UNCONSTRAINED);
-        let ir_fact = match self.func.fact(v) {
-            ValueFact::Const(c) => Some(SemanticFacts::constant(c & width_mask)),
-            ValueFact::UnsignedRange { min, max } => Some(SemanticFacts::unsigned_range(min, max)),
-            ValueFact::NonNull => Some(SemanticFacts::non_null_ref(1, 0)),
-            ValueFact::KnownVariant(idx) => Some(SemanticFacts::variant(idx)),
-            ValueFact::Unknown => None,
-        };
-        if let Some(irf) = ir_fact
-            && let Some(m) = f.meet(irf)
-        {
-            f = m;
-        }
-        let rec = self.func.inst(v);
-        if !rec.is_dead()
-            && rec.op == Opcode::Const
-            && let Some(kfrc_cfg_ir::ir::ConstData::Scalar(s)) =
-                self.func.consts.get(rec.aux as usize)
-        {
-            let c = (*s as u64) & width_mask;
-            let cf = SemanticFacts::constant(c);
-            if let Some(m) = f.meet(cf) {
-                f = m;
-            } else {
-                f = cf;
-            }
-        }
-        f
+        value_facts(self.func, self.vals, v)
     }
 
     /// Combined `SemanticFacts` for `v` at `at_block` (merging global lattice + dominator path facts).
@@ -696,8 +692,170 @@ impl<'a> SemanticQuery<'a> {
         !self.val_facts(v, at_block).excludes_const(k)
     }
 
-    /// Evaluate a scalar integer comparison (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`) using unified 5D
-    /// `SemanticFacts` + dominator-path relations. Never folds floating-point or >64-bit types.
+    /// True if unsigned `v >= k` is provable at `at_block` via 5D facts, `u_ge_const`,
+    /// `not_eq_consts(v, 0)`, or dominating `known_cmps`.
+    pub fn proves_u_ge_const(&self, v: ValueId, k: u64, at_block: Option<BlockId>) -> bool {
+        if k == 0 {
+            return true;
+        }
+        if k == 1 && !self.may_equal_const(v, 0, at_block) {
+            return true;
+        }
+        let vf = self.val_facts(v, at_block);
+        if vf.umin >= k {
+            return true;
+        }
+        if let Some(rel) = self.rel_at(at_block) {
+            let cv = rel.canonical_var(self.func, v);
+            if rel
+                .u_ge_const
+                .iter()
+                .any(|&(lv, m)| (lv == v || lv == cv) && m >= k)
+            {
+                return true;
+            }
+            for &(kop, ks, ka, kb) in &rel.known_cmps {
+                if ks {
+                    continue;
+                }
+                if ka == v
+                    && let Some(c) = const_u64_with_vals(self.func, self.vals, kb)
+                {
+                    match kop {
+                        BinaryOp::Ge | BinaryOp::Eq if c >= k => return true,
+                        BinaryOp::Gt if c.saturating_add(1) >= k => return true,
+                        BinaryOp::Ne if c == 0 && k == 1 => return true,
+                        _ => {}
+                    }
+                }
+                if kb == v
+                    && let Some(c) = const_u64_with_vals(self.func, self.vals, ka)
+                {
+                    match kop {
+                        BinaryOp::Le | BinaryOp::Eq if c >= k => return true,
+                        BinaryOp::Lt if c.saturating_add(1) >= k => return true,
+                        BinaryOp::Ne if c == 0 && k == 1 => return true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Derive a tight unsigned upper bound for `v` at `at_block`, walking through `Shr`, `Rem`,
+    /// `BitAnd`, zero-extending `Cast(IntToInt)`, and `Copy` up to `depth` levels.
+    pub fn max_u_of(&self, v: ValueId, at_block: Option<BlockId>, depth: u8) -> Option<u64> {
+        if !v.is_valid()
+            || v.index() >= self.func.num_insts()
+            || matches!(self.func.types.shape(self.func.ty(v)), TypeShape::Float { .. })
+        {
+            return None;
+        }
+        if let Some(c) = const_u64_with_vals(self.func, self.vals, v) {
+            return Some(c);
+        }
+        let vf = self.val_facts(v, at_block);
+        let mut best = (vf.umax < u64::MAX).then_some(vf.umax);
+        if let Some((bits, false)) = self.func.scalar_int_info(self.func.ty(v))
+            && bits < 64
+        {
+            let type_max = (1u64 << bits) - 1;
+            best = Some(best.map_or(type_max, |b| b.min(type_max)));
+        }
+        if let Some(rel) = self.rel_at(at_block) {
+            for &(kop, ks, ka, kb) in &rel.known_cmps {
+                if ks {
+                    continue;
+                }
+                if ka == v
+                    && let Some(c) = const_u64_with_vals(self.func, self.vals, kb)
+                {
+                    let bound = match kop {
+                        BinaryOp::Lt => c.checked_sub(1),
+                        BinaryOp::Le | BinaryOp::Eq => Some(c),
+                        _ => None,
+                    };
+                    if let Some(b) = bound {
+                        best = Some(best.map_or(b, |prev| prev.min(b)));
+                    }
+                } else if kb == v
+                    && let Some(c) = const_u64_with_vals(self.func, self.vals, ka)
+                {
+                    let bound = match kop {
+                        BinaryOp::Gt => c.checked_sub(1),
+                        BinaryOp::Ge | BinaryOp::Eq => Some(c),
+                        _ => None,
+                    };
+                    if let Some(b) = bound {
+                        best = Some(best.map_or(b, |prev| prev.min(b)));
+                    }
+                }
+            }
+        }
+        if depth > 0 {
+            let rec = self.func.inst(v);
+            match rec.op {
+                Opcode::BinOp => {
+                    let op = decode_binop(rec.aux);
+                    if op == BinaryOp::Shr
+                        && !rec.is_signed()
+                        && let Some(sh) = const_u64_with_vals(self.func, self.vals, ValueId(rec.b))
+                        && sh < 64
+                        && let Some(am) = self.max_u_of(ValueId(rec.a), at_block, depth - 1)
+                    {
+                        let shifted = am >> (sh as u32);
+                        best = Some(best.map_or(shifted, |prev| prev.min(shifted)));
+                    } else if op == BinaryOp::Rem
+                        && !rec.is_signed()
+                        && let Some(k) = const_u64_with_vals(self.func, self.vals, ValueId(rec.b))
+                        && k > 0
+                    {
+                        let rmax = k - 1;
+                        best = Some(best.map_or(rmax, |prev| prev.min(rmax)));
+                    } else if op == BinaryOp::BitAnd {
+                        if let Some(m) = const_u64_with_vals(self.func, self.vals, ValueId(rec.b)) {
+                            let am = self
+                                .max_u_of(ValueId(rec.a), at_block, depth - 1)
+                                .unwrap_or(u64::MAX);
+                            let b = am.min(m);
+                            best = Some(best.map_or(b, |prev| prev.min(b)));
+                        } else if let Some(m) =
+                            const_u64_with_vals(self.func, self.vals, ValueId(rec.a))
+                        {
+                            let bm = self
+                                .max_u_of(ValueId(rec.b), at_block, depth - 1)
+                                .unwrap_or(u64::MAX);
+                            let b = bm.min(m);
+                            best = Some(best.map_or(b, |prev| prev.min(b)));
+                        }
+                    }
+                }
+                Opcode::Cast if decode_cast(rec.aux) == CastKind::IntToInt => {
+                    let src = ValueId(rec.a);
+                    if let (Some((sb, false)), Some((db, false))) = (
+                        self.func.scalar_int_info(self.func.ty(src)),
+                        self.func.scalar_int_info(self.func.ty(v)),
+                    ) && sb <= db
+                        && let Some(sm) = self.max_u_of(src, at_block, depth - 1)
+                    {
+                        best = Some(best.map_or(sm, |prev| prev.min(sm)));
+                    }
+                }
+                Opcode::Copy => {
+                    if let Some(sm) = self.max_u_of(ValueId(rec.a), at_block, depth - 1) {
+                        best = Some(best.map_or(sm, |prev| prev.min(sm)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        best
+    }
+
+    /// Single comparison-folding engine combining 5D `SemanticFacts`, dominator-path `known_cmps`
+    /// (`difference_zero_test`, direct/swapped implication, constant bound tightening, 64-bit
+    /// unsigned offset-implied BCE), `not_eq_consts`, and `max_u_of`. Never folds floats.
     pub fn eval_cmp(
         &self,
         op: BinaryOp,
@@ -710,16 +868,257 @@ impl<'a> SemanticQuery<'a> {
             || !rhs.is_valid()
             || lhs.index() >= self.func.num_insts()
             || rhs.index() >= self.func.num_insts()
+            || matches!(self.func.types.shape(self.func.ty(lhs)), TypeShape::Float { .. })
+            || matches!(self.func.types.shape(self.func.ty(rhs)), TypeShape::Float { .. })
         {
             return None;
         }
+        let is_signed = signed;
+        let rel = self.rel_at(at_block);
+        let a_const = const_u64_with_vals(self.func, self.vals, lhs);
+        let b_const = const_u64_with_vals(self.func, self.vals, rhs);
+
+        // 1. Direct `not_eq_const` checks (including `x != 0 => x >= 1, x > 0` for unsigned).
+        if let Some(r) = rel
+            && !r.not_eq_consts.is_empty()
+        {
+            if let Some(d) = b_const {
+                if r.is_not_eq_const(lhs, d)
+                    && let Some(res) = cmp_implies(BinaryOp::Ne, op)
+                {
+                    return Some(res);
+                }
+                if !is_signed && r.is_not_eq_const(lhs, 0) {
+                    if d == 1
+                        && let Some(res) = cmp_implies(BinaryOp::Ge, op)
+                    {
+                        return Some(res);
+                    }
+                    if d == 0
+                        && let Some(res) = cmp_implies(BinaryOp::Gt, op)
+                    {
+                        return Some(res);
+                    }
+                }
+            } else if let Some(d) = a_const {
+                let swapped = swap_cmp_op(op);
+                if r.is_not_eq_const(rhs, d)
+                    && let Some(res) = cmp_implies(BinaryOp::Ne, swapped)
+                {
+                    return Some(res);
+                }
+                if !is_signed && r.is_not_eq_const(rhs, 0) {
+                    if d == 1
+                        && let Some(res) = cmp_implies(BinaryOp::Ge, swapped)
+                    {
+                        return Some(res);
+                    }
+                    if d == 0
+                        && let Some(res) = cmp_implies(BinaryOp::Gt, swapped)
+                    {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+
+        // 2. Unsigned upper-bound propagation through `Shr`, `BitAnd`, `Rem`, `Cast(IntToInt)`.
+        if !is_signed {
+            if let Some(d) = b_const
+                && let Some(a_max) = self.max_u_of(lhs, at_block, 3)
+            {
+                if a_max < d
+                    && let Some(res) = cmp_implies(BinaryOp::Lt, op)
+                {
+                    return Some(res);
+                }
+                if a_max == d
+                    && let Some(res) = cmp_implies(BinaryOp::Le, op)
+                {
+                    return Some(res);
+                }
+            } else if let Some(d) = a_const
+                && let Some(b_max) = self.max_u_of(rhs, at_block, 3)
+            {
+                let swapped = swap_cmp_op(op);
+                if b_max < d
+                    && let Some(res) = cmp_implies(BinaryOp::Lt, swapped)
+                {
+                    return Some(res);
+                }
+                if b_max == d
+                    && let Some(res) = cmp_implies(BinaryOp::Le, swapped)
+                {
+                    return Some(res);
+                }
+            }
+        }
+
+        // 3. Dominating `known_cmps` (difference-zero test, direct/swapped implication,
+        //    constant bound tightening, and 64-bit unsigned offset-implied BCE).
+        if let Some(r) = rel
+            && !r.known_cmps.is_empty()
+        {
+            if let Some(c) = b_const
+                && let Some((x, y, want_equal)) =
+                    difference_zero_test(self.func, lhs, op, is_signed, c)
+            {
+                for &(known, _, kl, kr) in &r.known_cmps {
+                    if ((kl == x && kr == y) || (kl == y && kr == x))
+                        && let Some(equal) = cmp_implies(known, BinaryOp::Eq)
+                    {
+                        return Some(equal == want_equal);
+                    }
+                }
+            }
+
+            for &(kop, ks, ka, kb) in &r.known_cmps {
+                if ks != is_signed {
+                    continue;
+                }
+                if ka == lhs && kb == rhs {
+                    if let Some(res) = cmp_implies(kop, op) {
+                        return Some(res);
+                    }
+                } else if ka == rhs && kb == lhs {
+                    if let Some(res) = cmp_implies(swap_cmp_op(kop), op) {
+                        return Some(res);
+                    }
+                } else if !is_signed
+                    && ka == lhs
+                    && let (Some(c), Some(d)) =
+                        (const_u64_with_vals(self.func, self.vals, kb), b_const)
+                {
+                    if let Some(res) = unsigned_const_bound_implies(kop, c, op, d) {
+                        return Some(res);
+                    }
+                } else if !is_signed
+                    && kb == lhs
+                    && let (Some(c), Some(d)) =
+                        (const_u64_with_vals(self.func, self.vals, ka), b_const)
+                    && let Some(res) = unsigned_const_bound_implies(swap_cmp_op(kop), c, op, d)
+                {
+                    return Some(res);
+                }
+            }
+
+            if !is_signed && self.func.scalar_int_info(self.func.ty(lhs)) == Some((64, false)) {
+                let (a_base, a_off) = split_add_const(self.func, self.vals, lhs);
+                let (b_base, b_off) = split_add_const(self.func, self.vals, rhs);
+
+                for &(kop, ks, ka, kb) in &r.known_cmps {
+                    if ks {
+                        continue;
+                    }
+                    let (norm_op, lo_v, hi_v) = match kop {
+                        BinaryOp::Lt | BinaryOp::Le => (kop, ka, kb),
+                        BinaryOp::Gt => (BinaryOp::Lt, kb, ka),
+                        BinaryOp::Ge => (BinaryOp::Le, kb, ka),
+                        _ => continue,
+                    };
+
+                    // Case A: `i < len` => `i + 1 <= len` and `i + 1 > i`.
+                    if norm_op == BinaryOp::Lt {
+                        if a_base == lo_v && a_off == 1 && rhs == hi_v {
+                            if let Some(res) = cmp_implies(BinaryOp::Le, op) {
+                                return Some(res);
+                            }
+                        } else if b_base == lo_v && b_off == 1 && lhs == hi_v {
+                            if let Some(res) = cmp_implies(BinaryOp::Ge, op) {
+                                return Some(res);
+                            }
+                        } else if a_base == lo_v && a_off == 1 && rhs == lo_v {
+                            if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
+                                return Some(res);
+                            }
+                        } else if b_base == lo_v
+                            && b_off == 1
+                            && lhs == lo_v
+                            && let Some(res) = cmp_implies(BinaryOp::Lt, op)
+                        {
+                            return Some(res);
+                        }
+                    }
+
+                    // Case B: `i < len - K` (or `<=`) with `len >= K` => `i + k < len` (`k <= K`).
+                    if let Some((len_v, big_k)) = split_sub_const(self.func, self.vals, hi_v)
+                        && self.proves_u_ge_const(len_v, big_k, at_block)
+                    {
+                        let strict_max = if norm_op == BinaryOp::Lt {
+                            big_k
+                        } else {
+                            big_k.saturating_sub(1)
+                        };
+                        let le_max = if norm_op == BinaryOp::Lt {
+                            big_k.saturating_add(1)
+                        } else {
+                            big_k
+                        };
+                        if a_base == lo_v && rhs == len_v {
+                            if a_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
+                                if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
+                                    return Some(res);
+                                }
+                            } else if a_off <= le_max
+                                && let Some(res) = cmp_implies(BinaryOp::Le, op)
+                            {
+                                return Some(res);
+                            }
+                        } else if b_base == lo_v && lhs == len_v {
+                            if b_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
+                                if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
+                                    return Some(res);
+                                }
+                            } else if b_off <= le_max
+                                && let Some(res) = cmp_implies(BinaryOp::Ge, op)
+                            {
+                                return Some(res);
+                            }
+                        }
+                    }
+
+                    // Case C: `i + K < len` (or `<=`) without wrap => `i + k < len` (`0 <= k <= K`).
+                    let (lo_base, lo_off) = split_add_const(self.func, self.vals, lo_v);
+                    if lo_off > 0 && lo_off <= (i64::MAX as u64) {
+                        let lo_rec = self.func.inst(lo_v);
+                        let no_wrap = (lo_rec.op == Opcode::BinOp
+                            && decode_binop(lo_rec.aux) == BinaryOp::AddUnchecked)
+                            || (self.val_facts(hi_v, at_block).umax <= i64::MAX as u64
+                                && r.known_cmps.iter().any(|&(k2, s2, a2, b2)| {
+                                    !s2 && ((k2 == BinaryOp::Lt && a2 == lo_base && b2 == hi_v)
+                                        || (k2 == BinaryOp::Gt && a2 == hi_v && b2 == lo_base))
+                                }));
+                        if no_wrap {
+                            if a_base == lo_base && rhs == hi_v && a_off <= lo_off {
+                                let implied = if norm_op == BinaryOp::Lt || a_off < lo_off {
+                                    BinaryOp::Lt
+                                } else {
+                                    BinaryOp::Le
+                                };
+                                if let Some(res) = cmp_implies(implied, op) {
+                                    return Some(res);
+                                }
+                            } else if b_base == lo_base && lhs == hi_v && b_off <= lo_off {
+                                let implied = if norm_op == BinaryOp::Lt || b_off < lo_off {
+                                    BinaryOp::Gt
+                                } else {
+                                    BinaryOp::Ge
+                                };
+                                if let Some(res) = cmp_implies(implied, op) {
+                                    return Some(res);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Unified 5D `SemanticFacts` & canonical-var scalar integer comparison folding.
         let (bits, _ty_signed) = self
             .func
             .scalar_int_info(self.func.ty(lhs))
             .filter(|&(b, _)| b > 0 && b <= 64)?;
-        let is_signed = signed;
-
-        let rel = self.rel_at(at_block);
         let cl = rel.map_or(lhs, |r| r.canonical_var(self.func, lhs));
         let cr = rel.map_or(rhs, |r| r.canonical_var(self.func, rhs));
         if cl == cr {
@@ -941,17 +1340,16 @@ impl<'a> SemanticQuery<'a> {
         false
     }
 
-    /// Single source of truth for speculative load safety (`cfg_simplify` diamond Select &
+    /// Single source of truth for speculative load safety (`cfg_simplify` diamond `Select` and
     /// `loops` LICM): true ONLY if `load_v` in `bb` is both provably in-bounds (non-faulting)
-    /// AND provably data-race-free (`Frozen`/`ReadOnlyConst`, unescaped local `StackSlot`,
-    /// unescaped `Unique` / `protected_unique_mask` / `protected_frozen_mask`, or read-only
-    /// `SymbolAddr` data object). NEVER speculates on `!Freeze`/`UnsafeCell` (`SHARED_UNKNOWN`)
-    /// or `infrequent()` cold blocks or slots initialized by `StorageLive` in `live_slots_in_arm`.
-    pub fn is_race_free_speculatable_load(
+    /// AND provably data-race-free under [`SpecLoadMode`]. NEVER speculates on `!Freeze` /
+    /// `UnsafeCell` (`SHARED_UNKNOWN`), `infrequent()` cold blocks, retired slots, or slots
+    /// initialized by `StorageLive` in `live_slots_in_arm`.
+    pub fn is_speculatable_load(
         &self,
         bb: BlockId,
         load_v: ValueId,
-        live_slots_in_arm: &[SlotId],
+        mode: SpecLoadMode<'_>,
     ) -> bool {
         if !load_v.is_valid()
             || load_v.index() >= self.func.num_insts()
@@ -974,6 +1372,10 @@ impl<'a> SemanticQuery<'a> {
         if load_sz == 0 {
             return true;
         }
+        let (live_slots_in_arm, read_only_loop) = match mode {
+            SpecLoadMode::BranchSelect { live_slots_in_arm } => (live_slots_in_arm, false),
+            SpecLoadMode::ReadOnlyLoop { loop_is_read_only } => (&[][..], loop_is_read_only),
+        };
         let alias_race_free = rec.alias.is_frozen_or_const()
             || (rec.alias.unique_index().is_some() && !rec.alias.is_escaped(block.escape_out));
 
@@ -1013,164 +1415,16 @@ impl<'a> SemanticQuery<'a> {
                     let in_bounds = off
                         .checked_add(load_sz)
                         .is_some_and(|end| end <= u64::from(slot.size));
-                    let race_free =
-                        alias_race_free || !slot.alias.is_escaped(block.escape_out);
-                    return in_bounds && race_free;
-                }
-                Opcode::Param => {
-                    let pi = pr.aux as usize;
-                    let race_free = alias_race_free
-                        || (pi < 63
-                            && ((self.func.protected_unique_mask
-                                | self.func.protected_frozen_mask)
-                                & (1u64 << pi))
-                                != 0);
-                    if !race_free {
-                        return false;
-                    }
-                    let Some(end) = off.checked_add(load_sz) else {
-                        return false;
-                    };
-                    let deref_arg = self.func.deref_args.get(pi).copied().unwrap_or(0);
-                    if end <= u64::from(deref_arg) {
-                        return true;
-                    }
-                    let f = self.val_facts(cur, Some(bb));
-                    if f.non_null && end <= u64::from(f.deref_bytes) {
-                        return true;
-                    }
-                    if let TypeShape::Reference {
-                        pointee,
-                        mutability: Mutability::Not,
-                    } = self.func.types.shape(self.func.ty(cur))
-                        && let Some(sa) = self.func.types.size_align(*pointee)
-                        && end <= sa.size
-                    {
-                        return true;
-                    }
-                    return false;
-                }
-                Opcode::SymbolAddr => {
-                    if let Some(sym) = self.func.symbols.get(pr.aux as usize)
-                        && let Some(obj) = self
-                            .func
-                            .data_objects
-                            .iter()
-                            .find(|o| o.symbol == *sym && !o.writable && !o.thread_local)
-                    {
-                        return off
-                            .checked_add(load_sz)
-                            .is_some_and(|end| end <= obj.bytes.len() as u64);
-                    }
-                    return false;
-                }
-                _ => {
-                    // References projected out of structs / fat pointers (`ExtractWord` / `Field`):
-                    // require proven race-free alias domain (`Frozen`/`ReadOnlyConst`/unescaped `Unique`)
-                    // AND `SemanticFacts::deref_bytes` (or immutable `&T` pointee size) covering
-                    // `[off, off + load_sz)`.
-                    if !alias_race_free {
-                        return false;
-                    }
-                    let Some(end) = off.checked_add(load_sz) else {
-                        return false;
-                    };
-                    let f = self.val_facts(cur, Some(bb));
-                    if f.non_null && end <= u64::from(f.deref_bytes) {
-                        return true;
-                    }
-                    if rec.alias.is_frozen_or_const()
-                        && let TypeShape::Reference {
-                            pointee,
-                            mutability: Mutability::Not,
-                        } = self.func.types.shape(self.func.ty(cur))
-                        && let Some(sa) = self.func.types.size_align(*pointee)
-                        && end <= sa.size
-                    {
-                        return true;
-                    }
-                    return false;
-                }
-            }
-        }
-        false
-    }
-
-    /// LICM speculative load gate: always accepts [`Self::is_race_free_speculatable_load`],
-    /// and inside a strictly read-only, call-free, atomic-free loop (`loop_is_read_only == true`),
-    /// also accepts in-bounds `SlotAddr` or deref-safe `Param` loads whose underlying Rust type
-    /// is proven `Freeze` (or a leaf call-free function's local stack slot), since Rust's memory
-    /// model prohibits concurrent unsynchronized mutation of `Freeze` data without `UnsafeCell`.
-    pub fn is_licm_speculatable_load(
-        &self,
-        bb: BlockId,
-        load_v: ValueId,
-        loop_is_read_only: bool,
-    ) -> bool {
-        if self.is_race_free_speculatable_load(bb, load_v, &[]) {
-            return true;
-        }
-        if !loop_is_read_only
-            || !load_v.is_valid()
-            || load_v.index() >= self.func.num_insts()
-            || bb.index() >= self.func.blocks.len()
-        {
-            return false;
-        }
-        if self.func.blocks[bb.index()].infrequent() {
-            return false;
-        }
-        let rec = self.func.inst(load_v);
-        if rec.is_dead() || rec.is_pinned() || rec.op != Opcode::Load {
-            return false;
-        }
-        let load_sz = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(
-            self.func,
-            self.func.ty(load_v),
-        ));
-        if load_sz == 0 {
-            return true;
-        }
-        let mut cur = ValueId(rec.a);
-        let mut off = u64::from(rec.aux);
-        for _ in 0..8 {
-            if !cur.is_valid() || cur.index() >= self.func.num_insts() {
-                return false;
-            }
-            let pr = self.func.inst(cur);
-            match pr.op {
-                Opcode::Copy => cur = ValueId(pr.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(pr.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    cur = ValueId(pr.a);
-                }
-                Opcode::FieldAddr => {
-                    let Some(next_off) = off.checked_add(u64::from(pr.aux)) else {
-                        return false;
-                    };
-                    off = next_off;
-                    cur = ValueId(pr.a);
-                }
-                Opcode::SlotAddr => {
-                    let sid = SlotId(pr.aux);
-                    if sid.index() >= self.func.slots.len() || self.func.is_slot_retired(sid) {
-                        return false;
-                    }
-                    let slot = &self.func.slots[sid.index()];
-                    let in_bounds = off
-                        .checked_add(load_sz)
-                        .is_some_and(|end| end <= u64::from(slot.size));
                     if !in_bounds {
                         return false;
                     }
-                    if self.func.types.is_unsafe_cell(slot.ty) {
+                    if alias_race_free || !slot.alias.is_escaped(block.escape_out) {
+                        return true;
+                    }
+                    if !read_only_loop || self.func.types.is_unsafe_cell(slot.ty) {
                         return false;
                     }
-                    if is_type_freeze_or_primitive(self.func, slot.ty) {
+                    if self.func.types.is_freeze_or_primitive(slot.ty) {
                         return true;
                     }
                     // A leaf function with zero external calls/asm can never share its local stack
@@ -1191,96 +1445,87 @@ impl<'a> SemanticQuery<'a> {
                     let Some(end) = off.checked_add(load_sz) else {
                         return false;
                     };
-                    let deref_ok = end <= u64::from(self.func.deref_args.get(pi).copied().unwrap_or(0))
+                    let pty = self.func.ty(cur);
+                    let deref_arg = self.func.deref_args.get(pi).copied().unwrap_or(0);
+                    let deref_ok = end <= u64::from(deref_arg)
                         || {
                             let f = self.val_facts(cur, Some(bb));
                             f.non_null && end <= u64::from(f.deref_bytes)
-                        };
+                        }
+                        || (matches!(
+                            self.func.types.shape(pty),
+                            TypeShape::Reference {
+                                mutability: Mutability::Not,
+                                ..
+                            }
+                        ) && end <= u64::from(self.func.types.ref_deref_bytes(pty)));
                     if !deref_ok {
                         return false;
                     }
-                    let pty = self.func.ty(cur);
-                    match self.func.types.shape(pty) {
-                        TypeShape::Reference { pointee, .. } => {
-                            return !self.func.types.is_unsafe_cell(*pointee)
-                                && is_type_freeze_or_primitive(self.func, *pointee);
-                        }
-                        _ => {
-                            // `PassMode::Indirect` by-value parameter is owned by the callee frame.
-                            return matches!(
-                                self.func.abi.args.get(pi),
-                                Some(kfrc_body::PassMode::Indirect { .. })
-                            ) && !self.func.types.is_unsafe_cell(pty);
-                        }
-                    }
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// True if loading `[ptr + off, ptr + off + size)` cannot fault (`deref_args`, local
-    /// `SlotAddr`, read-only `SymbolAddr`, or `SemanticFacts::deref_bytes`).
-    pub fn is_speculatable_load(&self, mut ptr: ValueId, mut off: u64, size: u64) -> bool {
-        let Some(end) = off.checked_add(size) else {
-            return false;
-        };
-        for _ in 0..8 {
-            if !ptr.is_valid() || ptr.index() >= self.func.num_insts() {
-                return false;
-            }
-            let rec = self.func.inst(ptr);
-            match rec.op {
-                Opcode::Copy => ptr = ValueId(rec.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    ptr = ValueId(rec.a);
-                }
-                Opcode::FieldAddr => {
-                    let Some(no) = off.checked_add(u64::from(rec.aux)) else {
-                        return false;
-                    };
-                    off = no;
-                    ptr = ValueId(rec.a);
-                }
-                Opcode::SlotAddr => {
-                    let si = rec.aux as usize;
-                    return si < self.func.slots.len()
-                        && !self.func.is_slot_retired(SlotId(rec.aux))
-                        && off
-                            .checked_add(size)
-                            .is_some_and(|e| e <= u64::from(self.func.slots[si].size));
-                }
-                Opcode::Param => {
-                    let pi = rec.aux as usize;
-                    if let Some(&db) = self.func.deref_args.get(pi)
-                        && end <= u64::from(db)
-                    {
+                    let race_free = alias_race_free
+                        || (pi < 63
+                            && ((self.func.protected_unique_mask
+                                | self.func.protected_frozen_mask)
+                                & (1u64 << pi))
+                                != 0);
+                    if race_free {
                         return true;
                     }
-                    let f = self.val_facts(ptr, None);
-                    return f.non_null && end <= u64::from(f.deref_bytes);
+                    if !read_only_loop {
+                        return false;
+                    }
+                    return match self.func.types.shape(pty) {
+                        TypeShape::Reference { pointee, .. } => {
+                            !self.func.types.is_unsafe_cell(*pointee)
+                                && self.func.types.is_freeze_or_primitive(*pointee)
+                        }
+                        _ => {
+                            matches!(
+                                self.func.abi.args.get(pi),
+                                Some(kfrc_body::PassMode::Indirect { .. })
+                            ) && !self.func.types.is_unsafe_cell(pty)
+                        }
+                    };
                 }
                 Opcode::SymbolAddr => {
-                    if let Some(sym) = self.func.symbols.get(rec.aux as usize)
+                    if let Some(sym) = self.func.symbols.get(pr.aux as usize)
                         && let Some(obj) = self
                             .func
                             .data_objects
                             .iter()
                             .find(|o| o.symbol == *sym && !o.writable && !o.thread_local)
                     {
-                        return end <= obj.bytes.len() as u64;
+                        return off
+                            .checked_add(load_sz)
+                            .is_some_and(|end| end <= obj.bytes.len() as u64);
                     }
                     return false;
                 }
                 _ => {
-                    let f = self.val_facts(ptr, None);
-                    return f.non_null && end <= u64::from(f.deref_bytes);
+                    if !alias_race_free {
+                        return false;
+                    }
+                    let Some(end) = off.checked_add(load_sz) else {
+                        return false;
+                    };
+                    let f = self.val_facts(cur, Some(bb));
+                    if f.non_null && end <= u64::from(f.deref_bytes) {
+                        return true;
+                    }
+                    let cty = self.func.ty(cur);
+                    if rec.alias.is_frozen_or_const()
+                        && matches!(
+                            self.func.types.shape(cty),
+                            TypeShape::Reference {
+                                mutability: Mutability::Not,
+                                ..
+                            }
+                        )
+                        && end <= u64::from(self.func.types.ref_deref_bytes(cty))
+                    {
+                        return true;
+                    }
+                    return false;
                 }
             }
         }
@@ -1288,53 +1533,136 @@ impl<'a> SemanticQuery<'a> {
     }
 }
 
-#[inline]
-fn is_type_freeze_or_primitive(func: &Function, ty: kfrc_body::TyId) -> bool {
-    if func.types.is_unsafe_cell(ty) || func.types.is_union(ty) {
-        return false;
+/// Recognize predicates equivalent to equality (or inequality) of a subtraction's operands.
+fn difference_zero_test(
+    func: &Function,
+    diff: ValueId,
+    op: BinaryOp,
+    signed: bool,
+    rhs: u64,
+) -> Option<(ValueId, ValueId, bool)> {
+    let rec = func.inst(diff);
+    if rec.op != Opcode::BinOp
+        || !matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+    {
+        return None;
     }
-    if func.types.is_freeze(ty) {
-        return true;
+    let ty = func.ty(diff);
+    let x = ValueId(rec.a);
+    let y = ValueId(rec.b);
+    let TypeShape::Int {
+        width,
+        signed: ty_signed,
+    } = func.types.shape(ty)
+    else {
+        return None;
+    };
+    if width.bits(64) > 64 || func.ty(x) != ty || func.ty(y) != ty {
+        return None;
     }
-    match func.types.shape(ty) {
-        TypeShape::Unit
-        | TypeShape::Never
-        | TypeShape::Bool
-        | TypeShape::Char
-        | TypeShape::Int { .. }
-        | TypeShape::Float { .. }
-        | TypeShape::RawPointer { .. }
-        | TypeShape::Reference { .. }
-        | TypeShape::Str => true,
-        TypeShape::Array { element, .. } | TypeShape::Slice { element } => {
-            is_type_freeze_or_primitive(func, *element)
-        }
-        _ => false,
+    let unsigned = !signed && !ty_signed;
+    let want_equal = match (op, rhs) {
+        (BinaryOp::Eq, 0) => true,
+        (BinaryOp::Ne, 0) => false,
+        (BinaryOp::Le, 0) | (BinaryOp::Lt, 1) if unsigned => true,
+        (BinaryOp::Gt, 0) | (BinaryOp::Ge, 1) if unsigned => false,
+        _ => return None,
+    };
+    Some((x, y, want_equal))
+}
+
+pub(crate) fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
+    Some(match op {
+        BinaryOp::Eq => BinaryOp::Ne,
+        BinaryOp::Ne => BinaryOp::Eq,
+        BinaryOp::Lt => BinaryOp::Ge,
+        BinaryOp::Le => BinaryOp::Gt,
+        BinaryOp::Gt => BinaryOp::Le,
+        BinaryOp::Ge => BinaryOp::Lt,
+        _ => return None,
+    })
+}
+
+pub(crate) fn swap_cmp_op(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::Le => BinaryOp::Ge,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::Ge => BinaryOp::Le,
+        other => other,
     }
 }
 
-#[inline]
-fn const_u64_with_vals(func: &Function, vals: &[SemanticVal], v: ValueId) -> Option<u64> {
-    if !v.is_valid() || v.index() >= func.num_insts() {
-        return None;
+pub(crate) fn cmp_implies(known: BinaryOp, query: BinaryOp) -> Option<bool> {
+    match known {
+        BinaryOp::Eq => Some(matches!(query, BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge)),
+        BinaryOp::Ne => match query {
+            BinaryOp::Ne => Some(true),
+            BinaryOp::Eq => Some(false),
+            _ => None,
+        },
+        BinaryOp::Lt => Some(matches!(query, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Ne)),
+        BinaryOp::Le => match query {
+            BinaryOp::Le => Some(true),
+            BinaryOp::Gt => Some(false),
+            _ => None,
+        },
+        BinaryOp::Gt => Some(matches!(query, BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Ne)),
+        BinaryOp::Ge => match query {
+            BinaryOp::Ge => Some(true),
+            BinaryOp::Lt => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
-    let width_mask = func
-        .scalar_int_info(func.ty(v))
-        .filter(|&(b, _)| b > 0 && b < 64)
-        .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
-    if v.index() < vals.len()
-        && let Some(c) = vals[v.index()].as_const()
-    {
-        return Some(c & width_mask);
+}
+
+fn unsigned_const_bound_implies(known: BinaryOp, c: u64, query: BinaryOp, d: u64) -> Option<bool> {
+    match known {
+        BinaryOp::Eq => Some(match query {
+            BinaryOp::Eq => c == d,
+            BinaryOp::Ne => c != d,
+            BinaryOp::Lt => c < d,
+            BinaryOp::Le => c <= d,
+            BinaryOp::Gt => c > d,
+            BinaryOp::Ge => c >= d,
+            _ => return None,
+        }),
+        BinaryOp::Ne if c == d => cmp_implies(BinaryOp::Ne, query),
+        BinaryOp::Ne if c == 0 && d == 1 => cmp_implies(BinaryOp::Ge, query),
+        BinaryOp::Ne if c == 0 && d == 0 => cmp_implies(BinaryOp::Gt, query),
+        BinaryOp::Lt if d >= c => cmp_implies(BinaryOp::Lt, query),
+        BinaryOp::Le if d > c => cmp_implies(BinaryOp::Lt, query),
+        BinaryOp::Le if d == c => cmp_implies(BinaryOp::Le, query),
+        BinaryOp::Gt if d <= c => cmp_implies(BinaryOp::Gt, query),
+        BinaryOp::Ge if d < c => cmp_implies(BinaryOp::Gt, query),
+        BinaryOp::Ge if d == c => cmp_implies(BinaryOp::Ge, query),
+        _ => None,
     }
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c & width_mask);
-    }
+}
+
+fn split_add_const(func: &Function, vals: &[SemanticVal], v: ValueId) -> (ValueId, u64) {
     let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let Some(kfrc_cfg_ir::ir::ConstData::Scalar(s)) = func.consts.get(rec.aux as usize)
+    if rec.op == Opcode::BinOp
+        && matches!(decode_binop(rec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
     {
-        return Some((*s as u64) & width_mask);
+        if let Some(c) = const_u64_with_vals(func, vals, ValueId(rec.b)) {
+            return (ValueId(rec.a), c);
+        }
+        if let Some(c) = const_u64_with_vals(func, vals, ValueId(rec.a)) {
+            return (ValueId(rec.b), c);
+        }
+    }
+    (v, 0)
+}
+
+fn split_sub_const(func: &Function, vals: &[SemanticVal], v: ValueId) -> Option<(ValueId, u64)> {
+    let rec = func.inst(v);
+    if rec.op == Opcode::BinOp
+        && matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+        && let Some(c) = const_u64_with_vals(func, vals, ValueId(rec.b))
+    {
+        return Some((ValueId(rec.a), c));
     }
     None
 }

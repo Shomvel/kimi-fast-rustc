@@ -1997,25 +1997,10 @@ pub(super) fn reduce_single_inst(
             if matches!(
                 final_op,
                 BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-            ) {
-                let folded_cmp = path_facts
-                    .eval_cmp(out, final_op, rec.is_signed(), ca, cb)
-                    .or_else(|| {
-                        if !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_query_wiring") {
-                            crate::semantic::SemanticQuery::with_block_rel(
-                                out,
-                                &[],
-                                Some(&path_facts.rel),
-                            )
-                            .eval_cmp(final_op, rec.is_signed(), ca, cb, None)
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(b_res) = folded_cmp {
-                    stats.constants_folded += 1;
-                    return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
-                }
+            ) && let Some(b_res) = path_facts.eval_cmp(out, final_op, rec.is_signed(), ca, cb)
+            {
+                stats.constants_folded += 1;
+                return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
             }
             let mut nrec = InstRec::new(
                 Opcode::BinOp,

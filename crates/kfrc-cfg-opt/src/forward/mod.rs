@@ -1788,7 +1788,7 @@ fn arg_has_static_fn_or_vtable(func: &Function, mut v: ValueId) -> bool {
 
 /// Derive an intrinsic `ValueFact` from a Rust type (used on `Load` and promoted `BlockParam`s).
 pub(crate) fn type_value_fact(func: &Function, ty: TyId) -> ValueFact {
-    if crate::util::is_thin_non_null_type(func, ty) {
+    if func.types.is_thin_non_null(ty) {
         ValueFact::NonNull
     } else if matches!(func.types.shape(ty), TypeShape::Bool) {
         ValueFact::UnsignedRange { min: 0, max: 1 }

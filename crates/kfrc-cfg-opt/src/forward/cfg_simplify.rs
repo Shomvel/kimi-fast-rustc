@@ -981,7 +981,13 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                             return None;
                         }
                         if !crate::semantic::SemanticQuery::new(func, &[], None)
-                            .is_race_free_speculatable_load(bb, v, &live_slots)
+                            .is_speculatable_load(
+                                bb,
+                                v,
+                                crate::semantic::SpecLoadMode::BranchSelect {
+                                    live_slots_in_arm: &live_slots,
+                                },
+                            )
                         {
                             return None;
                         }
