@@ -2176,3 +2176,349 @@ fn phase_u4_variant_copy_trim_split_retest_branch_nonneg_proj_and_scev() {
         "b_body must unconditionally jump to b_ok after semantic SCEV BCE"
     );
 }
+
+#[test]
+fn wave16_x64_div32_dead_sext32_and_inline_drop_cap() {
+    use kfrc_cfg_x64::mir::MInst;
+
+    // 1. `x64_div32`: 64-bit unsigned division where both operands have `UnsignedRange { max <= u32::MAX }`
+    //    must lower to 32-bit `MInst::Div { is_32: true, signed: false }` and evaluate identically.
+    let mut ts = RecordedTypes::new();
+    let u64_ty = ts.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let u32_ty = ts.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: false,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let i32_ty = ts.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: true,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let bool_ty = ts.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+
+    let mut fdiv = Function::new(
+        "div32_u64_narrow_test",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        u64_ty,
+        ts.clone(),
+    );
+    let b0 = fdiv.new_block();
+    let pa = fdiv.add_param(
+        u64_ty,
+        ValueFact::UnsignedRange { min: 0, max: 1_000_000 },
+        0,
+    );
+    let pb = fdiv.add_param(
+        u64_ty,
+        ValueFact::UnsignedRange { min: 1, max: 50_000 },
+        0,
+    );
+    let mut q_rec = InstRec::new(
+        Opcode::BinOp,
+        AliasDomain::NONE,
+        encode_binop(BinaryOp::Div),
+        pa.0,
+        pb.0,
+    );
+    q_rec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+    let q = fdiv.append_inst(b0, q_rec, u64_ty, ValueFact::Unknown);
+    fdiv.set_term(b0, Terminator::Return(Some(q)));
+    fdiv.analyze_cfg_and_escapes();
+    fdiv.recompute_uses();
+    let lir_div = kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(fdiv))
+        .expect("div32 lir");
+    let lowered_div = kfrc_cfg_x64::lower_to_x86_64(&lir_div);
+    assert!(
+        lowered_div.mfunc.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|mi| matches!(mi, MInst::Div { is_32: true, signed: false, is_rem: false, .. }))
+        }),
+        "u64 division bounded <= u32::MAX must emit 32-bit divl"
+    );
+    let ev = kfrc_cfg_x64::eval::eval_machine(&lowered_div.mfunc, &[123_456, 97]).expect("eval");
+    assert_eq!(ev.0, 123_456 / 97);
+
+    // 2. `x64_dead_sext32`: `Cast(IntToInt, u32 -> i32)` whose sole user is `Eq(v, 0)` must NOT emit
+    //    `MInst::Movsx { src_bits: 32 }`, letting `or %ecx, %eax; je` run without `movslq`!
+    let mut fsext = Function::new(
+        "dead_sext32_test",
+        FunctionAbi {
+            args: vec![PassMode::Direct, PassMode::Direct],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        bool_ty,
+        ts,
+    );
+    let sb0 = fsext.new_block();
+    let sa = fsext.add_param(u32_ty, ValueFact::Unknown, 0);
+    let sb = fsext.add_param(u32_ty, ValueFact::Unknown, 0);
+    let or_v = fsext.append_inst(
+        sb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::BitOr),
+            sa.0,
+            sb.0,
+        ),
+        u32_ty,
+        ValueFact::Unknown,
+    );
+    let cast_i32 = fsext.append_inst(
+        sb0,
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::NONE,
+            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::IntToInt),
+            or_v.0,
+            0,
+        ),
+        i32_ty,
+        ValueFact::Unknown,
+    );
+    let c0 = fsext.add_const(ConstData::Scalar(0));
+    let v0 = fsext.append_inst(
+        sb0,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
+        i32_ty,
+        ValueFact::Const(0),
+    );
+    let eq0 = fsext.append_inst(
+        sb0,
+        InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Eq),
+            cast_i32.0,
+            v0.0,
+        ),
+        bool_ty,
+        ValueFact::UnsignedRange { min: 0, max: 1 },
+    );
+    fsext.set_term(sb0, Terminator::Return(Some(eq0)));
+    fsext.analyze_cfg_and_escapes();
+    fsext.recompute_uses();
+    let lir_sext = kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(fsext))
+        .expect("sext lir");
+    let lowered_sext = kfrc_cfg_x64::lower_to_x86_64(&lir_sext);
+    assert!(
+        !lowered_sext.mfunc.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|mi| matches!(mi, MInst::Movsx { src_bits: 32, .. }))
+        }),
+        "u32->i32 cast solely compared via 32-bit Eq(0) must omit dead movslq"
+    );
+    assert_eq!(
+        kfrc_cfg_x64::eval::eval_machine(&lowered_sext.mfunc, &[0, 0])
+            .expect("eval 0")
+            .0,
+        1
+    );
+    assert_eq!(
+        kfrc_cfg_x64::eval::eval_machine(&lowered_sext.mfunc, &[0x8000_0000, 0])
+            .expect("eval high bit")
+            .0,
+        0
+    );
+
+    // 3. `drop_glue_loop_cap`: slice drop loop calling a non-trivial element destructor in_loop
+    //    must be rejected instead of cloning recursive enum drop trees.
+    // 4. `inline_tiny_leaf_sret`: tiny call-free loop-free sret wrapper (`sret_bytes >= 16`)
+    //    admitted as a free site even in a large (`projected=650`) caller, while a scalar helper
+    //    (`sret_bytes == 0`) with identical size is NOT bypassed.
+    {
+        use kfrc_cfg::opt::forward::NoCallees;
+        use kfrc_cfg::opt::policy::inline::{
+            InlineDecision, InlinePolicy, InlineRejectReason, InlineSiteContext,
+        };
+        use kfrc_cfg::opt::PassEnv;
+        use kfrc_cfg::summary::FunctionSummary;
+
+        let mut ts2 = RecordedTypes::new();
+        let u64_t = ts2.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let ptr_t = ts2.intern(
+            TypeShape::RawPointer {
+                pointee: u64_t,
+                mutability: Mutability::Mut,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let make_fn = |name: &str, ret_indirect: bool, n_ops: usize| -> Function {
+            let mut f = Function::new(
+                name,
+                FunctionAbi {
+                    args: vec![PassMode::Direct],
+                    ret: if ret_indirect {
+                        PassMode::Indirect
+                    } else {
+                        PassMode::Direct
+                    },
+                    c_variadic: false,
+                },
+                u64_t,
+                ts2.clone(),
+            );
+            let p = f.add_param(ptr_t, ValueFact::Unknown, 0);
+            let bb = f.new_block();
+            let c1 = f.add_const(ConstData::Scalar(1));
+            let v1 = f.append_inst(
+                bb,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
+                u64_t,
+                ValueFact::Const(1),
+            );
+            let mut acc = v1;
+            for _ in 0..n_ops {
+                acc = f.append_inst(
+                    bb,
+                    InstRec::new(
+                        Opcode::BinOp,
+                        AliasDomain::NONE,
+                        encode_binop(BinaryOp::Add),
+                        acc.0,
+                        v1.0,
+                    ),
+                    u64_t,
+                    ValueFact::Unknown,
+                );
+            }
+            f.set_term(bb, Terminator::Return(Some(if n_ops > 0 { acc } else { p })));
+            f.analyze_cfg_and_escapes();
+            f
+        };
+
+        let drop_caller = make_fn("core::ptr::drop_in_place::<[Ast]>", false, 2);
+        let drop_callee = make_fn("core::ptr::drop_in_place::<Ast>", false, 20);
+        let mut drop_sum = FunctionSummary::compute(&drop_callee);
+        drop_sum.live_insts = 60;
+        let provider = NoCallees;
+        let drop_ctx = InlineSiteContext {
+            caller: &drop_caller,
+            callee_sym: "core::ptr::drop_in_place::<Ast>",
+            callee_fn: &drop_callee,
+            summary: &drop_sum,
+            args: &[drop_caller.param_values[0]],
+            arg_const_mask: 0,
+            arg_slot_mask: 0,
+            arg_fn_mask: 0,
+            in_loop: true,
+            in_cold: false,
+            in_rare_arm: false,
+            caller_has_wide_switch: false,
+            inline_depth: 0,
+            repeat_count: 0,
+            projected_insts: 60,
+            hot_growth_used: 0,
+            ord_growth_used: 0,
+            reserved_growth: 0,
+            pruned_residual_preview: None,
+        };
+        assert_eq!(
+            InlinePolicy::evaluate(&drop_ctx, &provider, PassEnv::get()),
+            InlineDecision::Reject(InlineRejectReason::CostExceedsBenefit),
+            "drop_glue_loop_cap must reject non-trivial nested drop_in_place inside slice drop loop"
+        );
+
+        let parser_caller = make_fn("humantime::Parser::parse_unit", false, 4);
+        let sret_callee = make_fn("humantime::OverflowOp::mul", true, 8);
+        let mut sret_sum = FunctionSummary::compute(&sret_callee);
+        sret_sum.sret_bytes = 48;
+        sret_sum.live_insts = 8;
+        sret_sum.emitted_hot = 9;
+        sret_sum.residual_cold_cost = 0;
+        sret_sum.slot_count = 2;
+        let sret_ctx = InlineSiteContext {
+            caller: &parser_caller,
+            callee_sym: "humantime::OverflowOp::mul",
+            callee_fn: &sret_callee,
+            summary: &sret_sum,
+            args: &[parser_caller.param_values[0]],
+            arg_const_mask: 0,
+            arg_slot_mask: 1,
+            arg_fn_mask: 0,
+            in_loop: false,
+            in_cold: false,
+            in_rare_arm: false,
+            caller_has_wide_switch: true,
+            inline_depth: 0,
+            repeat_count: 10,
+            projected_insts: 650,
+            hot_growth_used: 0,
+            ord_growth_used: 0,
+            reserved_growth: 0,
+            pruned_residual_preview: None,
+        };
+        assert!(
+            matches!(
+                InlinePolicy::evaluate(&sret_ctx, &provider, PassEnv::get()),
+                InlineDecision::Inline { is_free: true, .. }
+            ),
+            "inline_tiny_leaf_sret must admit tiny 48B sret leaf wrapper in large caller"
+        );
+
+        // 5. `summary_sret_size`: normalized `PlaceAddress { pointee }` sret function whose
+        //    `is_indirect_ret` slot was eliminated by NRVO still reports `sret_bytes == 48`.
+        let mut ts3 = RecordedTypes::new();
+        let u8_3 = ts3.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W8,
+                signed: false,
+            },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        let big48 = ts3.intern(
+            TypeShape::Array {
+                element: u8_3,
+                length: 48,
+            },
+            Some(SizeAlign { size: 48, align: 8 }),
+        );
+        let sret_addr = ts3.intern(
+            TypeShape::PlaceAddress { pointee: big48 },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut nrvo_sret = Function::new(
+            "nrvo_sret_48_test",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            sret_addr,
+            ts3,
+        );
+        let p0 = nrvo_sret.add_param(sret_addr, ValueFact::NonNull, 48);
+        let bb = nrvo_sret.new_block();
+        nrvo_sret.set_term(bb, Terminator::Return(Some(p0)));
+        nrvo_sret.analyze_cfg_and_escapes();
+        let nrvo_sum = FunctionSummary::compute(&nrvo_sret);
+        assert_eq!(
+            nrvo_sum.sret_bytes, 48,
+            "summary_sret_size must preserve sret_bytes after NRVO removes is_indirect_ret slot"
+        );
+    }
+}

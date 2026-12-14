@@ -864,6 +864,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     rhs,
                     signed,
                     is_rem,
+                    is_32,
                 } => {
                     let res_pr = if is_rem { PReg::Rdx } else { PReg::Rax };
                     out.push(MInst::Mov {
@@ -876,6 +877,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         rhs,
                         signed,
                         is_rem,
+                        is_32,
                     });
                     if dst != Reg::Phys(res_pr) {
                         out.push(MInst::Mov {

@@ -390,7 +390,35 @@ impl<'a> IselCtx<'a> {
                             ValueFact::UnsignedRange { max, .. } => max <= (s_max as u64),
                             _ => false,
                         };
+                        let sole_32b_cmp_use = dst_bits == 32
+                            && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_dead_sext32")
+                            && rec.uses == 1
+                            && self
+                                .func
+                                .scalar_int_info(self.func.ty(src_id))
+                                .is_some_and(|(sb, _)| sb == 32)
+                            && {
+                                let lo = v.0.saturating_add(1);
+                                let hi = lo.saturating_add(16).min(self.func.num_insts() as u32);
+                                (lo..hi).any(|uid| {
+                                    let u = self.func.inst(ValueId(uid));
+                                    !u.is_dead()
+                                        && u.op == Opcode::BinOp
+                                        && matches!(
+                                            decode_binop(u.aux),
+                                            BinaryOp::Eq
+                                                | BinaryOp::Ne
+                                                | BinaryOp::Lt
+                                                | BinaryOp::Le
+                                                | BinaryOp::Gt
+                                                | BinaryOp::Ge
+                                        )
+                                        && (u.a == v.0 || u.b == v.0)
+                                        && self.is_32_cmp(self.func.ty(ValueId(u.a)), u.is_signed())
+                                })
+                            };
                         let already_narrow_signed = fact_fits_signed
+                            || sole_32b_cmp_use
                             || self
                                 .func
                                 .scalar_int_info(self.func.ty(src_id))
@@ -679,8 +707,26 @@ impl<'a> IselCtx<'a> {
                         }
                     } else {
                         let rhs = self.vreg_of(rhs_id);
+                        let allow_div32 = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_div32");
+                        let fits_u32 = |vid: ValueId| -> bool {
+                            matches!(
+                                self.func.fact(vid),
+                                ValueFact::Const(c) if c <= u32::MAX as u64
+                            ) || matches!(
+                                self.func.fact(vid),
+                                ValueFact::UnsignedRange { max, .. } if max <= u32::MAX as u64
+                            )
+                        };
+                        let is_32_div = allow_div32
+                            && match int_info {
+                                Some((bits, _)) if bits <= 32 => true,
+                                Some((64, false)) if !is_signed_div => {
+                                    fits_u32(lhs_id) && fits_u32(rhs_id)
+                                }
+                                _ => false,
+                            };
                         let (div_lhs, div_rhs) = if let Some((bits, signed)) = int_info
-                            && bits < 64
+                            && bits < if is_32_div { 32 } else { 64 }
                         {
                             if signed || rec.is_signed() {
                                 (
@@ -700,13 +746,20 @@ impl<'a> IselCtx<'a> {
                             dst: Reg::Virt(dst),
                             lhs: Reg::Virt(div_lhs),
                             rhs: Reg::Virt(div_rhs),
-                            signed: rec.is_signed(),
+                            signed: is_signed_div,
                             is_rem: op == BinaryOp::Rem,
+                            is_32: is_32_div,
                         });
-                        if let Some((bits, _)) = int_info
-                            && bits < 32
-                        {
-                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                        if let Some((bits, _)) = int_info {
+                            if bits < 32 {
+                                self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                            } else if bits == 32 && is_signed_div && is_32_div {
+                                out.push(MInst::Movsx {
+                                    dst: Reg::Virt(dst),
+                                    src: Reg::Virt(dst),
+                                    src_bits: 32,
+                                });
+                            }
                         }
                     }
                 } else if let Some(alu) = binop_to_alu(op, rec.is_signed()) {

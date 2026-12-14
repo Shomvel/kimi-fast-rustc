@@ -901,7 +901,21 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                         // publish an expanded call chain with a much larger frame
                         // before its caller's arguments and budget are available.
                         let original = &snap_sums[&sym];
+                        // Allow a tiny call-wrapper (e.g. `checked_mul().ok_or(...)`) to publish
+                        // its Phase 1.5 body when pre-inlining collapses all calls into a tiny
+                        // call-free, loop-free leaf without increasing stack slots or hot cost.
+                        let collapsed_to_tiny_leaf =
+                            !crate::PassEnv::get().is_disabled("prep_leaf_collapse")
+                                && !original.atomic_or_leaf_dispatcher
+                                && new_sum.atomic_or_leaf_dispatcher
+                                && !new_sum.calls_external
+                                && !new_sum.has_loops
+                                && new_sum.live_insts <= 20
+                                && new_sum.block_count <= 4
+                                && new_sum.slot_count <= original.slot_count
+                                && new_sum.residual_hot_cost <= original.residual_hot_cost;
                         if shrink_only
+                            && !collapsed_to_tiny_leaf
                             && (new_sum.live_insts > original.live_insts
                                 || new_sum.residual_hot_cost >= original.residual_hot_cost
                                 || new_sum.slot_count > original.slot_count)

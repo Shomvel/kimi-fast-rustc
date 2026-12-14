@@ -480,7 +480,12 @@ impl FunctionSummary {
                 }
             }
         }
-        if func.abi.ret == PassMode::Indirect
+        if !crate::PassEnv::get().is_disabled("summary_sret_size")
+            && let Some(sz) = crate::abi::sret_return_size(func)
+            && sz > 0
+        {
+            sret_bytes = sz.min(u64::from(u16::MAX)) as u16;
+        } else if func.abi.ret == PassMode::Indirect
             || func.slots.iter().any(|s| s.is_indirect_ret)
         {
             sret_bytes = func
@@ -489,9 +494,11 @@ impl FunctionSummary {
                 .copied()
                 .filter(|&b| b > 0)
                 .or_else(|| {
-                    func.types
-                        .size_align(func.return_ty)
-                        .map(|sa| sa.size as u32)
+                    let ret_ty = match func.types.shape(func.return_ty) {
+                        kfrc_body::TypeShape::PlaceAddress { pointee } => *pointee,
+                        _ => func.return_ty,
+                    };
+                    func.types.size_align(ret_ty).map(|sa| sa.size as u32)
                 })
                 .unwrap_or(16)
                 .min(u16::MAX as u32) as u16;

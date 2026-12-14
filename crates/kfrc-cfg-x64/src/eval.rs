@@ -239,18 +239,33 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     rhs,
                     signed,
                     is_rem,
+                    is_32,
                 } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
-                    if r == 0 {
-                        return Err("division by zero".into());
+                    if *is_32 {
+                        let l32 = l as u32;
+                        let r32 = r as u32;
+                        if r32 == 0 {
+                            return Err("division by zero".into());
+                        }
+                        regs[phys(*dst) as usize] = match (*signed, *is_rem) {
+                            (true, false) => u64::from((l32 as i32).wrapping_div(r32 as i32) as u32),
+                            (true, true) => u64::from((l32 as i32).wrapping_rem(r32 as i32) as u32),
+                            (false, false) => u64::from(l32 / r32),
+                            (false, true) => u64::from(l32 % r32),
+                        };
+                    } else {
+                        if r == 0 {
+                            return Err("division by zero".into());
+                        }
+                        regs[phys(*dst) as usize] = match (*signed, *is_rem) {
+                            (true, false) => (l as i64).wrapping_div(r as i64) as u64,
+                            (true, true) => (l as i64).wrapping_rem(r as i64) as u64,
+                            (false, false) => l / r,
+                            (false, true) => l % r,
+                        };
                     }
-                    regs[phys(*dst) as usize] = match (*signed, *is_rem) {
-                        (true, false) => (l as i64).wrapping_div(r as i64) as u64,
-                        (true, true) => (l as i64).wrapping_rem(r as i64) as u64,
-                        (false, false) => l / r,
-                        (false, true) => l % r,
-                    };
                 }
                 MInst::MulHi {
                     dst,
